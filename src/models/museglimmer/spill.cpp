@@ -26,16 +26,15 @@ constexpr int kTypeNvfp4Planes = 45;
 
 uint64_t align4k(uint64_t n) { return (n + 4095ull) & ~4095ull; }
 
-uint64_t spill_cell_bytes(const Geometry& g, KvType kv) { return (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd); }
-
-uint64_t spill_conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
-    uint64_t n = pool_fixed_bytes(g, drafter);
-    for (int l = 0; l < g.n_layers; ++l)
-        n += 2 * spill_cell_bytes(g, kv) * (g.swa[(size_t) l] ? (uint64_t) g.window + kChunk : (uint64_t) context);
-    return n;
-}
-
 }  // namespace
+
+uint64_t gguf_layer_bytes(const Pack& pack, int l) {
+    const std::string prefix = "blk." + std::to_string(l) + ".";
+    uint64_t bytes = 0;
+    for (const auto& m : gguf_projections(pack.geo))
+        bytes += gguf_slot_bytes(pack.find(prefix + m.name + ".weight")->bytes);
+    return bytes;
+}
 
 SpillLayout make_spill_layout(const Geometry& g) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
@@ -72,10 +71,14 @@ uint64_t full_card_weight_bytes(const Pack& pack, const model::LoadRequest& req,
         }
     } else {
         const SpillLayout lay = make_spill_layout(g);
-        w = (uint64_t) g.n_layers * lay.layer_vram_saved;
+        const auto gguf_count = std::count(g.gguf_layers.begin(), g.gguf_layers.end(), true);
+        uint64_t raw = 0;
+        for (int l = 0; l < g.n_layers; ++l)
+            if (g.is_gguf(l)) raw += gguf_layer_bytes(pack, l);
+        w = (uint64_t) (g.n_layers - gguf_count) * lay.layer_vram_saved + core::cuda_malloc_bytes(raw);
         for (const auto& [name, t] : pack.tensors) {
             if (name.starts_with("dflash.") || name.starts_with("v.")) continue;
-            if (name.starts_with("blk.") && name.ends_with(".weight") && t.type == kTypeNvfp4Planes) continue;
+            if (name.starts_with("blk.") && name.ends_with(".weight") && (t.type == kTypeNvfp4Planes || gguf_text_type(t.type))) continue;
             if (t.type == kTypeBF16) {
                 w += core::cuda_malloc_bytes(t.bytes * 2);
                 continue;
@@ -113,6 +116,7 @@ bool compute_spill_plan(const Pack& pack, const model::LoadRequest& req, uint64_
     if (pack.has_stq) return true;   // STQ_PAIR1 packs stay on the original per-tensor loader
 
     const bool drafter = req.draft && g.draft.layers > 0;
+    const int nv_layers = g.n_layers - (int) std::count(g.gguf_layers.begin(), g.gguf_layers.end(), true);
     const uint64_t full_w = full_card_weight_bytes(pack, req, want);
     const TensorRef* te = pack.find("token_embd.weight");
     const uint64_t embd_raw = te ? te->bytes : 0;
@@ -123,7 +127,7 @@ bool compute_spill_plan(const Pack& pack, const model::LoadRequest& req, uint64_
     const uint64_t spare_vis = (uint64_t) reserve.mib * kMiB + vis_extra;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq);
-    const uint64_t conv = kSessionOwn + spill_conv_bytes(g, want, kv, drafter);
+    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, gran);
     const uint64_t attach_need = attach_bytes(pack, want, kv, (int) n_sess, drafter) + spare_vis + shape.plan.conv(want) + kSessionGraphs;
@@ -139,6 +143,12 @@ bool compute_spill_plan(const Pack& pack, const model::LoadRequest& req, uint64_
             const uint64_t deficit = after_embd + lay.stage_vram_cost + kSpillMargin - card_free;
             need_spill = (int) ((deficit + lay.layer_vram_saved - 1) / lay.layer_vram_saved);
         }
+        if (need_spill > nv_layers && !g.gguf_layers.empty()) {
+            err = "museglimmer: GGUF layers and the requested context need " + std::to_string((after_embd + kMiB - 1) >> 20) +
+                  " MiB with the embedding on host; " + std::to_string(card_free >> 20) +
+                  " MiB free and too few NVFP4 layers to spill; lower --max-context";
+            return false;
+        }
         if (need_spill > g.n_layers) {
             err = "museglimmer: even offloading all " + std::to_string(g.n_layers) + " layers needs more VRAM than free (" +
                   std::to_string(card_free >> 20) + " MiB)";
@@ -148,7 +158,9 @@ bool compute_spill_plan(const Pack& pack, const model::LoadRequest& req, uint64_
     }
 
     if (sp.n_spill > 0) {
-        sp.layer_order = interleaved_spill_order(g.n_layers, sp.n_spill);
+        const auto order = interleaved_spill_order(nv_layers, sp.n_spill);
+        for (int l = 0, nv = 0; l < g.n_layers; ++l)
+            if (!g.is_gguf(l)) sp.layer_order[(size_t) l] = order[(size_t) nv++];
         sp.vram_saved = sp.embd_vram_saved + (uint64_t) sp.n_spill * lay.layer_vram_saved - lay.stage_vram_cost;
     } else {
         sp.vram_saved = sp.embd_vram_saved;

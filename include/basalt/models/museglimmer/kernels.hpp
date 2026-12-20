@@ -28,7 +28,8 @@ constexpr int kMaxGroup = 16;      ///< query heads per key/value head
 struct LayerShape {
     int n_head = 0, n_kv = 0, hd = kHeadDim;
     int rot = 0;                        ///< rotated pairs: dims i and i + hd/2 for i < rot (0: a global layer, no rotation)
-    int window = 0;                     ///< a sliding-window layer's window (a position sees the last `window`); 0: global
+    int window = 0;                     ///< a sliding-window layer's window; 0: global
+    bool qk_interleaved = false;        ///< Q and K arrive in adjacent pairs and are written in split-half order
 };
 
 /// A layer kind's rotary angles as two tables of (cos, sin) float pairs, [256][hd / 2] for the position's low 8 bits and

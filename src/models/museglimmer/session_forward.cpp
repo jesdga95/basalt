@@ -3,7 +3,9 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -123,7 +125,8 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     bk::PdlScope pdl(true, true);
     const Mat& em = m_.embedding();
     embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
-    wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+    if (!m_.layer(0).is_gguf)
+        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
     wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
@@ -136,6 +139,17 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
 // layer's
 constexpr int64_t kWarmKeys = 8192;
 
+// The IQ3_S MMA accepts up to eight columns per launch. Split only this quant's windows, holding the
+// packed Q8_1 inputs and output rows at their true strides.
+static void gguf_product(const Mat& m, const void* xq8, float* y, int rows, cudaStream_t st) {
+    const bool mma = m.ggml_type == 21 && m.K % 512 == 0;
+    const int group = mma ? 8 : rows;
+    const size_t stride = (size_t) (m.K / 32) * 36;
+    for (int r = 0; r < rows; r += group)
+        bk::iq_mmvq(m.ggml_type, m.w, static_cast<const uint8_t*>(xq8) + r * stride, y + r * m.rows,
+                    (int) m.K, (int) m.rows, std::min(group, rows - r), st, mma);
+}
+
 void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
     const int E = g_.n_embd;
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
@@ -146,10 +160,21 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         const LayerWeights& w = m_.layer(l);
         if (spilling && w.spill_idx >= 0) m_.spill_wait(w.spill_idx, st);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        const AttentionRows q = attention_rows(x.qg, rows, qd, kd, w.is_gguf);
+        if (w.is_gguf) {
+            bk::rms_norm_rows(x.x, w.attn_norm, x.tmp, rows, E, g_.rms_eps, st);
+            bk::quantize_q8_1_rows(x.tmp, rows, E, x.xq8, st);
+            gguf_product(w.q, x.xq8, q.q, rows, st);
+            gguf_product(w.agate, x.xq8, q.gate, rows, st);
+            gguf_product(w.k, x.xq8, q.k, rows, st);
+            gguf_product(w.v, x.xq8, q.v, rows, st);
+        } else if (w.stq_qgkv.blob) {
+            stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        } else {
+            product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        }
         Prep p;
-        p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
+        p.q = q.q, p.k = q.k, p.v = q.v, p.ldq = q.ldq, p.ldk = q.ldk, p.ldv = q.ldv;
         p.pos = pos;
         p.q_scale = g_.q_scale / std::sqrt((float) g_.hd), p.rope = w.rope, p.eps = g_.rms_eps;
         p.sh = s;
@@ -160,7 +185,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
         Attn a;
-        a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
+        a.q = x.qp, a.pos = pos, a.gate = q.gate, a.ld_gate = q.ld_gate, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
@@ -174,37 +199,53 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             a.stq_T = rows;
         }
         attn_rows(a, qd, rows, st);
-        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
-        else product(x, w.o, x.tmp, E, rows, x.act, st);
-        // the post-attention norm and residual, then the MLP's input
-        add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
-            stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
-                          x.stq, st);
-        } else if (w.stq_gate.blob && w.stq_up.blob) {
-            stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
-                             nullptr, rows, x.stq, st);
-            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        if (w.is_gguf) {
+            const int64_t F = g_.n_ff;
+            bk::to_f32(static_cast<const uint16_t*>(x.act), x.qp, rows * qd, st);
+            bk::quantize_q8_1_rows(x.qp, rows, qd, x.xq8, st);
+            gguf_product(w.o, x.xq8, x.tmp, rows, st);
+            add_norm(x.x, x.tmp, w.post_attn, g_.post_eps, rows, E, st);
+            bk::rms_norm_rows(x.x, w.ffn_norm, x.tmp, rows, E, g_.rms_eps, st);
+            bk::quantize_q8_1_rows(x.tmp, rows, E, x.xq8, st);
+            float* up = x.gu + rows * F;
+            gguf_product(w.gate, x.xq8, x.gu, rows, st);
+            gguf_product(w.up, x.xq8, up, rows, st);
+            bk::swiglu_scaled(x.gu, up, nullptr, nullptr, x.gu, rows, F, F, st);
+            bk::quantize_q8_1_rows(x.gu, rows, F, x.xq8, st);
+            gguf_product(w.down, x.xq8, x.mlp, rows, st);
         } else {
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
-            c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
-            c.n = 2;
-            c.epi = wg::Epilogue::SwiGLU;
-            c.act_out = x.act_h;
-            wg::gemm(c, x.act, rows, x.ws, st);
-            if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
-            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+            else product(x, w.o, x.tmp, E, rows, x.act, st);
+            // the post-attention norm and residual, then the MLP's input
+            add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
+            // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
+            if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+                stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
+                              x.stq, st);
+            } else if (w.stq_gate.blob && w.stq_up.blob) {
+                stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
+                                 nullptr, rows, x.stq, st);
+                product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            } else {
+                wg::Call c;
+                c.fmt = wg::Format::Nvfp4;
+                c.K = E;
+                c.m[0] = {w.gate.w, w.gate.rows, w.gate.scale, nullptr, g_.n_ff};
+                c.m[1] = {w.up.w, w.up.rows, w.up.scale, nullptr, g_.n_ff};
+                c.n = 2;
+                c.epi = wg::Epilogue::SwiGLU;
+                c.act_out = x.act_h;
+                wg::gemm(c, x.act, rows, x.ws, st);
+                if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
+                else product(x, w.down, x.mlp, E, rows, x.act_h, st);
+            }
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
-        } else {
+        if (l + 1 == g_.n_layers) {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
+        } else if (!m_.layer(l + 1).is_gguf) {   // a GGUF layer forms its own FP32 attention input
+            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
         }
         ffn_end(fe, rows, E, st);
         if (spilling && w.spill_idx >= 0) m_.spill_release(w.spill_idx, st);

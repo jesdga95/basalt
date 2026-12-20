@@ -124,12 +124,14 @@ void Session::split_main_body(int rows, int head, int64_t full_keys, float* logi
         bk::PdlScope pdl(true, true);
         const Mat& em = m_.embedding();
         embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
-        wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
+        if (!m_.layer(0).is_gguf)
+            wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
         layers(x, 0, m_.cut().end(0), rows, full_keys, stream_);
     }
     const SplitShared::Hand& h = sp.into[1];
     bk::copy_from_mapped(h.x, x.x, n, stream_);
-    bk::copy_from_mapped(h.act, static_cast<const float*>(x.act), n / 2, stream_);
+        if (!m_.layer(m_.cut().begin(1)).is_gguf)
+        bk::copy_from_mapped(h.act, static_cast<const float*>(x.act), n / 2, stream_);
     bk::signal_flag(h.flag, 1, stream_);
     bk::wait_flag_ge(sp.ret_flag, 1, stream_);
     for (int j = 0; j < kTaps; ++j)   // the later cards' taps, in j order after the main card's
@@ -157,7 +159,8 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
     const SplitShared::Hand& in = sp.into[(size_t) card];
     bk::wait_flag_ge(in.flag, 1, st);
     bk::copy_from_mapped(x.x, in.x, n, st);
-    bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
+    if (!m_.layer(m_.cut().begin(card)).is_gguf)
+        bk::copy_from_mapped(static_cast<float*>(x.act), in.act, n / 2, st);
     {
         bk::PdlScope pdl(true, true);
         layers(x, m_.cut().begin(card), m_.cut().end(card), rows, full_keys, st);
@@ -165,7 +168,8 @@ void Session::split_card_body(int card, int rows, int64_t full_keys) {
     if (card + 1 < m_.cut().cards()) {
         const SplitShared::Hand& out = sp.into[(size_t) card + 1];
         bk::copy_from_mapped(out.x, x.x, n, st);
-        bk::copy_from_mapped(out.act, static_cast<const float*>(x.act), n / 2, st);
+        if (!m_.layer(m_.cut().begin(card + 1)).is_gguf)
+            bk::copy_from_mapped(out.act, static_cast<const float*>(x.act), n / 2, st);
         bk::signal_flag(out.flag, 1, st);
     } else {
         bk::copy_from_mapped(sp.ret, x.xn, n, st);
@@ -242,9 +246,10 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         cudaStreamWaitEvent(cd.stream, before.done, 0);
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
-        if (m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {
+        const LayerWeights& next_lw = m_.layer(m_.cut().begin(c));
+        if (next_lw.stq_qgkv.blob) {
             cudaMemcpyPeerAsync(p.xn_rows(), cd.dev, prev->xn_rows(), before.dev, (size_t) n * E * 4, cd.stream);
-        } else {
+        } else if (!next_lw.is_gguf) {
             cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
             cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
         }

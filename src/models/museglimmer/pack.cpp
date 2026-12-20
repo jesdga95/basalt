@@ -3,7 +3,10 @@
 
 #include "models/museglimmer/model.hpp"
 
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/pack_json.hpp"
+
+#include <algorithm>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -50,6 +53,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.post_eps = (float) num("attention.post_norm_epsilon");
     g.q_scale = (float) num("attention.q_scale");
     g.rope_base = (float) num("rope.freq_base");
+    if (const Json* order = kv->get("museglimmer.rope_interleaved")) {
+        if (order->type != Json::Type::Bool) {
+            err = path + ": museglimmer.rope_interleaved must be boolean";
+            return false;
+        }
+        g.gguf_rope_interleaved = order->b;
+    }
     g.out_mult = (float) num("output_multiplier");
     g.softcap = (float) num("final_logit_softcapping");
     g.image_token = (int) num("image_token_id");
@@ -59,12 +69,12 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": meta.gguf_kv lacks " + missing;
         return false;
     }
-    if (g.n_layers <= 0 || (int) g.swa.size() != g.n_layers || g.n_vocab <= 0 || g.n_embd % 256 || g.n_ff % 256 || g.window <= 0 ||
+    if (g.n_layers <= 0 || (int) g.swa.size() != g.n_layers || g.n_vocab <= 0 || g.n_embd <= 0 || g.n_ff <= 0 || g.n_embd % 256 || g.n_ff % 256 || g.window <= 0 ||
         g.softcap <= 0.f || g.rms_eps <= 0.f || g.post_eps <= 0.f || g.q_scale <= 0.f || g.out_mult <= 0.f) {
         err = path + ": meta.gguf_kv's museglimmer geometry is incomplete";
         return false;
     }
-    if (g.hd != kHeadDim || g.n_kv < 1 || g.n_head % g.n_kv || g.n_head > kMaxHeads || g.n_head / g.n_kv > kMaxGroup ||
+    if (g.hd != kHeadDim || g.n_kv < 1 || g.n_head < g.n_kv || g.n_head % g.n_kv || g.n_head > kMaxHeads || g.n_head / g.n_kv > kMaxGroup ||
         (g.n_head / g.n_kv & (g.n_head / g.n_kv - 1)) || (g.n_head * g.hd) % 256) {
         err = path + ": a Muse Glimmer attention layout this engine does not run (heads of 128, at most " +
               std::to_string(kMaxHeads) + " query heads, a power of two up to " + std::to_string(kMaxGroup) + " per key head)";
@@ -116,6 +126,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": tensor " + name + " names a missing section " + section;
             return false;
         }
+        const Json* at = t.get("offset");
         int n = 0;
         if (stq_pair_type(r.type, n)) {
             if (section != "stq") {
@@ -153,7 +164,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             r.rate_n = n;
             p.has_stq = true;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        if (!at || !at->is_number() || at->u64() > sec->bytes || r.bytes > sec->bytes - at->u64()) {
+            err = path + ": tensor " + name + " lies outside its section";
+            return false;
+        }
+        r.offset = sec->offset + at->u64();
         p.tensors.emplace(name, std::move(r));
     }
     if (p.has_stq) {
@@ -187,6 +202,25 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": stq.layout does not carry the dense pair1-w16-v1 header";
             return false;
         }
+    }
+    g.gguf_layers.clear();
+    for (int l = 0; l < g.n_layers; ++l) {
+        const std::string prefix = "blk." + std::to_string(l) + ".";
+        if (p.find(prefix + "attn_qgkv.weight")) continue;
+        for (const auto& m : gguf_projections(g)) {
+            const std::string name = prefix + m.name + ".weight";
+            const TensorRef* t = p.find(name);
+            if (!t || !gguf_text_type(t->type) ||
+                !kernels::iq_supported(t->type) || t->shape.size() < 2 ||
+                t->shape[0] != (uint64_t) m.cols || t->shape[1] != (uint64_t) m.rows ||
+                !std::all_of(t->shape.begin() + 2, t->shape.end(), [](uint64_t n) { return n == 1; }) ||
+                t->bytes != (uint64_t) m.rows * kernels::iq_row_bytes(t->type, m.cols)) {
+                err = path + ": " + name + (t ? " has invalid GGUF type, shape or size" : " is missing");
+                return false;
+            }
+        }
+        if (g.gguf_layers.empty()) g.gguf_layers.resize((size_t) g.n_layers);
+        g.gguf_layers[(size_t) l] = true;
     }
     return true;
 }

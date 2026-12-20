@@ -16,6 +16,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
@@ -46,6 +47,8 @@ KvType kv_type_of(const std::string& kv) {
 // A cell of a window layer (`window`) or a global one under --kv `kv`
 uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 
+}  // namespace
+
 // One conversation's caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
     uint64_t n = pool_fixed_bytes(g, drafter);
@@ -53,8 +56,6 @@ uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter)
         n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
     return n;
 }
-
-}  // namespace
 
 void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap, int l0, int l1) {
     full.clear();
@@ -398,6 +399,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             spill_hosts_[(size_t) k] = static_cast<uint8_t*>(hp);
         }
     }
+    // Keep the raw matrices on each card in one allocation. Per-matrix allocations round to driver pages.
+    std::vector<uint8_t*> gguf_at((size_t) cut_.cards());
+    if (!g.gguf_layers.empty()) {
+        for (int c = 0; c < cut_.cards(); ++c) {
+            uint64_t bytes = 0;
+            for (int l = cut_.begin(c); l < cut_.end(c); ++l)
+                if (g.is_gguf(l)) bytes += gguf_layer_bytes(pack_, l);
+            if (bytes == 0) continue;
+            load_dev_ = device_of(c);
+            gguf_at[(size_t) c] = static_cast<uint8_t*>(device_buf(bytes));
+            if (!gguf_at[(size_t) c]) return fail("out of device memory for the GGUF projections");
+        }
+    }
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
     for (int l = 0; l < g.n_layers; ++l) {
@@ -407,7 +421,19 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         load_dev_ = device_of(card_of(l));
         w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
         const uint64_t before = weight_bytes_;
-        if (pack_.has_stq) {
+        const int sk = sp.layer_order[(size_t) l];
+        w.is_gguf = g.is_gguf(l);
+        if (w.is_gguf) {
+            uint8_t*& at = gguf_at[(size_t) card_of(l)];
+            for (const auto& m : gguf_projections(g)) {
+                // The pack reader checked the type, shape and size of each raw projection.
+                const TensorRef& t = *pack_.find(b + m.name + ".weight");
+                reads.add({.file = file, .off = t.offset, .bytes = t.bytes, .dev = at, .device = load_dev_});
+                w.*m.mat = {at, nullptr, m.rows, m.cols, t.type};
+                at += gguf_slot_bytes(t.bytes);
+                weight_bytes_ += t.bytes;
+            }
+        } else if (pack_.has_stq) {
             if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
                 !proj_mat(b + "attn_output", E, qd, reads, file, w.o, w.stq_o, err) ||
                 !proj_mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, w.stq_gate, err) ||
@@ -417,45 +443,44 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             const bool g_stq = w.stq_gate.blob != nullptr, u_stq = w.stq_up.blob != nullptr, d_stq = w.stq_down.blob != nullptr;
             if (g_stq != u_stq || g_stq != d_stq)
                 return fail(b + "ffn: mixed STQ_PAIR1 and NVFP4 within one layer's MLP is not supported");
+        } else if (sk >= 0) {
+            w.spill_idx = sk;
+            uint8_t* hbase = spill_hosts_[(size_t) sk];
+            const uint8_t* sbase = spill_stage_[sk & 1];
+            if (!mat_into_host(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, hbase + slay.off_qgkv, sbase + slay.off_qgkv, w.qgkv, err) ||
+                !mat_into_host(b + "attn_output", E, qd, reads, file, hbase + slay.off_o, sbase + slay.off_o, w.o, err) ||
+                !mat_into_host(b + "ffn_gate", g.n_ff, E, reads, file, hbase + slay.off_gate, sbase + slay.off_gate, w.gate, err) ||
+                !mat_into_host(b + "ffn_up", g.n_ff, E, reads, file, hbase + slay.off_up, sbase + slay.off_up, w.up, err) ||
+                !mat_into_host(b + "ffn_down", E, g.n_ff, reads, file, hbase + slay.off_down, sbase + slay.off_down, w.down, err))
+                return fail(err);
         } else {
-            const int sk = sp.layer_order[(size_t) l];
-            if (sk >= 0) {
-                w.spill_idx = sk;
-                uint8_t* hbase = spill_hosts_[(size_t) sk];
-                const uint8_t* sbase = spill_stage_[sk & 1];
-                if (!mat_into_host(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, hbase + slay.off_qgkv, sbase + slay.off_qgkv, w.qgkv, err) ||
-                    !mat_into_host(b + "attn_output", E, qd, reads, file, hbase + slay.off_o, sbase + slay.off_o, w.o, err) ||
-                    !mat_into_host(b + "ffn_gate", g.n_ff, E, reads, file, hbase + slay.off_gate, sbase + slay.off_gate, w.gate, err) ||
-                    !mat_into_host(b + "ffn_up", g.n_ff, E, reads, file, hbase + slay.off_up, sbase + slay.off_up, w.up, err) ||
-                    !mat_into_host(b + "ffn_down", E, g.n_ff, reads, file, hbase + slay.off_down, sbase + slay.off_down, w.down, err))
-                    return fail(err);
-            } else {
-                uint8_t* dbase = static_cast<uint8_t*>(device_buf(slay.stage_bytes));
-                if (!dbase) return fail("out of device memory loading layer " + std::to_string(l));
-                if (!mat_into_dev(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, dbase + slay.off_qgkv, w.qgkv, err) ||
-                    !mat_into_dev(b + "attn_output", E, qd, reads, file, dbase + slay.off_o, w.o, err) ||
-                    !mat_into_dev(b + "ffn_gate", g.n_ff, E, reads, file, dbase + slay.off_gate, w.gate, err) ||
-                    !mat_into_dev(b + "ffn_up", g.n_ff, E, reads, file, dbase + slay.off_up, w.up, err) ||
-                    !mat_into_dev(b + "ffn_down", E, g.n_ff, reads, file, dbase + slay.off_down, w.down, err))
-                    return fail(err);
-            }
+            uint8_t* dbase = static_cast<uint8_t*>(device_buf(slay.stage_bytes));
+            if (!dbase) return fail("out of device memory loading layer " + std::to_string(l));
+            if (!mat_into_dev(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, dbase + slay.off_qgkv, w.qgkv, err) ||
+                !mat_into_dev(b + "attn_output", E, qd, reads, file, dbase + slay.off_o, w.o, err) ||
+                !mat_into_dev(b + "ffn_gate", g.n_ff, E, reads, file, dbase + slay.off_gate, w.gate, err) ||
+                !mat_into_dev(b + "ffn_up", g.n_ff, E, reads, file, dbase + slay.off_up, w.up, err) ||
+                !mat_into_dev(b + "ffn_down", E, g.n_ff, reads, file, dbase + slay.off_down, w.down, err))
+                return fail(err);
         }
         layer_bytes_.push_back(weight_bytes_ - before);
         // [split] a layer's attention norm runs in the layer before's ffn_end (layer 0's in the embedding's step): on that
         // layer's card
-        load_dev_ = device_of(card_of(std::max(l - 1, 0)));
+        if (!w.is_gguf) load_dev_ = device_of(card_of(std::max(l - 1, 0)));
         w.attn_norm = norm(b + "attn_norm.weight", true, err);
         load_dev_ = device_of(card_of(l));
         if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
-        const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
-        const bool need_down_scale = !w.stq_down.blob;
-        if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
-            if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err))) return fail(err);
-        }
-        if (need_down_scale || pack_.find(b + "ffn_down.input_scale")) {
-            if (!(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) return fail(err);
+        if (!w.is_gguf) {
+            const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
+            const bool need_down_scale = !w.stq_down.blob;
+            if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
+                if (!(w.in_gate_up = small_f32(b + "ffn_gate.input_scale", reads, file, err))) return fail(err);
+            }
+            if (need_down_scale || pack_.find(b + "ffn_down.input_scale")) {
+                if (!(w.in_down = small_f32(b + "ffn_down.input_scale", reads, file, err))) return fail(err);
+            }
         }
     }
     if (pack_.has_stq) {
@@ -465,6 +490,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         }
     }
     load_dev_ = device_;
+
+    if (!g.gguf_layers.empty()) {
+        // Resolve the device's MMA kernel before any decode graph capture.
+        for (int c = 0; c < cut_.cards(); ++c) {
+            const core::OnDevice on(device_of(c));
+            kernels::iq_mmvq_mma_available();
+        }
+    }
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
     // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
@@ -520,14 +553,15 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
     if (host_weight_bytes_ > 0) {
-        basalt::log::info("basalt museglimmer", "weights: %.2f GiB NVFP4 on card + %.2f GiB in pinned RAM (%s, %d/%d layers streamed "
+        basalt::log::info("basalt museglimmer", "weights: %.2f GiB on card + %.2f GiB in pinned RAM (%s, %d/%d layers streamed "
                           "over PCIe, 2x%.0f MiB stage); context %lld x %llu sessions, %s KV",
                           (double) weight_bytes_ / (double) kGiB, (double) host_weight_bytes_ / (double) kGiB,
                           embd_host_ ? "token_embd mapped" : "token_embd on card", (int) spill_hosts_.size(), g.n_layers,
                           (double) spill_stage_bytes_ / (double) kMiB, (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     } else {
-        basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
-                          (double) weight_bytes_ / (double) kGiB, pack_.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4 as the release stores them",
+        basalt::log::info("basalt museglimmer", "weights: %.2f GiB on card (%s, projections, embedding and head); context %lld x %llu sessions, %s KV",
+                          (double) weight_bytes_ / (double) kGiB,
+                          pack_.has_stq ? "STQ_PAIR1 + NVFP4" : (g.gguf_layers.empty() ? "NVFP4 as the release stores them" : "GGUF + NVFP4"),
                           (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     }
     return {};

@@ -3,6 +3,7 @@
 // BASALT_MUSEGLIMMER_PACK), the pack's metadata and geometry. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
+#include "models/museglimmer/pack.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -69,6 +70,11 @@ int main(int argc, char** argv) {
     if (!pack.empty()) {
         core::ModelFile file;
         std::string err;
+        mg::Pack engine_pack;
+        if (!mg::open_pack(pack, engine_pack, err)) {
+            std::printf("FAIL: %s\n", err.c_str());
+            ++g_failures;
+        }
         if (!file.open(pack, err) || !file.load_meta(err) || !file.register_gguf_view(err)) {
             std::printf("FAIL: %s: %s\n", pack.c_str(), err.c_str());
             ++g_failures;

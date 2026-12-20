@@ -28,6 +28,9 @@ struct Geometry {
     int image_token = -1;
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer (else global, no rotary positions)
+    bool gguf_rope_interleaved = true;            ///< raw GGUF Q/K rows use adjacent rotary pairs
+    std::vector<bool> gguf_layers;                ///< empty when all layers use NVFP4 planes
+    bool is_gguf(int l) const { return !gguf_layers.empty() && gguf_layers[(size_t) l]; }
     DraftGeometry draft;                          ///< the pack's drafter (draft.layers 0: none)
 
     /// Layer l's attention shape: a window layer rotates every pair, a global layer none.
@@ -39,11 +42,15 @@ struct Geometry {
         s.hd = hd;
         s.rot = w ? hd / 2 : 0;
         s.window = w ? window : 0;
+        s.qk_interleaved = is_gguf(l) && gguf_rope_interleaved;
         return s;
     }
     /// The vocabulary's rows as the NVFP4 embedding and head hold them (whole 128-row tiles).
     int64_t vocab_rows() const { return ((int64_t) n_vocab + 127) / 128 * 128; }
 };
+
+inline bool gguf_text_type(int t) { return t == 12 || t == 13 || t == 18 || t == 21; }
+inline uint64_t gguf_slot_bytes(uint64_t n) { return (n + 4095ull) & ~4095ull; }
 
 struct TensorRef {
     std::string name;

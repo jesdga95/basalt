@@ -3,6 +3,9 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
+#include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -37,51 +40,74 @@ struct PromptPath::Carve {
 };
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq) {
-    const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const size_t C = (size_t) chunk_rows(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const bool gguf = !g.gguf_layers.empty();
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
-    // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
-    // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
-    // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
-    const size_t qp_at = (c.at + 255) & ~(size_t) 255;
-    qp_ = c.take<float>(C * qd);
-    const size_t qp_bytes = c.at - qp_at;
-    qg_ = c.take<float>(C * (2 * qd + 2 * kd));
-    att_ = c.take<float>(C * qd);
-    const size_t attn_pool_bytes = c.at - qp_at;
-    a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
-    gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
-    if (has_stq) {
-        const int64_t max_e = (int64_t) std::max(E, qd);
-        const size_t hi_in_one = C * (size_t) max_e * sizeof(uint16_t);
-        const size_t hi_in_all = 2u * hi_in_one;
-        const size_t hi_down_off = (hi_in_all + 255) & ~(size_t) 255;
-        const size_t hi_down_bytes = C * F * sizeof(uint16_t);
-        if (hi_in_one <= qp_bytes && hi_down_off + hi_down_bytes <= attn_pool_bytes) {
-            stq_.max_rows = (int) C;
-            stq_.max_e = max_e;
-            stq_.max_f = (int64_t) F;
-            stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
-            stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
-            stq_.attn_pool_bytes = qp_bytes;
-            stq_.mlp_pool_bytes = attn_pool_bytes;
-            stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
-            stq_.inv_down = c.take<float>(C * (F / 128));
-            stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
-        } else {
-            uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
-            stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
-        }
-    } else {
+    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E);
+    mlp_ = gguf ? tmp_ : c.take<float>(C * E);
+    const int64_t raw_layers = (int64_t) std::count(g.gguf_layers.begin(), g.gguf_layers.end(), true);
+    if (gguf) {
+        const size_t stacked = C * (2 * qd + 2 * kd);
+        qg_ = c.take<float>(std::max(stacked + 2 * C * qd, 2 * C * F));
+        qp_ = qg_ ? qg_ + stacked : nullptr;
+        att_ = qp_ ? qp_ + C * qd : nullptr;
+        gu_ = qg_;
+        act16_ = c.take<uint16_t>(C * std::max({E, F, qd}));
         stq_ = StqPromptScratch{};
+    } else {
+        // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
+        // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
+        // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
+        const size_t qp_at = (c.at + 255) & ~(size_t) 255;
+        qp_ = c.take<float>(C * qd);
+        const size_t qp_bytes = c.at - qp_at;
+        qg_ = c.take<float>(C * (2 * qd + 2 * kd));
+        att_ = c.take<float>(C * qd);
+        const size_t attn_pool_bytes = c.at - qp_at;
+        if (has_stq) {
+            const int64_t max_e = (int64_t) std::max(E, qd);
+            const size_t hi_in_one = C * (size_t) max_e * sizeof(uint16_t);
+            const size_t hi_in_all = 2u * hi_in_one;
+            const size_t hi_down_off = (hi_in_all + 255) & ~(size_t) 255;
+            const size_t hi_down_bytes = C * F * sizeof(uint16_t);
+            if (hi_in_one <= qp_bytes && hi_down_off + hi_down_bytes <= attn_pool_bytes) {
+                stq_.max_rows = (int) C;
+                stq_.max_e = max_e;
+                stq_.max_f = (int64_t) F;
+                stq_.hi_in = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at) : nullptr;
+                stq_.hi_down = c.base ? reinterpret_cast<uint16_t*>(c.base + qp_at + hi_down_off) : nullptr;
+                stq_.attn_pool_bytes = qp_bytes;
+                stq_.mlp_pool_bytes = attn_pool_bytes;
+                stq_.inv_in = c.take<float>(2u * C * (size_t) (max_e / 128));
+                stq_.inv_down = c.take<float>(C * (F / 128));
+                stq_.u_gu = c.take<float>(2u * C * (size_t) StqPromptScratch::kStripRows);
+            } else {
+                uint8_t* p = c.take<uint8_t>(stq_prompt_scratch_bytes((int) C, max_e, (int64_t) F));
+                stq_prompt_scratch_init(stq_, p, (int) C, max_e, (int64_t) F);
+            }
+        } else {
+            stq_ = StqPromptScratch{};
+        }
     }
-    wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
+    a4_ = a4d_ = nullptr, gs_ = gsd_ = nullptr;
+    if (raw_layers < g.n_layers) {
+        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
+        a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
+        gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
+    }
+    const size_t draft_weights = use_draft ? E * E : 0;
+    const size_t gguf_weights = gguf ? 512 * std::max({E, qd, F}) : 0;
+    wb_words_ = std::max(draft_weights, gguf_weights);
+    wb_ = c.take<uint16_t>(wb_words_);
+    blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+    zero_ = c.take<float>(1);
+    one_ = gguf ? c.take<float>(1) : nullptr;
+    dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
-        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
-        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
-        zero_ = c.take<float>(1);
-        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+        dacc_ = c.take<float>(C * E);
+        dact_ = gguf ? act16_ : c.take<uint16_t>(C * E);
+        cpos_ = c.take<int32_t>(C * 3);
     }
 }
 
@@ -108,8 +134,10 @@ PromptPath::~PromptPath() {
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
     const bool use_draft = m.has_drafter();
-    if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+    const bool need_blas = use_draft || !m.geo().gguf_layers.empty();
+    const size_t chunk = (size_t) chunk_rows(m.geo());
+    if (cudaMallocHost((void**) &io_h_, 2 * chunk * 4) != cudaSuccess ||
+        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * chunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -124,7 +152,7 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    if (use_draft) {
+    if (need_blas) {
         cublasHandle_t h = nullptr;
         if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
             err = "cannot open cuBLAS for the prompt path";
@@ -136,13 +164,15 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
             main_bits_ = std::make_unique<MainCardBlas>();
             if (!main_bits_->init(m.device(), err)) return false;
-            bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
-            const core::OnDevice on(m.device());
-            ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
-            if (!ok) {
-                cudaGetLastError();
-                err = "cannot create the prompt path's tap events";
-                return false;
+            if (use_draft) {
+                bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
+                const core::OnDevice on(m.device());
+                ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
+                if (!ok) {
+                    cudaGetLastError();
+                    err = "cannot create the prompt path's tap events";
+                    return false;
+                }
             }
         }
         cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
@@ -172,16 +202,22 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq);
-    if (zero_) cudaMemset(zero_, 0, sizeof(float));
+    const float one = 1.f;
+    if (cudaMemset(zero_, 0, sizeof(float)) != cudaSuccess ||
+        (one_ && cudaMemcpy(one_, &one, sizeof(one), cudaMemcpyHostToDevice) != cudaSuccess)) {
+        err = "cannot initialize the prompt path's GEMM scalars";
+        return false;
+    }
     return true;
 }
 
 const int32_t* PromptPath::positions(int rows, int64_t pos0, cudaStream_t st) {
     cudaEventSynchronize(staged_);
-    for (int i = 0; i < rows; ++i) io_h_[kChunk + i] = (int32_t) (pos0 + i);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    const int chunk = chunk_rows(m_->geo());
+    for (int i = 0; i < rows; ++i) io_h_[chunk + i] = (int32_t) (pos0 + i);
+    cudaMemcpyAsync(io_ + chunk, io_h_ + chunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
-    return io_ + kChunk;
+    return io_ + chunk;
 }
 
 void PromptPath::picture(const float* rows, int n, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st, int l1) {
@@ -196,17 +232,18 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
                        int l1) {
     const MuseGlimmerModel& m = *m_;
     const Geometry& g = m.geo();
+    const int chunk = chunk_rows(g);
     cudaEventSynchronize(staged_);
     for (int i = 0; i < rows; ++i) {
         io_h_[i] = tokens[i];
-        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+        io_h_[chunk + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
-    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + chunk, io_h_ + chunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
     cudaEventRecord(staged_, st);
     const Mat& em = m.embedding();
     embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
-    const int32_t* pos = io_ + kChunk;
+    const int32_t* pos = io_ + chunk;
     forward(0, l1 < 0 ? g.n_layers : l1, rows, pos0, pos, caches, st, paced);
 }
 
@@ -229,6 +266,23 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
 }
 
+void PromptPath::product_gguf(const Mat& w, float* y, const uint16_t* act, int rows, cudaStream_t st) {
+    const int64_t tile = (int64_t) (wb_words_ / (size_t) w.K / 128) * 128;
+    const size_t row_bytes = bk::iq_row_bytes(w.ggml_type, w.K);
+    const auto h = (cublasHandle_t) blas_;
+    cublasSetStream(h, st);
+    cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
+    for (int64_t at = 0; at < w.rows; at += tile) {
+        const int64_t n = std::min(tile, w.rows - at);
+        bk::iq_dequant_f16(w.ggml_type, w.w + at * row_bytes, n * w.K, wb_, st);
+        const auto e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, rows, (int) w.K, one_, wb_, CUDA_R_16F,
+                                   (int) w.K, act, CUDA_R_16F, (int) w.K, zero_, y + at, CUDA_R_32F, (int) w.rows,
+                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        if (e != CUBLAS_STATUS_SUCCESS)
+            throw std::runtime_error("museglimmer prompt: cuBLAS FP16 status " + std::to_string((int) e));
+    }
+}
+
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
                          cudaStream_t st, bool paced) {
     const MuseGlimmerModel& m = *m_;
@@ -238,6 +292,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     bk::PdlScope pdl(m.pack().has_stq, true);
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
+        if (m.layer(l).is_gguf) return;
         if (m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
@@ -254,26 +309,49 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerWeights& w = m.layer(l);
         if (spilling && w.spill_idx >= 0) m.spill_wait(w.spill_idx, st);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        const AttentionRows q = attention_rows(qg_, rows, qd, kd, w.is_gguf);
+        if (w.is_gguf) {
+            bk::rms_norm_rows(x_, w.attn_norm, tmp_, rows, E, g.rms_eps, st);
+            bk::f32_to_f16_bulk(tmp_, act16_, (int64_t) rows * E, st);
+            product_gguf(w.q, q.q, act16_, rows, st);
+            product_gguf(w.agate, q.gate, act16_, rows, st);
+            product_gguf(w.k, q.k, act16_, rows, st);
+            product_gguf(w.v, q.v, act16_, rows, st);
+        } else if (w.stq_qgkv.blob) {
+            stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+        } else {
+            fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        }
         Prep p;
-        p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+        p.q = q.q, p.k = q.k, p.v = q.v, p.ldq = q.ldq, p.ldk = q.ldk, p.ldv = q.ldv, p.pos = pos;
         p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
+        a.q = qp_, a.pos0 = pos0, a.gate = q.gate, a.ld_gate = q.ld_gate, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
-        if (w.stq_o.blob) {
+        if (w.is_gguf) {
+            bk::f32_to_f16_bulk(att_, act16_, rows * qd, st);
+            product_gguf(w.o, tmp_, act16_, rows, st);
+        } else if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
         } else {
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
             fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
         }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
-        if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+        if (w.is_gguf) {
+            bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
+            bk::f32_to_f16_bulk(tmp_, act16_, (int64_t) rows * E, st);
+            float* up = gu_ + rows * F;
+            product_gguf(w.gate, gu_, act16_, rows, st);
+            product_gguf(w.up, up, act16_, rows, st);
+            bk::swiglu_scaled(gu_, up, nullptr, nullptr, gu_, rows, F, F, st);
+            bk::f32_to_f16_bulk(gu_, act16_, rows * F, st);
+            product_gguf(w.down, mlp_, act16_, rows, st);
+        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);
         } else if (!w.stq_gate.blob && !w.stq_up.blob && !w.stq_down.blob) {

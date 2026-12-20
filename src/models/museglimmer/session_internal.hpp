@@ -61,6 +61,8 @@ struct Shared {
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
+    void* xq8 = nullptr;                                                 // compact q8_1 activations for GGUF products
+    float* gu = nullptr;                                                 // packed gate and up outputs [2][R][F]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
@@ -179,7 +181,7 @@ public:
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
     // a split or spilled single-card model reads prompts between windows (avoids concurrent access to the layer stage)
-    int prefill_window_rows() const override { return (m_.cut().split() || m_.has_spill()) ? 0 : kChunk; }
+    int prefill_window_rows() const override { return (m_.cut().split() || m_.has_spill()) ? 0 : chunk_rows(g_); }
     int prefill_beside_rows() const override { return 1; }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }

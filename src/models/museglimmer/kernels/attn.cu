@@ -112,8 +112,15 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
     } else {
         kind = 2, head = item - sh.n_head - sh.n_kv, src = p.v + (size_t) r * p.ldv + (size_t) head * kHeadDim;
     }
-    const float4 v4 = *reinterpret_cast<const float4*>(src + lane * D);
-    x[0] = v4.x, x[1] = v4.y, x[2] = v4.z, x[3] = v4.w;
+    if (kind < 2 && sh.qk_interleaved) {
+        constexpr int H = kHeadDim / 2;
+        const int pair = ((lane * D) % H) * 2, part = lane * D / H;
+#pragma unroll
+        for (int i = 0; i < D; ++i) x[i] = src[pair + 2 * i + part];
+    } else {
+        const float4 v4 = *reinterpret_cast<const float4*>(src + lane * D);
+        x[0] = v4.x, x[1] = v4.y, x[2] = v4.z, x[3] = v4.w;
+    }
     if (kind < 2) {   // the weightless norm (eps inside the root, as the reference's pow(mean + eps, -0.5))
         float ss = 0.f;
 #pragma unroll

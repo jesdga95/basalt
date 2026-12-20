@@ -1,7 +1,10 @@
 // tests/models/museglimmer/spill_test.cpp - CPU unit tests for Muse Glimmer single-card host-RAM offload planning
 // (mapped token_embd + interleaved double-buffered PCIe layer streaming).
 #include "models/museglimmer/spill.hpp"
+#include "models/museglimmer/model.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cstdio>
@@ -137,6 +140,39 @@ int main() {
         std::string err;
         const bool ok = mg::compute_spill_plan(pack, req, 15500ull * kMiB, 3ull * kGiB, 65536, mg::KvType::I8, sp, lay, err);
         check(!ok && !err.empty(), "insufficient host RAM refuses cleanly with message");
+    }
+
+    // A mixed pack pays the raw tensor allocations for that layer, and never selects the GGUF layer for PCIe spill.
+    {
+        mg::Pack pack = make_synthetic_pack(true);
+        model::LoadRequest req;
+        req.draft = true;
+        req.sessions = 1;
+        req.vram_reserve_given = true;
+        req.vram_reserve_mib = 320;
+        constexpr int64_t ctx = 131072;
+        const uint64_t original = mg::full_card_weight_bytes(pack, req, ctx);
+        mg::Geometry& g = pack.geo;
+        g.gguf_layers.resize((size_t) g.n_layers);
+        constexpr int raw_layer = 4;
+        g.gguf_layers[raw_layer] = true;
+        int i = 0;
+        uint64_t raw_bytes = 0;
+        constexpr int ggml_types[] = {12, 13, 18, 21};
+        for (const auto& m : mg::gguf_projections(g)) {
+            mg::TensorRef r;
+            r.type = ggml_types[i++ % 4];
+            r.bytes = (uint64_t) m.rows * kernels::iq_row_bytes(r.type, m.cols);
+            raw_bytes += mg::gguf_slot_bytes(r.bytes);
+            pack.tensors.emplace(std::string("blk.4.") + m.name + ".weight", r);
+        }
+        const uint64_t expected = original - mg::make_spill_layout(g).layer_vram_saved + core::cuda_malloc_bytes(raw_bytes);
+        check(mg::full_card_weight_bytes(pack, req, ctx) == expected, "mixed weights use the GGUF row byte counts");
+        mg::SpillPlan sp;
+        mg::SpillLayout lay;
+        std::string err;
+        const bool ok = mg::compute_spill_plan(pack, req, 15ull * kGiB, 32ull * kGiB, ctx, mg::KvType::N4, sp, lay, err);
+        check(ok && sp.n_spill > 0 && sp.layer_order[raw_layer] < 0, "only NVFP4 layers are selected to spill");
     }
 
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");

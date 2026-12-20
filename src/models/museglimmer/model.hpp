@@ -15,6 +15,7 @@
 #include "models/museglimmer/split.hpp"
 #include "models/museglimmer/vision/encoder.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -25,15 +26,17 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
+inline int chunk_rows(const Geometry& g) { return g.gguf_layers.empty() ? kChunk : 1024; }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
-/// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale.
+/// A matrix [rows][K] in NVFP4 planes with a device scale, or in raw GGUF blocks.
 struct Mat {
     const uint8_t* w = nullptr;
     const float* scale = nullptr;
     int64_t rows = 0, K = 0;
+    int ggml_type = 0;
 };
 
 struct LayerWeights {
@@ -42,6 +45,8 @@ struct LayerWeights {
     /// the norms' factors: 1 + w of the release's centered BF16 weights, in fp32 (on a split attn_norm sits on the card
     /// of the layer before, whose ffn_end applies it)
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
+    bool is_gguf = false;
+    Mat q, agate, k, v;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
@@ -52,6 +57,33 @@ struct LayerWeights {
 };
 
 inline StqDenseMat dense_of(const StqMat& m) { return {m.trellis(), m.suh(), m.svh(), m.rows, m.K, m.rate_n}; }
+
+struct GgufProjection {
+    const char* name;
+    Mat LayerWeights::*mat;
+    int64_t rows, cols;
+};
+
+inline std::array<GgufProjection, 8> gguf_projections(const Geometry& g) {
+    const int64_t E = g.n_embd, F = g.n_ff, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
+    return {{{"attn_q", &LayerWeights::q, qd, E}, {"attn_gate", &LayerWeights::agate, qd, E},
+             {"attn_k", &LayerWeights::k, kd, E}, {"attn_v", &LayerWeights::v, kd, E},
+             {"attn_output", &LayerWeights::o, E, qd}, {"ffn_gate", &LayerWeights::gate, F, E},
+             {"ffn_up", &LayerWeights::up, F, E}, {"ffn_down", &LayerWeights::down, E, F}}};
+}
+
+uint64_t gguf_layer_bytes(const Pack& pack, int l);
+
+struct AttentionRows {
+    float *q, *gate, *k, *v;
+    int64_t ldq, ldk, ldv, ld_gate;
+};
+
+inline AttentionRows attention_rows(float* buf, int rows, int64_t qd, int64_t kd, bool gguf) {
+    if (gguf) return {buf, buf + rows * qd, buf + rows * 2 * qd, buf + rows * (2 * qd + kd), qd, kd, kd, qd};
+    const int64_t stride = 2 * qd + 2 * kd;
+    return {buf, buf + qd, buf + 2 * qd, buf + 2 * qd + kd, stride, stride, stride, stride};
+}
 
 /// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
@@ -194,9 +226,10 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
 uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq = false);
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
-inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + chunk_rows(g) + 95) / 96 * 96; }
 /// A session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's bytes a position:
 /// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
 /// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.

@@ -139,9 +139,10 @@ constexpr bool g_stage_grid_mmvq = false;
 
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
-                 cudaStream_t s) {
+                 cudaStream_t s, bool prefer_mma = false) {
     if constexpr (TY == 21) {
-        if (g_mmvq_mma && !g_old_kernels && ncols >= std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) && ncols <= kGmCols &&
+        const int min_cols = prefer_mma ? 2 : std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0));
+        if ((prefer_mma || g_mmvq_mma) && !g_old_kernels && ncols >= min_cols && ncols <= kGmCols &&
             n_in % 512 == 0) {
             if (const int sms = mmvq_mma_sms()) {   // 32 rows per block while that gives every SM one, else 16
                 if ((n_out + 31) / 32 >= sms)

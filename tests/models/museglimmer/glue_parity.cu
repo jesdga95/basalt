@@ -186,6 +186,50 @@ void glue(int rows, std::mt19937& g) {
         cudaFree(p);
 }
 
+// Compare the two input orders on the same rows, with the same prepared queries and cache cells.
+void prep_rope_order(int rows, int window, mg::KvType kv, std::mt19937& g) {
+    constexpr int H = 32, KV = 2, hd = mg::kHeadDim, cap = 32, pos0 = 101;
+    const auto q = rnd((size_t) rows * H * hd, g, 1.f), k = rnd((size_t) rows * KV * hd, g, 1.f);
+    const auto v = rnd((size_t) rows * KV * hd, g, 1.f);
+    const auto interleave = [](const std::vector<float>& in) {
+        auto out = in;
+        for (size_t h = 0; h < in.size(); h += hd)
+            for (size_t i = 0; i < hd / 2; ++i) {
+                out[h + 2 * i] = in[h + i];
+                out[h + 2 * i + 1] = in[h + i + hd / 2];
+            }
+        return out;
+    };
+    std::vector<float> lo(mg::rope_lo_floats(hd)), hi(mg::rope_hi_floats(hd, pos0 + rows));
+    mg::rope_tables(hd, hd / 2, 500000., pos0 + rows, lo.data(), hi.data());
+    std::vector<int32_t> pos(rows);
+    for (int r = 0; r < rows; ++r) pos[r] = pos0 + r;
+    float *dq = up(q), *dk = up(k), *dv = up(v), *dqi = up(interleave(q)), *dki = up(interleave(k));
+    float *dl = up(lo), *dh = up(hi), *qa = zeros<float>(q.size()), *qb = zeros<float>(q.size());
+    int32_t* dp = up(pos);
+    const size_t cell = (size_t) mg::kv_cell_bytes(kv, KV, hd);
+    uint8_t *ka = zeros<uint8_t>(cap * cell), *kb = zeros<uint8_t>(cap * cell),
+            *va = zeros<uint8_t>(cap * cell), *vb = zeros<uint8_t>(cap * cell);
+    mg::Prep a;
+    a.q = dq, a.k = dk, a.v = dv, a.q_out = qa, a.pos = dp;
+    a.ldq = H * hd, a.ldk = a.ldv = KV * hd;
+    a.q_scale = 3.87f, a.eps = 1e-5f, a.kv_type = kv;
+    a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = window > 0 ? hd / 2 : 0, a.sh.window = window;
+    a.rope = {dl, dh};
+    a.kv.c[0].k = ka, a.kv.c[0].v = va, a.kv.c[0].cap = cap;
+    mg::Prep b = a;
+    b.q = dqi, b.k = dki, b.q_out = qb, b.sh.qk_interleaved = true;
+    b.kv.c[0].k = kb, b.kv.c[0].v = vb;
+    mg::attn_prep(a, rows, nullptr);
+    mg::attn_prep(b, rows, nullptr);
+    ok("interleaved Q", rows, qa, qb, q.size() * sizeof(float));
+    ok("interleaved K", rows, ka, kb, cap * cell);
+    ok("interleaved V", rows, va, vb, cap * cell);
+    for (void* p : {(void*) dq, (void*) dk, (void*) dv, (void*) dqi, (void*) dki, (void*) dl, (void*) dh,
+                    (void*) qa, (void*) qb, (void*) dp, (void*) ka, (void*) kb, (void*) va, (void*) vb})
+        cudaFree(p);
+}
+
 // attn_decode on random queries and an fp16 cache, its merge against ref_merge over the chunks' scratch
 void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     constexpr int H = 32, KV = 2, hd = mg::kHeadDim, cap = 8192;
@@ -247,6 +291,10 @@ int main() {
     }
     std::mt19937 g(7);
     for (int rows : {1, 2, 3, 5, 8, 16, 64, 2048}) glue(rows, g);
+    for (int rows : {1, 16}) {
+        prep_rope_order(rows, 2048, mg::KvType::F16, g);
+        prep_rope_order(rows, 0, mg::KvType::N4, g);
+    }
     for (int rows : {1, 3, 4, 6, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000})

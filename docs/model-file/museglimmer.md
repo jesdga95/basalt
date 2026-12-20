@@ -50,6 +50,17 @@ no rotary positions), hidden 6,656, 32 query heads and 2 key/value heads of 128,
 | Vision MLP's first product (`v.blk.N.ffn_up`) | NVFP4 (type 45), as the text model's |
 | Vision patch embedding, position table, layer norms, biases, adapter (`v.adapter_fc1`, `v.adapter_fc2`), projection (`v.projection`) | BF16, as stored |
 
+A combined pack may replace any text layer's projections with raw GGUF blocks. Omit that layer's
+`attn_qgkv.weight` and write `attn_q.weight`, `attn_gate.weight`, `attn_k.weight`, `attn_v.weight`,
+`attn_output.weight`, `ffn_gate.weight`, `ffn_up.weight` and `ffn_down.weight` with their original type
+IDs (12 Q4_K, 13 Q5_K, 18 IQ3_XXS, 21 IQ3_S). Shapes are GGUF order (input width first), optionally
+with trailing singleton dimensions. These projections have no NVFP4 tensor or input scales. Keep
+the original pack's BF16 norms, NVFP4 embedding and head, and any vision and drafter sections.
+
+The GGUF Q and K rows use adjacent rotary pairs by default. Set `museglimmer.rope_interleaved` to
+`false` in `meta.gguf_kv` only when the Q and K rows have already been reordered to split halves.
+The engine converts Q and K to its split-half layout before applying the norm and rotation.
+
 The drafter (`dflash.*`): five non-causal sliding-window layers whose attention and MLP sit inside two-tap dynamic
 convolutions, a projection of the outputs of five of the model's layers, and a low-rank candidate selector. It has no
 embedding or head of its own; it reads the model's.

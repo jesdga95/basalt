@@ -23,6 +23,10 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.qg = f(R * QG), s.qp = f(R * qd);
     s.act = a(wg::act_bytes(std::max<int64_t>(E, qd)));
     s.act_h = a(wg::act_bytes(g.n_ff));
+    if (!g.gguf_layers.empty()) {
+        s.xq8 = a((size_t) (R * std::max({E, qd, (int64_t) g.n_ff}) / 32) * 36);
+        s.gu = f(2 * R * g.n_ff);
+    }
     s.attn_scr = f((int64_t) attn_scratch_floats(kRows, g.n_head, g.hd));   // (attn_rows' groups)
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
