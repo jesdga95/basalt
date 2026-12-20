@@ -116,7 +116,7 @@ int main(int argc, char** argv) {
 
     // ---- window width and position independence: bitwise, across the width where the prompt xreg path starts (64)
     bool bitwise = true;
-    for (int T : {1, 2, 3, 4, 64, 65}) {
+    for (int T : {1, 2, 3, 4, 6, 8, 9, 63, 64, 65}) {
         for (int start : {0, 3, 7}) {
             if (start + T > Tmax) continue;
             std::vector<float> xs(x_h.begin() + (size_t) start * ND, x_h.begin() + (size_t)(start + T) * ND);
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
             check(cudaMalloc(&g, (size_t) NE * ND * 4), "cudaMalloc");
             check(basalt::core::device_copy(g, gate.p, (size_t) NE * ND * 4, cudaMemcpyDeviceToDevice), "copy");
         }
-        for (int T : {1, 4, 68, 256, 512, 1024, 4096}) {
+        for (int T : {1, 3, 4, 8, 68, 256, 512, 1024, 4096}) {
             auto xt = T <= Tmax ? std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND) : randn((size_t) T * ND, 77);
             Dev<float> dx(xt), dl((size_t) T * NE), dw((size_t) T * K);
             Dev<int32_t> di((size_t) T * K);
