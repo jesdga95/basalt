@@ -154,7 +154,7 @@ private:
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision);
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
@@ -164,7 +164,7 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions);
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -175,7 +175,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
                 int l0 = 0, int l1 = -1);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);
@@ -187,7 +187,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
                                   int l0 = 0, int l1 = -1, bool main = true);
 /// [split] A later card's device bytes beside its layers and pool: its forward scratch (no head) and its prompt path's
 /// buffers (session.cpp).
-uint64_t later_card_bytes(const Geometry& g, int sessions);
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter);
 /// The drafter's weights on the main card when it runs: its BF16 vectors as fp32, the rest as stored (model.cpp).
 uint64_t drafter_card_bytes(const Pack& pack);
 /// The split-K workspace of the decode window's products (floats of partial sums, tickets).

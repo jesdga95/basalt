@@ -28,6 +28,9 @@ from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
 
 
+# the parser's states while no block, or message, of the reply is open yet: thinking may still come first
+UNOPENED = ("between", "header")
+
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
 
@@ -224,7 +227,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             budget_ready = True
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
-                            thinking and parser.state == "between" and not thinking_n and not answered)
+                            thinking and parser.state in UNOPENED and not thinking_n and not answered)
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
@@ -366,7 +369,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     finish = "stop"         # no second call after a forced one
                                     break
                                 if (phase_thinking and not phase_stopped and parser.state != "reasoning"
-                                        and not (parser.state == "between" and not thinking_n and not answered)
+                                        and not (parser.state in UNOPENED and not thinking_n and not answered)
                                         and not parser.buf and not detok.pending()):
                                     if soft is not None:
                                         soft.set()      # the tag closed the thinking: the next pass answers
@@ -397,7 +400,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if live is not None:
                                     live.state = "thinking" if (
                                         parser.state == "reasoning"
-                                        or (thinking and parser.state == "between" and not answered)) else "answering"
+                                        or (thinking and parser.state in UNOPENED and not answered)) else "answering"
                                     if live.answer_now.is_set() and parser.state == "reasoning":
                                         if soft is not None:
                                             soft.set()      # the close follows the engine's last token
@@ -554,7 +557,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         if live is not None:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"
-                                or (thinking and parser.state == "between" and not answered)) else "answering"
+                                or (thinking and parser.state in UNOPENED and not answered)) else "answering"
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break

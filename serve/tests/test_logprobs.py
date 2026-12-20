@@ -213,6 +213,58 @@ class ChannelRules(unittest.TestCase):
         self.assertEqual(c.token(lp(END_TURN), "between", "between", []), [])
         self.assertEqual(c.finish([]), [])
 
+    def test_museglimmer_framing_tokens_stay_out_of_logprobs(self):
+        from serve.models.museglimmer import EOM, EOT, MESSAGE, START, GlimmerParser
+
+        frame = {START, MESSAGE, EOM, EOT, " to", "=", "self", "user", "assistant", "search"}
+        tools = [{"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
+        call_body = ('<atem:function_calls>\n<atem:invoke name="search">\n'
+                     '<atem:parameter name="q">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+
+        def drive(tokens, stream_tools=True):
+            p, c, out = GlimmerParser(thinking=True, tools=tools, stream_tools=stream_tools), logprobs.Channels(True), []
+            for tok in tokens:
+                st0 = p.state
+                evs = p.feed(tok)
+                out += c.token(lp(tok), st0, p.state, evs)
+            out += c.finish(p.finish())
+            return out
+
+        seq = [" to", "=", "self", MESSAGE, "Let", " me", EOM,
+               START, "assistant", " to", "=", "user", MESSAGE, "Hi", " ", "there", EOM,
+               START, "assistant", " to", "=", "search", MESSAGE, call_body, EOM,
+               START, "assistant", " to", "=", "user", MESSAGE, "Done", EOT]
+        for stream_tools in (True, False):
+            out = drive(seq, stream_tools=stream_tools)
+            leaked = [e["token"] for ch, e, _ in out if ch in ("reasoning", "content") and e["token"] in frame]
+            self.assertEqual(leaked, [], stream_tools)
+            self.assertEqual("".join(e["token"] for ch, e, _ in out if ch == "reasoning"), "Let me")
+            self.assertEqual("".join(e["token"] for ch, e, _ in out if ch == "content"), "Hi thereDone")
+            self.assertEqual("".join(e["token"] for ch, e, i in out if ch == "tool" and i == 0), call_body)
+
+        split_seq = [" to", "=", "self", "<|mess", "age|>", "hm", "<|e", "om|>",
+                     "<|st", "art|>", "assistant", " to=search", "<|mess", "age|>",
+                     call_body, "<|e", "om|>",
+                     "<|st", "art|>", "assistant to=user", "<|mess", "age|>", "ok", "<|e", "ot|>"]
+        out2 = drive(split_seq)
+        self.assertEqual([(ch, e["token"]) for ch, e, _ in out2 if ch in ("reasoning", "content")],
+                         [("reasoning", "hm"), ("content", "ok")])
+        self.assertEqual("".join(e["token"] for ch, e, i in out2 if ch == "tool" and i == 0), call_body)
+
+        # Plain text with no <|message|> terminated by EOT keeps its text tokens in content logprobs.
+        out3 = drive(["Hello", " world", EOT])
+        self.assertEqual([(ch, e["token"]) for ch, e, _ in out3], [("content", "Hello"), ("content", " world")])
+
+        # Overlong text (>512 chars) with no <|message|> falls back to content and keeps its held tokens.
+        long_seq = ["a" * 300, "b" * 250, EOT]
+        out4 = drive(long_seq)
+        self.assertEqual("".join(e["token"] for ch, e, _ in out4), "a" * 300 + "b" * 250)
+
+        # Standalone EOT fed in header emits nothing.
+        c = logprobs.Channels(thinking=True)
+        self.assertEqual(c.token(lp(EOT), "header", "header", []), [])
+        self.assertEqual(c.finish([]), [])
+
 
 class Responses(unittest.TestCase):
     def test_request(self):
