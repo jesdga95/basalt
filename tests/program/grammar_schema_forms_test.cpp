@@ -228,6 +228,13 @@ void test_open_parameters() {
     CHECK(closed && !pre(closed, head + par("mode", "x") + par("extra", "1")));
     auto declared = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]})");
     CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
+    // a parameter whose value is an object with "properties": {} is how generators write "any object" (#3492): it takes
+    // keys, while an object with declared properties stays closed
+    auto free_obj = tool(R"({"type":"object","properties":{"cfg":{"type":"object","properties":{},"required":[]},
+        "fixed":{"type":"object","properties":{"a":{"type":"integer"}}}},"required":["cfg"]})");
+    CHECK(free_obj && call_ok(free_obj, head + par("cfg", R"({"values": ["Car", "Truck"]})") + tail));
+    CHECK(free_obj && call_ok(free_obj, head + par("cfg", "{}") + tail));
+    CHECK(free_obj && !pre(free_obj, head + par("cfg", "{}") + "<parameter=fixed>\n" + R"({"b")"));
 }
 
 // DeepSeek-V4.1's template writes a call with no parameter as `invoke name="N">\n` + no parameter line + `\n</invoke>`.
@@ -653,5 +660,40 @@ void test_mixed_union_and_param_close_exclusion() {
     }
 
     set_tool_form(saved);
+
+    // Object-form tool_choice sets must_call / returns empty grammar for none, matching string forms.
+    {
+        const char* tools = R"("tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})";
+        auto req = [&](const char* choice) {
+            err.clear();
+            return grammar_from_request(std::string(R"({"kind":"tools","tool_choice":)") + choice + "," + tools, err);
+        };
+        auto s_auto = req(R"("auto")");
+        CHECK(s_auto.grammar && err.empty() && !s_auto.must_call);
+        auto o_auto = req(R"({"type":"auto"})");
+        CHECK(o_auto.grammar && err.empty() && !o_auto.must_call);
+        auto s_none = req(R"("none")");
+        CHECK(!s_none.grammar && err.empty());
+        auto o_none = req(R"({"type":"none"})");
+        CHECK(!o_none.grammar && err.empty());
+        auto s_req = req(R"("required")");
+        CHECK(s_req.grammar && err.empty() && s_req.must_call);
+        auto o_any = req(R"({"type":"any"})");
+        CHECK(o_any.grammar && err.empty() && o_any.must_call);
+        auto o_req = req(R"({"type":"required"})");
+        CHECK(o_req.grammar && err.empty() && o_req.must_call);
+        auto o_tool = req(R"({"type":"tool","name":"pong"})");
+        CHECK(o_tool.grammar && err.empty() && o_tool.must_call);
+        if (o_tool.grammar) {
+            GrammarState st(o_tool.grammar, o_tool.triggers);
+            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
+        }
+        auto o_fn = req(R"({"type":"function","function":{"name":"pong"}})");
+        CHECK(o_fn.grammar && err.empty() && o_fn.must_call);
+        if (o_fn.grammar) {
+            GrammarState st(o_fn.grammar, o_fn.triggers);
+            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
+        }
+    }
 }
 }  // namespace grammar_schema_test

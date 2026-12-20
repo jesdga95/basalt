@@ -118,6 +118,16 @@ class Parse(unittest.TestCase):
                  "<atem:parameter name=\"city\">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
         self.assertEqual(merged(parse(reply, tools=WEATHER))[-1], ("call", "get_weather", {"city": "Paris"}))
 
+    def test_a_call_cut_in_the_middle_is_not_text(self):
+        whole = ("<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                 "</atem:invoke>\n</atem:function_calls>")
+        head = " to=commentary" + MESSAGE + "Looking." + EOM + START + "assistant to=get_weather" + MESSAGE
+        for end in (0, 10, whole.index("Paris") + 2, whole.index("</atem:invoke>")):
+            for chunk in (None, 1, 7):
+                events = parse(head + whole[:end], chunk, WEATHER)
+                self.assertEqual(merged(events), [("content", "Looking.")], (end, chunk))
+                self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args", "tool_call")], (end, chunk))
+
     def test_plain_text_and_cut_off(self):
         self.assertEqual(merged(parse("plain words")), [("content", "plain words")])
         self.assertEqual(merged(parse(" to=user" + MESSAGE + "cut off")), [("content", "cut off")])
