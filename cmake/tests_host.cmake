@@ -63,6 +63,10 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/exec_interrupt_test.py
                           $<TARGET_FILE:platform_process_pipe_test>)
   set_tests_properties(platform_exec_interrupt_test PROPERTIES TIMEOUT 30)
+  basalt_cpu_test(NAME bench_seed_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_seed_test.py
+                          $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
+  set_tests_properties(bench_seed_test PROPERTIES TIMEOUT 60)
 endif()
 
 # An explicit dynamic runtime selection intentionally imports the redistributable DLLs.
@@ -86,7 +90,10 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME bench_selectors_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
                           BenchFlags.test_empty_workload_selectors_are_rejected)
-  set_tests_properties(bench_selectors_test PROPERTIES
+  basalt_cpu_test(NAME bench_integers_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
+                          BenchFlags.test_integer_options_reject_trailing_text_and_overflow)
+  set_tests_properties(bench_selectors_test bench_integers_test PROPERTIES
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
 endif()
 

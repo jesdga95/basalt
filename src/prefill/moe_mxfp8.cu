@@ -1,5 +1,6 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -33,7 +34,8 @@ constexpr int kSmemBytes = kNS * (kAStage + kBStage);   // 70656 B (< 99 KiB)
 // low and high nibbles of the same 4 bytes, each moved into place by a shift and a mask.
 constexpr int kB4Block = 17;
 constexpr int kB4Row = 4 * kB4Block;                      // 68 B a row a stage
-constexpr int kB4Stage = kBR * kB4Row;                    // 8704 B
+constexpr int kB4RowStride = 80;                         // 16B-aligned staging including up to 12B before a row
+constexpr int kB4Stage = kBR * kB4RowStride;
 constexpr int kTileTokensW4 = 48;
 constexpr int kBlockTilesW4 = 2;
 constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 96 tokens per CTA
@@ -43,7 +45,7 @@ constexpr int kACodeBytes4 = kBT4 * kBK;                 // 12288 B
 constexpr int kAScaleBytes4 = kBT4 * 4;                  // 384 B (1 uint32_t = 4 UE8M0 per row)
 constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
 constexpr int kNS4 = 2;
-constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 42752 B
+constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 45824 B
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -52,8 +54,6 @@ void ck(const char* what) {
         std::exit(1);
     }
 }
-
-size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
@@ -76,13 +76,15 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                                           unsigned sfb) {
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
-    if constexpr (BF4)
+    if constexpr (BF4) {
+        // Each lane supplies one scale in its low byte. The K step selects the lane within the group.
+        constexpr unsigned short scale_byte = 0, scale_lane = KS;
         asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
                      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
-                       "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
-    else
+                       "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(scale_byte), "h"(scale_lane));
+    } else
         asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -138,17 +140,8 @@ __device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols,
 #pragma unroll
     for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
 
-    uint8_t sb = 0u;
-    float inv = 0.0f;
-    if (amax > 0.0f) {
-        const float ratio = amax * (1.0f / 448.0f);
-        const uint32_t bits = __float_as_uint(ratio);
-        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-        if (e < -127) e = -127;
-        if (e > 127) e = 127;
-        sb = (uint8_t) (e + 127);
-        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-    }
+    float inv;
+    const uint8_t sb = block_scale(amax, inv);
 
     const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
     const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
@@ -257,7 +250,11 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     uint8_t* as = smem + stage * AStage;
     uint8_t* bs = smem + NS * AStage + stage * BStage;
     const int n_rows = ntiles * Tile;
-    for (int i = threadIdx.x; i < n_rows * 8; i += kThreads) {
+    static_assert((W4 ? kBT4 : kBT) * 8 % kThreads == 0);
+#pragma unroll
+    for (int j = 0; j < (W4 ? kBT4 : kBT) * 8 / kThreads; ++j) {
+        const int i = threadIdx.x + j * kThreads;
+        if (i >= n_rows * 8) break;
         const int r = i >> 3, q = i & 7;
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async16(as + swa(r, q << 4), a_codes + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK + (q << 4));
@@ -267,19 +264,16 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async4(as + ACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
-    if constexpr (W4) {
-        for (int i = threadIdx.x; i < kBR * (kB4Row / 4); i += kThreads) {
-            const int row = i / (kB4Row / 4), w = i - row * (kB4Row / 4);
-            cp_async4(bs + row * kB4Row + 4 * w,
-                      w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kB4Row + 4 * w);
-        }
-    } else {
-        for (int i = threadIdx.x; i < kBR * 9; i += kThreads) {
-            const int row = i / 9, part = i - row * 9;
-            const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBlockBytes;
-            const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
-            cp_async16(bs + row * kBRowStride + part * 16, src_al + part * 16);
-        }
+    // A 68- or 132-byte slice starts 0, 4, 8 or 12 bytes into a 16-byte segment.
+    // Both ends of the whole matrix are aligned, so all segments stay inside it.
+    constexpr int stride = W4 ? kB4RowStride : kBRowStride;
+    constexpr int copies = stride / 16;
+    for (int i = threadIdx.x; i < kBR * copies; i += kThreads) {
+        const int row = i / copies, part = i - row * copies;
+        const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes +
+                             (size_t) kt * (W4 ? kB4Row : kBlockBytes);
+        const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
+        cp_async16(bs + row * stride + part * 16, src_al + part * 16);
     }
 }
 
@@ -353,9 +347,10 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     for (int r = 0; r < 4; ++r) {
         const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
         const uint8_t* base_row = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes;
-        b_base_mod16[r] = W4 ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
+        b_base_mod16[r] = (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
     }
 
+    static_assert(NS == 2);
     float acc[MT][4][4] = {};
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
@@ -366,12 +361,14 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
-        if (kt + NS - 1 < nkt)
-            load_stage<GATHER, SWIGLU, W4>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
-                                       a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
-        cp_commit();
-        cp_wait<NS - 1>();
+        // The same barrier covers the copies into this stage and the last reads from the other one.
+        cp_wait<0>();
         __syncthreads();
+        if (kt + 1 < nkt) {
+            load_stage<GATHER, SWIGLU, W4>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
+                                           a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
+            cp_commit();
+        }
 
         if (live) {
             const int st = kt % NS;
@@ -389,20 +386,17 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
-                    unsigned v;
-                    if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
-                        const uint8_t* p = bs + sr * kB4Row;
+                    const int pad = (int) ((b_base_mod16[r] + kt * (W4 ? kB4Row : kBlockBytes)) & 15u);
+                    const uint8_t* p = bs + sr * (W4 ? kB4RowStride : kBRowStride) + pad;
+                    if constexpr (W4) {   // one raw block's scale per lane
                         bp[r] = p;
-                        v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
-                            (unsigned) p[3 * kB4Block] << 24;
+                        const unsigned v = p[tig * kB4Block];
+                        sfb[r] = v == 255u ? 0u : v;
                     } else {
-                        const unsigned kt_pad = (unsigned) (kt * kBlockBytes);
-                        const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
-                        const uint8_t* p = bs + sr * kBRowStride + pad;
                         bp[r] = p + 4;
-                        v = *reinterpret_cast<const uint32_t*>(p);
+                        const unsigned v = *reinterpret_cast<const uint32_t*>(p);
+                        sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
                     }
-                    sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
                 }
 
                 auto step = [&]<int KS>() {
@@ -449,9 +443,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 compute.template operator()<MT>();
             }
         }
-        __syncthreads();
     }
-    cp_wait<0>();
 
     if (!live) return;
 
@@ -525,15 +517,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
                 if (!row_live) continue;
-                uint8_t sb = 0u;
-                float inv = 0.0f;
-                if (amax > 0.0f) {
-                    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
-                    int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
-                    e = max(-127, min(127, e));
-                    sb = (uint8_t) (e + 127);
-                    inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
-                }
+                float inv;
+                const uint8_t sb = block_scale(amax, inv);
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
                 uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
 #pragma unroll

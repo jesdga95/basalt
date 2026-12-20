@@ -6,6 +6,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -384,6 +385,354 @@ int main() {
         t1.reset();
         CHECK(cudaSetDevice(0) == cudaSuccess);
         t0.reset();
+    }
+
+    // 5-7. Multi-class bin-packing (D2D BFS relocation), homes-mode isolation, plan_ext_classes rank_off,
+    //      and full-card weighted-base rebalancing.
+    {
+        constexpr int kQ8_0 = 8;
+        const kernels::NativeExpertLayout L_big = kernels::native_expert_layout(kQ8_0, kQ8_0, kDim, kDim);
+        const kernels::NativeExpertLayout L_sm = kernels::native_expert_layout(kQ4K, kQ4K, kDim, kDim);
+        CHECK(L_big.bytes > L_sm.bytes);
+
+        auto build_mixed_file = [&](const std::string& mpath, auto is_big_fn,
+                                    std::vector<uint8_t>& mdata, std::vector<core::ExpertTierSpec::Layer>& mlayers) -> int {
+            mdata.clear();
+            mlayers.clear();
+            Lcg mrng{0x123456789abcdef0ull};
+            uint64_t foff = 0;
+            for (int l = 0; l < kLayers; ++l) {
+                core::ExpertTierSpec::Layer ly;
+                ly.gu_type = kQ8_0;
+                ly.d_type = kQ8_0;
+                ly.offset = foff;
+                ly.blob_bytes = L_big.bytes;
+                ly.expert_gu_type.resize(kExperts);
+                ly.expert_d_type.resize(kExperts);
+                ly.expert_offset.resize(kExperts);
+                ly.expert_bytes.resize(kExperts);
+                uint64_t loff = 0;
+                for (int e = 0; e < kExperts; ++e) {
+                    const bool big = is_big_fn(l, e);
+                    const uint64_t sz = big ? L_big.bytes : L_sm.bytes;
+                    ly.expert_gu_type[(size_t) e] = big ? kQ8_0 : kQ4K;
+                    ly.expert_d_type[(size_t) e] = big ? kQ8_0 : kQ4K;
+                    ly.expert_offset[(size_t) e] = loff;
+                    ly.expert_bytes[(size_t) e] = sz;
+                    const size_t base = mdata.size();
+                    mdata.resize(base + (size_t) sz);
+                    for (size_t i = 0; i < (size_t) sz; ++i)
+                        mdata[base + i] = (uint8_t) ((mrng.next() ^ (uint32_t) (l * 97 + e * 13 + i)) & 0xff);
+                    loff += sz;
+                }
+                mlayers.push_back(std::move(ly));
+                foff += loff;
+            }
+            {
+                std::ofstream f(mpath, std::ios::binary | std::ios::trunc);
+                f.write(reinterpret_cast<const char*>(mdata.data()), (std::streamsize) mdata.size());
+            }
+            return platform::open_fd_utf8(mpath);
+        };
+
+        auto verify_mixed = [&](core::ExpertTier& tier, const std::vector<uint8_t>& mdata,
+                                const std::vector<core::ExpertTierSpec::Layer>& mlayers, int& out_res) -> bool {
+            std::vector<uint8_t> got((size_t) L_big.bytes);
+            out_res = 0;
+            for (int l = 0; l < kLayers; ++l) {
+                const auto& ly = mlayers[(size_t) l];
+                for (int e = 0; e < kExperts; ++e) {
+                    const core::ExpertTier::Source src = tier.locate(l, e);
+                    if (!src.dev) continue;
+                    ++out_res;
+                    const uint64_t sz = ly.expert_bytes[(size_t) e];
+                    if (cudaMemcpy(got.data(), src.dev, (size_t) sz, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+                    const uint8_t* want = mdata.data() + ly.offset + ly.expert_offset[(size_t) e];
+                    if (std::memcmp(got.data(), want, (size_t) sz) != 0) return false;
+                }
+            }
+            return true;
+        };
+
+        // Case 5: Multi-class bin-packing deadlock rescue via D2D BFS relocation in restore_enqueue().
+        // Experts 0..31 are small (Q4_K), 32..47 are large (Q8_0); all 48 fit on card.
+        // Touch only small experts so lend() packs them into ALL kept slots (including kept Q8_0 slots) and evicts
+        // large experts 32..47; reclaim(restore=true) must relocate small experts into reopened Q4_K slots and restore
+        // 100% (192/192) residency with exact bytes.
+        {
+            const std::string mp = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_mc_bfs.bin";
+            std::vector<uint8_t> mdata;
+            std::vector<core::ExpertTierSpec::Layer> mlayers;
+            const int mfd = build_mixed_file(mp, [](int, int e) { return e >= 32; }, mdata, mlayers);
+            CHECK(mfd >= 0);
+            core::ExpertTierSpec sp;
+            sp.area = "basalt test";
+            sp.name = "mc-bfs";
+            sp.n_layers = kLayers;
+            sp.n_expert = kExperts;
+            sp.top_k = 4;
+            sp.n_embd = kDim;
+            sp.n_ff = kDim;
+            sp.layers = mlayers;
+            sp.path = mp;
+            sp.fd = mfd;
+            sp.range = core::FileRange(mp, 0, mdata.size());
+            sp.diag_tier_ram = kExperts;
+            sp.diag_tier_vram = kExperts;
+            sp.keep_homes = false;
+            sp.lend_segment = core::vmm::granularity();
+            core::ExpertTier tier(sp);
+            core::LoadPlan plan;
+            std::string err;
+            core::ExpertTier::Reserve res;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            CHECK(ok);
+            if (ok) {
+                int n_init = 0;
+                CHECK(verify_mixed(tier, mdata, mlayers, n_init));
+                CHECK(n_init == kLayers * kExperts);
+                // Seeding stamps in profile order even when a larger expert follows a smaller one.
+                const int32_t boundary[] = {31, 32};
+                uint64_t recency[2]{};
+                tier.stamps_of(0, boundary, 2, recency);
+                CHECK(recency[0] < recency[1]);
+                // Stamp ONLY small experts (0..31) so keep_hottest packs small experts into kept big slots
+                for (int round = 0; round < 2; ++round) {
+                    for (int l = 0; l < kLayers; ++l) {
+                        for (int e = 0; e < 32; e += 4) {
+                            const int32_t ids[4] = {e, e + 1, e + 2, e + 3};
+                            tier.begin_token();
+                            core::ExpertTier::Lookup lk; CHECK(tier.lookup(l, ids, 4, lk, err));
+                        }
+                    }
+                }
+                tier.settle();
+                uint64_t free_b = 0, total_b = 0;
+                std::string why;
+                CHECK(core::device_memory(-1, free_b, total_b, why));
+                const uint64_t half = tier.slots_by_card()[0].bytes / 2;
+                const uint64_t want_free = (free_b > tier.free_floor() ? free_b - tier.free_floor() : 0) + half;
+                CHECK(tier.lend(want_free));
+                CHECK(tier.slots() < kLayers * kExperts);
+                CHECK(tier.reclaim(err, /*restore=*/true));
+                CHECK(tier.slots() == kLayers * kExperts);
+                int n_after = 0;
+                CHECK(verify_mixed(tier, mdata, mlayers, n_after));
+                CHECK(n_after == kLayers * kExperts);
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 32; e < kExperts; ++e)
+                        CHECK(tier.locate(l, e).dev != nullptr);
+            }
+            // Leave just the first segment. Slots are interleaved across layers, so the
+            // first empty layer must recall even the expert retained by the preceding layer.
+            // A scratch loan restores from recall alone, without the ranked refill fallback.
+            const uint64_t seg = sp.lend_segment;
+            const int first_empty = (int) (seg / ((L_big.bytes + 255) / 256 * 256));
+            if (first_empty > 0 && first_empty < 32) {
+                sp.n_layers = first_empty + 1;
+                sp.layers.assign((size_t) sp.n_layers, mlayers.front());
+                core::ExpertTier loan(sp);
+                core::LoadPlan load;
+                core::Loader loader;
+                if (loan.open(res, h_rows, load, err) && loader.run(load, err) && loan.attach(err)) {
+                    uint64_t avail = 0, total = 0;
+                    CHECK(core::device_memory(-1, avail, total, err));
+                    const uint64_t mapped = loan.slots_by_card()[0].bytes;
+                    CHECK(loan.lend(avail - loan.free_floor() + mapped - seg, /*scratch=*/true));
+                    CHECK(loan.slots() == first_empty);
+                    int retained = 0;
+                    for (int e = 0; e < kExperts; ++e) {
+                        if (loan.locate(first_empty - 1, e).dev) ++retained;
+                        CHECK(loan.locate(first_empty, e).dev == nullptr);
+                    }
+                    CHECK(retained == 1);
+                    CHECK(loan.locate(first_empty - 1, kExperts - 1).dev != nullptr);
+                    CHECK(loan.reclaim(err, /*restore=*/true));
+                    for (int e = 0; e < kExperts; ++e)
+                        CHECK(loan.locate(first_empty, e).dev != nullptr);
+                } else {
+                    CHECK(false);
+                }
+            }
+            platform::close_fd(mfd);
+        }
+
+        // Case 6: Multi-class homes mode (keep_homes=true) never moves main-homed experts into ext_.
+        {
+            const std::string mp = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_mc_homes.bin";
+            std::vector<uint8_t> mdata;
+            std::vector<core::ExpertTierSpec::Layer> mlayers;
+            const int mfd = build_mixed_file(mp, [](int, int e) { return e >= 12 && e < 24; }, mdata, mlayers);
+            CHECK(mfd >= 0);
+            core::ExpertTierSpec sp;
+            sp.area = "basalt test";
+            sp.name = "mc-homes";
+            sp.n_layers = kLayers;
+            sp.n_expert = kExperts;
+            sp.top_k = 4;
+            sp.n_embd = kDim;
+            sp.n_ff = kDim;
+            sp.layers = mlayers;
+            sp.path = mp;
+            sp.fd = mfd;
+            sp.range = core::FileRange(mp, 0, mdata.size());
+            sp.diag_tier_ram = kExperts;
+            sp.keep_homes = true;
+            sp.expert_cache = kLayers * kExperts;
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            CHECK(core::device_memory(-1, free_b, total_b, why));
+            const uint64_t sm_layer = (uint64_t) kLayers * ((L_sm.bytes + 255) / 256 * 256);
+            core::ExpertTier::Reserve res;
+            res.homes = free_b - (12 * sm_layer + sm_layer / 2);
+            res.beside_homes = 0;
+            res.modules = 0;
+            core::ExpertTier tier(sp);
+            core::LoadPlan plan;
+            std::string err;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            CHECK(ok);
+            if (ok) {
+                CHECK(tier.main_card_homes() > 0 && tier.main_card_homes() < kExperts);
+                const int nh = (int) tier.main_card_homes();
+                std::vector<const uint8_t*> home_ptrs((size_t) kLayers * nh);
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 0; e < nh; ++e) {
+                        home_ptrs[(size_t) l * nh + e] = tier.locate(l, e).dev;
+                        CHECK(home_ptrs[(size_t) l * nh + e] != nullptr);
+                    }
+                int n_init = 0;
+                CHECK(verify_mixed(tier, mdata, mlayers, n_init));
+                CHECK(n_init == kLayers * kExperts);
+                tier.shrink();
+                tier.grow_start();
+                CHECK(tier.grow_finish());
+                int n_after = 0;
+                CHECK(verify_mixed(tier, mdata, mlayers, n_after));
+                CHECK(n_after == kLayers * kExperts);
+                for (int l = 0; l < kLayers; ++l)
+                    for (int e = 0; e < nh; ++e)
+                        CHECK(tier.locate(l, e).dev == home_ptrs[(size_t) l * nh + e]);
+            }
+            platform::close_fd(mfd);
+        }
+
+        // Case 7: plan_ext_classes() rank_off in copies mode + unequal layer_weights full-card rebalance.
+        // Ranks 0..23 are small (Q4_K), ranks 24..47 are large (Q8_0); layer_weights are skewed {1.5, 1.25, 0.75, 0.5};
+        // Every layer must achieve 48/48 residency after the extension reopens.
+        for (bool exact : {true, false}) {
+            const std::string mp = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_mc_rebal.bin";
+            std::vector<uint8_t> mdata;
+            std::vector<core::ExpertTierSpec::Layer> mlayers;
+            const int mfd = build_mixed_file(mp, [](int, int e) { return e >= 24; }, mdata, mlayers);
+            CHECK(mfd >= 0);
+            core::ExpertTierSpec sp;
+            sp.area = "basalt test";
+            sp.name = "mc-rebal";
+            sp.n_layers = kLayers;
+            sp.n_expert = kExperts;
+            sp.top_k = 4;
+            sp.n_embd = kDim;
+            sp.n_ff = kDim;
+            sp.layers = mlayers;
+            sp.path = mp;
+            sp.fd = mfd;
+            sp.range = core::FileRange(mp, 0, mdata.size());
+            sp.diag_tier_ram = kExperts;
+            sp.keep_homes = false;
+            sp.layer_weights = {1.5f, 1.25f, 0.75f, 0.5f};
+            if (exact) sp.expert_cache = kLayers * kExperts;
+            uint64_t free_b = 0, total_b = 0;
+            std::string why;
+            CHECK(core::device_memory(-1, free_b, total_b, why));
+            // Reserve enough during open() so base gets ~24/layer (skewed by layer_weights), then plan_ext() opens the rest.
+            const uint64_t sm_layer = (uint64_t) kLayers * ((L_sm.bytes + 255) / 256 * 256);
+            core::ExpertTier::Reserve res;
+            res.copies = free_b - (24 * sm_layer + sm_layer / 2);
+            res.beside_homes = 0;
+            res.modules = 0;
+            core::ExpertTier tier(sp);
+            core::LoadPlan plan;
+            std::string err;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            CHECK(ok);
+            if (ok) {
+                CHECK(tier.slots() == kLayers * kExperts);
+                int n_res = 0;
+                CHECK(verify_mixed(tier, mdata, mlayers, n_res));
+                CHECK(n_res == kLayers * kExperts);
+                // Verify ext_ actually opened and shrinks/grows cleanly back to 100% residency
+                tier.shrink();
+                CHECK(tier.slots() < kLayers * kExperts);
+#if defined(BASALT_TEST_EXT_REOPEN_PRESSURE) && defined(BASALT_TEST_BULK_SYNC_FAILURE)
+                if (!exact && !core::current_device_integrated()) {
+                    // Limit a rebalanced tier to one large extension slot per layer, then lift the limit.
+                    const int64_t base = tier.slots();
+                    ReportedFree cap(kLayers * ((L_big.bytes + 255) / 256 * 256) + core::ExpertCache::kReadPast);
+                    tier.grow_start();
+                    CHECK(tier.grow_finish());
+                    CHECK(tier.slots() == base + kLayers);
+                    CHECK(verify_mixed(tier, mdata, mlayers, n_res));
+                    CHECK(n_res == tier.slots());
+                    tier.shrink();
+                }
+#endif
+                tier.grow_start();
+                CHECK(tier.grow_finish());
+                CHECK(tier.slots() == kLayers * kExperts);
+                int n_after = 0;
+                CHECK(verify_mixed(tier, mdata, mlayers, n_after));
+                CHECK(n_after == kLayers * kExperts);
+            }
+            platform::close_fd(mfd);
+        }
+
+        // Case 8: The weighted base puts most slots on the two Q8_0 layers. Rebalancing moves some to the
+        // smaller Q4_K layers, freeing memory. A larger uniform extension would overfill the heavy layers.
+        {
+            const std::string mp = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_mc_partial.bin";
+            std::vector<uint8_t> mdata;
+            core::ExpertTierSpec sp;
+            const int mfd = build_mixed_file(mp, [](int l, int) { return l < 2; }, mdata, sp.layers);
+            CHECK(mfd >= 0);
+            sp.area = "basalt test";
+            sp.name = "mc-partial";
+            sp.n_layers = kLayers;
+            sp.n_expert = kExperts;
+            sp.top_k = 4;
+            sp.n_embd = sp.n_ff = kDim;
+            sp.path = mp;
+            sp.fd = mfd;
+            sp.range = core::FileRange(mp, 0, mdata.size());
+            sp.diag_tier_ram = kExperts;
+            sp.keep_homes = false;
+            sp.layer_weights = {1.9f, 1.9f, 0.1f, 0.1f};
+            uint64_t free_b = 0, total_b = 0;
+            std::string err;
+            CHECK(core::device_memory(-1, free_b, total_b, err));
+            core::ExpertTier::Reserve res;
+            // Leave about 23 base slots per layer and room for a partial extension, not a full card.
+            res.copies = free_b - (19ull << 20);
+            res.beside_homes = free_b - (28ull << 20);
+            res.modules = 0;
+            core::ExpertTier tier(sp);
+            core::LoadPlan plan;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            CHECK(ok);
+            if (ok) {
+                int resident = 0;
+                CHECK(verify_mixed(tier, mdata, sp.layers, resident));
+                CHECK(resident == tier.slots());
+                CHECK(tier.replan(0, err));
+                CHECK(verify_mixed(tier, mdata, sp.layers, resident));
+                CHECK(resident == tier.slots());
+            }
+            platform::close_fd(mfd);
+        }
     }
 
     cudaFreeHost(h_rows);
