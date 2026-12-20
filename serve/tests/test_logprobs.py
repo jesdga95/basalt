@@ -706,17 +706,15 @@ class DroppedCallLogprobs(unittest.TestCase):
         self.assertNotIn("tool_calls", choice["logprobs"])
 
         both = first + cut
+        standalone = self._run_dialect(None, first, max_tokens=len(first), stream=False)
+        standalone_tc0 = [e["token"] for e in standalone["choices"][0]["logprobs"]["tool_calls"][0]["content"]]
         out2 = self._run_dialect(None, both, max_tokens=len(both), stream=False)
         choice2 = out2["choices"][0]
         self.assertEqual(choice2["finish_reason"], "length")
         self.assertEqual(choice2["logprobs"]["content"], [])
         self.assertEqual([t["index"] for t in choice2["logprobs"]["tool_calls"]], [0])
-        # The opener `<tool_call>` belongs to the dropped second call; note `test_logprobs` only guards against
-        # leaking the truncated body after `tool_start`/call state starts (no `hello`/`function=ping` tail).
-        tc0 = "".join(e["token"] for e in choice2["logprobs"]["tool_calls"][0]["content"])
-        self.assertTrue(tc0.startswith(first))
-        self.assertNotIn("hello", tc0)
-        self.assertNotIn("<parameter=q>hello", tc0)
+        tc0 = [e["token"] for e in choice2["logprobs"]["tool_calls"][0]["content"]]
+        self.assertEqual(tc0, standalone_tc0)
 
 
 if __name__ == "__main__":
