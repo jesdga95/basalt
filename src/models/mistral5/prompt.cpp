@@ -322,6 +322,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers);
+        basalt::log::info("basalt mistral5", "prompt path round %d: need %llu MiB, avail %llu MiB, extra %llu MiB, most %d, lent %d",
+                          round, (unsigned long long) (need >> 20), (unsigned long long) (avail >> 20),
+                          (unsigned long long) (extra >> 20), most, (int) lent);
         if (tier->tier_failed()) {
             err = "could not move the expert copies for the prompt";
             return false;
@@ -393,7 +396,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         float* sb = (float*) bufs_.take((size_t) rows_ * kStreams * g.n_embd * 4, ok);
         int32_t* io = ok ? (int32_t*) bufs_.take((size_t) 2 * rows_ * 4, ok) : nullptr;
         if (!ok) {   // fewer chunks a pass: those that fit
-            if (cudaGetLastError() == cudaErrorMemoryAllocation) break;
+            if (cudaGetLastError() == cudaErrorMemoryAllocation) {
+                basalt::log::info("basalt mistral5", "prompt path: pass stream allocation failed at chunk %d of %d, fewer chunks a pass",
+                                  s, pass);
+                break;
+            }
             free_all();
             err = "cannot allocate the prompt pass";
             return false;
