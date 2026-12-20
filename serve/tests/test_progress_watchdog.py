@@ -373,6 +373,48 @@ class ControlReaderTest(unittest.TestCase):
         self.assertEqual(eng._ctl_result, ("done", None))
         self.assertEqual(lines.drains, 0, "the stale latch must not enter the drain branch")
 
+    def test_a_prompt_read_that_moves_is_shared_progress(self):
+        # A long prompt chunk read between rounds holds every running slot's windows (#3462): the read's own PP and PL
+        # past their high-water positions are what the waiting slots' deadlines see.
+        clock = FakeClock()
+        lines = FakeQueue(["PL 100 1000", "PP 200 1000 1 100.0"], tick=0.1, clock=clock)
+        eng = self._engine(lines)
+        with mock.patch("time.monotonic", clock):
+            gen = eng._control(threading.Event(), lambda t: None)
+            next(gen)
+            self.assertEqual(eng.batch_progress, clock.now)
+            clock.tick(0.15)
+            next(gen)
+            self.assertEqual(eng.batch_progress, clock.now)
+
+    def test_a_prompt_read_that_repeats_its_position_is_not_shared_progress(self):
+        clock = FakeClock()
+        lines = FakeQueue(["PP 100 1000 1 100.0", "PL 120 1000", "PP 100 1000 1 100.0", "PP 50 1000 1 100.0",
+                           "PL 120 1000", "PL 110 1000"], tick=0.05, clock=clock)
+        eng = self._engine(lines)
+        with mock.patch("time.monotonic", clock):
+            gen = eng._control(threading.Event(), lambda t: None)
+            next(gen)
+            next(gen)
+            moved = eng.batch_progress
+            for _ in range(4):
+                clock.tick(0.01)
+                next(gen)
+        self.assertEqual(eng.batch_progress, moved, "a repeated or lower position must not keep the slots alive")
+
+    def test_a_waiting_slot_outlives_a_read_longer_than_its_allowance(self):
+        # The slot's own deadline (silence 0.2 s here) would pass during a 2 s read; the read's progress carries it.
+        clock = FakeClock()
+        lines = FakeQueue([f"PL {i * 10} 1000" for i in range(1, 21)], tick=0.1, clock=clock)
+        eng = self._engine(lines)
+        slot = ProgressDeadline(eng.silence_s, now=clock)
+        with mock.patch("time.monotonic", clock):
+            for _ in eng._control(threading.Event(), lambda t: None):
+                self.assertFalse(slot.expired(clock.now, eng.batch_progress))
+                if lines.gets >= 20:
+                    break
+        self.assertGreaterEqual(clock.now - slot.progress_at, 9 * eng.silence_s)
+
     def test_an_engine_error_is_still_raised(self):
         clock = FakeClock()
         lines = FakeQueue(["ERR the prompt does not fit"], tick=0.1, clock=clock)
