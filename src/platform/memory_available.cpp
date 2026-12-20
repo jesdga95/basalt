@@ -14,13 +14,12 @@ uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
 
 #if defined(_WIN32)
 namespace {
-/// The two figures the sizing reads, from one query: available and total physical RAM in bytes. Both are 0 when the
-/// query fails, which the callers read as unknown rather than as none.
+/// Available memory after the commit cap and total physical RAM in bytes. A failed query returns two zeros.
 void memory_status(uint64_t& avail, uint64_t& total) {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) { avail = 0; total = 0; return; }
-    avail = (uint64_t) ms.ullAvailPhys;
+    avail = capped_commit_available((uint64_t) ms.ullAvailPhys, (uint64_t) ms.ullAvailPageFile);
     total = (uint64_t) ms.ullTotalPhys;
 }
 
@@ -483,6 +482,7 @@ std::atomic<uint64_t> g_guard_drops{0};
 RamGuardEpoch g_guard_epoch;
 std::mutex g_guard_mu;   // the reading behind the level
 uint64_t g_guard_avail = 0;
+uint64_t g_guard_sample_floor = 0;
 MemoryStalls g_guard_stalls;
 std::mutex g_judge_mu;   // one judgement at a time: the guard's thread, or an unpause
 RamLevel g_judged = RamLevel::Ok;   // the level the last judgement left (under g_judge_mu)
@@ -502,10 +502,11 @@ void guard_judge(uint64_t avail) {
     {
         std::lock_guard<std::mutex> lock(g_guard_mu);
         g_guard_avail = avail;
+        g_guard_sample_floor = floor;
         g_guard_stalls = stalls;
+        if (was == RamLevel::Ok && level != RamLevel::Ok) g_guard_drops.fetch_add(1);
+        g_guard_level = level;
     }
-    if (was == RamLevel::Ok && level != RamLevel::Ok) g_guard_drops.fetch_add(1);
-    g_guard_level = level;
     const unsigned long long mib = (unsigned long long) (avail >> 20);
     if (was == RamLevel::Ok && level != RamLevel::Ok)
         basalt::log::warn("basalt", "RAM low: %llu MiB free < %llu MiB guard", mib, (unsigned long long) (floor >> 20));
@@ -614,7 +615,9 @@ RamLevel ram_guard_level(uint64_t* avail, uint64_t* floor, MemoryStalls* stalls)
     if (avail || stalls) {
         std::lock_guard<std::mutex> lock(g_guard_mu);
         if (avail) *avail = g_guard_avail;
+        if (floor) *floor = g_guard_sample_floor;
         if (stalls) *stalls = g_guard_stalls;
+        return g_guard_level.load(std::memory_order_relaxed);
     }
     if (floor) *floor = g_guard_floor.load();
     return g_guard_level.load(std::memory_order_relaxed);

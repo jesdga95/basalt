@@ -34,6 +34,7 @@
 #include "basalt/program/engine_session.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/options.hpp"
+#include "basalt/spec/draft_policy.hpp"
 #include "quality_suite.hpp"
 #include "basalt_version.h"
 
@@ -123,12 +124,18 @@ constexpr long long kCommunityPrefillShort = 16384, kCommunityPrefillLong = 6553
 constexpr long long kPrefillBaseDecode = 32;
 
 struct WinStats {
+    static constexpr int kMaxT = basalt::spec::DraftPolicy::kMaxT;
     bool present = false;
     long long windows = 0;
     double mean_t = 0, tokens_per_window = 0;
-    std::array<double, 17> verify_ms{};   // median verify ms by window width T (0: none)
-    std::array<double, 17> share{};       // share of the windows by T
+    std::array<double, kMaxT + 1> verify_ms{};   // median verify ms by window width T (0: none)
+    std::array<double, kMaxT + 1> share{};       // share of the windows by T
     double mix = 0;                       // sum over T of share * median verify ms
+};
+
+struct GpuClock {
+    std::string bus;
+    int sm_mhz = -1, mem_mhz = -1;
 };
 
 struct Result {
@@ -137,6 +144,7 @@ struct Result {
     long long depth = 0;   // prefill: requested depth in tokens
     Done d;
     int sm_mhz = -1, mem_mhz = -1;
+    std::vector<GpuClock> gpu_clocks;
     WinStats win;
 };
 

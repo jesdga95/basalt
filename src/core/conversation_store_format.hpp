@@ -3,6 +3,7 @@
 
 #include "basalt/core/conversation_store.hpp"
 
+#include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 
 #include <array>
@@ -26,7 +27,12 @@ constexpr int kReaders = 8;                // reads in flight
 constexpr uint64_t kSpaceFloor = 4ull << 30;   // a write leaves this much of the volume free
 constexpr int64_t kBlockCells = 4096;      // K/V cells per block file
 constexpr int64_t kOrphanAge = 60;         // seconds: a younger unreferenced file may be another process's write
-constexpr int kTurnStates = 3;             // turn-end states a stored conversation keeps beside its root
+constexpr int64_t kRefreshEvery = 1;       // seconds between looks at what other processes stored (best())
+// The locks the processes on one directory share, in a folder of their own beside the conversations (a listing of the
+// directory's files never meets them).
+const char* const kShared = ".shared";
+const char* const kLockName = ".shared/lock";      // held by what removes or places files in the directory
+const char* const kWriterName = ".shared/writer";  // held by the process that writes a conversation
 constexpr int64_t kLiveSlack = 4096;       // a live end at most this far past the last checkpoint is stored as of it
 constexpr uint32_t kLive = 0xFFFFFFFFu;
 const char* const kExt = ".bcs";
@@ -263,6 +269,25 @@ inline uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cel
 
 using namespace conversation_store_format;
 
+// The directory's lock file for this process, taken once however deep the calls that hold it go (all of them under
+// mu_, which keeps the depth).  Not taken, it holds nothing: the store goes on as the only process in the directory.
+class ConversationStore::DirLock {
+public:
+    explicit DirLock(ConversationStore& st) : st_(st) {
+        if (st_.dir_lock_depth_++ == 0 &&
+            !basalt::platform::lock_file(st_.dir_ + "/" + kLockName, st_.dir_lock_))
+            basalt::log::warn("basalt serve", "conversation cache: cannot lock %s/%s", st_.dir_.c_str(), kLockName);
+    }
+    ~DirLock() {
+        if (--st_.dir_lock_depth_ == 0) basalt::platform::unlock_file(st_.dir_lock_);
+    }
+    DirLock(const DirLock&) = delete;
+    DirLock& operator=(const DirLock&) = delete;
+
+private:
+    ConversationStore& st_;
+};
+
 struct ConversationStore::Job {
     SavedConversation image;                  ///< what put() queued (empty for a write())
     std::string name;
@@ -275,6 +300,7 @@ struct ConversationStore::Entry {
     uint64_t id = 0;                          ///< monotonic entry identity (stable across vector erasures)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
+    int64_t mtime = 0;                        ///< last written or read, by any process (the file's write time)
     bool mine = true;                         ///< written under this identity (others count for the budget only)
     bool cvec = true;
     std::vector<int32_t> ids;                 ///< live tokens

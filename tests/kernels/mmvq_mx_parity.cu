@@ -10,6 +10,7 @@
 //
 //     build/mmvq_mx_parity [--bench]    --bench: decode GB/s (one and eight columns) and prompt TFLOPS at the model's shapes
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -163,13 +164,14 @@ double cold_us(F&& call, cudaStream_t s, int reps = 15) {
     return t[t.size() / 2];
 }
 
-void native_case(const Matrix& m, int max_cols, bool bench) {
+void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0) {
     const int n_in = m.cols, n_out = m.rows;
     if (bench) max_cols = std::max(max_cols, 8);
     std::mt19937 rng(7 + n_in);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float> x((size_t) max_cols * n_in);
-    for (float& f : x) f = nd(rng);
+    // The frozen case uses exact binary fractions independent of the standard library's normal distribution.
+    for (float& f : x) f = frozen ? (int(rng() % 2049) - 1024) * (1.0f / 512) : nd(rng);
     uint8_t* d_w = dev(m.bytes);
     float* d_x = dev(x);
     const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
@@ -215,8 +217,35 @@ void native_case(const Matrix& m, int max_cols, bool bench) {
     std::snprintf(what, sizeof what, "%s [%d x %d] vs exact, %d cols (abs %.2e, rel %.2e)", tn, n_out, n_in,
                   max_cols, worst_abs, worst);
     check(worst < std::ldexp(1.0, -20), what);
+    if (frozen) {
+        uint64_t hash = 14695981039346656037ULL;
+        for (const auto& col : single) {
+            for (float f : col) {
+                uint32_t word;
+                std::memcpy(&word, &f, sizeof word);
+                hash = (hash ^ word) * 1099511628211ULL;
+            }
+        }
+        std::snprintf(what, sizeof what, "%s [%d x %d]: frozen single-column output", tn, n_out, n_in);
+        check(hash == frozen, what);
+        // A dependent product may prefetch weights but must wait for fresh activations.
+        for (int cols : {1, 4}) {
+            if (cols > max_cols) continue;
+            ck(cudaMemsetAsync(d_q, 0, qrow * cols, s), "clear input");
+            const basalt::kernels::PdlScope scope(true, true);
+            native_quantize_q8_1(d_x, d_q, n_in, cols, s);
+            native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, cols, s);
+            ck(cudaStreamSynchronize(s), "dependent product");
+            const auto y = host(d_y, (size_t) n_out * cols);
+            bool equal = true;
+            for (int c = 0; c < cols; ++c)
+                equal &= std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), sizeof(float) * n_out) == 0;
+            std::snprintf(what, sizeof what, "%s [%d x %d]: producer and %d-column product", tn, n_out, n_in, cols);
+            check(equal, what);
+        }
+    }
     bool same = true;
-    for (int T : {2, 3, 6, 8, 9, 16, 17, 31, 33, 40}) {
+    for (int T : {2, 3, 4, 6, 8, 9, 16, 17, 31, 33, 40}) {
         if (T > max_cols) continue;
         native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, T, s);
         const std::vector<float> y = host(d_y, (size_t) n_out * T);
@@ -676,6 +705,80 @@ void capture_case() {
     cudaFree(d_p1);
 }
 
+void edge_scale_case() {
+    // Exercise UE8M0 edge exponents (0x00 subnormal 2^-127, 0xFF NaN -> 0, 0x7F -> 1) and full int8 range [-128, 127].
+    const int n_in = 4096, n_out = 64, T = 6;
+    Matrix m{46, n_out, n_in, {}, {}};
+    const size_t rb = (size_t) n_in / 128 * 132;
+    m.bytes.resize(rb * n_out);
+    m.v.resize((size_t) n_out * n_in);
+    const uint8_t edge_sc[4] = {0x00u, 0xFFu, 0x7Fu, 0x7Bu};
+    std::mt19937 rng(314);
+    for (int r = 0; r < n_out; ++r) {
+        for (int b = 0; b < n_in / 128; ++b) {
+            uint8_t* blk = m.bytes.data() + (size_t) r * rb + (size_t) b * 132;
+            for (int s = 0; s < 4; ++s) blk[s] = edge_sc[(r + b + s) & 3];
+            for (int k = 0; k < 128; ++k) {
+                uint8_t c = (uint8_t) ((r * 13 + b * 7 + k) & 0xFFu);
+                if ((c & 0x7F) == 0x7F) c = 0x38;
+                blk[4 + k] = c;
+                m.v[(size_t) r * n_in + 128 * b + k] = e4m3(c) * ue8m0(blk[k / 32]);
+            }
+        }
+    }
+    // Sweep synthetic Q8_1 blocks directly so every int8 value [-128, 127] appears.
+    const size_t qrow = basalt::kernels::native_q8_1_bytes(n_in, 1);
+    std::vector<uint8_t> q(qrow * T, 0);
+    std::vector<double> xv((size_t) T * n_in);
+    const uint16_t d_one = 0x3C00u;   // fp16 1.0
+    for (int c = 0; c < T; ++c) {
+        for (int b = 0; b < n_in / 32; ++b) {
+            uint8_t* blk = q.data() + c * qrow + (size_t) b * 36;
+            std::memcpy(blk, &d_one, 2);
+            for (int k = 0; k < 32; ++k) {
+                const int8_t iv = (int8_t) ((c * 53 + b * 32 + k) - 128);
+                blk[4 + k] = (uint8_t) iv;
+                xv[(size_t) c * n_in + 32 * b + k] = (double) iv;
+            }
+        }
+    }
+    uint8_t* d_w = dev(m.bytes);
+    uint8_t* d_q = dev(q);
+    float *d_y = nullptr, *d_y1 = nullptr;
+    ck(cudaMalloc(&d_y, sizeof(float) * (size_t) n_out * T), "malloc edge y");
+    ck(cudaMalloc(&d_y1, sizeof(float) * (size_t) n_out), "malloc edge y1");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "edge stream");
+    native_mmvq(46, d_w, d_q, d_y, n_in, n_out, T, s);
+    const std::vector<float> y = host(d_y, (size_t) n_out * T);
+    double worst = 0.0;
+    bool same = true;
+    for (int c = 0; c < T; ++c) {
+        native_mmvq(46, d_w, d_q + c * qrow, d_y1, n_in, n_out, 1, s);
+        const std::vector<float> y1 = host(d_y1, n_out);
+        if (std::memcmp(y.data() + (size_t) c * n_out, y1.data(), 4 * (size_t) n_out) != 0) same = false;
+        for (int r = 0; r < n_out; ++r) {
+            double sum = 0.0, mag = 0.0;
+            for (int k = 0; k < n_in; ++k) {
+                const double p = m.v[(size_t) r * n_in + k] * xv[(size_t) c * n_in + k];
+                sum += p;
+                mag += std::fabs(p);
+            }
+            const float got = y[(size_t) c * n_out + r];
+            const double err = std::isfinite(got) ? std::fabs((double) got - sum) / std::max(mag, 1e-30) : 1e9;
+            worst = std::max(worst, err);
+        }
+    }
+    char what[160];
+    std::snprintf(what, sizeof what, "MXFP8 UE8M0 edge scales (0x00/0xFF) + full int8 range (rel %.2e)", worst);
+    check(same && worst < std::ldexp(1.0, -20), what);
+    cudaFree(d_w);
+    cudaFree(d_q);
+    cudaFree(d_y);
+    cudaFree(d_y1);
+    cudaStreamDestroy(s);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -687,22 +790,40 @@ int main(int argc, char** argv) {
     }
     std::printf("native_mmvq MXFP8 / BF16 (tensor cores, Q8_1 activations)\n");
     capture_case();
-    // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], q_b [32768 x 1280], o_b [5120 x 8192]
+    // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], sh_down [5120 x 2304], q_b [32768 x 1280],
+    // o_b [5120 x 8192], and multi-wave long-K [6144 x 5120] covering 8/16/32-warp and 8/16-row dispatches.
+    edge_scale_case();
+    // Mistral 5 Nano's shared up projection. Nine columns also exercise the general two-tile loop.
+    native_case(make_matrix(46, 4096, 3072, 16), 9, false, 0xbd55a2ab3fcffc45ULL);
+    // The mixer output and the two down projections. K=4096 switches row tiles after four columns.
+    native_case(make_matrix(46, 3072, 1536, 15), 9, false, 0x88ee3991b5bb9a72ULL);
+    native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
+    native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
+    native_case(make_matrix(46, 5120, 2304, 11), 17, bench);     // 16-warp single-wave path with non-multiple-of-16 nb tail
+    native_case(make_matrix(46, 6144, 5120, 12), 17, false);     // 16-warp multi-wave long-K path (nb >= 160)
     native_case(make_matrix(46, 4096, 1280, 3), 17, bench);
-    native_case(make_matrix(46, 256, 4224, 8), 17, false);       // 32-warp path with non-multiple-of-32 block tail
+    native_case(make_matrix(46, 256, 4224, 8), 17, false);       // 32-warp / 8-row path with non-multiple-of-32 block tail
     native_case(make_matrix(30, 1024, 5120, 4), 33, bench);
     native_case(make_matrix(30, 128, 160, 9), 17, false);        // short-K BF16 (nb < 128)
     native_case(make_matrix(30, 256, 4192, 10), 17, false);      // 32-warp BF16 with non-multiple-of-32 block tail
-    pair_case(2304, 5120, 40, bench);                             // shared-expert gate + up (32-warp CT<=2, 8-warp CT=4)
+    pair_case(2304, 5120, 40, bench);                             // shared-expert gate + up (16-warp CT<=2, 8-warp CT=4)
     pair_case(512, 256, 33, false);                               // 8-warp pair path across CT=1,2,4
     grouped_case(3, 64, 256, 40, false);
     grouped_case(8, 1024, 4096, 33, bench);
     if (bench) {
         native_case(make_matrix(46, 32768, 1280, 5), 1, true);
         native_case(make_matrix(46, 5120, 8192, 6), 1, true);
+        native_case(make_matrix(46, 25600, 6144, 13), 1, true);  // multi-wave long-K (engram_kv shape)
         native_case(make_matrix(30, 129280, 5120, 7), 1, true);   // the output head
+        // Mistral 5 Nano's decode projections: gdp_in, gdp_out, shared up, shared down, sdsa qkv, dense up
+        native_case(make_matrix(46, 18432, 3072, 14), 1, true);
+        native_case(make_matrix(46, 3072, 1536, 15), 1, true);
+        native_case(make_matrix(46, 4096, 3072, 16), 1, true);
+        native_case(make_matrix(46, 3072, 4096, 17), 1, true);
+        native_case(make_matrix(46, 4608, 3072, 18), 1, true);
+        native_case(make_matrix(46, 12288, 3072, 19), 1, true);
     }
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
     mmq_case(1280, 5120, 300, false);

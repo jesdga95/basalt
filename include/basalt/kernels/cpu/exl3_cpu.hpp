@@ -151,6 +151,14 @@ void stq_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, 
 /// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); the same contract as exl3_down_rows.
 void stq_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
                    float* const* out, int r0, int r1);
+/// Double-precision dense PAIR1 reference for arbitrary n_in, n_out (multiples of 128, no kExl3MaxN cap):
+/// y[t * ld_y + r] = (H_128 (inner^T (H_128 (suh * x[t]))))_r * svh[r].
+void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16, int n_in,
+                       int n_out, const float* x, int ld_x, int nt, float* y, int ld_y);
+/// Dense PAIR1 product on CPU ISA `isa` for arbitrary n_in, n_out (multiples of 128, no kExl3MaxN cap): chunks n_in
+/// in slices of at most kExl3MaxN so matrices wider than kExl3MaxN (such as K = 19968) match the SIMD path.
+void stq_dense_rows_cpu(Exl3Isa isa, int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16,
+                        int n_in, int n_out, const float* x, int ld_x, int nt, float* y, int ld_y);
 
 /// Gate, up and SwiGLU of one expert blob: ff[t][r] = silu(g) * u over the 128-row blocks that start in [r0, r1);
 /// x[t] is the token's n_embd floats.
@@ -181,6 +189,8 @@ void prep_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void prep_stq_avx2(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
 void finish_avx2(float* v, const uint8_t* svh_f16, int r0, int r1);
 void prep_stq_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void prep_exl3_neon(const float* x, const uint8_t* suh_f16, int n, Exl3Act& a);
+void rows_neon(int k2, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);
 void finish_neon(float* v, const uint8_t* svh_f16, int r0, int r1);
 // the PAIR1 rows (stq_rows), n the halfword count; the same floats as the scalar kernel
 void stq_rows_avx2(int n, const uint8_t* w, int n_in, const Exl3Act* const* a, int nt, float* const* out, int r0, int r1);

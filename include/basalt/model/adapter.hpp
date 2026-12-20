@@ -107,6 +107,7 @@ struct LoadRequest {
     kernels::cpu::PoolAffinity pool_affinity = kernels::cpu::PoolAffinity::All;
     bool pool_affinity_given = false;
     int peer_reserve_mib = 600;       ///< default reserve per peer
+    bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default
     std::vector<int> peer_reserves_mib; ///< reserves in peer order
     bool prompt_skip = true;          ///< a prompt's far rows may stop at the layer a model says is the last they matter to
     int vram_reserve_mib = 0;         ///< VRAM the main card leaves free beyond what the model needs (0: none)
@@ -160,16 +161,20 @@ struct PrefillImageSpan {
     ImageGrid grid{};
 };
 
-struct PrefillRequest {
+/// Counts are relative to the current text or image span. Callbacks live only for that call.
+struct PrefillCallbacks {
+    std::function<void(int)> progress;   ///< called at the end of each chunk
+    std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
+    std::function<bool()> stop;          ///< true ends the read at a chunk's end
+};
+
+struct PrefillRequest : PrefillCallbacks {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;
     /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
     /// may leave rows further back short of its last layers.
     int64_t rows_after = -1;
-    std::function<void(int)> progress;   ///< optional: called with the tokens of this request read so far
-    std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
-    std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
@@ -198,6 +203,9 @@ public:
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.
     virtual int prefill_alone_rows() const { return prefill_window_rows(); }
+    /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
+    /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
+    virtual int prefill_alone_min_rows() const { return 0; }
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
@@ -235,9 +243,12 @@ public:
     /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
     /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
-    /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
-    /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
-    virtual bool full_draft_windows() const { return false; }
+    /// A model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within
+    /// round_rows(): no round without drafts, no per-slot or per-round draft share below what round_rows() holds.
+    virtual bool full_draft_windows(int slots) const {
+        (void) slots;
+        return false;
+    }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -325,6 +336,10 @@ public:
     virtual int prompt_fold_window() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
+    /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
+    /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
+    /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
+    virtual int64_t checkpoint_lag_rows() const { return 0; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
@@ -411,6 +426,9 @@ public:
     /// Check source eligibility without changing either session or issuing device work.
     virtual bool can_copy_cells_from(const ModelSession&, int64_t) const { return copies_cells(); }
     virtual Result copy_cells_from(ModelSession& from, int64_t positions) { (void) from; (void) positions; return {Status::NotImplemented, "this model copies no cells"}; }
+    /// Copy an idle conversation's committed end, including its running state. Never used for a decoding source.
+    virtual int64_t idle_copy_limit() const { return 0; }   ///< largest suffix the normal read takes through decode windows
+    virtual Result copy_idle_end(ModelSession&, int64_t) { return {Status::NotImplemented, "this model copies only checkpoints"}; }
     /// Whether the session gives its cells where they are (cells_source) and takes them from a disk read that left them
     /// in its files (restore_cells_read): a conversation RAM does not admit whole then goes to and from the disk tier a
     /// buffer at a time.
@@ -503,6 +521,17 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
+    /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
+    /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in
+    /// seconds, as the model's prompt writes it) describe what was given.
+    virtual Result encode_video(const std::string& path, double fps, int max_frames,
+                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                ImageGrid& grid, std::vector<double>& times) {
+        (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+        return {Status::NotImplemented, "this model reads no video"};
+    }
+    virtual bool reads_video() const { return false; }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
@@ -511,7 +540,8 @@ public:
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
     /// encode_image gave it.
-    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {
+    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid,
+                                      const PrefillCallbacks& = {}) {
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }

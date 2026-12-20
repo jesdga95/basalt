@@ -71,6 +71,19 @@ int run_prompt_parts_test() {
               "the slot takes the checkpoint when it reaches it, mid-read or at the last token, and never without one");
     }
     {
+        using basalt::program::serve::lag_turn_checkpoint;
+        check(lag_turn_checkpoint(2060, 2060, 2061, 1),
+              "a one-row turn tail is read with the part before it when the checkpoint lags a row");
+        check(!lag_turn_checkpoint(2060, 2060, 2062, 1), "a tail longer than the lag stays its own part");
+        check(lag_turn_checkpoint(100, 100, 140, 40) && !lag_turn_checkpoint(100, 100, 141, 40),
+              "a turn tail fits the lag at the limit and not past it");
+        check(!lag_turn_checkpoint(100, 100, 100, 2048) && !lag_turn_checkpoint(100, 101, 101, 2048),
+              "a turn at the last token and an earlier stop keep their part");
+        check(!lag_turn_checkpoint(0, 0, 10, 2048) && !lag_turn_checkpoint(-1, -1, 10, 2048),
+              "the prompt's start or no turn checkpoint is no turn tail");
+        check(!lag_turn_checkpoint(100, 100, 101, 0), "a model without a checkpoint lag reads the tail as its own part");
+    }
+    {
         using Groups = std::vector<std::vector<size_t>>;
         struct Slot { int64_t p, pend_check; std::vector<int> pend; };
         std::vector<Slot> slots(8, Slot{8, 24, std::vector<int>(20)});
@@ -240,6 +253,10 @@ int run_prompt_parts_test() {
         std::vector<int32_t> ids(65, 1);
         std::fill(ids.begin() + 30, ids.begin() + 40, 8);
         check(media_end_boundary(imgs, ids, 8, -1) == 40, "after-media anchor is the exact final pad edge");
+        std::vector<int32_t> adj(65, 1);
+        std::fill(adj.begin() + 10, adj.begin() + 25, 8);
+        check(media_end_boundary(std::vector<Image>{{10}, {16}}, adj, 8, -1) == 25,
+              "adjacent images place the after-media anchor at the end of the final image");
         check(media_end_boundary(imgs, ids, 7, -1) == -1, "a missing pad run creates no after-media anchor");
         check(media_end_boundary(imgs, ids, 7, 8) == 40, "video pads use the same media edge");
         check(media_end_boundary(std::vector<Image>{}, ids, 8, -1) == -1, "text has no media edge");
@@ -424,6 +441,33 @@ int run_prompt_parts_test() {
               "a turn token that opens the user's turn only: before a session model's last token");
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
+    }
+    {
+        using basalt::program::serve::idle_tail;
+        struct Slot {
+            bool cached = true, active = false, partial = false, swapped = false, stop = false;
+            int64_t p = 5;
+            int32_t x = 6;
+            std::vector<int32_t> ids{1, 2, 3, 4, 5}, imgs, pend;
+        } sl;
+        std::vector<int32_t> ids{1, 2, 3, 4, 5, 6, 7};
+        bool held = true;
+        auto eligible = [&](int, const auto& prefix, const auto&) { return held && std::equal(prefix.begin(), prefix.end(), ids.begin()); };
+        const auto good = [&] { return idle_tail(sl, 0, 2, ids, 4, eligible); };
+        check(good(), "an idle reply can extend its checkpoint through the short-read limit");
+        check(!idle_tail(sl, 0, 2, ids, 3, eligible), "one row past the short-read limit keeps the original checkpoint");
+        for (bool* blocked : {&sl.active, &sl.partial, &sl.swapped, &sl.stop}) {
+            *blocked = true;
+            check(!good(), "a busy, partial, swapped or stopped slot never lends its end");
+            *blocked = false;
+        }
+        sl.x = 7; check(!good(), "a different next pick cannot borrow the shifted draft state"); sl.x = 6;
+        held = false; check(!good(), "a lost draft window cannot be borrowed"); held = true;
+        sl.ids.back() = 8; check(!good(), "an earlier divergence keeps the checkpoint"); sl.ids.back() = 5;
+        sl.imgs.push_back(1); check(!good(), "media stays on checkpoint restore"); sl.imgs.clear();
+        sl.pend.push_back(1); check(!good(), "deferred reads stay on checkpoint restore"); sl.pend.clear();
+        check(!idle_tail(sl, 0, 5, ids, 4, eligible), "a tie keeps the selected checkpoint");
+        ids.resize(5); check(!good(), "the prompt needs a token beyond the committed prefix");
     }
     {
         // another slot's start of a prompt: a decoding slot's turn checkpoint, the cells below it unchanged

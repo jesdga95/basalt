@@ -18,6 +18,13 @@ inline bool fold_turn_prefix(int64_t at, int64_t to, int64_t turn, int64_t limit
     return slots > 1 && another_request && at == 0 && to == turn && to > 0 && to <= limit;
 }
 
+/// Whether a part that would stop at `turn` reads on to the prompt's last token `last` with the checkpoint saved at `turn`
+/// afterwards: the model's running state stays valid at `turn` up to `lag` rows past it, so the rows after it need no part
+/// of their own (a short one runs the prompt path on its own).
+inline bool lag_turn_checkpoint(int64_t to, int64_t turn, int64_t last, int64_t lag) {
+    return to == turn && turn > 0 && turn < last && last - turn <= lag;
+}
+
 /// Forced rows stop exactly at the turn checkpoint, then go on up to the last prompt token.
 inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, int width) {
     if (checkpoint > pos) pending = std::min(pending, checkpoint - pos);
@@ -212,6 +219,18 @@ auto slot_start(const std::vector<Slot>& slots, int own, bool cvec, int64_t floo
                 best = {b, (int64_t) c.ids.size(), &c, &sl.checks};
     }
     return best;
+}
+
+/// Extend a selected checkpoint only through a finished text reply. Keep the normal path when the original suffix
+/// might use a batched prompt kernel instead of decode windows: the two computations round differently.
+/// The draft layer pairs the last committed position with the following pick, which must match too.
+template <class Slot, class Eligible>
+bool idle_tail(const Slot& sl, int b, int64_t checkpoint, const std::vector<int32_t>& ids, int64_t limit, Eligible eligible) {
+    const int64_t end = (int64_t) sl.ids.size();
+    return checkpoint > 0 && limit > 0 && (int64_t) ids.size() - 1 - checkpoint <= limit &&
+           sl.cached && !sl.active && !sl.partial && !sl.swapped && !sl.stop && sl.imgs.empty() && sl.pend.empty() &&
+           sl.p == end && end > checkpoint && sl.ids.size() < ids.size() && ids[sl.ids.size()] == sl.x &&
+           eligible(b, sl.ids, sl.imgs);
 }
 
 /// The longest checkpoint of a chain past `floor` tokens that begins the prompt (`starts(ids, imgs)`), the first of

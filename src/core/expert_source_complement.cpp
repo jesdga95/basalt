@@ -95,7 +95,6 @@ bool FileExpertSource::plan_cache_complement(
     std::vector<std::pair<int32_t, int32_t>> primary_gpu_pairs;
     std::vector<int32_t> pair_slot;
     std::vector<uint64_t> slot_bytes((size_t) std::max<int64_t>(n_slots, 0), 0);
-    std::vector<uint8_t> on_gpu((size_t) n_layers_ * (size_t) n_expert_, 0);   // held by the cache (counted when filled)
     primary_gpu_pairs.reserve((size_t) cache.resident());
     pair_slot.reserve((size_t) cache.resident());
     for (int64_t layer = 0; layer < n_layers_; ++layer) {
@@ -103,7 +102,6 @@ bool FileExpertSource::plan_cache_complement(
             const int32_t slot = cache.slot_of(layer, expert);
             if (slot == kNotResident) continue;
             primary_gpu_pairs.emplace_back((int32_t) layer, (int32_t) expert);
-            on_gpu[(size_t) layer * (size_t) n_expert_ + (size_t) expert] = 1;
             pair_slot.push_back(slot);
             if (slot >= 0 && slot < n_slots) slot_bytes[(size_t) slot] = size_at(layer, expert);
         }
@@ -401,7 +399,7 @@ bool FileExpertSource::plan_cache_complement(
             if (!huge)
                 basalt::log::info("basalt", "FileExpertSource: the complement reaches into the CMA pageblocks: base "
                                             "pages, so its pin moves no huge page");
-            if (allocation.allocate(bytes, true, huge)) arena = allocation.data();
+            if (allocation.allocate(bytes, true, huge, complement_all_devices_)) arena = allocation.data();
             if (arena != nullptr) {
                 register_arena = true;
             } else {
@@ -441,8 +439,8 @@ bool FileExpertSource::plan_cache_complement(
     }
     // Experts are read straight into the arena with unbuffered reads, so the file cache neither copies them nor
     // evicts anything; ranges that are not block-aligned, or a file system without unbuffered reads, take the mapped copy.
-    // The GPU cache's experts kept here for the prompt path's loan are counted by its fill; experts left on the file are
-    // not placed at all.
+    // Every placed expert counts its bytes — the copy lands beside the card's own copy of the same range; experts left
+    // on the file are not placed at all.
     const int load_file = fd_ >= 0 ? load_plan.file_fd(fd_) : load_plan.file(path_);   // the path when the descriptor did not open
     uint64_t read_bytes = 0;
     for (int64_t layer = 0; layer < n_layers_; ++layer)
@@ -454,7 +452,7 @@ bool FileExpertSource::plan_cache_complement(
             it.off = file_off_ + blob_off_at(layer, expert);
             it.bytes = blob_bytes_at(layer, expert);
             it.host = (uint8_t*) host + offsets[index];
-            it.count = on_gpu[index] ? 0 : it.bytes;
+            it.count = it.bytes;
             read_bytes += it.bytes;
             load_plan.add(it);
         }
@@ -614,11 +612,16 @@ void FileExpertSource::repin_join() {
 // Each range registered by itself: the whole arena (as loaded), or the ranges of an earlier WAKE.
 void FileExpertSource::unregister_complement() {
     if (complement_allocation_.allocation_pinned()) return;
-    if (unpinned_ || complement_arena_ == nullptr) return;
+    if (complement_arena_ == nullptr) return;
     if (pin_units_.size() >= 2 && pin_state_) {
         for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
-            if (pin_state_[i].load() == 1) (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[i]);
-    } else if (!complement_slice_at_.empty()) {
+            if (pin_state_[i].load(std::memory_order_acquire) == 1)
+                (void) cudaHostUnregister((uint8_t*) complement_arena_ + pin_units_[i]);
+        (void) cudaGetLastError();
+        return;
+    }
+    if (unpinned_) return;
+    if (!complement_slice_at_.empty()) {
         for (uint64_t off : complement_slice_at_) (void) cudaHostUnregister((uint8_t*) complement_arena_ + off);
     } else {
         (void) cudaHostUnregister(complement_arena_);
@@ -631,7 +634,13 @@ bool FileExpertSource::unpin_complement(std::string& err) {
         err = "host VMM keeps the expert RAM pinned";
         return false;
     }
-    if (unpinned_) return true;
+    if (unpinned_) {
+        repin_join();
+        unregister_complement();
+        pin_units_.clear();
+        pin_state_.reset();
+        return true;
+    }
     if (!complement_ready_ || complement_arena_ == nullptr || !complement_partial_ ||
         complement_pin_limit_ != complement_bytes_ || complement_device_ == nullptr ||
         complement_device_ != complement_host_) {
@@ -652,15 +661,24 @@ bool FileExpertSource::unpin_complement(std::string& err) {
 }
 
 void FileExpertSource::repin_start(int threads) {
-    if (!unpinned_ || !pin_threads_.empty()) return;
+    if (!unpinned_ || !pin_threads_.empty() || complement_arena_ == nullptr || complement_bytes_ == 0) return;
+    // A failed wake may still have had outstanding peer copies. A later retry runs after those copies are done.
+    if (pin_state_) {
+        unregister_complement();
+        pin_state_.reset();
+        pin_units_.clear();
+    }
     if (pin_units_.empty()) {
         // the ranges end where a blob starts on a page boundary, about 1 GiB apart (a blob never spans two ranges,
         // so every copy from one stays a copy from registered memory); the last one ends where the load registered
-        constexpr uint64_t kPage = 4096, kUnit = 1ull << 30, kHuge = 2ull << 20;
-        const uint64_t end = (complement_bytes_ + kHuge - 1) / kHuge * kHuge;
+        const uint64_t page = std::max<uint64_t>(1, platform::system_page_size());
+        constexpr uint64_t kUnit = 1ull << 30, kHuge = 2ull << 20;
+        const uint64_t end_align = std::max<uint64_t>(kHuge, page);
+        if (complement_bytes_ > std::numeric_limits<uint64_t>::max() - (end_align - 1)) return;
+        const uint64_t end = (complement_bytes_ + end_align - 1) / end_align * end_align;
         std::vector<uint64_t> starts;
         for (uint64_t off : complement_offsets_)
-            if (off != kNoComplement && off < complement_bytes_ && off % kPage == 0) starts.push_back(off);
+            if (off != kNoComplement && off < complement_bytes_ && off % page == 0) starts.push_back(off);
         std::sort(starts.begin(), starts.end());
         pin_units_.push_back(0);
         for (uint64_t s : starts)
@@ -686,10 +704,11 @@ void FileExpertSource::repin_start(int threads) {
 }
 
 bool FileExpertSource::repin_wait(const void* p, uint64_t n) const {
-    if (!unpinned_ || !pin_state_ || pin_units_.size() < 2) return true;
+    if (!unpinned_) return true;
     const uint8_t* base = (const uint8_t*) complement_arena_;
     const uint8_t* q = (const uint8_t*) p;
-    if (q < base || q >= base + pin_units_.back()) return true;   // not in the copy (a RAM home)
+    if (q < base || q >= base + complement_bytes_) return true;   // not in the copy (a RAM home)
+    if (!pin_state_ || pin_units_.size() < 2) return false;
     const uint64_t lo = (uint64_t) (q - base), hi = std::min<uint64_t>(lo + n, pin_units_.back());
     size_t i = (size_t) (std::upper_bound(pin_units_.begin(), pin_units_.end(), lo) - pin_units_.begin()) - 1;
     for (; i + 1 < pin_units_.size() && pin_units_[i] < hi; ++i) {
@@ -703,9 +722,10 @@ bool FileExpertSource::repin_wait(const void* p, uint64_t n) const {
 bool FileExpertSource::repin_finish(std::string& err) {
     if (!unpinned_) return true;
     repin_join();
-    if (!pin_state_) { err = "the RAM copy was not registered again"; return false; }
+    if (!pin_state_ || pin_units_.size() < 2) { err = "the RAM copy was not registered again"; return false; }
     for (size_t i = 0; i + 1 < pin_units_.size(); ++i)
-        if (pin_state_[i].load() != 1) {
+        if (pin_state_[i].load(std::memory_order_acquire) != 1) {
+            // Other cards may still be copying registered ranges. Retain them for unpin, close or a later retry.
             err = "the driver refused to register the RAM copy again";
             return false;
         }

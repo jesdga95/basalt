@@ -28,22 +28,26 @@ EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published:
 
 ### Community STQ packs
 
-STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw directly from BF16 while keeping the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) ([precision](../precision/qwen4-35b-a3b.md#stq-packs)):
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) directly from BF16 — reaching quality comparable to or better than `NVFP4` at 4.00 bpw while keeping the 6–16 GB tiers close in fidelity at a smaller VRAM footprint — and retain the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) (`v3` 5-tier lineup, [precision](../precision/qwen4-35b-a3b.md#stq-packs)):
 
 | Pack | Routed experts avg bpw | Experts VRAM | File size | Target GPU tier |
 |---|---:|---:|---:|---|
-| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.39 GiB | 26.56 GiB | 16 GB |
+| `Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt` | 4.00 | 15.15 GiB | 30.30 GiB | 16–24 GB+ |
+| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.40 GiB | 26.55 GiB | 16 GB (100% VRAM) |
 | `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.75 | 10.46 GiB | 25.62 GiB | 12 GB |
 | `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.50 | 9.52 GiB | 24.68 GiB | 8 GB |
+| `Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt` | 2.00 | 7.65 GiB | 22.80 GiB | 6–8 GB |
 
-Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
+Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), the `10.73 GiB` n-gram table stays on NVMe (`0 GiB` extra RAM/VRAM); `--ple-io ram` locks it in host RAM.
 
-EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start):
+EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start; see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples):
 
 ```sh
-bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv nvfp4 --max-context 262144 --ple-io direct --vision dynamic
-bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv nvfp4 --max-context 131072 --ple-io direct --vision dynamic
-bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv nvfp4 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv int8 --max-context 131072 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
 ```
 
 ## Architecture
@@ -64,9 +68,17 @@ With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 
 The prompt is tokenized segment by segment, as the model's tokenizer reads the encoder's output: message text is data
 (a control tag in it stays text) and no token spans two segments. Replies are read by token id, as the model's own
 parser reads them: only the control tokens `</think>`, `<tool_call>` and `</tool_call>` end the thinking or open and
-close a call, so the same characters written as ordinary text (prose about tool calling) stay text. Generation stops on
-both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `generation_config.json` (temperature
+close a call, so the same characters written as ordinary text (prose about tool calling) stay text. When the request
+offers no tools (including `tool_choice: "none"`), even a call written with control tokens stays in the reasoning or
+answer as text. With tools enabled, a call written inside the thinking runs when the thinking ends on it.
+If the thinking continues after the call, the call stays in the reasoning as text.
+Generation stops on both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are
+the checkpoint's `generation_config.json` (temperature
 1.0, top-p 0.95, top-k 20); request fields win.
+
+With `reasoning_effort: "none"`, the prompt closes the thinking block. Any explanation the model writes
+afterward appears in `content`. The parser cannot tell an explanation from a quotation by its wording.
+For a separate reasoning channel, try `"low"` and validate the answer before parsing it.
 
 ## Images and video
 
@@ -87,7 +99,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
-| `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
+| `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, the server's `tensor` (two cards, every layer split between them) and `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
 
 ```sh
@@ -113,6 +125,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   with a layer split as on one card (on a split it sits on the main card and reads the tapped layers over mapped host memory). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
+- **Tensor mode:** `gpu-mode tensor` splits every layer and every expert between two cards
+  ([GPUs](../configuration/gpus.md#tensor-mode)).
 
 On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
 13,389 tok/s when the worker logged `do not fit CUDA1's slots; read on CUDA0`. With more expert slots on the peer,
@@ -135,8 +149,20 @@ On by default (`--spec` default 8; `--spec 0` turns it off): with the pack's DFl
 one (below), else with its MTP drafter. Greedy output is bitwise the same
 with drafting on or off. The converter gives the drafter a draft vocabulary (`data/draft-vocab/qwen4-mtp.txt`, the
 `mtp/draft_vocab` section): its draft steps score those tokens' head rows, plus the conversation's own tokens that the list
-lacks, instead of the whole 248,320-row head, from a copy of those rows. A pack converted without it drafts over the whole
-head and is slower, as does a pack whose head is int8 rows (`head_i8`, the published pack): that head has no second copy.
+lacks, instead of the whole 248,320-row head: an int8 head (`head_i8`, the published pack) or a Q6_K one is read in place
+through the list, other heads from a copy of those rows. A pack converted without it drafts over the whole head and is
+slower.
+`--draft-vocab FILE` replaces the pack's list at load, without converting again. FILE holds int32 token ids in the
+converter's `--draft-vocab` form: a base tier in strictly ascending order, then optionally an added tier in strictly
+ascending order, no id twice, and at least 1,024 vocabulary tokens left out. It is read and checked once at start (a
+malformed file is refused even with drafting off). The MTP scores the base tier and its 512 context rows, and the added
+tier too for 32 rounds after a window holds one of its tokens; the block drafters (DFlash 2, DMTP) score the base tier
+and their 1,024 context rows. A drafter whose head scores the whole vocabulary (a block drafter without the int8 head,
+the MTP's whole-head diagnostic modes) refuses the flag. Each draft step reads one head row per listed token, so a
+shorter base tier makes the steps cheaper; tokens it lacks are proposed only from the context rows. Greedy output is
+the same with any list. Exactly sampled output keeps the model's distribution, but a seeded reply can differ, since the
+drafts decide which draws are made. Under `--relaxed-drafting` the list changes which drafts can be kept, so no
+equivalence holds.
 
 `--mtp-window` limits MTP attention to the last N cells (default 32768, or 0 for every cell). A window shorter than the
 configured context can keep the draft KV in a GPU ring backed by pinned host RAM, independent of the target's
@@ -147,6 +173,14 @@ A whole working draft KV can grow elastically when the session supports elastic 
 With per-slot stores the working KV is backed at startup, even when the stores and the target KV start smaller. When
 the full int8 draft KV is backed, budget about 1.2 kB per configured cell (about 1.16 GiB at 1,048,576 cells). The
 startup line beginning with `load: kv draft` reports the draft bytes backed at load.
+With two or more slots, INT8 draft KV whole in VRAM (no draft window shorter than the context, no KV streaming) and
+virtual memory management, each slot's draft store shares the working draft KV's address ranges: a slot whose store
+holds the cells a draft round reads drafts there in place instead of copying its pages into the working KV and back.
+The working draft KV is fully backed at startup. Each slot's codes and scales grow and shrink with its sequence,
+rounded independently to allocation granules. The startup line beginning with `mtp: draft K/V:` reports the working
+bytes and page tables.
+On one GPU with every target expert resident, eligible slots share a draft pass so its layer weights are read once for
+several slot rows. Other placements continue drafting slot by slot.
 
 RadixArk's DFlash 2 block drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2),
 0.8 GB of BF16 as released, stored rounded in the pack) joins a pack as its `dflash2` section and is then the default drafter (`--drafter mtp` takes

@@ -89,6 +89,24 @@ int ram_reserve_cases() {
         std::printf("ram guard %-62s -> %s%s\n", c.what, got ? "stop" : "run", got == c.low ? "" : "   <-- WRONG");
         fail |= got != c.low;
     }
+    // A successful reading with no headroom must still reach the hard floor.
+    fail |= capped_commit_available(gib(20), gib(4)) != gib(4);
+    fail |= capped_commit_available(gib(4), gib(20)) != gib(4);
+    for (const auto avail : {capped_commit_available(gib(8), 0), capped_commit_available(0, gib(8))}) {
+        const auto level = ram_level(avail, reserve, ram_hard_floor(reserve), {}, 0);
+        const bool critical = level == RamLevel::Critical;
+        std::printf("ram guard exhausted Windows memory -> %s\n", critical ? "critical" : "not critical   <-- WRONG");
+        fail |= !critical;
+    }
+    // Reclaimable host allocations: small, threshold, large, and zero-byte round-trips.
+    for (size_t n : {size_t{0}, size_t{4096}, kReclaimableAllocThreshold, size_t{16} << 20}) {
+        auto* buf = static_cast<uint8_t*>(alloc_reclaimable(n));
+        if (n == 0) { fail |= buf != nullptr; continue; }
+        if (!buf) { fail = 1; continue; }
+        buf[0] = 0xA5; buf[n - 1] = 0x5A;
+        fail |= buf[0] != 0xA5 || buf[n - 1] != 0x5A;
+        free_reclaimable(buf, n);
+    }
     return fail;
 }
 // The read-ahead seam on a real mapped file view. Whether the OS actually prefetched is not observable portably and
@@ -516,14 +534,25 @@ int guard_pause_cases() {
     ram_guard_pause(true);
     ram_guard_pause(false);
     check("floor 0, unpaused: the level is ok", ram_guard_level() == RamLevel::Ok);
+    constexpr uint64_t high_floor = ~0ull >> 1;
     ram_guard_pause(true);
-    start_ram_guard(~0ull >> 1);   // every reading below the floor
+    start_ram_guard(high_floor);   // every reading below the floor
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
-    check("paused, readings below the floor: the level stays ok", ram_guard_level() == RamLevel::Ok);
+    uint64_t avail = 0;
+    uint64_t sampled_floor = high_floor;
+    uint64_t configured_floor = 0;
+    const RamLevel paused_level = ram_guard_level(&avail, &sampled_floor);
+    ram_guard_level(nullptr, &configured_floor);
+    check("paused, readings below the floor: the level stays ok", paused_level == RamLevel::Ok);
+    check("... configured floor is high", configured_floor == high_floor);
+    check("... sampled floor stays zero", sampled_floor == 0);
     const uint64_t drops = ram_guard_drops();
     ram_guard_pause(false);
-    check("unpaused below the floor: low at once", ram_guard_level() != RamLevel::Ok);
+    sampled_floor = 0;
+    const RamLevel unpaused_level = ram_guard_level(&avail, &sampled_floor);
+    check("unpaused below the floor: low at once", unpaused_level != RamLevel::Ok);
     check("... counted as one drop", ram_guard_drops() == drops + 1);
+    check("... sampled floor changes to high", sampled_floor == high_floor);
     start_ram_guard(0);
     ram_guard_pause(true);
     ram_guard_pause(false);
