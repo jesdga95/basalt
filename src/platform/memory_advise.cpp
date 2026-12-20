@@ -410,7 +410,17 @@ void advise_hugepages(void* p, uint64_t bytes) {
     (void) p;
     (void) bytes;
 #else
-    (void) apply_thp_advice(p, bytes);
+    const auto rep = apply_thp_advice(p, bytes);
+    // With automatic THP, ordinary faults beyond the explicitly granted
+    // span can still wake reclaim and compaction on the deferred policy.
+    // Honor a measured budget for the aligned RAM tier. Leave an unknown
+    // pool alone.
+    const auto& policy = thp_policy();
+    if (policy.enabled == "always" && policy.defrag == "defer+madvise" && policy.huge_size && rep.ready_huge &&
+        rep.granted < rep.requested && (uintptr_t) p % policy.huge_size == 0 &&
+        bytes % policy.huge_size == 0) {
+        advise_no_hugepages((uint8_t*) p + rep.granted, bytes - rep.granted);
+    }
 #endif
 }
 
