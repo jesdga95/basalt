@@ -17,9 +17,11 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session 
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
-  add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp)
+  add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
+    src/models/mistral5/kernels/bench_mma_peak.cu)
+  set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
+  target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
   add_executable(mistral5_store_rows_parity src/models/mistral5/kernels/store_rows_parity.cpp)
   target_include_directories(mistral5_store_rows_parity PRIVATE ${_gpu_include_directories})

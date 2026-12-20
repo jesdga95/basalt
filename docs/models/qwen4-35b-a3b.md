@@ -64,9 +64,17 @@ With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 
 The prompt is tokenized segment by segment, as the model's tokenizer reads the encoder's output: message text is data
 (a control tag in it stays text) and no token spans two segments. Replies are read by token id, as the model's own
 parser reads them: only the control tokens `</think>`, `<tool_call>` and `</tool_call>` end the thinking or open and
-close a call, so the same characters written as ordinary text (prose about tool calling) stay text. Generation stops on
-both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `generation_config.json` (temperature
+close a call, so the same characters written as ordinary text (prose about tool calling) stay text. When the request
+offers no tools (including `tool_choice: "none"`), even a call written with control tokens stays in the reasoning or
+answer as text. With tools enabled, a call written inside the thinking runs when the thinking ends on it.
+If the thinking continues after the call, the call stays in the reasoning as text.
+Generation stops on both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are
+the checkpoint's `generation_config.json` (temperature
 1.0, top-p 0.95, top-k 20); request fields win.
+
+With `reasoning_effort: "none"`, the prompt closes the thinking block. Any explanation the model writes
+afterward appears in `content`. The parser cannot tell an explanation from a quotation by its wording.
+For a separate reasoning channel, try `"low"` and validate the answer before parsing it.
 
 ## Images and video
 

@@ -37,10 +37,15 @@ struct StepArgs {
 };
 
 // Row blockIdx.y, its slice blockIdx.x of width / kSplit values (thread t its values t + kThreads k).
-__global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_kernel(const StepArgs a) {
+template <int Width>
+__device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
+    // A full slice has the same number of values on every lane. Only a partial slice needs bounds tests.
+    constexpr bool full = Width != 0;
+    constexpr int per = full ? Width / (kSplit * kThreads) : kPer;
+    static_assert(Width % (kSplit * kThreads) == 0);
     __shared__ float2 part[kThreads / 32];
     __shared__ float2 slice_sum;
-    const int r = blockIdx.y, W = a.width, n = W / kSplit, base = blockIdx.x * n;
+    const int W = full ? Width : a.width, n = W / kSplit, base = slice * n;
     // the sublayers' gates and norms are weights: in registers before the wait, during the previous kernel's tail
     float wr[kStreams], ret[kStreams];
     if (a.write) {
@@ -50,22 +55,22 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
             ret[s] = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
         }
     }
-    float f[2][kStreams], nrm[2][kPer];
+    float f[2][kStreams], nrm[2][per];
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
 #pragma unroll
-        for (int k = 0; k < kPer; ++k)
-            nrm[j][k] = j < a.reads && threadIdx.x + k * kThreads < n ? a.read[j].norm[base + threadIdx.x + k * kThreads] : 0.f;
+        for (int k = 0; k < per; ++k)
+            nrm[j][k] = j < a.reads && (full || threadIdx.x + k * kThreads < n) ? a.read[j].norm[base + threadIdx.x + k * kThreads] : 0.f;
     }
     bk::pdl_wait();
     float* x = a.streams + (size_t) r * kStreams * W;
-    float v[kStreams][kPer];
+    float v[kStreams][per];
 #pragma unroll
-    for (int k = 0; k < kPer; ++k) {
+    for (int k = 0; k < per; ++k) {
         const int i = base + threadIdx.x + k * kThreads;
-        if (threadIdx.x + k * kThreads >= n) break;
+        if (!full && threadIdx.x + k * kThreads >= n) break;
         float u = 0.f;
         if (a.write) {
             u = a.update[(size_t) r * W + i];
@@ -83,10 +88,10 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
     }
     bk::pdl_launch_dependents();
     if (a.reads == 0) return;   // every block of the cluster returns here: no cluster barrier below is waited for
-    float o[2][kPer], ss[2] = {0.f, 0.f};
+    float o[2][per], ss[2] = {0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < kPer; ++k) {
-        const bool in = threadIdx.x + k * kThreads < n;
+    for (int k = 0; k < per; ++k) {
+        const bool in = (full || threadIdx.x + k * kThreads < n);
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
             float t = 0.f;
@@ -124,14 +129,19 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
 #pragma unroll
-        for (int k = 0; k < kPer; ++k) {
-            if (threadIdx.x + k * kThreads >= n) break;
+        for (int k = 0; k < per; ++k) {
+            if (!full && threadIdx.x + k * kThreads >= n) break;
             const int i = base + threadIdx.x + k * kThreads;
             const float y = o[j][k] * inv[j] * nrm[j][k];
             rd.out[(size_t) r * W + i] = y;
             if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
         }
     }
+}
+
+template <int Width>
+__global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_kernel(const StepArgs a) {
+    step<Width>(a, blockIdx.y, blockIdx.x);
 }
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
@@ -255,8 +265,10 @@ void stream_step(float* streams, const float* update, const float* update2, cons
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
     if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else
-        bk::launch_pdl(step_kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
+    else {
+        auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
+        bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
+    }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 stream_step: ") + cudaGetErrorString(e));
 }

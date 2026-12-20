@@ -9,7 +9,8 @@ used experts into VRAM. The defaults are the fastest the project measured.
 Routing counts rank the experts not in VRAM. A round swaps the most-routed ones in for the least-routed resident ones. A server round
 takes three windows: copy out, copy in on a side stream, then use. Counts decay after each round. On the main card every layer ranks
 together; on a peer card the main card takes its share first. Moving experts changes rounding, so a token's output depends on where the experts were when it ran. Rounds count windows and the window sizes follow the
-drafts' outcomes, never the clock, so greedy output is the same run to run for the same session history (the same requests in the same order). A
+drafts' outcomes, never the clock, so greedy replay depends on both the [starting expert placement](diagnostics.md#timing-and-profiles)
+and the session history (the same requests in the same order). A
 different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in several
 slots still depend on when each arrives.
 

@@ -38,6 +38,7 @@ class Dialect:
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
+    closes_message_for_call = False         # a reply of messages: a forced call after an open text message first closes it
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
@@ -53,6 +54,11 @@ class Dialect:
         out = dict(kwargs)
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
+
+    def format_kwargs(self, response_format) -> dict:
+        """Template kwargs for a request's JSON response format (the chat path's shape; None for text): none, unless
+        the model's prompt states the schema."""
+        return {}
 
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
@@ -78,6 +84,10 @@ class Dialect:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
         raise NotImplementedError
+
+    def image_ids(self, tok, pad: int, rows: int) -> list[int]:
+        """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""
+        return [pad] * rows
 
     def video_text(self, times: list[float], rows: int) -> str:
         """The prompt text for a video in place of video_marker: per two-frame group its time (seconds) and its run of
@@ -111,6 +121,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "mistral5":
         from serve.models.mistral5 import Mistral5
         return Mistral5()
+    if arch == "museglimmer":
+        from serve.models.museglimmer import MuseGlimmer
+        return MuseGlimmer()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()

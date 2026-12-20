@@ -326,7 +326,7 @@ void Session::shared_expert(Work& w, const MoeWeights& mw, const float* x, int r
 }
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
-// state into w.hn (and the session's tap with `window`), the head over the last `head` rows into the logits. A
+// state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block) {
@@ -400,16 +400,15 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
         return;
     }
-    step({m_.readout(), m_.output_norm(), w.hn, nullptr}, {}, 1);
+    float* hn = window && segs_.empty() ? tap_ : w.hn;
+    step({m_.readout(), m_.output_norm(), hn, nullptr}, {}, 1);
     if (!segs_.empty()) {   // a batch window: each segment's taps to its session, every row's logits to the shared rows
         for (const Seg& sg : segs_)
             cudaMemcpyAsync(sg.s->tap_, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
         if (head > 0) mx8(w, m_.head(), w.hn, rows, m_.batch().logits);
         return;
     }
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (head > 0) mx8(w, m_.head(), w.hn + (size_t) (rows - head) * E, head, logits_);
-    if (window) cudaMemcpyAsync(tap_, w.hn, (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, stream_);
+    if (head > 0) mx8(w, m_.head(), hn + (size_t) (rows - head) * E, head, logits_);
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {

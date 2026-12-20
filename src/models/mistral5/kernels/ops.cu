@@ -401,7 +401,7 @@ __device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict
 constexpr int kScanWarps = 8;
 template <int N>
 __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
-                                          const float* __restrict__ state, float* __restrict__ state_out, int rows, int heads,
+                                          const float* state, float* state_out, int rows, int heads,
                                           float* __restrict__ out) {
     const int lane = threadIdx.x & 31;
     const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
@@ -448,6 +448,17 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* 
                                                                    float* __restrict__ out) {
     bk::pdl_wait();
     scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+}
+
+// The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.
+template <int N>
+__global__ void __launch_bounds__(kScanWarps * 32) gdp_commit_kernel(const float* conv, const float* ab, float* state,
+                                                                    int kept, int heads) {
+    bk::pdl_wait();
+    const size_t first = (size_t) blockIdx.y * kRows;
+    const int cols = heads * ((N + 1) * kGdpK + N * kGdpV), ld = heads * (1 + N);
+    float* layer = state + (size_t) blockIdx.y * heads * kGdpV * kGdpK;
+    scan_rows<N>(conv + first * cols, ab + first * ld, ld, layer, layer, kept, heads, nullptr);
 }
 
 // A batch window's segments (blockIdx.y), each its rows on its own session's records and state as its own window's.
@@ -875,6 +886,22 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
     default: throw std::runtime_error("mistral5 gdp_scan: 1 to 4 Householder steps");
     }
     check("gdp_scan");
+}
+
+void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream) {
+    if (layers <= 0 || kept <= 0) return;
+    const dim3 grid((unsigned) ((s.heads * kGdpV + kScanWarps - 1) / kScanWarps), (unsigned) layers);
+    const auto launch = [&](auto kernel) {
+        bk::launch_pdl(kernel, grid, dim3(kScanWarps * 32), 0, (cudaStream_t) stream, conv, ab, state, kept, s.heads);
+    };
+    switch (s.n) {
+    case 1: launch(gdp_commit_kernel<1>); break;
+    case 2: launch(gdp_commit_kernel<2>); break;
+    case 3: launch(gdp_commit_kernel<3>); break;
+    case 4: launch(gdp_commit_kernel<4>); break;
+    default: throw std::runtime_error("mistral5 gdp_commit: 1 to 4 Householder steps");
+    }
+    check("gdp_commit");
 }
 
 void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream) {
