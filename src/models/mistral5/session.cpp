@@ -417,7 +417,7 @@ bool Session::init(std::string& err) {
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
     if (!fixed) return false;
     // the windows' graphs, mapped outside the pool but counted in its budget beside the pages (the figure
-    // check_kv_floors deducts): taken with the slot's first backing, given back when the slot trims to none
+    // the floor calculation deducts): taken with the slot's first backing, given back when the slot trims to none
     pk_.set_unmapped(slot_bytes(g_, mtp) - state_bytes(g_, mtp));
     Bump b{fixed, 0};
     Own o;

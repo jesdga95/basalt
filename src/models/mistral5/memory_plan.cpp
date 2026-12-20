@@ -195,9 +195,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = "--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management";
         } else {
             const auto shape = kv_floor_shape(g, kv, mtp, sz, want, gran, reserve.mib, experts);
-            const uint64_t graphs = (uint64_t) sz.slots * (slot_bytes(g, mtp) - state_bytes(g, mtp));
             std::vector<model::KvFloorLaid> laid;
-            p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_b, sz.pool, graphs, 0}}, laid);
+            p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_b, sz.pool, sz.graphs, 0}}, laid);
             if (p.why.empty()) {
                 model::lay_kv_floor(c, laid.front(), &t);
                 t.caches = t.kv_floor_one_conv;

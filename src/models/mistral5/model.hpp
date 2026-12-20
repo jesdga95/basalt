@@ -223,7 +223,7 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp);
 /// and the kernel modules' room). One function sizes the start and its dry run.
 struct Sizing {
     int slots = 1, batch_rows = 0;
-    uint64_t cells = 0, max_cells = 0, pool = 0, need = 0;
+    uint64_t cells = 0, max_cells = 0, pool = 0, graphs = 0, need = 0;
 };
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, int slots, bool frozen);
 core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, const Sizing& sz, int64_t context,

@@ -72,6 +72,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     // The cap covers every slot at full context. Initial placement still reserves one conversation.
     z.max_cells = z.cells + cell_bytes(g, kv, mtp) * (uint64_t) context * (uint64_t) (z.slots - 1);
     z.pool = z.max_cells + (uint64_t) z.slots * slot_bytes(g, mtp);
+    z.graphs = (uint64_t) z.slots * (slot_bytes(g, mtp) - state_bytes(g, mtp));
     z.need = z.cells + core::policy::slot_state_room(slot_bytes(g, mtp), z.slots, frozen) + batch_bytes(g, z.batch_rows, context) + kModuleRoom;
     return z;
 }
@@ -493,7 +494,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
         const auto floor_shape = kv_floor_shape(g, kv_, mtp_, sz, want, gran, reserve.mib, pack_.experts);
         std::string e;
-        if (!core::hold_kv_floor(kv_pool_, req.kv_floor, floor_shape, kv_pool_.pool.budget(), e, true)) return fail(e);
+        // The slots' graph allowance is fixed, so reject an impossible floor before loading the experts.
+        if (!core::hold_kv_floor(kv_pool_, req.kv_floor, floor_shape, sz.pool - sz.graphs, e)) return fail(e);
     }
     ctx_ = want;
     if (!open_tier(req, sz, reads, err)) return fail(err);
@@ -627,9 +629,6 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     }
     for (auto& x : sessions)
         if (model::Result r = x->prepare(); !r.ok()) return r;
-    if (std::string e; !core::check_kv_floors(
-            {{&kv_pool_, (uint64_t) slots_ * (slot_bytes(pack_.geo, mtp_) - state_bytes(pack_.geo, mtp_))}}, e))
-        return {model::Status::Error, "mistral5: " + e};
     return {};
 }
 
