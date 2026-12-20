@@ -42,6 +42,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
     const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    if (m_.tensor()) return tensor_window(rows, head, keys, logits_, key, err) && check(err);
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);

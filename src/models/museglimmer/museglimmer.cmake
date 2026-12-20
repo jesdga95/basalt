@@ -21,6 +21,7 @@ target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session mu
   prefill_mxfp8 cublas_library core ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
+include(src/models/museglimmer/tensor.cmake)
 
 if(BUILD_TESTING)
   # what the adapter answers, and a given pack's metadata (CPU)
