@@ -3,7 +3,7 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
+// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
@@ -88,7 +88,7 @@ public:
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
-    /// The first two MoE layers' staging copies, at a chunk's start.
+    /// Start staging the first routed layer at the beginning of a pass.
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
