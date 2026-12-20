@@ -399,9 +399,13 @@ def _tool_properties(tool: dict | None) -> dict:
     """A tool's parameter schemas by name. Parameters sent as a union ({"properties": {}, "oneOf": [...]}) take the
     properties of every variant, string enums united, as the tool-call grammar does."""
     params = (tool or {}).get("parameters") or {}
-    props = params.get("properties") if isinstance(params, dict) else None
-    if props or not isinstance(params, dict):
-        return {k: _resolve_mixed_parameter(params, v) for k, v in (props or {}).items()}
+    if not isinstance(params, dict):
+        return {}
+    props = params.get("properties")
+    if isinstance(props, dict) and props:
+        return {k: _resolve_mixed_parameter(params, v) for k, v in props.items()}
+    if props is not None and not isinstance(props, dict):
+        return {}
     variants = []
     for k in ("oneOf", "anyOf"):
         for alt in params.get(k) if isinstance(params.get(k), list) else []:

@@ -7,6 +7,7 @@
 #include "basalt/platform/cpu.hpp"
 #include "basalt/platform/process.hpp"
 
+#include <new>
 #include <system_error>
 
 namespace basalt::program::serve {
@@ -272,7 +273,12 @@ void Runtime::start_guard() {
     }
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     ready_avail = basalt::platform::available_memory();
-    ready_footprint = (uint64_t) basalt::platform::process_memory().footprint_mib << 20;
+    {
+        const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
+        ready_footprint = (uint64_t) pm.footprint_mib << 20;
+        ready_file_cache = (uint64_t) pm.file_cache_mib << 20;
+        ready_rss = (uint64_t) pm.rss_mib << 20;
+    }
 }
 
 void Runtime::clear_conversation_cache() {
@@ -636,7 +642,19 @@ int Runtime::execute() {
 
 int Runtime::run_requests() {
     for (;;) {
-        const Flow flow = dispatch();
+        Flow flow = Flow::error;
+        try {
+            flow = dispatch();
+        } catch (const std::bad_alloc&) {
+            // A failed host allocation (Windows refuses one when the commit limit is reached while RAM still looks
+            // free) ends the engine here, with its cause in the log and on the protocol, not as an unhandled C++
+            // exception that the process reports as a crash.
+            basalt::log::error("basalt serve", "out of memory: the host refused an allocation (%llu MiB free of RAM%s); "
+                               "the engine stops", (unsigned long long) (basalt::platform::available_memory() >> 20),
+                               basalt::platform::commit_headroom_note().c_str());
+            std::printf("ERR out of memory: the host refused an allocation\n");
+            std::fflush(stdout);
+        }
         if (flow == Flow::error) {
             if (basalt::core::gpu_left_running().load()) {   // the teardown would wait for the stuck window forever
                 basalt::log::error("basalt serve", "the GPU did not finish a released window: ending without the CUDA teardown");

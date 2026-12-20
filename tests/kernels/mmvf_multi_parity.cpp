@@ -1,11 +1,14 @@
-// tests/models/qwen4exp/kernels/mmvf_multi_parity.cpp - the multi-token BF16 MMVF launches (one weight, and two weights as a
+// tests/kernels/mmvf_multi_parity.cpp - the multi-token BF16 MMVF launches (one weight, and two weights as a
 // pair) against one single-row bf16_gemv_fp32_mmvf call per output row and token, bitwise, over the window widths a batch
 // window reaches; the widest windows' time per launch is printed.
 //   mmvf_multi_parity [iters]
+#include "basalt/core/pinned.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -44,12 +47,18 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.f, 1.f);
     const int max_tok = 256;
     int bad = 0;
-    for (const int n_in : {2048, 4096, 512}) {
-        for (const int n_out : {32, 128, 257, 512, 2048}) {
+    for (const int n_in : {2048, 4096, 512, 3072, 768, 64, 128, 192, 256, 320, 384, 448}) {
+        const bool latent = n_in == 3072 || n_in == 768;
+        std::vector<int> outputs = {32, 128, 257, 512, 2048};
+        if (latent) outputs = {3072 * 768 / n_in};
+        if (n_in < 512) outputs = {257};   // cover every block size, also across an unaligned pair
+        for (const int n_out : outputs) {
+            std::mt19937 samples(31);
+            auto sample = [&] { return ((int) (samples() >> 8) - 8388608) / 8388608.f; };
             std::vector<uint16_t> w((size_t) n_out * n_in);
-            for (auto& v : w) v = f2bf16(nd(rng) * 0.05f);
+            for (auto& v : w) v = f2bf16(latent ? sample() / 32.f : nd(rng) * 0.05f);
             std::vector<float> x((size_t) max_tok * n_in);
-            for (auto& v : x) v = nd(rng);
+            for (auto& v : x) v = latent ? sample() : nd(rng);
             uint16_t* dw = dalloc<uint16_t>(w.size());
             float* dx = dalloc<float>(x.size());
             float *dy = dalloc<float>((size_t) max_tok * n_out), *dref = dalloc<float>((size_t) max_tok * n_out);
@@ -57,6 +66,22 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up x");
             for (int t = 0; t < max_tok; ++t) k::bf16_gemv_fp32_mmvf(dx + (size_t) t * n_in, dw, dref + (size_t) t * n_out, n_in, n_out, nullptr);
             const std::vector<float> ref = down(dref, (size_t) max_tok * n_out);
+            if (latent) {   // Decay and indexer widths, an odd last row, and non-contiguous tokens.
+                for (int rows : {95, 96, 144, n_out}) {
+                    const int stride = rows + 1;
+                    for (int nt : {2, 3, 4}) {
+                        std::vector<float> want((size_t) nt * stride);
+                        for (int t = 0; t < nt; ++t)
+                            std::copy_n(ref.data() + (size_t) (2 * t + 1) * n_out, rows, want.data() + (size_t) t * stride);
+                        ck(cudaMemset(dy, 0, want.size() * sizeof(float)), "clear padded output");
+                        k::bf16_gemv_fp32_mmvf_multi(dx + n_in, 2 * n_in, dw, dy, stride, n_in, rows, nt, nullptr);
+                        if (ndiff(down(dy, want.size()), want)) {
+                            std::printf("strided MMVF %d x %d T%d differs\n", n_in, rows, nt);
+                            ++bad;
+                        }
+                    }
+                }
+            }
             for (const int n_tok : {1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 31, 32, 33, 64, 100, 240, 256}) {
                 ck(cudaMemset(dy, 0, (size_t) max_tok * n_out * 4), "clr");
                 k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);
@@ -64,6 +89,28 @@ int main(int argc, char** argv) {
                 std::vector<float> want(ref.begin(), ref.begin() + (size_t) n_tok * n_out);
                 got.resize(want.size());
                 const size_t d = ndiff(got, want);
+                if (latent && n_tok == 4) {
+                    double max_abs = 0., max_rel = 0.;
+                    for (int t = 0; t < n_tok; ++t) {
+                        for (int r = 0; r < n_out; ++r) {
+                            double sum = 0.;
+                            for (int i = 0; i < n_in; ++i) {
+                                const uint32_t u = (uint32_t) w[(size_t) r * n_in + i] << 16;
+                                float weight;
+                                std::memcpy(&weight, &u, 4);
+                                sum += (double) weight * x[t * n_in + i];
+                            }
+                            const double err = std::abs(sum - got[t * n_out + r]);
+                            max_abs = std::max(max_abs, err);
+                            if (sum != 0.) max_rel = std::max(max_rel, err / std::abs(sum));
+                        }
+                    }
+                    const uint64_t h = basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(got.data()), n_tok * n_out * 4);
+                    std::printf("MMVF %d x %d vs FP64: max abs %.3e relative %.3e hash %016llx\n", n_in, n_out, max_abs, max_rel,
+                                (unsigned long long) h);
+                    const uint64_t expected = n_in == 3072 ? 0x94d6b4fb9ec54bb3ull : 0x21aa44d4ae545ab8ull;
+                    if (max_abs > 1.e-5 || h != expected) ++bad;
+                }
                 if (d) { std::printf("multi n_in %d n_out %d n_tok %d: %zu outputs differ\n", n_in, n_out, n_tok, d); ++bad; }
                 if (n_out >= 2) {   // the same weight as two halves of a pair (plus 256+1 and unaligned 127+130 on 257)
                     std::vector<int> splits = {n_out / 2};
@@ -83,17 +130,19 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (n_in == 2048 && (n_out == 128 || n_out == 257 || n_out == 512)) {
+            if (latent || (n_in == 2048 && (n_out == 128 || n_out == 257 || n_out == 512))) {
                 cudaEvent_t a, b;
                 cudaEventCreate(&a); cudaEventCreate(&b);
-                for (const int n_tok : {64, 110, 240}) {
+                const auto timings = latent ? std::vector<int>{2, 4, 8, 16, 32, 64} : std::vector<int>{64, 110, 240};
+                for (const int n_tok : timings) {
                     cudaEventRecord(a);
                     for (int i = 0; i < iters; ++i) k::bf16_gemv_fp32_mmvf_multi(dx, n_in, dw, dy, n_out, n_in, n_out, n_tok, nullptr);
                     cudaEventRecord(b);
                     cudaEventSynchronize(b);
                     float ms = 0;
                     cudaEventElapsedTime(&ms, a, b);
-                    std::printf("multi n_in %d n_out %d n_tok %d: %.1f us\n", n_in, n_out, n_tok, 1000.0 * ms / iters);
+                    std::printf("multi n_in %d n_out %d n_tok %d: %.3f us %.1f GB/s\n", n_in, n_out, n_tok, 1000.0 * ms / iters,
+                                (2.0 * n_in * n_out + 4.0 * n_tok * (n_in + n_out)) * iters / (ms * 1.e6));
                     if (n_out == 257) {
                         const int n0 = 256, n1 = 1;
                         float *y0 = dalloc<float>((size_t) max_tok * n0), *y1 = dalloc<float>((size_t) max_tok * n1);
@@ -107,6 +156,8 @@ int main(int argc, char** argv) {
                         cudaFree(y0); cudaFree(y1);
                     }
                 }
+                cudaEventDestroy(a);
+                cudaEventDestroy(b);
             }
             cudaFree(dw); cudaFree(dx); cudaFree(dy); cudaFree(dref);
         }
