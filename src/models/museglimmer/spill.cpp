@@ -76,6 +76,7 @@ uint64_t full_card_weight_bytes(const Pack& pack, const model::LoadRequest& req,
         for (int l = 0; l < g.n_layers; ++l)
             if (g.is_gguf(l)) raw += gguf_layer_bytes(pack, l);
         w = (uint64_t) (g.n_layers - gguf_count) * lay.layer_vram_saved + core::cuda_malloc_bytes(raw);
+        if (gguf_count > 0) w += core::cuda_malloc_bytes((uint64_t) gguf_count * 8 * sizeof(float));   // tensor scales
         for (const auto& [name, t] : pack.tensors) {
             if (name.starts_with("dflash.") || name.starts_with("v.")) continue;
             if (name.starts_with("blk.") && name.ends_with(".weight") && (t.type == kTypeNvfp4Planes || gguf_text_type(t.type))) continue;

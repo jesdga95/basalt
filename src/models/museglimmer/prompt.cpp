@@ -40,6 +40,7 @@ struct PromptPath::Carve {
 };
 
 void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq) {
+    namespace nvfp4p = basalt::kernels::nvfp4p;
     const size_t C = (size_t) chunk_rows(g), E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool gguf = !g.gguf_layers.empty();
     const bool use_draft = drafter && g.draft.layers > 0;
@@ -47,13 +48,14 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E);
     mlp_ = gguf ? tmp_ : c.take<float>(C * E);
     const int64_t raw_layers = (int64_t) std::count(g.gguf_layers.begin(), g.gguf_layers.end(), true);
+    size_t qg_floats = 0;
     if (gguf) {
         const size_t stacked = C * (2 * qd + 2 * kd);
-        qg_ = c.take<float>(std::max(stacked + 2 * C * qd, 2 * C * F));
+        qg_floats = std::max(stacked + 2 * C * qd, 2 * C * F);
+        qg_ = c.take<float>(qg_floats);
         qp_ = qg_ ? qg_ + stacked : nullptr;
         att_ = qp_ ? qp_ + C * qd : nullptr;
         gu_ = qg_;
-        act16_ = c.take<uint16_t>(C * std::max({E, F, qd}));
         stq_ = StqPromptScratch{};
     } else {
         // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
@@ -90,24 +92,36 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
             stq_ = StqPromptScratch{};
         }
     }
-    a4_ = a4d_ = nullptr, gs_ = gsd_ = nullptr;
-    if (raw_layers < g.n_layers) {
+    // FP4 activation planes; every projection reads them.  All-GGUF packs have no release static input scales, so the
+    // SwiGLU output is quantized per token too: there the attention / down inputs and the SwiGLU output are never live
+    // together and share one buffer sized for the widest (n_ff).
+    if (gguf && raw_layers == g.n_layers) {
+        a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max({E, qd, F})));
+        gs_ = c.take<float>(C);
+        a4d_ = a4_;
+        gsd_ = gs_;
+    } else {
         a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd)));
         a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
         gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
     }
+    // the drafter's per-tap weight tile (E x E bf16) or a GGUF projection's converted NVFP4 planes
+    size_t gguf_words = 0;
+    if (gguf)
+        for (const auto& m : gguf_projections(g))
+            gguf_words = std::max(gguf_words, (nvfp4p::bytes(m.rows, m.cols) + 1) / 2);
     const size_t draft_weights = use_draft ? E * E : 0;
-    const size_t gguf_weights = gguf ? 512 * std::max({E, qd, F}) : 0;
-    wb_words_ = std::max(draft_weights, gguf_weights);
+    wb_words_ = std::max(draft_weights, gguf_words);
     wb_ = c.take<uint16_t>(wb_words_);
     blas_ws_bytes_ = (gguf ? 8u : 32u) << 20;
     blas_ws_ = c.take<uint8_t>(blas_ws_bytes_);
     zero_ = c.take<float>(1);
-    one_ = gguf ? c.take<float>(1) : nullptr;
     dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
     if (use_draft) {
         dacc_ = c.take<float>(C * E);
-        dact_ = gguf ? act16_ : c.take<uint16_t>(C * E);
+        // a GGUF chunk's tap / commit bf16 rows reuse the attention scratch: qg_ is spent once a layer's ffn_end runs
+        dact_ = gguf && qg_floats * sizeof(float) >= C * E * sizeof(uint16_t) ? reinterpret_cast<uint16_t*>(qg_)
+                                                                             : c.take<uint16_t>(C * E);
         cpos_ = c.take<int32_t>(C * 3);
     }
 }
@@ -203,9 +217,7 @@ bool PromptPath::unpark(std::string& err) {
     }
     c = Carve{static_cast<uint8_t*>(base_)};
     layout(c, m_->geo(), use_draft, has_stq);
-    const float one = 1.f;
-    if (cudaMemset(zero_, 0, sizeof(float)) != cudaSuccess ||
-        (one_ && cudaMemcpy(one_, &one, sizeof(one), cudaMemcpyHostToDevice) != cudaSuccess)) {
+    if (cudaMemset(zero_, 0, sizeof(float)) != cudaSuccess) {
         err = "cannot initialize the prompt path's GEMM scalars";
         return false;
     }
@@ -267,21 +279,9 @@ void PromptPath::product(const Mat& w, float* y, int64_t ld, const void* act, in
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("museglimmer prompt: cuBLAS status " + std::to_string((int) e));
 }
 
-void PromptPath::product_gguf(const Mat& w, float* y, const uint16_t* act, int rows, cudaStream_t st) {
-    const int64_t tile = (int64_t) (wb_words_ / (size_t) w.K / 128) * 128;
-    const size_t row_bytes = bk::iq_row_bytes(w.ggml_type, w.K);
-    const auto h = (cublasHandle_t) blas_;
-    cublasSetStream(h, st);
-    cublasSetWorkspace(h, blas_ws_, blas_ws_bytes_);
-    for (int64_t at = 0; at < w.rows; at += tile) {
-        const int64_t n = std::min(tile, w.rows - at);
-        bk::iq_dequant_f16(w.ggml_type, w.w + at * row_bytes, n * w.K, wb_, st);
-        const auto e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, rows, (int) w.K, one_, wb_, CUDA_R_16F,
-                                   (int) w.K, act, CUDA_R_16F, (int) w.K, zero_, y + at, CUDA_R_32F, (int) w.rows,
-                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-        if (e != CUBLAS_STATUS_SUCCESS)
-            throw std::runtime_error("museglimmer prompt: cuBLAS FP16 status " + std::to_string((int) e));
-    }
+void PromptPath::gguf_product(const Mat& w, float* y, int64_t ld, const void* act, const float* gs, int rows, cudaStream_t st) {
+    bk::iq_dequant_nvfp4_planes(w.ggml_type, w.w, w.rows, w.K, w.scale, wb_, st);
+    fp4d::product(wb_, w.scale, w.rows, w.K, act, gs, rows, y, ld, false, st);
 }
 
 void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches,
@@ -293,7 +293,6 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     bk::PdlScope pdl(m.pack().has_stq, true);
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
-        if (m.layer(l).is_gguf) return;
         if (m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
@@ -312,12 +311,10 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const LayerShape& s = w.sh;
         const AttentionRows q = attention_rows(qg_, rows, qd, kd, w.is_gguf);
         if (w.is_gguf) {
-            bk::rms_norm_rows(x_, w.attn_norm, tmp_, rows, E, g.rms_eps, st);
-            bk::f32_to_f16_bulk(tmp_, act16_, (int64_t) rows * E, st);
-            product_gguf(w.q, q.q, act16_, rows, st);
-            product_gguf(w.agate, q.gate, act16_, rows, st);
-            product_gguf(w.k, q.k, act16_, rows, st);
-            product_gguf(w.v, q.v, act16_, rows, st);
+            gguf_product(w.q, q.q, q.ldq, a4_, gs_, rows, st);
+            gguf_product(w.agate, q.gate, q.ld_gate, a4_, gs_, rows, st);
+            gguf_product(w.k, q.k, q.ldk, a4_, gs_, rows, st);
+            gguf_product(w.v, q.v, q.ldv, a4_, gs_, rows, st);
         } else if (w.stq_qgkv.blob) {
             stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
         } else {
@@ -334,8 +331,8 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         a.out = att_;
         attn_prompt(a, rows, st);
         if (w.is_gguf) {
-            bk::f32_to_f16_bulk(att_, act16_, rows * qd, st);
-            product_gguf(w.o, tmp_, act16_, rows, st);
+            fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+            gguf_product(w.o, tmp_, E, a4_, gs_, rows, st);
         } else if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
         } else {
@@ -344,14 +341,13 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
         if (w.is_gguf) {
-            bk::rms_norm_rows(x_, w.ffn_norm, tmp_, rows, E, g.rms_eps, st);
-            bk::f32_to_f16_bulk(tmp_, act16_, (int64_t) rows * E, st);
+            fp4d::rms_norm_quantize(x_, w.ffn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
             float* up = gu_ + rows * F;
-            product_gguf(w.gate, gu_, act16_, rows, st);
-            product_gguf(w.up, up, act16_, rows, st);
+            gguf_product(w.gate, gu_, F, a4_, gs_, rows, st);
+            gguf_product(w.up, up, F, a4_, gs_, rows, st);
             bk::swiglu_scaled(gu_, up, nullptr, nullptr, gu_, rows, F, F, st);
-            bk::f32_to_f16_bulk(gu_, act16_, rows * F, st);
-            product_gguf(w.down, mlp_, act16_, rows, st);
+            fp4d::quantize(gu_, rows, F, F, a4d_, gsd_, st);
+            gguf_product(w.down, mlp_, E, a4d_, gsd_, rows, st);
         } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_prompt_norm_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x_, w.ffn_norm,
                                 g.rms_eps, mlp_, E, rows, stq_, st);

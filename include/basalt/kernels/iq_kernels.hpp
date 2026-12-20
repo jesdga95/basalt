@@ -39,6 +39,14 @@ void iq_mmvq(int ggml_type, const void* w, const void* x_q8_1, float* y, int n_i
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream,
                     const float* scale = nullptr);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
+/// [Muse Glimmer raw-GGUF prompt] A raw GGUF matrix [rows][K] (Q4_K 12, Q5_K 13, IQ3_XXS 18, IQ3_S 21; K a multiple of
+/// 256) rounded to NVFP4_PLANES (nvfp4_planes.hpp): all values v = code * group_scale * gs.  `scale_dev`
+/// holds gs, the matrix's tensor scale amax / (6 * 448): iq_amax_scale computes it from the raw blocks in one pass (its
+/// amax is the matrix's largest |value|; 1.0f for an all-zero matrix).  iq_dequant_nvfp4_planes converts in one pass with
+/// that scale: per 16 values the UE4M3 group scale of m / (6 gs), codes E2M1 nearest-even saturating (as nvfp4p::from_q8).
+void iq_amax_scale(int ggml_type, const void* src, int64_t rows, int64_t K, float* scale_dev, void* stream);
+void iq_dequant_nvfp4_planes(int ggml_type, const void* src, int64_t rows, int64_t K, const float* scale_dev,
+                             void* dst_planes, void* stream);
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table (`row_bytes` per row; the table may be mapped
 /// host memory) dequantized to fp32, `n_embd` per row (a multiple of 256).  `hot` (optional): a device copy of the
 /// table's first `n_hot` rows, read instead of the table for those ids (the same bytes).

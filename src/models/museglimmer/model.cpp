@@ -25,6 +25,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -412,6 +413,21 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!gguf_at[(size_t) c]) return fail("out of device memory for the GGUF projections");
         }
     }
+    // [gguf] One FP32 tensor scale per GGUF projection (amax / (6 * 448)), computed in attach() once the raw blocks are
+    // on the card.  One small allocation a card holds every projection's scale; Mat::scale points at its slot.
+    std::vector<float*> gguf_scale_at((size_t) cut_.cards(), nullptr);
+    std::vector<int64_t> gguf_next((size_t) cut_.cards(), 0);
+    if (!g.gguf_layers.empty()) {
+        for (int c = 0; c < cut_.cards(); ++c) {
+            int64_t count = 0;
+            for (int l = cut_.begin(c); l < cut_.end(c); ++l)
+                if (g.is_gguf(l)) count += (int64_t) gguf_projections(g).size();
+            if (count == 0) continue;
+            load_dev_ = device_of(c);
+            gguf_scale_at[(size_t) c] = static_cast<float*>(device_buf((uint64_t) count * sizeof(float)));
+            if (!gguf_scale_at[(size_t) c]) return fail("out of device memory for the GGUF projection scales");
+        }
+    }
     layers_.assign((size_t) g.n_layers, LayerWeights{});
     layer_bytes_.clear();
     for (int l = 0; l < g.n_layers; ++l) {
@@ -431,14 +447,16 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 const TensorRef& t = *pack_.find(b + m.name + ".weight");
                 reads.add({.file = file, .off = t.offset, .bytes = t.bytes, .host = hp,
                            .dev = hp ? nullptr : at, .device = load_dev_});
-                w.*m.mat = {at, nullptr, m.rows, m.cols, t.type};
                 const uint64_t slot = gguf_slot_bytes(t.bytes);
+                float* sc = gguf_scale_at[(size_t) card_of(l)] + gguf_next[(size_t) card_of(l)]++;
+                w.*m.mat = {at, sc, m.rows, m.cols, t.type};
                 at += slot;
                 if (hp) {
                     hp += slot;
                     host_weight_bytes_ += t.bytes;
                 } else weight_bytes_ += t.bytes;
             }
+            weight_bytes_ += (uint64_t) gguf_projections(g).size() * sizeof(float);
             if (sk < 0) gguf_at[(size_t) card_of(l)] = at;
         } else if (pack_.has_stq) {
             if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
@@ -630,6 +648,37 @@ model::Result MuseGlimmerModel::attach(const model::LoadRequest& req, std::vecto
     basalt::log::info("basalt museglimmer", "KV pool: %.2f GiB%s for the running slots' logits (%.0f MiB each at least), rings and cells, "
                       "%lld positions in all (%.1f KiB each)", (double) all / (double) kGiB, cards > 1 ? " over the cards" : "",
                       (double) least_ / (double) kMiB, (long long) (positions == INT64_MAX ? 0 : positions), (double) position_bytes() / 1024.0);
+    // [gguf] Each raw projection's tensor scale amax / (6 * 448), for the prompt path's one-pass NVFP4 conversion.
+    // One scan a layer: non-spilled layers read their card's raw blocks; a spilled layer is staged through its slot.
+    if (!pack_.geo.gguf_layers.empty()) {
+        const Geometry& g = pack_.geo;
+        const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        for (int c = 0; c < cards; ++c) {
+            const core::OnDevice on(device_of(c));
+            for (int l = cut_.begin(c); l < cut_.end(c); ++l) {
+                LayerWeights& w = layers_[(size_t) l];
+                if (!w.is_gguf) continue;
+                cudaStream_t st = nullptr;
+                if (w.spill_idx >= 0) {
+                    st = spill_stream_;
+                    const int64_t slot = w.spill_idx & 1;
+                    if (cudaMemcpyAsync(spill_stage_[slot], spill_hosts_[(size_t) w.spill_idx], spill_stage_bytes_,
+                                        cudaMemcpyHostToDevice, st) != cudaSuccess)
+                        return {model::Status::Error, "museglimmer: cannot stage a spilled GGUF layer for its tensor scale"};
+                }
+                for (const auto& m : gguf_projections(g)) {
+                    Mat& mm = w.*m.mat;
+                    kernels::iq_amax_scale(mm.ggml_type, mm.w, mm.rows, mm.K, const_cast<float*>(mm.scale), st);
+                }
+                if (st && cudaStreamSynchronize(st) != cudaSuccess)
+                    return {model::Status::Error, "museglimmer: a GGUF layer's tensor scale kernel failed"};
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess)
+                return {model::Status::Error, "museglimmer: the GGUF projection scales failed"};
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        basalt::log::info("basalt museglimmer", "GGUF projection scales: amax / (6 * 448) of %d layers in %.1f ms", g.n_layers, ms);
+    }
     return {};
 }
 

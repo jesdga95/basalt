@@ -1,10 +1,12 @@
 // src/models/museglimmer/prompt.hpp - the prompt path of Muse Glimmer: a read of more rows than a decode window runs in
-// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. GGUF projections use FP16 cuBLAS GEMMs.
-// NVFP4 projections use W4A4 on the FP4 block-scaled tensor cores: the attention's activations are rounded to NVFP4
-// with per-token scales, the MLP's with the release's static input scales as the release's recipe runs it (decode stays
-// A16); the attention runs flash style over the caches (attn_prompt); the rest are the decode forward's kernels over all
-// the rows. A chunk leaves the caches as decode windows of the same tokens would: a window layer's ring holds the
-// window and a chunk, so the chunk's keys go straight to their cells.
+// chunks of up to kChunk rows, each one forward over chunk-wide row buffers. Projections run W4A4 on the FP4
+// block-scaled tensor cores: a pack's NVFP4 projections read their stored planes; a raw GGUF projection is converted to
+// the same NVFP4 planes on the fly (iq_dequant_nvfp4_planes, its tensor scale computed at load) into the chunk's weight
+// buffer. The attention's activations are rounded to NVFP4 with per-token scales, the release's own NVFP4 MLP with the
+// release's static input scales as its recipe runs it (decode stays A16); the attention runs flash style over the caches
+// (attn_prompt); the rest are the decode forward's kernels over all the rows. A chunk leaves the caches as decode windows
+// of the same tokens would: a window layer's ring holds the window and a chunk, so the chunk's keys go straight to their
+// cells.
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -77,8 +79,9 @@ private:
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
 
-    /// GGUF raw blocks dequantized to FP16, with one already converted activation shared by sibling projections.
-    void product_gguf(const Mat& w, float* y, const uint16_t* act, int rows, cudaStream_t st);
+    /// A raw GGUF projection's raw blocks converted to NVFP4 planes in the weight buffer, then y = w * act[rows] on the
+    /// FP4 tensor cores (dst token-major, ld elements apart).
+    void gguf_product(const Mat& w, float* y, int64_t ld, const void* act, const float* gs, int rows, cudaStream_t st);
 
     const MuseGlimmerModel* m_ = nullptr;
     void* base_ = nullptr;
@@ -88,13 +91,12 @@ private:
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr;     // [C][E]
     float *qg_ = nullptr, *qp_ = nullptr, *att_ = nullptr;      // [C][qgkv rows], [C][n_head hd] x 2
     float* gu_ = nullptr;                                      // [2][C][F], reuses the attention scratch
-    uint16_t* act16_ = nullptr;                                // GGUF activations [C][max(E, F, qd)]
-    void* a4_ = nullptr;                                        // a product's FP4 input [C][max(n_embd, qd)]
+    void* a4_ = nullptr;                                        // a product's FP4 input [C][max(n_embd, qd); all-GGUF: F]
     float* gs_ = nullptr;                                       // and its token scales [C]
     void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
     float* gsd_ = nullptr;                                      // and its token scales [C]
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
-    uint16_t* wb_ = nullptr;                                    // a dequantized tile or drafter matrix
+    uint16_t* wb_ = nullptr;                                    // a drafter weight or a GGUF projection's NVFP4 planes
     size_t wb_words_ = 0;
     size_t blas_ws_bytes_ = 0;
     void* blas_ = nullptr;                                      // cublasHandle_t
@@ -104,7 +106,6 @@ private:
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // the products' beta
-    float* one_ = nullptr;                                      // GGUF GEMMs' alpha
     float* dacc_ = nullptr;                                     // with a drafter: the chunk's tap sum [C][E]
     void* dact_ = nullptr;                                      // and its bf16 rows [C][E] (a tap's, then the context's)
     int32_t* cpos_ = nullptr;                                   // and the rows' positions [C][3]

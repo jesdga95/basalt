@@ -91,7 +91,7 @@ int probe_pack(const char* path) {
     if (!meta || !mg::vision::read_geometry(*meta, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 1;
     std::printf("vision max=%.2f MiB, reserved extra=%.2f MiB, prompt=%.2f MiB, chunk=%d, selector host=%.2f MiB\n",
                 (double) mg::vision::region_bytes(vg) / kMiB, (double) mg::vision_room(pack, true) / kMiB,
-                (double) mg::PromptPath::bytes(pack.geo) / kMiB, mg::chunk_rows(pack.geo),
+                (double) mg::PromptPath::bytes(pack.geo, true, pack.has_stq) / kMiB, mg::chunk_rows(pack.geo),
                 (double) mg::drafter_host_bytes(pack) / kMiB);
     for (const auto& [w, h] : {std::pair{1920, 1080}, {1170, 980}}) {
         const auto image = mg::vision::plan_image(w, h, vg.max_image_tokens);
@@ -246,7 +246,9 @@ int main(int argc, char** argv) {
             raw_bytes += mg::gguf_slot_bytes(r.bytes);
             pack.tensors.emplace(std::string("blk.4.") + m.name + ".weight", r);
         }
-        const uint64_t expected = original - mg::make_spill_layout(g).layer_vram_saved + core::cuda_malloc_bytes(raw_bytes);
+        // The raw layer keeps one FP32 tensor-scale slot per projection on the card (one allocation, 8 floats).
+        const uint64_t expected = original - mg::make_spill_layout(g).layer_vram_saved + core::cuda_malloc_bytes(raw_bytes) +
+                                  core::cuda_malloc_bytes((uint64_t) mg::gguf_projections(g).size() * sizeof(float));
         check(mg::full_card_weight_bytes(pack, req, ctx) == expected, "mixed weights use the GGUF row byte counts");
         mg::SpillPlan sp;
         mg::SpillLayout lay;

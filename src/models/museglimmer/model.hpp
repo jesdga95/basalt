@@ -26,7 +26,7 @@ namespace basalt::models::museglimmer {
 constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
-inline int chunk_rows(const Geometry& g) { return g.gguf_layers.empty() ? kChunk : 512; }
+inline int chunk_rows(const Geometry& g) { return g.gguf_layers.empty() ? kChunk : 1024; }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};

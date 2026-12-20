@@ -44,6 +44,7 @@
 #include "mxfp4_expert_staged.cuh"
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
+#include "iq_kernels_nvfp4.cuh"
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
 #include "mx_mma.cuh"
@@ -237,6 +238,56 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
         }
     } else dequant_flat_kernel<__half><<<(unsigned) blocks, 32, 0, st>>>(t, src, out, scale);
     check("iq_dequant_f16");
+}
+
+void iq_amax_scale(int t, const void* src, int64_t rows, int64_t K, float* scale_dev, void* stream) {
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (rows <= 0 || K % 256 != 0 || (reinterpret_cast<uintptr_t>(src) & 15) != 0 || scale_dev == nullptr ||
+        (t != 12 && t != 13 && t != 18 && t != 21)) {
+        basalt::log::error("basalt", "iq_amax_scale: type %d, %lld x %lld", t, (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    unsigned* slot = nullptr;
+    const cudaError_t se = cudaGetSymbolAddress((void**) &slot, g_iq_amax_slot);
+    if (se != cudaSuccess || cudaMemsetAsync(slot, 0, sizeof(g_iq_amax_slot), st) != cudaSuccess) {
+        basalt::log::error("basalt", "iq_amax_scale: %s", cudaGetErrorString(se != cudaSuccess ? se : cudaGetLastError()));
+        std::exit(1);
+    }
+    const int64_t nb = K / 256;
+    const dim3 grid((unsigned) ((nb + 15) / 16), (unsigned) std::min<int64_t>(rows, 65535));
+    const auto* w = (const uint8_t*) src;
+    switch (t) {
+        case 12: iq_amax_kernel<12><<<grid, 256, 0, st>>>(w, rows, K); break;
+        case 13: iq_amax_kernel<13><<<grid, 256, 0, st>>>(w, rows, K); break;
+        case 18: iq_amax_kernel<18><<<grid, 256, 0, st>>>(w, rows, K); break;
+        case 21: iq_amax_kernel<21><<<grid, 256, 0, st>>>(w, rows, K); break;
+        default: break;
+    }
+    iq_amax_finish_kernel<<<1, 256, 0, st>>>(scale_dev);
+    check("iq_amax_scale");
+}
+
+void iq_dequant_nvfp4_planes(int t, const void* src, int64_t rows, int64_t K, const float* scale_dev, void* dst_planes,
+                             void* stream) {
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (rows <= 0 || K % 256 != 0 || (reinterpret_cast<uintptr_t>(src) & 15) != 0 ||
+        (reinterpret_cast<uintptr_t>(dst_planes) & 7) != 0 || scale_dev == nullptr ||
+        (t != 12 && t != 13 && t != 18 && t != 21)) {
+        basalt::log::error("basalt", "iq_dequant_nvfp4_planes: type %d, %lld x %lld", t, (long long) rows, (long long) K);
+        std::exit(1);
+    }
+    const int64_t nb = K / 256;
+    const dim3 grid((unsigned) ((nb + 15) / 16), (unsigned) std::min<int64_t>(rows, 65535));
+    const auto* w = (const uint8_t*) src;
+    auto* d = (uint8_t*) dst_planes;
+    switch (t) {
+        case 12: iq_to_nvfp4_kernel<12><<<grid, 256, 0, st>>>(w, rows, K, scale_dev, d); break;
+        case 13: iq_to_nvfp4_kernel<13><<<grid, 256, 0, st>>>(w, rows, K, scale_dev, d); break;
+        case 18: iq_to_nvfp4_kernel<18><<<grid, 256, 0, st>>>(w, rows, K, scale_dev, d); break;
+        case 21: iq_to_nvfp4_kernel<21><<<grid, 256, 0, st>>>(w, rows, K, scale_dev, d); break;
+        default: break;
+    }
+    check("iq_dequant_nvfp4_planes");
 }
 
 namespace {
