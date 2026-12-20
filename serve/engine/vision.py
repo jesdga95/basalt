@@ -15,7 +15,7 @@ from pathlib import Path
 
 from serve.engine import lifeline
 from serve.engine.image_source import VIDEO, ImageSources, load_image
-from serve.engine.media_file import Media, MediaFile, MediaManifest, ReadMedia, VideoRows, _unlink_quietly, video_rows
+from serve.engine.media_file import Media, MediaFile, MediaManifest, ReadMedia, VideoRows, _unlink_quietly, trim_raw_keys, video_rows
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -348,8 +348,7 @@ class Vision:
                         nkey = hashlib.sha256(data).hexdigest()[:32]
                         with lock:
                             raw_keys[rkey] = nkey
-                            if len(raw_keys) > 256:
-                                raw_keys.pop(next(iter(raw_keys)))
+                            trim_raw_keys(raw_keys)
                 total += len(data)
                 if total > IMAGE_REQUEST_BYTES:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
