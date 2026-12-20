@@ -10,6 +10,8 @@
 
 #include "basalt/vision/preprocess.hpp"
 
+#include "models/mistral5/pack.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -47,6 +49,8 @@ public:
     bool stage(const Pack& pack, int fd, std::string& err);
     bool staged() const { return impl_ != nullptr; }
     uint64_t weights_bytes() const;
+    /// The page-locked bytes `stage` takes for this geometry.
+    static uint64_t staged_bytes(const Geometry& g);
     /// The device bytes an encode of the largest picture takes.
     uint64_t region_bytes() const;
 

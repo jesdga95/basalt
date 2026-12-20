@@ -78,12 +78,14 @@ __global__ void __launch_bounds__(256) native_gu_staged_kernel(
     const int R0 = 32 * (int) blockIdx.x + 4 * warp;   // the warp's first row of the 2 * n_ff
     const bool is_up = R0 >= L.n_ff;
     const int r0 = is_up ? R0 - (int) L.n_ff : R0;
-    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r0 * L.gu_row;
+    // A half block covers 16 contiguous rows, even when the up rows start in the middle of a block.
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) (r0 & ~15) * L.gu_row;
     float* dst = is_up ? up : gate;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         __syncthreads();
         const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + w_off;
-        for (int u = lane; u < 102; u += 32) mxfp4_cp_async_ca_16(sw + warp * 1632 + u * 16, src + u * 16);
+        for (int u = threadIdx.x & 127; u < 4 * 102; u += 128)
+            mxfp4_cp_async_ca_16(sw + (warp / 4) * 4 * 1632 + u * 16, src + u * 16);
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += entries) {
             const int n = min(entries, e1 - e);
@@ -130,8 +132,8 @@ __global__ void __launch_bounds__(256) native_down_staged_kernel(const unsigned 
     constexpr int kEntBytes = hb * 36;
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         __syncthreads();
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (size_t) r * L.d_row;
-        for (int u = lane; u < kStDnBytes / 16; u += 32) mxfp4_cp_async_ca_16(wr + u * 16, src + u * 16);
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(grp_ptr[g]) + L.down_off + (size_t) blockIdx.x * kStBuf;
+        for (int u = threadIdx.x; u < kStBuf / 16; u += 256) mxfp4_cp_async_ca_16(buf + u * 16, src + u * 16);
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += entries) {
             const int n = min(entries, e1 - e);
