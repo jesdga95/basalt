@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
+#include "basalt/models/qwen4exp/serve/record_event.hpp"
 #include "basalt/models/qwen4exp/serve/usage_counts.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "engine.hpp"
@@ -14,6 +15,7 @@ bool sync_event(cudaEvent_t ev, const char* what) {
     }
     return true;
 }
+
 }  // namespace
 
 // Seeds the adaptive tier's usage counts from the routing of the prompt just read, so the first adaptation rounds
@@ -272,12 +274,12 @@ bool Engine::adapt() {
                          (int) s.layer, (int) slot, cudaGetErrorString(cudaGetLastError()));
             if (main_live || !pending.empty()) {
                 const basalt::core::OnDevice on0(0);
-                cudaEventRecord(adapt_ev, adapt_stream);
+                (void) record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record");
             }
             for (auto& st : stages)
                 if (st->adapt_live) {
                     const basalt::core::OnDevice ons(st->dev);
-                    cudaEventRecord(st->adapt_ev, st->adapt_stream);
+                    (void) record_event(st->adapt_ev, st->adapt_stream, (int) st->dev, "adaptive stage event record");
                 }
             return false;
         }
@@ -289,12 +291,13 @@ bool Engine::adapt() {
         pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
         if (peer.valid() && peer.has(s.layer, s.in)) promoted.push_back({s.layer, s.in, s.out});
     }
-    if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+    if (!swaps.empty() && !record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) return false;
     (void) main_live;
     for (auto& st : stages)
         if (st->adapt_live) {
             const basalt::core::OnDevice on(st->dev);
-            cudaEventRecord(st->adapt_ev, st->adapt_stream);
+            if (!record_event(st->adapt_ev, st->adapt_stream, (int) st->dev, "adaptive stage event record"))
+                return false;
         }
     // the routing counted since the start (each count adds up to 1 / (1 - --adapt-decay) over its decays: the
     // sum is proportional to the routing itself) - only with --expert-profile-save, else `heat` is empty
@@ -441,7 +444,10 @@ bool Engine::xq_round() {
                           (long long) xq.size(), (long long) n_noplace, (long long) n_novictim,
                           (long long) n_nomargin);
     if (!xq.empty()) {
-        cudaEventRecord(adapt_ev, adapt_stream);
+        if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) {
+            rollback_xq();
+            return false;
+        }
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
@@ -457,6 +463,14 @@ bool Engine::xq_advance(bool wait) {
     if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
     if (xq_stage == 1) {
         const bool timing = basalt::core::diagnostics().decode_timing;
+        // A failure after the eviction landings below must drop the round: re-entering stage 1 would
+        // land them twice.  The victims are already non-resident and the incoming experts were never
+        // marked resident, so dropping the bookkeeping leaves the CPU computing the incoming experts.
+        auto drop_round = [&]() {
+            xq.clear();
+            xq_stage = 0;
+            return false;
+        };
         for (size_t i = 0; i < xq.size(); ++i) {
             const XSwap& x = xq[i];
             // a peer tier that dropped its own copy of the victim this round may have landed it in RAM first: the
@@ -468,9 +482,7 @@ bool Engine::xq_advance(bool wait) {
                 for (size_t j = i; j < xq.size(); ++j)
                     if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
                 res_upload();
-                xq.clear();
-                xq_stage = 0;
-                return false;
+                return drop_round();
             }
             host_res[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
         }
@@ -486,7 +498,7 @@ bool Engine::xq_advance(bool wait) {
             if (x.p2p) {
                 if (!peer.copy_to(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, perr)) {
                     basalt::log::error("basalt serve", "%s", perr.c_str());
-                    return false;
+                    return drop_round();
                 }
                 if (timing)
                     adapt_in_bytes.fetch_add((uint64_t) basalt::kernels::cpu::expert_layout().blob_size(x.layer, x.in),
@@ -496,7 +508,7 @@ bool Engine::xq_advance(bool wait) {
             }
             deferred = true;
         }
-        if (p2p) cudaEventRecord(p2p_ev, adapt_stream);
+        if (p2p && !record_event(p2p_ev, adapt_stream, 0, "adaptive p2p event record")) return drop_round();
         const uint32_t* pw = nullptr;   // this round's landed words and number
         // the landed words let a window use a swapped-in expert on the GPU the moment its own copy lands, which
         // rounds differently from the CPU's: off, a swap's experts are used only from the step that lands them
@@ -514,7 +526,7 @@ bool Engine::xq_advance(bool wait) {
             if (cudaMemcpyAsync(ver.landed_words(), w, (size_t) g.n_layers * 4, cudaMemcpyHostToDevice, adapt_stream) !=
                 cudaSuccess) {
                 basalt::log::error("basalt serve", "the landed words' copy failed: %s", cudaGetErrorString(cudaGetLastError()));
-                return false;
+                return drop_round();
             }
             pw = w;
         }
@@ -550,7 +562,8 @@ bool Engine::xq_advance(bool wait) {
                     }
                 }
                 if (timing) adapt_in_bytes.fetch_add(copied, std::memory_order_relaxed);
-                cudaEventRecord(adapt_ev, adapt_stream);
+                if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record"))
+                    for (auto& ok : xq_copy_ok) ok = 0;   // the drain failed: keep the incoming experts non-resident
                 (void) cudaStreamQuery(adapt_stream);
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
@@ -560,7 +573,7 @@ bool Engine::xq_advance(bool wait) {
             else
                 copies();
         } else {
-            cudaEventRecord(adapt_ev, adapt_stream);
+            if (!record_event(adapt_ev, adapt_stream, 0, "adaptive tier event record")) return drop_round();
             (void) cudaStreamQuery(adapt_stream);
         }
         xq_stage = 2;
