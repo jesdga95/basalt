@@ -511,6 +511,51 @@ int main() {
                       held_pre = p_pre.cards[0].experts;
         CHECK(held_plan == held_start);
         CHECK(held_pre > held_start);
+
+        // Peer pin-map reservation after 53e98419e: main-only host VMM vs portable registration fallback,
+        // including the --peer-exclusive pending=0 startup order (before resident_load).
+        using basalt::models::qwen4exp::engine_local::peer_pin_map_bytes;
+        using basalt::models::qwen4exp::engine_local::PeerPinMapAsk;
+        auto map_fn = [](uint64_t pinned) -> uint64_t { return pinned / 512; };
+        constexpr uint64_t kGiB = 1024ull * kMiB;
+        constexpr uint64_t kTotalExperts = 180 * kGiB;       // e.g. large MoE total expert bytes
+        constexpr uint64_t kComplementEst = 32 * kGiB;       // RAM complement after main + peer VRAM tiers
+        // 1. Post-resident_load, main-only host VMM (pending=0): 0 bytes charged to peer
+        CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, false, true, true, kComplementEst}, map_fn) == 0);
+        // 2. Post-resident_load, portable registration fallback (pending>0): exact pending mapping
+        CHECK(peer_pin_map_bytes(PeerPinMapAsk{kComplementEst, false, false, true, kTotalExperts}, map_fn) ==
+              map_fn(kComplementEst));
+        // 3. Pre-resident_load (--peer-exclusive, pending=0), main-only host VMM: 0 bytes charged to peer
+        CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, true, true, true, kComplementEst}, map_fn) == 0);
+        // 4. Pre-resident_load (--peer-exclusive, pending=0), portable registration fallback: complement estimate, NOT full experts
+        CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, true, false, true, kComplementEst}, map_fn) ==
+              map_fn(kComplementEst));
+        CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, true, false, true, kComplementEst}, map_fn) <
+              map_fn(kTotalExperts));
+        // 5. Pre-resident_load (--peer-exclusive, pending=0), unpinned/non-resident: 0 bytes
+        CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, true, false, false, kComplementEst}, map_fn) == 0);
+
+        // Before/after peer reservation on a tight 8 GiB peer card (32 MiB experts):
+        // charging full expert_total_bytes (360 MiB) vs portable complement (64 MiB) vs main-only host VMM (0 MiB)
+        std::vector<CardRoom> tight_rooms;
+        const GpuCards tight_c = gpu_cards(basalt::program::GpuMode::Peer, {16, 8}, tight_rooms);
+        PeerSpec tight_s;
+        tight_s.deal = PeerDeal::Experts;
+        tight_s.reserve = 128 * kMiB;
+        tight_s.unit.assign(300, 32 * kMiB);
+        const uint64_t keep_old_full = peer_keep_bytes(PeerKeep{kTier, map_fn(kTotalExperts), kSplit, kPrompt}, true);
+        const uint64_t keep_portable = peer_keep_bytes(
+            PeerKeep{kTier, peer_pin_map_bytes(PeerPinMapAsk{0, true, false, true, kComplementEst}, map_fn), kSplit, kPrompt}, true);
+        const uint64_t keep_main_vmm = peer_keep_bytes(
+            PeerKeep{kTier, peer_pin_map_bytes(PeerPinMapAsk{0, true, true, true, kComplementEst}, map_fn), kSplit, kPrompt}, true);
+        MemoryPlan p_old_full, p_portable, p_main_vmm;
+        plan_peers(tight_c, tight_rooms, tight_s, {0, keep_old_full}, p_old_full);
+        plan_peers(tight_c, tight_rooms, tight_s, {0, keep_portable}, p_portable);
+        plan_peers(tight_c, tight_rooms, tight_s, {0, keep_main_vmm}, p_main_vmm);
+        CHECK(p_old_full.why.empty() && p_portable.why.empty() && p_main_vmm.why.empty());
+        CHECK(keep_main_vmm < keep_portable && keep_portable < keep_old_full);
+        CHECK(p_main_vmm.cards[0].experts > p_portable.cards[0].experts);
+        CHECK(p_portable.cards[0].experts > p_old_full.cards[0].experts);
     }
     // an expert tier's placement (ExpertTier::open and plan_ext): 10 layers of 64 experts of 4 MiB, 8 routed
     {

@@ -208,12 +208,8 @@ bool FileExpertSource::plan_cache_complement(
     uint64_t lend_cap = std::numeric_limits<uint64_t>::max();   // the RAM the lend region and the spares may fill up to
     // The lend region stays in a page-locked arena too, while the complement, the swap places and the region fit the
     // budget (the roof, on the derived path); a region that would pass it shrinks below (choose_resident_room).
-    // On a peer start the derived roof keeps the experts and the places alone (complement_lend_room).
     const uint64_t lend_room =
         what_fits ? 0 : detail::complement_lend_room(synthesized_budget, peer_start, budget_bytes, bytes + spare_bytes);
-    if (synthesized_budget && peer_start && lend_from_slot >= 0 && !what_fits)
-        basalt::log::info("basalt", "FileExpertSource: no lend region in the page-locked complement: the experts run on "
-                             "more than one card, so the complement and the swap places take the roof alone");
     if (lend_room > 0) {
         // the budget holds every expert of the complement and the free places for the adaptive swaps: none is left to
         // the files, and the prompt path's lend region is kept in what the budget has left (a budget that holds the

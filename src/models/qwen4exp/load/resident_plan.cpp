@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "context.hpp"
 #include "pin_plan.hpp"
@@ -120,12 +121,28 @@ int resident_plan(Context& context) {
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
-    auto open_peer = [&]() -> int {
+    auto open_peer = [&](bool before_resident_load) -> int {
         // the GDN mixer split loads the first peer's key heads after its tier is filled, beside its prompt buffers
         int d0 = 0;
         cudaGetDevice(&d0);
-        // the RAM copy, when it is registered after the start's pass, maps itself on each card then
-        const uint64_t pin_map = basalt::core::pin_mapping_bytes(context.src->pin_pending());
+        // After 53e98419e, single/peer host VMM maps the RAM complement only on the main card (0 bytes on peers);
+        // portable registration maps across every card. Distinguish both paths and the --peer-exclusive pending=0 order.
+        const uint64_t complement_full = expert_total_bytes - std::min(expert_total_bytes, cache_fill_bytes);
+        uint64_t complement_est = o.peer_exclusive
+            ? complement_full - std::min(complement_full, peer_expert_room())
+            : complement_full;
+        const uint64_t ram_cap = o.resident_budget > 0 ? o.resident_budget : auto_resident_bytes;
+        if (ram_cap > 0) complement_est = std::min(complement_est, ram_cap);
+        const bool host_vmm_main_only = stages.empty() && basalt::platform::kPreferHostVmm &&
+                                        basalt::core::vmm::host_granularity() > 0;
+        const engine_local::PeerPinMapAsk pin_ask{
+            context.src->pin_pending(),
+            before_resident_load,
+            host_vmm_main_only,
+            o.resident_cpu_experts && o.resident_pin,
+            complement_est,
+        };
+        const uint64_t pin_map = engine_local::peer_pin_map_bytes(pin_ask, basalt::core::pin_mapping_bytes);
         // the keep each peer holds before its deal (peer_keep.hpp): the free figure is measured after the tier loads, so
         // the tier's term is 0; the first peer's split and prompt rows load after its tier fills
         const engine_local::PeerKeep keep{0, pin_map, (uint64_t) peer_split_bytes(d0), peer_prompt_bytes()};
@@ -315,7 +332,7 @@ int resident_plan(Context& context) {
     std::vector<std::pair<int32_t, int32_t>> peer_only;   // experts only the peer holds (--peer-exclusive)
     uint64_t peer_only_bytes = 0;
     if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
-        if (const int rc = open_peer()) return rc;
+        if (const int rc = open_peer(/*before_resident_load=*/true)) return rc;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)
                 if (peer.has(l, e)) {
@@ -329,7 +346,7 @@ int resident_plan(Context& context) {
     context.auto_lend_pct = &auto_lend_pct;
     context.kMaxAutoChunk = &kMaxAutoChunk;
     context.auto_ceiling = &auto_ceiling;
-    context.open_peer = open_peer;
+    context.open_peer = [open_peer]() { return open_peer(/*before_resident_load=*/false); };
     context.adapt_fast_on = &adapt_fast_on;
     context.file_cache = &file_cache;
     context.lend_from = &lend_from;
