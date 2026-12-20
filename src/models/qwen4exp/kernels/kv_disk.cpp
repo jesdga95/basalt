@@ -138,12 +138,26 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return false;
     }
     actual_bytes_.vram += ring_idx_bytes;
+    if (cudaMalloc(&d_dev_ctl_, sizeof(KvDiskDevCtl)) != cudaSuccess ||
+        cudaMemset(d_dev_ctl_, 0, sizeof(KvDiskDevCtl)) != cudaSuccess) {
+        err = "kv_disk: cudaMalloc dev_ctl failed";
+        cleanup_on_fail();
+        return false;
+    }
+    actual_bytes_.vram += sizeof(KvDiskDevCtl);
     if (cudaMalloc(&d_ring_slots_, ring_idx_bytes) != cudaSuccess) {
         err = "kv_disk: cudaMalloc ring index buffers failed";
         cleanup_on_fail();
         return false;
     }
     actual_bytes_.vram += ring_idx_bytes;
+    if (cudaMalloc(&d_dev_ctl_, sizeof(KvDiskDevCtl)) != cudaSuccess ||
+        cudaMemset(d_dev_ctl_, 0, sizeof(KvDiskDevCtl)) != cudaSuccess) {
+        err = "kv_disk: cudaMalloc dev_ctl failed";
+        cleanup_on_fail();
+        return false;
+    }
+    actual_bytes_.vram += sizeof(KvDiskDevCtl);
 
     const size_t io_buf_bytes = (size_t) staging_blocks_ * kKvDiskPageBytes;
     const size_t flush_buf_bytes = (size_t) kFlushBatchBlocks * kKvDiskPageBytes;
@@ -190,6 +204,10 @@ void KvDiskBacking::release() {
     if (d_ring_slots_ != nullptr) {
         cudaFree(d_ring_slots_);
         d_ring_slots_ = nullptr;
+    }
+    if (d_dev_ctl_ != nullptr) {
+        cudaFree(d_dev_ctl_);
+        d_dev_ctl_ = nullptr;
     }
 
     free_mapped(h_doorbell_, d_doorbell_);
@@ -520,6 +538,7 @@ void KvDiskBacking::rewind_blocks(int layer, int64_t new_blocks) {
 KvDiskDev KvDiskBacking::dev_for_layer(int layer) const {
     KvDiskDev d{};
     d.doorbell = d_doorbell_;
+    d.dev_ctl = d_dev_ctl_;
     d.miss_blocks = d_miss_blocks_;
     d.miss_slots = d_miss_slots_;
     d.ring_blocks = d_ring_blocks_;
