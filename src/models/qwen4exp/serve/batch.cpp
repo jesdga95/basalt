@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::serve {
 
 uint64_t Engine::row_hash(int c, int t) {
@@ -165,14 +167,8 @@ bool Engine::round_begin(int running, std::string& e) {
         // swaps start here, loans and reads are commands, which drain the pipeline first, and a window whose graphs are
         // held captures nothing)
         int why = 0, why_v = -1, why_r = 0;
-        bool has_vis_imgs = false;
-        if (!mrope_host.empty()) {
-            for (const auto& sv : vis_slot) {
-                if (!sv.imgs.empty()) { has_vis_imgs = true; break; }
-            }
-        }
         if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (has_vis_imgs) why = 2;
+        else if (std::any_of(vis_slot.begin(), vis_slot.end(), [](const SlotVision& s) { return !s.imgs.empty(); })) why = 2;
         else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
         else if (!pipe_experts_home()) why = 7;
         else {
@@ -218,6 +214,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         s.clear_drawn();
     }
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+    tp_recover(false);
     solo_leave(e);
     // both chains settle: the other chain's open commit must land before this window reads the slot state
     if (!commit_settle(e)) return false;

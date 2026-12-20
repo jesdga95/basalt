@@ -96,6 +96,48 @@ class Parser(unittest.TestCase):
                 self.assertEqual([c.arguments for c in calls], [{"message": want}])
                 self.assertEqual(json.loads(streamed), {"message": want})
 
+    def test_nullable_string_and_string_enum_parameters_stay_text(self):
+        tools = [{"name": "lookup", "parameters": {"type": "object", "properties": {
+            "ticket_id": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "note": {"oneOf": [{"type": "string"}, {"type": "null"}]},
+            "version": {"type": ["string", "null"]},
+            "code": {"enum": ["1", "2", "true", "null"]},
+        }}}]
+        cases = (
+            ({"ticket_id": "12345", "note": "true", "version": "1.0", "code": "true"},
+             {"ticket_id": "12345", "note": "true", "version": "1.0", "code": "true"}),
+            ({"ticket_id": "null", "note": "null", "version": "null", "code": "null"},
+             {"ticket_id": None, "note": None, "version": None, "code": "null"}),
+        )
+        for raw_args, want in cases:
+            text = call("lookup", **raw_args)
+            for cuts in ((), range(1, len(text))):
+                with self.subTest(raw_args=raw_args, cuts=bool(cuts)):
+                    _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=cuts)
+                    self.assertEqual([c.arguments for c in calls], [want])
+                    self.assertEqual(json.loads(streamed), want)
+                    for k, expected in want.items():
+                        self.assertIs(type(calls[0].arguments[k]), type(expected))
+                        self.assertIs(type(json.loads(streamed)[k]), type(expected))
+
+    def test_boolean_schema_parameter_parses_cleanly(self):
+        tools = [
+            {"name": "empty", "parameters": {"type": "object", "properties": {"raw": {}}}},
+            {"name": "disabled", "parameters": {"type": "object", "properties": {"raw": False}}},
+            {"name": "direct", "parameters": {"type": "object", "properties": {"raw": True}}},
+            {"name": "via_ref", "parameters": {
+                "type": "object", "properties": {},
+                "oneOf": [{"type": "object", "properties": {"flag": {"$ref": "#/$defs/a~1b"}}}],
+                "$defs": {"a/b": True}}},
+        ]
+        for fn, key, val in (("empty", "raw", "42"), ("disabled", "raw", "42"),
+                             ("direct", "raw", "hello"), ("via_ref", "flag", "42")):
+            text = call(fn, **{key: val})
+            for cuts in ((), range(1, len(text))):
+                _, _, calls, streamed = parse(text, thinking=False, tools=tools, cuts=cuts)
+                self.assertEqual([c.arguments for c in calls], [{key: val}])
+                self.assertEqual(json.loads(streamed), {key: val})
+
     def test_a_call_that_takes_no_arguments_is_still_a_call(self):
         _, _, calls, streamed = parse(THINK + "just do it" + THINK_END + call("ping"))
         self.assertEqual([(c.name, c.arguments) for c in calls], [("ping", {})])
@@ -142,6 +184,28 @@ class Parser(unittest.TestCase):
                                       thinking=False)
         self.assertEqual([c.arguments for c in calls], [{"city": "Paris"}])
         self.assertEqual(json.loads(streamed), {"city": "Paris"})
+
+    def test_a_call_cut_off_mid_markup_does_not_leak_raw_tags(self):
+        cases = (
+            CALL + "get_wea",
+            CALL + "get_weather" + KEY + "city",
+            CALL + "get_weather" + KEY + "city" + KEY_END + VALUE + "Paris</arg_val",
+            CALL + "get_weather" + KEY + "city" + KEY_END + VALUE + "Paris" + VALUE_END + KEY + "days",
+        )
+        for text in cases:
+            with self.subTest(text=text):
+                _, answer, calls, _ = parse(text, thinking=False)
+                self.assertEqual((answer, calls), ("", []))
+
+    def test_a_call_cut_off_after_an_argument_closes_streamed_json(self):
+        text = CALL + "get_weather" + KEY + "city" + KEY_END + VALUE + "Paris" + VALUE_END + KEY + "days"
+        _, answer, calls, streamed = parse(text, thinking=False)
+        self.assertEqual((answer, calls), ("", []))
+        self.assertEqual(json.loads(streamed), {"city": "Paris"})
+        parser = GlmParser(thinking=False, tools=TOOLS, stream_tools=False)
+        parser.feed(text)
+        self.assertEqual(parser.finish(), [])
+        self.assertEqual(parser.finish(), [])
 
     def test_a_nearer_miss_of_a_marker_stays_answer_text(self):
         text = "Answer: " + KEY.replace(">", " >", 1) + " is not how the format opens one."

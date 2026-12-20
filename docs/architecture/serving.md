@@ -28,6 +28,11 @@ The protocol text and error paths are shared contracts with the Python server an
 change preserves those contracts and is checked against a frozen engine with fixed expert placement, including batch
 slots, cancellation and conversation restoration.
 
+On the Python side, `ProcessEngine` keeps the admission queue and its locks across restarts.
+Each launch gets an `EngineRun` with its own pipes, write lock, reply queues and telemetry.
+Readers and outstanding solo requests stay attached to that run through shutdown. If a pipe
+is still blocked when shutdown stops waiting, the last reader closes the streams when it exits.
+
 A prompt with multiple media blocks also checkpoints immediately before the final block, alongside the existing
 checkpoint after it. Changing that block can resume from the earlier boundary; changing only the following question
 can resume from the later one. Image keys include both content and token position. The checkpoint uses the model's
@@ -65,6 +70,18 @@ Retained captures reserve at most 256 KiB of spare payload per buffer when exten
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
 
+### Pictures and videos a conversation has read
+
+Clients send a conversation's pictures and videos with every turn. A request's embeddings file (`GENI`) holds a head per
+picture or video, with its identity (from the digest of its rows), and behind it the encoder's records. The identity stands
+for the rows in the conversation's picture keys, so a picture the engine has read in an earlier request goes as its head
+alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
+pictures, however many the history holds.
+
+The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
+rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
+and the server sends the request again with those rows, from its cache or encoded again.
+
 ### Image embedding handles
 
 The server's opt-in diagnostic `--media-cache` reuses immutable image embeddings with
@@ -80,4 +97,5 @@ them, then drops the affected handles so later requests use those bytes directly
 Attaching another engine also drops handles. The verified Python bytes share the
 existing image cache budget and eviction lifetime. Engines without the capability,
 sidecar vision and videos retain the SVE protocol. Mixed image/video requests use
-SVE for every record. The existing KV checkpoint policy applies.
+SVE for every record. With the option on, no picture goes by its identity alone. The
+existing KV checkpoint policy applies.

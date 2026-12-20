@@ -71,6 +71,19 @@ int run_prompt_parts_test() {
               "the slot takes the checkpoint when it reaches it, mid-read or at the last token, and never without one");
     }
     {
+        using basalt::program::serve::lag_turn_checkpoint;
+        check(lag_turn_checkpoint(2060, 2060, 2061, 1),
+              "a one-row turn tail is read with the part before it when the checkpoint lags a row");
+        check(!lag_turn_checkpoint(2060, 2060, 2062, 1), "a tail longer than the lag stays its own part");
+        check(lag_turn_checkpoint(100, 100, 140, 40) && !lag_turn_checkpoint(100, 100, 141, 40),
+              "a turn tail fits the lag at the limit and not past it");
+        check(!lag_turn_checkpoint(100, 100, 100, 2048) && !lag_turn_checkpoint(100, 101, 101, 2048),
+              "a turn at the last token and an earlier stop keep their part");
+        check(!lag_turn_checkpoint(0, 0, 10, 2048) && !lag_turn_checkpoint(-1, -1, 10, 2048),
+              "the prompt's start or no turn checkpoint is no turn tail");
+        check(!lag_turn_checkpoint(100, 100, 101, 0), "a model without a checkpoint lag reads the tail as its own part");
+    }
+    {
         using Groups = std::vector<std::vector<size_t>>;
         struct Slot { int64_t p, pend_check; std::vector<int> pend; };
         std::vector<Slot> slots(8, Slot{8, 24, std::vector<int>(20)});
@@ -240,6 +253,10 @@ int run_prompt_parts_test() {
         std::vector<int32_t> ids(65, 1);
         std::fill(ids.begin() + 30, ids.begin() + 40, 8);
         check(media_end_boundary(imgs, ids, 8, -1) == 40, "after-media anchor is the exact final pad edge");
+        std::vector<int32_t> adj(65, 1);
+        std::fill(adj.begin() + 10, adj.begin() + 25, 8);
+        check(media_end_boundary(std::vector<Image>{{10}, {16}}, adj, 8, -1) == 25,
+              "adjacent images place the after-media anchor at the end of the final image");
         check(media_end_boundary(imgs, ids, 7, -1) == -1, "a missing pad run creates no after-media anchor");
         check(media_end_boundary(imgs, ids, 7, 8) == 40, "video pads use the same media edge");
         check(media_end_boundary(std::vector<Image>{}, ids, 8, -1) == -1, "text has no media edge");
