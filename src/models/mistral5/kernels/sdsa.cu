@@ -173,8 +173,10 @@ constexpr int kKeyWords = kIdxDim / 4 + 1;
 template <int kKeys, int kThreads>
 constexpr int kKeyTileLoads = (kKeys * kKeyWords + kThreads - 1) / kThreads;
 
+// The array-reference bounds below are written out: a template-id with two arguments in such a bound is misparsed
+// by both the clang host front end and nvcc's device front end.
 template <int kKeys, int kThreads>
-__device__ __forceinline__ void key_tile_load(uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
+__device__ __forceinline__ void key_tile_load(uint32_t (&kw)[(kKeys * kKeyWords + kThreads - 1) / kThreads],
                                               const uint8_t* __restrict__ idx, int64_t cs, int64_t key0, int64_t n) {
 #pragma unroll
     for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
@@ -187,7 +189,7 @@ __device__ __forceinline__ void key_tile_load(uint32_t (&kw)[kKeyTileLoads<kKeys
 }
 
 template <int kKeys, int kThreads>
-__device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
+__device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[(kKeys * kKeyWords + kThreads - 1) / kThreads],
                                                uint8_t (*sb)[kScoreLd], float* sks) {
 #pragma unroll
     for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
