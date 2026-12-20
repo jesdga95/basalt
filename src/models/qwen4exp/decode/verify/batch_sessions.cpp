@@ -1,4 +1,5 @@
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -45,8 +46,11 @@ struct SlotsArena {
 
 }  // namespace
 
-uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t) {
-    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, k, max_t)).bytes : 0;
+uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold) {
+    if (slots <= 0) return 0;
+    const int64_t rows = plan_rows(g, k, max_t);
+    const int fold_mode = !fold ? 0 : exp_flag("gdn_fold_check", 0) != 0 ? 2 : 1;   // check mode keeps a shadow
+    return SlotsArena(g, slots, rows).bytes + fold_bytes(g, slots, (int) rows, fold_mode);
 }
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {

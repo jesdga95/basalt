@@ -44,6 +44,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
   src/models/qwen4exp/serve/commands.cpp
+  src/models/qwen4exp/serve/fold_selftest.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/kv_pool_floor.cpp
   src/models/qwen4exp/serve/loans.cpp
@@ -105,6 +106,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
+  # the GDN fold's books: windows, keeps, settles, restores, zeros and their refusals (host only)
+  add_executable(qwen4exp_fold_book_test tests/models/qwen4exp/fold_book_test.cpp)
+  target_include_directories(qwen4exp_fold_book_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_fold_book_test PRIVATE warnings)
+  basalt_cpu_test(NAME qwen4exp_fold_book_test COMMAND qwen4exp_fold_book_test)
   add_executable(qwen4exp_verify_table_puts_test tests/models/qwen4exp/verify_table_puts_test.cpp)
   target_include_directories(qwen4exp_verify_table_puts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_verify_table_puts_test PRIVATE warnings)

@@ -21,11 +21,11 @@
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
-#include "basalt/core/decode_host_timing.hpp"
 #include <functional>
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/models/qwen4exp/decode/decode_trace.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
@@ -67,51 +67,6 @@ struct VerifyHits {
     int64_t n_slots = 0;   // how many (for the device copy)
     int64_t blob = 0;
 };
-
-/// --profile: the GPU's idle time between a verify window and the draft round after it, and back (from globaltimer
-/// stamps of the window's first and last kernels and the drafter's), summed for profile_report.
-struct DecodeGaps {
-    unsigned long long verify_end = 0, draft_end = 0, verify_prev_end = 0;
-    double v2d = 0, d2v = 0, draft_gpu = 0;
-    long long n_v2d = 0, n_d2v = 0;
-    // host time between marks on the decode loop's path (mark(i) adds the time since the last mark to hms[i])
-    bool host_on = false;
-    double hms[32] = {};
-    std::chrono::steady_clock::time_point hlast{};
-    void mark(int i) {
-        DecodeHostTiming::mark(i);
-        if (!host_on) return;
-        const auto n = std::chrono::steady_clock::now();
-        if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
-        hlast = n;
-    }
-};
-DecodeGaps& decode_gaps();
-
-/// --exp host_ev=1: stream events at the decode loop's graph launches (verify, commit, draft), resolved into GPU-side
-/// spans and idle gaps per window at the end of a request.
-struct DecodeEvents {
-    enum Kind { kVerifyPre, kVerifyPost, kCommitPre, kCommitPost, kDraftPre, kDraftPost, kRunEntry, kKinds };
-    bool on = false;
-    std::vector<cudaEvent_t> ev;     // [window * kKinds + kind]
-    std::vector<char> set;
-    size_t window = 0;
-    cudaEvent_t cal = nullptr;       // clock alignment: the host time of GPU time zero (ms)
-    double cal_host = 0;
-    std::vector<unsigned> tags;      // per window: what the host did around it (bit per kind of work)
-    void tag(unsigned bits) { if (on && window < tags.size()) tags[window] |= bits; }
-    std::vector<std::array<double, 10>> hs;   // per window: host times (ms) of the loop's stations
-    void stamp(int i) {
-        if (!on || window >= hs.size()) return;
-        hs[window][(size_t) i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
-    void enable(size_t max_windows);
-    void next_window() { if (on) ++window; }
-    void record(Kind k, cudaStream_t s, size_t ahead = 0);
-    /// per-window medians and means (ms) of the spans and gaps; clears the trace
-    std::string report();
-};
-DecodeEvents& decode_events();
 
 /// The routed-expert counts of every verifier's zero-doorbell windows, summed into `out` ([n] counts, n = n_layers *
 /// n_expert; they only grow, wrapping at 2^32: a reader takes differences). False when no verifier keeps them. Copied
@@ -199,8 +154,12 @@ public:
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
                                 int64_t max_cells, int max_t);
     /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
-    /// rows with `k` routed experts a token.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
+    /// rows with `k` routed experts a token, and with `fold` the GDN fold's (fold_rule).
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, bool fold);
+    /// The GDN fold runs on every batch window of a server with two or more slots on one card, a K/V with batch kernels,
+    /// the MTP drafter alone (`mtp_only`), no image input and a width whose batch GDN runs in place.
+    static bool fold_rule(const ModelGeometry& g, bool serve, int batch, bool one_card, bool slot_windows, bool mtp_only,
+                          bool vision);
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
     static void prepare_device();
@@ -401,11 +360,65 @@ public:
                            PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Keep the first n_keep[s] (1..lens[s]) rows of segment s: its slot's state advances by those tokens only and
     /// is exactly what a solo commit of that many leaves.
-    bool commit_slots(const int* n_keep, std::string& err);
+    /// With the GDN fold on, `keep` names the window: its ticket and its slots as their sessions hold them.
+    struct FoldKeep {
+        uint64_t ticket = 0;
+        const int* slots = nullptr;
+        const uint32_t* gens = nullptr;
+        int n = 0;
+    };
+    bool commit_slots(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     /// The same in two halves: `begin` stages the counts and launches the commit graph, `end` waits for it.  What
     /// does not read the committed state (the draft layer from the window's rows) can run between them.
-    bool commit_slots_begin(const int* n_keep, std::string& err);
+    bool commit_slots_begin(const int* n_keep, std::string& err, const FoldKeep* keep = nullptr);
     bool commit_slots_end(std::string& err);
+
+    // ---- the GDN fold (fold_rule; fold_book.hpp, decode/verify/gdn_fold.hpp) ----
+    // A batch commit leaves each multi-row segment's kept rows pending in its slot's rows of P instead of replaying them
+    // into the state; the slot's next fold window replays them in its recurrence's prologue (the same bits), or a settle
+    // does before anything else reads or writes the state.
+    /// mode 1 on, 2 checked against a shadow.  After init_slots and before any batch graph is captured, where
+    /// fold_fits.
+    bool fold_init(int mode, std::string& err);
+    /// The verifier can take the fold: one card and every layer, a width whose batch GDN runs dec_gdn_rec_seg_split, no
+    /// GDN head split.  False with the reason in `why`.
+    bool fold_fits(std::string& why) const;
+    bool fold_on() const { return fold_ != nullptr; }
+    /// The last batch window's ticket (0: none) and a slot's generation: a keep names both.
+    uint64_t fold_ticket() const;
+    uint32_t fold_gen(int slot) const;
+    /// Slots' GDN states current: an open commit confirmed, pending rows replayed (one launch for the slots, then a
+    /// sync).  Refuses a slot whose state is indeterminate or being restored.  `writes`: the caller writes the state
+    /// next (check mode re-reads it before the slot's next fold window).  No slots (n = 0): every slot.
+    bool fold_settle(const int* slots, int n, const char* why, bool writes, std::string& err);
+    /// A restore writes the slot's state: settled, then nothing uses it until fold_restored.
+    bool fold_restore_begin(int slot, std::string& err);
+    bool fold_restored(int slot, std::string& err);
+    /// The slot's state memory goes back with its cells: in check mode its outgoing state is compared first; then nothing
+    /// uses it until a zero or a restore.  False when that check failed (the slot is released either way).
+    bool fold_release(int slot, std::string& err);
+    /// The slot was zeroed (ok: the zero's own sync succeeded) - a new owner.
+    void fold_zeroed(int slot, bool ok);
+    /// Check mode, before a zero: the outgoing owner's state settled and compared with the shadow (a state boundary).
+    bool fold_zero_check(int slot, std::string& err);
+    /// The last window, confirmed here, failed in its caller (its experts' pool): its keep is refused and its slots are
+    /// indeterminate until a zero or a restore.
+    void fold_revoke_window();
+    /// The teardown line's part: windows, rows folded, stashed and settled, settles by reason, check counts and verdict.
+    std::string fold_summary();
+    bool fold_check_failed() const;   ///< check mode's verdict is not a pass (fold_summary reads the counts first)
+    /// The slot's pending rows (0 when its state is current), for the fold self-test.
+    int fold_pending(int slot) const;
+    /// The slot's state is current: no pending rows, nothing released or indeterminate (true with the fold off).
+    bool fold_current(int slot) const;
+    /// Check mode, the fold self-test: hashes of a sampled slot's live GDN state, its shadow and its rows of P (the
+    /// device idle).
+    bool fold_digest(int slot, uint64_t d[3], std::string& err);
+    /// The next batch window's staging fails right after its outstanding ticket died (the fold self-test).
+    void fold_fail_next_stage();
+    /// Check mode's counts for a sampled slot (slot -1: both): window comparisons, differing words; boundary
+    /// comparisons, differing words.  False when the slot is not sampled or the counts cannot be read.
+    bool fold_counts(int slot, uint64_t c[4], std::string& err);
     /// A slot's sampling (temperature / top_p / top_k / min_p / seed / penalties, the histories by set_batch_history):
     /// its row is drawn again on the last stage with Philox(seed, position), as a solo window draws it.  Greedy by
     /// default.  Set on the first stage, it reaches the last.
@@ -579,6 +592,30 @@ private:
     bool pdl_off_ = false;                 ///< ... a window failed to capture with it: the later ones go without
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
+    struct GdnFold;
+    GdnFold* fold_ = nullptr;   // fold_init
+    void fold_free();
+    /// A slot's GDN state of layer 0, as the segment tables address it (layer l's at + l * gdn_floats).
+    float* fold_gdn_base(int slot) const;
+    bool fold_confirm_commit(std::string& err);
+    void fold_commit_end(bool ok);
+    bool fold_stage(const int* slots, const int* lens, int S, std::string& err);   // stage_batch's fold half
+    void fold_launched(const int* slots, int S);   // the staged lengths
+    void fold_window_end(bool ok);
+    bool fold_window_read(std::string& err);
+    bool fold_window_check(std::string& err);
+    std::string fold_verdict() const;
+    bool fold_keep(const int* n_keep, const FoldKeep* keep, std::string& err);
+    void fold_commit_launched(const int* n_keep, bool ok);
+    bool fold_boundary_check(int slot, std::string& err);
+    bool fold_poll(std::string& err);
+    bool fold_check_ok(std::string& err) const;
+    void fold_note(int i, const uint64_t before[4], int at, const char* where);
+    // the graphs' parts: the tables' copies, a layer's recurrence, the commit's stash
+    void fold_record_inputs(int T, cudaStream_t cs);
+    void fold_record_layer(int64_t gi, const basalt::kernels::DecRecArgs& ra, int n, cudaStream_t cs);
+    void fold_record_commit(int R, cudaStream_t cs);
+    static uint64_t fold_bytes(const ModelGeometry& g, int slots, int max_t, int mode);
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
     /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which

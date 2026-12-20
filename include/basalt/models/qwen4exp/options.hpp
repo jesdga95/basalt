@@ -154,4 +154,7 @@ inline int window_rows(const Options& o) {
     return o.window_rows > 0 ? o.window_rows : basalt::kernels::verify_window_rows(o.batch, o.spec);
 }
 
+/// The MTP drafter drafts alone (no block drafter beside it or in its place), once the drafter is decided.
+inline bool mtp_drafts_alone(const Options& o) { return !o.mtp.empty() && o.spec >= 2 && o.dflash2.empty() && o.dmtp.empty(); }
+
 }  // namespace basalt::models::qwen4exp

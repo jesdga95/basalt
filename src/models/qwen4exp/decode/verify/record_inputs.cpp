@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "gdn_fold.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -82,6 +83,7 @@ bool Verifier::WindowRecorder::inputs() {
         copy_i32_from_mapped((int32_t*) v_.segf_, (const int32_t*) v_.m_segf_, (int64_t) std::min(T, v_.segf_cap_) * kSegRowWords, cs);
         copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (kQsaSegMaxRows + kVerifyMaxT) * kQsaSegWords, cs);
         if (ple_on) ple_hist_gather(v_.ple_work_, v_.d_ple_slots_, v_.segb_, HS, T, cs);
+        if (v_.fold_ != nullptr) v_.fold_record_inputs(T, cs);
     }
     // per-row positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     pos_k = v_.pos_ + MT * NH;

@@ -65,6 +65,7 @@ bool SessionRuntime::swap_in(int b) {
     if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
+    if (r.ok()) r = s.running_restore_begin(sl.p);
     if (r.ok()) r = s.running_state(sl.p, false, rs);
     if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {basalt::model::Status::Error, "the running state's size"};
     if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
