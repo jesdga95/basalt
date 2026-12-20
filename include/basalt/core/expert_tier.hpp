@@ -752,5 +752,8 @@ void unpermute_mxfp4_down_gpu(const uint8_t* src_colmajor, uint8_t* dst_rowmajor
                               cudaStream_t stream);
 void unpermute_mxfp4_down_inplace_gpu(uint8_t* down_dev, uint8_t* scratch_dev, int n_embd, int n_ff,
                                       cudaStream_t stream);
+void unpermute_mxfp4_down_batch_inplace_gpu(uint8_t* down_base, size_t slot_stride, int n_experts,
+                                            uint8_t* scratch_dev, int scratch_slots, int n_embd, int n_ff,
+                                            cudaStream_t stream);
 
 }  // namespace basalt::core

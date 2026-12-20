@@ -133,8 +133,11 @@ private:
 
     Mistral5Model& m_;
     std::unique_ptr<Work> w_;
+    static constexpr int kUnpermChunks = 4;
     cudaStream_t copy_ = nullptr;
+    cudaStream_t unperm_st_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
+    cudaEvent_t unperm_ev_[kUnpermChunks] = {};
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     PromptBuffers bufs_;
     bool began_ = false;
@@ -153,6 +156,7 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     uint8_t* unperm_scr_ = nullptr;
+    int unperm_slots_ = 0;
     int stage_n_ = 0;
     struct Staged {
         int k;
