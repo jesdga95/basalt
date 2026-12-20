@@ -370,15 +370,15 @@ int main() {
         };
 
         // Case 5: Multi-class bin-packing deadlock rescue via D2D BFS relocation in restore_enqueue().
-        // Experts 0..15 are large (Q8_0), 16..47 are small (Q4_K); all 48 fit on card.
+        // Experts 0..31 are small (Q4_K), 32..47 are large (Q8_0); all 48 fit on card.
         // Touch only small experts so lend() packs them into ALL kept slots (including kept Q8_0 slots) and evicts
-        // large experts 0..15; reclaim(restore=true) must relocate small experts into reopened Q4_K slots and restore
+        // large experts 32..47; reclaim(restore=true) must relocate small experts into reopened Q4_K slots and restore
         // 100% (192/192) residency with exact bytes.
         {
             const std::string mp = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_mc_bfs.bin";
             std::vector<uint8_t> mdata;
             std::vector<core::ExpertTierSpec::Layer> mlayers;
-            const int mfd = build_mixed_file(mp, [](int, int e) { return e < 16; }, mdata, mlayers);
+            const int mfd = build_mixed_file(mp, [](int, int e) { return e >= 32; }, mdata, mlayers);
             CHECK(mfd >= 0);
             core::ExpertTierSpec sp;
             sp.area = "basalt test";
@@ -407,10 +407,15 @@ int main() {
                 int n_init = 0;
                 CHECK(verify_mixed(tier, mdata, mlayers, n_init));
                 CHECK(n_init == kLayers * kExperts);
-                // Stamp ONLY small experts (16..47) so keep_hottest packs small experts into kept big slots
+                // Seeding stamps in profile order even when a larger expert follows a smaller one.
+                const int32_t boundary[] = {31, 32};
+                uint64_t recency[2]{};
+                tier.stamps_of(0, boundary, 2, recency);
+                CHECK(recency[0] < recency[1]);
+                // Stamp ONLY small experts (0..31) so keep_hottest packs small experts into kept big slots
                 for (int round = 0; round < 2; ++round) {
                     for (int l = 0; l < kLayers; ++l) {
-                        for (int e = 16; e < kExperts; e += 4) {
+                        for (int e = 0; e < 32; e += 4) {
                             const int32_t ids[4] = {e, e + 1, e + 2, e + 3};
                             tier.begin_token();
                             core::ExpertTier::Lookup lk; CHECK(tier.lookup(l, ids, 4, lk, err));
@@ -431,7 +436,7 @@ int main() {
                 CHECK(verify_mixed(tier, mdata, mlayers, n_after));
                 CHECK(n_after == kLayers * kExperts);
                 for (int l = 0; l < kLayers; ++l)
-                    for (int e = 0; e < 16; ++e)
+                    for (int e = 32; e < kExperts; ++e)
                         CHECK(tier.locate(l, e).dev != nullptr);
             }
             // Leave just the first segment. Slots are interleaved across layers, so the
@@ -457,6 +462,7 @@ int main() {
                         CHECK(loan.locate(first_empty, e).dev == nullptr);
                     }
                     CHECK(retained == 1);
+                    CHECK(loan.locate(first_empty - 1, kExperts - 1).dev != nullptr);
                     CHECK(loan.reclaim(err, /*restore=*/true));
                     for (int e = 0; e < kExperts; ++e)
                         CHECK(loan.locate(first_empty, e).dev != nullptr);

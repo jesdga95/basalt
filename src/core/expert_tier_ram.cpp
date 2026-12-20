@@ -584,37 +584,18 @@ void ExpertTier::set_base(int64_t per_layer) {
 void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     if (!base_ready()) return;
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
-    const bool allow_base = homes_.main == 0;
+    // Placement stamps each copy. Keep profile order so a later prompt loan
+    // chooses survivors by recency independently of the expert sizes.
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
-        if (!sized) {
-            for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
-                const int e = ranked(l, (int) r);
-                if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-                if (!bulk_place(l, e)) break;
-                ++placed;
-            }
-            continue;
-        }
-        // Multi-class slots: sort top target experts largest-first so large experts claim large slots before small ones,
-        // and relocate smaller resident copies via BFS augmenting paths if an oversized kept slot is occupied.
-        std::vector<int> cands;
-        cands.reserve((size_t) std::min<int64_t>(n, n_expert_));
-        for (int64_t r = 0; r < n_expert_ && (int64_t) cands.size() < n; ++r) {
-            const int e = ranked(l, (int) r);
-            if (pinned(l, e) && res_[(size_t) l * n_expert_ + e] < 0) cands.push_back(e);
-        }
-        std::stable_sort(cands.begin(), cands.end(), [&](int a, int b) {
-            return blob_bytes_at(l, a) > blob_bytes_at(l, b);
-        });
-        int64_t placed = 0;
-        for (int e : cands)
-            if (place_with_reloc(l, e, allow_base)) ++placed;
-        for (int64_t r = 0; r < n_expert_ && placed < n; ++r) {
+        for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (std::find(cands.begin(), cands.end(), e) != cands.end()) continue;
-            if (place_with_reloc(l, e, allow_base)) ++placed;
+            if (!place_with_reloc(l, e, homes_.main == 0)) {
+                if (sized) continue;
+                break;
+            }
+            ++placed;
         }
     }
 }
