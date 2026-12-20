@@ -137,3 +137,17 @@ Reproduce any row against `ref_glimmer15_bf16_assistant.safetensors` with:
 ```sh
 basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality --quality-ref ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
 ```
+
+## 8-bit packs
+
+An 8-bit pack rounds the BF16 checkpoint's embedding, head and projections to MXFP8: per 32 values the smallest power of
+two that brings the largest magnitude within E4M3's 448, each value divided by it and rounded to the nearest E4M3 code
+(ties to even). The norms, the vision tower, the drafter and the KV cache are as in the NVFP4 pack.
+
+- **Embedding:** a token's row is its codes times their scales, exact in fp32, then the norm.
+- **Decode:** a product's input rows are rounded to Q8_1 (int8 with an fp16 scale per 32 values) and multiplied with the
+  MXFP8 weights on the tensor cores, each block's dot exact, the sums in fp32 in one fixed order (W8A8): a row's bits do
+  not depend on the window's other rows. The MLP's SwiGLU is taken in fp32 and rounded to Q8_1 for the down projection.
+- **Prompt:** a product's input rows are rounded to MXFP8 (E4M3 codes, a power-of-two scale per 32 values) and multiplied
+  on the block-scaled FP8 tensor cores with FP32 accumulation. The SwiGLU is fused into the gate and up product, written
+  as fp16 and rounded to MXFP8 for the down projection.
