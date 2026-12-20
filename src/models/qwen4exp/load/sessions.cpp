@@ -725,13 +725,30 @@ int sessions(Context& context) {
     const bool df_on = dflash2.on();
     // the DMTP drafter (the pack's dmtp section): the MTP's T1 plus a block for T2..T7; one ring set per slot
     basalt::core::DmtpDrafter dmtp;
-    if (!o.dmtp.empty() && o.spec >= 2 &&
-        !dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1),
-                   std::min(o.max_context, (int64_t) 262144), basalt::core::dmtp_weights_of(o.dmtp_weights), err)) {
-        basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
-        return 1;
+    const bool dm_on = !o.dmtp.empty() && o.spec >= 2;
+    basalt::core::DmtpConfig dm_config;
+    if (dm_on) {
+        const int slots = std::max(o.batch, 1);
+        const int64_t cells = std::min(o.max_context, (int64_t) 262144);
+        const auto format = basalt::core::dmtp_weights_of(o.dmtp_weights);
+        auto prepare = [&, slots, cells, format](std::string& why) {
+            const bool loaded = dmtp.load(srcs.dmtp, srcs.mtp_draft_vocab, model_file.meta(), g, slots, cells, format, why);
+            srcs.dmtp.held.reset();
+            return loaded;
+        };
+        // Only the automatic, single-card cache can reserve the draft weights before
+        // they are allocated. Its sizing still needs the head's binding geometry.
+        if (!g.dense() && !multi_gpu && o.peer_device < 1 && o.expert_cache < 0 && slots == 1) {
+            if (!basalt::core::DmtpConfig::from_meta(model_file.meta(), g, srcs.dmtp.bytes, dm_config, err))
+                return fatal_start_error(err);
+            context.dmtp_config = &dm_config;
+            context.dmtp_bytes = basalt::core::DmtpDrafter::plan_bytes(dm_config, g, slots, srcs.dmtp.bytes, 0, cells, format);
+            context.prepare_dmtp = prepare;
+        } else {
+            if (!prepare(err)) return fatal_start_error(err + vram_free_note());
+            context.dmtp_config = &dmtp.config();
+        }
     }
-    const bool dm_on = dmtp.on();
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
     const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any

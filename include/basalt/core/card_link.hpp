@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace basalt::core {
@@ -16,7 +17,8 @@ int enable_peer_access(int n, int& tried);
 /// by more than a tenth, and a plateau counts only after a second of rounds, so a link still stepping up from idle
 /// reaches its top speed. -1 when the probe cannot
 /// run. `samples`, when given, gets every accepted burst's reading, rounds separated by |.
-double probe_h2d_gbps(std::string* samples = nullptr);
+/// `quiet` drains concurrent host reads before the last round so at least one round has the link to itself.
+double probe_h2d_gbps(std::string* samples = nullptr, const std::function<void()>& quiet = {});
 
 /// Bytes free on `device` now; 0 when it cannot be read.
 uint64_t card_free_bytes(int device);
