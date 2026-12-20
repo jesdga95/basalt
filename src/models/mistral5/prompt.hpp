@@ -85,6 +85,7 @@ public:
     int pass_limit() const;
     /// The work's streams and rows to chunk `s` of the pass.
     void use(int s);
+    bool tiled_pass() const { return tile_ && pass_cap() > 1; }
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
@@ -130,7 +131,7 @@ private:
     std::unique_ptr<Work> w_;
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
-    int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+    int32_t* io_h_ = nullptr;           // pinned IO and routing maps for tiled chunks
     PromptBuffers bufs_;
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
@@ -142,11 +143,22 @@ private:
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
-    // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
+    // the experts: [n_moe][n_expert] up and down matrix addresses; two staging banks for layers or tiles
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    // When two full layers cannot fit, alternate pairs of bounded RAM tiles.
+    int tile_ = 0;
+    struct Group {
+        float *rw = nullptr, *out = nullptr;
+        void* latent = nullptr;
+        ExpertBufs products;
+    };
+    std::vector<Group> groups_;
+    int current_ = 0;
+    uint64_t extra_pass_bytes_ = 0;
+    void tiled_products(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
     struct Staged {
         int k;
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
@@ -170,7 +182,7 @@ private:
     std::vector<std::vector<Staged>> ram_;           // [moe layer] the experts copied in, by staging slot
     // the pass: each chunk's streams [rows_][kStreams][E] and rows [2][rows_] (chunk 0's are the work's own)
     static constexpr int kMaxPass = 64;
-    static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
+    static constexpr int kPassChunks = 3;   // full chunks per pass; smaller tiles subdivide that budget
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false, first_pending_ = false;

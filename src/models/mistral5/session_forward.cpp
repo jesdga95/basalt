@@ -349,7 +349,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
-        if (b.moe.layer >= 0) {
+        if (b.moe.layer >= 0 && only_block >= 0 && prompt_->tiled_pass()) {
+            // The prepass computed the routed products for all chunks. Combine
+            // this chunk before its mixer reuses the expert rows.
+            moe_finish(w, b.moe, rows, true, w.routed);
+            step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
+        } else if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
             if (fork) {   // the card's own experts beside the mixer
                 // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first

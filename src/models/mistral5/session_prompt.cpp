@@ -65,9 +65,22 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     break;
                 }
             }
+            const auto& block = m_.blocks()[bi];
+            if (prompt_->tiled_pass() && block.b.kind != Kind::Mlp && block.moe.layer >= 0) {
+                // Each chunk committed its residual at the previous block. Its router
+                // reads that state before the mixer; the reads have no side effects.
+                for (int s = 0; s < S; ++s) {
+                    prompt_->use(s);
+                    prompt_->hold(s + 1 < S);
+                    const StreamRead read{block.moe.read, block.moe.norm, w.xr, nullptr};
+                    stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1,
+                                g_.rms_eps, n_of(s), E, stream_);
+                    moe_start(w, block.moe, w.xr, n_of(s), true);
+                }
+            }
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
-                prompt_->hold(s + 1 < S);
+                prompt_->hold(!prompt_->tiled_pass() && s + 1 < S);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
         }

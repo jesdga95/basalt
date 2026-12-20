@@ -76,3 +76,10 @@ basalt-bench --model Mistral-5-Nano-Preview-MXFP4.basalt --quality ref_mistral5_
 
 The reference file and corpus are the `mistral5-nano-preview/` folder of
 [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) ([scoring a pack](quality-suite.md#score-a-basalt-pack)).
+
+## Tiled prefill
+
+`--tiled-prefill` is off by default and reported as lossy. On one card with all experts backed by RAM,
+it can speed up prompt reads when two full layers of staging cannot fit. The tiled path keeps Q8_1
+activations for projections and routed products and evaluates every selected expert. The chunks use a
+different DeltaProduct scan order and batched reductions. Even with frozen placement, greedy output can change.

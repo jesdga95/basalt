@@ -1,0 +1,60 @@
+// CPU checks for the bounded prompt staging planner.
+#include "models/mistral5/prompt_tiles.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+namespace tiles = basalt::models::mistral5::tiles;
+
+void check(bool ok, const char* what) {
+    if (!ok) {
+        std::fprintf(stderr, "prompt tiles: %s\n", what);
+        std::exit(1);
+    }
+}
+}  // namespace
+
+int main() {
+    constexpr uint64_t slot = 3ull << 20;
+    constexpr int rows = 8192;
+    const auto work = [](int width) { return (uint64_t) width << 18; };
+    const auto extra = [](int n, int width) { return (uint64_t) (n - 1) * width << 16; };
+    const auto refuse = [](uint64_t) { return false; };
+    const auto request = [&](int length, int off, uint64_t available, auto borrow) {
+        return tiles::plan(length, rows, 512, 16, off, slot, available, work, extra, borrow);
+    };
+    check(!request(rows, 512, 0, refuse).experts, "no room and no loan");
+    check(!request(rows, 0, 4ull << 30, refuse).experts, "all experts resident");
+    for (int width : {8, 16, 32, 64}) {
+        const uint64_t need = work(rows) + basalt::core::cuda_malloc_bytes(2ull * (width + 1) * slot + 4096);
+        const auto p = request(rows, 512, need, refuse);
+        check(p.experts == width && p.chunks == 1 && p.width == rows, "exact staging boundary");
+        const auto less = request(rows, 512, need - 1, refuse);
+        check(less.chunks != 1 || less.experts < width, "one byte short");
+        for (int e = 0; e < 512; ++e) {
+            const int bank = tiles::bank(e, width);
+            check(bank == 0 || bank == 1, "bank bounds");
+            check(tiles::bank(e + width, width) != bank, "alternate copy and product");
+        }
+    }
+    const uint64_t budget = work(rows / 2) + extra(2, rows / 2) + (128ull << 20);
+    int accepted = 0;
+    const auto loan = request(rows, 512, 0, [&](uint64_t bytes) {
+        if (bytes > budget) return false;
+        ++accepted;
+        return true;
+    });
+    check(loan.chunks == 2 && loan.width == rows / 2 && loan.experts == 16 && accepted == 1, "one successful loan");
+    check(loan.extra + work(loan.width) + loan.staging <= budget, "include all scratch in loan");
+    check(!request(rows / 2 + 16, 512, budget, refuse).experts, "leave a window-sized tail to decode");
+    for (int n = 513; n <= 3 * 16384; ++n) {
+        int w = 16384;
+        while (w > 512) {
+            const int next = tiles::narrower(n, w, 512);
+            check(next >= 512 && next < w, "shrinking search terminates");
+            w = next;
+        }
+    }
+    std::puts("mistral5 prompt tiles: PASS");
+}

@@ -160,6 +160,9 @@ no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Ne
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
 vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
+tiled-prefill.flag = {models = ["mistral5"]}
+tiled-prefill.help = "stage prompt experts in tiles if full layers cannot fit.\nFaster on small cards but changes output. Off by default."
+tiled-prefill.doc = {type = "switch", default = "off", text = "Mistral 5 Nano only. **Changes output.** When two layers of expert staging cannot fit, use smaller GPU tiles in place of decode windows. [Precision](../precision/mistral5.md#tiled-prefill)"}
 no-prompt-skip.flag = {models = ["deepseek41"]}
 no-prompt-skip.help = "a model that stops far prompt rows short runs them through every layer: slower\nreads, the same math from the last prompt token on, another batch shape's rounding"
 no-prompt-skip.doc = {type = "switch", default = "off", text = "DeepSeek only. Run every row through every layer. Slower; the same math. [precision](../precision/deepseek41.md#prompt-skip)"}

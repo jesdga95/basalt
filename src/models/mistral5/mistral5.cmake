@@ -17,6 +17,9 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session 
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
+  add_executable(mistral5_prompt_tiles_test tests/models/mistral5/prompt_tiles_test.cpp)
+  target_include_directories(mistral5_prompt_tiles_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME mistral5_prompt_tiles_test COMMAND mistral5_prompt_tiles_test)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
     src/models/mistral5/kernels/bench_mma_peak.cu)
   set_target_properties(mistral5_kernels_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})

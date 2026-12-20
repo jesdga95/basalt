@@ -60,7 +60,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
-  of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
+  of up to 16,384 rows. With full-layer staging up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
@@ -87,7 +87,14 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
   otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
-  cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
+  cached copies until decode starts. Expert homes stay in place.
+
+  With `--tiled-prefill` on one card with every expert backed by RAM, two layers of staging may exceed the space available
+  after lending the cached copies. In that case the prompt path can use two smaller alternating banks.
+  It routes up to ten narrower chunks before the mixer, then copies only the experts used by at least one
+  chunk. Each bank holds 8, 16, 32 or 64 experts plus padding. The chunks share weights while keeping
+  separate routing maps and outputs. This changes rounding and can reduce top-1 agreement. See [precision](../precision/mistral5.md#tiled-prefill).
+  If full layers cannot fit and tiling is disabled or cannot fit even a 512-row chunk, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
   When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
   the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and
