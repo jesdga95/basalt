@@ -632,14 +632,15 @@ void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
 void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert;
-    if (staging_) {
-        if (!hold_ && l + 1 < g.n_moe) issue(l + 1);
-        cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    }
+    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st);
-    if (staging_ && !hold_) cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
+    if (staging_ && !hold_) {
+        cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
+        // Let the first sort and products launch before another transfer can block their first use.
+        if (l + 1 < g.n_moe) issue(l + 1);
+    }
 }
 
 }  // namespace basalt::models::mistral5
