@@ -68,7 +68,7 @@ uint64_t fnv1a(const void* p, size_t bytes) {
     return h;
 }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {
+int run(int fmt, int64_t ctx, int64_t nq, int reps, bool large_v = false) {
     // fmt 1 int8, 0 fp16, 3 NVFP4
     if (fmt == 3) {
         int dev = 0, major = 0;
@@ -106,6 +106,12 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {
         for (auto& x : vq) x = (int8_t) code(rng);
         for (auto& x : ks) x = f2h(sc(rng));
         for (auto& x : vs) x = f2h(sc(rng));
+        if (large_v) {
+            // Cross exact powers of two in consecutive groups. Small codes keep the gated FP16 output in range.
+            constexpr float probes[] = {256.0f, 256.25f, 512.0f, 512.5f, 1024.0f, 1025.0f};
+            for (auto& x : vq) x = (int8_t) (x % 8);
+            for (size_t i = 0; i < vs.size(); ++i) vs[i] = f2h(probes[(i / 256) % 6]);
+        }
     } else {
         kh.resize(rows * HD); vh.resize(rows * HD);
         for (auto& x : kh) x = f2h(nd(rng) * 1.5f);
@@ -430,6 +436,7 @@ int main(int argc, char** argv) {
     const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
     int fails = 0;
     fails += run(1, ctx, nq, reps);
+    fails += run(1, 4297, 131, 1, true);   // INT8 value rescaling and a partial query tile
     fails += run(0, ctx, nq, reps);   // FP16 KV
     // NVFP4 KV: the v3 warp kernel, bounded by int8/fp16's thresholds.
     fails += run(3, ctx, nq, reps);
