@@ -89,7 +89,8 @@ to the missing NVML memory size when `basalt-device` is absent. `basalt-bench --
 an Arm CPU is named by its core types from `/proc/cpuinfo` (`10x Cortex-A725 + 10x Cortex-X925`); Windows names it from the
 registry instead (`NVIDIA RTX Spark N1X, 20 cores`). A `--community` row records the machine's unified memory (host RAM plus any
 carve-out the OS excludes) as both `ram_gib` and the GPU's `vram_gib`, and takes its power from `--power-label W`, which it
-requires on an integrated GPU (the SoC's limit is the system's, not the GPU's) and refuses beside a discrete card.
+requires on an integrated GPU (the SoC's limit is the system's, not the GPU's) and refuses beside a discrete card. Give the
+number alone. It must round to a positive whole number of watts.
 
 ## Quality
 

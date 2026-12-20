@@ -107,7 +107,10 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME bench_windows_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_windows_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
-  set_tests_properties(bench_windows_test PROPERTIES TIMEOUT 60)
+  basalt_cpu_test(NAME bench_power_label_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_power_label_test.py
+                          $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
+  set_tests_properties(bench_windows_test bench_power_label_test PROPERTIES TIMEOUT 60)
 endif()
 
 # the idle wait's length: when it stays open for a conversation to ripen for parking (CPU only)
