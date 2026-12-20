@@ -64,7 +64,7 @@ function bootManage({ posts, models } = {}) {
                       kv_supported: ["fp8", "int8"], kv_default: "fp8", spec_default: 4, max_context: 32768,
                       arch: "mistral5" });
         if (_url === "api/manage/config")
-          return ok({ config: { version: 2, server: {}, engine: {}, models: [{ alias: "m1", model: "models/m1.basalt", "gpu-mode": "peer", kv: "fp8" }] },
+          return ok({ config: { version: 2, server: {}, engine: {}, models: [{ alias: "m1", model: "models/m1.basalt", "gpu-mode": "peer", kv: "fp8", vision: "dynamic" }] },
                       path: "/m/basalt_config.json",
                       options: { entry: [{ key: "alias", type: "", choices: null, default: "", action: null },
                                          { key: "temperature", type: "sampling", choices: null, default: "", action: null }],
@@ -242,7 +242,25 @@ async function main() {
     assert.ok(html.includes("mgr-err"), "the refusal is marked as an error");
   }
 
-  // ---- unregister: armed, then the entry-only post goes out
+  // ---- a pack whose modalities read text-only pins vision to off beside the note
+  {
+    const models = [{ id: "m1", status: { value: "loaded" }, basalt: {}, context_length: 8192,
+                      architecture: { input_modalities: ["text"] } }];
+    const t = bootManage({ models });
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.click({ do: "settings", t: "settings" });
+    await t.settle(); await t.settle();
+    const html = t.getEl("#mgr-settings").innerHTML;
+    const at = html.indexOf('data-key="models[0].vision"');
+    assert.ok(at >= 0, "the vision row is drawn");
+    const rowTail = html.slice(at, at + 400);
+    assert.ok(rowTail.includes("<option"), "vision is a select");
+    assert.ok(rowTail.includes(">off<") && rowTail.includes(">dynamic<"), "both settings are offered, the pack having no say");
+    assert.ok(html.includes("ships no vision"), "the note says the pack reads no images");
+  }
+
+  // ---- unregister: armed, then the entry-only post goes out  // ---- unregister: armed, then the entry-only post goes out
   {
     const t = bootManage();
     t.view.start();

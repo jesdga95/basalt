@@ -59,8 +59,11 @@ select option, select optgroup { background-color: var(--surface); color: var(--
 .mgr-field input[type="text"] { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--fg); font: 400 var(--fs-body)/1.2 var(--font-mono); }
 .mgr-field select { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
-  background: var(--bg); color: var(--fg); font: 400 var(--fs-body)/1.2 var(--font-mono); }
+  background: var(--bg); color: var(--fg); font: 400 var(--fs-body)/1.2 var(--font-mono); color-scheme: dark; }
 .mgr-field select:focus { border-color: var(--accent-line); outline: none; }
+.mgr-field select option { background: var(--basalt-900); color: var(--fg); padding: 8px 10px; }
+.mgr-field .add { display: flex; gap: 8px; align-items: center; max-width: 100%; }
+.mgr-field .add select { flex: 0 1 320px; width: auto; min-width: 0; }
 .mgr-field .add { display: flex; gap: 8px; align-items: center; }
 .mgr-field .add select { flex: 1; width: auto; }
 .mgr-field input[type="text"]:focus { border-color: var(--accent-line); outline: none; }

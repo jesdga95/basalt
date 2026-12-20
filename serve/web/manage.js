@@ -228,6 +228,14 @@ async function fetchCaps(alias) {
   if (tab === "settings") drawSettings();
 }
 function choicesFor(alias, key, current) {
+  if (key === "vision") {
+    const M = typeof BTBar !== "undefined" && BTBar ? BTBar.snapshot() : null;
+    const row = (M && M.models || []).find(x => x.id === alias) || {};
+    const reads = ((row.architecture || {}).input_modalities || []).includes("image");
+    const values = reads ? ["off", "dynamic"] : ["off"];
+    if (current && !values.includes(current)) values.unshift(current);
+    return { values, refused: !reads && current && current !== "off" ? "this pack ships no vision" : null };
+  }
   const cap = caps[alias];
   if (!cap) return null;
   if (key === "kv" && cap.kv_supported && cap.kv_supported.length) {

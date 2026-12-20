@@ -140,7 +140,9 @@ def save(config_path: str | None, raw, engine_bin: str | None) -> dict:
     if _text(raw) == _text(before):
         return {"status": "saved", "changed": []}
     for a, b in zip(_entries_of(before), _entries_of(raw)):
-        if isinstance(a, dict) and isinstance(b, dict) and (a.get("gpu") != b.get("gpu") or a.get("gpu-mode") != b.get("gpu-mode")):
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            continue
+        if b.get("gpu") != a.get("gpu") or b.get("gpu-mode") != a.get("gpu-mode"):
             _probe_candidate(config_path, str(b.get("model")), b.get("gpu"), b.get("gpu-mode"), engine_bin)
     backup = _backup(config_path)
     _write(config_path, raw)
@@ -215,6 +217,7 @@ def pack_capabilities(engine_bin: str, path: str, gpu: str) -> dict:
         return {"modes": modes, "kv_supported": [], "kv_default": None, "spec_default": None,
                 "max_context": None, "arch": None, "error": str(e)}
     kv = plan.get("kv") if isinstance(plan.get("kv"), dict) else {}
+    talents = pack_talents(path)
     return {"modes": modes, "kv_supported": kv.get("supported") or [], "kv_default": kv.get("default"),
             "spec_default": plan.get("spec"), "max_context": plan.get("max_context"), "arch": plan.get("arch")}
 
