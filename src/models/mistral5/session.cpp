@@ -69,9 +69,9 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.xq = a(q8_bytes(RW, wide));
     // The router and latent projection run side by side in the update buffer before the mixer.
     const int64_t logits = (int64_t) R * g.n_expert, latent = (int64_t) R * g.n_latent;
-    const bool fit = share && w.upd && logits + latent <= hidden && logits % 64 == 0;
+    const bool fit = share && logits + latent <= hidden && logits % 64 == 0;
     w.rlog = fit ? w.upd : f(logits), w.rw = f(P);
-    w.lat = fit ? w.upd + logits : f(latent), w.latn = share ? w.lat : f(latent);
+    w.lat = fit ? (w.upd ? w.upd + logits : nullptr) : f(latent), w.latn = share ? w.lat : f(latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
@@ -171,18 +171,19 @@ size_t lp_floats(const Geometry& g) {
 
 }  // namespace
 
-bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers* bufs, uint64_t* bytes) {
-    bool ok = true;
+uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share) {
+    Work w;
     uint64_t sum = 0;
-    alignas(16) static uint8_t mark[16];
     lay_work(w, g, R, context, [&](size_t b) -> void* {
-        if (!bufs) {
-            sum += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
-            return mark;
-        }
-        return bufs->take(b, ok);
-    }, false, bufs != nullptr);
-    if (bytes) *bytes = sum;
+        sum += core::cuda_malloc_bytes(std::max<size_t>(b, 16));
+        return nullptr;
+    }, false, share);
+    return sum;
+}
+
+bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs) {
+    bool ok = true;
+    lay_work(w, g, R, context, [&](size_t b) { return bufs.take(b, ok); }, false, true);
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;
 }
