@@ -214,7 +214,7 @@ class ChannelRules(unittest.TestCase):
         self.assertEqual(c.finish([]), [])
 
     def test_museglimmer_framing_tokens_stay_out_of_logprobs(self):
-        from serve.models.museglimmer import EOM, EOT, MESSAGE, START, GlimmerParser
+        from serve.models.museglimmer import EOM, EOT, MARK, MESSAGE, START, GlimmerParser
 
         frame = {START, MESSAGE, EOM, EOT, " to", "=", "self", "user", "assistant", "search"}
         tools = [{"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
@@ -225,7 +225,7 @@ class ChannelRules(unittest.TestCase):
             p, c, out = GlimmerParser(thinking=True, tools=tools, stream_tools=stream_tools), logprobs.Channels(True), []
             for tok in tokens:
                 st0 = p.state
-                evs = p.feed(tok)
+                evs = p.feed(MARK.get(tok, tok))     # a framing token reaches the parser as its mark
                 out += c.token(lp(tok), st0, p.state, evs)
             out += c.finish(p.finish())
             return out
@@ -242,13 +242,14 @@ class ChannelRules(unittest.TestCase):
             self.assertEqual("".join(e["token"] for ch, e, _ in out if ch == "content"), "Hi thereDone")
             self.assertEqual("".join(e["token"] for ch, e, i in out if ch == "tool" and i == 0), call_body)
 
-        split_seq = [" to", "=", "self", "<|mess", "age|>", "hm", "<|e", "om|>",
-                     "<|st", "art|>", "assistant", " to=search", "<|mess", "age|>",
-                     call_body, "<|e", "om|>",
-                     "<|st", "art|>", "assistant to=user", "<|mess", "age|>", "ok", "<|e", "ot|>"]
+        # A marker's characters written as text, split over tokens, are the message's text and keep their entries
+        split_seq = [" to", "=", "self", MESSAGE, "hm `", "<|e", "om|>", "`", EOM,
+                     START, "assistant", " to=search", MESSAGE, call_body, EOM,
+                     START, "assistant to=user", MESSAGE, "ok", EOT]
         out2 = drive(split_seq)
         self.assertEqual([(ch, e["token"]) for ch, e, _ in out2 if ch in ("reasoning", "content")],
-                         [("reasoning", "hm"), ("content", "ok")])
+                         [("reasoning", "hm `"), ("reasoning", "<|e"), ("reasoning", "om|>"), ("reasoning", "`"),
+                          ("content", "ok")])
         self.assertEqual("".join(e["token"] for ch, e, i in out2 if ch == "tool" and i == 0), call_body)
 
         # Plain text with no <|message|> terminated by EOT keeps its text tokens in content logprobs.
