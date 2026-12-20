@@ -329,7 +329,7 @@ __device__ __forceinline__ uint32_t idx_four(const float4& v) {
 }
 
 // One warp prepares four positions for all four matrix steps. Every
-// lane will read its own four-word operand directly from this array.
+// lane pairs the two heads it adds first across the two MMA rows.
 __global__ void idx_query_panels_kernel(const float4* __restrict__ src, uint4* __restrict__ panel) {
     bk::pdl_wait();
     const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -337,14 +337,14 @@ __global__ void idx_query_panels_kernel(const float4* __restrict__ src, uint4* _
     const int g = lane >> 2, t = lane & 3;
 #pragma unroll
     for (int step = 0; step < 4; ++step) {
-        const float4* q = src + (w * 16 + g) * 32 + step * 8 + t;
+        const float4* q = src + (w * 16 + 2 * g) * 32 + step * 8 + t;
         panel[(w * 4 + step) * 32 + lane] =
-            make_uint4(idx_four(q[0]), idx_four(q[8 * 32]), idx_four(q[4]), idx_four(q[8 * 32 + 4]));
+            make_uint4(idx_four(q[0]), idx_four(q[32]), idx_four(q[4]), idx_four(q[32 + 4]));
     }
 }
 
-// The old MMA, head sum and scale multiplication are bit-for-bit
-// unchanged. Slice rows are contiguous and the final output is causal.
+// The dot products use the original order. Fold head pairs in registers
+// and split adjacent key stripes evenly between the two lane groups.
 __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
     const uint4* __restrict__ query, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
     const uint32_t* __restrict__ panel, float* __restrict__ scores, int ld) {
@@ -379,28 +379,29 @@ __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
             mma_e4m3(acc[j], a, key[i], key[i + 512]);
         }
     }
-    const int h = g & 3;
+    // Consecutive heads share the low and high rows of each MMA result.
+    // Fold 0+1 and 2+3 here, rounding both products before the first sum.
+    const int h = (g & 1) * 2;
+    const int r = r0 + warp * 4 + (g >> 1);
+    const int n = pos[r] + 1;
+    const float w0 = qw[r * 4 + h], w1 = qw[r * 4 + h + 1];
 #pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int r = r0 + warp * 4 + (g >> 2) + 2 * half;
-        const int n = pos[r] + 1;
-        const float w = qw[r * 4 + h];
+    for (int j = 0; j < 16; j += 2) {
+        const int kk = j * 8 + (g & 1) * 8 + 2 * t;
+        float v[2];
 #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int kk = j * 8 + 2 * t;
-            float v[2];
-#pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                float val = w * fmaxf(acc[j][2 * half + e], 0.0f);
-                val += __shfl_xor_sync(0xffffffffu, val, 4);
-                val += __shfl_xor_sync(0xffffffffu, val, 8);
-                v[e] = val * scale[kk + e];
-            }
-            if (h == 0 && n > top_k && k0 + kk < n) {
-                float* dest = scores + r * ld + k0 + kk;
-                if (k0 + kk + 1 < n) *reinterpret_cast<float2*>(dest) = make_float2(v[0], v[1]);
-                else *dest = v[0];
-            }
+        for (int e = 0; e < 2; ++e) {
+            float first = __fmul_rn(w0, fmaxf(acc[j][e], 0.f)) + __fmul_rn(w1, fmaxf(acc[j][2 + e], 0.f));
+            float next = __fmul_rn(w0, fmaxf(acc[j + 1][e], 0.f)) + __fmul_rn(w1, fmaxf(acc[j + 1][2 + e], 0.f));
+            // Adjacent groups of four lanes exchange one partial each.
+            // The group writing the even key stripe takes the left result.
+            const float other = __shfl_xor_sync(0xffffffffu, h ? first : next, 4);
+            v[e] = ((h ? next : first) + other) * scale[kk + e];
+        }
+        if (n > top_k && k0 + kk < n) {
+            float* dest = scores + r * ld + k0 + kk;
+            if (k0 + kk + 1 < n) *reinterpret_cast<float2*>(dest) = make_float2(v[0], v[1]);
+            else *dest = v[0];
         }
     }
 }

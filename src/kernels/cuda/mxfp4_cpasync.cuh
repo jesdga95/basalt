@@ -52,7 +52,7 @@ __device__ __forceinline__ float mxfp4_apply_q8_half(const Split<39>::W& w, cons
     return (w.dw * x.d) * sumi;
 }
 
-template<bool Staged = false>
+template<bool Staged = false, bool Paired = false>
 __device__ __forceinline__ Split<39>::W mxfp4_load_smem(const uint8_t* __restrict__ s_base, int kbx_local, int iqs) {
     const int blk_off = kbx_local * 17;
     const uint8_t e = s_base[blk_off];
@@ -76,8 +76,13 @@ __device__ __forceinline__ Split<39>::W mxfp4_load_smem(const uint8_t* __restric
         q1 = static_cast<int>(__funnelshift_r(w1, w2, sh));
     }
     Split<39>::W r;
-    r.v[0] = get_int_from_table_16(q0, kvalues_mxfp4);
-    r.v[1] = get_int_from_table_16(q1, kvalues_mxfp4);
+    if constexpr (Paired) {
+        r.v[0] = mx4_signed_pair(q0);
+        r.v[1] = mx4_signed_pair(q1);
+    } else {
+        r.v[0] = get_int_from_table_16(q0, kvalues_mxfp4);
+        r.v[1] = get_int_from_table_16(q1, kvalues_mxfp4);
+    }
     r.dw = mxfp4_scale(e);
     return r;
 }

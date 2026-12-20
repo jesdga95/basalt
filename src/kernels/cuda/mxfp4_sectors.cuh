@@ -14,7 +14,7 @@ __device__ __forceinline__ float sector_scale(uint8_t e) {
     // The resident path has already checked the [48,170] E8M0 range.
     return __uint_as_float((static_cast<unsigned>(e)-1u)<<23);
 }
-template<int N>
+template<int N, bool Paired>
 __device__ __forceinline__ void sector_dot(const unsigned char* __restrict__ tile,
     const block_q8_1* __restrict__ hq, const int* __restrict__ dst,
     float* __restrict__ out,float* __restrict__ partial) {
@@ -40,8 +40,13 @@ __device__ __forceinline__ void sector_dot(const unsigned char* __restrict__ til
                 any|=a[n];
             }
             const auto *wp=head+4096*i+32*l;
-            unsigned word=unsigned(sector_load(wp,any&65535)) | (unsigned(sector_load(wp+256,unsigned(any)>>16))<<16);
-            const int2 q=get_int_from_table_16(word,kvalues_mxfp4);
+            int2 q;
+            if constexpr (Paired) {
+                q = mx4_join(sector_load(wp, any & 65535), sector_load(wp + 256, unsigned(any) >> 16));
+            } else {
+                unsigned word=unsigned(sector_load(wp,any&65535)) | (unsigned(sector_load(wp+256,unsigned(any)>>16))<<16);
+                q=get_int_from_table_16(word,kvalues_mxfp4);
+            }
 #pragma unroll
             for(int n=0;n<N;n++) {
                 v[n][0]=ggml_cuda_dp4a(q.x,a[n],v[n][0]);
@@ -71,6 +76,7 @@ __device__ __forceinline__ void sector_dot(const unsigned char* __restrict__ til
         }
     }
 }
+template<bool Paired>
 __global__ void __launch_bounds__(512,2) sector_down(const unsigned long long * __restrict__ grp_ptr,
     const int* __restrict__ start,const int* __restrict__ ng,const int* __restrict__ ent,
     const block_q8_1* __restrict__ hq,NativeExpertLayout L,float* __restrict__ out){
@@ -89,9 +95,9 @@ __global__ void __launch_bounds__(512,2) sector_down(const unsigned long long * 
             mxfp4_cp_async_commit();
             mxfp4_cp_async_wait<0>();
             __syncthreads();
-            if(end-e==1)sector_dot<1>(tile,xs,ent+e,out,partial);
-            else if(end-e==2)sector_dot<2>(tile,xs,ent+e,out,partial);
-            else sector_dot<3>(tile,xs,ent+e,out,partial);
+            if(end-e==1)sector_dot<1, Paired>(tile,xs,ent+e,out,partial);
+            else if(end-e==2)sector_dot<2, Paired>(tile,xs,ent+e,out,partial);
+            else sector_dot<3, Paired>(tile,xs,ent+e,out,partial);
         }
     }
 }

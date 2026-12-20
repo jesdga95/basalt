@@ -596,8 +596,14 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
             std::exit(1);
         }
         const dim3 grid(24, (unsigned) gy);
-        if (chain) launch_dependent_smem<512>(sector_down, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else sector_down<<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        // The paired lookup wins on the narrow target windows. Keep
+        // the original down projection for four or more rows.
+        if (chain && cap_entries == cap_groups && cap_entries <= 30 && cap_entries % 10 == 0)
+            launch_dependent_smem<512>(sector_down<true>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (chain)
+            launch_dependent_smem<512>(sector_down<false>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else
+            sector_down<false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         check("native_expert_grouped/sectors");
         return;
     }

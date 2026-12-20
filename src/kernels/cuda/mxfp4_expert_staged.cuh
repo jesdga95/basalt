@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(256, 4)
                                                                                                                         << 1);
 #pragma unroll
                     for (int r = 0; r < 2; r++) {
-                        const auto w = mxfp4_load_smem<true>(weights + r * 408, (l >> 1) + 8 * p, (l & 1) << 1);
+                        const auto w = mxfp4_load_smem<true, true>(weights + r * 408, (l >> 1) + 8 * p, (l & 1) << 1);
 #pragma unroll
                         for (int c = 0; c < N; c++) {
                             const float product = mxfp4_apply_q8_half(w, x[c]);
