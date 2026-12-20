@@ -3,6 +3,8 @@
 // (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. Cases follow PierpaoloPernici's community
 // port.
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/model.hpp"
+#include "models/museglimmer/prompt.hpp"
 
 #include "basalt/core/model_file.hpp"
 
@@ -16,6 +18,7 @@
 #include <vector>
 
 using namespace basalt;
+namespace mg = basalt::models::museglimmer;
 
 namespace {
 
@@ -35,7 +38,32 @@ int main(int argc, char** argv) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
         return 77;
     }
-    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    // Counting the shared workspace queries the device's window GEMM occupancy.
+    {
+        mg::Pack synthetic;
+        mg::Geometry& g = synthetic.geo;
+        g.n_layers = 52, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968;
+        g.n_head = 32, g.n_kv = 2, g.hd = 256, g.window = 2048;
+        g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
+        g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
+        const uint64_t pp_off = mg::PromptPath::bytes(g, false);
+        const uint64_t pp_on = mg::PromptPath::bytes(g, true);
+        const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
+        const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
+        const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
+        const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
+        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
+              "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
+        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
+              "attach_bytes skips drafter scratch and session buffers when drafting is off");
+        check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
+        g.draft.layers = 0;
+        check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
+                  mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
+                      mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true),
+              "packs without a drafter match regardless of the drafter flag");
+    }
+    const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 1024;

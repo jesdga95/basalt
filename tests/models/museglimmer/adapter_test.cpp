@@ -3,8 +3,6 @@
 // BASALT_MUSEGLIMMER_PACK), the pack's metadata and geometry. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/meta.hpp"
-#include "models/museglimmer/model.hpp"
-#include "models/museglimmer/prompt.hpp"
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
@@ -65,30 +63,6 @@ int main(int argc, char** argv) {
         check(a->finish_flags(o).has_value(), "an unknown --kv is refused");
         o.kv = "int8", o.spec = 99;
         check(a->finish_flags(o).has_value(), "--spec past the widest window is refused");
-    }
-    {
-        mg::Pack synthetic;
-        mg::Geometry& g = synthetic.geo;
-        g.n_layers = 52, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968;
-        g.n_head = 32, g.n_kv = 2, g.hd = 256, g.window = 2048;
-        g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
-        g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
-        const uint64_t pp_off = mg::PromptPath::bytes(g, false);
-        const uint64_t pp_on = mg::PromptPath::bytes(g, true);
-        const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
-        const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
-        const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
-        const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
-        check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
-              "PromptPath::bytes skips drafter and cuBLAS buffers when drafting is off");
-        check(att_off < att_on && (att_on - att_off) > (240ull << 20),
-              "attach_bytes skips drafter scratch and session buffers when drafting is off");
-        check(lat_off < lat_on, "later_card_bytes skips drafter prompt buffers when drafting is off");
-        g.draft.layers = 0;
-        check(mg::PromptPath::bytes(g, false) == mg::PromptPath::bytes(g, true) &&
-                  mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false) ==
-                      mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true),
-              "packs without a drafter match regardless of the drafter flag");
     }
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
     const std::string pack = argc > 1 ? argv[1] : env ? env : "";

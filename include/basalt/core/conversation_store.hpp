@@ -119,6 +119,7 @@ public:
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it),
     /// and so does one whose read stopped for want of a read buffer.  False when the entry matched has left the index
     /// since (an eviction or a rewrite of the same snapshot); one that only moved in it is read where it is.
+    /// A host allocation that fails also returns false (the file stays): the caller reads the prompt instead.
     /// With `kv`, the K/V is not copied: `out.kv` holds the layers' shapes with empty buffers and `*kv` reads their
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
@@ -228,6 +229,8 @@ private:
     void evict_locked(uint64_t need = 0);   ///< evicts least recently used jobless entries until counted bytes plus `need` fit `budget_`
     void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
+    bool load_checked(const Match& m, SavedConversation& out, std::string& error,
+                      std::unique_ptr<ConversationKvRead>* kv_read);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old

@@ -31,7 +31,7 @@ class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
     def _openai(self, req):
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = openai_to_messages(req, self.svc.dialect.late_system)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
@@ -189,7 +189,7 @@ class ChatRoutes:
 
     def _responses_prepare(self, req):
         responses_api.check_request(req)
-        messages = responses_api.input_messages(req)
+        messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")
         if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
                 and any(item.get("type") in responses_api.COMPACTION_ITEMS for item in items)):
@@ -262,7 +262,7 @@ class ChatRoutes:
         return ids, thinking, tools, max_new, asm, req, force
 
     def _anthropic(self, req):
-        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs

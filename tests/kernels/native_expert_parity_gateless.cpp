@@ -46,6 +46,7 @@ int check_gateless(cudaStream_t s) {
     for (auto& v : x) v = xd(rng);
     // (a) the float reference
     std::vector<float> ref((size_t) NT * GH), got_c((size_t) NT * GH), got_g((size_t) NT * GH);
+    std::vector<double> full(ref.size());
     int capped = 0;
     for (int k = 0; k < NT; ++k) {
         std::vector<double> h((size_t) GF);
@@ -59,6 +60,7 @@ int check_gateless(cudaStream_t s) {
         for (int64_t r = 0; r < GH; ++r) {
             double o = 0;
             for (int64_t i = 0; i < GF; ++i) o += (double) D[r * GF + i] * h[i];
+            full[k * GH + r] = o;
             ref[k * GH + r] = (float) o;
         }
     }
@@ -76,7 +78,28 @@ int check_gateless(cudaStream_t s) {
             a[k] = act[k].data();
             fp[k] = ff[k].data();
         }
-        cpu::native_gu_rows(f, blob.data(), a, NT, fp, 0, (int) GF);
+        // Apply the original clamp to the same rounded projection. Include a split across an odd row.
+        cpu::NativeFmt up;
+        if (!cpu::native_fmt(t39, t39, GF, GH, up, err) || up.d_row != f.up_row) return 1;
+        up.down_off = f.up_off;
+        std::vector<float> raw(GF);
+        float* rp[1] = {raw.data()};
+        for (int n = 1; n <= NT; ++n) {
+            cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, 211);
+            cpu::native_gu_rows(f, blob.data(), a, n, fp, 211, (int) GF);
+            for (int k = 0; k < n; ++k) {
+                cpu::native_down_rows(up, blob.data(), a + k, 1, rp, 0, (int) GF);
+                for (float& u : raw) {
+                    const float v = std::max(cap * std::tanh(u / cap), 0.f);
+                    u = v * v;
+                }
+                if (std::memcmp(fp[k], raw.data(), GF * sizeof(float))) ++failures;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            for (int i = 0; i < 400; ++i) cpu::native_gu_rows(f, blob.data(), a, n, fp, 0, (int) GF);
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / 400;
+            std::printf("bench gateless CPU up T%d %.3f us %.2f GB/s\n", n, us, f.down_off / us / 1000.);
+        }
         for (int k = 0; k < NT; ++k) {
             cpu::native_quant_h(f, ff[k].data(), hq[k].data());
             hp[k] = hq[k].data();
@@ -98,6 +121,7 @@ int check_gateless(cudaStream_t s) {
     }
     // (c) the GPU: one group holding the NT entries, then each entry alone
     {
+        constexpr int group = 8;
         void *dblob, *dx, *dxq, *dscr;
         float* dout;
         unsigned long long* dptr;
@@ -105,13 +129,13 @@ int check_gateless(cudaStream_t s) {
         cudaMalloc(&dblob, blob.size());
         cudaMalloc(&dx, x.size() * 4);
         cudaMalloc(&dxq, (size_t) NT * GH / 32 * 36);
-        cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(NT, GF));
-        cudaMalloc((void**) &dout, (size_t) NT * GH * 4);
+        cudaMalloc(&dscr, basalt::kernels::native_expert_scratch_bytes(group, GF));
+        cudaMalloc((void**) &dout, (size_t) group * GH * 4);
         cudaMalloc((void**) &dptr, 8);
         cudaMalloc((void**) &dstart, 8);
         cudaMalloc((void**) &dn, 4);
-        cudaMalloc((void**) &ddst, NT * 4);
-        cudaMalloc((void**) &dtok, NT * 4);
+        cudaMalloc((void**) &ddst, group * 4);
+        cudaMalloc((void**) &dtok, group * 4);
         cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         const unsigned long long p = (unsigned long long) dblob;
@@ -137,11 +161,46 @@ int check_gateless(cudaStream_t s) {
             cudaMemcpy(alone.data(), dout, GH * 4, cudaMemcpyDeviceToHost);
             same = same && std::memcmp(alone.data(), got_g.data() + k * GH, GH * 4) == 0;
         }
+        // Reuse the same tokens in a larger group. Every tile and partial tail
+        // must produce the bits of a token run alone, including in destination order.
+        int32_t tok[group], dst[group];
+        std::vector<float> many((size_t) group * GH);
+        for (int n = 2; n <= group; ++n) {
+            for (int i = 0; i < n; ++i) {
+                tok[i] = i % NT;
+                dst[i] = n - 1 - i;
+            }
+            const int32_t span[2] = {0, n};
+            cudaMemcpy(dstart, span, sizeof(span), cudaMemcpyHostToDevice);
+            cudaMemcpy(dtok, tok, n * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddst, dst, n * 4, cudaMemcpyHostToDevice);
+            basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, n, dxq, dscr, dout, s);
+            if (cudaStreamSynchronize(s) != cudaSuccess ||
+                cudaMemcpy(many.data(), dout, n * GH * 4, cudaMemcpyDeviceToHost) != cudaSuccess) ++failures;
+            for (int i = 0; i < n; ++i)
+                if (std::memcmp(&many[dst[i] * GH], &got_g[tok[i] * GH], GH * 4) != 0) ++failures;
+        }
+        double max_abs = 0., max_rel = 0.;
+        size_t worst = 0;
+        for (size_t i = 0; i < full.size(); ++i) {
+            const double err = std::abs(got_g[i] - full[i]);
+            max_abs = std::max(max_abs, err);
+            if (full[i] != 0. && err / std::abs(full[i]) > max_rel) {
+                max_rel = err / std::abs(full[i]);
+                worst = i;
+            }
+        }
+        std::printf("gateless mxfp4 gpu vs FP64: max abs %.3e, max relative %.3e (%.6g vs %.6g)\n",
+                    max_abs, max_rel, got_g[worst], full[worst]);
         const double r = rel(got_g, ref);
         std::printf("gateless mxfp4 gpu: rel %.2e vs float, %.2e vs the CPU; a token alone: %s\n", r, rel(got_g, got_c),
                     same ? "bitwise equal" : "MISMATCH");
         if (r > 2e-2 || !same || cudaGetLastError() != cudaSuccess) ++failures;
         // microbench: one window token through the expert
+        const int32_t single[2] = {0, 1};
+        cudaMemcpy(dstart, single, sizeof(single), cudaMemcpyHostToDevice);
+        cudaMemcpy(dtok, idx, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddst, idx, 4, cudaMemcpyHostToDevice);
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 100; ++i)
             basalt::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, 1, dxq, dscr, dout, s);
