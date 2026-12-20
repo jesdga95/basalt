@@ -57,15 +57,17 @@ __device__ __forceinline__ float4 load_w4(const uint16_t* __restrict__ p, int i)
 
 // Stage: one gate row against up to kMaxTok token vectors. The row is loaded once into registers, each thread owns
 // fixed columns, and the warp and block sums run in a fixed order for every token.
-template <typename W>
+template <typename W, int NV>
 __device__ void router_logits_row(const W* __restrict__ gate_row, const float* __restrict__ x, int n_embd,
                                   int n_tokens, float* __restrict__ logits, int n_expert, int row, float* red) {
+    // Full groups of columns need no per-thread bounds checks.
+    constexpr int count = NV ? NV : kMaxVec;
     const int n4 = n_embd >> 2;
-    float4 w[kMaxVec];
+    float4 w[count];
 #pragma unroll
-    for (int c = 0; c < kMaxVec; ++c) {
+    for (int c = 0; c < count; ++c) {
         const int i = threadIdx.x + c * kLogitThreads;
-        if (i < n4) w[c] = load_w4(gate_row, i);
+        if (NV || i < n4) w[c] = load_w4(gate_row, i);
     }
     // the gate row is constant: it is read while the kernel before finishes (inside a PdlScope)
     pdl_wait();
@@ -77,9 +79,9 @@ __device__ void router_logits_row(const W* __restrict__ gate_row, const float* _
         const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * n_embd);
         float acc = 0.f;
 #pragma unroll
-        for (int c = 0; c < kMaxVec; ++c) {
+        for (int c = 0; c < count; ++c) {
             const int i = threadIdx.x + c * kLogitThreads;
-            if (i < n4) {
+            if (NV || i < n4) {
                 const float4 v = xv[i];
                 acc = fmaf(w[c].x, v.x, acc);
                 acc = fmaf(w[c].y, v.y, acc);
@@ -99,7 +101,7 @@ __device__ void router_logits_row(const W* __restrict__ gate_row, const float* _
     }
 }
 
-template <typename W>
+template <typename W, int NV = 0>
 __global__ void __launch_bounds__(kLogitThreads)
 router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, int n_embd, int n_expert,
                      int n_tokens, float* __restrict__ logits) {
@@ -107,8 +109,8 @@ router_logits_kernel(const float* __restrict__ x, const W* __restrict__ gate, in
     const int row = blockIdx.x;
     // blockIdx.y: a group of kMaxTok tokens of the launch
     const int t0 = blockIdx.y * kMaxTok;
-    router_logits_row(gate + (size_t) row * n_embd, x + (size_t) t0 * n_embd, n_embd, min(kMaxTok, n_tokens - t0), logits + (size_t) t0 * n_expert,
-                      n_expert, row, red);
+    router_logits_row<W, NV>(gate + (size_t) row * n_embd, x + (size_t) t0 * n_embd, n_embd, min(kMaxTok, n_tokens - t0),
+                             logits + (size_t) t0 * n_expert, n_expert, row, red);
 }
 
 // The same logits, MT token vectors held in registers per thread while sweeping e_per_block gate rows from L2:
@@ -229,15 +231,12 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (lane == 0) sh.wmax[warp] = m;
     if (e == 0) sh.n = 0;
     __syncthreads();
-    if (warp == 0) {
-        if (nw < k) {
-            if (lane == 0) sh.thr = -INFINITY;
-        } else if (lane < nw) {
-            const float v = sh.wmax[lane];
-            int r = 0;
-            for (int j = 0; j < nw; ++j) r += (sh.wmax[j] > v) | ((sh.wmax[j] == v) & (j < lane));
-            if (r == k - 1) sh.thr = v;
-        }
+    // Every lane still has its warp maximum. Rank it against all other warps in one vote.
+    static_assert(kMaxExpert / 32 <= 32);
+    if (nw >= k) {
+        const float v = lane < nw ? sh.wmax[lane] : -INFINITY;
+        const unsigned ahead = __ballot_sync(0xffffffffu, v > m || (v == m && lane < warp));
+        if (lane == 0 && __popc(ahead) == k - 1) sh.thr = m;
     }
     __syncthreads();
     const bool cand = nw < k || b >= sh.thr;
@@ -260,27 +259,29 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
         }
     }
     __syncthreads();
-    if (e == 0 && gate == 2) {   // softmax over the chosen logits, the largest first
+    // A lane per selected rank. Every lane folds the same scores in rank order.
+    if (e >= k) return;
+    if (gate == 2) {   // softmax over the chosen logits, the largest first
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);
-        for (int r = 0; r < k; ++r) weights[r] = expf(sh.sel[r] - sh.sel[0]) / sum * scale;
-    } else if (e == 0) {
+        weights[e] = expf(sh.sel[e] - sh.sel[0]) / sum * scale;
+    } else {
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += sh.sel[r];
         if (isfinite(sum)) {
             const float denom = sum + 1e-20f;
-            for (int r = 0; r < k; ++r) weights[r] = sh.sel[r] / denom * scale;
+            weights[e] = sh.sel[e] / denom * scale;
         } else {
             int n_inf = 0;
             for (int r = 0; r < k; ++r) n_inf += isinf(sh.sel[r]);
             if (n_inf > 0) {
                 const float w_inf = scale / (float) n_inf;
-                for (int r = 0; r < k; ++r) weights[r] = isinf(sh.sel[r]) ? w_inf : 0.f;
+                weights[e] = isinf(sh.sel[e]) ? w_inf : 0.f;
             } else {
                 double dsum = 0.0;
                 for (int r = 0; r < k; ++r) dsum += (double) sh.sel[r];
                 const double denom = dsum + 1e-20;
-                for (int r = 0; r < k; ++r) weights[r] = (float) ((double) sh.sel[r] / denom) * scale;
+                weights[e] = (float) ((double) sh.sel[e] / denom) * scale;
             }
         }
     }
@@ -490,7 +491,11 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
                 continue;
             }
         }
-        launch_pdl(router_logits_kernel<W>, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
+        auto kernel = router_logits_kernel<W>;
+        if constexpr (std::is_same_v<W, uint16_t>) {
+            if (xreg3) kernel = router_logits_kernel<W, 3>;
+        }
+        launch_pdl(kernel, dim3(a.n_expert, (nt + kMaxTok - 1) / kMaxTok), dim3(kLogitThreads), 0, st,
                    x + (size_t) t0 * a.n_embd, gate, a.n_embd, a.n_expert, nt, logits + (size_t) t0 * a.n_expert);
     }
 }
