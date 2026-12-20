@@ -12,6 +12,7 @@
 #include "bench_mma_peak.hpp"
 #include "decode_bench.hpp"
 #include "kernel_test.hpp"
+#include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
 
 #include <cuda_runtime.h>
@@ -969,6 +970,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual();
+        expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
         test_gdp_commit();
         test_sdsa(KvFmt::Fp8);
