@@ -47,7 +47,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || m_.multi_card() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
@@ -152,7 +152,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
+    if (m_.tensor()) ok = tensor_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
+    else if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
     else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;

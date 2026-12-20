@@ -292,4 +292,72 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     }
 }
 
+const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    cudaEventSynchronize(staged_);
+    for (int i = 0; i < rows; ++i) {
+        io_h_[i] = tokens[i];
+        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    }
+    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+    const Mat& em = m.embedding();
+    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    return io_ + kChunk;
+}
+
+const int32_t* PromptPath::tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st) {
+    const int E = m_->geo().n_embd;
+    const int32_t* pos = positions(n, pos0, st);
+    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);
+    return pos;
+}
+
+void PromptPath::tensor_attn_input(int l, int rank, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    fp4d::rms_norm_quantize(x_, m_->layer(l, rank).attn_norm, g.rms_eps, rows, g.n_embd, a4_, gs_, nullptr, st);
+}
+
+void PromptPath::tensor_attn_sublayer(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache,
+                                      const TpLink& link, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l, rank);
+    const LayerShape& s = w.sh;
+    const int E = g.n_embd;
+    const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd, QG = 2 * qd + 2 * kd;
+    fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+    Prep p;
+    p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+    p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+    p.q_out = qp_;
+    p.kv.c[0] = cache;
+    attn_prep(p, rows, st);
+    AttnPrompt a;
+    a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = cache;
+    a.out = att_;
+    attn_prompt(a, rows, st);
+    fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+    fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+    tp_allreduce_add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, link, st);
+}
+
+void PromptPath::tensor_mlp_sublayer(int l, int rank, int rows, const TpLink& link, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l, rank);
+    const int E = g.n_embd;
+    const int64_t F = w.gate.rows;
+    fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+    fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+    fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+    FfnEnd fe;
+    fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
+    tp_allreduce_ffn_end(fe, rows, E, link, st);
+    if (l + 1 < g.n_layers) tensor_attn_input(l + 1, rank, rows, st);
+}
+
 }  // namespace basalt::models::museglimmer

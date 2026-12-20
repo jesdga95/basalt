@@ -67,6 +67,13 @@ public:
     float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
+    // [tensor] two-card sharded prompt chunk helpers (tensor_forward.cpp)
+    const int32_t* tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    const int32_t* tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st);
+    void tensor_attn_input(int l, int rank, int rows, cudaStream_t st);
+    void tensor_attn_sublayer(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache,
+                              const TpLink& link, cudaStream_t st);
+    void tensor_mlp_sublayer(int l, int rank, int rows, const TpLink& link, cudaStream_t st);
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.

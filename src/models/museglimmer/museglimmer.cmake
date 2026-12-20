@@ -20,6 +20,7 @@ target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session mu
   ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
+include(src/models/museglimmer/tensor.cmake)
 
 if(BUILD_TESTING)
   # what the adapter answers, and a given pack's metadata (CPU)
