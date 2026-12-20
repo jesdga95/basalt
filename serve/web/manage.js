@@ -17,6 +17,9 @@ let cfg = null, cfgErr = null;         // the config as on disk, and what readin
 let dirty = false, savedNote = null;   // unsaved edits, and the last save's changed list
 let restarting = false;                // a restart was asked: the page waits for the server to come back
 let deleting = null;                   // a delete being confirmed: {file, step, plan}
+let settingsSel = 0;                   // which model entry the settings tab edits
+let pending = [];                      // saved changes that wait for the restart to take effect
+let unreg = null;                      // an unregister armed for its second click: {alias, until}
 let timer = 0, catalogRound = 0, cfgRound = 0;   // one guard per refresher: they run side by side, not in each other's way
 
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -69,6 +72,7 @@ function drawInstalled() {
         ${loaded && !m.asleep ? `<button type="button" class="btn q sm" data-do="sleep" data-m="${esc(m.id)}"${off}>${esc(BTI18N.t("topbar.sleepModel"))}</button>` : ""}
         ${loaded && m.asleep ? `<button type="button" class="btn q sm" data-do="wake" data-m="${esc(m.id)}"${off}>${esc(BTI18N.t("topbar.wakeModel"))}</button>` : ""}
         ${pack && !deleting && !restarting ? `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(pack)}">${esc(BTI18N.t("manage.delete"))}</button>` : ""}
+        ${pack && cfg.config.models.length > 1 ? `<button type="button" class="btn q sm" data-do="unreg" data-alias="${esc(m.id)}">${esc(BTI18N.t("manage.unregister"))}</button>` : ""}
       </div></div>`;
   }).join("")
     + `<p class="mgr-note">${esc(BTI18N.t("manage.installedNote"))}</p>`);
@@ -82,11 +86,14 @@ function partsNote(p) {
 function restartCallout() {
   if (restarting) return `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
     <p>${esc(BTI18N.t("manage.restarting"))}</p></div>`;
-  if (!savedNote || !savedNote.changed.length) return "";
+  if (!pending.length) return "";
   return `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
     <p>${esc(BTI18N.t("manage.restartNote"))}</p>
-    <p class="mono">${esc(savedNote.changed.join(", "))}</p>
+    <p class="mono">${esc(pending.join(", "))}</p>
     <div class="mgr-acts"><button type="button" class="btn" data-do="restart">${esc(BTI18N.t("manage.restartNow"))}</button></div></div>`;
+}
+function noteChanges(changed) {
+  for (const c of changed || []) if (!pending.includes(c)) pending.push(c);
 }
 function deleteCard() {
   if (!deleting) return "";
@@ -134,8 +141,11 @@ function drawCatalog() {
       (p.input || []).filter(x => x !== "text").map(x => `<span>${esc(x)}</span>`).join("") + "</div>";
     const prog = !jobFor ? "" : `<div class="mgr-prog">${bar(job.done / (job.total || 1))}<span>` +
       esc(BTI18N.t("manage.downloading", { percent: job.percent ?? 0 })) + " " + esc(speed(job.bytes_per_s)) + "</span></div>";
+    const armed = unreg && unreg.alias === p.alias && Date.now() < unreg.until;
     const acts = p.installed
-      ? `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(p.file)}">${esc(BTI18N.t("manage.delete"))}</button>`
+      ? `${p.alias ? `<button type="button" class="btn q sm${armed ? " danger" : ""}" data-do="unreg" data-alias="${esc(p.alias)}">${esc(armed ? BTI18N.t("manage.unregisterSure") : BTI18N.t("manage.unregister"))}</button>`
+                    : `<button type="button" class="btn q sm" data-do="reg" data-file="${esc(p.file)}">${esc(BTI18N.t("manage.register"))}</button>`}`
+        + `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(p.file)}"${restarting ? " disabled" : ""}>${esc(BTI18N.t("manage.delete"))}</button>`
       : `<button type="button" class="btn sm" data-do="pull" data-repo="${esc(p.repo)}" data-file="${esc(p.file)}"` +
         (pulls ? " disabled" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
     return `<div class="mgr-row">${name}${facts}${prog}<div class="mgr-acts">${tags}${acts}</div></div>`;
@@ -200,15 +210,23 @@ function drawSettings() {
   if (!cfg || !cfg.config) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.noConfig"))}</p>`); return; }
   const c = cfg.config;
   const section = (title, body) => `<h3 class="mgr-repo">${esc(title)}</h3>${body}`;
-  let h = "";
-  (c.models || []).forEach((m, i) => {
+  const models = c.models || [];
+  if (settingsSel >= models.length) settingsSel = 0;
+  const m = models[settingsSel];
+  const modelPick = models.length > 1
+    ? `<div class="mgr-field"><span>${esc(BTI18N.t("manage.chooseModel"))}</span>
+       <select id="mgr-model-sel">${models.map((e, i) =>
+         `<option value="${i}"${i === settingsSel ? " selected" : ""}>${esc(e.alias || `#${i + 1}`)}</option>`).join("")}</select></div>`
+    : "";
+  let h = modelPick;
+  if (m) {
     const extra = Object.keys(m).filter(k => !EDITABLE.has(k) && k !== "model");
-    h += section(BTI18N.t("manage.modelN", { alias: m.alias || `#${i + 1}` }),
+    h += section(BTI18N.t("manage.modelN", { alias: m.alias || `#${settingsSel + 1}` }),
       `<p class="mgr-note mono">${esc(m.model || "")}</p>`
-      + objectRows("models", m, String(i))
-      + addControl("models", String(i), m)
+      + objectRows("models", m, String(settingsSel))
+      + addControl("models", String(settingsSel), m)
       + (extra.length ? `<p class="mgr-note">${esc(BTI18N.t("manage.otherKeys", { keys: extra.join(", ") }))}</p>` : ""));
-  });
+  }
   h += section(BTI18N.t("manage.engineSection"), objectRows("engine", c.engine) + addControl("engine", "", c.engine));
   h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]) + addControl("server", "", c.server));
   h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty && !restarting ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
@@ -293,7 +311,7 @@ async function delGo(file, step) {
   try {
     const out = await post("api/manage/delete", { file, confirm: true });
     deleting = null;
-    savedNote = out.changed && out.changed.length ? { changed: out.changed } : null;
+    noteChanges(out.changed); savedNote = out.changed && out.changed.length ? { changed: out.changed } : null;
     packs = null;
     await refreshCatalog(); refreshConfig();
   } catch (err) { deleting = null; packsErr = err.message; drawCatalog(); drawFoot(); }
@@ -357,6 +375,7 @@ async function restartNow() {
     if (!up) return;
     clearInterval(poll);
     packs = null; cfg = null; job = null; savedNote = null; dirty = false; registering = null; restarting = false;
+    pending = [];
     drawInstalled(); refreshCatalog(); refreshConfig();
     refreshJob().then(() => { if (job && job.state === "downloading") pollJob(); });
   }, 2000);
@@ -385,49 +404,69 @@ document.addEventListener("click", async e => {
     try {
       const out = await post("api/manage/register", { file: registering.file, alias });
       registering = null;
-      savedNote = { changed: out.changed };
+      noteChanges(out.changed); savedNote = { changed: out.changed };
       tab = "settings";
       document.querySelectorAll("#mgr-tabs [data-t]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.t === "settings")));
       ["installed", "catalog", "settings"].forEach(n => { $(`#mgr-${n}`).hidden = n !== "settings"; });
       refreshConfig(); refreshCatalog();
     } catch (err) { packsErr = err.message; drawCatalog(); drawFoot(); }
   } else if (act === "dismiss") { registering = null; drawCatalog(); }
+  else if (act === "reg") {
+    registering = { file: t.dataset.file, alias: aliasFor(t.dataset.file) };
+    tab = "catalog";
+    drawCatalog();
+  }
+  else if (act === "unreg") {
+    const alias = t.dataset.alias;
+    if (unreg && unreg.alias === alias && Date.now() < unreg.until) {
+      unreg = null;
+      try {
+        const out = await post("api/manage/delete", { alias, unregister: true, confirm: true });
+        noteChanges(out.changed);
+        refreshConfig(); refreshCatalog(); drawInstalled();
+      } catch (err) { packsErr = err.message; drawCatalog(); drawFoot(); }
+    } else {
+      unreg = { alias, until: Date.now() + 5000 };
+      drawCatalog(); drawInstalled();
+    }
+  }
   else if (act === "del") delPlan(t.dataset.file);
   else if (act === "del-yes") { if (deleting) delGo(deleting.file, deleting.step); }
   else if (act === "del-no") { deleting = null; drawCatalog(); drawInstalled(); }
   else if (act === "restart") restartNow();
   else if (act === "add-setting") {
     const sector = t.dataset.sector, path = t.dataset.path;
-    const sel = $(`#mgr-add-${sector}-${path}`.replace(/[^\w-]/g, "_"));
+    const sel = $("#" + `mgr-add-${sector}-${path}`.replace(/[^\w-]/g, "_"));
     if (!sel || !cfg || !cfg.config) return;
     const key = sel.value;
+    if (!key) return;
     const o = optionsFor(sector).find(x => x.key === key);
     const numTypes = ["int", "i64", "count", "float", "cost", "sampling", "budget", "video-tokens"];
-    const init = o.default != null ? o.default
-      : o.choices && o.choices.length ? o.choices[0]
-      : numTypes.includes(o.type) ? 0
-      : o.action === "switch" || o.action === "on-off" ? false
+    const init = o && o.default != null ? o.default
+      : o && o.choices && o.choices.length ? o.choices[0]
+      : o && numTypes.includes(o.type) ? 0
+      : o && (o.action === "switch" || o.action === "on-off") ? false
       : "";
-    const parts = sector === "models" ? ["models", path] : [sector];
-    let target = cfg.config;
-    for (const p of parts) target = target[p] ??= sector === "models" ? [] : {};
-    if (sector === "models") target = target[+path] ??= {};
-    if (target[key] !== undefined) return;
+    const target = sector === "models" ? (cfg.config.models || [])[+path] : cfg.config[sector];
+    if (!target || target[key] !== undefined) return;
     target[key] = init;
     dirty = true;
-    $('[data-do="save"]').disabled = false;
+    const save = $('[data-do="save"]'); if (save) save.disabled = false;
     drawSettings();
   }
   else if (act === "save") {
     try {
       const out = await post("api/manage/config", { config: cfg.config });
-      dirty = false; savedNote = { changed: out.changed };
+      dirty = false; noteChanges(out.changed); savedNote = { changed: out.changed };
       drawSettings();
     } catch (err) { cfgErr = err.message; savedNote = null; drawSettings(); }
   }
 });
 document.addEventListener("input", e => { if (e.target.closest("#mgr-settings") && e.target.dataset.key) onEdit(e.target); });
-document.addEventListener("change", e => { if (e.target.closest("#mgr-settings") && e.target.type === "checkbox") onEdit(e.target); });
+document.addEventListener("change", e => {
+  if (e.target.id === "mgr-model-sel") { settingsSel = +e.target.value; drawSettings(); return; }
+  if (e.target.closest("#mgr-settings") && e.target.type === "checkbox") onEdit(e.target);
+});
 
 /* ---- a language switch redraws every tab from the state held ---- */
 BTI18N.onChange(() => { drawInstalled(); drawCatalog(); drawSettings(); drawFoot(); });

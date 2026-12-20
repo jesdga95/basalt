@@ -47,6 +47,11 @@
 .mgr-field > span { font: 400 var(--fs-meta)/1.2 var(--font-mono); color: var(--fg-2); }
 .mgr-field input[type="text"] { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
   background: var(--bg); color: var(--fg); font: 400 var(--fs-body)/1.2 var(--font-mono); }
+.mgr-field select { width: 100%; min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--bg); color: var(--fg); font: 400 var(--fs-body)/1.2 var(--font-mono); }
+.mgr-field select:focus { border-color: var(--accent-line); outline: none; }
+.mgr-field .add { display: flex; gap: 8px; align-items: center; }
+.mgr-field .add select { flex: 1; width: auto; }
 .mgr-field input[type="text"]:focus { border-color: var(--accent-line); outline: none; }
 .mgr-field input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); }
 .mono { font-family: var(--font-mono); }

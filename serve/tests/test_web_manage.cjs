@@ -10,8 +10,8 @@ const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
 
 function makeEl(id = "") {
   const listeners = {};
-  return {
-    id, value: "", textContent: "", innerHTML: "", hidden: false, disabled: false,
+  const el = {
+    id, textContent: "", innerHTML: "", hidden: false, disabled: false,
     scrollTop: 0, dataset: {}, style: {},
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
     dispatch(type, e) { for (const fn of listeners[type] || []) fn(e); },
@@ -20,6 +20,17 @@ function makeEl(id = "") {
     querySelectorAll: () => [],
     focus() {},
   };
+  // a select's value is its first option until something sets it: the stub keeps innerHTML as the source
+  let own = "";
+  Object.defineProperty(el, "value", {
+    get() {
+      if (own) return own;
+      const m = /<option value="([^"]*)"/.exec(el.innerHTML);
+      return m ? m[1] : "";
+    },
+    set(v) { own = String(v); },
+  });
+  return el;
 }
 
 function bootManage({ posts } = {}) {
@@ -49,7 +60,12 @@ function bootManage({ posts } = {}) {
         if (_url === "api/manage/pull/status") return ok({ job: null });
         if (_url === "api/manage/config")
           return ok({ config: { version: 2, server: {}, engine: {}, models: [{ alias: "m1", model: "models/m1.basalt" }] },
-                      path: "/m/basalt_config.json" });
+                      path: "/m/basalt_config.json",
+                      options: { entry: [{ key: "alias", type: "", choices: null, default: "", action: null },
+                                         { key: "temperature", type: "sampling", choices: null, default: "", action: null }],
+                                 engine: [{ key: "kv", type: "", choices: ["fp8", "int8"], default: "fp8", action: null },
+                                          { key: "max-context", type: "count", choices: null, default: null, action: null }],
+                                 server: [{ key: "port", type: "int", choices: null, default: 8080, action: null }] } });
       }
       sent.push([_url, body]);
       if (_url === "api/manage/delete" && !body.confirm) return ok({ file: body.file, files: [body.file], bytes: 5, alias: null, totals: null });
@@ -77,7 +93,8 @@ function bootManage({ posts } = {}) {
       removeEventListener() {},
     },
   };
-  const source = web("manage.js").replace("return { start, stop, unlocked, state };", `
+  const source = web("manage.js")
+    .replace("return { start, stop, unlocked, state };", `
     globalThis.mgr = { drawCatalog, deleteCard, setDeleting: d => { deleting = d; }, deleting: () => deleting };
     return { start, stop, unlocked, state };`);
   vm.runInNewContext(source, ctx);
@@ -142,6 +159,37 @@ async function main() {
     await t.settle();
     assert.equal(t.ctx.mgr.deleting(), null, "keep clears the walk");
     assert.ok(!t.sent.some(([p, b]) => p === "api/manage/delete" && b.confirm), "keep deletes nothing");
+  }
+
+  // ---- adding a setting lands on the entry itself (it used to drift into a stray sub-object and vanish)
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    // a real browser parses the pane's markup, so the drawn select's options exist; the stub needs them by hand
+    t.getEl("#mgr-add-models-0").innerHTML = '<option value="kv">kv</option><option value="max-context">max-context</option>';
+    t.click({ do: "add-setting", sector: "models", path: "0" });
+    await t.settle();
+    await t.settle();
+    const html = t.getEl("#mgr-settings").innerHTML;
+    assert.ok(html.includes('data-key="models[0].kv"'), "the added setting is a row of its own");
+    assert.ok(html.includes('value="fp8"'), "it starts at the flag table's default");
+    assert.ok(!html.includes('data-key="models[0].0"'), "no stray sub-object takes the key");
+  }
+
+  // ---- unregister: armed, then the entry-only post goes out
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.getEl("#mgr-catalog").innerHTML = "";      // drawCatalog shows its own buttons; drive them from here on
+    t.click({ do: "unreg", alias: "m1" });
+    await t.settle();
+    t.click({ do: "unreg", alias: "m1" });
+    await t.settle(); await t.settle();
+    const un = t.sent.find(([p, b]) => p === "api/manage/delete" && b.unregister);
+    assert.ok(un, "the unregister post goes out");
+    assert.deepEqual(un[1], { alias: "m1", unregister: true, confirm: true });
   }
 
   console.log("Web manage view: passed");

@@ -292,6 +292,13 @@ def page_routes(router, shared):
                     return self._json(200, manage_config.save(m.config_path, req.get("config"), m.engine_bin))
                 if path == "/api/manage/delete":
                     name = str(req.get("file") or "")
+                    if req.get("unregister"):                    # the config entry goes, the pack stays on disk
+                        alias = str(req.get("alias") or "")
+                        if not alias:
+                            return self._json(400, {"error": {"message": "alias: the model to unregister"}})
+                        if not req.get("confirm"):
+                            return self._json(200, {"alias": alias, "unregister": True, "files": []})
+                        return self._json(200, manage_config.remove_entry(m.config_path, alias, m.engine_bin))
                     if not req.get("confirm"):
                         return self._json(200, m.delete_plan(name))
                     stem = manage.pack_stem(name)
