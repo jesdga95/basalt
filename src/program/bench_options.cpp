@@ -4,6 +4,8 @@
 
 #include "bench_help.inc"   // the option lines of the usage text, from data/flags.toml
 
+#include <charconv>
+
 namespace bench_detail {
 
 void usage(const std::string& engine) {
@@ -109,8 +111,11 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "-r") o.reps = std::atoi(next("-r").c_str());
         else if (a == "--seed") {
             const std::string v = next("--seed");
-            if (!all_digits(v.c_str()) || std::strtoull(v.c_str(), nullptr, 10) == 0) { err = "--seed needs an integer >= 1"; return false; }
-            o.seed = std::strtoull(v.c_str(), nullptr, 10);
+            const auto res = std::from_chars(v.data(), v.data() + v.size(), o.seed);
+            if (res.ec != std::errc{} || res.ptr != v.data() + v.size() || o.seed == 0) {
+                err = "--seed needs a positive unsigned 64-bit integer";
+                return false;
+            }
         } else if (a == "--kld-t") { o.kld_t = std::atoi(next("--kld-t").c_str()); o.quality_mod_set = true; }
         else if (a == "--smoke") { o.smoke = true; o.quality_mod_set = true; }
         else if (a == "--quality-top") { o.quality_top = std::atoi(next("--quality-top").c_str()); o.quality_mod_set = true; }
