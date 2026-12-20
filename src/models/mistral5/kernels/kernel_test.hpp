@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <random>
 #include <stdexcept>
@@ -95,6 +96,16 @@ inline float bf16_round(float x) {
     u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
     std::memcpy(&x, &u, 4);
     return x;
+}
+
+inline void report_error(const char* what, const std::vector<float>& got, const std::vector<double>& ref) {
+    double abs = 0., rel = 0.;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const double e = std::abs(ref[i] - got[i]);
+        abs = std::max(abs, e);
+        if (ref[i] != 0.) rel = std::max(rel, e / std::abs(ref[i]));
+    }
+    std::printf("%s vs FP64: max abs %.3e relative %.3e\n", what, abs, rel);
 }
 
 inline double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }

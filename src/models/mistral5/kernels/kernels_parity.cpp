@@ -44,10 +44,17 @@ void expect(bool ok, const char* what) {
 void test_residual() {
     const int R = 5, W = 3072;
     const float eps = 1e-5f, mf = 0.1f;
-    auto st = rnd((size_t) R * kStreams * W, -2, 2, 1), lg = rnd(kStreams, -2, 2, 2), w = rnd(W, 0.5f, 1.5f, 3);
-    auto up = rnd((size_t) R * W, -1, 1, 4), wl = rnd(kStreams, -1, 1, 5), rl = rnd(kStreams, -1, 1, 6);
+    // Power-of-two ranges and a fixed 24-bit fraction give the same hash inputs on every host.
+    const auto uniform = [](size_t n, float lo, float hi, unsigned seed) {
+        Rng rng(seed);
+        std::vector<float> v(n);
+        for (auto& x : v) x = lo + (hi - lo) * rng.unit();
+        return v;
+    };
+    auto st = uniform((size_t) R * kStreams * W, -2, 2, 1), lg = uniform(kStreams, -2, 2, 2), w = uniform(W, 0.5f, 1.5f, 3);
+    auto up = uniform((size_t) R * W, -1, 1, 4), wl = uniform(kStreams, -1, 1, 5), rl = uniform(kStreams, -1, 1, 6);
     float *d_st = dev(st), *d_lg = dev(lg), *d_w = dev(w), *d_up = dev(up), *d_wl = dev(wl), *d_rl = dev(rl);
-    auto up2 = rnd((size_t) R * W, -1, 1, 11), lg2 = rnd(kStreams, -2, 2, 12), w2 = rnd(W, 0.5f, 1.5f, 13);
+    auto up2 = uniform((size_t) R * W, -1, 1, 11), lg2 = uniform(kStreams, -2, 2, 12), w2 = uniform(W, 0.5f, 1.5f, 13);
     float *d_up2 = dev(up2), *d_lg2 = dev(lg2), *d_w2 = dev(w2);
     float *d_out = zeros<float>((size_t) R * W), *d_out2 = zeros<float>((size_t) R * W);
     const size_t qb = (size_t) R * W / 32 * 36;
@@ -67,7 +74,7 @@ void test_residual() {
                 rs[at] = st[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * ((double) up[(size_t) r * W + i] + up2[(size_t) r * W + i]);
             }
     const auto st_got = host(d_st, rs.size());
-    std::printf("stream_step write: %.2e of FP64\n", rel_err(st_got, rs, 1e-2));
+    report_error("step write", st_got, rs);
     expect(rel_err(st_got, rs, 1e-2) < 3e-5, "stream_step write");   // update + update2 rounds once more
     const auto read_ref = [&](const std::vector<float>& lgv, const std::vector<float>& wv) {
         std::vector<double> ref((size_t) R * W);
@@ -84,23 +91,33 @@ void test_residual() {
         }
         return ref;
     };
-    expect(rel_err(host(d_out, (size_t) R * W), read_ref(lg, w), 1e-2) < 1e-4, "stream_step read 0");
-    expect(rel_err(host(d_out2, (size_t) R * W), read_ref(lg2, w2), 1e-2) < 1e-4, "stream_step read 1");
+    const auto a0 = host(d_out, (size_t) R * W), a1 = host(d_out2, (size_t) R * W);
+    const auto ref0 = read_ref(lg, w), ref1 = read_ref(lg2, w2);
+    report_error("step read 0", a0, ref0);
+    report_error("step read 1", a1, ref1);
+    expect(rel_err(a0, ref0, 1e-2) < 1e-4 && rel_err(a1, ref1, 1e-2) < 1e-4, "stream_step reads");
     basalt::kernels::native_quantize_q8_1(d_out2, d_qref, W, R, qs);
     cudaStreamSynchronize(qs);
-    expect(host(d_q, qb) == host(d_qref, qb), "stream_step q8_1 codes are native_quantize_q8_1's bits");
+    const auto codes = host(d_q, qb);
+    expect(codes == host(d_qref, qb), "stream_step q8_1 codes are native_quantize_q8_1's bits");
+    // Frozen on the general cluster kernel at 3072 columns.
+    expect(fnv1a64(st_got.data(), st_got.size() * sizeof(float)) == 0x58ff585fd217c5fdull &&
+               fnv1a64(a0.data(), a0.size() * sizeof(float)) == 0x12e4cf128c3f5b52ull &&
+               fnv1a64(a1.data(), a1.size() * sizeof(float)) == 0xb9a129744a1fabd6ull &&
+               fnv1a64(codes.data(), qb) == 0xb8cc57ba337cdfdeull, "stream_step: frozen streams, reads and codes");
     // a read alone (no write) of one row from the written streams: the same bits as in the call
     float* d_o1 = zeros<float>(W);
     StreamRead one = rd[0];
     one.out = d_o1;
     stream_step(d_st + (size_t) 3 * kStreams * W, nullptr, nullptr, nullptr, nullptr, mf, &one, 1, eps, 1, W, nullptr);
-    const auto o_all = host(d_out, (size_t) R * W), o_one = host(d_o1, W);
-    expect(std::equal(o_one.begin(), o_one.end(), o_all.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
-    std::printf("bench stream_step write + 2 reads + q8_1, 1 row: %.1f us\n",
-                time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 1, W, nullptr); }));
+    const auto o_one = host(d_o1, W);
+    expect(std::equal(o_one.begin(), o_one.end(), a0.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
+    const double us = time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 4, W, nullptr); }, 200);
+    const size_t bytes = (4 * W * (2 * kStreams + 4) + 2 * W + 4 * kStreams) * sizeof(float) + (4 * W / 32) * 36;
+    std::printf("bench stream_step write + 2 reads + q8_1, 4 rows: %.2f us %.1f GB/s\n", us, bytes / (us * 1000));
 
-    {   // a prompt chunk's rows (a block a row) are bitwise the rows one launch each (a cluster a row)
-        const int RB = 512, WB = 4096;
+    for (int WB : {3072, 4096}) {   // prompt rows must match windows at both widths
+        const int RB = 512;
         auto sb = rnd((size_t) RB * kStreams * WB, -2, 2, 41), ub = rnd((size_t) RB * WB, -1, 1, 42), u2 = rnd((size_t) RB * WB, -1, 1, 43);
         auto nb = rnd(WB, 0.5f, 1.5f, 44), nb2 = rnd(WB, 0.5f, 1.5f, 45);
         float *sa = dev(sb), *sc = dev(sb), *dub = dev(ub), *du2 = dev(u2), *dnb = dev(nb), *dnb2 = dev(nb2);
