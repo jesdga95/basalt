@@ -142,7 +142,7 @@ basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 
 
 An 8-bit pack rounds the BF16 checkpoint's embedding, head and projections to MXFP8: per 32 values the smallest power of
 two that brings the largest magnitude within E4M3's 448, each value divided by it and rounded to the nearest E4M3 code
-(ties to even). The norms, the vision tower, the drafter and the KV cache are as in the NVFP4 pack.
+(nearest even). The norms, the vision tower, the drafter and the KV cache are as in the NVFP4 pack.
 
 - **Embedding:** a token's row is its codes times their scales, exact in fp32, then the norm.
 - **Decode:** a product's input rows are rounded to Q8_1 (int8 with an fp16 scale per 32 values) and multiplied with the

@@ -392,7 +392,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, dg=None, vck: Checkpoint | 
         A + "final_logit_softcapping": C.f32(g.softcap),
         A + "image_token_id": int(c["image_token_id"]),
         A + "video_token_id": int(c["video_token_id"]),
-        "general.file_type": V.MXFP8 if g.mx8 else 45,
+        "general.file_type": TYPE_ID["MXFP8" if g.mx8 else "NVFP4_PLANES"],
         "general.quantization_version": 2,
     })
     if dg is not None:
@@ -435,7 +435,7 @@ def build(a, Job, fingerprint, die) -> None:
             for (name_, type_name, ne, _, how, _), off in zip(plan.items, offs):
                 tens[name_] = {"type": type_name, "type_id": TYPE_ID[type_name], "shape": [int(x) for x in ne],
                                "bytes": Plan.type_bytes(type_name, ne), "offset": off, "how": how}
-            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, plan.vck if g.mx8 else None)
+            meta = meta_json(a, ck, kv, tens, name, fingerprint, dck, g.mx8, plan.vck)
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
@@ -452,8 +452,9 @@ def build(a, Job, fingerprint, die) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, vck=None) -> dict:
-    """The pack's meta; `vck` the release an 8-bit pack's tower came from (--vision-from), recorded as the drafter's is."""
+def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, dck=None, mx8=False, vck=None) -> dict:
+    """The pack's meta; for an 8-bit pack (`mx8`) `vck` is the release its tower came from (--vision-from), recorded as the
+    drafter's is."""
     meta = {
         "format": "basalt",
         "version": 2,
@@ -481,7 +482,7 @@ def meta_json(a, ck: Checkpoint, kv: dict, tens: dict, name: str, fingerprint, d
     }
     if dck is not None:
         meta["drafter"] = D.record(dck, fingerprint)
-    if kv["general.file_type"] == V.MXFP8:
+    if mx8:
         vision = meta["checkpoint"]["vision"]
         meta["checkpoint"] = {
             "dir": meta["checkpoint"]["dir"],

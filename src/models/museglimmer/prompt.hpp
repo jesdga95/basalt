@@ -93,13 +93,11 @@ private:
     float* gs_ = nullptr;                                       // and its token scales [C]
     void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
     float* gsd_ = nullptr;                                      // and its token scales [C]
-    // an 8-bit pack's, in place of the four above: a product's input as MXFP8 planes [C][max(n_embd, qd)], the SwiGLU's
-    // fp16 rows [C][n_ff] and their planes, and the one-matrix plan of plan_rows_ rows (bounds [2], then block offsets
-    // [2]; 0 rows: not written since the buffers were carved)
-    void *mxa_ = nullptr, *mxh_ = nullptr;
-    uint16_t* h16_ = nullptr;
-    int32_t* plan_ = nullptr;
-    int plan_rows_ = 0;
+    void* mxa_ = nullptr;                                       // an 8-bit pack's, for the four above: a product's MXFP8 input [C][max(n_embd, qd)]
+    uint16_t* h16_ = nullptr;                                   // the SwiGLU's fp16 rows [C][n_ff]
+    void* mxh_ = nullptr;                                       // and those rows as the down product's MXFP8 input
+    int32_t* plan_ = nullptr;                                   // the rows as one matrix: bounds {0, rows}, then its block offsets [2]
+    int plan_rows_ = 0;                                         // the rows plan_ holds (0: not written since the carve)
     StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;

@@ -92,11 +92,11 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
-    bool own = false;   // an STQ or 8-bit pack: its own rounding, not the reference drafts' NVFP4
+    bool own_rounding = false;   // an STQ or 8-bit pack: its own rounding, not the reference drafts' NVFP4
     {
         models::museglimmer::Pack pk;
         std::string perr;
-        if (models::museglimmer::open_pack(pack, pk, perr)) own = pk.has_stq || pk.mx8;
+        if (models::museglimmer::open_pack(pack, pk, perr)) own_rounding = pk.has_stq || pk.mx8;
     }
     {
         program::CommonOptions o;
@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
-    if (!own) check_lookup(*a, req);
+    if (!own_rounding) check_lookup(*a, req);
     model::Started started;
     need(a->start(req, started), "start");
     check(started.sessions.size() == 2, "two sessions start");
@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
     need(ss[0]->draft_batch(ss, next, pos, want_n, 2), "draft_batch");
     for (int k = 0; k < 2; ++k) need(ss[k]->draft_end(ids[k], conf[k], 15, n[k], {}), "draft_end");
     check(n[0] == 15, "the shared pass offers 15 drafts");
-    if (!own) {
+    if (!own_rounding) {
         bool ids_ok = n[0] == 15;
         double max_d = 0;
         for (int i = 0; i < n[0]; ++i) {
@@ -170,7 +170,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < tn[0]; ++i) marked = marked && tconf[0][i] == 2.0f;
     std::printf("  tree: %d nodes after the root, first %d\n", tn[0], tids[0][0]);
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
-    check(tn[0] > 0 && tids[0][0] == (own ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
+    check(tn[0] > 0 && tids[0][0] == (own_rounding ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

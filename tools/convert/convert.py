@@ -701,8 +701,9 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")
     a = ap.parse_args()
-    if a.vision_from and not (a.checkpoint and Path(a.vision_from).is_dir()
-                              and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
+    if a.vision_from and not Path(a.vision_from).is_dir():
+        ap.error(f"missing input: {a.vision_from}")
+    if a.vision_from and not (a.checkpoint and checkpoint_model_type(Path(a.checkpoint)) == "muse_glimmer"):
         ap.error("--vision-from DIR goes with a BF16 Muse Glimmer --checkpoint")
     if a.max_part_gb <= 0:
         ap.error("--max-part-gb must be above 0")

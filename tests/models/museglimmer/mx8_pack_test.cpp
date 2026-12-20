@@ -18,7 +18,7 @@ void check(bool ok, const char* what) {
     }
 }
 
-constexpr int kTypeBf16 = 30, kTypeNvfp4Planes = 45;
+constexpr int kTypeBF16 = 30, kTypeNvfp4Planes = 45;
 
 void add(mg::Pack& p, const std::string& name, int type, int64_t rows, int64_t K, uint64_t bytes) {
     mg::TensorRef t;
@@ -55,7 +55,7 @@ mg::Pack table(bool mx8) {
         if (mx8) mat(b + "ffn_gate_up", 2 * F, E);
         else mat(b + "ffn_gate", F, E), mat(b + "ffn_up", F, E);
         mat(b + "ffn_down", E, F);
-        add(p, b + "attn_norm.weight", kTypeBf16, 1, E, (uint64_t) E * 2);
+        add(p, b + "attn_norm.weight", kTypeBF16, 1, E, (uint64_t) E * 2);
     }
     add(p, "v.blk.0.attn_q.weight", kTypeNvfp4Planes, 128, 128, 128 * 128 / 2 + 128 * 128 / 16);
     add(p, "v.blk.0.attn_q.scale", 0, 1, 1, 4);

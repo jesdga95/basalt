@@ -3,7 +3,7 @@ mini release of test_checkpoint_museglimmer.py with BF16 text weights and no qua
 convert.py --checkpoint, alone and with --drafter and --vision-from (the mini NVFP4 release's tower), read back by
 verify_museglimmer.py, and checked: the tensor table (every text matrix MXFP8, no tensor scales), each code against the
 nearest E4M3 value found by search, each scale the smallest power of two that fits its 32 values, the stacks' row order,
-the zero padding rows, the tower's bytes against a stock pack's, and the refusals.
+the zero padding rows, the tower's bytes against an NVFP4 pack's, and the refusals.
 """
 from __future__ import annotations
 
@@ -100,8 +100,8 @@ class MuseGlimmerMx8ConvertTest(unittest.TestCase):
         cls.vt = TV.vision_release(d / "nv")
         cls.vals = bf16_checkpoint(d / "bf", d / "nv")
         TD.Drafter(d / "draft")
-        cls.pack, cls.full, cls.stock = d / "mx8.basalt", d / "full.basalt", d / "stock.basalt"
-        for r in (convert(d / "bf", cls.pack), convert(d / "nv", cls.stock),
+        cls.pack, cls.full, cls.nvfp4 = d / "mx8.basalt", d / "full.basalt", d / "nvfp4.basalt"
+        for r in (convert(d / "bf", cls.pack), convert(d / "nv", cls.nvfp4),
                   convert(d / "bf", cls.full, "--drafter", d / "draft", "--vision-from", d / "nv")):
             if r.returncode:
                 raise AssertionError(r.stdout + r.stderr)
@@ -186,17 +186,17 @@ class MuseGlimmerMx8ConvertTest(unittest.TestCase):
             want = (self.vals[src].view(np.uint32) >> 16).astype("<u2").tobytes()
             self.assertEqual(self.tensor(name)[0].tobytes(), want)
 
-    def test_the_tower_and_the_drafter_are_a_stock_pack_s(self):
+    def test_the_tower_and_the_drafter_are_the_nvfp4_pack_s(self):
         meta = json.loads(ModelFile(str(self.full)).read("meta"))
-        stock = json.loads(ModelFile(str(self.stock)).read("meta"))
-        tower = [n for n in stock["tensors"] if n.startswith("v.")]
+        nvfp4 = json.loads(ModelFile(str(self.nvfp4)).read("meta"))
+        tower = [n for n in nvfp4["tensors"] if n.startswith("v.")]
         self.assertTrue(tower)
         self.assertEqual([n for n in meta["tensors"] if n.startswith("v.")], tower)
         for n in tower:
-            (b, t), (sb, st) = self.tensor(n, self.full), self.tensor(n, self.stock)
+            (b, t), (sb, st) = self.tensor(n, self.full), self.tensor(n, self.nvfp4)
             self.assertEqual((t["type"], t["shape"], b.tobytes()), (st["type"], st["shape"], sb.tobytes()), n)
         self.assertEqual({k: v for k, v in meta["gguf_kv"].items() if k.startswith("museglimmer.vision.")},
-                         {k: v for k, v in stock["gguf_kv"].items() if k.startswith("museglimmer.vision.")})
+                         {k: v for k, v in nvfp4["gguf_kv"].items() if k.startswith("museglimmer.vision.")})
         self.assertEqual(meta["vision"]["dir"], "nv")
         self.assertTrue(any(n.startswith("dflash.") for n in meta["tensors"]))
         self.assertEqual(meta["tensors"]["blk.0.ffn_gate_up.weight"]["type"], "MXFP8")

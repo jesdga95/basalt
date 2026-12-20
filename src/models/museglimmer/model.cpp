@@ -118,12 +118,13 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     c[3].K = g.n_ff, c[3].m[0].rows = E;                                        // down
     c[4].K = E, c[4].m[0].rows = g.vocab_rows();                                // the head
     size_t p = 0, t = 0;
-    if (!mx8)   // an 8-bit pack's text products are not window_gemm's
+    if (!mx8) {   // an 8-bit pack's text products are not window_gemm's
         for (const wg::Call& x : c) {
             wg::workspace_need(x, p, t);
             partial = std::max(partial, p);
             tickets = std::max(tickets, t);
         }
+    }
     const DraftGeometry& d = g.draft;
     if (d.layers == 0) return;
     // the drafter's products (drafter.cpp): a tap's block of fc, q k v, o, gate and up, down, k v of the context, the
@@ -246,8 +247,8 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
 bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m,
                                std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
-    if (!t || t->type != kTypeMxfp8 || t->bytes != mx8_bytes(rows, K) || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
-        (int64_t) t->shape[1] != rows) {
+    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K) || t->shape.size() != 2 ||
+        (int64_t) t->shape[0] != K || (int64_t) t->shape[1] != rows) {
         err = name + ".weight" + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }

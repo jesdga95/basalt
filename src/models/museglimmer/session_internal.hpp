@@ -62,11 +62,9 @@ struct Shared {
     float *qg = nullptr, *qp = nullptr;                                  // [R][qgkv rows], [R][n_head hd]
     void* act = nullptr;                                                 // wgemm activations
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
-    // an 8-bit pack's products (Pack::mx8) in place of act_h: a product's bf16 rows widened [R][max(E, qd)], the Q8_1
-    // blocks of a product's input [R][max(E, qd, n_ff)], the MLP's gate and up rows [2][R][n_ff]
-    float* mx_in = nullptr;
-    void* mx_q = nullptr;
-    float* mx_gu = nullptr;
+    float* mx_in = nullptr;                                              // an 8-bit pack's, for act_h: a product's bf16 rows widened [R][max(E, qd)]
+    void* mx_q = nullptr;                                                // a product's input as Q8_1 blocks [R][max(E, qd, n_ff)]
+    float* mx_gu = nullptr;                                              // the MLP's gate and up rows [2][R][n_ff]
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
