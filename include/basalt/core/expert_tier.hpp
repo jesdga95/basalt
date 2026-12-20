@@ -71,6 +71,7 @@ struct ExpertTierSpec {
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
+    uint64_t diag_prompt_budget = 0;   // scratch headroom in bytes above the floor; zero uses live memory
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     /// The bytes of a KV floor (--kv-pool full|N) held on the main card before the tier is sized, and of one conversation of
     /// the whole context there. Without a floor a conversation's caches map into the room the base placement leaves for them
@@ -260,9 +261,7 @@ public:
     /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
     /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
     /// The first `staged_layers` can also use copies farther into the loan before scratch overwrites them.
-    /// free_ceiling limits the live free-byte reading before crediting mapped scratch.
-    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0,
-              uint64_t free_ceiling = UINT64_MAX);
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
     /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
     /// The caller may read it until those bytes are used for scratch or the loan ends.
     const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
@@ -278,6 +277,10 @@ public:
     /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
     uint64_t closed_wanted(uint64_t free_bytes) const;
     uint64_t free_floor() const { return free_floor_; }
+    /// Limit free memory for scratch planning, crediting unmapped segments but not mapped loans.
+    uint64_t prompt_free_ceiling() const {
+        return s_.diag_prompt_budget ? free_floor_ + s_.diag_prompt_budget + closed_wanted(free_floor_) : UINT64_MAX;
+    }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
 
