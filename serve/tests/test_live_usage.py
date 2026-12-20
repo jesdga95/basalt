@@ -117,6 +117,15 @@ class LiveRate(unittest.TestCase):
                          "[server] live | s1 tg=0/100 0.0t/s | total 0t/s")
         self.assertNotIn("acc=", self.live([(0, 454, 2048, 4.0, 150, 454)], now))      # exact figures only on the done line
 
+    def test_window_stats_reuses_thread_storage(self):
+        from unittest.mock import patch
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng._reset_windows()
+        with patch("serve.engine.process.threading") as threads:
+            eng._count_window(3)
+            self.assertEqual(eng.window_stats(), (1, 3))
+            threads.local.assert_not_called()
+
     def test_the_engine_counts_windows_per_thread(self):
         eng = ProcessEngine.__new__(ProcessEngine)
         eng._reset_windows()
