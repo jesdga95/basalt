@@ -15,10 +15,12 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/compiler.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -393,6 +395,118 @@ void stq_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const f
     if (r0 >= r1) return;
     for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens)
         down_group(isa, f, blob, h + t0, std::min(nt - t0, kExl3MaxTokens), out + t0, r0, r1);
+}
+
+namespace {
+void hadamard128_f64(double* v, int n) {
+    const double scale = 1.0 / std::sqrt((double) kExl3Had);
+    for (int b0 = 0; b0 < n; b0 += kExl3Had) {
+        double* blk = v + b0;
+        for (int len = 1; len < kExl3Had; len <<= 1)
+            for (int i = 0; i < kExl3Had; i += len << 1)
+                for (int j = i; j < i + len; ++j) {
+                    const double a = blk[j], c = blk[j + len];
+                    blk[j] = a + c;
+                    blk[j + len] = a - c;
+                }
+        for (int i = 0; i < kExl3Had; ++i) blk[i] *= scale;
+    }
+}
+}  // namespace
+
+void stq_dense_ref_f64(int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16, int n_in,
+                       int n_out, const float* x, int ld_x, int nt, float* y, int ld_y) {
+    const int n = stq_pair_n(type);
+    if (n == 0 || n_in <= 0 || n_out <= 0 || n_in % kExl3Had || n_out % kExl3Had || nt < 1) {
+        basalt::log::error("basalt", "stq_dense_ref_f64: unsupported type %d, shape %dx%d, nt %d", type, n_out, n_in, nt);
+        std::abort();
+    }
+    const StqPair& p = stq_pair_row(n);
+    std::vector<double> ax((size_t) nt * (size_t) n_in);
+    for (int t = 0; t < nt; ++t) {
+        double* dst = ax.data() + (size_t) t * (size_t) n_in;
+        const float* src = x + (size_t) t * (size_t) ld_x;
+        for (int i = 0; i < n_in; ++i) dst[i] = (double) src[i] * (double) f32_from_f16(suh_f16[i]);
+        hadamard128_f64(dst, n_in);
+    }
+    std::vector<double> u((size_t) nt * (size_t) n_out, 0.0);
+    const int it = n_in / 16, ot = n_out / 16;
+    float wv[256];
+    for (int band = 0; band < ot; ++band) {
+        for (int kt = 0; kt < it; ++kt) {
+            decode_tile(tile_at(w, n, n_in, kt, band), n, p, wv);
+            for (int t = 0; t < nt; ++t) {
+                const double* at = ax.data() + (size_t) t * (size_t) n_in + 16 * kt;
+                double* ut = u.data() + (size_t) t * (size_t) n_out + 16 * band;
+                for (int i = 0; i < 16; ++i) {
+                    const double a = at[i];
+                    for (int o = 0; o < 16; ++o) ut[o] += (double) wv[16 * i + o] * a;
+                }
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        double* ut = u.data() + (size_t) t * (size_t) n_out;
+        hadamard128_f64(ut, n_out);
+        float* yt = y + (size_t) t * (size_t) ld_y;
+        for (int r = 0; r < n_out; ++r) yt[r] = (float) (ut[r] * (double) f32_from_f16(svh_f16[r]));
+    }
+}
+
+void stq_dense_rows_cpu(Exl3Isa isa, int type, const uint8_t* w, const uint16_t* suh_f16, const uint16_t* svh_f16,
+                        int n_in, int n_out, const float* x, int ld_x, int nt, float* y, int ld_y) {
+    const int n = stq_pair_n(type);
+    if (n == 0 || !exl3_isa_ok(isa) || n_in <= 0 || n_out <= 0 || n_in % kExl3Had || n_out % kExl3Had || nt < 1) {
+        basalt::log::error("basalt", "stq_dense_rows_cpu: unsupported type %d, isa %d, shape %dx%d, nt %d", type, (int) isa,
+                           n_out, n_in, nt);
+        std::abort();
+    }
+    const uint8_t* suh_b = reinterpret_cast<const uint8_t*>(suh_f16);
+    const uint8_t* svh_b = reinterpret_cast<const uint8_t*>(svh_f16);
+    std::vector<Exl3Act> acts((size_t) kExl3MaxTokens);
+    std::vector<float> u((size_t) kExl3MaxTokens * (size_t) n_out);
+    std::vector<float> chunk_u;
+    std::vector<uint8_t> pair_slice;
+    const int it_total = n_in / 16;
+    if (n_in > kExl3MaxN) {
+        chunk_u.resize((size_t) kExl3MaxTokens * 32u);
+        pair_slice.resize((size_t) (kExl3MaxN / 16) * 4u * (size_t) n);
+    }
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int gn = std::min(nt - t0, kExl3MaxTokens);
+        const Exl3Act* ap[kExl3MaxTokens];
+        float* up[kExl3MaxTokens];
+        for (int t = 0; t < gn; ++t) {
+            ap[t] = &acts[(size_t) t];
+            up[t] = u.data() + (size_t) t * (size_t) n_out;
+        }
+        if (n_in <= kExl3MaxN) {
+            for (int t = 0; t < gn; ++t) stq_prep(isa, x + (size_t) (t0 + t) * (size_t) ld_x, suh_b, n_in, acts[(size_t) t]);
+            stq_rows(isa, type, w, n_in, ap, gn, up, 0, n_out);
+        } else {
+            std::fill(u.begin(), u.begin() + (ptrdiff_t) ((size_t) gn * (size_t) n_out), 0.0f);
+            float* cp[kExl3MaxTokens];
+            for (int t = 0; t < gn; ++t) cp[t] = chunk_u.data() + (size_t) t * 32u;
+            for (int k0 = 0; k0 < n_in; k0 += kExl3MaxN) {
+                const int ck = std::min(kExl3MaxN, n_in - k0);
+                const int kt0 = k0 / 16, ckt = ck / 16;
+                const size_t slice_bytes = (size_t) ckt * 4u * (size_t) n;
+                for (int t = 0; t < gn; ++t)
+                    stq_prep(isa, x + (size_t) (t0 + t) * (size_t) ld_x + k0, suh_b + 2 * (size_t) k0, ck, acts[(size_t) t]);
+                for (int pb = 0; pb < n_out / 32; ++pb) {
+                    const uint8_t* src = w + ((size_t) pb * (size_t) it_total + (size_t) kt0) * 4u * (size_t) n;
+                    std::memcpy(pair_slice.data(), src, slice_bytes);
+                    stq_rows(isa, type, pair_slice.data(), ck, ap, gn, cp, 0, 32);
+                    for (int t = 0; t < gn; ++t)
+                        for (int r = 0; r < 32; ++r) up[t][32 * pb + r] += cp[t][r];
+                }
+            }
+        }
+        for (int t = 0; t < gn; ++t) {
+            exl3_finish(isa, up[t], svh_b, 0, n_out);
+            std::memcpy(y + (size_t) (t0 + t) * (size_t) ld_y, up[t], (size_t) n_out * sizeof(float));
+        }
+    }
 }
 
 }  // namespace basalt::kernels::cpu
