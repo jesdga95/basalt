@@ -252,6 +252,22 @@ class BackgroundChecks(unittest.TestCase):
             with self.assertRaisesRegex(server.ModelError, "no card"):
                 server.check_model(self.a(), [], [], [], set(), plan)
 
+    def test_mistral5_windows_pin_calibration(self):
+        from serve.engine import pin_calibration as pins
+
+        budget = "--resident-budget-gib"
+        known = {budget, pins.REUSE, "--pin-ram-reserve-mib"}
+        for mode, devices in (("one", "0"), ("peer", "0,1")):
+            plan = {"arch": "mistral5", "mode": mode, "devices": devices, "cards": [{} for _ in devices.split(",")]}
+            for words in ([], [budget, "auto"], [budget, "16", "--pin-ram-reserve-mib", "1024"]):
+                with self.subTest(mode=mode, words=words), mock.patch.object(pins.lifeline, "WINDOWS", True), mock.patch(
+                        "serve.engine.modelfile.model_config", return_value={"args": list(words)}):
+                    cfg = server.check_model(self.a(), words, [], [], known, plan)
+                    self.assertTrue(cfg["calibrate_pins"])
+                    self.assertEqual(server.flag_value(cfg["args"], budget), server.flag_value(words, budget))
+            with mock.patch.object(pins.lifeline, "WINDOWS", False):
+                self.assertFalse(pins.supported(plan, known))
+
     def test_resident_budget_is_explicit(self):
         flag = "--resident-budget-gib"
         for supported, words, expected in ((True, [], None), (False, [], None),

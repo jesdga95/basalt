@@ -2,8 +2,8 @@
 
 Omit `resident-budget-gib` to keep the default behavior. Basalt uses the expert
 RAM that fits within its memory limits. On Windows, `basalt serve` still measures
-pin capacity for Hy4 Flash, ERNIE 5.5 and DeepSeek V4.1 in single-GPU and peer
-modes. Set `"resident-budget-gib": "auto"` to use that measurement to size the tier.
+pin capacity for Hy4 Flash, ERNIE 5.5, DeepSeek V4.1 and Mistral 5 Nano in
+single-GPU and peer modes. Set `"resident-budget-gib": "auto"` to use that measurement to size the tier.
 
 **`auto` is not optimal for every engine.** A smaller tier can improve pin coverage
 but put more experts on disk. If the engine frequently needs those experts,
