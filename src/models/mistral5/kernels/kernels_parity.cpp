@@ -47,17 +47,10 @@ void expect(bool ok, const char* what) {
 void test_residual() {
     const int R = 5, W = 3072;
     const float eps = 1e-5f, mf = 0.1f;
-    // Power-of-two ranges and a fixed 24-bit fraction give the same hash inputs on every host.
-    const auto uniform = [](size_t n, float lo, float hi, unsigned seed) {
-        Rng rng(seed);
-        std::vector<float> v(n);
-        for (auto& x : v) x = lo + (hi - lo) * rng.unit();
-        return v;
-    };
-    auto st = uniform((size_t) R * kStreams * W, -2, 2, 1), lg = uniform(kStreams, -2, 2, 2), w = uniform(W, 0.5f, 1.5f, 3);
-    auto up = uniform((size_t) R * W, -1, 1, 4), wl = uniform(kStreams, -1, 1, 5), rl = uniform(kStreams, -1, 1, 6);
+    auto st = seeded_uniform((size_t) R * kStreams * W, -2, 2, 1), lg = seeded_uniform(kStreams, -2, 2, 2), w = seeded_uniform(W, 0.5f, 1.5f, 3);
+    auto up = seeded_uniform((size_t) R * W, -1, 1, 4), wl = seeded_uniform(kStreams, -1, 1, 5), rl = seeded_uniform(kStreams, -1, 1, 6);
     float *d_st = dev(st), *d_lg = dev(lg), *d_w = dev(w), *d_up = dev(up), *d_wl = dev(wl), *d_rl = dev(rl);
-    auto up2 = uniform((size_t) R * W, -1, 1, 11), lg2 = uniform(kStreams, -2, 2, 12), w2 = uniform(W, 0.5f, 1.5f, 13);
+    auto up2 = seeded_uniform((size_t) R * W, -1, 1, 11), lg2 = seeded_uniform(kStreams, -2, 2, 12), w2 = seeded_uniform(W, 0.5f, 1.5f, 13);
     float *d_up2 = dev(up2), *d_lg2 = dev(lg2), *d_w2 = dev(w2);
     float *d_out = zeros<float>((size_t) R * W), *d_out2 = zeros<float>((size_t) R * W);
     const size_t qb = (size_t) R * W / 32 * 36;
@@ -416,6 +409,8 @@ void test_gdp() {
         float* d_S2 = dev(S0);
         float* d_o2 = zeros<float>(oref.size());
         gdp_scan_prompt(d_conv, C, d_abw, LW, d_S2, d_S2, R, s, d_o2, nullptr);
+        report_error("prompt scan output", host(d_o2, oref.size()), oref);
+        report_error("prompt scan state", host(d_S2, S.size()), S);
         expect(rel_err(host(d_o2, oref.size()), oref, 1e-2) < 1e-3, "gdp_scan_prompt output");
         expect(rel_err(host(d_S2, S.size()), S, 1e-2) < 1e-3, "gdp_scan_prompt state");
         std::printf("gdp_scan vs FP64: output %.2e state %.2e; gdp_scan_prompt: output %.2e state %.2e\n", rel_err(out, oref, 1e-2),
@@ -467,9 +462,13 @@ void test_gdp() {
         float* b_abw = zeros<float>((size_t) RB * LW);
         cudaMemcpy2D(b_abw, (size_t) LW * 4, b_ab, (size_t) AB * 4, (size_t) AB * 4, RB, cudaMemcpyDeviceToDevice);
         gdp_gram(b_conv, CB, b_abw, LW, RB, full, nullptr);
-        std::printf("bench gdp_gram 2048 rows x 24 heads: %.0f us\n", time_us([&] { gdp_gram(b_conv, CB, b_abw, LW, RB, full, nullptr); }, 5));
-        std::printf("bench gdp_scan_prompt 2048 rows x 24 heads: %.0f us\n",
-                    time_us([&] { gdp_scan_prompt(b_conv, CB, b_abw, LW, b_S, b_S, RB, full, b_o, nullptr); }, 5));
+        const double gram = time_us([&] { gdp_gram(b_conv, CB, b_abw, LW, RB, full, nullptr); }, 5);
+        const double scan = time_us([&] { gdp_scan_prompt(b_conv, CB, b_abw, LW, b_S, b_S, RB, full, b_o, nullptr); }, 5);
+        const int records = full.heads * full.rec_n();
+        const double gram_bytes = 4. * RB * (full.q_cols() + full.k_cols() + records);
+        const double scan_bytes = 4. * (RB * (CB + records + full.out_cols()) + 2 * full.out_cols() * kGdpK);
+        std::printf("bench gdp_gram 2048 rows x 24 heads: %.1f us, %.0f effective GB/s\n", gram, gram_bytes / (gram * 1000.));
+        std::printf("bench gdp_scan_prompt 2048 rows x 24 heads: %.1f us, %.0f effective GB/s\n", scan, scan_bytes / (scan * 1000.));
         cudaFree(b_abw);
     }
     for (void* p : {(void*) d_proj, (void*) d_w, (void*) d_st0, (void*) d_ab, (void*) d_al, (void*) d_dt, (void*) d_conv,

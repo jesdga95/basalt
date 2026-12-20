@@ -25,12 +25,20 @@ inline bool test_scan_bits() {
         float* conv = data((size_t) R * g.conv_cols(), 0.125f);
         float* ab = data((size_t) R * lab, 1.f);
         float* state = data(count, 0.0625f);
+        float* split = zeros<float>(count);
+        cudaMemcpy(split, state, count * sizeof(float), cudaMemcpyDeviceToDevice);
         float* out = zeros<float>((size_t) R * cols);
         gdp_gram(conv, g.conv_cols(), ab, lab, R, g, nullptr);
         gdp_scan_prompt(conv, g.conv_cols(), ab, lab, state, state, R, g, out, nullptr);
         const auto y = host(out, (size_t) R * cols), s = host(state, count);
         const auto hy = fnv1a64(y.data(), y.size() * sizeof(float)), hs = fnv1a64(s.data(), s.size() * sizeof(float));
         ok &= hy == outputs[n - 1] && hs == states[n - 1];
+        constexpr int cut = 63;
+        gdp_scan_prompt(conv, g.conv_cols(), ab, lab, split, split, cut, g, out, nullptr);
+        gdp_scan_prompt(conv + cut * g.conv_cols(), g.conv_cols(), ab + cut * lab, lab, split, split, R - cut, g,
+                        out + cut * cols, nullptr);
+        ok &= host(out, y.size()) == y && host(split, count) == s;
+        cudaFree(split);
         cudaFree(conv), cudaFree(ab), cudaFree(state), cudaFree(out);
     }
     return ok;

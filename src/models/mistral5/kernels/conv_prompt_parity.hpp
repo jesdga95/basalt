@@ -14,11 +14,11 @@ inline bool test_conv_prompt() {
         const int sizes[] = {17, 31, 600, 32, 33, 95, 128, 257};
         const int r = sizes[taps - 2], c = s.conv_cols(), p = c + s.out_cols(), n = taps - 1;
         const int a = s.heads * (1 + s.n + s.rec_n());
-        const auto x = rnd((size_t) r * p, -1, 1, 71), h = rnd((size_t) n * c, -1, 1, 72);
-        const auto weights = rnd((size_t) c * taps, -0.5f, 0.5f, 73), ab = rnd((size_t) r * a, -2, 2, 74);
+        const auto x = seeded_uniform((size_t) r * p, -1, 1, 71), h = seeded_uniform((size_t) n * c, -1, 1, 72);
+        const auto weights = seeded_uniform((size_t) c * taps, -0.5f, 0.5f, 73), ab = seeded_uniform((size_t) r * a, -2, 2, 74);
         auto* w = dev(weights);
-        auto* al = dev(rnd(s.heads, -1, 1, 75));
-        auto* dt = dev(rnd(s.heads, -1, 1, 76));
+        auto* al = dev(seeded_uniform(s.heads, -1, 1, 75));
+        auto* dt = dev(seeded_uniform(s.heads, -1, 1, 76));
         float *proj = dev(x), *state = dev(h), *hist = zeros<float>(s.history_floats(r));
         float *ref = zeros<float>((size_t) r * c), *ar = dev(ab), *at = dev(ab);
         gdp_conv(proj, p, w, state, r, s, ref, nullptr, nullptr);
@@ -32,7 +32,13 @@ inline bool test_conv_prompt() {
         }
         for (int i = 0; i < n; ++i)
             ok &= std::memcmp(tail.data() + i * c, x.data() + (r - n + i) * p, c * sizeof(float)) == 0;
-        ok &= host(ar, ab.size()) == host(at, ab.size());
+        const auto prepared = host(at, ab.size());
+        ok &= host(ar, ab.size()) == prepared;
+        if (taps == 4) {
+            // Frozen from the contiguous prompt kernel, before the inner products fill the records.
+            ok &= fnv1a64(cv.data(), cv.size() * sizeof(float)) == 0x2449f7ec1c0500b6ull;
+            ok &= fnv1a64(prepared.data(), prepared.size() * sizeof(float)) == 0x5e548009239e2cdbull;
+        }
         gdp_gram(ref, c, ar, a, r, s, nullptr);
         gdp_gram(proj, p, at, a, r, s, nullptr);
         ok &= host(ar, ab.size()) == host(at, ab.size());
@@ -41,6 +47,16 @@ inline bool test_conv_prompt() {
         gdp_scan_prompt(ref, c, ar, a, sr, sr, r, s, yr, nullptr);
         gdp_scan_prompt(proj, p, at, a, st, st, r, s, yt, nullptr);
         ok &= host(sr, sn) == host(st, sn) && host(yr, rn) == host(yt, rn);
+        // Split away from a tile boundary and carry the raw convolution history across calls.
+        const int cut = r / 2 + (r % 64 == 0);
+        float *split = dev(x), *past = dev(h), *records = dev(ab);
+        gdp_conv_prompt(split, p, w, past, cut, s, hist, records, a, al, dt, nullptr);
+        gdp_conv_prompt(split + cut * p, p, w, past, r - cut, s, hist, records + cut * a, a, al, dt, nullptr);
+        const auto chunked = host(split, y.size());
+        ok &= std::memcmp(chunked.data(), y.data(), y.size() * sizeof(float)) == 0 && host(past, h.size()) == tail;
+        gdp_gram(split, p, records, a, r, s, nullptr);
+        ok &= host(records, ab.size()) == host(at, ab.size());
+        cudaFree(split), cudaFree(past), cudaFree(records);
         if (taps == 4) {
             std::vector<double> expected(cv.size());
             for (int i = 0; i < r; ++i) {
