@@ -102,23 +102,25 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
     stage_input(0, 0);
     cp_commit();
     if constexpr (Latent) {
-        static_assert(Groups == 1 && 2 * Threads == Sg::kRank);
-        __shared__ float maxima[Threads / 32];
-        for (int t = 0; t < output.columns; ++t) {
-            const float v0 = latent[t * Sg::kRank + tid], v1 = latent[t * Sg::kRank + Threads + tid];
-            const float m = warp_max(fmaxf(fabsf(v0), fabsf(v1)));
-            if (lane == 0) maxima[warp] = m;
-            __syncthreads();
-            float maximum = maxima[0];
+        // A warp handles a full rank vector, including its scale. The
+        // wait for the weight tile also publishes the codes to the other warps.
+        static_assert(Groups == 1 && Group == 32 * 8 && hi::kStreamKernelColumns <= Threads / 32);
+        if (warp < output.columns) {
+            const int k = 8 * lane;
+            const float* src = latent + warp * Group + k;
+            const float4 lo = load_vec<float4>(src), hi = load_vec<float4>(src + 4);
+            const float2 v[4] = {{lo.x, lo.y}, {lo.z, lo.w}, {hi.x, hi.y}, {hi.z, hi.w}};
+            float m = 0;
 #pragma unroll
-            for (int i = 1; i < Threads / 32; ++i) maximum = fmaxf(maximum, maxima[i]);
-            const float scale = maximum > 0 ? maximum / 448.F : 0.F;
+            for (int i = 0; i < 4; ++i) m = fmaxf(m, fmaxf(fabsf(v[i].x), fabsf(v[i].y)));
+            const float scale = warp_max(m) / 448.F;
             const float inverse = scale > 0 ? 1.F / scale : 0.F;
-            x[t * Group + fp8_mma_shared_byte<S>(t, tid)] = __nv_cvt_float_to_fp8(v0 * inverse, __NV_SATFINITE, __NV_E4M3);
-            x[t * Group + fp8_mma_shared_byte<S>(t, Threads + tid)] =
-                __nv_cvt_float_to_fp8(v1 * inverse, __NV_SATFINITE, __NV_E4M3);
-            if (tid == 0) scales[t] = scale;
-            __syncthreads();
+            alignas(8) std::uint16_t bits[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                bits[i] = __nv_cvt_float2_to_fp8x2(make_float2(v[i].x * inverse, v[i].y * inverse), __NV_SATFINITE, __NV_E4M3);
+            store_vec(x + warp * Group + fp8_mma_shared_byte<S>(warp, k), load_vec<uint2>(bits));
+            if (lane == 0) scales[warp] = scale;
         }
         if (staged != nullptr && tid < 32 * output.columns) {
             const int t = tid / 32, stream = tid % 32 / 8, f = tid % 8;
