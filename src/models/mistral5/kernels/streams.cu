@@ -44,7 +44,7 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
     constexpr int per = full ? Width / (kSplit * kThreads) : kPer;
     static_assert(Width % (kSplit * kThreads) == 0);
     __shared__ float2 part[kThreads / 32];
-    __shared__ float2 slice_sum;
+    __shared__ float2 slice_sum[kSplit];
     const int W = full ? Width : a.width, n = W / kSplit, base = slice * n;
     // the sublayers' gates and norms are weights: in registers before the wait, during the previous kernel's tail
     float wr[kStreams], ret[kStreams];
@@ -109,20 +109,18 @@ __device__ __forceinline__ void step(const StepArgs& a, int r, int slice) {
         ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o2);
     }
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = make_float2(ss[0], ss[1]);
-    __syncthreads();
-    if (threadIdx.x == 0) {
+    cg::cluster_group cl = cg::this_cluster();
+    // Every destination must have started before its first remote write. Send this
+    // slice to each block once so all its warps can sum the slices locally.
+    cl.sync();
+    if (threadIdx.x < kSplit) {
         float2 t = make_float2(0.f, 0.f);
         for (int w = 0; w < kThreads / 32; ++w) t.x += part[w].x, t.y += part[w].y;
-        slice_sum = t;
+        *cl.map_shared_rank(slice_sum + slice, threadIdx.x) = t;
     }
-    cg::cluster_group cl = cg::this_cluster();
     cl.sync();
     float2 tot = make_float2(0.f, 0.f);
-    for (int b = 0; b < kSplit; ++b) {
-        const float2 t = *cl.map_shared_rank(&slice_sum, b);
-        tot.x += t.x, tot.y += t.y;
-    }
-    cl.sync();   // no block leaves while another reads its sum
+    for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
     const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
