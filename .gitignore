@@ -9,6 +9,7 @@ __pycache__/
 .pytest_cache/
 *.pyc
 /.venv/
+/.basalt-mcp/
 /models/
 /packs/
 /mtp/
