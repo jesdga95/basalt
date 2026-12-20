@@ -1,6 +1,7 @@
 // src/program/grammar/schema.cpp - see schema.hpp. The JSON-schema conversion is a port of llama.cpp's
 // json-schema-to-grammar (schema_convert.cpp, json_schema.cpp); this file adds the tool-call and request grammars.
 #include "basalt/program/grammar/schema.hpp"
+#include "basalt/program/grammar/reply_form.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -63,11 +64,16 @@ const JsonValue* deref(const JsonValue* root, const JsonValue* s) {
 
 }  // namespace
 
-std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err) {
+std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err, const std::string& header) {
     JsonValue schema;
     if (!read_json(schema_json, schema, err)) return "";
     try {
-        return schema_document_to_gbnf(build_schema_document(schema));
+        const SchemaDocument doc = build_schema_document(schema);
+        if (header.empty()) return schema_document_to_gbnf(doc);
+        SchemaConverter c;
+        c.add_rule("root", literal(header) + " " + c.add_schema("answer", *doc.root));
+        c.check_errors();
+        return c.format_grammar();
     } catch (const std::invalid_argument& e) {
         err = std::string("schema: ") + e.what();
     } catch (const std::runtime_error& e) {
@@ -857,7 +863,8 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         if (!read_json(opt.answer_schema, answer, err)) return "";
         try {
             SchemaDocument d = build_schema_document(answer);
-            root = "(" + root + ") | " + c.add_schema("answer", *d.root);
+            const std::string& header = reply_form().answer_header;
+            root = "(" + root + ") | " + (header.empty() ? "" : literal(header) + " ") + c.add_schema("answer", *d.root);
         } catch (const std::exception& e) {
             err = std::string("schema: ") + e.what();
             return "";
@@ -926,7 +933,12 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             opt.multiple_calls = parallel_calls(req);
             gbnf = tool_call_gbnf(tools->dump(), opt, err);
         } else {
-            gbnf = json_schema_to_gbnf(schema, err);
+            gbnf = json_schema_to_gbnf(schema, err, reply_form().answer_header);
+        }
+        if (!reply_form().answer_header.empty()) {   // what opens the answer, or a call, starts the grammar; then only the end
+            out.triggers.words = {reply_form().answer_header};
+            if (!out.call_names.empty()) out.triggers.words.push_back(tool_form().trigger);
+            out.triggers.once = true;
         }
     } else if (kind->s == "gbnf") {
         // a grammar written out: the raw-completion API's request field, held from the first generated token

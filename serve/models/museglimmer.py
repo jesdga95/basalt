@@ -81,6 +81,7 @@ class GlimmerParser:
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         self.recipient = ""
+        self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
 
     def _header(self, out: list) -> bool:
         b = self.buf
@@ -101,7 +102,7 @@ class GlimmerParser:
         recipient = head[3:].strip() if head.startswith("to=") else head
         self.buf = b[at + len(MESSAGE):]
         self.recipient = recipient
-        if recipient == "self":
+        if recipient == "self" or recipient == "commentary" and self.json_answer:
             self.state = "reasoning"
         elif recipient in ("user", "commentary", "") or not self.tools:
             self.state = "content"
@@ -285,6 +286,11 @@ class MuseGlimmer(Dialect):
 
     def parser(self, thinking, tools, stream_tools=True):
         return GlimmerParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
+        parser = self.parser(thinking, tools, stream_tools=stream_tools)
+        parser.json_answer = isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object")
+        return parser
 
     def literal_tags(self, controls):
         own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS)}

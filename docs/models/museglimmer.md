@@ -114,6 +114,9 @@ and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:inv
 other than a string read as JSON. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
+A JSON response format holds the answer's message: the model reasons before it as always, with tools offered it may call one
+instead, and an update it writes first is returned with the reasoning, so the content is the JSON value alone.
+
 ## Quality
 
 Against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md) (417 conversations, 322,164 assistant

@@ -128,6 +128,19 @@ class Parse(unittest.TestCase):
         self.assertEqual(merged(events), [("content", "<atem:function_calls>")])
 
 
+class JsonAnswer(unittest.TestCase):
+    """Under a JSON format the content is the value alone: an update before it is shown with the thinking."""
+
+    def test_an_update_is_not_part_of_a_json_answer(self):
+        reply = (" to=self" + MESSAGE + "Add them." + EOM + START + "assistant to=commentary" + MESSAGE + "Adding." + EOM
+                 + START + "assistant to=user" + MESSAGE + '{"n": 5}' + EOT)
+        for grammar, want in (({"kind": "json_schema", "schema": {}}, [("reasoning", "Add them.Adding."), ("content", '{"n": 5}')]),
+                              ({"kind": "tools"}, [("reasoning", "Add them."), ("content", 'Adding.{"n": 5}')]),
+                              (None, [("reasoning", "Add them."), ("content", 'Adding.{"n": 5}')])):
+            parser = MuseGlimmer().parser_for_prompt([], None, True, None, grammar=grammar)
+            self.assertEqual(merged(parser.feed(reply) + parser.finish()), want, grammar)
+
+
 class ForcedCall(unittest.TestCase):
     """A forced call (tool_choice required) after the model opened a commentary message: the message ends first, so
     the call is a message of its own and the parser reads it."""
