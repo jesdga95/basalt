@@ -276,6 +276,8 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
                       const uint8_t* const* row_kv = nullptr);
+/// Row count for a full prompt pass within the score buffer's limit, leaving the last pass its remaining rows.
+int sdsa_pass_rows(int limit, void* stream);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
