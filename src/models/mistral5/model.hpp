@@ -220,9 +220,9 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp);
 /// and the kernel modules' room). One function sizes the start and its dry run.
 struct Sizing {
     int slots = 1, batch_rows = 0;
-    uint64_t cells = 0, pool = 0, need = 0;
+    uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
 };
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, int slots, bool frozen);
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.

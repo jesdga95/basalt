@@ -159,7 +159,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     c.weights = d.bytes;
 
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req.sessions, req.diag_tier_frozen);
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
