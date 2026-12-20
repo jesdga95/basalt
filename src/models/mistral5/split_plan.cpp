@@ -317,6 +317,56 @@ std::vector<uint64_t> cell_sizes_for_card(const Geometry& g, KvFmt kv, bool mtp,
     return per;
 }
 
+TierLayerSlice split_tier_slice(const Geometry& g, const std::vector<int>& first, int card, bool mtp, int n_expert_layers) {
+    TierLayerSlice out;
+    if (card < 0 || first.empty()) return out;
+    const BlockRange r = card_block_range(first, (int) g.blocks.size(), card);
+    for (int i = r.begin; i < r.end; ++i)
+        if (g.blocks[(size_t) i].moe >= 0) out.layers.push_back(g.blocks[(size_t) i].moe);
+    if (card == 0 && mtp) out.layers.push_back(g.n_moe);
+    const int table = (int) std::size(kExpertLayerWeights);
+    if (n_expert_layers == table || n_expert_layers == table - 1) {
+        bool ok = true;
+        for (int l : out.layers) {
+            if (l < 0 || l >= table) {
+                ok = false;
+                break;
+            }
+            out.weights.push_back(kExpertLayerWeights[l]);
+        }
+        if (!ok) out.weights.clear();
+    }
+    return out;
+}
+
+namespace {
+uint64_t bump_bytes(uint64_t bytes) { return (std::max<uint64_t>(bytes, 16) + 255) & ~255ull; }
+}  // namespace
+
+uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers) {
+    const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
+    const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
+    const int64_t ng = std::max(gdp_layers, 0);
+    uint64_t bytes = 0;
+    const auto add = [&](uint64_t b) { bytes += bump_bytes(b); };
+    add((uint64_t) ng * (uint64_t) sf * 4);                     // gs
+    add((uint64_t) ng * (uint64_t) sf * 4);                     // gs_win
+    add((uint64_t) ng * (uint64_t) std::max(g.gdp.conv - 1, 0) * (uint64_t) cc * 4);   // gconv
+    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) cc * 4);  // rec_in
+    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) cc * 4);  // rec_conv
+    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) ab * 4);  // rec_ab
+    if (card0) {
+        add((uint64_t) kRows * (uint64_t) g.n_vocab * 4);       // logits
+        add((uint64_t) kRows * (uint64_t) E * 4);               // tap
+        add((uint64_t) E * 4);                                  // h_last
+    }
+    add(4ull * 32);                                             // pick
+    if (mtp && card0) {
+        add((uint64_t) kMaxDrafts * bk::kLogprobStride * 4);
+        add((uint64_t) (2 * kMaxDrafts + 1) * 4);
+    }
+    return bytes + (64ull << 20);   // and its windows' graphs
+}
 uint64_t cell_bytes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end) {
     uint64_t sum = 0;
     for (const uint64_t b : cell_sizes_for_card(g, kv, mtp, block_begin, block_end)) sum += align16(b);

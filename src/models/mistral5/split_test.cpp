@@ -459,6 +459,81 @@ void test_zero_moe_and_state_cards() {
     check(cells == cell_bytes(g, KvFmt::Fp8, false), "the zero-state cards' cells sum to cell_bytes");
 }
 
+void test_tier_slice_and_slot_bytes() {
+    // A split card's layer slice: its block MoE layers in order, then the MTP layer last on card 0.
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);    // 0: MoE 0
+    add_block(g, Kind::Sdsa, false);  // 1
+    add_block(g, Kind::Gdp, true);    // 2: MoE 1
+    add_block(g, Kind::Sdsa, false);  // 3
+    add_block(g, Kind::Mlp, false);   // 4
+    add_block(g, Kind::Gdp, true);    // 5: MoE 2
+    const std::vector<int> first = {0, 2, 4};
+    const TierLayerSlice s0 = split_tier_slice(g, first, 0, true, 4);
+    const TierLayerSlice s0_no_mtp = split_tier_slice(g, first, 0, false, 4);
+    const TierLayerSlice s1 = split_tier_slice(g, first, 1, true, 4);
+    const TierLayerSlice s2 = split_tier_slice(g, first, 2, true, 4);
+    check(s0.layers == std::vector<int>{0, 3} && s0_no_mtp.layers == std::vector<int>{0} &&
+              s1.layers == std::vector<int>{1} && s2.layers == std::vector<int>{2},
+          "split_tier_slice gives each card its block MoE layers and card 0 the MTP layer last");
+    check((int) s0.layers.size() == tier_layers_of(g, first, 0, true) &&
+              (int) s0_no_mtp.layers.size() == tier_layers_of(g, first, 0, false) &&
+              (int) s1.layers.size() == tier_layers_of(g, first, 1, true) &&
+              (int) s2.layers.size() == tier_layers_of(g, first, 2, true),
+          "split_tier_slice sizes match tier_layers_of");
+    check(s0.weights.empty() && s1.weights.empty() && s2.weights.empty(),
+          "split_tier_slice leaves weights empty when the model's layer table does not apply");
+    check(split_tier_slice(g, first, -1, true, 4).layers.empty() &&
+              split_tier_slice(g, std::vector<int>{}, 0, true, 4).layers.empty(),
+          "split_tier_slice rejects an invalid card or cut");
+
+    // A card with no block MoE layers still holds the MTP layer on card 0.
+    Geometry gz = base_geometry();
+    add_block(gz, Kind::Mlp, false);
+    add_block(gz, Kind::Gdp, false);
+    const std::vector<int> first_z = {0, 1};
+    const TierLayerSlice z0 = split_tier_slice(gz, first_z, 0, true, 1);
+    const TierLayerSlice z1 = split_tier_slice(gz, first_z, 1, true, 1);
+    check(z0.layers == std::vector<int>{gz.n_moe} && z1.layers.empty(),
+          "a card with no block MoE layers gets only the MTP layer on card 0");
+
+    // Per-layer weight slicing over the 29-layer table: card 0's block layers then its MTP entry.
+    Geometry gw = base_geometry();
+    for (int i = 0; i < 28; ++i) add_block(gw, Kind::Gdp, true);
+    const std::vector<int> first_w = {0, 10, 22};
+    const TierLayerSlice w0 = split_tier_slice(gw, first_w, 0, true, 29);
+    const TierLayerSlice w1 = split_tier_slice(gw, first_w, 1, true, 29);
+    const TierLayerSlice w2 = split_tier_slice(gw, first_w, 2, true, 29);
+    const TierLayerSlice w0_no_mtp = split_tier_slice(gw, first_w, 0, false, 28);
+    check(w0.layers.size() == 11 && w0.layers.back() == gw.n_moe && w0.weights.size() == 11 &&
+              w0.weights.front() == 1.412f && w0.weights[9] == 0.824f && w0.weights.back() == 1.9f,
+          "card 0's weight slice takes its block layers and the MTP entry last");
+    check(w1.layers.size() == 12 && w1.weights.size() == 12 && w1.weights.front() == 0.882f && w1.weights.back() == 0.735f,
+          "card 1's weight slice is its block MoE range");
+    check(w2.layers.size() == 6 && w2.weights.size() == 6 && w2.weights.front() == 0.794f && w2.weights.back() == 1.059f,
+          "card 2's weight slice is its block MoE range");
+    check(w0_no_mtp.layers.size() == 10 && w0_no_mtp.weights.size() == 10 && w0_no_mtp.weights.front() == 1.412f &&
+              w0_no_mtp.weights.back() == 0.824f,
+          "without the MTP layer the weight slice holds only the card's block layers");
+    const TierLayerSlice w_bad = split_tier_slice(gw, first_w, 0, true, 30);
+    check(w_bad.layers.size() == 11 && w_bad.weights.empty(),
+          "a layer table of another layer count leaves the slice's weights empty");
+
+    // Per-card slot bytes: card 0's own state includes the logits, final states and drafter; match slot_bytes whole.
+    Geometry gs = base_geometry();
+    add_block(gs, Kind::Gdp, true);
+    add_block(gs, Kind::Sdsa, false);
+    add_block(gs, Kind::Gdp, true);
+    add_block(gs, Kind::Sdsa, false);
+    check(slot_bytes_for_card(gs, true, true, gs.gdp_layers()) == slot_bytes(gs, true) &&
+              slot_bytes_for_card(gs, false, true, gs.gdp_layers()) == slot_bytes(gs, false),
+          "slot_bytes_for_card matches slot_bytes for the whole model on card 0");
+    const uint64_t slot0 = slot_bytes_for_card(gs, true, true, gs.gdp_layers());
+    const uint64_t slot1 = slot_bytes_for_card(gs, true, false, 1);
+    check(slot1 < slot0 && slot_bytes_for_card(gs, true, false, 0) < slot_bytes_for_card(gs, true, true, 0),
+          "a later card's slot state leaves out card 0's logits, final states and drafter");
+}
+
 }  // namespace
 
 int main() {
@@ -468,5 +543,6 @@ int main() {
     test_refusals_and_flags();
     test_equal_six_card_cut();
     test_zero_moe_and_state_cards();
+    test_tier_slice_and_slot_bytes();
     return fail ? 1 : 0;
 }

@@ -141,12 +141,20 @@ public:
     }
     /// The tier layers on card `card`, including the MTP block's on card 0 when it runs.
     int tier_layers(int card) const { return tier_block_layers(card) + (card == 0 && mtp_ ? 1 : 0); }
+    /// The expert tier descriptor for card `card` (card 0's full model with one card, its layer slice with a split).
+    core::ExpertTierSpec tier_spec(int card = 0) const;
     /// Global MoE layer `global_moe`'s local tier layer on its card.
     int moe_local(int global_moe) const;
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
-    core::ExpertTier* tier() const { return tier_.get(); }
-    TierExperts* experts() const { return experts_.get(); }
+    core::ExpertTier* tier() const { return tier(0); }
+    core::ExpertTier* tier(int card) const {
+        return card >= 0 && card < (int) tiers_.size() ? tiers_[(size_t) card].get() : nullptr;
+    }
+    TierExperts* experts() const { return experts(0); }
+    TierExperts* experts(int card) const {
+        return card >= 0 && card < (int) experts_.size() ? experts_[(size_t) card].get() : nullptr;
+    }
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
@@ -170,8 +178,14 @@ public:
     PromptPath& prompt() const { return *prompt_; }
     BatchScratch& batch() const { return *batch_; }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md).
-    core::SharedKvPool& kv_pool() const { return kv_pool_; }
+    /// Card `card`'s KV pool: one conversation of its cells and every slot's state (continuous.md).
+    core::SharedKvPool& kv_pool() const { return kv_pool(0); }
+    core::SharedKvPool& kv_pool(int card) const { return *kv_pools_[(size_t) card]; }
+    /// The device bytes KV growth leaves free on card `card` for a prompt chunk (card 0's is prompt_room()).
+    uint64_t prompt_reserve_bytes() const { return prompt_reserve_bytes(0); }
+    uint64_t prompt_reserve_bytes(int card) const {
+        return card >= 0 && card < (int) prompt_reserve_card_.size() ? prompt_reserve_card_[(size_t) card] : 0;
+    }
     int reserve_mib() const { return reserve_mib_; }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
@@ -197,6 +211,9 @@ private:
     void* device_buf(uint64_t bytes);
     bool draft_vocab(std::string& err);
     bool open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err);
+    bool open_tier(const model::LoadRequest& req, const std::vector<uint64_t>& need, core::LoadPlan& reads, std::string& err);
+    bool open_tier_cards(const model::LoadRequest& req, const Sizing& sizing, const std::vector<uint64_t>& need,
+                         core::LoadPlan& reads, std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;
@@ -223,10 +240,11 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
-    uint64_t prompt_reserve_bytes_ = 0;
-    std::unique_ptr<core::ExpertTier> tier_;
-    std::unique_ptr<TierExperts> experts_;
-    float* tier_rows_ = nullptr;
+    std::vector<uint64_t> prompt_reserve_card_;
+    std::vector<std::unique_ptr<core::ExpertTier>> tiers_;
+    std::vector<std::unique_ptr<TierExperts>> experts_;
+    std::vector<float*> tier_rows_;
+    mutable std::shared_ptr<kernels::cpu::ExpertPool> split_pool_;   // gpu-mode split: one CPU pool every card's tier joins
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
@@ -235,7 +253,7 @@ private:
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<BatchScratch> batch_;
-    mutable core::SharedKvPool kv_pool_;
+    mutable std::vector<std::unique_ptr<core::SharedKvPool>> kv_pools_;
     // ---- gpu-mode split: the cut, the cards' devices and the per-card index maps
     std::vector<int> cut_first_, devices_, moe_lo_, tier_n_, gdp_lo_, gdp_n_, sdsa_lo_, sdsa_n_;
     std::vector<uint64_t> split_need_;

@@ -62,6 +62,20 @@ std::vector<uint64_t> cell_sizes_for_card(const Geometry& g, KvFmt kv, bool mtp,
 /// The per-position cell bytes of `card`'s blocks: the aligned sum of cell_sizes_for_card.
 uint64_t cell_bytes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end);
 
+/// A split card's expert tier layers: the global MoE layer of each local tier layer, in local tier order (its block MoE
+/// layers in block order, then the MTP layer g.n_moe last on card 0 when `mtp`), and their copy weights when the model's
+/// layer-weight table applies to `n_expert_layers` (empty otherwise).
+struct TierLayerSlice {
+    std::vector<int> layers;    ///< global MoE layer of each local tier layer
+    std::vector<float> weights; ///< copy weight per local layer (empty when the table does not apply)
+};
+TierLayerSlice split_tier_slice(const Geometry& g, const std::vector<int>& first, int card, bool mtp, int n_expert_layers);
+
+/// The device bytes of one slot's own fixed state and window graphs on a card: its `gdp_layers` DeltaProduct layers'
+/// states and records, the card's pick, and on card 0 the logits, final states and, with the MTP block, the drafter's own
+/// rows, plus the graphs' room.
+uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers);
+
 /// A split start's plan: the byte spec and cut model::split_cut makes, and the maps each card's blocks use.
 struct SplitPlan {
     model::SplitSpec spec;              ///< per-block and per-card bytes; spec.room is unlimited when diag_same

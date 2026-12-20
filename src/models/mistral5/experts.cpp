@@ -1,6 +1,7 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
 
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -30,6 +31,7 @@ constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
+    int device = 0;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
@@ -162,12 +164,11 @@ struct TierExperts::Impl {
     }
 
     void serve() {
-        // Stay off the main device: switching away from it can block behind a launch waiting for our merge.
-        if (auto* peer = tier->peer()) {
-            if (const cudaError_t ce = cudaSetDevice(peer->device()); ce != cudaSuccess) {
-                fail(std::string("selecting the peer: ") + cudaGetErrorString(ce));
-                return;
-            }
+        // Stay off the main card when a peer computes here, else select this tier's card.
+        const int target = tier->peer() ? tier->peer()->device() : device;
+        if (const cudaError_t ce = cudaSetDevice(target); ce != cudaSuccess) {
+            fail(std::string(tier->peer() ? "selecting the peer: " : "selecting the card: ") + cudaGetErrorString(ce));
+            return;
         }
         std::atomic_ref<uint32_t> ring(bell->ring), ticket(bell->ticket), fin(bell->done);
         auto busy = std::chrono::steady_clock::now();
@@ -320,24 +321,30 @@ struct TierExperts::Impl {
 TierExperts::TierExperts() : impl_(std::make_unique<Impl>()) {}
 TierExperts::~TierExperts() = default;
 
-std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::ExpertTier& tier, float* rows, std::string& err) {
+std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, int card, core::ExpertTier& tier, float* rows, std::string& err) {
     const Geometry& g = m.geo();
-    const int n_layers = (int) m.pack().experts.size();
+    const int n_layers = m.tier_layers(card);
     const int rows_cap = m.window_rows();
     if (rows_cap < kRows || rows_cap > kBatchCap || g.n_used > 16 || n_layers > 0xff + 1) {
         err = "mistral5: the experts off the card do not fit this geometry";
         return nullptr;
     }
+    const core::OnDevice on(m.card_device(card));
     std::unique_ptr<TierExperts> out(new TierExperts());
     Impl& p = *out->impl_;
     p.tier = &tier;
+    p.device = m.card_device(card);
     p.n_layers = n_layers;
+    if (n_layers == 0) {   // a split card with no MoE layers: no tables, no doorbell
+        p.off = false;
+        return out;
+    }
     p.n_expert = g.n_expert;
     p.k = g.n_used;
     p.width = g.n_latent;
     p.rows_cap = rows_cap;
     p.pairs = rows_cap * g.n_used;
-    p.learn_layers = g.n_moe;
+    p.learn_layers = (card == 0 && m.mtp()) ? m.tier_block_layers(card) : m.tier_layers(card);
     p.quant.assign((size_t) rows_cap, 0);
     p.row_kept.assign((size_t) rows_cap, 0);
     p.before.assign((size_t) p.pairs, 0);
@@ -372,7 +379,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     }
     // RAM promotions can wait for several merges, saving external event nodes in the graph.
     // Keep the peer refill and doorbell order unchanged, with a release at every layer.
-    p.learn_layers = g.n_moe;
+    p.learn_layers = (card == 0 && m.mtp()) ? m.tier_block_layers(card) : m.tier_layers(card);
     p.layers_per_event = tier.peers().empty() ? 4 : 1;
     p.done_ev.assign((size_t) ((p.learn_layers + p.layers_per_event - 1) / p.layers_per_event), nullptr);
     for (cudaEvent_t& e : p.done_ev)
