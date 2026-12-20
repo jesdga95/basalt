@@ -162,10 +162,9 @@ void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
     const size_t n = (std::max<size_t>(bytes, 16) + 255) & ~size_t(255);
     if (n > left) return core::device_take(owned, bytes, ok);
-    uint8_t* p = next;
-    next += n;
+    // Carve from the end. The untouched prefix holds the shallowest displaced experts.
     left -= n;
-    return p;
+    return base + left;
 }
 
 cudaError_t PromptPath::alloc_all() {
@@ -204,7 +203,7 @@ void PromptPath::free_all() {
     if (copy_) cudaStreamSynchronize(copy_);
     for (void* p : bufs_.owned) cudaFree(p);
     bufs_.owned.clear();
-    bufs_.next = nullptr;
+    bufs_.base = nullptr;
     bufs_.left = 0;
     staging_ = nullptr;
     stage_n_ = 0;
@@ -256,6 +255,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
+    // The prompt layout shares three hidden rows, the normalized latent and all chosen expert rows.
+    const uint64_t shared_row = (3 * g.n_embd + (g.n_used + 1) * g.n_latent) * sizeof(float);
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
     uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
@@ -272,7 +273,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, /*scratch=*/true);
+        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, rows_ * shared_row);
+        if (tier->tier_failed()) {
+            err = "could not move the expert copies for the prompt";
+            return false;
+        }
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
             extra = 0;
             round = -1;
@@ -310,7 +315,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                                         (uint64_t) ((rows + rows_ - 1) / rows_)});
     }
     if (!m_.experts()->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) return false;
-    bufs_.next = tier->lent_data();
+    bufs_.base = tier->lent_data();
     bufs_.left = tier->lent_bytes();
     stage_n_ = most;
     const cudaError_t status = alloc_all();
@@ -341,6 +346,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                           "pass)", pass_cap(), rows_);
     bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
+    int reused = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
@@ -348,6 +354,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
             const uint8_t* dev = src.dev;
+            if (!dev) {
+                dev = tier->lent_copy(l, e, bufs_.left);
+                if (dev) ++reused;
+            }
             if (!dev) {
                 dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
                 Staged x{k++, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
@@ -366,6 +376,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             dn[(size_t) l * NE + e] = dev + L.down_off;
         }
     }
+    if (reused)
+        basalt::log::info("basalt mistral5", "prompt path: reading %d experts from the unused %llu MiB of the loan", reused,
+                          (unsigned long long) (bufs_.left >> 20));
     cudaMemcpyAsync((void*) up_ptrs_, up.data(), up.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync((void*) dn_ptrs_, dn.data(), dn.size() * sizeof(void*), cudaMemcpyHostToDevice, st);
     if (cudaStreamSynchronize(st) != cudaSuccess) {

@@ -370,7 +370,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
             } else {
-                moe_start(w, b.moe, w.xr, rows, true);
+                moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
         } else {
             step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
@@ -381,10 +381,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         if (b.moe.layer < 0) continue;
         step({b.ffn.read, b.ffn_norm, w.xf, xq}, {}, 1);
         shared_expert(w, b.moe, w.xf, rows, w.upd, xq != nullptr);
-        if (fork) cudaStreamWaitEvent(stream_, join_ev_, 0);
-        const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-        const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-        moe_finish(w, b.moe, rows, true, w.routed, warm);
+        if (fork) {
+            cudaStreamWaitEvent(stream_, join_ev_, 0);
+            const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
+            const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
+            moe_finish(w, b.moe, rows, true, w.routed, warm);
+        }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }
     if (only_block >= 0) {

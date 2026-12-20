@@ -30,31 +30,42 @@ int64_t proj_width(const Geometry& g) {
 // `batch`: a batch window's (every row on the window kernels, the attention a segment of at most kRows rows at a time);
 // otherwise more rows than kRows are a prompt chunk's, whose products have their own planes (prompt.hpp).
 template <class A>
-void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false) {
+void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool batch = false, bool reuse = false) {
     const int64_t E = g.n_embd, P = (int64_t) R * g.n_used;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     w.R = R;
     w.streams = f((int64_t) R * kStreams * E);
-    w.xa = f(R * E), w.xr = f(R * E), w.xf = f(R * E), w.upd = f(R * E), w.routed = f(R * E), w.hn = f(R * E);
-    // In a prompt the routed experts finish before the mixer starts, and the shared MLP
-    // follows it on the same stream. A decode window can run the two streams concurrently.
+    // Prompt chunks finish the routed branch before the mixer and the shared MLP. Window branches can overlap.
     const bool chunk = R > kRows && !batch;
+    // Count disjoint buffers for the tier's placement budget. Reuse their space only when laying out a prompt:
+    // shrinking the budget itself would change which experts decode on the CPU after the prompt.
+    const bool share = chunk && reuse;
+    const int64_t hidden = R * E;
+    w.xa = f(hidden), w.xr = f(hidden), w.xf = share ? w.xr : f(hidden);
+    w.upd = f(hidden), w.routed = f(hidden);
+    if (!share) w.hn = f(hidden);
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
     w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
     // A block uses either DeltaProduct or sparse attention.
     const int64_t att = (int64_t) R * g.n_head * g.head_dim, idx = (int64_t) R * g.idx_heads * g.idx_dim;
-    w.conv = f(std::max((int64_t) R * g.gdp.conv_cols(), chunk ? att : 0));
+    // The prompt's expert rows, mixer scratch and final states have disjoint lifetimes. MTP history reads
+    // the final states while building only the attention keys, without running the mixer.
+    const int64_t conv = (int64_t) R * g.gdp.conv_cols(), pairs = P * g.n_latent;
+    w.conv = f(share ? std::max({conv, att, pairs, hidden}) : std::max(conv, chunk ? att : 0));
+    if (share) w.hn = w.conv;
     w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
     w.go = f(out), w.gn = f(out);
-    w.xln = f(R * E), w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
+    w.xln = share ? w.xr : f(hidden);
+    w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? w.conv : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
-    w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P), w.lat = f((int64_t) R * g.n_latent), w.latn = f((int64_t) R * g.n_latent);
+    w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P);
+    w.lat = f((int64_t) R * g.n_latent), w.latn = share ? w.lat : f((int64_t) R * g.n_latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
@@ -67,7 +78,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
         bk::native_expert_gateless(L, g.clamp);
         w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
     }
-    w.ex_rows = f(P * g.n_latent);
+    w.ex_rows = share ? w.conv : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
@@ -164,7 +175,7 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
             return mark;
         }
         return bufs->take(b, ok);
-    });
+    }, false, bufs != nullptr);
     if (bytes) *bytes = sum;
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;
