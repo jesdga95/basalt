@@ -52,7 +52,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Head:** the final norm and an untied output head.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
   layer of its own and the same head. It chains up to three drafts. Solo timed decoding can shorten a
-  chain after a miss or a weak first pick. The target checks each proposed token.
+  chain after a miss or a weak first pick. Eligible unseeded requests can sample a draft from up to
+  four rescored candidates. The target checks every proposal and corrects for the draft probabilities.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
   merged to one row and projected to the model's width. A picture's rows stand in for its `[IMG]` tokens, one row of
   `[IMG_BREAK]` closing each line and `[IMG_END]` closing the picture. Pictures keep their aspect ratio, up to 1,540
@@ -67,10 +68,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
 - **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. An in-memory
   conversation can share complete KV segments with its matching prefix. Before a write or unmap, the engine
-  preserves any bytes the parked conversation still needs. With enough cache slots and scratch space, a
-  staged read of 8,192 to 49,152 tokens can save a midpoint for later edits. An early edit may require a full read.
+  preserves any bytes the parked conversation still needs. With enough cache slots and scratch space,
+  a staged read can save a midpoint for later edits. An early edit may require a full read.
 - **Verification** can use 32 positions for a single text session at `--spec 4`. A long suffix match or a
-  repeating record supplies up to 31 history proposals after the anchor. The neural draft limit stays at
+  repeating record supplies up to 31 history proposals after the anchor. Repeated fields can also supply
+  tokens when nearby records have the same structure. The neural draft limit stays at
   three. A confident chain can also match a previous passage and extend to 8 or 16 positions.
   A partial acceptance replays only the kept prefix from the recorded inputs. The remaining proposals
   are discarded. Batched sessions retain the ordinary per-session width.
@@ -92,6 +94,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   With one slot, one GPU and automatic placement, spare VRAM can hold extra copies of draft experts and
   frequently missed routed experts. The main table changes only after the transfers complete. A prompt or
   growing KV cache can reclaim the copies. A fixed expert placement disables the extra copies.
+  A long prompt can reuse a finished staging bank to refill the drafter while the last layer runs.
+  If the split buffers do not fit, the ordinary staging path stays available.
 - **Prompt staging** normally copies off-card experts two layers ahead. An eligible single text chunk can
   reuse complete layers from decode and transfer only the missing experts it needs. With enough independent
   transfers, a pool with AVX-512, VNNI and VBMI can compute small groups using the device's quantized inputs.
@@ -171,8 +175,9 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
   and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
-  the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
-  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
+  the reply, including cycles and numbers that advance by a constant step. Eligible sampled requests can
+  extend a match too. The target checks every token and keeps only the accepted prefix. Constrained
+  decoding retains its grammar checks.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 
 ## Speed

@@ -39,14 +39,25 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   range. The correspondence is empirical on this device and build. Other GPU architectures bypass it.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows.
-- **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
-  a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
-  and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
-  holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
+- **Drafting** uses target scores for verification. Greedy lookup keeps the matching prefix. For
+  eligible unseeded sampling, the drafter draws from up to four rescored tokens per step. It uses
+  probabilities on a 24-bit grid and stops the chain at the first change to its top pick. The target
+  accounts for those probabilities during acceptance and samples the residual on rejection.
+  A fixed seed disables this proposal draw. Changing expert placement or prompt chunk boundaries
+  can still change rounding, including when disabling the drafter frees space for more experts.
 - **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
   same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
   the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
   Single rows of small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision).
+
+## Paired engine check
+
+A fixed-placement check on the same Mistral 5 Nano Heretic MXFP4 MTP pack compared the engine
+before and after the single-session changes. With FP8 KV, 4,292 frozen expert slots, the same
+routing profile and four-position teacher forcing, all 7,783 FP32 log-probability vectors across
+12 cases matched bit for bit. Mean KL was 0 nats, top-1 agreement was 100% and the perplexity ratio
+was 1. This measures the engine change on those cases. It does not measure quantization error,
+unseeded sampling, adaptive placement or quality relative to BF16.
 
 ## Quality against the reference
 
