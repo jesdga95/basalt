@@ -596,9 +596,20 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    plan_rows(rows, st);
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, act_, st);
-    mx::Product p = one(m, act_, rows);
+    mx8_planes(m, act_, rows, y, st);
+}
+
+void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
+                           cudaStream_t st) {
+    // The decay records can reuse the MXFP8 planes once the input projection has read them.
+    mx8_planes(g.in, xa + rows * g.in.K, rows, proj, st);
+    gemm_xb(g.ab.w, g.ab.rows, g.ab.K, xa, rows, ab, ld, false, st);
+}
+
+void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st) {
+    plan_rows(rows, st);
+    mx::Product p = one(m, planes, rows);
     p.dst = y;
     p.ld_dst = m.rows;
     mx::run(p, st);
@@ -621,18 +632,18 @@ void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* 
                       cudaStream_t st) {
     if (K > m_.geo().n_embd) throw std::runtime_error("mistral5 prompt bf16: K past the model width");
     bk::f32_to_bf16_bulk(x, act_, (int64_t) rows * K, st);
-    gemm_xb(w, n_out, K, rows, y, ld_y, false, st);
+    gemm_xb(w, n_out, K, act_, rows, y, ld_y, false, st);
 }
 
-// y [rows][ld_y] (+)= act_ [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
-void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
-                         cudaStream_t st) {
+// y [rows][ld_y] (+)= x [rows][K] . w^T on the BF16 tensor cores, FP32 accumulation.
+void PromptPath::gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
+                         bool accumulate, cudaStream_t st) {
     const cublasHandle_t h = (cublasHandle_t) blas_;
     cublasSetStream(h, st);
     cublasSetWorkspace(h, blas_ws_, kBlasWorkspace);
     const float one = 1.0f, beta = accumulate ? 1.0f : 0.0f;
     const cublasStatus_t e = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n_out, rows, (int) K, &one, w, CUDA_R_16BF, (int) K,
-                                          act_, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
+                                          x, CUDA_R_16BF, (int) K, &beta, y, CUDA_R_32F, (int) ld_y, CUBLAS_COMPUTE_32F,
                                           CUBLAS_GEMM_DEFAULT);
     if (e != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mistral5 prompt bf16: cuBLAS status " + std::to_string((int) e));
 }
@@ -648,10 +659,10 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
         first_pending_ = false;
     }
     bk::f32_to_bf16_bulk(x, act_, n, st);
-    gemm_xb(lat_down, g.n_latent, E, rows, lat, g.n_latent, false, st);
-    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, false, st);
+    gemm_xb(lat_down, g.n_latent, E, act_, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, act_, rows, rlog, g.n_expert, false, st);
     bf16_lo(x, act_, n, st);
-    gemm_xb(router, g.n_expert, E, rows, rlog, g.n_expert, true, st);
+    gemm_xb(router, g.n_expert, E, act_, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 

@@ -100,6 +100,8 @@ public:
     void start(cudaStream_t st);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores. Null x uses input_planes().
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
+    /// A GDP read leaves both products' inputs in xa, each rounded from the same normed value.
+    void gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld, cudaStream_t st);
     /// A preceding kernel can write the next product's MXFP8 activation planes directly.
     void* input_planes() { return act_; }
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
@@ -117,8 +119,9 @@ public:
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
-    void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
-                 cudaStream_t st);
+    void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
+    void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
+                 bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);

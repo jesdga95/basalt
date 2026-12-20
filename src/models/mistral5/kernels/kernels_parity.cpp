@@ -7,6 +7,7 @@
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 #include "basalt/models/mistral5/kernels.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/row_norm.hpp"
@@ -147,6 +148,29 @@ void test_residual() {
         stream_step(sc, dub, du2, d_wl, d_rl, mf, &rm, 1, eps, RB, WB, nullptr);
         expect(host(qa, mb) == host(qb2, mb) && host(sa, sb.size()) == host(sc, sb.size()),
                "stream_step: a direct MXFP8 read matches the materialised row and quantize_tokens");
+        // The dense and routed GDP reads pack both formats into the space of one float row.
+        uint16_t* bf = zeros<uint16_t>((size_t) RB * WB);
+        for (int nr : {1, 2}) {
+            for (int rows : {17, RB}) {
+                const size_t cells = (size_t) rows * WB, bytes = mx::act_bytes(rows, WB);
+                StreamRead pr[2] = {rb[0], rb[1]};
+                auto& gdp = pr[nr - 1];
+                gdp.out = nullptr;
+                gdp.out_q = nullptr;
+                gdp.out_bf16 = reinterpret_cast<uint16_t*>(ob2);
+                auto* planes = reinterpret_cast<uint8_t*>(gdp.out_bf16 + cells);
+                gdp.out_mx = planes;
+                const float* ref = ra[nr - 1].out;
+                mx::quantize_tokens(ref, rows, WB, WB, qa, nullptr);
+                basalt::kernels::f32_to_bf16_bulk(ref, bf, cells, nullptr);
+                cudaMemcpy(sc, sb.data(), cells * kStreams * sizeof(float), cudaMemcpyHostToDevice);
+                stream_step(sc, dub, du2, d_wl, d_rl, mf, pr, nr, eps, rows, WB, nullptr);
+                expect(host(qa, bytes) == host(planes, bytes) && host(bf, cells) == host(gdp.out_bf16, cells) &&
+                           (nr == 1 || host(oa, cells) == host(ob, cells)),
+                       "stream_step: both GDP formats match separate conversions of the normed row");
+            }
+        }
+        cudaFree(bf);
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
                         (void*) ob2, (void*) qa, (void*) qb2})
             cudaFree(p);

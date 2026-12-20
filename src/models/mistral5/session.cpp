@@ -61,7 +61,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t offset = std::max(att, hidden), history = g.gdp.history_floats(R);
     const int64_t records = (int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n());
     const bool overlay = split && offset % 64 == 0 && offset + hidden <= tail && (hidden - records) % 64 == 0 &&
-                         std::max(history, out) + records <= hidden;
+                         std::max({history, out, hidden / 2}) + records <= hidden;
     w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
     if (!share) w.xf = f(hidden);
     w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
@@ -76,8 +76,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     float* scratch = split && w.proj ? w.proj + front : w.conv;
     if (share) w.hn = scratch;
     if (overlay && scratch) w.upd = scratch + offset;
-    // The decay product consumes xa into BF16 planes first. Its records then fit past
-    // the history and scan output, and are dead before the gate runs.
+    // Keep the decay records past the BF16 input in the first half of xa, the history and the scan output.
+    // The MXFP8 input in the second half is dead by the time the decay product writes its records.
     w.ab = overlay && w.xa ? w.xa + (hidden - records) : temp(records, w.upd);
     w.go = temp(out, w.xa);
     w.xln = share ? w.xr : f(hidden);
