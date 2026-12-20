@@ -223,6 +223,28 @@ class PoolRouting(Base):
         self.assertEqual(metrics["totals"]["requests"], 2)
         self.assertEqual({(r["gpu"], r["slot"]) for r in metrics["requests"]}, {(0, 0), (1, 1)})
 
+    def test_full_pool_allows_non_generation_while_generations_wait_in_order(self):
+        primary = self.svcs["A"]
+        self.router.max_queue = 2
+        first = self.router.join(primary, generation=True)
+        self.assertTrue(self.router.wait(first, 5))
+        second = self.router.join(primary, generation=True)
+        self.assertTrue(self.router.wait(second, 5))
+        queued = self.router.join(primary, generation=True)
+        other = self.router.join(primary)
+        self.assertTrue(self.router.wait(other, 5))
+        self.router.leave(other)
+        later = self.router.join(primary, generation=True)
+        self.assertEqual(self.queued(), ["A", "A"])
+        self.router.leave(second)
+        self.assertTrue(self.router.wait(queued, 5))
+        self.assertIs(queued.replica, second.replica)
+        self.assertEqual(self.queued(), ["A"])
+        self.router.leave(first)
+        self.assertTrue(self.router.wait(later, 5))
+        for turn in (queued, later):
+            self.router.leave(turn)
+
     def test_session_follows_its_replica_and_spreads_when_full(self):
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]
@@ -430,6 +452,7 @@ class PoolRouting(Base):
         self.assertFalse(self.engines["A"].alive())
         self.engines["A replica"].fail = None
         self.assertEqual(self.chat("A")[0], 200)
+        self.wait_until(lambda: not self.router.busy[self.svcs["A"]])    # the reply is out before the request leaves
         self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
         self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
 

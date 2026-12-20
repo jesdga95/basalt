@@ -137,6 +137,13 @@ class Pictures(unittest.TestCase):
         text = self.tok.decode(self.engine.last_prompt)
         self.assertLess(text.index("hello"), text.index(IMAGE_START))
 
+    def test_markup_in_text_arrives_as_written(self):
+        # the release's template writes "< video>", "< image>" and "< |" in its place, to keep it from reading as a marker
+        page = '<video>\n<source src="a.mp4">\n</video> <image>x</image> TAG = "<|im_start|>" a <| b'
+        self.chat([self.picture({"type": "text", "text": page}, {"type": "image_url", "image_url": {"url": URL}})])
+        self.assertEqual(self.runs(), [6])
+        self.assertIn(page, self.tok.decode(self.engine.last_prompt))
+
     def test_text_that_spells_the_marker_stays_text(self):
         self.chat([self.picture({"type": "text", "text": "the template writes " + IMAGE_PAD + " per picture"},
                                 {"type": "image_url", "image_url": {"url": URL}})])

@@ -344,7 +344,7 @@ class Inkling2Forcing(unittest.TestCase):
         self.dialect = Inkling2()
         self.template = self.dialect.template(tpl_src)
 
-    def ask(self, pass1_text, tool_choice, grammar=False, effort=None):
+    def ask(self, pass1_text, tool_choice, grammar=False, effort=None, extra=None):
         tok, dialect = self.tok, self.dialect
         H, TJ, E, ET = self.HEADER, self.TOOL_JSON, self.END, self.END_TURN
         prompts, samplings = [], []
@@ -372,6 +372,7 @@ class Inkling2Forcing(unittest.TestCase):
                     "max_tokens": 600, "tools": FN, "tool_choice": tool_choice}
             if effort is not None:
                 body["reasoning_effort"] = effort
+            body.update(extra or {})
             req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
                                          data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -405,6 +406,14 @@ class Inkling2Forcing(unittest.TestCase):
                     gp = samplings[0].get("_gprompt")
                     self.assertIsNotNone(gp)
                     self.assertEqual(self.tok.decode(prompts[0][gp:]), self.dialect.forced_opening("search"))
+
+    def test_parallel_tool_calls_false_reaches_the_engine_grammar(self):
+        H, TX, E, ET = self.HEADER, self.TEXT, self.END, self.END_TURN
+        for extra, want in (({}, None), ({"parallel_tool_calls": True}, None), ({"parallel_tool_calls": False}, False)):
+            with self.subTest(extra=extra):
+                res, prompts, samplings = self.ask(H + TX + "4" + E + ET, "auto", grammar=True, extra=extra)
+                self.assertIn("choices", res, res)
+                self.assertIs((samplings[0].get(GRAMMAR_KEY) or {}).get("parallel"), want)
 
     def test_end_turn_after_thinking_does_not_bypass_forcing(self):
         H, TH, E, ET = self.HEADER, self.THINK, self.END, self.END_TURN
