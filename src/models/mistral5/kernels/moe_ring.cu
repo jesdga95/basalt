@@ -106,7 +106,14 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     if (!taken) return;
     const float* src = peer ? link.rows : host_rows;
     float* o = out + (size_t) p * width;
-    for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + (size_t) p * width + c);
+    src += (size_t) p * width;
+    if (width == 3 * kRingThreads) {
+        const int t = threadIdx.x;
+        const float x = __ldcv(src + t), y = __ldcv(src + t + kRingThreads), z = __ldcv(src + t + 2 * kRingThreads);
+        o[t] = x, o[t + kRingThreads] = y, o[t + 2 * kRingThreads] = z;
+    } else {
+        for (int c = threadIdx.x; c < width; c += kRingThreads) o[c] = __ldcv(src + c);
+    }
 }
 
 }  // namespace

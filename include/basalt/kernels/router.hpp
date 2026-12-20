@@ -16,7 +16,7 @@ namespace basalt::kernels {
 enum class RouterGate : int { SqrtSoftplus = 0, Sigmoid = 1, Softmax = 2 };
 
 struct RouterArgs {
-    int n_expert = 384;               ///< multiple of 32, at most 512
+    int n_expert = 384;               ///< at most 512 (128 and 256 take the warp-register select, any other count the generic one)
     int n_embd = 5120;                ///< multiple of 128
     int k = 6;                        ///< at most 16
     float weight_scale = 1.5f;        ///< multiplies the normalised weights

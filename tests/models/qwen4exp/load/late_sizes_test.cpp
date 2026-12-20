@@ -185,6 +185,13 @@ int main() {
     check(core::session_host_bytes(g, 65536) == 0, "a context the resident cells hold pins nothing");
     check(core::session_host_bytes(g, 262144, 0, 22) == (uint64_t) (22 / I) * core::qsa_state_host_bytes(g, 262144),
           "a layer range pins its own QSA layers");
+    core::qsa_set_kv_resident(32768);
+    const int64_t million = 1048576;
+    const uint64_t first = core::session_host_bytes(g, million, 0, 22);
+    const uint64_t second = core::session_host_bytes(g, million, 22, g.n_layers);
+    check(first && second && 2 * (first + second) == 2 * core::session_host_bytes(g, million),
+          "two streamed slots on a layer split pin the same K/V as on one card");
+    core::qsa_set_kv_resident(65536);
     const uint64_t mg = core::KvArena::map_granularity();
     bool stores = true;
     for (const int64_t ctx : {(int64_t) 32768, (int64_t) 262144}) {

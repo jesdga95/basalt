@@ -38,7 +38,7 @@ endif()
 
 # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
 # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only, both platforms).
-foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test)
+foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test direct_file_rw_test)
   add_executable(platform_${_t} tests/platform/${_t}.cpp)
   target_link_libraries(platform_${_t} PRIVATE platform Threads::Threads)
   target_include_directories(platform_${_t} PRIVATE include)
@@ -65,6 +65,16 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(platform_exec_interrupt_test PROPERTIES TIMEOUT 30)
 endif()
 
+# An explicit dynamic runtime selection intentionally imports the redistributable DLLs.
+if(MSVC AND Python3_Interpreter_FOUND AND CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "^MultiThreaded"
+   AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "DLL")
+  basalt_cpu_test(NAME windows_crt_imports_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/platform/crt_imports_test.py
+                          $<TARGET_FILE:basalt> $<TARGET_FILE:basalt-bench>
+                          $<TARGET_FILE:basalt-device> $<TARGET_FILE:basalt-vision>)
+  set_tests_properties(windows_crt_imports_test PROPERTIES TIMEOUT 30)
+endif()
+
 # the engine's load lines condensed for basalt-bench: lines, throttling, terminal mode (CPU only)
 add_executable(load_summary_test tests/program/load_summary_test.cpp)
 target_link_libraries(load_summary_test PRIVATE engine_session warnings)
@@ -72,12 +82,26 @@ basalt_embed_manifest(load_summary_test)
 basalt_cpu_test(NAME load_summary_test COMMAND load_summary_test)
 set_tests_properties(load_summary_test PROPERTIES TIMEOUT 60)
 
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME bench_selectors_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
+                          BenchFlags.test_empty_workload_selectors_are_rejected)
+  set_tests_properties(bench_selectors_test PROPERTIES
+    ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
+endif()
+
 # the engine as a child process: an error line in a healthy start does not fail it, an exit before READY does (CPU only)
 add_executable(engine_session_test tests/program/engine_session_test.cpp)
 target_link_libraries(engine_session_test PRIVATE engine_session warnings)
 basalt_embed_manifest(engine_session_test)
 basalt_cpu_test(NAME engine_session_test COMMAND engine_session_test)
 set_tests_properties(engine_session_test PROPERTIES TIMEOUT 60)
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME bench_windows_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_windows_test.py
+                          $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
+  set_tests_properties(bench_windows_test PROPERTIES TIMEOUT 60)
+endif()
 
 # the idle wait's length: when it stays open for a conversation to ripen for parking (CPU only)
 add_executable(park_due_test tests/program/park_due_test.cpp)
@@ -285,6 +309,20 @@ target_link_libraries(pipe_gate_test PRIVATE warnings Threads::Threads)
 basalt_embed_manifest(pipe_gate_test)
 basalt_cpu_test(NAME pipe_gate_test COMMAND pipe_gate_test)
 set_tests_properties(pipe_gate_test PROPERTIES TIMEOUT 60)
+add_executable(qwen4exp_kv_disk_options_test tests/models/qwen4exp/kv_disk_options_test.cpp)
+target_include_directories(qwen4exp_kv_disk_options_test PRIVATE src)
+target_link_libraries(qwen4exp_kv_disk_options_test PRIVATE model_qwen4exp warnings)
+basalt_embed_manifest(qwen4exp_kv_disk_options_test)
+basalt_cpu_test(NAME qwen4exp_kv_disk_options_test COMMAND qwen4exp_kv_disk_options_test)
+set_tests_properties(qwen4exp_kv_disk_options_test PROPERTIES TIMEOUT 60)
+
+# the start's reason for a layer split's second chain being off (CPU only, header only)
+add_executable(pipe_batch_gate_test tests/program/pipe_batch_gate_test.cpp)
+target_include_directories(pipe_batch_gate_test PRIVATE src/models/qwen4exp/load)
+target_link_libraries(pipe_batch_gate_test PRIVATE warnings)
+basalt_embed_manifest(pipe_batch_gate_test)
+basalt_cpu_test(NAME pipe_batch_gate_test COMMAND pipe_batch_gate_test)
+set_tests_properties(pipe_batch_gate_test PROPERTIES TIMEOUT 60)
 endif()
 # the rows a verify window keeps when it ends the reply or not (CPU only)
 add_executable(reply_rows_test tests/program/reply_rows_test.cpp)

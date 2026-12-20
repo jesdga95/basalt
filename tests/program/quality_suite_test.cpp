@@ -307,6 +307,17 @@ void test_score_nonzero_offset(const std::string& tmpdir) {
     CHECK_NEAR(sum.ppl_ratio, 1.0, 1e-6);
 }
 
+void test_rejects_nonfinite_rows() {
+    std::vector<ParsedRow> rows;
+    std::string err;
+    for (const char* row : {"2730 10 nan 0 10:-0.2\n",
+                            "2730 10 -0.2 inf 10:-0.2\n",
+                            "2730 10 -0.2 0 10:-0.2 11:nan\n"}) {
+        CHECK(!parse_basalt_rows(row, std::strlen(row), rows, err));
+        CHECK(err.find("pos 2730") != std::string::npos);
+    }
+}
+
 void test_role_filters() {
     std::vector<ScoredRow> rows;
     ScoredRow a; a.conv = 0; a.role = 1; a.kld = 0.1; a.same = 1.0; a.has_target = true; a.nllb = 1.0; a.nllq = 1.1;
@@ -340,6 +351,7 @@ int main() {
     test_fixture_and_scoring(tmpdir);
     test_smoke_and_max_context();
     test_role_filters();
+    test_rejects_nonfinite_rows();
     test_score_nonzero_offset(tmpdir);
     fs::remove_all(tmpdir, ec);
     if (g_fail != 0) {

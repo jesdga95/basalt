@@ -57,6 +57,7 @@ int Engine::init_verify() {
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_batch_on = pipe_batch_want && n_stages == 2;
+    pipe_reserve_held_ = pipe_batch_on;
     // serve alternates the chains (job k on chain k%2), and so does the batch check
     stage_alt_ = pipe_batch_on;
     d_hist_b = nullptr;

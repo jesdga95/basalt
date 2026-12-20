@@ -701,13 +701,12 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     std::vector<uint32_t>& dst = *target;
     dst.assign(n_words, 0u);
     if (set_id_ != 0) walk(vocab, set_id_, utf8_, dst);
-    if (utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_)) {
+    const bool has_token = utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_);
+    if (has_token) {
         for (uint32_t s : a.sets[(size_t) set_id_]) {
             if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
             const Element& t = a.el(a.nodes[s].elem);
-            if (t.type == ElemType::Token) {
-                if (t.value < n) dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
-            } else {
+            if (t.type == ElemType::TokenNot) {
                 for (size_t id = 0; id < n; ++id) {
                     if (id != t.value && !vocab.bytes((int32_t) id).empty())
                         dst[id >> 5] |= 1u << (unsigned) (id & 31u);
@@ -721,6 +720,14 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
         const uint32_t bit = 1u << (unsigned) ((uint32_t) e & 31u);
         if (end_ok) dst[(size_t) e >> 5] |= bit;
         else dst[(size_t) e >> 5] &= ~bit;
+    }
+    if (has_token) {
+        for (uint32_t s : a.sets[(size_t) set_id_]) {
+            if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
+            const Element& t = a.el(a.nodes[s].elem);
+            if (t.type == ElemType::Token && t.value < n)
+                dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
+        }
     }
     return dst.data();
 }

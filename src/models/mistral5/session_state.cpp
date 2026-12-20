@@ -6,6 +6,7 @@
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -43,7 +44,8 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
         std::string e;
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor())) break;
+        const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
+        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + prompt_room)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
@@ -58,7 +60,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             if (lent && !take_back(err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
-            cudaMemGetInfo(&fr, &tot);
+            if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
             err = "the caches cannot grow to " + std::to_string(positions) + " positions (" + std::to_string(pk_.growth(positions) >> 20) +
                   " MiB, " + std::to_string(fr >> 20) + " MiB free): " + e +
                   "; a smaller --max-context leaves more for the expert tier";
@@ -67,7 +69,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
         if (attempt == 0) {
             tier->shrink();
-        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions))) {
+        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) {
             lent = true;
         } else {
             std::string r;
@@ -116,6 +118,17 @@ std::string Session::kv_pool_line() const {
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
     return line;
+}
+
+// The cells and the state are all on the main card (a second card holds experts only), so the INFO cards= line and
+// basalt_gpu_memory_part_bytes{part="kv"} carry what the slot maps: an idle slot's cached conversation too, which
+// basalt_kv_cache_used_tokens leaves out.
+std::vector<Session::CardKv> Session::kv_by_card() const { return {{m_.device(), pk_.backing()}}; }
+
+std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    const uint64_t held = m_.kv_pool().reservoir.free_bytes();
+    if (held == 0) return {};
+    return {{m_.device(), held}};
 }
 
 // The running state: the DeltaProduct layers' kept states and convolution histories, and the MTP block's last final state.

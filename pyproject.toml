@@ -3,7 +3,7 @@
 [project]
 name = "basalt"
 version = "0"            # never published: the release version is in CMakeLists.txt
-requires-python = ">=3.12"
+requires-python = ">=3.12, <3.15"   # pyyaml and markupsafe wheels in uv.lock stop at 3.14
 dependencies = [
     "numpy==2.5.3",
     "jinja2==3.1.6",
@@ -22,6 +22,7 @@ test = [
     "safetensors==0.8.0",   # tools/quality_suite tests
     "pytest==9.1.1",
     "pytest-xdist==3.9.0",
+    "pytest-timeout==2.4.0",   # a hung test fails by name with its stacks, not the job after 20 minutes
 ]
 
 [tool.uv]
