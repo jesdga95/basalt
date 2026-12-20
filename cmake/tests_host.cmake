@@ -67,6 +67,10 @@ if(Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_seed_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
   set_tests_properties(bench_seed_test PROPERTIES TIMEOUT 60)
+  basalt_cpu_test(NAME device_cli_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/device_cli_test.py
+                          $<TARGET_FILE:basalt-device>)
+  set_tests_properties(device_cli_test PROPERTIES TIMEOUT 30)
 endif()
 
 # An explicit dynamic runtime selection intentionally imports the redistributable DLLs.
