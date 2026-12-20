@@ -104,6 +104,7 @@ struct Harness {
         rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
         rt->policy.emplace(1, 0.03, false, false);
         rt->conversations = basalt::core::ConversationCache(1 << 20, 4);
+        rt->solo_slot = rt->admit_slot = -1;   // as dispatch() leaves them for a request in no slot
     }
 
     Flow run_geni(const std::filesystem::path& path, const std::vector<int64_t>& ids) {
