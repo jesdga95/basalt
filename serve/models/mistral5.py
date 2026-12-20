@@ -203,6 +203,7 @@ class Mistral5Parser:
         self.stream_tools = stream_tools
         self.call: ToolCall | None = None
         self.name_done = False
+        self.announced = False            # the call's tool_start is out: it goes with the first piece of the arguments
         self._args: list[str] = []
         self._in_str = False              # inside a JSON string of the call's arguments (its text is data, never a marker)
         self._esc = False
@@ -218,17 +219,27 @@ class Mistral5Parser:
             self.lead = False
         out.append(Event(kind, text))
 
-    def _end_call(self, out: list) -> None:
+    def _announce(self, out: list) -> None:
+        if self.stream_tools and not self.announced:
+            out.append(Event("tool_start", call=self.call))
+        self.announced = True
+
+    def _end_call(self, out: list, cut: bool = False) -> None:
+        """The call in flight ends here. `cut`: the token cap ended the output inside it, and a call that is not whole
+        is dropped."""
         raw = "".join(self._args).strip()
-        try:
-            args = json.loads(raw) if raw else {}
-        except ValueError:
-            args = None
+        args = None
+        if raw or not cut:                # the cap right after [ARGS]: no arguments yet, not a call without any
+            try:
+                args = json.loads(raw) if raw else {}
+            except ValueError:
+                pass
         if isinstance(args, dict):
+            self._announce(out)
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
-        else:                             # arguments that do not parse: the text as the model wrote it
+        elif not cut:                     # arguments that do not parse: the text as the model wrote it
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
-        self.call, self.name_done, self._args = None, False, []
+        self.call, self.name_done, self.announced, self._args = None, False, False, []
         self._in_str = self._esc = False
 
     def _next_call(self, buf: str) -> int:
@@ -288,13 +299,12 @@ class Mistral5Parser:
             self.call = ToolCall(buf[:at].strip(), {})
             self.name_done = True
             self.buf = buf[at + len(ARGS):]
-            if self.stream_tools:
-                out.append(Event("tool_start", call=self.call))
             return True
         nxt = self._next_call(buf)
         piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
         if piece:
             self._args.append(piece)
+            self._announce(out)
             if self.stream_tools:
                 out.append(Event("tool_args", piece, call=self.call))
         self.buf = buf[len(piece):]
@@ -311,18 +321,18 @@ class Mistral5Parser:
             pass
         return out
 
-    def finish(self) -> list:
+    def finish(self, capped: bool = False) -> list:
+        """End of generation. `capped`: the token cap ended the output, so a call it cut is dropped, not sent as text."""
         out: list = []
         while self._step(out):
             pass
         if self.state == "call":
             if self.name_done:
                 self._args.append(self.buf)
-                self.buf = ""
-                self._end_call(out)
-            else:
+                self._end_call(out, cut=capped)
+            elif not capped:
                 self._emit(out, "content", CALL + self.buf)
-                self.buf = ""
+            self.buf = ""
             self.state = "content"
         if self.buf:
             self._emit(out, self.state if self.state != "call" else "content", self.buf)
@@ -342,6 +352,7 @@ class Mistral5(Dialect):
     in_engine_vision = True
     vision_layers_key = "mistral5.vision.block_count"
     none_effort = True                # thinking off renders as the lowest level, and the model still opens its block
+    capped_finish = True
     late_system = True                # the instruct tokenizer writes a system prompt wherever the conversation holds one
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
