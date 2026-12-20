@@ -45,6 +45,39 @@ EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 _INVOKE = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
 _PARAM = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>(.*?)</atem:parameter>', re.S)
 _HEADER_STOPS = (MESSAGE, EOM, EOT, START)
+_RECIPIENT = r"[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+)*"
+_IDENT = r"[A-Za-z0-9_\-]+"
+_CONSTRAIN = " constrain="
+# A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
+_BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{re.escape(MESSAGE)}")
+_BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
+_BARE_RECIP = re.compile(rf"\s?to={_RECIPIENT}")
+_BARE_IDENT = re.compile(_IDENT)
+
+
+def _is_word(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _bare_tail(buf: str, prev_word: bool = False) -> int:
+    """How many characters at the end of `buf` may still grow into a bare header (held back while they stream)."""
+    for m in _BARE_START.finditer(buf, max(0, len(buf) - 512)):
+        rest = buf[m.start():]
+        if m.start() == 0 and prev_word and not rest[0].isspace():
+            continue
+        if rest.isspace() or "to=".startswith(rest.lstrip()):
+            return len(rest)
+        r = _BARE_RECIP.match(rest)
+        if not r:
+            continue
+        tail = rest[r.end():]
+        if tail == "." or _CONSTRAIN.startswith(tail) or MESSAGE.startswith(tail):
+            return len(rest)
+        if tail.startswith(_CONSTRAIN):
+            c = _BARE_IDENT.match(tail, len(_CONSTRAIN))
+            if c and MESSAGE.startswith(tail[c.end():]):
+                return len(rest)
+    return 0
 
 
 def _unattr(s: str) -> str:
@@ -81,6 +114,7 @@ class GlimmerParser:
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         self.recipient = ""
+        self._prev_word = False
 
     def _header(self, out: list) -> bool:
         b = self.buf
@@ -98,9 +132,10 @@ class GlimmerParser:
         head = b[:at].strip()
         if head.startswith(ROLE):
             head = head[len(ROLE):].strip()
-        recipient = head[3:].strip() if head.startswith("to=") else head
+        recipient = head[3:].split(_CONSTRAIN, 1)[0].strip() if head.startswith("to=") else head
         self.buf = b[at + len(MESSAGE):]
         self.recipient = recipient
+        self._prev_word = False
         if recipient == "self":
             self.state = "reasoning"
         elif recipient in ("user", "commentary", "") or not self.tools:
@@ -112,10 +147,16 @@ class GlimmerParser:
     def _end(self) -> tuple[int, int]:
         """Where the current message ends: (index, marker length), or (-1, 0) while it goes on."""
         ends = [(i, len(m)) for m in (EOM, EOT, START) if (i := self.buf.find(m)) >= 0]
+        if self.state == "call":
+            after = self.buf.find(CALLS_END)
+        else:
+            after = 1 if (self._prev_word and self.buf and not self.buf[0].isspace()) else 0
+        if after >= 0 and (h := _BARE_HEADER.search(self.buf, after)):
+            ends.append((h.start(), -1))       # a bare header: the message ends here, the header stays for _header
         if not ends:
             return -1, 0
         i, n = min(ends)
-        return i, (0 if self.buf.startswith(START, i) else n)
+        return i, (0 if n < 0 or self.buf.startswith(START, i) else n)
 
     def _text(self, out: list) -> bool:
         i, n = self._end()
@@ -123,11 +164,13 @@ class GlimmerParser:
         if i >= 0:
             if i:
                 out.append(Event(kind, self.buf[:i]))
-            self.buf, self.state = self.buf[i + n:], "header"
+            self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
             return True
-        keep = frontend.hold_back(self.buf, (EOM, EOT, START))
+        keep = max(frontend.hold_back(self.buf, (EOM, EOT, START)), _bare_tail(self.buf, self._prev_word))
         if len(self.buf) > keep:
-            out.append(Event(kind, self.buf[:len(self.buf) - keep]))
+            chunk = self.buf[:len(self.buf) - keep]
+            out.append(Event(kind, chunk))
+            self._prev_word = _is_word(chunk[-1])
             self.buf = self.buf[len(self.buf) - keep:]
         return False
 
