@@ -7,9 +7,13 @@ from pathlib import Path
 from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
-from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
+from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
+
+
+# what an earlier picture that cannot be read becomes in the prompt
+OMITTED_IMAGE = "[image omitted: it could not be read]"
 
 
 def continued_reply(messages, thinking: bool) -> tuple[list, str]:
@@ -295,16 +299,30 @@ class ServicePrompt:
         ids = self._prompt_ids(messages, tools, kwargs, force, image_access, media)
         return self._fit(ids, kwargs, max_new, force=force)
 
-    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media):
+    def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, retry=True):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
         if images:
             self._check_images(messages, images)
         if videos:
             self._check_videos(videos)
+            if getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
+                with self.fifo:
+                    self.ensure_loaded()
+            self._video_state_check()
         results, spliced = [], None
         if media:
-            results = self._encode_media(media, images, videos, image_access)
+            try:
+                results, ms = self._encode_media(media, images, videos, image_access)
+            except ValueError as e:                     # a refused image or video: the client gets the 400
+                kept = self._without_unreadable(messages, image_access) if retry and images else None
+                if kept is None:
+                    print(f"[server] error: {e.log_line if isinstance(e, ImageRefused) else e}", flush=True)
+                    raise
+                return self._prompt_ids(kept, tools, kwargs, force, image_access, media_of(kept), retry=False)
+            tokens = sum(r for r in results if isinstance(r, int))
+            print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+                  f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
             # each video's marker becomes its groups' text before the prompt is tokenized
             spliced = [self.dialect.video_text(r.times, r.rows) for r in results if not isinstance(r, int)] if videos else None
         ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
@@ -445,32 +463,66 @@ class ServicePrompt:
                 print(line, flush=True)
         return now
 
-    def _encode_media(self, media, images, videos, image_access) -> list:
-        """The request's images and videos read and encoded into one embeddings file in prompt order
-        (self.embeddings.path); per item its result: an image's token count, a video's VideoRows."""
-        if videos and getattr(self.vision, "in_engine", False):   # the engine's encoder says whether it reads video
-            with self.fifo:
-                self.ensure_loaded()
-        if videos:
-            self._video_state_check()
-        try:                                            # before the fifo: a slow source must not hold the turn
-            read = iter(self.vision.read(images, image_access)) if images else iter(())
-            datas, video_bytes = [], 0
-            for item in media:
-                if item["type"] == "image":
-                    datas.append(next(read))
-                else:
-                    data = self.vision.read_video(item["source"], image_access)
-                    video_bytes += len(data)
-                    if video_bytes > VIDEO_REQUEST_BYTES:
-                        raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
-                    datas.append(data)
-        except ImageRefused as e:
-            print(f"[server] error: {e.log_line}", flush=True)
-            raise
+    def _without_unreadable(self, messages, image_access) -> list | None:
+        """The conversation with each earlier picture that cannot be read on its own replaced by a note; None when
+        there is none. Clients resend the whole conversation every turn, so one picture that no longer reads (a file
+        gone, a link expired, a format another server took) would fail every later request. Pictures from the last
+        user message on, when the model has not replied after them, are the turn being asked and keep the refusal, as
+        does a source the server's policy refuses in any turn. The note is the same every turn, so a reused prompt
+        prefix stays valid."""
+        replied = max((i for i, m in enumerate(messages[:-1]) if m.get("role") == "assistant"), default=-1)
+        asked = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+        refusal_of: dict[str, ValueError | None] = {}
+        out, left_out = list(messages), False
+        for i, m in enumerate(messages[:max(asked, replied + 1)]):
+            content = m.get("content")
+            if not isinstance(content, list):
+                continue
+            parts = list(content)
+            for n, item in enumerate(parts):
+                if not isinstance(item, dict) or item.get("type") != "image":
+                    continue
+                source = item["source"]
+                if source not in refusal_of:
+                    refusal_of[source] = self._unreadable(item, image_access)
+                e = refusal_of[source]
+                if e is None:
+                    continue
+                if str(e).startswith(POLICY):
+                    return None
+                why = e.log_line if isinstance(e, ImageRefused) else e
+                print(f"[server] warning: an earlier {m.get('role')} picture was left out of the prompt: {why}", flush=True)
+                parts[n] = {"type": "text", "text": OMITTED_IMAGE}
+                out[i] = {**m, "content": parts}
+                left_out = True
+        return out if left_out else None
+
+    def _unreadable(self, item, image_access) -> ValueError | None:
+        """The refusal one picture gets when read and encoded alone; None when it reads (its rows are then cached)."""
+        try:
+            self._encode_media([item], [item["source"]], [], image_access)
         except ValueError as e:
-            print(f"[server] error: {e}", flush=True)
-            raise
+            return e
+        finally:
+            self.drop_embeddings()
+        return None
+
+    def _encode_media(self, media, images, videos, image_access) -> tuple[list, float]:
+        """The request's images and videos read and encoded into one embeddings file in prompt order
+        (self.embeddings.path); per item its result (an image's token count, a video's VideoRows), and the ms the
+        encode took. A refusal is raised for the caller to log."""
+        # before the fifo: a slow source must not hold the turn
+        read = iter(self.vision.read(images, image_access)) if images else iter(())
+        datas, video_bytes = [], 0
+        for item in media:
+            if item["type"] == "image":
+                datas.append(next(read))
+            else:
+                data = self.vision.read_video(item["source"], image_access)
+                video_bytes += len(data)
+                if video_bytes > VIDEO_REQUEST_BYTES:
+                    raise ValueError(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
+                datas.append(data)
         held = sum(len(d) for d in {id(d): d for d in datas}.values())
         with self.images_lock:
             if self.images_waiting + held > IMAGE_WAITING_BYTES:
@@ -481,23 +533,16 @@ class ServicePrompt:
             with self.fifo:
                 if getattr(self.vision, "in_engine", False) or self._vision_down():
                     self.ensure_loaded()
-                try:
-                    started = time.monotonic()
-                    if not videos:
-                        self.embeddings.path, results = self.vision.encode(datas)
-                    else:
-                        jobs = [(item["type"], data, None if item["type"] == "image" else
-                                 {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
-                                for item, data in zip(media, datas)]
-                        self.embeddings.path, results = self.vision.encode_media(jobs)
-                    ms = (time.monotonic() - started) * 1000
-                except ValueError as e:                 # a refused image or video: the client gets the 400, the log says why
-                    print(f"[server] error: {e}", flush=True)
-                    raise
+                started = time.monotonic()
+                if not videos:
+                    self.embeddings.path, results = self.vision.encode(datas)
+                else:
+                    jobs = [(item["type"], data, None if item["type"] == "image" else
+                             {"max_tokens": self.video_max_tokens, **{k: item[k] for k in ("fps", "max_frames") if k in item}})
+                            for item, data in zip(media, datas)]
+                    self.embeddings.path, results = self.vision.encode_media(jobs)
+                ms = (time.monotonic() - started) * 1000
         finally:
             with self.images_lock:
                 self.images_waiting -= held
-        tokens = sum(r for r in results if isinstance(r, int))
-        print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
-              f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
-        return results
+        return results, ms

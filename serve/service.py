@@ -325,7 +325,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     answered = True
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=len(hold.text)):
+                                    # When a tool call finishes leaving buffered text (e.g., the next call's opener),
+                                    # keep those trailing chars in pending for the next channel instead of gluing them
+                                    # onto the completed call.
+                                    held = len(hold.text) + (
+                                        len(parser.buf) if state0 == "call" and parser.state == "content"
+                                        and any(ev.kind == "tool_call" for ev in evs) else 0)
+                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=held):
                                         yield "logprobs", item
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
@@ -598,7 +604,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
-        cut_call = finish == "length" and parser.state == "call"
+        in_call = not parser_done and parser.state == "call"
         if parser_done:
             last_evs = deferred_evs
         elif finish == "length" and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
@@ -611,9 +617,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         if lp_channels is not None:
             if stops is not None and stops.hit is not None:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
-            if cut_call and not last_evs and (not stream_tools or not lp_channels.last or lp_channels.last[0] != "tool"):
-                lp_channels.pending.clear()             # nor are those of a call the cap cut and the parser dropped
-            for item in lp_channels.finish(last_evs):
+            for item in lp_channels.finish(last_evs, dropped_call=in_call):
                 yield "logprobs", item
         for ev in last_evs:
             yield "event", ev

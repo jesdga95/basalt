@@ -102,6 +102,8 @@ class Mistral5Template:
         def data(t):
             if t:
                 segs.append((t, False))
+        if not any(m.get("role") == "user" for m in messages):      # the tools and settings lead a user turn: without one,
+            messages = frontend.place_late_system(messages, False)  # the system messages after the first are it
         users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
         last_user = users[-1] if users else -1
         head_done = False
@@ -351,6 +353,7 @@ class Mistral5(Dialect):
     vision_layers_key = "mistral5.vision.block_count"
     none_effort = True                # thinking off renders as the lowest level, and the model still opens its block
     capped_finish = True
+    late_system = True                # the instruct tokenizer writes a system prompt wherever the conversation holds one
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
