@@ -147,9 +147,9 @@ bool PromptPath::init(std::string& err) {
 }
 
 // Placement budget before sharing buffers (the staging apart).
-uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
+uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, int64_t scores) {
     const int64_t R = rows, P = R * g.n_used;
-    uint64_t sum = prompt_work_bytes(g, rows, context, false);
+    uint64_t sum = prompt_work_bytes(g, rows, context, false, scores);
     sum += input_bytes(g, R, false);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
@@ -158,10 +158,10 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
 }
 
 uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+    return buffer_bytes(g, context, kHomeChunk, kPromptScores) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows, scores_); }
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
@@ -178,10 +178,10 @@ cudaError_t PromptPath::alloc_all() {
     // When both fit in the loan, put work at the deep end. The first layers have many
     // copies there and we can read them before work starts. On a smaller loan take staging first.
     const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
-    const bool deep = stage_n_ > 0 && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
+    const bool deep = stage_n_ > 0 && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true, scores_);
     bool ok = true;
     if (stage_n_ > 0 && !deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
-    if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_);
+    if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_, scores_);
     if (ok && deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
     const auto a = [&](size_t b) { return bufs_.take(b, ok); };
     act_ = (uint16_t*) a(input_bytes(g, R, true));
@@ -259,15 +259,29 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return most;
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
+    scores_ = kPromptScores;
     uint64_t own = work_bytes(rows_) + kMargin;
     const auto savings = [&] {
-        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
-        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
+        const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false, scores_) + input_bytes(g, rows_, false);
+        const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true, scores_) + input_bytes(g, rows_, true);
         return budget > used ? budget - used : 0;
     };
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
     uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
+    // the wide scores only in memory that is free already: no expert copy makes way for them
+    if (const int64_t wide = wide_prompt_scores(m_.context()); wide > kPromptScores) {
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            err = "cannot query free memory for the prompt path";
+            return false;
+        }
+        const uint64_t more = (uint64_t) (wide - kPromptScores) * sizeof(float);
+        if (free_b >= tier->free_floor() + own + more + extra + 2 * (uint64_t) most * slot) {
+            scores_ = wide;
+            own = work_bytes(rows_) + kMargin;
+        }
+    }
     for (int round = 0;; ++round) {
         const uint64_t need = own + extra + 2 * (uint64_t) most * slot;   // above the tier's floor
         size_t free_b = 0, total_b = 0;

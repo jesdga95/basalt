@@ -66,8 +66,9 @@ public:
     bool init(std::string& err);
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
-    /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
-    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
+    /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows and `scores` floats of attention
+    /// scores, beside its margin.
+    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows, int64_t scores);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
     static uint64_t reserve_bytes(const Geometry& g, int64_t context);
 
@@ -137,6 +138,7 @@ private:
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
+    int64_t scores_ = 0;                // the floats of the open buffers' attention scores
     // the buffers of the products
     int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
     int plan_rows_ = 0;

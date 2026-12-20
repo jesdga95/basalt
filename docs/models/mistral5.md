@@ -100,6 +100,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
   of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+- **Long prompts:** a prompt's rows are scored against every earlier position, in a buffer sized from `--max-context` to
+  hold 128 rows a pass: 64 MiB up to 131,072 positions, 512 MiB at 1,048,576. All slots share it, and it opens only while
+  a prompt is read. Past 64 MiB it takes only memory that is free already; without it the read keeps 64 MiB, and no expert
+  copy makes way for it.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
