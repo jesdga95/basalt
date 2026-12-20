@@ -720,8 +720,7 @@ void ExpertPool::native_quantize(int e) {
 
 int ExpertPool::set_active_workers(int k) {
     k = (std::min)((std::max)(k, 1), n_);
-    // Between batches only: with a shared pool a batch may be in flight on the OTHER card's driver, and the workers
-    // park at its end - the gate is the wait for that, so the count changes with everyone parked.
+    // Wait for the other driver's batch before parking workers to change the count.
     batch_gate_.acquire();
     set_active_locked(k);
     batch_gate_.release();
@@ -767,11 +766,8 @@ void ExpertPool::tune_step(double ms, double bytes) {
 
 void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     if (n_ == 1 || fn == nullptr) return;
-    // The gate, because `mode_` is plain and a worker reads it after claiming: a native batch's producer holds the
-    // gate until its last job is done, so with the gate taken here the `mode_ = 7` write below can never race a
-    // worker's successful claim of a NATIVE index (which would then be dispatched through idle_fn_ as a worker
-    // index).  The previous batch's claims are dead when the gate is taken - its finish waited `done == n` before
-    // releasing - and `idle_stop` below kills a live idle batch the same way before the write.
+    // Workers read mode_ after claiming a job. The gate waits for native and parallel batches to finish,
+    // and idle_stop drains any previous idle claims before we change mode_.
     batch_gate_.acquire();
     idle_stop();
     idle_fn_ = fn;
@@ -787,8 +783,7 @@ void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
 void ExpertPool::idle_stop() {
     if (!idle_live_) return;
     idle_halt_.store(true, std::memory_order_release);
-    // no job of the idle batch can be claimed from here on (a late worker's claim fails), and the claimed ones end
-    // before the next batch resets `done`
+    // Close the idle batch to new claims and wait for existing claims before the next batch resets done_.
     uint64_t h = head_.load(std::memory_order_acquire);
     uint32_t claimed = 0;
     for (;;) {
@@ -877,9 +872,8 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
 
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return false;
-    // One driver at a time (a pool shared by the split's two tiers): the gate is ours until finish. A layer that runs
-    // whole in start ends the batch there, and with it the hold. pend_tasks_ is only written under the gate so a
-    // waiting driver never clears an active batch's count before acquiring.
+    // Hold the gate through finish, or until this call completes the entire layer.
+    // Clear pend_tasks_ only after acquiring the gate so the other driver keeps its count.
     batch_gate_.acquire();
     pend_tasks_ = 0;
     batch_held_.store(true, std::memory_order_release);
@@ -924,9 +918,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
 }
 
 void ExpertPool::finish_split_multi_native() {
-    // Only the driver whose start_split_multi_native returned true should call finish: pend_tasks_ is read under that
-    // hold, and batch_held_ guards against a stray unshared finish releasing nothing.  The timer sits below that
-    // check: a stray finish holds nothing and must time nothing.
+    // Only the driver whose start returned true owns the gate. Skip timing and release on a stray finish.
     if (!batch_held_.load(std::memory_order_acquire)) return;
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
