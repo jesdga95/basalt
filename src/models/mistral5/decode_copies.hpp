@@ -20,7 +20,8 @@ namespace basalt::models::mistral5 {
 class DecodeCopies {
     static constexpr int kOrder[] = {1, 2, 4, 0, 3, 5};
     static_assert(kOrder[0] == 1 && kOrder[1] == 2);
-    static constexpr uint32_t kFirst = (1u << 1) | (1u << 2) | (1u << 4) | 1u;
+    static constexpr uint32_t kThree = (1u << 1) | (1u << 2) | (1u << 4);
+    static constexpr uint32_t kFirst = kThree | 1u;
     static constexpr int kExperts = 512;
     static constexpr int kDelay = 8, kBatch = 48, kQuotaUnit = 8;
     static constexpr uint64_t kGuard = 512ull << 20, kPad = core::ExpertCache::kReadPast;
@@ -146,7 +147,10 @@ class DecodeCopies {
             return false;
         }
         cudaError_t rc = cudaErrorMemoryAllocation;
-        if (opening || ((layers & kFirst) == kFirst && (prefix[0] || prefix[1]))) {
+        // At long context only the first three layers in kOrder may fit.
+        // The third allocation still has a nonempty tail. Keep the two
+        // leading banks independently reclaimable without marking layer 0 ready.
+        if (opening || ((layers & kThree) == kThree && (prefix[0] || prefix[1]))) {
             // If the prompt trimmed a layer, only rebuild that one. On an
             // allocation failure leave every returned bank undisturbed.
             prefix[1] = std::max(prefix[1], prefix[0]);

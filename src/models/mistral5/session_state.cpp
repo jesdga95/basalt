@@ -21,6 +21,34 @@ namespace basalt::models::mistral5 {
 namespace {
 constexpr int kBranchFormat = 0x4d3542;  // transient, single-session branch
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
+
+// A trim gives back only whole allocations. A long prompt mapped in one
+// extent would pin it all even after parking and moving to a short chat.
+// Keep the first grid and then groups of four grids independently trimmable.
+// The fixed state, virtual addresses, total rounding and reserve are unchanged.
+bool back_prompt(core::PooledKv& kv, core::SharedKvPool& pool, void* stream, int64_t positions,
+                 bool solo, bool& refused, std::string& err, uint64_t keep) {
+    const int64_t before = kv.backed();
+    constexpr int64_t step = 4 * kGridRows;
+    const auto grow = [&](int64_t n) {
+        if (kv.back(n, pool, stream, refused, err, keep)) return true;
+        if (kv.backed() > before) kv.trim(before, pool);
+        return false;
+    };
+    if (!solo || positions - before <= step) return grow(positions);
+
+    // A failed large grow may retry after returning expert copies. Avoid
+    // mapping and clearing a prefix when the full request cannot fit yet.
+    size_t free = 0, total = 0;
+    if (core::gpu_mem_info(&free, &total) != cudaSuccess) {
+        (void) cudaGetLastError();
+    } else if (free >= keep && kv.growth(positions) <= free - keep) {
+        for (int64_t cut = kGridRows; cut <= positions - step; cut = cut < step ? step : cut + step) {
+            if (cut > before && kv.growth(cut) && !grow(cut)) return false;
+        }
+    }
+    return grow(positions);
+}
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -49,7 +77,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         bool short_pool = false;
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + prompt_room)) break;
+        if (back_prompt(pk_, pool, stream_, positions, m_.slots() == 1, short_pool, e, tier->free_floor() + prompt_room)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
