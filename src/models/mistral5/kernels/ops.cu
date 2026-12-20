@@ -621,8 +621,8 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
     const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = blockIdx.x % (kGdpV / kScanBlkRows) * kScanBlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
     if (threadIdx.x == 0) {
-        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps);
-        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps * 32);
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
     __syncthreads();
     if (wl == kScanBlkWarps) {
@@ -714,8 +714,9 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
-        __syncwarp();
-        if (lane == 0) mbar_arrive(empty + sl);
+        // Every reader releases its own shared loads before the next bulk copy can overwrite this slot.
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        mbar_arrive(empty + sl);
     }
 #pragma unroll
     for (int c = 0; c < 4; ++c)
