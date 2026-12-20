@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -180,6 +181,39 @@ void ram_table(const TestFile& f) {
           "ram table: no bytes, no memory and nothing queued");
     check(!table.open(f.path, f.bytes.size() - 10, 11, RamTable::kNgramPart, none, err) && !err.empty(),
           "ram table: a range past the end of the file is refused");
+}
+
+// Two replicas sharing one RAM table via a share group: owner reads once, attacher skips the read and sees identical bytes.
+void ram_table_shared(const TestFile& f) {
+    const uint64_t off = 4096 * 2, bytes = ((uint64_t) 4 << 20) + 777;
+    const std::string group = "loader-test-share-" + std::to_string((unsigned long long) (uintptr_t) &f);
+    RamTable owner;
+    LoadPlan owner_plan;
+    std::string err;
+    check(owner.open_shared(f.path, off, bytes, RamTable::kNgramPart, owner_plan, group, err),
+          "ram table shared: owner open");
+    check(!owner.attached() && owner_plan.counted() == bytes,
+          "ram table shared: owner queues the file read");
+
+    RamTable attacher;
+    LoadPlan attach_plan;
+    std::string attach_err;
+    bool attach_ok = false;
+    std::thread t([&] {
+        attach_ok = attacher.open_shared(f.path, off, bytes, RamTable::kNgramPart, attach_plan, group, attach_err);
+    });
+
+    Loader loader;
+    check(loader.run(owner_plan, err), "ram table shared: owner load run");
+    t.join();
+    check(attach_ok, "ram table shared: attacher open");
+    check(attacher.attached() && attach_plan.empty() && attach_plan.counted() == 0,
+          "ram table shared: attacher queues no duplicate read");
+    check(attacher.data() != nullptr && attacher.bytes() == bytes &&
+              std::memcmp(attacher.data(), f.bytes.data() + off, (size_t) bytes) == 0,
+          "ram table shared: attacher reads the exact file bytes");
+    attacher.close();
+    owner.close();
 }
 
 void conversions(const TestFile& f) {
@@ -575,6 +609,24 @@ void descriptor(const TestFile& f) {
     basalt::platform::close_fd(fd);
 }
 
+void page_cache_policy() {
+    constexpr uint64_t GiB = 1ull << 30;
+    constexpr uint64_t kUnlimited = ~uint64_t{0};
+    check(!page_cache_fits(kPageCacheMinBytes - 1, 0, 512 * GiB, kUnlimited), "page cache policy rejects < 1 GiB");
+    check(page_cache_fits(kPageCacheMinBytes, 0, kPageCacheMinBytes + kPageCacheMarginBytes, kUnlimited),
+          "page cache policy accepts exact 1 GiB + margin");
+    check(!page_cache_fits(kPageCacheMinBytes, 0, kPageCacheMinBytes + kPageCacheMarginBytes - 1, kUnlimited),
+          "page cache policy rejects 1 byte short of available headroom");
+    check(!page_cache_fits(kPageCacheMinBytes, 0, 512 * GiB, kPageCacheMinBytes + kPageCacheMarginBytes - 1),
+          "page cache policy respects cgroup limit");
+    check(page_cache_fits(50 * GiB, 30 * GiB, 80 * GiB + kPageCacheMarginBytes, 80 * GiB + kPageCacheMarginBytes),
+          "page cache policy accounts for extra host allocations");
+    check(!page_cache_fits(50 * GiB, 30 * GiB, 80 * GiB + kPageCacheMarginBytes - 1, kUnlimited),
+          "page cache policy rejects insufficient headroom with host allocations");
+    check(!page_cache_fits(UINT64_MAX - 10, 20, UINT64_MAX, UINT64_MAX), "page cache policy guards sum overflow");
+    check(!page_cache_fits(UINT64_MAX - GiB, 0, UINT64_MAX, UINT64_MAX), "page cache policy guards margin overflow");
+}
+
 }  // namespace loader_test
 
 using namespace loader_test;
@@ -587,6 +639,7 @@ int main() {
     coalescing(f);
     shares_by_target();
     ram_table(f);
+    ram_table_shared(f);
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);
@@ -596,8 +649,10 @@ int main() {
     memory_sources(f);
     steps(f);
     descriptor(f);
+    page_cache_policy();
     device(f);
     pinned_fallback(f);
+    preallocated_staging(f);
     cards_first(f);
     std::printf("loader_test: %s\n", fails ? "FAIL" : "ok");
     return fails ? 1 : 0;

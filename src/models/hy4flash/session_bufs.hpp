@@ -31,6 +31,17 @@ constexpr int kSoloK = kMaxWindow * kMaxUsed;  // entries of a session's own dec
 constexpr int kLookupK = kBatchRows * kMaxUsed;   // entries of the widest batch window
 constexpr int kTypeNvfp4 = 40;                 // ggml's NVFP4: blobs end in the FP32 scales {s_gate, s_up, s_down, 0}
 
+// What a card's expert tier leaves free beside its slots: the kernel modules still to load, and beside the homes the
+// prompt path's workspaces.
+inline core::ExpertTier::Reserve expert_tier_reserve() {
+    core::ExpertTier::Reserve r;
+    r.copies = kModuleRoom;
+    r.homes = kPromptRoom + kModuleRoom;
+    r.beside_homes = 1ull << 30;
+    r.modules = kModuleRoom;
+    return r;
+}
+
 // One group's GPU plan for the grouped expert kernel, uploaded with a single copy: `G` experts at most over `N` entries.
 template <int G, int N>
 struct PlanOf {

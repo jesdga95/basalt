@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -132,6 +133,38 @@ class PdfText(unittest.TestCase):
             {"type": "input_file", "filename": "paper.pdf", "file_data": data_url}]}]})
         self.assertEqual(anthropic[0]["content"], chat[0]["content"])
         self.assertEqual(anthropic[0]["content"], responses[0]["content"])
+
+    def test_line_wrapped_base64_is_read(self):
+        """base64 in lines, as MIME encoders and `base64 FILE` write it, is the same document as on one line."""
+        one_line, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [anthropic_doc(PAPER)]}]})
+        lf = base64.encodebytes(PAPER).decode()                         # 76 columns, a newline after each line
+        self.assertGreater(lf.count("\n"), 3)
+        crlf = " " + lf.replace("\n", "\r\n") + "\t"
+        for data in (lf, crlf):
+            with self.subTest(data=data[:8] + ("CRLF" if "\r" in data else "LF")):
+                block = {"type": "document", "title": "paper.pdf",
+                         "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+                anthropic, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})
+                self.assertEqual(anthropic, one_line)
+                for file_data in ("data:application/pdf;base64," + data, data):   # a data: URL, and bare base64
+                    chat, _, _ = openai_to_messages({"messages": [{"role": "user", "content": [
+                        {"type": "file", "file": {"filename": "paper.pdf", "file_data": file_data}}]}]})
+                    responses = input_messages({"input": [{"role": "user", "content": [
+                        {"type": "input_file", "filename": "paper.pdf", "file_data": file_data}]}]})
+                    self.assertEqual(chat[0]["content"], one_line[0]["content"])
+                    self.assertEqual(responses[0]["content"], one_line[0]["content"])
+
+    def test_the_size_limit_counts_base64_not_its_line_breaks(self):
+        data = b"notes " * 40                                           # 240 bytes: 320 base64 characters, 5 lines
+        with mock.patch.object(documents, "MAX_DOCUMENT_BYTES", len(data)):
+            block = {"type": "document", "title": "n.txt", "source": {"type": "base64", "media_type": "text/plain",
+                                                                    "data": base64.encodebytes(data).decode()}}
+            messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})
+            self.assertIn("notes notes", messages[0]["content"])
+            block["source"]["data"] = base64.encodebytes(data + b"more notes").decode()
+            with self.assertRaises(ValueError) as e:
+                anthropic_to_messages({"messages": [{"role": "user", "content": [block]}]})
+            self.assertIn("limited to", str(e.exception))
 
     def test_context_and_untitled(self):
         messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
@@ -314,6 +347,38 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(XLSX, media, "q3.xlsx"), '<document name="q3.xlsx" sheets="1">\n[sheet Sales]\n'
                          'Region | Units\nSouth | 52 | TRUE | top\n</document>')
 
+    def test_excel_blank_cells_keep_their_columns(self):
+        # As Excel writes a sheet: every cell names its place and a blank cell is not stored. Kim has no Feb, Lee only Mar.
+        def sheet(rows: str) -> bytes:
+            return office({"xl/workbook.xml": f'<workbook {S} {R}><sheets><sheet name="Sales" r:id="rId1"/></sheets></workbook>',
+                           "xl/_rels/workbook.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" '
+                           'Target="worksheets/sheet1.xml"/></Relationships>',
+                           "xl/worksheets/sheet1.xml": f'<worksheet {S}><sheetData>{rows}</sheetData></worksheet>'})
+
+        def cell(ref: str, text) -> str:
+            return f'<c r="{ref}" t="inlineStr"><is><t>{text}</t></is></c>' if isinstance(text, str) else f'<c r="{ref}"><v>{text}</v></c>'
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        rows = ('<row r="1">' + "".join(cell(f"{c}1", t) for c, t in zip("ABCD", ("Name", "Jan", "Feb", "Mar"))) + '</row>'
+                '<row r="2">' + cell("A2", "Kim") + cell("B2", 120) + cell("D2", 95) + '</row>'
+                '<row r="3">' + cell("A3", "Lee") + cell("D3", 210) + '</row>'
+                '<row r="5">' + cell("C5", 80) + '<c r="D5" s="1"/></row>')
+        self.assertEqual(self.read(sheet(rows), media, "sales.xlsx"), '<document name="sales.xlsx" sheets="1">\n[sheet Sales]\n'
+                         'Name | Jan | Feb | Mar\nKim | 120 |  | 95\nLee |  |  | 210\n |  | 80\n</document>')
+        # columns past Z, and a cell that names no column of a sheet follows the one before it
+        far = '<row r="1">' + cell("A1", "a") + cell("AB1", "b") + '<c><v>1</v></c>' + cell("XFE1", "c") + cell("B1", "d") + '</row>'
+        self.assertIn("a" + " | " * 27 + "b | 1 | c | d\n", self.read(sheet(far), media))
+        # a fill or a border stores cells without text: they hold their place between values and add nothing after them
+        styled = '<row r="1">' + cell("A1", "a") + '<c r="B1" s="1"/><c s="1"/>' + cell("D1", "d") + '<c r="XFD1" s="1"/></row>'
+        styled += "".join(f'<row r="{k}"><c r="XFD{k}" s="1"/></row>' for k in range(2, 60))
+        with mock.patch.object(documents, "MAX_OFFICE_BYTES", 20000):
+            self.assertIn("[sheet Sales]\na |  |  | d\n</document>", self.read(sheet(styled), media))
+        # the blank cells count against the text cap: the last column of every row is a megabyte of separators
+        wide = "".join(f'<row r="{k}">' + cell(f"XFD{k}", 1) + '</row>' for k in range(1, 30))
+        with mock.patch.object(documents, "MAX_OFFICE_BYTES", 1 << 20):
+            with self.assertRaises(ValueError) as e:
+                self.read(sheet(wide), media)
+        self.assertIn("text of an Office file is larger", str(e.exception))
+
     def test_every_api_reads_them(self):
         data_url = "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64," + b64(DOCX)
         responses = input_messages({"input": [{"role": "user", "content": [
@@ -374,6 +439,40 @@ class OfficeFiles(unittest.TestCase):
             with self.assertRaises(ValueError) as e:
                 self.read(multi_slide, name="entries.pptx")
             self.assertIn("too many entries", str(e.exception))
+
+    def test_the_entry_cap_holds_before_the_central_directory_is_read(self):
+        # A central directory of 12000 records whose end record claims one: the cap is on what is in the
+        # directory, and no entry object is made for an archive that is over it.
+        records = b"".join(struct.pack("<I6H3I5H2I", 0x02014B50, 20, 20, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) + b"x"
+                           for _ in range(12000))
+        end = struct.pack("<I4H2IH", 0x06054B50, 0, 0, 1, 1, len(records), 0, 0)
+        bomb = b"PK\x03\x04" + records + end
+        self.assertEqual(len(zipfile.ZipFile(io.BytesIO(bomb)).infolist()), 12000)
+        with mock.patch.object(documents.zipfile, "ZipFile", side_effect=AssertionError("the directory was read")):
+            with self.assertRaises(ValueError) as e:
+                self.read(bomb, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "bomb.xlsx")
+        self.assertIn("too many entries", str(e.exception))
+
+    def test_repeated_shared_strings_cannot_outgrow_the_text_cap(self):
+        # One 1000-character shared string named by every cell: the file stays a few KB while its text is 100 KB,
+        # and the cap on the text holds for the whole workbook, not for each sheet of it.
+        def book(sheets: int, cells: int) -> bytes:
+            names = "".join(f'<sheet name="S{k}" r:id="rId1"/>' for k in range(sheets))
+            return office({
+                "xl/workbook.xml": f'<workbook {S} {R}><sheets>{names}</sheets></workbook>',
+                "xl/_rels/workbook.xml.rels": f'<Relationships {PR}><Relationship Id="rId1" '
+                'Target="worksheets/sheet1.xml"/></Relationships>',
+                "xl/sharedStrings.xml": f'<sst {S}><si><t>{"A" * 1000}</t></si></sst>',
+                "xl/worksheets/sheet1.xml": f'<worksheet {S}><sheetData><row>' + '<c t="s"><v>0</v></c>' * cells
+                + '</row></sheetData></worksheet>'})
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        with mock.patch.object(documents, "MAX_OFFICE_BYTES", 20000):
+            self.assertIn("A" * 1000, self.read(book(1, 15), media))
+            for sheets, cells in ((1, 100), (3, 15)):
+                with self.subTest(sheets=sheets, cells=cells):
+                    with self.assertRaises(ValueError) as e:
+                        self.read(book(sheets, cells), media)
+                    self.assertIn("text of an Office file is larger", str(e.exception))
 
 
 class Refusals(unittest.TestCase):

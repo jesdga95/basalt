@@ -13,6 +13,28 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+/// The device memory the pool keeps free for batch window graphs beyond the reserve (a few row counts' graphs and commits).
+inline constexpr uint64_t kGraphHeadroom = 4ull * (28ull << 20);
+/// What the KV pool keeps free beside the reserve: the headroom while batch slots run their windows on batch kernels (none
+/// for the solo session, nor for slots that take their windows in turn). The start's floor room and --gpu-plan's.
+inline constexpr uint64_t pool_graph_headroom(bool slots, bool batch_kernels) { return slots && batch_kernels ? kGraphHeadroom : 0; }
+
+/// The cells a batch slot needs for `positions`: the positions, a window of `seg` rows twice over and a margin, at most `max_cells`.
+inline int64_t cells_for_positions(int64_t positions, int64_t max_cells, int seg) {
+    return std::min<int64_t>(positions + 2 * seg + 64, max_cells);
+}
+
+/// The cells a position's step takes beyond it when a request grows: a slot's smaller step, or the solo session's.
+inline int64_t kv_grow_cells(int batch) { return batch > 0 ? 4096 : 16384; }
+
+/// The cells a conversation of `positions` holds in the KV floor (--kv-pool): a slot's need under --max-running (`batch` > 0),
+/// else the solo session's positions and its next step (at least the elastic base `elastic`), at most `max_cells`. The start's
+/// floor (Engine::hold_pool_floor) and the plan (--gpu-plan) size a conversation from this one count.
+inline int64_t floor_conv_cells(int batch, int64_t elastic, int64_t max_cells, int64_t positions, int seg) {
+    return batch > 0 ? cells_for_positions(positions, max_cells, seg)
+                     : std::min<int64_t>(std::max<int64_t>(positions + kv_grow_cells(batch), elastic), max_cells);
+}
+
 /// The expert cache as a shrink sees it (core::ExpertCache's own figures): `mapped` bytes backed now, `start_below(pos)` the
 /// largest start of a mapped segment below `pos` (-1: none), `slots_after(keep)` the slots a shrink to `keep` bytes leaves.
 struct CacheTail {

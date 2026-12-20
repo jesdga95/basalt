@@ -188,8 +188,8 @@ bool decode_planes(Model& m, std::string& err) {
     std::vector<std::function<bool(void*)>>& steps = m.drafter_steps;
     bool ok = true;
     auto conv = [&](Linear& l) {
-        if (!l.w || l.type != 8 || l.cols % 256 != 0 || l.rows <= 0) return;
-        const size_t n = (size_t) l.rows * (size_t) l.cols / 32 * 34;
+        const size_t n = l.w ? (size_t) q8_planes_bytes(l.type, l.rows, l.cols) : 0;
+        if (n == 0) return;
         void* p = nullptr;
         if (cudaMalloc(&p, n) != cudaSuccess) {
             ok = false;

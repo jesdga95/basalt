@@ -63,6 +63,7 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"ernie55", pretok_ernie55}; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0}; }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { ErnieModel::plan_memory(ask, out); }
     int max_slots() const override { return 1; }   // one slot: no slot flags
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
@@ -72,17 +73,17 @@ public:
         return true;
     }
 
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         // The drafter's GPU cache of hot experts (slots per stage): auto by the head card's free VRAM unless given
         // (-1), so a roomy card caches hot draft experts while a small one leaves every byte to the main model's
         // expert tier, and the draft stays off pageable host copies on the drafter's stream either way.
         if (!draft_experts_given_) o.draft_experts = -1;
-        if (o.kv.empty()) o.kv = "fp8";
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt ernie55")) return code;
+        if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
         ctxp::CacheFormat fmt = ctxp::CacheFormat::Fp8;
-        if (!ctxp::cache_format(o.kv, fmt)) {
-            basalt::log::error("basalt ernie55", "--kv %s: ERNIE-5.5 supports fp8 (default) or fp16", o.kv.c_str());
-            return 2;
-        }
+        (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
         core::ModelFile file;
         std::string err;
         const bool opened = !o.model.empty() && file.open(o.model, err);

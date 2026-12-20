@@ -61,6 +61,7 @@ public:
         f.fn_open = "<" + dsml + " invoke name=\"";
         f.fn_mid = "\">\n";
         f.fn_close = "</" + dsml + " invoke>";
+        f.fn_close_empty = "\n" + f.fn_close;   // the template's call with no parameter: ">\n\n</invoke>"
         f.param_open = "<" + dsml + " parameter name=\"";
         f.param_mid_text = "\" string=\"true\">";
         f.param_mid_value = "\" string=\"false\">";
@@ -80,6 +81,7 @@ public:
     // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { DsModel::plan_memory(ask, out); }
 
 
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions& o, int&) const override {
@@ -88,15 +90,14 @@ public:
         return true;
     }
 
+    model::KvFormats kv_formats() const override { return {{"fp8"}, {"fp16"}}; }
+
     // A context the pack refuses is refused with the flags, before anything loads; the memory check needs the card.
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         CacheFormat fmt = CacheFormat::Fp8;
-        if (o.kv.empty()) o.kv = "fp8";
-        if (!ctxp::cache_format(o.kv, fmt)) {
-            basalt::log::error("basalt deepseek41", "--kv %s: DeepSeek's caches are fp8 (the default: FP8 window rows, FP4 "
-                               "compressed rows and index keys) or fp16", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt deepseek41")) return code;
+        if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+        (void) ctxp::cache_format(o.kv, fmt);   // the list took the name
         if (o.ple_io != "direct" && o.ple_io != "ram") {
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
@@ -107,7 +108,7 @@ public:
         }
         core::ModelFile file;
         std::string err;
-        const bool opened = !o.model.empty() && file.open(o.model, err);
+        const bool opened = !o.model.empty() && file.open(o.model, err, true);
         const bool drafter = opened && file.find("dspark/gguf") != nullptr;
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file drafts in its place

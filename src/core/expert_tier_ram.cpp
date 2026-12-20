@@ -43,7 +43,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             if (!peers_[c]->open_slots(sizes, err)) return false;
             // scratch slots for the misses the card fetches over its own link, in what its homes leave above its reserve
             const uint64_t prefill_keep = c < peer_init_room_.size() ? peer_prefill_keep(peer_init_room_[c]) : 0;
-            const uint64_t keep = ((uint64_t) s_.peer_reserve_mib << 20) + prefill_keep, room = peers_[c]->room();
+            const uint64_t keep = ((uint64_t) std::max(s_.peer_reserve_for(c), 0) << 20) + prefill_keep, room = peers_[c]->room();
             const uint64_t slot = (max_blob + 255) / 256 * 256;
             const int n = room > keep ? (int) std::min<uint64_t>(core::policy::kPeerFetchSlots, (room - keep) / slot) : 0;
             std::string se;
@@ -60,7 +60,28 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             const size_t idx = (size_t) l * n_expert_ + e;
             switch (core::policy::place_of_rank(homes_, homes_.main > 0 ? 0 : (int) base_n(l), r)) {
                 case core::policy::Place::Main: {
-                    const int32_t slot = (int32_t) (base_lo_[(size_t) l] + n_main++);
+                    int32_t slot = -1;
+                    if (base_cap_.empty()) {
+                        slot = (int32_t) (base_lo_[(size_t) l] + n_main++);
+                    } else {
+                        const uint64_t need = blob_bytes_at(l, e);
+                        uint64_t best_cap = ~0ull;
+                        const int64_t lo = base_lo_[(size_t) l], hi = lo + base_n(l);
+                        for (int64_t s = lo; s < hi; ++s) {
+                            if (owner_[(size_t) s] >= 0) continue;
+                            const uint64_t cap = slot_cap(l, (int32_t) s);
+                            if (cap >= need && cap < best_cap) {
+                                best_cap = cap;
+                                slot = (int32_t) s;
+                            }
+                        }
+                        if (slot < 0) {
+                            err = s_.name + ": no main-card slot fits expert " + std::to_string(e) + " in layer " +
+                                  std::to_string(l);
+                            return false;
+                        }
+                        ++n_main;
+                    }
                     res_[idx] = slot;
                     owner_[(size_t) slot] = e;
                     device_home[idx] = slot;
@@ -120,11 +141,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         ram_total += core::ram_padded(span);
     }
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    const bool all_devices = !peers_.empty();
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
         const uint64_t span = ram_compact_[(size_t) l] ? ram_compact_span_[(size_t) l] : el.blob_bytes * (uint64_t) (cover_ + 1);
-        if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
+        if (!ram_allocations_[(size_t) l].allocate(span, true, huge, all_devices)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
         }
@@ -165,7 +187,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
 
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
-    if (homes_.main == 0) seed_copies(0, /*base_shares=*/true);
+    if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
+        err = s_.name + ": failed to seed the VRAM expert tier";
+        return false;
+    }
     promoted_ = 0;
     if (!plan_ext(err) || !open_route(err)) return false;   // after the RAM tier is pinned: its registration takes VRAM too
     open_fetch_scratch();
@@ -342,8 +367,9 @@ bool ExpertTier::land_ram(std::string& err) {
             return false;
         }
     }
-    // what the load left in the page cache goes
-    platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
+    // Drop the experts' file pages on small ranges or when memory is tight; keep them cached when plenty of RAM remains free.
+    if (!should_keep_page_cache(s_.range.size()))
+        platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l)
@@ -448,16 +474,17 @@ bool ExpertTier::any_per_expert() const {
     return false;
 }
 
-int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap) const {
+int64_t ExpertTier::fit_tiered_slots(uint64_t free_b, uint64_t room_reserve, uint64_t floor_b, int64_t cap,
+                                     bool allow_weighted) const {
     if (cap <= 0 || free_b <= room_reserve + floor_b) return 0;
     const uint64_t kVmmHeadroom = 4ull << 20;
     const uint64_t room = free_b - (room_reserve + floor_b);
     const uint64_t avail_b = room > kVmmHeadroom ? room - kVmmHeadroom : 0;
-    if (cap >= n_expert_ && tiered_base_bytes(n_expert_) <= avail_b) return n_expert_;
+    if (cap >= n_expert_ && tiered_base_bytes(n_expert_, allow_weighted) <= avail_b) return n_expert_;
     int64_t lo = 0, hi = std::min<int64_t>(cap, n_expert_ - 1);
     while (lo < hi) {
         const int64_t mid = lo + (hi - lo + 1) / 2;
-        if (tiered_base_bytes(mid) <= avail_b) lo = mid;
+        if (tiered_base_bytes(mid, allow_weighted) <= avail_b) lo = mid;
         else hi = mid - 1;
     }
     return lo;
@@ -535,8 +562,8 @@ int64_t ExpertTier::fit_tiered_ext_slots(uint64_t free_b, uint64_t room_reserve,
     return lo;
 }
 
-uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer) const {
-    const std::vector<int64_t> counts = base_counts_for(per_layer, /*allow_weighted=*/true);
+uint64_t ExpertTier::tiered_base_bytes(int64_t per_layer, bool allow_weighted) const {
+    const std::vector<int64_t> counts = base_counts_for(per_layer, allow_weighted);
     std::vector<SlotClass> cls;
     uint64_t total = 0;
     for (int l = 0; l < n_layers_; ++l) {
@@ -554,41 +581,26 @@ void ExpertTier::set_base(int64_t per_layer) {
 }
 
 // Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer.
-void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
-    const int64_t nb = base_slots();
+void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
+    if (!base_ready()) return;
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
-        const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
-        auto has_empty_for = [&](int e) {
-            const uint64_t need = blob_bytes_at(l, e);
-            for (int64_t s = lo; s < lo + live_n(l); ++s)
-                if (owner_[(size_t) s] < 0 && slot_cap(l, (int32_t) s) >= need) return true;
-            for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s)
-                if (owner_[(size_t) s] < 0 && slot_cap(l, (int32_t) s) >= need) return true;
-            return false;
-        };
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (sized && !has_empty_for(e)) continue;
-            ++tick_;
-            if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
-                if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-                    basalt::log::error(s_.area.c_str(), "tier seed copy sync: %s", cudaGetErrorString(ce));
-                land_all();
-                ++tick_;
-                if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
-                    if (sized) continue;
-                    return;
-                }
+            if (!bulk_place(l, e)) {
+                if (sized) continue;
+                break;
             }
             ++placed;
         }
     }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-        basalt::log::error(s_.area.c_str(), "tier seed sync: %s", cudaGetErrorString(ce));
-    land_all();
+}
+
+bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
+    seed_copies_enqueue(n_each, base_shares);
+    return finish_bulk();
 }
 
 }  // namespace basalt::core

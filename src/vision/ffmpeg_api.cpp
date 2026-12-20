@@ -78,6 +78,17 @@ std::string Ffmpeg::error_text(int code) const {
     return buf;
 }
 
+int Ffmpeg::open_video_input(ff::AVFormatContext** fmt, const std::string& path) const {
+    // Playlists, manifests and scripts can open the files or URLs named within them.
+    ff::AVDictionary* opts = nullptr;
+    int r = av_dict_set(&opts, "format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mpegts,mpeg,mpegvideo,ogg,flv,asf,"
+                                                 "mxf,dv,nut,rm,wtv,ivf,obu,h264,hevc,m4v,vc1,gif", 0);
+    if (r >= 0) r = av_dict_set(&opts, "protocol_whitelist", "file", 0);
+    if (r >= 0) r = avformat_open_input(fmt, path.c_str(), nullptr, &opts);
+    av_dict_free(&opts);
+    return r;
+}
+
 bool load_ffmpeg(const std::vector<ff::AbiRow>& rows, Ffmpeg& out, std::string& why) {
     std::string tried;
     std::string last_err;

@@ -1,9 +1,12 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
+#include "models/qwen35/sizing.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
+#include "basalt/core/vmm.hpp"
 
 namespace basalt::models::qwen35 {
-namespace {
 
 // --vram-reserve-mib on this model: given as it is, none when unset (program/flag_rules.hpp)
 program::VramReserve vram_reserve(const model::LoadRequest& req) {
@@ -63,7 +66,7 @@ bool on_card(const std::string& name, const dense::Options& o, int lo, int hi) {
 
 // The dense stack's options for a run of these flags (the drafter the pack carries, when drafting).
 dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions, int spec, bool draft, bool vision, const std::string& kv,
-                           int64_t kv_resident, bool prefer_mtp = false) {
+                           int64_t kv_resident, bool prefer_mtp) {
     const auto has = [&](const char* name) {
         for (const TensorInfo& t : gg.tensors())
             if (t.name == name) return true;
@@ -97,28 +100,42 @@ std::vector<uint64_t> layer_weights(const GgufFile& gg, int n_layers) {
     return layer;
 }
 
-// What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: what that device has
-// free now, less the reserve on the main card and a margin on every card.
+// What a split keeps free on card `card`: a margin on every card, and the reserve beside it on the main card.
+uint64_t split_keep(size_t card, int reserve_mib) { return ((card == 0 ? (uint64_t) std::max(reserve_mib, 0) : 0) + 512) << 20; }
+
+// What a split divides (dense::split_spec) from the pack's bytes per layer, with each card's room: its free memory
+// (`free`, per card), less the reserve on the main card and a margin on every card.
 model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const dense::Options& o, const dense::BlockDrafter& bd,
-                           const std::vector<int>& devices, int reserve_mib) {
+                           const std::vector<uint64_t>& free, int reserve_mib) {
     const std::vector<uint64_t> layer = layer_weights(gg, g.n_layers);
     uint64_t main_weights = 0;
     for (const TensorInfo& t : gg.tensors())
         if (!t.name.starts_with("blk.") && on_card(t.name, o, 0, 0)) main_weights += weight_bytes(t);
-    constexpr uint64_t kMargin = 512ull << 20;
-    const uint64_t reserve = ((uint64_t) std::max(reserve_mib, 0) << 20) + kMargin;
-    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) devices.size());
-    for (size_t i = 0; i < devices.size(); ++i) {
-        size_t free_b = 0, total = 0;
-        const core::OnDevice on(devices[i]);
-        basalt::core::gpu_mem_info(&free_b, &total);
-        const uint64_t keep = i == 0 ? reserve : kMargin;
-        s.room.push_back(free_b > keep ? free_b - keep : 0);
+    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) free.size());
+    for (size_t i = 0; i < free.size(); ++i) {
+        const uint64_t keep = split_keep(i, reserve_mib);
+        s.room.push_back(free[i] > keep ? free[i] - keep : 0);
     }
     return s;
 }
 
-}  // namespace
+// The rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags; and the
+// longest context it reaches, the trained one or as far as the scaling stretches it.
+bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& rope, int64_t max_context, int64_t& longest,
+              std::string& err) {
+    g.rope.scaling.freq_base = g.rope.theta;
+    g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
+    if (!model::resolve_rope_scaling(rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), max_context, "basalt qwen35",
+                                     g.rope.scaling, err)) {
+        err = "qwen35: " + err;
+        return false;
+    }
+    g.rope.theta = (float) g.rope.scaling.freq_base;
+    longest = g.rope.scaling.type == kernels::RopeScalingType::None ? g.context_length
+                                                                    : (int64_t) (g.rope.scaling.orig_ctx / g.rope.scaling.freq_scale());
+    return true;
+}
+
 
 Loaded::~Loaded() {
     model_.reset();
@@ -163,7 +180,7 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
         std::string err;
         // with the KV pool a slot costs nothing idle: slots past the first are made while the pool still holds one
         // conversation of the whole context (running slots are admitted by its pages)
-        if (i > 0 && !dense::room_for_session(*model_, reserve, *sessions.front())) {
+        if (i > 0 && !dense::room_for_session(*model_, reserve)) {
             basalt::log::info("basalt qwen35", "%d slots of %d: the next would leave the KV pool short of one conversation "
                               "of the whole context", i, req.sessions);
             break;
@@ -172,7 +189,7 @@ model::Result Loaded::attach(const model::LoadRequest& req, std::vector<std::uni
         if (!s) return {model::Status::Error, err};
         sessions.push_back(std::move(s));
     }
-    if (std::string err; !sessions.empty() && !dense::size_kv_pool(*model_, reserve, *sessions.front(), err))
+    if (std::string err; !sessions.empty() && !dense::size_kv_pool(*model_, reserve, err))
         return {model::Status::Error, err};
     return {};
 }
@@ -187,19 +204,8 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         err = "qwen35: verification windows past 16 rows require embedding width 5120";
         return false;
     }
-    // the rope scaling of the run (rope_flags.hpp): the model's own base and trained context, the pack's keys, the flags
-    g.rope.scaling.freq_base = g.rope.theta;
-    g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
-    if (!model::resolve_rope_scaling(req.rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), req.max_context, "basalt qwen35", g.rope.scaling,
-                                     err)) {
-        err = "qwen35: " + err;
-        return false;
-    }
-    g.rope.theta = (float) g.rope.scaling.freq_base;
-    // the longest context: the trained one, or as far as the scaling stretches it
-    const int64_t longest = g.rope.scaling.type == kernels::RopeScalingType::None
-                                ? g.context_length
-                                : (int64_t) (g.rope.scaling.orig_ctx / g.rope.scaling.freq_scale());
+    int64_t longest = 0;
+    if (!run_rope(gg, g, req.rope, req.max_context, longest, err)) return false;
     if (longest > 0 && req.max_context > longest) {
         err = "qwen35: --max-context " + std::to_string((long long) req.max_context) + " is beyond the model's " +
               std::to_string((long long) longest) +
@@ -393,13 +399,8 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           "RAM per slot", (long long) dense::resident_cells(o.max_context, o.kv_resident), (long long) o.max_context,
                           (double) host_b / 1073741824.0);
     const uint64_t reserve = (uint64_t) vram_reserve(req).mib << 20;
-    const uint64_t spare_b = reserve + (512ull << 20);
-    if (need_b + spare_b > free_b) {
-        err = basalt::core::refuse_settings("qwen35: " + std::to_string((long long) o.sessions) + " session(s) of " +
-                                            std::to_string((long long) o.max_context) + " cells need " +
-                                            std::to_string((unsigned long long) (need_b >> 20)) + " MiB, " +
-                                            std::to_string((unsigned long long) (free_b >> 20)) +
-                                            " MiB are free; lower --max-context or --max-running");
+    if (const auto why = session_refusal(o.sessions, o.max_context, need_b, reserve, free_b); !why.empty()) {
+        err = basalt::core::refuse_settings(why);
         return false;
     }
     model_ = dense::make_model(g, w, o, err);
@@ -458,10 +459,14 @@ bool Loaded::plan_cards(const GgufFile& gg, const dense::Geometry& g, const dens
 
 // ---- gpu-mode split (SplitHooks): the layers cut by the shares, each layer's cells and state on its card
 model::SplitSpec Loaded::split_spec(const model::GpuCards& c) const {
-    std::vector<int> devices;
-    devices.reserve(c.cards.size());
-    for (const model::GpuCards::Card& card : c.cards) devices.push_back(card.device);
-    return plan_pack(*gg_, *geo_, *opt_, *bd_, devices, vram_reserve(*req_).mib);
+    std::vector<uint64_t> free;
+    for (const model::GpuCards::Card& card : c.cards) {
+        size_t free_b = 0, total = 0;
+        const core::OnDevice on(card.device);
+        basalt::core::gpu_mem_info(&free_b, &total);
+        free.push_back(free_b);
+    }
+    return plan_pack(*gg_, *geo_, *opt_, *bd_, free, vram_reserve(*req_).mib);
 }
 
 bool Loaded::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {

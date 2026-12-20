@@ -134,10 +134,14 @@ __device__ __forceinline__ void combine8(const Inputs& o, int t, std::int64_t ro
     }
 }
 
-// normalize_pair over FP32 values and the FP32 gain (1 + w): the normalized BF16 words
-__device__ __forceinline__ Bf16x8Pack normalize8(const float (&v)[8], const float* gain, float inverse) {
+// the FP32 gain (1 + w) of eight consecutive features
+__device__ __forceinline__ void gain8(const float* gain, float (&w)[8]) {
     const float4 g0 = load_vec<float4>(gain), g1 = load_vec<float4>(gain + 4);
-    const float w[8]{g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+    w[0] = g0.x; w[1] = g0.y; w[2] = g0.z; w[3] = g0.w; w[4] = g1.x; w[5] = g1.y; w[6] = g1.z; w[7] = g1.w;
+}
+
+// normalize_pair over FP32 values and the FP32 gain (1 + w): the normalized BF16 words
+__device__ __forceinline__ Bf16x8Pack normalize8(const float (&v)[8], const float (&w)[8], float inverse) {
     Bf16x8Pack r;
 #pragma unroll
     for (int p = 0; p < 4; ++p)

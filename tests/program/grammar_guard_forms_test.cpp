@@ -300,5 +300,101 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         CHECK(scan_text(name, other) == (int) char_ids(other).size() - 1);
         set_tool_form(saved_tf);
     }
+    {   // Reply-opened thinking (<|channel>thought\n ... <channel|>): the prompt ends at <|turn>model\n without
+        // opening thinking, so the model itself emits <|channel> before the answer (Gemma 4).
+        const ReplyForm saved_rf = reply_form();
+        ReplyForm grf;
+        grf.think_open = "<|channel>";
+        grf.think_close = "<channel|>";
+        grf.reply_opens_think = true;
+        set_reply_form(grf);
+        // ids: 0 { 1 } 2 "a" 3 : 4 1 5 <|channel> 6 <channel|> 7 <turn|> 8 <|turn> 9 thought 10 "\n" 11 hello
+        const char* gv =
+            "{\"{\":0,\"}\":1,\"\\\"a\\\"\":2,\":\":3,\"1\":4,\"<|channel>\":5,\"<channel|>\":6,"
+            "\"<turn|>\":7,\"<|turn>\":8,\"thought\":9,\"\xC4\x8A\":10,\"hello\":11}";
+        const char* gt = "[1,1,1,1,1,3,3,3,3,1,1,1]";
+        PackVocab gpv;
+        CHECK(vocab_from_pack(gv, gt, 12, {7}, gpv, err));
+        set_reply_form(saved_rf);
+        CHECK(gpv.think_open == 5 && gpv.think_close == 6 && gpv.block_header == -1 && gpv.reply_opens_think);
+
+        const std::string schema =
+            R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}})";
+        const int64_t prompt[] = {8, 11, 10};   // <|turn>model\n (no <|channel> in prompt)
+
+        // 1) Thinking then JSON answer passes with 0 misses; propose_drafts waits until thinking or answer starts.
+        {
+            Guard g(gpv);
+            CHECK(g.begin(schema, prompt, 3, err) && g.on());
+            int32_t prop[8] = {};
+            CHECK(g.propose_drafts(8, prop) == 0);   // <|channel> or '{' are both valid
+            const int32_t seq[] = {5, 9, 10, 11, 6, 0, 2, 3, 4, 1, 7};
+            CHECK(g.scan(seq, 11, 0) == -1 && g.misses() == 0);
+        }
+        // 2) Miss on token 0: redraw bitmask allows both <|channel> and '{', and forbids free text / <channel|> / <turn|>.
+        {
+            Guard g(gpv);
+            CHECK(g.begin(schema, prompt, 3, err));
+            const int32_t bad[] = {11};
+            CHECK(g.scan(bad, 1, 0) == 0);
+            Draws d{{5}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 5);
+            CHECK(d.allows(5) && d.allows(0) && !d.allows(11) && !d.allows(6) && !d.allows(7));
+            // Now inside thinking: free text passes until <channel|>; after <channel|>, '{' is forced and <|channel> is refused.
+            const int32_t thought_and_reopen[] = {9, 10, 11, 6, 5};
+            CHECK(g.scan(thought_and_reopen, 5, 0) == 4);
+            Draws d2{{0}, {}, {}};
+            CHECK(g.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 0);
+            CHECK(d2.allows(0) && !d2.allows(5) && !d2.allows(11));
+            const int32_t rest[] = {2, 3, 4, 1, 7};
+            CHECK(g.scan(rest, 5, 0) == -1);
+        }
+        // 3) Direct JSON without thinking also passes, and once '{' is accepted <|channel> cannot open.
+        {
+            Guard g(gpv);
+            CHECK(g.begin(schema, prompt, 3, err));
+            const int32_t direct[] = {0, 2, 3, 4, 1, 7};
+            CHECK(g.scan(direct, 6, 0) == -1 && g.misses() == 0);
+            Guard g2(gpv);
+            CHECK(g2.begin(schema, prompt, 3, err));
+            const int32_t mid_think[] = {0, 5};
+            CHECK(g2.scan(mid_think, 2, 0) == 1);
+        }
+        // 4) "think": false or prompt ending in empty channel (<channel|>) forbids <|channel> on token 0.
+        {
+            const std::string no_think =
+                R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false},"think":false})";
+            Guard g(gpv);
+            CHECK(g.begin(no_think, prompt, 3, err));
+            const int32_t try_open[] = {5};
+            CHECK(g.scan(try_open, 1, 0) == 0);
+            Draws d{{0}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 0);
+            CHECK(d.allows(0) && !d.allows(5));
+
+            const int64_t empty_ch[] = {8, 5, 9, 10, 6};   // ends in <channel|>
+            Guard g2(gpv);
+            CHECK(g2.begin(schema, empty_ch, 5, err));
+            CHECK(g2.scan(try_open, 1, 0) == 0);
+        }
+        // 5) Earlier <channel|> in multi-turn history does NOT block opening thinking on the new turn.
+        {
+            const int64_t multi[] = {8, 5, 9, 10, 6, 11, 7, 8, 11, 10};
+            Guard g(gpv);
+            CHECK(g.begin(schema, multi, 10, err));
+            const int32_t seq[] = {5, 9, 10, 11, 6, 0, 2, 3, 4, 1, 7};
+            CHECK(g.scan(seq, 11, 0) == -1 && g.misses() == 0);
+        }
+        // 6) refine_drafts crossing <|channel>...<channel|> prunes illegal post-think tokens and forces '{'.
+        {
+            Guard g(gpv);
+            CHECK(g.begin(schema, prompt, 3, err));
+            int32_t drafts[8] = {5, 9, 6, 11, 0};   // <|channel>, thought, <channel|>, hello(illegal!), {
+            const auto r = g.refine_drafts(drafts, 5, 8, true, true);
+            CHECK(r.pruned && r.added && r.kept == 3 && drafts[0] == 5 && drafts[1] == 9 && drafts[2] == 6 && drafts[3] == 0);
+        }
+    }
 }
 }  // namespace grammar_guard_test

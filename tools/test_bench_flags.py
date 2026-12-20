@@ -79,6 +79,55 @@ class BenchFlags(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--kv") + 1], "int8")
         self.assertEqual(cmd.count("--max-context"), 1)
 
+    def test_config_supplies_the_model_and_engine_defaults(self):
+        path = self.fixtures / "bench settings.json"
+        path.write_text('// single model\n' + json.dumps({
+            "server": {"port": 9080}, "engine": {"gpu": [0], "max_context": 65536, "spec": 6},
+            "models": [{"model": "my pack.basalt", "kv": "int8", "alias": "demo", "temperature": 0.2}]}))
+        r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                            "--print-command", "--config", str(path)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("--model " + str(self.fixtures / "my pack.basalt"), r.stdout)
+        for pair in ("--max-context 65536", "--gpu 0", "--spec 6", "--kv int8"):
+            self.assertIn(pair, r.stdout)
+        for flag in ("--config", "--port", "--alias", "--temperature"):
+            self.assertNotIn(flag, r.stdout)
+
+    def test_command_line_overrides_config_regardless_of_order(self):
+        path = self.fixtures / "config.json"
+        path.write_text(json.dumps({"models": [{"model": "other.basalt", "gpu": "invalid", "kv": "int8",
+                                                "spec": 6, "max-context": 65536, "prompt-cache": 3}]}))
+        r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures), "--print-command",
+                            "--spec", "0", "--gpu", "0", "--config=" + str(path), "--kv", "fp16",
+                            "--set", "--prompt-cache 0", "--", "--max-context", "32768"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        cmd = r.stdout.split()
+        for flag, value in (("--spec", "0"), ("--gpu", "0"), ("--kv", "fp16"),
+                            ("--prompt-cache", "0"), ("--max-context", "32768")):
+            self.assertEqual(cmd.count(flag), 1)
+            self.assertEqual(cmd[cmd.index(flag) + 1], value)
+
+    def test_config_errors_stop_before_a_command_is_printed(self):
+        path = self.fixtures / "config.json"
+        for content, error in (("{", "not valid JSON"), ('{"models":[]}', "at least one"),
+                               ('{"models":[{"model":"a"},{"model":"b"}]}', "exactly one model"),
+                               ('{"models":[{"model":"a","typo":1}]}', "not an engine flag")):
+            with self.subTest(content=content):
+                path.write_text(content)
+                r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--config", str(path), "--print-command"],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(error, r.stderr)
+                self.assertFalse(r.stdout)
+
+    def test_config_owns_the_model(self):
+        for args in (["--model", "other"], ["--set", "--model other"], ["--", "--model", "other"]):
+            with self.subTest(args=args):
+                r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--config", "x", "--print-command", *args],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("--model", r.stderr)
+
     def test_a_flag_the_engine_keeps_every_value_of_is_passed_each_time(self):
         cmd = self.command("--exp", "a=1", "--exp", "b=2", "--kv", "int8", "--kv", "f16")
         self.assertEqual([cmd[i + 1] for i, w in enumerate(cmd) if w == "--exp"], ["a=1", "b=2"])
@@ -92,11 +141,13 @@ class BenchFlags(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], "-1")
 
     def test_seed_is_the_benchs_and_is_not_passed_to_the_engine(self):
-        cmd = self.command("--seed", "7")
-        self.assertNotIn("--seed", cmd)
-        for bad in ("0", "-3", "x"):
-            r = subprocess.run([str(BENCH), "--model", "m.basalt", "--seed", bad], capture_output=True, text=True)
+        for seed in ("1", str(2**64 - 1)):
+            self.assertNotIn("--seed", self.command("--seed", seed))
+        for bad in ("0", "-3", "x", "7x", str(2**64)):
+            r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--model", "m.basalt", "--fixtures", str(self.fixtures),
+                                "--print-command", "--seed", bad], capture_output=True, text=True)
             self.assertEqual(r.returncode, 2)
+            self.assertIn("--seed", r.stderr)
 
     def test_built_ins_are_minimal(self):
         cmd = self.command()
@@ -104,6 +155,15 @@ class BenchFlags(unittest.TestCase):
         self.assertNotIn("--kv", cmd)
         self.assertNotIn("--resident-experts", cmd)
         self.assertNotIn("--grammar", cmd)
+
+    def test_empty_workload_selectors_are_rejected(self):
+        for flag, valid in (("-p", "16k"), ("-t", "prose")):
+            for args in ((flag, ","), (flag, valid, flag, "")):
+                with self.subTest(args=args):
+                    r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                                        "--print-command", *args, "--", "test"], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn(f"{flag} needs at least one", r.stderr)
 
     def test_grammar_fixture_enables_grammar_and_stays_opt_in(self):
         self.assertNotIn("--grammar", self.command("-t", "conv,struct,prose"))
@@ -136,7 +196,7 @@ class BenchFlags(unittest.TestCase):
                       ["--quality", "ref.safetensors"], ["--kld"], ["--smoke"], ["--quality-top", "64"],
                       ["--quality-role", "all"], ["--quality-max-context", "4096"], ["--quality-boot", "100"],
                       ["--kld-base", "base.kld"], ["--kld-t", "5"], ["--seed", "7"],
-                      ["--set", "--kv int8"], ["-o", "json"], ["--engine", "x"], ["--", "--spec", "3"]):
+                      ["--set", "--kv int8"], ["-o", "json"], ["--engine", "x"], ["--config", "x"], ["--", "--spec", "3"]):
             with self.subTest(extra=extra):
                 r = subprocess.run([str(BENCH), "--model", "m.basalt", "--community", *extra],
                                    capture_output=True, text=True)
@@ -185,6 +245,23 @@ class BenchFlags(unittest.TestCase):
         self.assertIn("--kld-base FILE", r.stdout)
         self.assertIn("--kld-t T", r.stdout)
         self.assertNotIn("--quality-t ", r.stdout)
+
+    def test_integer_options_reject_trailing_text_and_overflow(self):
+        # no --model: the arguments are parsed and printed without choosing a GPU, so this runs on a box with none
+        def run(*extra: str):
+            return subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                                   "--print-command", "--kld-base", "base.kld", *extra, "--", "test"],
+                                  capture_output=True, text=True)
+
+        r = run("-r", "2", "--quality", "ref.safetensors", "--quality-boot", "0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for flag, value in (("-r", "2x"), ("-r", str(2**31)), ("--quality-top", "12x"),
+                            ("--quality-max-context", "16k"), ("--quality-boot", "abc"),
+                            ("--kld-t", "3x"), ("--kld", str(2**32 + 1))):
+            with self.subTest(flag=flag, value=value):
+                r = run(flag, value)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(f"{flag} needs an integer", r.stderr)
 
     def test_quality_and_kld_flag_validation(self):
         # --quality requires a reference file path and defaults --max-context to 5120

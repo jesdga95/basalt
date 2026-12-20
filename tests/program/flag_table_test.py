@@ -14,6 +14,9 @@ from pathlib import Path
 
 # (model, words, exit code or None, a line of stdout or part of stderr that must be there)
 CASES = [
+    ("-", [], None, "peer_reserve_given=false"),
+    ("-", ["--peer-reserve-mib", "600"], None, "peer_reserve_given=true"),
+    ("-", ["--peer-reserve-mib", "450,600"], None, "peer_reserve_given=true"),
     ("-", ["--max-new", "12"], None, "max_new=12"),                                   # an integer: the whole word
     ("-", ["--max-new", "12x"], 2, "--max-new needs an integer within range"),
     ("-", ["--max-new", "abc"], 2, "--max-new needs an integer within range"),
@@ -45,7 +48,7 @@ CASES = [
     ("-", ["--kv-pool", "off"], 2, "--kv-pool: on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)"),
     ("-", ["--gap-warnings=5"], None, "diag.gap_warnings_bar_ms=5"),                  # --flag=VALUE where the flag reads it
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
-    ("-", ["-h"], 0, "basalt generate --model FILE.basalt"),
+    ("-", ["-h"], 0, "basalt --model FILE.basalt"),
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),

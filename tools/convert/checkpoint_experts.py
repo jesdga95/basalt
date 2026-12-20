@@ -1,4 +1,4 @@
-"""A checkpoint's routed experts: NVFP4 rows, the expert jobs and the expert readers."""
+"""A checkpoint's routed experts: NVFP4, MXFP4 and MXFP8 rows, the expert jobs and the expert readers."""
 from __future__ import annotations
 
 import re
@@ -8,6 +8,7 @@ import numpy as np
 import model_sections as S
 from checkpoint_file import (CSF_EXC, CSF_FIXED, FP8_BLOCK, NVFP4, Checkpoint, bounded_imap,
                              fp8_block_dequant)
+from fp8_fp4_codecs import _E4M3_CHUNK, _FP8_ROW_CHUNK, _e4m3_f32_into, _e4m3_f64_into
 
 
 # ------------------------------------------------------------------ routed experts
@@ -46,6 +47,42 @@ def nvfp4_quantize(w: np.ndarray, col_weight: np.ndarray | None = None,
     return codes, sc, s2
 
 
+def mxfp4_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
+    """A checkpoint's MXFP4 rows -> ggml MXFP4 (type 39), codes and scales unchanged. `codes` [rows, cols/2]: value 2i
+    in the low nibble of byte i, 2i + 1 in the high one; `scales` [rows, cols/32] E8M0. A ggml block of 32 values is
+    the scale byte, then 16 bytes whose low nibble is value j and high nibble value j + 16."""
+    rows, half = codes.shape
+    cols = half * 2
+    if cols % 32 or scales.shape != (rows, cols // 32):
+        raise S.ConvertError(f"MXFP4 rows: codes {codes.shape} and scales {scales.shape} do not match")
+    nb = cols // 32
+    m = np.uint64(0x0F0F0F0F0F0F0F0F)
+    c64 = np.ascontiguousarray(codes, dtype=np.uint8).view(np.uint64).reshape(rows, nb, 2)
+    lo, hi = c64[..., 0], c64[..., 1]
+    ev = (lo & m) | ((hi & m) << np.uint64(4))                     # values 0, 2, .. 30: bytes 0..7 of the block
+    od = ((lo >> np.uint64(4)) & m) | (hi & (m << np.uint64(4)))   # values 1, 3, .. 31
+    out = np.empty((rows, nb, 17), np.uint8)
+    out[..., 0] = scales
+    q = out[..., 1:].reshape(rows, nb, 8, 2)
+    q[..., 0] = ev.view(np.uint8).reshape(rows, nb, 8)
+    q[..., 1] = od.view(np.uint8).reshape(rows, nb, 8)
+    return out.reshape(-1)
+
+
+def mxfp4_experts_job(batch) -> bytes | str:
+    """A batch of experts as ggml MXFP4 blobs, each its roles' rows back to back: `batch` [(label, [(weight path,
+    offset, scale path, offset, rows, cols) per role])]. A message instead when a scale is NaN (0xFF)."""
+    out = []
+    for label, spec in batch:
+        for wp, woff, sp, soff, rows, cols in spec:
+            codes = np.fromfile(wp, np.uint8, rows * cols // 2, offset=woff).reshape(rows, cols // 2)
+            scales = np.fromfile(sp, np.uint8, rows * cols // 32, offset=soff).reshape(rows, cols // 32)
+            if (scales == 255).any():
+                return f"{label}: an E8M0 scale is NaN (0xFF)"
+            out.append(mxfp4_rows(codes, scales).tobytes())
+    return b"".join(out)
+
+
 def mxfp8_rows(codes: np.ndarray, scales: np.ndarray) -> np.ndarray:
     """MXFP8 rows -> Basalt's blocks (type 46). `codes` [rows, cols] E4M3; `scales` [rows, cols/32] UE8M0. A block of
     128 values is the 4 scale bytes of its 32-value sub-blocks, then the 128 code bytes."""
@@ -57,16 +94,74 @@ def mxfp8_matrix(x: np.ndarray) -> bytes:
     """[rows][K] values (K a multiple of 128) as MXFP8 (type 46): per 32 values the UE8M0 scale, the smallest power of
     two that brings the largest magnitude within E4M3's 448, then the codes to nearest (ties to even). E4M3's error is
     relative, so another power of two rounds a block no better short of its subnormal codes."""
-    import checkpoint_qwen35 as Q35      # it imports this module
     rows, K = x.shape
-    b = x.reshape(rows, K // 32, 32).astype(np.float64)
-    amax = np.abs(b).max(axis=2)
-    e = np.frexp(amax / 448.0)[1].astype(np.int64)   # within one of the answer: settled by exact comparisons
-    e = np.where(amax <= np.ldexp(448.0, e - 1), e - 1, e)
-    e = np.where(amax > np.ldexp(448.0, e), e + 1, e)
-    e = np.clip(np.where(amax > 0, e, -127), -127, 127)
-    codes = Q35.e4m3_round(np.ldexp(b, -e[:, :, None])).reshape(rows, K)
-    return mxfp8_rows(codes, (e + 127).astype(np.uint8)).tobytes()
+    nb = K // 128
+    if rows == 0 or K == 0:
+        return b""
+    out = np.empty((rows, nb, 132), dtype=np.uint8)
+    chunk_rows = max(1, min(rows, _FP8_ROW_CHUNK // K))
+    e4m3_step = min(_E4M3_CHUNK, chunk_rows * K)
+    if x.dtype == np.float32:
+        mag_buf = np.empty(e4m3_step, dtype=np.uint32)
+        tmp_buf = np.empty(e4m3_step, dtype=np.uint32)
+        lsb_buf = np.empty(e4m3_step, dtype=np.uint32)
+        sub_buf = np.empty(e4m3_step, dtype=np.bool_)
+        work_buf = np.empty((chunk_rows, K // 32, 32), dtype=np.float32)
+        codes_buf = np.empty(chunk_rows * K, dtype=np.uint8)
+        for r0 in range(0, rows, chunk_rows):
+            r1 = min(r0 + chunk_rows, rows)
+            nr = r1 - r0
+            xc = np.ascontiguousarray(x[r0:r1], dtype=np.float32)
+            b = xc.reshape(nr, K // 32, 32)
+            work = work_buf[:nr]
+            np.abs(b, out=work)
+            amax = work.max(axis=2)
+            au = amax.view(np.uint32)
+            exp = (au >> np.uint32(23)).astype(np.int32)
+            if (exp == 255).any():
+                raise S.ConvertError("mxfp8_matrix: non-finite input value")
+            mant = au & np.uint32(0x7FFFFF)
+            # Smallest e with amax <= 448 * 2^e = 1.75 * 2^(e + 8): 0.75 in 23-bit mantissa is 0x600000.
+            e = np.where(exp > 0, exp - 135 + (mant > np.uint32(0x600000)), -127)
+            e = np.clip(e, -127, 127)
+            if (e == 127).any():
+                np.ldexp(b, -e[:, :, None], out=work)
+            else:
+                inv = ((127 - e).astype(np.uint32) << np.uint32(23)).view(np.float32)
+                np.multiply(b, inv[:, :, None], out=work)
+            codes = codes_buf[:nr * K]
+            _e4m3_f32_into(work.reshape(-1), codes, mag_buf, tmp_buf, lsb_buf, sub_buf, keep_neg_zero=False)
+            out[r0:r1, :, :4] = (e + 127).astype(np.uint8).reshape(nr, nb, 4)
+            out[r0:r1, :, 4:] = codes.reshape(nr, nb, 128)
+        return out.tobytes()
+    mag_buf = np.empty(e4m3_step, dtype=np.uint64)
+    tmp_buf = np.empty(e4m3_step, dtype=np.uint64)
+    lsb_buf = np.empty(e4m3_step, dtype=np.uint64)
+    sub_buf = np.empty(e4m3_step, dtype=np.bool_)
+    work_buf = np.empty((chunk_rows, K // 32, 32), dtype=np.float64)
+    codes_buf = np.empty(chunk_rows * K, dtype=np.uint8)
+    for r0 in range(0, rows, chunk_rows):
+        r1 = min(r0 + chunk_rows, rows)
+        nr = r1 - r0
+        xc = np.ascontiguousarray(x[r0:r1], dtype=np.float64)
+        b = xc.reshape(nr, K // 32, 32)
+        work = work_buf[:nr]
+        np.abs(b, out=work)
+        amax = work.max(axis=2)
+        au = amax.view(np.uint64)
+        exp = (au >> np.uint64(52)).astype(np.int64)
+        if (exp == 2047).any():
+            raise S.ConvertError("mxfp8_matrix: non-finite input value")
+        mant = au & np.uint64(0xFFFFFFFFFFFFF)
+        e = np.where(exp > 0, exp - 1031 + (mant > np.uint64(0xC000000000000)), -127)
+        e = np.clip(e, -127, 127)
+        inv = ((1023 - e).astype(np.uint64) << np.uint64(52)).view(np.float64)
+        np.multiply(b, inv[:, :, None], out=work)
+        codes = codes_buf[:nr * K]
+        _e4m3_f64_into(work.reshape(-1), codes, mag_buf, tmp_buf, lsb_buf, sub_buf, keep_neg_zero=False)
+        out[r0:r1, :, :4] = (e + 127).astype(np.uint8).reshape(nr, nb, 4)
+        out[r0:r1, :, 4:] = codes.reshape(nr, nb, 128)
+    return out.tobytes()
 
 
 def csf_decode(fixed: np.ndarray, exceptions: np.ndarray) -> np.ndarray:

@@ -279,7 +279,7 @@ class SsdShare(unittest.TestCase):
         self.assertIn("pcie=20.0%  ssd=4.0%", out.getvalue())
 
     def test_spill_in_metrics(self):
-        from serve.service import spill_of
+        from serve.service_core import spill_of
         info = {"expert_slots": 9, "spill_experts": 320, "spill_total": 15360, "spill_bytes": 2751463424}
         self.assertEqual(spill_of(info), {"experts": 320, "total": 15360, "bytes": 2751463424})
         self.assertEqual(info, {"expert_slots": 9})                 # the raw words leave the engine block

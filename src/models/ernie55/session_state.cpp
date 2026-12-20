@@ -169,27 +169,39 @@ model::Result ErnieSession::restore_cells(const std::vector<core::ConversationKv
     return {};
 }
 
-// --kv-pool full|N: each card holds the pages of its DSA caches' first kv_base() positions (the floor) before they are mapped,
-// so growth above them takes new pages and a trim never gives the floor back to the driver
+// --kv-pool full|N: each card holds the floor's pages of its DSA caches (kv_floor_shape) before any session maps them, so
+// growth inside the floor takes them and a trim never gives them back to the driver. The floor is the model's, held once
+// per card by its first session, out of what the card has beyond the expert tier's least placement (opened next), so the
+// count a refusal names leaves the tier room to open.
 bool ErnieSession::hold_kv_floor(std::string& err) {
     if (m_.flags().kv_floor == 0) return true;
-    const int64_t floor = std::min<int64_t>(m_.context(), m_.flags().kv_floor == core::kKvFloorFull ? m_.context() : m_.flags().kv_floor);
-    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-    const auto up = [&](uint64_t b) { return gran ? (b + gran - 1) / gran * gran : b; };
     for (int c = 0; c < nc_; ++c) {
-        const auto bytes_at = [&](int64_t p) {
-            uint64_t n = 0;
-            for (int l = 0; l < g_.n_layers; ++l)
-                if (g_.is_dsa(l) && m_.card_of(l) == c) n += up((uint64_t) p * dsa_row_bytes()) + up((uint64_t) p * idx_row_bytes());
-            return n;
-        };
         ToCard here{*this, c};
-        if (bytes_at(floor) == 0) continue;
-        if (!core::hold_kv_floor(m_.kv_hold(c), m_.flags().kv_floor, {1, m_.context(), bytes_at}, UINT64_MAX,
-                                 nc_ > 1 ? "CUDA" + std::to_string(m_.card_device(c)) : std::string(), err))
-            return false;
+        if (m_.kv_hold(c).reservoir.floor_pages() > 0) continue;
+        if (!core::hold_kv_floor(m_.kv_hold(c), m_.flags().kv_floor, kv_floor_shape(m_, c), UINT64_MAX, err)) return false;
     }
     return true;
+}
+
+core::KvFloorShape ErnieSession::kv_floor_shape(ErnieModel& m, int card) {
+    const Geometry& g = m.pack().geo;
+    ErnieSession probe(m);
+    probe.stride_ = m.expert_stride();
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    const uint64_t dsa_row = probe.dsa_row_bytes(), idx_row = probe.idx_row_bytes();
+    int dsa = 0;   // the card's MLA-DSA layers: a latent cache and an indexer cache each, over the whole context
+    for (int l = 0; l < g.n_layers; ++l) dsa += g.is_dsa(l) && m.card_of(l) == card;
+    const int64_t ctx = m.context();
+    core::KvFloorShape s;
+    s.label = m.cards() > 1 ? "CUDA" + std::to_string(m.card_device(card)) : std::string();
+    s.plan.slots = m.sessions();
+    s.plan.context = ctx;
+    s.plan.conv = [=](int64_t p) {
+        const uint64_t q = (uint64_t) std::min(p, ctx);
+        return (uint64_t) dsa * (core::kv_pages(q * dsa_row, gran) + core::kv_pages(q * idx_row, gran));
+    };
+    s.after = core::ExpertTier::least_free(m.tier_spec(card), probe.tier_reserve());
+    return s;
 }
 
 size_t ErnieSession::free_on_device(int device) {

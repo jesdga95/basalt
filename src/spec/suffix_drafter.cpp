@@ -2,6 +2,7 @@
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 
 namespace basalt::spec {
@@ -31,6 +32,7 @@ void SuffixDrafter::reset() {
     dirty_.clear();
     used_[0] = used_[1] = 0;
     last_match_ = 0;
+    cursor_next_ = 0;
 }
 
 void SuffixDrafter::grow() {
@@ -57,6 +59,8 @@ bool SuffixDrafter::is_prefix_of(const int32_t* tokens, size_t n) const {
 void SuffixDrafter::sync_prefix(const int32_t* tokens, size_t n, bool extend) {
     if (!extend) reset();
     last_match_ = 0;
+    // A synchronized history is a fresh index: the cursor names a position in the history it was found in.
+    cursor_next_ = 0;
     const size_t h = hist_.size();
     if (n > h) append(tokens + h, n - h);
 }
@@ -74,6 +78,10 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
         (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
         *this = *prepared;
         last_match_ = 0;
+        // The copy brings prepared's cursor along, and this drafter's own names the history it is leaving: admission
+        // hands out a fresh index with no cursor, and the caller's next propose() searches one out - an append only
+        // advances a cursor a search established, it never establishes one.
+        cursor_next_ = 0;
         return true;
     }
     sync_prefix(tokens, n, extend);
@@ -109,6 +117,13 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(std::vector<Slot>& table, uint64_t
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     for (size_t i = 0; i < n; ++i) {
+        // The appended token is the source's next token while the generation follows it; one token off and the
+        // cursor no longer names a source, so it goes. Compared before push_back: at a lag of one the cursor sits
+        // on the token just pushed, not on the source position it left.
+        if (cursor_next_ != 0) {
+            if (cursor_next_ < hist_.size() && hist_[cursor_next_] == tokens[i]) ++cursor_next_;
+            else cursor_next_ = 0;
+        }
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
         if (end < 2) continue;
@@ -130,6 +145,23 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     const size_t n = hist_.size();
     if (n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
+    // Read on from the position the last proposal used while the history still reproduces it: no search, and no
+    // chance of answering with another occurrence of the same suffix. The source has to still clear min_match_,
+    // the same bar the search has: below it the cursor is dropped and the search below decides. propose() does not
+    // move the cursor here - serve calls it twice in a round (a launch-skip check, then the draft itself) with no
+    // append() between, and a cursor that moved would hand the second call a proposal shifted by the first one's length.
+    if (cursor_next_ != 0 && cursor_next_ <= cur) {
+        int len = 0;
+        while (len < max_match_ && cursor_next_ > (size_t) len &&
+               hist_[cursor_next_ - 1 - (size_t) len] == hist_[cur - (size_t) len]) ++len;
+        if (len >= min_match_) {
+            last_match_ = len;
+            int k = 0;
+            for (size_t q = cursor_next_; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
+            return k;
+        }
+        cursor_next_ = 0;
+    }
     // The trigram slot holds only the newest repeats of a common trigram; the long slot keeps the repeats of the last
     // LONG_ORDER tokens, so an older source of a quoted stretch survives there. Longest match wins, the long slot's first.
     const Slot* slots[2] = {n >= (size_t) LONG_ORDER ? find_slot(long_, long_key_at(cur), false) : nullptr,
@@ -146,8 +178,14 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
             if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
         }
     }
-    if (best_len < min_match_) return 0;
+    if (best_len < min_match_) {
+        cursor_next_ = 0;
+        return 0;
+    }
     last_match_ = best_len;
+    // The next round reads on from where this proposal starts: append() hands back hist_[best_end + 1] first, so
+    // the cursor advances one token per accepted one while the history reproduces the source.
+    cursor_next_ = best_end + 1;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
@@ -171,6 +209,30 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     const auto at = [&](size_t idx) -> int32_t {
         return idx < base_n ? hist_[idx] : extra[idx - base_n];
     };
+    // A live cursor predicts the continuation of the source it locked onto. Run the same advance append() does -
+    // the source may run on into the hypothetical tokens themselves, exactly as it may into the accepted ones -
+    // and report the match the next propose() re-verifies backwards at its tail, so a launch-skip check and the
+    // draft it stands for cannot report different matches. The bar is the search's own: below min_match_ the
+    // cursor is dropped and the search decides, exactly as it does after a real append.
+    if (cursor_next_ != 0) {
+        size_t pos = cursor_next_;
+        bool live = true;
+        for (size_t i = 0; i < extra_n; ++i) {
+            if (pos < base_n + i && at(pos) == extra[i]) ++pos;
+            else { live = false; break; }
+        }
+        if (live && pos <= cur) {
+            int len = 0;
+            while (len < max_match_ && pos > (size_t) len &&
+                   at(pos - 1 - (size_t) len) == at(cur - (size_t) len)) ++len;
+            if (len >= min_match_) {
+                if (match_out) *match_out = len;
+                int k = 0;
+                for (size_t q = pos; q <= cur && k < max_k; ++q) out[k++] = at(q);
+                return k;
+            }
+        }
+    }
     const uint64_t tri_key = [&] {
         const uint64_t a = (uint32_t) at(cur - 2), b = (uint32_t) at(cur - 1), c = (uint32_t) at(cur);
         return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
@@ -206,6 +268,68 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
     return k;
+}
+
+// Look for a repeated layout in committed output. At least half the positions must be identical in
+// three successive blocks. Others can repeat over a longer cycle or advance in equal
+// integer steps. Stop at the first unknown piece, including a tokenizer boundary.
+int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
+                                  const std::function<std::string_view(int32_t)>& bytes,
+                                  const std::function<int32_t(std::string_view)>& piece) const {
+    constexpr int max_stride = 256;   // bound the search independently of context length
+    constexpr int max_cycle = 4;
+    const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
+    if (n < 3 * LONG_ORDER || cap < LONG_ORDER) return 0;
+    const int32_t* end = hist_.data() + hist_.size();
+    if (bytes(end[-1]).empty()) return 0;
+    auto number = [&](int32_t token, uint32_t& value) {
+        const std::string_view s = bytes(token);
+        if (s.empty() || (s.size() > 1 && s.front() == '0')) return false;
+        const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
+        return r.ec == std::errc{} && r.ptr == s.data() + s.size();
+    };
+    for (int stride = 2; stride <= std::min(n / 3, max_stride); ++stride) {
+        int changes = 0;
+        for (int i = 1; i <= stride; ++i) {
+            if (end[-i] == end[-i - stride] && end[-i] == end[-i - 2 * stride]) continue;
+            if (++changes > stride / 2) break;
+        }
+        if (changes > stride / 2) continue;
+        // A new field can shift the entire layout by a token. A run of mismatches at
+        // the tail invalidates that stride even while the older blocks still agree.
+        if (end[-1] != end[-1 - stride] && end[-2] != end[-2 - stride]) continue;
+        int k = 0;
+        for (; k < cap; ++k) {
+            const int32_t* col = end - stride + k % stride;
+            int32_t id = -1;
+            // Require two full repetitions of a cycle (three observations for a constant).
+            for (int cycle = 1; cycle <= max_cycle; ++cycle) {
+                const int count = std::max(3, 2 * cycle);
+                if (count * stride > n) break;
+                int j = cycle;
+                while (j < count && col[-j * stride] == col[(cycle - j) * stride]) ++j;
+                if (j == count) {
+                    id = col[(k / stride % cycle + 1 - cycle) * stride];
+                    break;
+                }
+            }
+            if (id < 0) {
+                uint32_t a, b, c;
+                if (!number(col[0], a) || !number(col[-stride], b) || !number(col[-2 * stride], c)) break;
+                const int64_t step = (int64_t) a - b;
+                if (step != (int64_t) b - c) break;
+                const int64_t next = a + step * (1 + k / stride);
+                if (next < 0 || next > UINT32_MAX) break;
+                char digits[10];
+                const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
+                id = piece({digits, (size_t) (r.ptr - digits)});
+            }
+            if (id < 0 || bytes(id).empty()) break;
+            out[k] = id;
+        }
+        if (k >= LONG_ORDER) return k;
+    }
+    return 0;
 }
 
 }  // namespace basalt::spec
