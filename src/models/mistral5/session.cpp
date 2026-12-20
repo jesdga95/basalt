@@ -91,7 +91,7 @@ std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
 // DeltaProduct states and records, its window's logits and final states, its picks, its drafter's own rows.
 struct Own {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
-    float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
+    float *logits = nullptr, *h_last = nullptr;
     int32_t* pick = nullptr;
 };
 
@@ -104,7 +104,7 @@ void lay_own(Own& o, const Geometry& g, A&& a) {
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
     o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
     o.logits = f((int64_t) kRows * g.n_vocab);
-    o.tap = f(kRows * E), o.h_last = f(E);
+    o.h_last = f((kRows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 32);
 }
 
@@ -352,7 +352,7 @@ bool Session::init(std::string& err) {
     }
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
-    logits_ = o.logits, lp_ = m_.batch().lp, tap_ = o.tap, h_last_ = o.h_last, pick_ = o.pick;
+    logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
@@ -424,16 +424,10 @@ bool Session::settle(int64_t pos, std::string& err) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
         if (from < to) {
-            std::vector<int32_t> next;
-            for (int64_t i = from; i < to; ++i) next.push_back(win_tok_[(size_t) (i + 1 - win_pos_)]);
-            const float* h = tap_ + (size_t) (from - win_pos_) * g_.n_embd;
-            if (from == win_pos_ - 1) {   // the row before the window first: its state is h_last_
-                cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (!mtp_history(w_, from, 1, next.data(), ds_.w.hn, err)) return false;
-                if (to - from > 1 && !mtp_history(w_, from + 1, (int) (to - from - 1), next.data() + 1, tap_, err)) return false;
-            } else if (!mtp_history(w_, from, (int) (to - from), next.data(), h, err)) {
-                return false;
-            }
+            // State i predicts token i+1. The previous state sits immediately before the window's taps.
+            const size_t first = (size_t) (from + 1 - win_pos_);
+            const float* h = h_last_ + first * g_.n_embd;
+            if (!mtp_history(w_, from, (int) (to - from), win_tok_.data() + first, h, err)) return false;
         }
         cudaMemcpyAsync(h_last_, tap_ + (size_t) (n - 1) * g_.n_embd, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
         mtp_next_ = to;
