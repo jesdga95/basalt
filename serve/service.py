@@ -302,7 +302,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                                   and parser.state in ("between", "content"))
                                                  or (self.dialect.closes_message_for_call
                                                      and ((parser.state == "content" and not parser.buf)
-                                                          or self.dialect.header_ready(parser))))):
+                                                          or parser.state == "header")))):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
                                         break
@@ -330,7 +330,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     answered = True
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=len(hold.text)):
+                                    # When a tool call finishes leaving buffered text (e.g., the next call's opener),
+                                    # keep those trailing chars in pending for the next channel instead of gluing them
+                                    # onto the completed call.
+                                    held = len(hold.text) + (
+                                        len(parser.buf) if state0 == "call" and parser.state == "content"
+                                        and any(ev.kind == "tool_call" for ev in evs) else 0)
+                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=held):
                                         yield "logprobs", item
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
@@ -536,7 +542,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             ended_thinking=ended_thinking, wrap=wrap, resumed=resumed, quoted=quoted, force=force,
                             room_left=room_left, parser=parser, tail=tail, n=n, thought=thought, thinking_n=thinking_n,
                             looped=looped, asked=asked, reopened=reopened, loop_reason=loop_reason, run_n=watch.run_n,
-                            marker=marker, seg_text=self.tok.decode(seg) if opens and seg else "")
+                            marker=marker)
                         if stop == "stop":
                             finish = "stop"
                             break
@@ -605,9 +611,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
+        in_call = not parser_done and parser.state == "call"
         if parser_done:
             last_evs = deferred_evs
-        elif finish == "length" and isinstance(parser, OutputParser):
+        elif finish == "length" and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
             last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
         else:
             last_evs = cut(parser.finish())
@@ -617,7 +624,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         if lp_channels is not None:
             if stops is not None and stops.hit is not None:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
-            for item in lp_channels.finish(last_evs):
+            for item in lp_channels.finish(last_evs, dropped_call=in_call):
                 yield "logprobs", item
         for ev in last_evs:
             yield "event", ev

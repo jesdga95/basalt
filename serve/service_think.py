@@ -90,7 +90,7 @@ class ServiceThink:
         return max_new, cap, budget, budget_ready
 
     def _continuation(self, *, ended_thinking, wrap, resumed, quoted, force, room_left, parser, tail, n, thought,
-                      thinking_n, looped, asked, reopened, loop_reason, run_n, marker, seg_text=""):
+                      thinking_n, looped, asked, reopened, loop_reason, run_n, marker):
         """The token ids a pass that stopped early goes on with: the thinking closed (the turn ended in it, the budget
         or a loop or answer now wrapped it up), nothing (the pass stopped at a split tag or character), a quoted
         marker, or the forced call's opening. The next prompt extends this one, so the engine keeps its prefix.
@@ -150,7 +150,7 @@ class ServiceThink:
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
             elif self.dialect.closes_message_for_call and parser.state == "header":
-                prefix = self.dialect.message_prefix(seg_text)
+                prefix = parser.message_prefix()
                 close_ids = self.tok.encode(prefix, parse_special=True) if prefix else []
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)

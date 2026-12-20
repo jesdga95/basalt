@@ -39,14 +39,18 @@ class Dialect:
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
     closes_message_for_call = False         # a reply of messages: a forced call after an open text message first closes it
-    message_open = ""                       # opens the next message in a message-per-call dialect before forced_opening
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
     late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
+    capped_finish = False                   # the parser's finish() takes `capped`: the token cap ended the output
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
+
+    def control_mark(self, tag: str) -> str:
+        """The mark the Detokenizer writes for `tag`, one of `marked_controls`."""
+        return frontend.LITERAL_TAGS[tag]
 
     def template_kwargs(self, kwargs: dict) -> dict:
         """The frontend's template kwargs as this model's template names them: `preserve_reasoning` (keep earlier
@@ -99,19 +103,6 @@ class Dialect:
     def forced_opening(self, name: str | None) -> str:
         """The text that opens a call to tool `name` (None: any tool), for a forced tool choice."""
         raise NotImplementedError
-
-    def header_ready(self, parser) -> bool:
-        """True when a message-per-call dialect is at a message header ready for a forced call opening."""
-        return False
-
-    def message_prefix(self, seg_text: str) -> str:
-        """What completes `message_open` after `seg_text` before `forced_opening(...)`."""
-        if not seg_text or not self.message_open:
-            return ""
-        for k in range(len(self.message_open), 0, -1):
-            if seg_text.endswith(self.message_open[:k]):
-                return self.message_open[k:]
-        return self.message_open
 
 
 def dialect_for(arch: str | None, template: str | None = None, protocol: str | None = None) -> Dialect:

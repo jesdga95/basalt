@@ -3,7 +3,16 @@
 // reserve and margin, the cut model::split_cut takes from them, and which card runs a layer.
 #include "models/museglimmer/split.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/f16_bits.hpp"
+#include "models/museglimmer/model.hpp"
+#include "models/museglimmer/prompt.hpp"
+
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <random>
+#include <vector>
 
 using namespace basalt::models::museglimmer;
 
@@ -54,5 +63,79 @@ int main() {
     CardCut one;
     one.n_layers = 4;
     check(!one.split() && one.card_of(3) == 0 && one.end(0) == 4, "one card runs every layer");
+
+    // STQ dense split & scratch sizing checks (CPU only).
+    {
+        Pack ps;
+        ps.has_stq = true;
+        ps.geo.n_layers = 4;
+        ps.geo.n_embd = 6656;
+        ps.geo.n_ff = 19968;
+        ps.geo.n_head = 32;
+        ps.geo.n_kv = 2;
+        ps.geo.hd = 128;
+        ps.geo.window = 2048;
+        ps.geo.n_vocab = 202048;
+        ps.geo.swa = {true, true, true, false};
+        for (int l = 0; l < 4; ++l) {
+            auto add = [&](const char* proj, int64_t rows, int64_t K, int n) {
+                TensorRef t;
+                t.name = "blk." + std::to_string(l) + "." + proj + ".weight";
+                t.section = "stq";
+                t.type = 192 + (n - 24) / 2;
+                t.rate_n = n;
+                t.bytes = stq_pair_blob_bytes(rows, K, n);
+                ps.tensors[t.name] = t;
+            };
+            add("attn_qgkv", 8704, 6656, 56);
+            add("attn_output", 6656, 4096, 56);
+            add("ffn_gate", 19968, 6656, 48);
+            add("ffn_up", 19968, 6656, 48);
+            add("ffn_down", 6656, 19968, 48);
+        }
+        const uint64_t expected_layer = stq_pair_blob_bytes(8704, 6656, 56) + stq_pair_blob_bytes(6656, 4096, 56) +
+                                        2 * stq_pair_blob_bytes(19968, 6656, 48) + stq_pair_blob_bytes(6656, 19968, 48);
+        const basalt::model::SplitSpec ss = split_spec_of(ps, 8192, KvType::I8, c, 0, 0, kSplitMargin);
+        const uint64_t gcell = (uint64_t) kv_cell_bytes(KvType::I8, 2, 128);
+        check(ss.layer[3] == expected_layer + 2 * gcell * 8192, "STQ global layer bytes include all 5 STQ blobs + KV");
+        const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
+        check(pp_stq > pp_nv && (pp_stq - pp_nv) < 40 * (1ull << 20),
+              "PromptPath::bytes aliases STQ activation scratch (< 40 MiB delta vs NVFP4)");
+        check(stq_decode_scratch_bytes(64, 19968, 19968) > stq_decode_scratch_bytes(16, 19968, 19968),
+              "stq_decode_scratch_bytes scales with batch window rows");
+    }
+
+    // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.
+    {
+        namespace cpu = basalt::kernels::cpu;
+        constexpr int K = 19968, rows = 128, n = 48;
+        const int tid = cpu::kStqPairTypeBase + (n - 24) / 2;
+        std::mt19937 rng(42);
+        std::vector<uint8_t> trellis((size_t) rows * K * n / 128u);
+        for (size_t i = 0; i < trellis.size(); i += 4) {
+            const uint32_t v = rng();
+            std::memcpy(trellis.data() + i, &v, 4);
+        }
+        std::uniform_real_distribution<float> sd(0.5f, 1.25f);
+        std::vector<uint16_t> suh(K), svh(rows);
+        for (int i = 0; i < K; ++i) suh[(size_t) i] = basalt::kernels::f16_from_f32((rng() & 1 ? 1.f : -1.f) * sd(rng));
+        for (int i = 0; i < rows; ++i) svh[(size_t) i] = basalt::kernels::f16_from_f32((rng() & 1 ? 1.f : -1.f) * sd(rng));
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> x(2 * K);
+        for (float& v : x) v = nd(rng);
+        std::vector<float> y_f64(2 * rows), y_cpu(2 * rows);
+        cpu::stq_dense_ref_f64(tid, trellis.data(), suh.data(), svh.data(), K, rows, x.data(), K, 2, y_f64.data(), rows);
+        cpu::stq_dense_rows_cpu(cpu::exl3_isa(), tid, trellis.data(), suh.data(), svh.data(), K, rows, x.data(), K, 2,
+                                y_cpu.data(), rows);
+        double e2 = 0.0, r2 = 0.0;
+        for (size_t i = 0; i < y_f64.size(); ++i) {
+            const double d = (double) y_cpu[i] - (double) y_f64[i];
+            e2 += d * d;
+            r2 += (double) y_f64[i] * (double) y_f64[i];
+        }
+        const double rel = r2 > 0.0 ? std::sqrt(e2 / r2) : 0.0;
+        const std::string msg = "wide-K (19968) CPU PAIR1 chunked SIMD matches f64 reference (rel=" + std::to_string(rel) + ")";
+        check(rel < 5e-4, msg.c_str());
+    }
     return fail ? 1 : 0;
 }

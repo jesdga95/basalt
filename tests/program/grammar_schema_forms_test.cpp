@@ -710,5 +710,25 @@ void test_mixed_union_and_param_close_exclusion() {
             CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
         }
     }
+
+    // Negative maximum-only integer schemas forbid JSON leading zeros.
+    {
+        auto ok = [&](const char* schema, const char* text) {
+            err.clear();
+            auto g = Grammar::parse(json_schema_to_gbnf(schema, err), err);
+            if (!g) return false;
+            GrammarState st(g);
+            return st.accept(text) && st.accepting();
+        };
+        const char* max_neg5 = R"({"type":"integer","maximum":-5})";
+        for (const char* v : {"-5", "-10", "-999"}) CHECK(ok(max_neg5, v));
+        for (const char* v : {"-0", "-00", "-01", "-04", "-05", "-4", "5"}) CHECK(!ok(max_neg5, v));
+        const char* max_neg1 = R"({"type":"integer","maximum":-1})";
+        for (const char* v : {"-1", "-10"}) CHECK(ok(max_neg1, v));
+        for (const char* v : {"-0", "-01", "0"}) CHECK(!ok(max_neg1, v));
+        const char* max_neg25 = R"({"type":"integer","maximum":-25})";
+        for (const char* v : {"-25", "-100"}) CHECK(ok(max_neg25, v));
+        for (const char* v : {"-000", "-025", "-24"}) CHECK(!ok(max_neg25, v));
+    }
 }
 }  // namespace grammar_schema_test
