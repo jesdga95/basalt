@@ -90,7 +90,10 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME bench_selectors_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
                           BenchFlags.test_empty_workload_selectors_are_rejected)
-  set_tests_properties(bench_selectors_test PROPERTIES
+  basalt_cpu_test(NAME bench_integers_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
+                          BenchFlags.test_integer_options_reject_trailing_text_and_overflow)
+  set_tests_properties(bench_selectors_test bench_integers_test PROPERTIES
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
 endif()
 

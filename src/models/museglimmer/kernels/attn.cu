@@ -7,6 +7,7 @@
 
 #include "attn_split.cuh"
 #include "kv_fp4.cuh"
+#include "stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -191,6 +192,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     bk::pdl_launch_dependents();   // the product after it stages its weights while the attention ends
     bk::pdl_wait();
     __shared__ float wt[kMaxChunks], ls[kMaxChunks], wmax[kHeadDim / 32];
+    __shared__ float fwht_sm[kHeadDim];
     __shared__ float inv_l;
     const LayerShape& sh = a.sh;
     constexpr int hd = kHeadDim;
@@ -231,7 +233,14 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     for (int c = 0; c < kMaxChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
-    static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+    if (a.stq_suh) {
+        const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));
+        const float v = stq_detail::fwht128(o * sv, fwht_sm, d);
+        stq_detail::split128_hi(v, wmax, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T,
+                                sh.n_head * hd, head, (unsigned) d);
+    } else {
+        static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+    }
 }
 
 // grid (layer, k / v): a block copies its cache's cells of the path in order
