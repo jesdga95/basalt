@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cfloat>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,7 +20,7 @@ namespace mg = basalt::models::museglimmer;
 namespace {
 
 int fails = 0;
-double max_abs = 0, max_rel = 0;   // the normed rows against the reference, over every case
+double max_abs = 0, max_rel = 0;   // the normed rows against the reference, over every case (rel: fp32's normal range)
 void fail(const char* what, int width, int rows) {
     std::printf("FAIL: %s width %d rows %d\n", what, width, rows);
     ++fails;
@@ -95,7 +96,7 @@ void rows_case(int width, int n_rows, int rows, std::mt19937& g) {
             if (std::memcmp(&want, &hraw[at], 4) != 0 && !(want == 0.f && hraw[at] == 0.f)) raw_ok = false;
             const double ref = v[(size_t) i] * inv, d = std::fabs((double) hnorm[at] - ref);
             max_abs = std::max(max_abs, d);
-            if (ref != 0) max_rel = std::max(max_rel, d / std::fabs(ref));
+            if (std::fabs(ref) >= FLT_MIN) max_rel = std::max(max_rel, d / std::fabs(ref));
             if (d > 1e-5 * std::fabs(ref) + 1e-30) norm_ok = false;
         }
     }
@@ -149,7 +150,8 @@ int main(int argc, char** argv) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;
     }
-    std::printf("normed rows against the double reference: max abs %.3e rel %.3e; the table's rows exact\n", max_abs, max_rel);
+    std::printf("normed rows against the double reference: max abs %.3e rel %.3e (normal values); the table's rows exact\n", max_abs,
+                max_rel);
     std::printf(fails ? "museglimmer mx8 parity: %d FAILED\n" : "museglimmer mx8 parity: ok\n", fails);
     return fails ? 1 : 0;
 }
