@@ -292,6 +292,7 @@ struct TierExperts::Impl {
             return false;
         }
         const int n = log_rows * k;
+        const bool refill = tier->reads_open();
         tier->begin_token(log_rows);
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
             const int32_t* ids = h_log + (size_t) l * pairs;
@@ -304,6 +305,15 @@ struct TierExperts::Impl {
                 if (!seen) uniq[nu++] = e;
             }
             if (nu == 0) continue;
+            // With the RAM tier refilling from the file, this layer's lookup can overwrite a victim's RAM slot in place.
+            // The window in flight may still read that slot through its tables (the doorbell's pool), so wait for its
+            // merge on this layer first. A layer the window has not reached yet keeps the rest overlapped.
+            if (refill) {
+                if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) l]); ce != cudaSuccess) {
+                    err = std::string("merge fence: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+            }
             tier->stamps_of(l, uniq.data(), nu, before.data());
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
@@ -505,7 +515,9 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
-    return p.ready(stream, err) && p.learn(err);
+    if (!p.ready(stream, err) || !p.learn(err)) return false;
+    // the lookups may have moved RAM slots (refills from the file): the tables the prompt reads must follow them
+    return !p.tier->reads_open() || p.ready(stream, err);
 }
 
 bool TierExperts::failed(std::string& err) const {
