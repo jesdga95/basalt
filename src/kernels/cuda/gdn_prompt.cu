@@ -258,7 +258,7 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
 // of the 5090 (pick_stripe).  Pipeline, warp-local state and stripe cost model adapted from ninfer (Neroued and
 // contributors), src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh and
 // recurrence/rtx5090/plan.cpp, Apache-2.0: see THIRD_PARTY_LICENSES.
-constexpr int ST = 4;   // ring stages
+template <int DV> constexpr int kRingStages = (DV >= 64) ? 3 : 4;   // 64-column stripes fit two CTAs per SM in 3 stages
 struct alignas(16) QkTile {
     __nv_bfloat16 q[CK * S];
     __nv_bfloat16 k[CK * S];
@@ -276,6 +276,7 @@ template <class In, int DV> struct alignas(16) Stage {
     In value[CK * DV];   // the stripe's conv inputs, [token][column] swizzled by value_index
 };
 template <class In, int DV> struct ChunkShared {
+    static constexpr int ST = kRingStages<DV>;
     Stage<In, DV> stage[ST];
     uint64_t full[ST], empty[ST];
 };
@@ -346,9 +347,11 @@ __device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __res
     const QkChunk* qsrc = qk + (int64_t) (head % HK) * chunks;
     const Control* csrc = ctl + (int64_t) head * chunks;
     const In* vsrc = qkv + 2 * HK * S + head * S + vstart;
+    constexpr int ST = kRingStages<DV>;
+    int slot = 0;
+    unsigned ephase = 0u;
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        const int slot = chunk % ST;
-        if (chunk >= ST) mbar_wait(&sm.empty[slot], ((chunk / ST) - 1) & 1);
+        if (chunk >= ST) mbar_wait(&sm.empty[slot], ephase);
         Stage<In, DV>& st = sm.stage[slot];
         const uint4* qs = reinterpret_cast<const uint4*>(qsrc + chunk);
         uint4* qd = reinterpret_cast<uint4*>(&st.qk);
@@ -364,6 +367,7 @@ __device__ __forceinline__ void produce(ChunkShared<In, DV>& sm, const In* __res
             cp16(st.value + value_index<DV>(row, col), vsrc + (int64_t) (t < T ? t : 0) * C + col, t < T ? 16 : 0);
         }
         mbar_arrive_cp_async(&sm.full[slot]);
+        if (++slot == ST) { slot = 0; if (chunk >= ST) ephase ^= 1u; }
     }
 }
 
@@ -395,13 +399,15 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
 #pragma unroll
     for (int i = 0; i < 4; ++i) { w0[i] = conv_w[ch * 4 + i]; w1[i] = conv_w[(ch + 1) * 4 + i]; }
     float2 last = g >= 5 ? make_float2(hist[ch * 3 + g - 5], hist[(ch + 1) * 3 + g - 5]) : make_float2(0.0f, 0.0f);
+    constexpr int ST = kRingStages<DV>;
+    int slot = 0;
+    unsigned fphase = 0u;
     for (int chunk = 0; chunk < chunks; ++chunk) {
-        const int slot = chunk % ST;
         float2 prev[3];
 #pragma unroll
         for (int i = 0; i < 3; ++i)
             prev[i] = make_float2(__shfl_sync(0xffffffffu, last.x, (5 + i) * 4 + t), __shfl_sync(0xffffffffu, last.y, (5 + i) * 4 + t));
-        mbar_wait(&sm.full[slot], (chunk / ST) & 1);
+        mbar_wait(&sm.full[slot], fphase);
         const Stage<In, DV>& sg = sm.stage[slot];
         const ControlTile& p = sg.control;
         float hist_acc[4] = {}, pred[4] = {};
@@ -460,6 +466,7 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         }
         __syncwarp();
         if (lane == 0) mbar_arrive(&sm.empty[slot]);
+        if (++slot == ST) { slot = 0; fphase ^= 1u; }
     }
 #pragma unroll
     for (int m = 0; m < MT; ++m) {
@@ -482,6 +489,7 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int head = blockIdx.x / (S / DV), vstart = (blockIdx.x % (S / DV)) * DV;
     const int chunks = (T + CK - 1) / CK;
+    constexpr int ST = kRingStages<DV>;
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int i = 0; i < ST; ++i) {
@@ -641,7 +649,7 @@ struct StripeCost {
     int width, resident;
     double one_ns, full_ns;
 };
-constexpr StripeCost kStripes[] = {{8, 2, 463, 621}, {16, 2, 486, 812}, {32, 2, 530, 912}, {64, 1, 884, 884}};
+constexpr StripeCost kStripes[] = {{8, 2, 463, 621}, {16, 2, 486, 812}, {32, 2, 530, 912}, {64, 2, 884, 1280}};
 int pick_stripe(int v_heads, int sms) {
     int best = 64;
     double lowest = 1e300;
