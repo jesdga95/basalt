@@ -222,6 +222,16 @@ void decode(int rows, int window, int pos0) {
     check(h4 == h16, what);
     std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d window %d pos %d", rows, window, pos0);
     check(h4 == h1, what);
+    // the rows as a batch of two windows over the same cells, split on a multiple of 4 rows and off it: each row's bits alone
+    for (const int sp : {4 * (rows / 8), rows / 2 | 1}) {
+        if (sp <= 0 || sp >= rows) continue;
+        mg::Attn b = a;
+        b.kv.c[1] = b.kv.c[0], b.kv.at.n = 2, b.kv.at.row0[0] = 0, b.kv.at.row0[1] = sp, b.kv.at.row0[2] = rows, b.act = a16;
+        mg::attn_decode(b, rows, nullptr);
+        ck(cudaDeviceSynchronize());
+        std::snprintf(what, sizeof what, "decode NVFP4 a batch of %d + %d rows == alone: window %d pos %d", sp, rows - sp, window, pos0);
+        check(down(a16, on) == h1, what);
+    }
     for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
                     (void*) a16, (void*) one})
         cudaFree(t);

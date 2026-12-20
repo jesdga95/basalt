@@ -453,8 +453,11 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
-    const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
+    // a window's rows share their tiles: kDecRows rows of one segment a block, so every segment starts on a multiple of
+    // kDecRows (a batch's windows of whole groups; a tree's rows each read their own keys)
+    bool one_segment = true;
+    for (int k = 0; k < d.kv.at.n; ++k) one_segment &= d.kv.at.row0[k] % kDecRows == 0;
+    const int rg = rows > 1 && !d.tree && one_segment ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);
