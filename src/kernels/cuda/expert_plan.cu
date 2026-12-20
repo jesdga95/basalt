@@ -37,14 +37,15 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     int32_t* first = count + n_expert;                             // [n_expert]: the expert's first entry
     int32_t* wcnt = first + n_expert;                              // [kPlanThreads / 32][n_expert]: plan_entries' counts
     int32_t* sid = wcnt + kPlanThreads / 32 * n_expert;            // [n]: the pairs' experts
-    __shared__ int wsum[kPlanThreads / 32][2];                     // each warp's entries and groups
+    __shared__ uint32_t wsum[kPlanThreads / 32];                     // each warp's entries and groups
     __shared__ int groups;
     const int e = threadIdx.x, w = e >> 5, lane = e & 31;
     if (e < n_expert) {
         blob[e] = blobs[e];
         count[e] = 0;
     }
-    for (int j = e; j < kPlanThreads / 32 * n_expert; j += kPlanThreads) wcnt[j] = 0;
+    const int warps = min(kPlanThreads / 32, (n + 31) / 32);
+    for (int j = e; j < warps * n_expert; j += kPlanThreads) wcnt[j] = 0;
     pdl_wait();
     pdl_launch_dependents();
     __syncthreads();
@@ -55,36 +56,31 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     }
     __syncthreads();
     const int c = e < n_expert ? count[e] : 0;
-    int s = c, used = c > 0;
+    // Entries and groups both fit in a half word, even for a whole plan.
+    static_assert(kPlanMaxPairs < (1 << 16));
+    uint32_t sum = ((uint32_t) c << 16) + (c > 0);
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int t = __shfl_up_sync(0xffffffffu, s, o), u = __shfl_up_sync(0xffffffffu, used, o);
-        if (lane >= o) {
-            s += t;
-            used += u;
-        }
+        const uint32_t t = __shfl_up_sync(0xffffffffu, sum, o);
+        if (lane >= o) sum += t;
     }
-    if (lane == 31) {
-        wsum[w][0] = s;
-        wsum[w][1] = used;
-    }
+    if (lane == 31) wsum[w] = sum;
     __syncthreads();
-    int at = 0, g = 0;
-    for (int j = 0; j < w; ++j) {
-        at += wsum[j][0];
-        g += wsum[j][1];
-    }
-    if (e < n_expert) first[e] = at + s - c;
+#pragma unroll
+    for (int j = 0; j < kPlanThreads / 32 - 1; ++j)
+        if (j < w) sum += wsum[j];
+    const int entries = sum >> 16, used = sum & 0xffff;
+    if (e < n_expert) first[e] = entries - c;
     if (c > 0) {
-        gblob[g + used - 1] = blob[e];
-        ptr[g + used - 1] = blob[e];
-        start[g + used - 1] = at + s - c;
+        gblob[used - 1] = blob[e];
+        ptr[used - 1] = blob[e];
+        start[used - 1] = entries - c;
     }
     if (e == kPlanThreads - 1) {   // the totals
-        start[g + used] = at + s;
-        start[g + used + 1] = at + s;
-        *n_groups = g + used;
-        groups = g + used;
+        start[used] = entries;
+        start[used + 1] = entries;
+        *n_groups = used;
+        groups = used;
     }
     __syncthreads();
     if (rec_blobs && e < kPlanAhead) {   // the window's first groups, for the next window's read-ahead

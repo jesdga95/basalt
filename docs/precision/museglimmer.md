@@ -87,3 +87,16 @@ PPL ratio 1.071 +- 0.002. With `--kv nvfp4` the same rows score mean KLD 0.0538 
 1.077 +- 0.002 (chat 0.0636 / 91.37%, code 0.0311 / 95.70%, long 0.0567 / 93.76%, multi 0.0648 / 91.64%, reason 0.0132 /
 97.45%, tools 0.0119 / 97.78%). The reference is in the
 [quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main).
+
+## STQ packs
+
+Dense STQ-Trellis (`PAIR1`) packs quantize the 52 layers' attention and MLP projections per matrix between 1.50 and 4.00
+bpw (`rate_n = 24..64`, type IDs `192..212` in the `stq` section) while keeping the token embedding, output head, norms,
+vision tower and DFlash 2 drafter unchanged:
+
+- **Decode (`T = 1..64`):** trellis weights are decoded on the fly against Hadamard-128 rotated FP16 activations using
+  overflow-safe FP16 block-MMA accumulation with FP32 outer folding. Outputs preserve exact 32-bit row identity across
+  batch and window widths (`T = 1..64`), CUDA graph capture/replay, `--spec 16` verification, and `--gpu-mode split`.
+- **Prompt (`M = 1..kChunk`):** attention and MLP projections default to block-scaled MXFP8 (`mxf8f6f4`, FP32
+  accumulation) with row-invariant chunk splits (independent of chunk boundaries or split card cuts).
+- **Quality suite & rate maps:** `t.d.`

@@ -31,10 +31,10 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
                                                                 int32_t* ids_m, MoeBell* bell, uint32_t* seq, uint32_t mode,
                                                                 const uint8_t* __restrict__ has) {
     namespace bk = basalt::kernels;
-    __shared__ uint32_t off_rows[kBatchCap / 32], any, stopped;
+    __shared__ uint32_t off_rows[kBatchCap / 32], stopped;
     const int n = rows * k;
     if (threadIdx.x < kBatchCap / 32) off_rows[threadIdx.x] = 0;
-    if (threadIdx.x == 0) any = 0;
+    int any = 0;
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
         const int e = ids[i];
@@ -43,15 +43,15 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
             any = 1;
         }
     }
-    __syncthreads();
-    if (!any) return;
+    if (!__syncthreads_or(any)) return;
     uint32_t ticket = 0;
     if (threadIdx.x == 0) {
         ticket = *seq + 1;
         if (!ticket) ticket = 1;
         *seq = ticket;
-        stopped = bk::doorbell_load_acquire(&bell->abort);
     }
+    // Another warp can read the host flag while the first advances the ticket.
+    if (threadIdx.x == 32) stopped = bk::doorbell_load_acquire(&bell->abort);
     __syncthreads();
     if (stopped) return;
     for (int i = threadIdx.x; i < n; i += kRingThreads) {
@@ -59,12 +59,21 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         const int host = has && e >= 0 && has[e] ? -1 : e;
         cuda::atomic_ref<int32_t, cuda::thread_scope_system>(ids_m[i]).store(host, cuda::memory_order_relaxed);
     }
-    for (int r = 0; r < rows; ++r)
-        if (off_rows[r / 32] >> (r % 32) & 1)
-            for (int c = threadIdx.x; c < width; c += kRingThreads) {
-                const size_t i = (size_t) r * width + c;
-                cuda::atomic_ref<float, cuda::thread_scope_system>(x_m[i]).store(x[i], cuda::memory_order_relaxed);
-            }
+    for (int r = 0; r < rows; ++r) {
+        if (!(off_rows[r / 32] >> (r % 32) & 1)) continue;
+        const float* src = x + (size_t) r * width;
+        float* dst = x_m + (size_t) r * width;
+        if (width == 3 * kRingThreads) {
+            const int t = threadIdx.x;
+            const float a = src[t], b = src[t + kRingThreads], c = src[t + 2 * kRingThreads];
+            cuda::atomic_ref<float, cuda::thread_scope_system>(dst[t]).store(a, cuda::memory_order_relaxed);
+            cuda::atomic_ref<float, cuda::thread_scope_system>(dst[t + kRingThreads]).store(b, cuda::memory_order_relaxed);
+            cuda::atomic_ref<float, cuda::thread_scope_system>(dst[t + 2 * kRingThreads]).store(c, cuda::memory_order_relaxed);
+        } else {
+            for (int c = threadIdx.x; c < width; c += kRingThreads)
+                cuda::atomic_ref<float, cuda::thread_scope_system>(dst[c]).store(src[c], cuda::memory_order_relaxed);
+        }
+    }
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) {
