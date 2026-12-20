@@ -257,7 +257,7 @@ public:
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
     /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
     /// For temporary scratch, keep the surrendered tail mapped when possible. Its bytes then count
-    /// towards the request. Use it only after the final lend and finish all reads before reclaim().
+    /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
     bool lend(uint64_t bytes, bool scratch = false);
     uint64_t lent_bytes() const { return lent_bytes_; }
     uint8_t* lent_data() { return lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }

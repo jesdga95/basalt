@@ -197,6 +197,7 @@ void ExpertTier::lend_all() {
     phys_.clear();
     live_.clear();
     base_cap_.clear();
+    lent_bytes_ = 0;
     cache_.close();
     close_fetch_scratch();
 }

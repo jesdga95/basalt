@@ -351,15 +351,19 @@ int main() {
             core::gpu_mem_info(&free_b, &total_b);
             CHECK(!tier.lend((uint64_t) free_b - tier.free_floor() + 4 * arena));
             CHECK(tier.slots() == full);
-            // a part lent, then all of it (a prompt that needs more): reclaim opens the whole arena, which lends in parts again
-            core::gpu_mem_info(&free_b, &total_b);
-            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
-            tier.lend_all();
-            CHECK(tier.slots() == 0 && !tier.partial_lend());
-            CHECK(tier.reclaim(err));
-            CHECK(tier.slots() == full && tier.partial_lend());
-            run(400);
-            CHECK(bytes_right());
+            // Even a mapped loan ends when a prompt gives up the entire arena.
+            for (bool scratch : {false, true}) {
+                CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+                CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2, scratch));
+                CHECK((tier.lent_data() != nullptr) == scratch);
+                tier.lend_all();
+                CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr);
+                CHECK(tier.slots() == 0 && !tier.partial_lend());
+                CHECK(tier.reclaim(err));
+                CHECK(tier.slots() == full && tier.partial_lend());
+                run(400);
+                CHECK(bytes_right());
+            }
             core::gpu_mem_info(&free_b, &total_b);
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
             CHECK(tier.slots() > 0 && tier.slots() < full);
