@@ -107,6 +107,7 @@ struct Cfg {
     static_assert(WTOK % 16 == 0 && WROW % 8 == 0 && BR <= 256 && BT <= 256 && SMEM <= 99 * 1024);
 };
 using Big = Cfg<128, 256, 2, 4, 2>;     // NInfer's 128x256x128, warps 2x4, two stages
+using Big16 = Cfg<128, 256, 4, 4, 2>;   // 128x256x128, warps 4x4, two stages (used with L2 tile raster)
 using Mid = Cfg<128, 128, 4, 2, 2>;     // 128x128x128, warps 4x2
 using Small = Cfg<64, 128, 2, 4, 3>;    // 64x128x128, warps 2x4, three stages
 using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
@@ -291,26 +292,51 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 decode_planes<C>(wt + st * C::BR * BK, tid);
                 consumers_sync<C>();
             }
-            unsigned af[2][C::MT][4], bf[2][C::MR][2];
-            auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
+            if constexpr (C::WT * C::WR >= 16) {
+                // 16 consumer warps: pipeline two B-pair fragments to stay within the per-thread register budget
+#pragma unroll 1
+                for (int ks = 0; ks < BK / 32; ++ks) {
+                    unsigned af[C::MT][4];
 #pragma unroll
-                for (int mt = 0; mt < C::MT; ++mt)
-                    ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+                    for (int mt = 0; mt < C::MT; ++mt)
+                        ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+                    unsigned bf[2][2][2];
+                    ldsm4(bf[0][0][0], bf[0][0][1], bf[0][1][0], bf[0][1][1], su(ws + sw(wrw * C::WROW + b_row, ks * 32 + b_col)));
 #pragma unroll
-                for (int mr = 0; mr < C::MR; mr += 2)
-                    ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
-            };
-            load(0, af[0], bf[0]);
+                    for (int mr = 0; mr < C::MR; mr += 2) {
+                        const int bs = (mr >> 1) & 1;
+                        if (mr + 2 < C::MR)
+                            ldsm4(bf[bs ^ 1][0][0], bf[bs ^ 1][0][1], bf[bs ^ 1][1][0], bf[bs ^ 1][1][1],
+                                  su(ws + sw(wrw * C::WROW + (mr + 2) * 8 + b_row, ks * 32 + b_col)));
 #pragma unroll
-            for (int ks = 0; ks < BK / 32; ++ks) {
-                const int slot = ks & 1;
-                if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+                        for (int mt = 0; mt < C::MT; ++mt) {
+                            mma_s8(acc[mt][mr], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[bs][0][0], bf[bs][0][1]);
+                            mma_s8(acc[mt][mr + 1], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[bs][1][0], bf[bs][1][1]);
+                        }
+                    }
+                }
+            } else {
+                unsigned af[2][C::MT][4], bf[2][C::MR][2];
+                auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
 #pragma unroll
-                for (int mt = 0; mt < C::MT; ++mt)
+                    for (int mt = 0; mt < C::MT; ++mt)
+                        ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
 #pragma unroll
-                    for (int mr = 0; mr < C::MR; ++mr)
-                        mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
-                               bf[slot][mr][1]);
+                    for (int mr = 0; mr < C::MR; mr += 2)
+                        ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+                };
+                load(0, af[0], bf[0]);
+#pragma unroll
+                for (int ks = 0; ks < BK / 32; ++ks) {
+                    const int slot = ks & 1;
+                    if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+#pragma unroll
+                    for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                        for (int mr = 0; mr < C::MR; ++mr)
+                            mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
+                                   bf[slot][mr][1]);
+                }
             }
             // the stage's reads (generic proxy) are ordered before the producer's async-proxy refill
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -337,14 +363,6 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                     // a token or row past the end takes a defined scale: its copy was skipped
                     const float sa = tk < p.ntok ? sc_tok[wtk * C::WTOK + mt * 16 + g + h * 8] : 0.0f;
                     const int rw = pc.row0 + wrw * C::WROW;
-                    float2 v[C::MR];
-#pragma unroll
-                    for (int mr = 0; mr < C::MR; ++mr) {
-                        const float2 swv = rw + mr * 8 < sg.rows
-                                               ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
-                                               : make_float2(0.0f, 0.0f);
-                        v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
-                    }
                     static_assert(C::MR % 4 == 0, "the BF16 runs store four row pairs at a time");
                     if (bf) {
 #pragma unroll
@@ -352,7 +370,12 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                             unsigned w[4];
 #pragma unroll
                             for (int i = 0; i < 4; ++i) {
-                                const __nv_bfloat162 b = __floats2bfloat162_rn(v[j + i].x, v[j + i].y);
+                                const int mr = j + i;
+                                const float2 swv = rw + mr * 8 < sg.rows
+                                                       ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
+                                                       : make_float2(0.0f, 0.0f);
+                                const __nv_bfloat162 b = __floats2bfloat162_rn(i8_value(acc[mt][mr][2 * h], sa, swv.x),
+                                                                               i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
                                 w[i] = *reinterpret_cast<const unsigned*>(&b);
                             }
                             quad_transpose(w, q);
@@ -362,6 +385,14 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                                 make_uint4(w[0], w[1], w[2], w[3]);
                         }
                     } else {
+                        float2 v[C::MR];
+#pragma unroll
+                        for (int mr = 0; mr < C::MR; ++mr) {
+                            const float2 swv = rw + mr * 8 < sg.rows
+                                                   ? *reinterpret_cast<const float2*>(sc_row + wrw * C::WROW + mr * 8 + c2)
+                                                   : make_float2(0.0f, 0.0f);
+                            v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y));
+                        }
 #pragma unroll
                         for (int j = 0; j < C::MR; j += 2) {
                             const bool odd = (q & 1) != 0;
@@ -577,8 +608,8 @@ void check(const Segment* seg, int nseg, int64_t w_cols, int64_t tokens, int64_t
 }
 
 // The raster's group (token tiles): BASALT_I8_RASTER (0: tokens fastest, else that many token tiles a group), else by
-// the card's L2: tokens fastest below 64 MB (the weights would not stay in L2 across a group), 4 token tiles above.
-int raster_group(int tok_tiles) {
+// the card's L2: tokens fastest below 24 MB, 4 token tiles at 24 MB and above.
+int raster_group_cfg() {
     static std::atomic<int> cached[64];
     int dev = 0;
     cudaGetDevice(&dev);
@@ -588,13 +619,17 @@ int raster_group(int tok_tiles) {
         cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev);
         const char* e = std::getenv("BASALT_I8_RASTER");
         const bool set = e != nullptr && *e != '\0';   // set but empty: unset
-        g = set ? std::atoi(e) : l2 >= (64 << 20) ? 4 : -1;
+        g = set ? std::atoi(e) : l2 >= (24 << 20) ? 4 : -1;
         if (g <= 0) g = -1;   // tokens fastest
         basalt::log::info("basalt", "i8 gemm: CUDA%d (L2 %d MB) raster %s%s", dev, l2 >> 20,
                           g < 0 ? "tokens fastest" : (std::to_string(g) + " token tiles a group").c_str(),
                           set ? " (BASALT_I8_RASTER)" : "");
         if (dev >= 0 && dev < 64) cached[dev].store(g, std::memory_order_relaxed);
     }
+    return g;
+}
+int raster_group(int tok_tiles) {
+    const int g = raster_group_cfg();
     return g < 0 || g > tok_tiles ? tok_tiles : g;
 }
 
@@ -807,7 +842,10 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
     if (pl.bt == Tiny::BT) return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
     if (pl.bt == Small::BT) return launch<Small>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part);
     if (pl.bt == Mid::BT && pl.br == Mid::BR) return launch<Mid>(seg, nseg, w_cols, act, tokens, epi, st, act_scales);
-    launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
+    if (pl.splits == 1 && raster_group_cfg() > 0)
+        launch<Big16>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
+    else
+        launch<Big>(seg, nseg, w_cols, act, tokens, epi, st, act_scales, pl.splits, part, {}, pl.persist);
 }
 
 void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, void* stream,
