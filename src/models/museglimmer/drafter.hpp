@@ -20,6 +20,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/verify_window.hpp"
 
 #include <cuda_runtime.h>
 
@@ -101,6 +102,7 @@ struct DraftState {
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
+    VerifyWindow verify;
     cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
     cudaEvent_t tree_go = nullptr, tree_done = nullptr;
     ~DraftState() {

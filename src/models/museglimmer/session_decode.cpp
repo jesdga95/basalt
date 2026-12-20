@@ -52,6 +52,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
     int N = 1;
     while (N < most && r.tokens[N] == tr.tokens[N]) ++N;
+    ds_->verify.verified(r.pos, N);
     bool chain = true;   // a chain of nodes is a plain window (with whatever follows it)
     for (int t = 1; t < N && chain; ++t) chain = tr.parent[t] == t - 1;
     if (N < 2 || chain) return false;

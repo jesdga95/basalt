@@ -86,6 +86,12 @@ five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 an
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
 so greedy output is the target's token for token.
 
+With one session on one card, a full block can offer a shorter tree prefix once the anchor reaches position 8192.
+The target checks 2, 4, 8 or 16 rows including the anchor. The drafter still generates its full block. The choice
+uses the candidate paths' probabilities, recent accepted lengths and the cost of checking a chain or a branching
+tree at the current context length. Smaller explicit draft limits, split inference and batches keep their existing
+window selection.
+
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
