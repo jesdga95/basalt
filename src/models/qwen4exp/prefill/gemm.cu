@@ -762,12 +762,6 @@ __global__ void narrow_bf16_kernel(const float* __restrict__ src, uint16_t* __re
     const int64_t r = i / width, c = i % width;
     dst[r * ldy + c] = __bfloat16_as_ushort(__float2bfloat16_rn(src[i]));
 }
-__global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, uint16_t* __restrict__ out, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const float f = __uint_as_float((uint32_t) in[i] << 16);
-    out[i] = __half_as_ushort(__float2half_rn(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f)));
-}
 __global__ void swiglu_pair_f16_kernel(const uint16_t* __restrict__ g, const uint16_t* __restrict__ u,
                                        uint16_t* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -805,10 +799,6 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
             narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
         }
     }
-}
-
-void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, void* stream) {
-    if (n > 0) bf16_to_f16_kernel<<<blocks_of(n), 256, 0, (cudaStream_t) stream>>>(in, out, n);
 }
 
 void swiglu_pair_f16(const uint16_t* g, const uint16_t* u, uint16_t* out, int64_t rows, int64_t width, void* stream) {
