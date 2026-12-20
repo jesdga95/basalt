@@ -131,6 +131,18 @@ public:
     /// Card `card`'s blocks [begin, end).
     int block_begin(int card) const;
     int block_end(int card) const;
+    /// Card `card`'s DeltaProduct states and sparse-attention caches: the first global index and the count (the
+    /// whole model on card 0 with one card, 0 for cards without any).
+    int gdp_lo(int card) const { return split_mode_ && card >= 0 && card < (int) gdp_lo_.size() ? gdp_lo_[(size_t) card] : 0; }
+    int gdp_n(int card) const {
+        if (!split_mode_) return card == 0 ? pack_.geo.gdp_layers() : 0;
+        return card >= 0 && card < (int) gdp_n_.size() ? gdp_n_[(size_t) card] : 0;
+    }
+    int sdsa_lo(int card) const { return split_mode_ && card >= 0 && card < (int) sdsa_lo_.size() ? sdsa_lo_[(size_t) card] : 0; }
+    int sdsa_n(int card) const {
+        if (!split_mode_) return card == 0 ? pack_.geo.sdsa_layers() : 0;
+        return card >= 0 && card < (int) sdsa_n_.size() ? sdsa_n_[(size_t) card] : 0;
+    }
     /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for every card).
     int card_device(int card) const { return card >= 0 && card < (int) devices_.size() ? devices_[(size_t) card] : device_; }
     /// The first global MoE layer of card `card`'s tier.
@@ -191,6 +203,7 @@ public:
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
     /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.
     uint64_t prompt_room() const;
+    uint64_t prompt_room(int card) const;
 
 private:
     // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)

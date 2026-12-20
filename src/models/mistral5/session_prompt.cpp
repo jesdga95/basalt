@@ -4,6 +4,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -124,12 +125,19 @@ int Session::chunk_from() const {
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
     if (tokens <= chunk_from() || prompt_->began()) return 0;
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        cudaGetLastError();
-        return 0;
+    uint64_t want = 0;
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        core::ExpertTier* const t = m_.tier(c);
+        if (!t) continue;
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        want += t->closed_wanted(free_b);
     }
-    return m_.tier()->closed_wanted(free_b);
+    return want;
 }
 
 // A prompt piece: passes of chunks (PromptPath::begin sizes them to the piece and the card's room), a short tail in

@@ -534,6 +534,129 @@ void test_tier_slice_and_slot_bytes() {
           "a later card's slot state leaves out card 0's logits, final states and drafter");
 }
 
+void test_card_cells_and_fixed_layout() {
+    // Cards with both kinds of state, a card with no sparse attention and a card with no DeltaProduct layers.
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);    // 0
+    add_block(g, Kind::Sdsa, false);  // 1
+    add_block(g, Kind::Mlp, false);   // 2
+    add_block(g, Kind::Gdp, false);   // 3
+    add_block(g, Kind::Mlp, false);   // 4
+    add_block(g, Kind::Sdsa, false);  // 5
+    const std::vector<int> first = {0, 2, 4};
+    const int blocks = (int) g.blocks.size();
+    std::vector<int> begin, end;
+    for (int c = 0; c < 3; ++c) {
+        const BlockRange r = card_block_range(first, blocks, c);
+        begin.push_back(r.begin), end.push_back(r.end);
+    }
+    const std::vector<CardCells> lay = cards_cells_layout(g, KvFmt::Fp8, true, begin, end);
+    check(lay.size() == 3, "the cell layout lists every card");
+    uint64_t stride_sum = 0, off = 0;
+    bool order_ok = true, mtp_ok = true;
+    for (int c = 0; c < 3; ++c) {
+        const CardCells& l = lay[(size_t) c];
+        stride_sum += l.stride();
+        order_ok = order_ok && l.sdsa_bytes == cell_bytes_for_card(g, KvFmt::Fp8, false, begin[(size_t) c], end[(size_t) c]) &&
+                   l.image_offset == off && l.image_offset == cell_bytes_for_card(g, KvFmt::Fp8, false, 0, begin[(size_t) c]);
+        off += l.sdsa_bytes;
+        mtp_ok = mtp_ok && l.mtp_bytes == (c == 0 ? cell_bytes_for_card(g, KvFmt::Fp8, true, 0, 0) : 0);
+    }
+    for (int c = 0; c < 3; ++c) mtp_ok = mtp_ok && lay[(size_t) c].mtp_image_offset == off;
+    const uint64_t total = cell_bytes(g, KvFmt::Fp8, true);
+    check(stride_sum == total, "the per-card cell strides sum to cell_bytes with the MTP cell");
+    check(order_ok, "each card's sparse-attention slab follows block order in the shared image");
+    check(mtp_ok && lay[0].mtp_bytes == ((kv_row_bytes(KvFmt::Bf16) + 15) / 16 * 16 + (kIdxRowBytes + 15) / 16 * 16) &&
+              lay[0].mtp_image_offset + lay[0].mtp_bytes == total,
+          "the MTP cell is on card 0 and last in the shared image");
+    check(card_cell_spans(lay, 1).empty() && card_cell_spans(lay, 0).size() == 2 && card_cell_spans(lay, 2).size() == 1,
+          "a card without sparse attention has no spans; card 0's MTP cell is its second span");
+    const uint64_t sdsa_only = cell_bytes_for_card(g, KvFmt::Fp8, false, 0, blocks);
+    check(lay[0].sdsa_bytes + lay[2].sdsa_bytes == sdsa_only, "the later cards' sparse-attention slabs partition the SDSA cells");
+
+    // Stride/offset gather and scatter round-trip over three synthetic positions.
+    constexpr int kPos = 3;
+    const auto byte_of = [](int p, uint64_t col) -> uint8_t { return (uint8_t) ((p * 131 + (int) (col * 17) + 3) & 0xff); };
+    std::vector<std::vector<uint8_t>> card_rows(lay.size());
+    for (size_t c = 0; c < lay.size(); ++c) {
+        card_rows[c].assign((size_t) kPos * (size_t) lay[c].stride(), 0);
+        for (int p = 0; p < kPos; ++p)
+            for (const CardCellSpan& sp : card_cell_spans(lay, (int) c))
+                for (uint64_t i = 0; i < sp.bytes; ++i)
+                    card_rows[c][(size_t) p * (size_t) lay[c].stride() + (size_t) sp.card_offset + (size_t) i] =
+                        byte_of(p, sp.image_offset + i);
+    }
+    std::vector<uint8_t> image((size_t) kPos * (size_t) total, 0);
+    for (size_t c = 0; c < lay.size(); ++c)
+        for (const CardCellSpan& sp : card_cell_spans(lay, (int) c))
+            for (int p = 0; p < kPos; ++p)
+                for (uint64_t i = 0; i < sp.bytes; ++i)
+                    image[(size_t) p * (size_t) total + (size_t) sp.image_offset + (size_t) i] =
+                        card_rows[c][(size_t) p * (size_t) lay[c].stride() + (size_t) sp.card_offset + (size_t) i];
+    bool image_ok = true;
+    for (int p = 0; p < kPos && image_ok; ++p)
+        for (uint64_t col = 0; col < total; ++col)
+            if (image[(size_t) p * (size_t) total + (size_t) col] != byte_of(p, col)) {
+                image_ok = false;
+                break;
+            }
+    check(image_ok, "gathering every card's slab by its stride reproduces the old global cell image");
+    std::vector<std::vector<uint8_t>> back(lay.size());
+    for (size_t c = 0; c < lay.size(); ++c) {
+        back[c].assign((size_t) kPos * (size_t) lay[c].stride(), 0);
+        for (const CardCellSpan& sp : card_cell_spans(lay, (int) c))
+            for (int p = 0; p < kPos; ++p)
+                for (uint64_t i = 0; i < sp.bytes; ++i)
+                    back[c][(size_t) p * (size_t) lay[c].stride() + (size_t) sp.card_offset + (size_t) i] =
+                        image[(size_t) p * (size_t) total + (size_t) sp.image_offset + (size_t) i];
+    }
+    check(back == card_rows, "scattering the image back restores every card's rows");
+
+    // Local state indices map bijectively within each card.
+    std::vector<int> gdp_lo, gdp_n, sdsa_lo, sdsa_n;
+    for (int c = 0; c < 3; ++c) {
+        gdp_lo.push_back(gdp_lo_of(g, first, c));
+        gdp_n.push_back(gdp_n_of(g, first, c));
+        sdsa_lo.push_back(sdsa_lo_of(g, first, c));
+        sdsa_n.push_back(sdsa_n_of(g, first, c));
+    }
+    bool map_ok = true;
+    for (int s = 0; s < g.gdp_layers(); ++s) {
+        const int card = state_owner_card(gdp_lo, gdp_n, s);
+        const int local = card >= 0 ? state_local_index(gdp_lo[(size_t) card], gdp_n[(size_t) card], s) : -1;
+        map_ok = map_ok && card >= 0 && local >= 0 && gdp_lo[(size_t) card] + local == s;
+    }
+    for (int s = 0; s < g.sdsa_layers(); ++s) {
+        const int card = state_owner_card(sdsa_lo, sdsa_n, s);
+        const int local = card >= 0 ? state_local_index(sdsa_lo[(size_t) card], sdsa_n[(size_t) card], s) : -1;
+        map_ok = map_ok && card >= 0 && local >= 0 && sdsa_lo[(size_t) card] + local == s;
+    }
+    check(map_ok && state_owner_card(gdp_lo, gdp_n, -1) == -1 && state_owner_card(gdp_lo, gdp_n, g.gdp_layers()) == -1,
+          "local state indices map each global state to its card's local range");
+    check(state_local_index(0, g.gdp_layers(), 1) == 1 && state_local_index(0, 2, 2) == -1,
+          "a single-card map is the identity and rejects out-of-range states");
+
+    // Fixed state region layout per card against slot_bytes_for_card.
+    Geometry gs = base_geometry();
+    add_block(gs, Kind::Gdp, true);
+    add_block(gs, Kind::Sdsa, false);
+    add_block(gs, Kind::Gdp, true);
+    add_block(gs, Kind::Sdsa, false);
+    const uint64_t whole = fixed_state_bytes_for_card(gs, true, true, gs.gdp_layers());
+    check(whole + (64ull << 20) == slot_bytes_for_card(gs, true, true, gs.gdp_layers()) &&
+              slot_bytes_for_card(gs, true, true, gs.gdp_layers()) == slot_bytes(gs, true),
+          "card 0's fixed layout matches slot_bytes_for_card and the single-card slot_bytes");
+    check(fixed_state_bytes_for_card(gs, true, false, 1) + (64ull << 20) == slot_bytes_for_card(gs, true, false, 1) &&
+              fixed_state_bytes_for_card(gs, true, false, 1) < whole,
+          "a later card's fixed layout omits card 0's head, pick and drafter buffers");
+    check(fixed_state_bytes_for_card(gs, true, false, 0) == 6ull * 256 &&
+              fixed_state_bytes_for_card(gs, false, false, 1) == fixed_state_bytes_for_card(gs, true, false, 1),
+          "a card with no DeltaProduct layers keeps the empty arrays' alignment and never the MTP drafter's rows");
+    check(fixed_state_bytes_for_card(gs, true, true, 0) > fixed_state_bytes_for_card(gs, true, false, 0),
+          "card 0's head buffers are present even with no DeltaProduct layers");
+}
+
+
 }  // namespace
 
 int main() {
@@ -544,5 +667,6 @@ int main() {
     test_equal_six_card_cut();
     test_zero_moe_and_state_cards();
     test_tier_slice_and_slot_bytes();
+    test_card_cells_and_fixed_layout();
     return fail ? 1 : 0;
 }

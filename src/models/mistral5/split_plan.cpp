@@ -155,13 +155,13 @@ uint64_t batch_work_bytes(const Geometry& g, int rows, int64_t ctx) {
 }
 
 // The shared scratch of one card's windows: a session window's, a batch window's when rows batch, and its row tables.
-uint64_t work_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, bool card0) {
+uint64_t work_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, int card) {
     uint64_t sum = 0;
     Work w;
-    work_layout(w, g, kRows, ctx, nullptr, &sum);
+    work_layout_for_card(w, g, card, kRows, ctx, nullptr, &sum);
     if (batch_rows > 0) {
         sum += batch_work_bytes(g, batch_rows, ctx);
-        const int caches = g.sdsa_layers() + (card0 ? 1 : 0);
+        const int caches = g.sdsa_layers() + (card == 0 ? 1 : 0);
         sum += batch_row_tables_bytes(caches);
     }
     return sum;
@@ -190,11 +190,11 @@ uint64_t main_shared_scratch_bytes(const Geometry& g, int64_t ctx, int batch_row
     return sum;
 }
 
-// A session's fixed state on its card: its pick on every card, and card 0's logits, tap and last hidden state and, with
-// the MTP block, the drafter's own buffers.
+// Card 0's fixed state outside its DeltaProduct arrays: its logits, tap and last hidden state, its pick and, with the
+// MTP block, the drafter's own buffers.
 uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0) {
+    if (!card0) return 0;
     uint64_t b = kSessionPickBytes;
-    if (!card0) return b;
     const uint64_t E = (uint64_t) std::max(g.n_embd, 0), V = (uint64_t) std::max(g.n_vocab, 0);
     b += bump_align((uint64_t) kRows * V * 4);
     b += bump_align((uint64_t) kRows * E * 4);
@@ -222,6 +222,17 @@ int block_owner(const std::vector<int>& first, int blocks, int block) {
         const BlockRange r = card_block_range(first, blocks, c);
         if (block >= r.begin && block < r.end) return c;
     }
+    return -1;
+}
+
+int state_local_index(int lo, int n, int global) {
+    const int local = global - lo;
+    return local >= 0 && local < n ? local : -1;
+}
+
+int state_owner_card(const std::vector<int>& lo, const std::vector<int>& count, int global) {
+    for (int c = 0; c < (int) lo.size() && c < (int) count.size(); ++c)
+        if (state_local_index(lo[(size_t) c], count[(size_t) c], global) >= 0) return c;
     return -1;
 }
 
@@ -343,34 +354,66 @@ namespace {
 uint64_t bump_bytes(uint64_t bytes) { return (std::max<uint64_t>(bytes, 16) + 255) & ~255ull; }
 }  // namespace
 
-uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers) {
+uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     const int64_t ng = std::max(gdp_layers, 0);
     uint64_t bytes = 0;
     const auto add = [&](uint64_t b) { bytes += bump_bytes(b); };
-    add((uint64_t) ng * (uint64_t) sf * 4);                     // gs
-    add((uint64_t) ng * (uint64_t) sf * 4);                     // gs_win
-    add((uint64_t) ng * (uint64_t) std::max(g.gdp.conv - 1, 0) * (uint64_t) cc * 4);   // gconv
-    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) cc * 4);  // rec_in
-    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) cc * 4);  // rec_conv
-    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) ab * 4);  // rec_ab
+    add((uint64_t) ng * (uint64_t) sf * 4);                                                   // gs
+    add((uint64_t) ng * (uint64_t) sf * 4);                                                   // gs_win
+    add((uint64_t) ng * (uint64_t) std::max(g.gdp.conv - 1, 0) * (uint64_t) cc * 4);          // gconv
+    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) cc * 4);                                // rec_in
+    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) cc * 4);                                // rec_conv
+    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) ab * 4);                                // rec_ab
     if (card0) {
-        add((uint64_t) kRows * (uint64_t) g.n_vocab * 4);       // logits
-        add((uint64_t) kRows * (uint64_t) E * 4);               // tap
-        add((uint64_t) E * 4);                                  // h_last
+        add((uint64_t) kRows * (uint64_t) g.n_vocab * 4);                                     // logits
+        add((uint64_t) kRows * (uint64_t) E * 4);                                             // tap
+        add((uint64_t) E * 4);                                                                // h_last
+        add(4ull * 32);                                                                       // pick
+        if (mtp) {
+            add((uint64_t) kMaxDrafts * bk::kLogprobStride * 4);
+            add((uint64_t) (2 * kMaxDrafts + 1) * 4);
+        }
     }
-    add(4ull * 32);                                             // pick
-    if (mtp && card0) {
-        add((uint64_t) kMaxDrafts * bk::kLogprobStride * 4);
-        add((uint64_t) (2 * kMaxDrafts + 1) * 4);
-    }
-    return bytes + (64ull << 20);   // and its windows' graphs
+    return bytes;
+}
+
+uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers) {
+    return fixed_state_bytes_for_card(g, mtp, card0, gdp_layers) + (64ull << 20);   // and its windows' graphs
 }
 uint64_t cell_bytes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end) {
     uint64_t sum = 0;
     for (const uint64_t b : cell_sizes_for_card(g, kv, mtp, block_begin, block_end)) sum += align16(b);
     return sum;
+}
+
+std::vector<CardCells> cards_cells_layout(const Geometry& g, KvFmt kv, bool mtp, const std::vector<int>& block_begin,
+                                          const std::vector<int>& block_end) {
+    const int n = std::min((int) block_begin.size(), (int) block_end.size());
+    std::vector<CardCells> out((size_t) std::max(n, 0));
+    uint64_t at = 0;
+    for (int c = 0; c < n; ++c) {
+        CardCells& l = out[(size_t) c];
+        l.sdsa_bytes = cell_bytes_for_card(g, kv, false, block_begin[(size_t) c], block_end[(size_t) c]);
+        l.image_offset = at;
+        at += l.sdsa_bytes;
+    }
+    const uint64_t mtp_cell = align16(kv_row_bytes(KvFmt::Bf16)) + align16(kIdxRowBytes);
+    for (int c = 0; c < n; ++c) {
+        out[(size_t) c].mtp_image_offset = at;
+        if (c == 0 && mtp) out[(size_t) c].mtp_bytes = mtp_cell;
+    }
+    return out;
+}
+
+std::vector<CardCellSpan> card_cell_spans(const std::vector<CardCells>& layouts, int card) {
+    std::vector<CardCellSpan> out;
+    if (card < 0 || card >= (int) layouts.size()) return out;
+    const CardCells& l = layouts[(size_t) card];
+    if (l.sdsa_bytes) out.push_back({0, l.image_offset, l.sdsa_bytes});
+    if (l.mtp_bytes) out.push_back({l.sdsa_bytes, l.mtp_image_offset, l.mtp_bytes});
+    return out;
 }
 
 SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRequest& flags, KvFmt kv, int64_t ctx,
@@ -391,7 +434,7 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
     for (int c = 0; c < n; ++c) {
         const bool card0 = c == 0;
         const uint64_t fixed = PromptPath::reserve_bytes(g, ctx) +
-                               work_scratch_bytes(g, ctx, batch_rows, card0) +
+                               work_scratch_bytes(g, ctx, batch_rows, c) +
                                (uint64_t) sess * session_fixed_bytes(g, mtp, card0) +
                                kModuleRoom +
                                (card0 ? main_card_bytes(pack, g, kv, ctx, card0_has_mtp, vision) +

@@ -4,6 +4,7 @@
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/expert_plan.hpp"
@@ -11,6 +12,7 @@
 #include "basalt/kernels/logprobs.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/split_plan.hpp"
 
 #include <algorithm>
 
@@ -120,17 +122,10 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.io = (int32_t*) a((size_t) 2 * R * 4);
 }
 
-// A session's per-position cells, side by side in one range of its KV pool (core::PooledKv::add_cells): each sparse
-// attention layer's key/value row and indexer key, then the MTP block's.
-std::vector<uint64_t> cell_sizes(const Geometry& g, KvFmt kv, bool mtp) {
-    std::vector<uint64_t> per;
-    for (int i = 0; i < g.sdsa_layers(); ++i) per.insert(per.end(), {(uint64_t) kv_row_bytes(kv), (uint64_t) kIdxRowBytes});
-    if (mtp) per.insert(per.end(), {(uint64_t) kv_row_bytes(KvFmt::Bf16), (uint64_t) kIdxRowBytes});
-    return per;
-}
 
 // A session's own state, one fixed region of its KV pool (core::PooledKv::add_fixed), backed with its first position: the
-// DeltaProduct states and records, its window's logits and final states, its picks, its drafter's own rows.
+// card's DeltaProduct states and records and, on card 0, its window's logits and final states, its pick, and its drafter's
+// own rows.
 struct Own {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
     float *logits = nullptr, *h_last = nullptr;
@@ -138,13 +133,14 @@ struct Own {
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
+void lay_own(Own& o, const Geometry& g, bool card0, int gdp_layers, int rows, A&& a) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
-    const int ng = g.gdp_layers();
+    const int64_t ng = std::max(gdp_layers, 0);
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
-    o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
-    o.rec_in = f((int64_t) ng * rows * cc), o.rec_conv = f((int64_t) ng * rows * cc), o.rec_ab = f((int64_t) ng * rows * ab);
+    o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f(ng * std::max(g.gdp.conv - 1, 0) * cc);
+    o.rec_in = f(ng * rows * cc), o.rec_conv = f(ng * rows * cc), o.rec_ab = f(ng * rows * ab);
+    if (!card0) return;
     o.logits = f((int64_t) rows * g.n_vocab);
     o.h_last = f((rows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 2 * rows);
@@ -178,12 +174,12 @@ void lay_draft_own(Drafts& d, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
-// The bytes of a session's fixed region.
-uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
+// The bytes of a card's fixed region.
+uint64_t fixed_bytes(const Geometry& g, bool mtp, bool card0, int gdp_layers, int rows) {
     Bump b;
     Own o;
-    lay_own(o, g, rows, b);
-    if (mtp) {
+    lay_own(o, g, card0, gdp_layers, rows, b);
+    if (mtp && card0) {
         Drafts d;
         lay_draft_own(d, b);
     }
@@ -212,15 +208,17 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
     // PromptPath::alloc_all distinguishes a recoverable allocation failure from other CUDA errors.
     return ok;
 }
-
+bool work_layout_for_card(Work& w, const Geometry& g, int card, int R, int64_t context, std::vector<void*>* bufs,
+                          uint64_t* bytes) {
+    (void) card;
+    return work_layout(w, g, R, context, bufs, bytes);
+}
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
-    uint64_t sum = 0;
-    for (const uint64_t b : cell_sizes(g, kv, mtp)) sum += (b + 15) / 16 * 16;
-    return sum;
+    return cell_bytes_for_card(g, kv, mtp, 0, (int) g.blocks.size());
 }
 
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
-    return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
+    return fixed_state_bytes_for_card(g, mtp, true, g.gdp_layers(), rows) + (64ull << 20);   // and its windows' graphs
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
@@ -382,7 +380,11 @@ bool Mistral5Model::shared_init(std::string& err) {
 
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
-    if (backed_ > 0) pk_.trim(0, m_.kv_pool());
+    if (backed_ > 0)
+        for (int c = 0; c < (int) cards_.size(); ++c) {
+            const core::OnDevice on(m_.card_device(c));
+            cards_[(size_t) c].pk_.trim(0, m_.kv_pool(c));
+        }
     for (cudaEvent_t& e : stage_ev_)
         if (e) cudaEventDestroy(e);
     graphs_.clear();
@@ -393,6 +395,25 @@ Session::~Session() {
 
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
+int Session::gdp_card_of_state(int global) const {
+    if (m_.cards() <= 1) return 0;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (state_local_index(m_.gdp_lo(c), m_.gdp_n(c), global) >= 0) return c;
+    return 0;
+}
+
+int Session::sdsa_card_of_state(int global) const {
+    if (m_.cards() <= 1) return 0;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (state_local_index(m_.sdsa_lo(c), m_.sdsa_n(c), global) >= 0) return c;
+    return 0;
+}
+
+const SdsaCache& Session::sdsa_cache(int global) const {
+    const int card = sdsa_card_of_state(global);
+    return cards_[(size_t) card].caches_[(size_t) sdsa_state_index(card, global)];
+}
+
 bool Session::init(std::string& err) {
     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
     side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
@@ -402,30 +423,68 @@ bool Session::init(std::string& err) {
             return false;
         }
     w_ = m_.batch().solo;
-    // the cells: every cache's of a position side by side in one range of the pool, backed as the conversation grows
     const bool mtp = m_.mtp() != nullptr;
-    std::vector<void*> at;
-    cs_ = pk_.add_cells(cell_sizes(g_, m_.kv_fmt(), mtp), m_.context(), at, err);
-    if (cs_ == 0) return false;
-    cells_ = (uint8_t*) *std::min_element(at.begin(), at.end());
-    caches_.assign((size_t) g_.sdsa_layers(), SdsaCache{});
-    for (size_t i = 0; i < caches_.size(); ++i)
-        caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
-    if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
-    // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
-    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
-    if (!fixed) return false;
-    Bump b{fixed, 0};
-    Own o;
-    lay_own(o, g_, w_.R, b);
-    if (mtp) {
-        const Drafts& d = m_.batch().draft;
-        ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
-        lay_draft_own(ds_, b);
+    cs_ = 0;
+    mtp_cache_ = SdsaCache{};
+    cards_.clear();
+    cards_.resize((size_t) m_.cards());
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        CardSession& cs = cards_[(size_t) c];
+        const bool card0 = c == 0;
+        const bool card_mtp = mtp && card0;
+        cs.card = c;
+        cs.device = m_.card_device(c);
+        cs.gdp_lo_ = m_.gdp_lo(c);
+        cs.gdp_n_ = m_.gdp_n(c);
+        cs.sdsa_lo_ = m_.sdsa_lo(c);
+        cs.sdsa_n_ = m_.sdsa_n(c);
+        // this card's cells in its pool: its sparse-attention layers, then the MTP block's on card 0
+        const int begin = m_.block_begin(c), end = m_.block_end(c);
+        const std::vector<uint64_t> per = cell_sizes_for_card(g_, m_.kv_fmt(), card_mtp, begin, end);
+        std::vector<void*> at;
+        cs.cs_card_ = per.empty() ? 0 : cs.pk_.add_cells(per, m_.context(), at, err);
+        if (!per.empty() && cs.cs_card_ == 0) return false;
+        cs.cells_ = at.empty() ? nullptr : (uint8_t*) *std::min_element(at.begin(), at.end());
+        cs.caches_.assign((size_t) cs.sdsa_n_, SdsaCache{});
+        size_t cache_at = 0;
+        for (int bi = begin; bi < end; ++bi) {
+            const BlockWeights& b = m_.blocks()[(size_t) bi];
+            if (b.b.kind != Kind::Sdsa) continue;
+            const int local = sdsa_state_index(c, b.state);
+            if (local < 0 || local >= cs.sdsa_n_ || 2 * cache_at + 1 >= at.size()) {
+                err = "mistral5: a sparse-attention cache is not on its card";
+                return false;
+            }
+            cs.caches_[(size_t) local] = SdsaCache{(uint8_t*) at[2 * cache_at], (uint8_t*) at[2 * cache_at + 1], m_.kv_fmt(), cs.cs_card_};
+            ++cache_at;
+        }
+        if (card_mtp) {
+            if (2 * cache_at + 1 >= at.size()) {
+                err = "mistral5: the MTP cache is not on its card";
+                return false;
+            }
+            mtp_cache_ = SdsaCache{(uint8_t*) at[2 * cache_at], (uint8_t*) at[2 * cache_at + 1], KvFmt::Bf16, cs.cs_card_};
+        }
+        // the state: one fixed region per card, backed with the first position (its pages zeroed; settle(0) clears it)
+        const uint64_t own_bytes = fixed_bytes(g_, mtp, card0, cs.gdp_n_, w_.R);
+        uint8_t* fixed = (uint8_t*) cs.pk_.add_fixed(own_bytes, err);
+        if (!fixed) return false;
+        Bump b{fixed, 0};
+        Own o;
+        lay_own(o, g_, card0, cs.gdp_n_, w_.R, b);
+        cs.gs_ = o.gs, cs.gs_win_ = o.gs_win, cs.gconv_ = o.gconv, cs.rec_in_ = o.rec_in, cs.rec_conv_ = o.rec_conv, cs.rec_ab_ = o.rec_ab;
+        cs.gs_floats_ = (size_t) cs.gdp_n_ * g_.gdp.heads * kGdpV * kGdpK;
+        if (card0) {
+            if (mtp) {
+                const Drafts& d = m_.batch().draft;
+                ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
+                lay_draft_own(ds_, b);
+            }
+            logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
+        }
+        cs_ += cs.cs_card_;
     }
-    gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
-    gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
-    logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
     void* h = nullptr;
     if (cudaHostAlloc(&h, (size_t) kStage * 2 * w_.R * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
@@ -467,8 +526,14 @@ bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
-        cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
-        cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
+        for (int c = 0; c < m_.cards(); ++c) {
+            CardSession& cs = cards_[(size_t) c];
+            const core::OnDevice on(m_.card_device(c));
+            const cudaStream_t st = stream_of(c);
+            if (cs.gs_floats_ > 0) cudaMemsetAsync(cs.gs_, 0, cs.gs_floats_ * 4, st);
+            if (cs.gdp_n_ > 0 && g_.gdp.conv > 1)
+                cudaMemsetAsync(cs.gconv_, 0, (size_t) cs.gdp_n_ * (size_t) (g_.gdp.conv - 1) * (size_t) g_.gdp.conv_cols() * 4, st);
+        }
         return true;
     }
     if (win_rows_ == 0) {
@@ -487,26 +552,43 @@ bool Session::settle(int64_t pos, std::string& err) {
     const int n = (int) kept;
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
-    const int64_t cc = gs.conv_cols();
+    const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
+    const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
     const int stride = win_rows_ > kRows ? kSoloRows : kRows;
-    if (n < win_rows_ && stride > kRows) {
-        // The multi-layer replay uses the batch stride. Replay a wider partial record one layer at a time.
-        const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
-        for (int l = 0; l < g_.gdp_layers(); ++l) {
-            const size_t first = (size_t) l * stride;
-            gdp_commit(rec_conv_ + first * cc, rec_ab_ + first * gs.heads * (1 + gs.n), gs_ + l * sf, 1, n, gs, stream_);
+    if (n < win_rows_) {
+        // Replay the kept rows into each layer's own state one layer at a time, so the record stride may differ
+        // from kRows (a wider verification window).
+        const std::vector<BlockWeights>& blocks = m_.blocks();
+        for (size_t bi = 0; bi < blocks.size(); ++bi) {
+            const BlockWeights& b = blocks[bi];
+            if (b.b.kind != Kind::Gdp) continue;
+            const int card = card_of_block(bi);
+            CardSession& cs = cards_[(size_t) card];
+            const int local = gdp_state_index(card, b.state);
+            const core::OnDevice on(m_.card_device(card));
+            gdp_commit(cs.rec_conv_ + (size_t) local * stride * cc, cs.rec_ab_ + (size_t) local * stride * abw,
+                       cs.gs_ + (size_t) local * sf, 1, n, gs, stream_of(card));
         }
-    } else if (n < win_rows_) {
-        gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
     } else if (graphs_.empty()) {
         // Batch windows read both addresses from the segment table staged each time.
         // Once a solo graph captures them the two buffers must stay in their roles.
-        std::swap(gs_, gs_win_);
+        for (int c = 0; c < m_.cards(); ++c) std::swap(cards_[(size_t) c].gs_, cards_[(size_t) c].gs_win_);
     } else {
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+        for (int c = 0; c < m_.cards(); ++c) {
+            CardSession& cs = cards_[(size_t) c];
+            if (cs.gs_floats_ == 0) continue;
+            const core::OnDevice on(m_.card_device(c));
+            cudaMemcpyAsync(cs.gs_, cs.gs_win_, cs.gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_of(c));
+        }
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    for (int c = 0; c < m_.cards(); ++c) {
+        CardSession& cs = cards_[(size_t) c];
+        if (cs.gdp_n_ <= 0) continue;
+        const core::OnDevice on(m_.card_device(c));
+        gdp_conv_commit(cs.rec_in_, cc, (int64_t) stride * cc, cs.gconv_, cs.gdp_n_, n, gs, stream_of(c));
+    }
     if (m_.mtp()) {
+        const core::OnDevice on(m_.card_device(0));
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
         if (from < to) {

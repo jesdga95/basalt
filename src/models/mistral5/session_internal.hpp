@@ -69,6 +69,10 @@ struct PromptBuffers;
 uint64_t prompt_work_bytes(const Geometry& g, int R, int64_t context, bool share);
 bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffers& bufs);
 
+/// The same layout for card `card`: the forward's scratch is the same on every card.
+bool work_layout_for_card(Work& w, const Geometry& g, int card, int R, int64_t context, std::vector<void*>* bufs,
+                          uint64_t* bytes);
+
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
     Work w;
@@ -121,6 +125,22 @@ struct BatchScratch {
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err);
 
+/// One card's session state: its cells and fixed DeltaProduct arrays in its own KV pool, and its sparse-attention
+/// caches by card-local layer index. Card 0 also holds the MTP block's cache (Session::mtp_cache_).
+struct CardSession {
+    core::PooledKv pk_;
+    int64_t cs_card_ = 0;                // this card's cell stride
+    uint8_t* cells_ = nullptr;           // its cells' range: position p's at cells_ + p * cs_card_ (null: no cells)
+    std::vector<SdsaCache> caches_;      // [card-local sparse attention layer]
+    float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
+    float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
+    size_t gs_floats_ = 0;
+    int card = 0, device = 0;
+    int gdp_lo_ = 0, gdp_n_ = 0;
+    int sdsa_lo_ = 0, sdsa_n_ = 0;
+};
+
+
 class Session final : public model::BatchSession {
 public:
     explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
@@ -146,7 +166,10 @@ public:
     }
     int window_limit(int64_t pos) const override {
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
-        return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+        if (max_lookup_window() <= max_window()) return 0;
+        for (int c = 0; c < cards(); ++c)
+            if (card_state(c).pk_.growth(pos + w_.R) != 0) return max_window();
+        return 0;
     }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
@@ -224,12 +247,25 @@ private:
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
     // session.cpp
+    // per-card state and its indexes (one card: identity, card 0)
+    int cards() const { return m_.cards(); }
+    cudaStream_t stream_of(int card) const { return card == 0 ? stream_ : nullptr; }
+    CardSession& card_state(int card) { return cards_[(size_t) card]; }
+    const CardSession& card_state(int card) const { return cards_[(size_t) card]; }
+    int card_of_block(size_t block) const { return m_.card_of_block(block); }
+    int gdp_state_index(int card, int global) const { return global - m_.gdp_lo(card); }
+    int sdsa_state_index(int card, int global) const { return global - m_.sdsa_lo(card); }
+    int gdp_card_of_state(int global) const;
+    int sdsa_card_of_state(int global) const;
+    const SdsaCache& sdsa_cache(int global) const;
+
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
     model::Result ensured(int64_t positions);
+    bool take_back(std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
@@ -275,17 +311,10 @@ private:
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     Work w_;                                  // a window's (the shared BatchScratch::solo)
-    core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
+    std::vector<CardSession> cards_;          // [card]: its cells, caches and fixed state (card 0 also has the head)
+    int64_t cs_ = 0;                          // the cell stride of the conversation image (every card's cells)
     int64_t backed_ = 0;                      // the positions backed
-    int64_t cs_ = 0;                          // the cell stride
-    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
-    std::vector<SdsaCache> caches_;           // [sparse attention layer]
-    SdsaCache mtp_cache_;
-    // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories
-    // ([layer][conv - 1][conv_cols]); a window's rows' inputs, convolutions and decays ([layer][record stride][...])
-    float *gs_ = nullptr, *gs_win_ = nullptr, *gconv_ = nullptr;
-    float *rec_in_ = nullptr, *rec_conv_ = nullptr, *rec_ab_ = nullptr;
-    size_t gs_floats_ = 0;
+    SdsaCache mtp_cache_;                     // the MTP block's cache (card 0)
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: keys' bound, head rows, rows
     std::set<uint64_t> direct_;
     std::set<uint64_t> nocapture_;   // shapes whose graph found no device memory: they run direct

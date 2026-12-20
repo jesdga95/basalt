@@ -80,7 +80,7 @@ void Session::stage_row_kv(int slot, bool mtp) {
         for (int r = sg.row0; r < sg.row0 + sg.rows; ++r) {
             if (mtp) h[(size_t) (L - 1) * kBatchCap + r] = sg.s->mtp_cache_.kv;
             else
-                for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->caches_[(size_t) l].kv;
+                for (int l = 0; l + 1 < L; ++l) h[(size_t) l * kBatchCap + r] = sg.s->sdsa_cache(l).kv;
         }
     const size_t first = mtp ? (size_t) (L - 1) * kBatchCap : 0, n = mtp ? kBatchCap : (size_t) (L - 1) * kBatchCap;
     cudaMemcpyAsync(b.row_kv + first, h + first, n * sizeof(void*), cudaMemcpyHostToDevice, stream_);
@@ -88,7 +88,8 @@ void Session::stage_row_kv(int slot, bool mtp) {
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Session& t = *segs_[i].s;
-        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
+        const CardSession& c0 = t.card_state(0);
+        gs[i] = GdpSeg{c0.gconv_, c0.rec_in_, c0.rec_conv_, c0.rec_ab_, c0.gs_, c0.gs_win_, segs_[i].row0, segs_[i].rows};
     }
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
 }

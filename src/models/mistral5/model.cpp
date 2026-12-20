@@ -903,9 +903,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     return {};
 }
 
-uint64_t Mistral5Model::prompt_room() const {
-    const uint64_t held = prompt_->held_bytes();
-    const uint64_t reserve = prompt_reserve_bytes();
+uint64_t Mistral5Model::prompt_room() const { return prompt_room(0); }
+
+uint64_t Mistral5Model::prompt_room(int card) const {
+    const uint64_t held = card == 0 && prompt_ ? prompt_->held_bytes() : 0;
+    const uint64_t reserve = prompt_reserve_bytes(card);
     return reserve > held ? reserve - held : 0;
 }
 

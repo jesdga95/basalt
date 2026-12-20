@@ -125,9 +125,12 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
+    const int card = gdp_card_of_state(b.state);
+    CardSession& cs = cards_[(size_t) card];
+    const int local = gdp_state_index(card, b.state);
     const bool batch = !segs_.empty();
     const int stride = rows > kRows ? kSoloRows : kRows;
-    float* ab = window && !batch ? rec_ab_ + (size_t) b.state * stride * abw : w.ab;
+    float* ab = window && !batch ? cs.rec_ab_ + (size_t) local * stride * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
     if (w.prompt_rows(rows)) {
         prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
@@ -135,8 +138,8 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
         mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
         bf16(w, b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
     }
-    float* st = gs_ + (size_t) b.state * sf;
-    float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
+    float* st = cs.gs_ + (size_t) local * sf;
+    float* cst = cs.gconv_ + (size_t) local * (s.conv - 1) * cc;
     if (window) {
         if (batch) {   // every segment in one launch each, on its own session's history, records and states
             const GdpOff off{(int64_t) b.state * (s.conv - 1) * cc, (int64_t) b.state * kRows * cc, (int64_t) b.state * kRows * abw,
@@ -146,11 +149,11 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                                stream_);
             gdp_scan_segs(abw, s, w.go, m_.batch().gseg, nseg, off, stream_);
         } else {
-            float* in = rec_in_ + (size_t) b.state * stride * cc;
-            float* conv = rec_conv_ + (size_t) b.state * stride * cc;
+            float* in = cs.rec_in_ + (size_t) local * stride * cc;
+            float* conv = cs.rec_conv_ + (size_t) local * stride * cc;
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+            gdp_scan(conv, ab, abw, st, cs.gs_win_ + (size_t) local * sf, rows, s, w.go, stream_);
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
@@ -164,7 +167,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
-    return state == kMtpState ? sg.s->mtp_cache_ : sg.s->caches_[(size_t) state];
+    return state == kMtpState ? sg.s->mtp_cache_ : sg.s->sdsa_cache(state);
 }
 
 // The keys, values and indexer keys of the rows' attention inputs `x` into the cache; the indexer's query codes and head
@@ -403,7 +406,11 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step(attn, {}, 1);
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
-        else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        else {
+            const int card = card_of_block(bi);
+            const int local = sdsa_state_index(card, b.state);
+            sdsa(w, b.sdsa, card_state(card).caches_[(size_t) local], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
+        }
         pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
         if (b.moe.layer < 0) continue;
         ffn(b, b.moe.sh_up, b.moe.sh_down);

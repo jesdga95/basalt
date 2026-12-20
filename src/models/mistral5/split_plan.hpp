@@ -24,6 +24,10 @@ struct BlockRange {
 BlockRange card_block_range(const std::vector<int>& first, int blocks, int card);
 /// The card that runs `block`, -1 when a cut does not cover it.
 int block_owner(const std::vector<int>& first, int blocks, int block);
+/// The card-local index of global state `global` on a card whose first is `lo` and count `n`; -1 outside.
+int state_local_index(int lo, int n, int global);
+/// The card owning global state `global` among the per-card `lo`/`count` ranges; -1 when none.
+int state_owner_card(const std::vector<int>& lo, const std::vector<int>& count, int global);
 
 /// The global MoE layer (Block::moe) of each card's first MoE block: the MoE blocks before it. `pack.experts` uses the same
 /// indices, with the MTP layer last when the model has one.
@@ -62,6 +66,26 @@ std::vector<uint64_t> cell_sizes_for_card(const Geometry& g, KvFmt kv, bool mtp,
 /// The per-position cell bytes of `card`'s blocks: the aligned sum of cell_sizes_for_card.
 uint64_t cell_bytes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end);
 
+/// One card's cell layout within a position's shared cell image: its sparse-attention cells (a prefix of its stride),
+/// the MTP block's cell after them on card 0, and where each lands in the image.
+struct CardCells {
+    uint64_t sdsa_bytes = 0;        ///< aligned bytes of the card's sparse-attention cells in a position
+    uint64_t mtp_bytes = 0;         ///< aligned bytes of the MTP cell (card 0 when the model has MTP)
+    uint64_t image_offset = 0;      ///< its sparse-attention cells' byte offset in the image's position
+    uint64_t mtp_image_offset = 0;  ///< the MTP cell's byte offset in the image's position
+    uint64_t stride() const { return sdsa_bytes + mtp_bytes; }
+};
+/// The per-card cell layout for `cards` cards with block ranges `block_begin[i]..block_end[i]`: the strides sum to
+/// cell_bytes(g, kv, mtp), the sparse-attention slabs follow block order and the MTP cell is last.
+std::vector<CardCells> cards_cells_layout(const Geometry& g, KvFmt kv, bool mtp, const std::vector<int>& block_begin,
+                                          const std::vector<int>& block_end);
+/// A byte span of one card's cell row mapped to the shared image row.
+struct CardCellSpan {
+    uint64_t card_offset = 0, image_offset = 0, bytes = 0;
+};
+/// The spans of card `card`'s cells in the shared image: its sparse-attention cells, then card 0's MTP cell.
+std::vector<CardCellSpan> card_cell_spans(const std::vector<CardCells>& layouts, int card);
+
 /// A split card's expert tier layers: the global MoE layer of each local tier layer, in local tier order (its block MoE
 /// layers in block order, then the MTP layer g.n_moe last on card 0 when `mtp`), and their copy weights when the model's
 /// layer-weight table applies to `n_expert_layers` (empty otherwise).
@@ -72,9 +96,12 @@ struct TierLayerSlice {
 TierLayerSlice split_tier_slice(const Geometry& g, const std::vector<int>& first, int card, bool mtp, int n_expert_layers);
 
 /// The device bytes of one slot's own fixed state and window graphs on a card: its `gdp_layers` DeltaProduct layers'
-/// states and records, the card's pick, and on card 0 the logits, final states and, with the MTP block, the drafter's own
-/// rows, plus the graphs' room.
+/// states and records, and on card 0 the logits, final states, pick and, with the MTP block, the drafter's own rows, plus
+/// the graphs' room.
 uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers);
+/// The bytes of one slot's fixed state region on a card (without its windows' graphs): its DeltaProduct arrays sized for
+/// `gdp_layers` layers, and on card 0 the logits, tap, last hidden state, pick and, with MTP, the drafter's own rows.
+uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers);
 
 /// A split start's plan: the byte spec and cut model::split_cut makes, and the maps each card's blocks use.
 struct SplitPlan {
