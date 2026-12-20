@@ -1,6 +1,7 @@
 // tests/kernels/q8_wide_window_test.cpp - the window gemm on Q8 planes at a routed-expert model's shapes: a window of more than 16 rows
 // (batched sessions) must give each row the same bits as the same rows in windows of 16 or fewer.  Single matrices, the groups
 // a layer runs together, and the BF16 residual add.
+#include "basalt/kernels/q8_mma.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
 #include <cuda_bf16.h>
@@ -129,9 +130,61 @@ void run(const char* name, std::vector<int64_t> rows, int64_t K, bool add_bf16, 
     fails += bad != 0;
     (void) total;
 }
+
+// The sliced Q8 product widens pairs of signed bytes to BF16. Unit scales and small integer
+// activations make every product and partial sum exactly representable, including at -128.
+void sliced_pairs() {
+    namespace q8 = basalt::kernels::q8mma;
+    constexpr int rows = 2560, k = 2048, cols = 16;
+    std::mt19937 gen(123);
+    std::vector<int8_t> codes(rows * k);
+    for (auto& v : codes) v = (int8_t) ((int) (gen() % 256) - 128);
+    for (int i = 0; i < 65536; ++i) {   // every adjacent byte pair
+        codes[2 * i] = (int8_t) ((i & 255) - 128);
+        codes[2 * i + 1] = (int8_t) ((i >> 8) - 128);
+    }
+    std::vector<__half> scales(rows * k / 32, __float2half(1.0f));
+    std::vector<__nv_bfloat16> x(cols * k);
+    std::vector<int8_t> xi(cols * k);
+    std::vector<float> want(cols * rows), got(cols * rows);
+    for (int j = 0; j < cols * k; ++j) {
+        xi[j] = (int8_t) ((int) (gen() % 15) - 7);
+        x[j] = __float2bfloat16((float) xi[j]);
+    }
+    for (int t = 0; t < cols; ++t)
+        for (int r = 0; r < rows; ++r) {
+            int dot = 0;
+            for (int j = 0; j < k; ++j) dot += codes[r * k + j] * xi[t * k + j];
+            want[t * rows + r] = (float) dot;
+        }
+    uint8_t *w = nullptr, *d = nullptr;
+    uint16_t* dx = nullptr;
+    float* y = nullptr;
+    cudaMalloc(&w, codes.size());
+    cudaMalloc(&d, scales.size() * 2);
+    cudaMalloc(&dx, x.size() * 2);
+    cudaMalloc(&y, got.size() * 4);
+    const bool ready = cudaMemcpy(w, codes.data(), codes.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(d, scales.data(), scales.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+                       cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice) == cudaSuccess && y;
+    const q8::Seg seg{w, d, rows, y, rows};
+    for (int t : {4, 8, 16}) {
+        if (ready) q8::run(q8::Table::Split, &seg, 1, k, dx, t, nullptr);
+        const size_t bytes = (size_t) t * rows * sizeof(float);
+        const bool ok = ready && cudaMemcpy(got.data(), y, bytes, cudaMemcpyDeviceToHost) == cudaSuccess &&
+                        std::equal(got.begin(), got.begin() + t * rows, want.begin());
+        std::printf("Q8 signed pairs T=%d: %s\n", t, ok ? "exact" : "MISMATCH");
+        fails += !ok;
+    }
+    cudaFree(w);
+    cudaFree(d);
+    cudaFree(dx);
+    cudaFree(y);
+}
 }  // namespace
 
 int main() {
+    sliced_pairs();
     for (int T : {20, 24, 32}) {
         run("gate_shexp 512 x2048", {512}, 2048, false, T);
         run("down_shexp 2048 x512", {2048}, 512, false, T);

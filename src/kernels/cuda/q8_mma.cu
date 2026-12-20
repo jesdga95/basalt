@@ -327,7 +327,12 @@ __device__ __forceinline__ void cp_async_ca16(void* dst, const void* src, int by
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n" ::"r"(smem_addr(dst)), "l"(src), "r"(bytes));
 }
 __device__ __forceinline__ unsigned i8x2_bf16x2(unsigned w) {
-    const __nv_bfloat162 p = __floats2bfloat162_rn((float) (int8_t) (w & 0xffu), (float) (int8_t) ((w >> 8) & 0xffu));
+    // Each low seven-bit field is the fraction of 128 + (code & 127).
+    // Subtract 128 for nonnegative bytes, 256 for negative bytes.
+    const unsigned pair = __byte_perm(w, 0x43434343u, 0x4140);
+    const unsigned value = pair & 0xff7fff7fu, bias = pair & 0xff80ff80u;
+    const __nv_bfloat162 p = __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&value),
+                                    *reinterpret_cast<const __nv_bfloat162*>(&bias));
     return *reinterpret_cast<const unsigned*>(&p);
 }
 
