@@ -178,9 +178,10 @@ int vision(Context& context) {
             basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
             return 1;
         }
-        basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in pinned memory, an image borrows up "
+        basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
                              "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                     (double) vis_enc.weights_bytes() / 1048576.0, (double) tmp_bytes / 1073741824.0,
+                     (double) vis_enc.weights_bytes() / 1048576.0,
+                     vis_enc.weights_pinned() ? "pinned" : "pageable", (double) tmp_bytes / 1073741824.0,
                      std::chrono::duration<double>(Clock::now() - t0).count());
     }
 

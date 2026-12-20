@@ -36,16 +36,19 @@ constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
 constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
 
-// --kv's word as the cache format (the adapter checked it: fp16, fp8 or int8)
-KvType kv_type_of(const std::string& kv) { return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : KvType::F16; }
+// --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
+KvType kv_type_of(const std::string& kv) {
+    return kv == "fp8" ? KvType::F8 : kv == "int8" ? KvType::I8 : kv == "nvfp4" ? KvType::N4 : KvType::F16;
+}
 
-uint64_t cell_bytes(const Geometry& g, KvType kv) { return (uint64_t) kv_cell_bytes(kv, g.n_kv, g.hd); }
+// A cell of a window layer (`window`) or a global one under --kv `kv`
+uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 
 // One conversation's caches and fixed region at `context` positions.
 uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
     uint64_t n = pool_fixed_bytes(g, drafter);
     for (int l = 0; l < g.n_layers; ++l)
-        n += 2 * cell_bytes(g, kv) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
+        n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
     return n;
 }
 
@@ -57,8 +60,8 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
     ring_cap = ring_cells(g);
     for (int l = l0; l < (l1 < 0 ? g.n_layers : l1); ++l) {
         std::vector<uint64_t>& to = g.swa[(size_t) l] ? ring : full;
-        to.push_back(cell_bytes(g, kv));
-        to.push_back(cell_bytes(g, kv));
+        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
+        to.push_back(cell_bytes(g, kv, g.swa[(size_t) l]));
     }
 }
 
@@ -245,12 +248,12 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     return m.scale != nullptr;
 }
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
 
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions) {
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter) {
     Pack p;
     p.geo = g;
-    return attach_bytes(p, context, kv, sessions) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -270,7 +273,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     cut_.devices = {device_};
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
-        split_vision_ = vision_room(pack_, req.vision);
+        split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
         if (!split_open(req.gpus, err)) return {model::Status::Error, err};
     }
     desc_.arch = "museglimmer";
@@ -350,11 +353,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             return true;
         };
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
-        vision_extra = vision_room(pack_, true);
+        vision_extra = vision_room(pack_, true, has_drafter());
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
                           "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g) / (double) kGiB);
+                          (double) PromptPath::bytes(g, has_drafter()) / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
@@ -372,7 +375,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, has_drafter()) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
@@ -456,7 +459,7 @@ uint64_t MuseGlimmerModel::position_bytes(int card) const {
     const Geometry& g = pack_.geo;
     uint64_t n = 0;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_);
+        if (!g.swa[(size_t) l] && (card < 0 || card_of(l) == card)) n += 2 * cell_bytes(g, kv_, false);
     return n;
 }
 
@@ -470,13 +473,13 @@ uint64_t MuseGlimmerModel::pool_room(int card) const {
 
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
 // what they leave.
-uint64_t vision_room(const Pack& pack, bool vision) {
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter) {
     if (!vision) return 0;
     vision::Geometry vg;
     std::string err;
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
-    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo);
+    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo, drafter);
     return region > lent ? region - lent : 0;
 }
 
@@ -526,16 +529,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
-    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision);
-    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess);
     const bool drafter = req.draft && g.draft.layers > 0;
+    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
+    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
+    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter);
     const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv);
+        if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -554,7 +557,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.kv_full = std::max(c.kv_full, c.kv);
     }
     if (p.why.empty()) {
-        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess) + c.reserve;
+        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, drafter) + c.reserve;
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
         const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
         p.why = core::kv_pool_context_refusal("", one, budget);

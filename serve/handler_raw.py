@@ -5,14 +5,13 @@ import json
 import time
 import uuid
 
-from serve.engine.errors import ClientGone
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
 from serve.api.openai import checked_n, finish_reason
 from serve.api.structured import anthropic_format, check_format
-from serve.prompt import CTX_SLACK, PromptText
+from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens
 
@@ -177,11 +176,12 @@ class RawRoutes:
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
+        stream_gen = primed(pieces(), prompt_text)
         self._sse()
         head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
         tail = suffix if echo and suffix else ""
         try:
-            for piece, done in pieces():
+            for piece, done in stream_gen:
                 if piece:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
                     head = ""
@@ -196,8 +196,9 @@ class RawRoutes:
                 else:
                     self.wfile.write(b": keep-alive\n\n")
                 self.wfile.flush()
-        except ClientGone:
-            pass
+        except OSError:
+            cancel.set()
+            stream_gen.close()
 
     def _kobold_generate(self, req):
         """KoboldCpp's POST /api/v1/generate (sync) and /api/extra/generate/stream (SSE): the horde worker's
@@ -255,10 +256,14 @@ class RawRoutes:
         if not kobold_stream:
             text, done = collect()
             return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
+        stream_gen = primed(
+            self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                             session=self._session_id(req), live=self.live, pin_session=self._pin_session()),
+            prompt_text,
+        )
         self._sse()
         try:
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live, pin_session=self._pin_session()):
+            for kind, x in stream_gen:
                 if kind == "piece":
                     pieces.append(x)
                     self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")
@@ -269,8 +274,9 @@ class RawRoutes:
                     self.wfile.write(b"data: " + json.dumps({"text": text, "events": None,
                                                              "finish_reason": x["finish"]}).encode() + b"\n\n")
                 self.wfile.flush()
-        except ClientGone:
-            pass
+        except OSError:
+            cancel.set()
+            stream_gen.close()
 
     def _tokenize(self, req):
         """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
@@ -296,7 +302,7 @@ class RawRoutes:
     def _apply_template(self, req):
         """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
         `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = openai_to_messages(req, self.svc.dialect.late_system)
         tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
@@ -305,7 +311,7 @@ class RawRoutes:
 
     def _count_tokens(self, req):
         """Anthropic's token count: include visual rows without generating a reply."""
-        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
         stop_strings(req)                                 # same 400 as the request itself
         kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted

@@ -29,11 +29,12 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
   and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece of 16 rows or fewer runs as a
-  decode window), so a prompt's rows get the same arithmetic however it is split. Every product runs W4A4 on the FP4
-  tensor cores: the MLP's activations rounded to NVFP4 with the release's static input scales (the SwiGLU and its
-  rounding in one kernel), the attention projections' (the normed residual, the gated attention) with per-token scales.
-  The attention runs flash style on the fp16 tensor cores. The chunk does not run the head.
+- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece that ends within its chunk's
+  first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
+  part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
+  rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
+  projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
+  fp16 tensor cores. The chunk does not run the head.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
@@ -55,6 +56,15 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 | `fp16` (default) | 13 KiB | 512 bytes |
 | `int8` | 6.9 KiB | 272 bytes: 256 signed codes, an fp16 scale per 64 channels |
 | `fp8` | 6.5 KiB | 256 bytes, unit-scale E4M3 |
+| `nvfp4` | 3.7 KiB | 144 bytes: 128 bytes of E2M1 codes (two channels a byte) and 16 E4M3 scale bytes, a scale per 16 channels |
+
+`nvfp4` is Meta's recipe for the release (its model card and GETTING_STARTED: global layers NVFP4 in 1x16 blocks without a
+tensor scale, sliding-window layers BF16): only the 13 global layers' cells are quantized, and the 39 rings stay fp16. A
+group's scale is its largest magnitude divided by 6 rounded to E4M3, and each channel takes the nearest E2M1 code
+(0, 0.5, 1, 1.5, 2, 3, 4 or 6, ties to the even code) against that scale; a decoded value is exact in fp16. `fp8` and `int8`
+quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
+(the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
+quantized) and a tree window's kept path.
 
 ## Slots
 
@@ -98,17 +108,19 @@ with fp16 cells), or two 16 GB cards for the pack.
 
 ## Chat
 
-The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included. A reply
+The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
+`<|`, `<image>` and `<video>` inside a text stay as written (the template puts a space in them). A reply
 is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
+other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
+writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
 ## Quality
 
 Against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md) (417 conversations, 322,164 assistant
-rows, `--kv int8`, decode): mean KLD 0.0493, top-1 agreement 93.09%; the prompt path's rows and the per-kind numbers are on
+rows, `--kv int8`, decode): mean KLD 0.0493, top-1 agreement 93.09% (`--kv nvfp4`: 0.0538, 92.74%); the prompt path's rows and the per-kind numbers are on
 the [precision](../precision/museglimmer.md) page.
 
 ## Speed

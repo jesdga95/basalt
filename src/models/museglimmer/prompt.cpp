@@ -35,23 +35,27 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
+    const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
     qg_ = c.take<float>(C * (2 * qd + 2 * kd)), qp_ = c.take<float>(C * qd), att_ = c.take<float>(C * qd);
     a4_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) std::max(E, qd))), a4d_ = c.take<uint8_t>(fp4d::act_bytes((int64_t) C, (int64_t) F));
     gs_ = c.take<float>(C), gsd_ = c.take<float>(C);
-    wb_ = c.take<uint16_t>(g.draft.layers > 0 ? E * E : 0);   // the drafter's matrices (its fc blocks [E][E] the largest)
-    blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
-    zero_ = c.take<float>(1);
-    if (g.draft.layers > 0) dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+    wb_ = nullptr, blas_ws_ = nullptr, zero_ = nullptr, dacc_ = nullptr, dact_ = nullptr, cpos_ = nullptr;
+    if (use_draft) {
+        wb_ = c.take<uint16_t>(E * E);   // the drafter's matrices (its fc blocks [E][E] the largest)
+        blas_ws_ = c.take<uint8_t>(kBlasWorkspace);
+        zero_ = c.take<float>(1);
+        dacc_ = c.take<float>(C * E), dact_ = c.take<uint16_t>(C * E), cpos_ = c.take<int32_t>(C * 3);
+    }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter) {
     PromptPath p;
     Carve c;
-    p.layout(c, g);
+    p.layout(c, g, drafter);
     return c.at;
 }
 
@@ -70,8 +74,9 @@ PromptPath::~PromptPath() {
 
 bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
     m_ = &m;
+    const bool use_draft = m.has_drafter();
     if (cudaMallocHost((void**) &io_h_, 2 * (size_t) kChunk * 4) != cudaSuccess ||
-        (m.geo().draft.layers > 0 && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
+        (use_draft && cudaMallocHost((void**) &cpos_h_, 3 * (size_t) kChunk * 4) != cudaSuccess) ||
         cudaEventCreateWithFlags(&staged_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[0], cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&pace_[1], cudaEventDisableTiming) != cudaSuccess) {
@@ -86,18 +91,18 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
         err = "cannot create the prompt path's stream";
         return false;
     }
-    cublasHandle_t h = nullptr;
-    if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
-        err = "cannot open cuBLAS for the prompt path";
-        return false;
-    }
-    blas_ = h;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
-        main_bits_ = std::make_unique<MainCardBlas>();
-        if (!main_bits_->init(m.device(), err)) return false;
-        if (m.has_drafter()) {
+    if (use_draft) {
+        cublasHandle_t h = nullptr;
+        if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) {
+            err = "cannot open cuBLAS for the prompt path";
+            return false;
+        }
+        blas_ = h;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (m.cut().split() && dev != m.device()) {   // [split] a later card: its products take the main card's algorithms
+            main_bits_ = std::make_unique<MainCardBlas>();
+            if (!main_bits_->init(m.device(), err)) return false;
             bool ok = cudaEventCreateWithFlags(&tap_sent_, cudaEventDisableTiming) == cudaSuccess;
             const core::OnDevice on(m.device());
             ok = ok && cudaEventCreateWithFlags(&tap_used_, cudaEventDisableTiming) == cudaSuccess;
@@ -107,9 +112,9 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
                 return false;
             }
         }
+        cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
+        cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     }
-    cublasSetMathMode(h, CUBLAS_DEFAULT_MATH);
-    cublasSetPointerMode(h, CUBLAS_POINTER_MODE_DEVICE);   // the matrices' tensor scales are on the device
     return unpark(err);
 }
 
@@ -122,8 +127,9 @@ void PromptPath::park() {
 
 bool PromptPath::unpark(std::string& err) {
     if (base_) return true;
+    const bool use_draft = m_->has_drafter();
     Carve c;
-    layout(c, m_->geo());
+    layout(c, m_->geo(), use_draft);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -131,8 +137,8 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo());
-    cudaMemset(zero_, 0, sizeof(float));
+    layout(c, m_->geo(), use_draft);
+    if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
 
@@ -212,12 +218,12 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
         Prep p;
         p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
-        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.kv_type();
+        p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
         p.q_out = qp_;
         p.kv.c[0] = caches[(size_t) l];
         attn_prep(p, rows, st);
         AttnPrompt a;
-        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.kv_type(), a.kv = caches[(size_t) l];
+        a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         attn_prompt(a, rows, st);
         fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
