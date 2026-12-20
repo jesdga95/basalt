@@ -40,6 +40,7 @@
 //     build/mmvq_multi_parity [--bench]      --bench: the dp4a and tensor-core kernels timed at the model's shapes
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q6k_codes.hpp"
 
 #include <cuda_runtime.h>
 
@@ -72,6 +73,7 @@ const Case CASES[] = {
     {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},        // Q4KBlock: half2 dm
     {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
     {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
+    {"Q6_K 5K", 14, 5120, 512, 256, 210, {208, -1}},
     {"Q6_K short", 14, 1280, 8187, 256, 210, {208, -1}},   // rows of 5 blocks, enough of them for the staged kernel
     {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
@@ -735,6 +737,19 @@ void bench_q80(cudaStream_t s) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Exhaust all four-byte combinations, including 0 and 63 beside each other.
+    for (uint32_t n = 0; n < (1u << 24); ++n) {
+        uint32_t codes = 0, want = 0;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t code = (n >> (6 * i)) & 63u;
+            codes |= code << (8 * i);
+            want |= ((code - 32u) & 255u) << (8 * i);
+        }
+        if (q6k_center_bytes(codes) != want) {
+            std::printf("Q6_K byte mismatch for 0x%08x\n", (unsigned) codes);
+            return 1;
+        }
+    }
     bool do_bench = false;
     for (int i = 1; i < argc; ++i) do_bench |= std::string(argv[i]) == "--bench";
     cudaStream_t s;

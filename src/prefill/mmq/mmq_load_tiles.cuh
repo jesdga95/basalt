@@ -9,6 +9,7 @@
 #include "mmq.cuh"
 
 #include "basalt/kernels/mxfp4_scale.hpp"
+#include "basalt/kernels/q6k_codes.hpp"
 
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_q2_0(
         const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
@@ -1089,8 +1090,8 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int lo = (ql & 0x0F0F0F0F)        | (((qh >> (2*pr))     << 4) & 0x30303030);
         const int hi = ((ql >> 4) & 0x0F0F0F0F) | (((qh >> (4 + 2*pr)) << 4) & 0x30303030);
 
-        x_qs[i*sram_stride + h*32 + pr*8      + l4] = __vsubss4(lo, 0x20202020);
-        x_qs[i*sram_stride + h*32 + pr*8 + 16 + l4] = __vsubss4(hi, 0x20202020);
+        x_qs[i*sram_stride + h*32 + pr*8      + l4] = (int) q6k_center_bytes(lo);
+        x_qs[i*sram_stride + h*32 + pr*8 + 16 + l4] = (int) q6k_center_bytes(hi);
     }
 
     constexpr int rows_per_warp = warp_size / 16;

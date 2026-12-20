@@ -32,6 +32,7 @@
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/q6k_codes.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_fp16.h>
@@ -53,7 +54,7 @@ __device__ __forceinline__ float q6_q8_dot_sc(int vl, int vh, const int* __restr
     for (int i = 0; i < 2; ++i) {
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
+        const int vi = (int) q6k_center_bytes(vil | vih);
         sumf += d8[i] * (DP4A(vi, u[i], 0) * sc[i]);
     }
     return d * sumf;
