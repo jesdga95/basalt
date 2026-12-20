@@ -286,7 +286,8 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                 for (int e = 0; e < 4; ++e) acc[mt][c][db][e] = 0;
 #pragma unroll
     for (int s = 0; s < UM_ST - 1; ++s) load(s, s);
-#pragma unroll 1
+    // Four K tiles give the pipeline fixed slot indices throughout the loop.
+#pragma unroll (UQ_KT == 4 ? 4 : 1)
     for (int kt = 0; kt < UQ_KT; ++kt) {
         asm volatile("cp.async.wait_group %0;\n" ::"n"(UM_ST - 2));
         __syncthreads();

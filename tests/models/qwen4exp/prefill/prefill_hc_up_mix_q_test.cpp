@@ -117,14 +117,14 @@ struct Dev {
         if (f8) cudaMemcpy(ws_h, in.ws_h.data(), in.ws_h.size() * 2, cudaMemcpyHostToDevice);
         else cudaMemcpy(ws_f, in.ws_f.data(), in.ws_f.size() * 4, cudaMemcpyHostToDevice);
     }
-    void run(bool f8, int64_t t_rows, int64_t row0) {
+    void run(bool f8, int64_t t_rows, int64_t row0, bool write_float = true) {
         // the rows [row0, row0 + t_rows) as a chunk of their own
         float* lo_ = lo + row0 * LR;
         uint8_t* lq_ = lq + row0 * LR;
         float* ls_ = ls + row0;
         const uint16_t* R_ = R + row0 * D;
         const float* rs_ = rs + row0 * HC;
-        float* mixed_ = mixed + row0 * N;
+        float* mixed_ = write_float ? mixed + row0 * N : nullptr;
         uint16_t* m16_ = m16 + row0 * N;
         uint16_t* mh_ = mh + row0 * N;
         if (f8) P::gr_up_mix_f8(lo_, lq_, ls_, wq, ws_h, R_, rs_, w, mixed_, m16_, mh_, t_rows, nullptr);
@@ -206,6 +206,15 @@ void check_case(bool f8, int64_t T, bool bench) {
     size_t diff = 0;
     for (size_t i = 0; i < mixed2.size(); ++i) diff += std::memcmp(&mixed2[i], &mixed[(size_t) r0 * N + i], 4) != 0;
     expect(diff == 0, std::string(name) + ": a token's outputs do not depend on the chunk width or place");
+    // When the FP32 output is omitted, both rounded images must still match.
+    std::vector<uint16_t> image((size_t) nr * N);
+    cudaMemset(e.m16 + r0 * N, 0xff, image.size() * 2);
+    cudaMemset(e.mh + r0 * N, 0xff, image.size() * 2);
+    e.run(f8, nr, r0, false);
+    cudaMemcpy(image.data(), e.m16 + r0 * N, image.size() * 2, cudaMemcpyDeviceToHost);
+    expect(std::equal(image.begin(), image.end(), m16.begin() + r0 * N), std::string(name) + ": BF16 without FP32 output");
+    cudaMemcpy(image.data(), e.mh + r0 * N, image.size() * 2, cudaMemcpyDeviceToHost);
+    expect(std::equal(image.begin(), image.end(), mh.begin() + r0 * N), std::string(name) + ": FP16 without FP32 output");
     e.free_all();
     if (bench) {
         cudaEvent_t e0, e1;
