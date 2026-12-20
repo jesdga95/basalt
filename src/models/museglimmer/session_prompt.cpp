@@ -13,7 +13,10 @@ namespace basalt::models::museglimmer {
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows. A prompt-path piece that ends a drafter ring's cells or more before
 // the read's stop (the call's last token, and the rows the request says follow it) passes the drafter by: no block
-// reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it.
+// reaches its rows (draft_reaches), so its taps and its commit are left out and the rings start again after it. One
+// that ends before that stop gives no logits and leaves only its keys and values (and its taps, where they are taken),
+// also when a stop ends the read there: the rows after it, a decode window and a saved state read nothing else of it. So
+// the model's last layer ends at them (PromptPath::forward's kv_only).
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::optional<core::OnDevice> on;
     if (r.beside) on.emplace(m_.device());
@@ -42,9 +45,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
             const bool next_drafted = next && ds_ && draft_reaches(*ds_, at + n, next, end);
+            const bool kv_only = at + n < end;
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, staged, next, next_drafted);
-                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted);
+                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next, next_drafted);
+                else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, adapter_, drafted, kv_only);
                 staged = next > 0;
                 if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
                 else if (ds_) note_skip(*ds_, at, n);
@@ -183,7 +187,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         const int64_t at = pos + t0;
         const int n = (int) std::min<int64_t>(n_rows - t0, (at / kChunk + 1) * kChunk - at);
         try {
-            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true);
+            if (m_.cut().split()) split_prompt(nullptr, rows + (size_t) t0 * E, n, at, true, false);
             else sh_->prompt.picture(rows + (size_t) t0 * E, n, at, caches_, stream_, -1, adapter_);
         } catch (const std::exception& e) {
             return {model::Status::Error, std::string("museglimmer: the picture: ") + e.what()};

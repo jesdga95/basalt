@@ -251,8 +251,9 @@ bool Session::split_window(int rows, int head, float* logits, uint64_t shape, st
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
 // copied to the next card (no rounding at the cut); the main card's stream waits for the last card. `taps`: the drafter's
 // taps of the rows are taken, a later card's on the main card; `next_taps`: those of the `next` rows started here.
-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool taps, bool staged, int next,
-                           bool next_taps) {
+// `kv_only`: PromptPath::forward's, for the card of the model's last layer; no card takes that layer's rows back.
+void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool taps, bool kv_only, bool staged,
+                           int next, bool next_taps) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
     if (!staged) {
@@ -286,7 +287,7 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
             const core::OnDevice primary(before.dev);
             split_check(cudaStreamWaitEvent(stream_, cd.done, 0), "cudaStreamWaitEvent");
         }
-        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, -1, taps);
+        p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, -1, taps, kv_only);
         prev = &p;
         prev_st = cd.stream;
     }
