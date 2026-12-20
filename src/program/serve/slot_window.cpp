@@ -56,20 +56,21 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(),
             std::min<int64_t>(room, sl.max_new - sl.produced), sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on());
-        const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf) : 0;
+        const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf, sl.dr, sl.n_dr) : 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
-        }
-        const int k = series > 0 ? 0 : sl.sfx->propose(lookup - 1, sl.sbuf);
-        w.match = series > 0 ? 0 : sl.sfx->last_match();
-        const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
-        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-            const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                           : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-            if (pk.lookup) {
-                w.T = std::min(pk.t, lookup);
-                w.from_sfx = true;
+        } else {
+            const int k = sl.sfx->propose(lookup - 1, sl.sbuf);
+            w.match = sl.sfx->last_match();
+            const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+            if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
+                const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
+                                                               : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+                if (pk.lookup) {
+                    w.T = std::min(pk.t, lookup);
+                    w.from_sfx = true;
+                }
             }
         }
     }

@@ -270,35 +270,40 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     return k;
 }
 
-// Look for a repeated layout in committed output. Most positions must be identical in
+// Look for a repeated layout in committed output. At least half the positions must be identical in
 // three successive blocks. Others can repeat over a longer cycle or advance in equal
 // integer steps. Stop at the first unknown piece, including a tokenizer boundary.
 int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                                   const std::function<std::string_view(int32_t)>& bytes,
                                   const std::function<int32_t(std::string_view)>& piece) const {
     constexpr int max_stride = 256;   // bound the search independently of context length
-    const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * WAYS});
+    constexpr int max_cycle = 4;
+    const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
     if (n < 3 * LONG_ORDER || cap < LONG_ORDER) return 0;
     const int32_t* end = hist_.data() + hist_.size();
+    if (bytes(end[-1]).empty()) return 0;
     auto number = [&](int32_t token, uint32_t& value) {
         const std::string_view s = bytes(token);
         if (s.empty() || (s.size() > 1 && s.front() == '0')) return false;
         const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
         return r.ec == std::errc{} && r.ptr == s.data() + s.size();
     };
-    for (int stride = LONG_ORDER; stride <= std::min(n / 3, max_stride); ++stride) {
+    for (int stride = 2; stride <= std::min(n / 3, max_stride); ++stride) {
         int changes = 0;
         for (int i = 1; i <= stride; ++i) {
             if (end[-i] == end[-i - stride] && end[-i] == end[-i - 2 * stride]) continue;
-            if (++changes > stride / 4) break;
+            if (++changes > stride / 2) break;
         }
-        if (changes > stride / 4) continue;
+        if (changes > stride / 2) continue;
+        // A new field can shift the entire layout by a token. A run of mismatches at
+        // the tail invalidates that stride even while the older blocks still agree.
+        if (end[-1] != end[-1 - stride] && end[-2] != end[-2 - stride]) continue;
         int k = 0;
         for (; k < cap; ++k) {
             const int32_t* col = end - stride + k % stride;
             int32_t id = -1;
             // Require two full repetitions of a cycle (three observations for a constant).
-            for (int cycle = 1; cycle <= WAYS / 2; ++cycle) {
+            for (int cycle = 1; cycle <= max_cycle; ++cycle) {
                 const int count = std::max(3, 2 * cycle);
                 if (count * stride > n) break;
                 int j = cycle;

@@ -52,7 +52,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
         std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
     if (most < 2) return;
     if (most > neural) {
-        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data());
+        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
         if (series > 0) {
             T = series + 1;
             from_sfx = true;
