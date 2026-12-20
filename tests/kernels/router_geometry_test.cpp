@@ -7,6 +7,7 @@
 // prompt logits paths). The chosen ids must be exactly the host's top-k of the biased scores (the lower index wins a
 // tie), and the weights must match the host's to float rounding. A second pass hands router_select logits with exact
 // ties and NaNs, where only the rule decides.
+#include "basalt/core/pinned.hpp"
 #include "basalt/kernels/router.hpp"
 
 #include <cuda_runtime.h>
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -94,6 +96,51 @@ void compare(const char* what, int n_expert, int k, int gate, bool has_bias, int
     }
 }
 
+// A BF16 gate with three groups of four columns per thread. The FP32 gate holds the same values.
+bool bf16_logits() {
+    constexpr int E = 3072, NE = 512, T = 32;
+    RouterArgs a;
+    a.n_embd = E, a.n_expert = NE, a.k = 10, a.gate = RouterGate::Sigmoid;
+    std::mt19937 rng(305);
+    auto sample = [&] { return ((int) (rng() >> 8) - 8388608) / 8388608.f; };
+    std::vector<float> gate(NE * E), x(T * E);
+    std::vector<uint16_t> codes(gate.size());
+    for (size_t i = 0; i < gate.size(); ++i) {
+        const float v = sample() / 32.f;
+        uint32_t u;
+        std::memcpy(&u, &v, sizeof(u));
+        u &= 0xffff0000u;
+        codes[i] = (uint16_t) (u >> 16);
+        std::memcpy(&gate[i], &u, sizeof(u));
+    }
+    for (float& v : x) v = sample();
+    Dev<float> dx(x), dw(gate), y(NE * T), ref(NE * T);
+    Dev<uint16_t> w(codes);
+    router_logits(dx.p, dw.p, T, a, ref.p, nullptr);
+    router_logits_bf16(dx.p, w.p, T, a, y.p, nullptr);
+    auto expected = ref.down(NE * T), actual = y.down(NE * T);
+    const size_t bytes = actual.size() * sizeof(float);
+    // First eight tokens on the general BF16 kernel.
+    const uint64_t hash = basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(actual.data()), 8 * NE * sizeof(float));
+    double max_abs = 0., max_rel = 0.;
+    for (int t = 0; t < T; ++t) {
+        for (int e = 0; e < NE; ++e) {
+            double sum = 0.;
+            for (int i = 0; i < E; ++i) sum += (double) x[t * E + i] * gate[e * E + i];
+            const double err = std::fabs(sum - actual[t * NE + e]);
+            max_abs = std::max(max_abs, err);
+            if (sum != 0.) max_rel = std::max(max_rel, err / std::fabs(sum));
+        }
+    }
+    std::printf("BF16 router vs FP64: max abs %.3e relative %.3e, hash %016llx\n", max_abs, max_rel, (unsigned long long) hash);
+    if (hash != 0xeb0f0bcf2787a8ddull || std::memcmp(actual.data(), expected.data(), bytes) || max_abs > 1e-5) return false;
+    for (int n : {1, 2, 3, 4, 8, 16, 31}) {
+        router_logits_bf16(dx.p + (T - n) * E, w.p, n, a, y.p, nullptr);
+        if (std::memcmp(y.down(n * NE).data(), expected.data() + (T - n) * NE, (size_t) n * NE * sizeof(float))) return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 }  // namespace
 
 int main() {
@@ -103,6 +150,7 @@ int main() {
         std::printf("router_geometry_test: no CUDA device, skipped\n");
         return 77;
     }
+    if (!bf16_logits()) return 1;
     std::mt19937 rng(20261219);
     std::normal_distribution<float> nrm(0.f, 1.f);
     const int counts[] = {16, 24, 40, 96, 100, 112, 120, 128, 160, 200, 256, 384, 480, 512};

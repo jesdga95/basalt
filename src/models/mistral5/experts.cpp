@@ -33,6 +33,7 @@ struct TierExperts::Impl {
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    size_t on_card_count = 0;            // entries in on_card that have a main-card address
     bool all_on_card = false;            // every expert in the current tables has a main-card address
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
@@ -209,14 +210,18 @@ struct TierExperts::Impl {
     size_t tab_n() const { return (size_t) n_layers * n_expert; }
 
     // The tier's placement into the tables; false when an expert has no place at all.
-    bool place(cudaStream_t stream, std::string& err) {
+    bool place(cudaStream_t stream, std::string& err, bool window = false) {
+        const auto& res = tier->residency_table();
+        const bool incremental = window && tables && same_backing();
+        if (incremental && res == seen_res) return true;
         bool changed = !tables;
-        bool all_on = true;
+        size_t next_on_card = incremental ? on_card_count : 0;
         all_on_card = false;
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
             for (int e = 0; e < n_expert; ++e) {
+                if (incremental && res[base + e] == seen_res[base + e]) continue;
                 const core::ExpertTier::Source s = tier->locate(l, e);
                 unsigned long long t = 0;
                 const uint8_t* hb = nullptr;
@@ -228,8 +233,13 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[base + e] != t;
                 if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
                 h_tab[base + e] = t;
-                on_card[base + e] = t != 0;
-                if (!t) all_on = false;
+                const uint8_t on = t != 0 ? 1 : 0;
+                if (incremental) {
+                    if (on != on_card[base + e]) next_on_card = on ? next_on_card + 1 : next_on_card - 1;
+                } else {
+                    next_on_card += on;
+                }
+                on_card[base + e] = on;
                 on_peer[base + e] = !s.dev && s.peer;
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
                 changed = changed || h_tab[tab_n() + base + e] != r;
@@ -246,8 +256,10 @@ struct TierExperts::Impl {
                 return false;
             }
         }
-        remember();
-        all_on_card = all_on;
+        if (incremental) seen_res = res;
+        else remember();
+        on_card_count = next_on_card;
+        all_on_card = tab_n() > 0 && next_on_card == tab_n();
         tables = true;
         return true;
     }
@@ -255,8 +267,7 @@ struct TierExperts::Impl {
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
         tier->settle();
-        if (window && tables && unchanged()) return true;   // the tables are what the last rebuild left
-        return place(stream, err);
+        return place(stream, err, window);
     }
 
     void remember() {
@@ -268,12 +279,11 @@ struct TierExperts::Impl {
         for (size_t i = 0; i < ps.size(); ++i) seen_peer[i] = ps[i]->residency();
     }
 
-    // Whether the tier's tables are what the last rebuild read. A card slot's address is not among them: it changes only
-    // where slots are lent or taken back (the prompt path, the image encoder, cache growth, sleep), and every such call
-    // is followed by prompt_begin, which rebuilds. A new lend, shrink or take back needs a prompt_begin after it.
-    bool unchanged() const {
-        if (tier->tier_failed() != seen_failed || tier->residency_table() != seen_res || tier->ram_table() != seen_ram)
-            return false;
+    // Between windows, when RAM and the peer cards have stayed put, only a changed primary slot index
+    // needs a new lookup. Lending, reclaiming or resizing slots can change their addresses at the same
+    // index, so those paths call prompt_begin for a full rebuild.
+    bool same_backing() const {
+        if (tier->tier_failed() != seen_failed || tier->ram_table() != seen_ram) return false;
         const auto& ps = tier->peers();
         if (ps.size() != seen_peer.size()) return false;
         for (size_t i = 0; i < ps.size(); ++i)
