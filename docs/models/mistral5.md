@@ -110,7 +110,8 @@ The v15 Mistral format: `[SYSTEM_PROMPT]`, the tools as JSON in `[AVAILABLE_TOOL
 `[MODEL_SETTINGS]` before the first user turn, `[INST]` user turns, the reply's reasoning between `[THINK]` and `[/THINK]`,
 tool calls as `[TOOL_CALLS]name[ARGS]{json}`, and tool results in `[TOOL_RESULTS]`. Earlier replies keep their reasoning.
 Consecutive user messages are one `[INST]` turn and consecutive assistant messages one reply, their texts a blank line
-apart. A user turn of text and then one picture is rendered with the picture first.
+apart. A user turn of text and then one picture is rendered with the picture first. A system message after the first is a
+`[SYSTEM_PROMPT]` of its own in its place, also after a reply or a tool result, where the release's tokenizer refuses one.
 
 - Reasoning effort: `low`, `high` (the default) and `max`. `minimal` is `low`, `medium` is `high`, `xhigh` is `max`. The
   model always reasons first; `none` asks for `low`.

@@ -621,8 +621,12 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
     const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = blockIdx.x % (kGdpV / kScanBlkRows) * kScanBlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
     if (threadIdx.x == 0) {
-        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps * 32);
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        // Each producer announces its own copy. Every consumer lane releases the slot after its last read.
+        for (int i = 0; i < kScanStages; ++i) {
+            mbar_init(full + i, N + 3);
+            mbar_init(empty + i, kScanBlkWarps * 32);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
     if (wl == kScanBlkWarps) {
@@ -642,12 +646,8 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
         const int64_t stride = lane == 2 ? ld_ab : ld;
         for (int r = 0; r < rows; ++r) {
             const int sl = r % kScanStages;
-            if (lane == 0) {
-                if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
-                mbar_expect(full + sl, RS * 4);
-            }
-            // All copies follow the wait for an empty slot and the announcement of its byte count.
-            __syncwarp((1u << (N + 3)) - 1);
+            if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
+            mbar_expect(full + sl, n * 4);
             bulk_copy(stage + (size_t) sl * RS + to, src + (size_t) r * stride, n * 4, full + sl);
         }
         return;
@@ -714,8 +714,6 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
-        // Every reader releases its own shared loads before the next bulk copy can overwrite this slot.
-        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
         mbar_arrive(empty + sl);
     }
 #pragma unroll
