@@ -13,6 +13,7 @@
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
 #include "kernel_test.hpp"
+#include "scan_parity.hpp"
 #include "moe_ring_parity.hpp"
 #include "prompt_prefill_bench.hpp"
 
@@ -956,6 +957,7 @@ int main(int argc, char** argv) {
         test_residual();
         expect(test_moe_ring(), "moe_ring host visibility, masks and abort");
         test_gdp();
+        expect(test_scan_bits(), "gdp_scan_prompt seeded state and output");
         test_gdp_commit();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);

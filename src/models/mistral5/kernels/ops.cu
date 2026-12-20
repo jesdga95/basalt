@@ -649,6 +649,16 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
         const int sl = r % kScanStages;
         mbar_wait(full + sl, (r / kScanStages) & 1);
         const float* row = stage + (size_t) sl * RS;
+        // Read the coefficients with the keys so their latency overlaps the state dots.
+        float sc[kScanRec];
+#pragma unroll
+        for (int i = 0; i < kScanRec / 4; ++i) {
+            const float4 t4 = *reinterpret_cast<const float4*>(row + REC + i * 4);
+            sc[4 * i] = t4.x, sc[4 * i + 1] = t4.y, sc[4 * i + 2] = t4.z, sc[4 * i + 3] = t4.w;
+        }
+        float values[N];
+#pragma unroll
+        for (int j = 0; j < N; ++j) values[j] = row[VOFF + j * kScanBlkRows + vl];
         float x[N + 1];
 #pragma unroll
         for (int j = 0; j <= N; ++j) {
@@ -664,12 +674,6 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
         for (int off = 4; off >= 1; off >>= 1)
 #pragma unroll
             for (int j = 0; j <= N; ++j) x[j] += __shfl_xor_sync(0xffffffffu, x[j], off);
-        float sc[kScanRec];
-#pragma unroll
-        for (int i = 0; i < kScanRec / 4; ++i) {
-            const float4 t4 = *reinterpret_cast<const float4*>(row + REC + i * 4);
-            sc[4 * i] = t4.x, sc[4 * i + 1] = t4.y, sc[4 * i + 2] = t4.z, sc[4 * i + 3] = t4.w;
-        }
         const float decay = sc[0];
         float d[N];
 #pragma unroll
@@ -677,7 +681,7 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             float sk = decay * x[j];
 #pragma unroll
             for (int i = 0; i < j; ++i) sk += d[i] * sc[1 + N + i * (2 * N - i - 1) / 2 + (j - i - 1)];
-            d[j] = sc[1 + j] * (row[VOFF + j * kScanBlkRows + vl] - sk);
+            d[j] = sc[1 + j] * (values[j] - sk);
         }
         float o = decay * x[N];
 #pragma unroll
