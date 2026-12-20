@@ -14,6 +14,26 @@ void check(bool ok, const char* what) {
 }
 
 void unit_tests() {
+    {   // Mixed cycles and ascending or descending counters, with no knowledge of the text's format.
+        const std::string_view pieces[] = {"", "[", "]", "x", "y", "11", "16", "21", "26", "31", "36", "41"};
+        auto bytes = [&](int32_t id) { return pieces[id]; };
+        auto piece = [&](std::string_view s) {
+            for (int i = 1; i < 12; ++i) if (pieces[i] == s) return i;
+            return -1;
+        };
+        SuffixDrafter d;
+        int32_t out[17] = {};
+        for (int i = 0; i < 4; ++i) {
+            const int32_t line[] = {1, 5 + i, 2, 1, 3 + i % 2, 2, 1, 11 - i, 2, 1, 1, 2};
+            d.append(line, 12);
+        }
+        check(!d.propose_series(23, 16, out, bytes, piece), "earlier requests cannot supply evidence for a series");
+        check(!d.propose_series(d.size(), 7, out, bytes, piece), "short tails keep ordinary proposals");
+        check(d.propose_series(d.size(), 16, out, bytes, piece) == 16 && out[1] == 9 && out[4] == 3 &&
+              out[7] == 7 && out[13] == 10 && out[16] == 0, "series advances both counters and repeats a cycle within budget");
+        d.append(0);
+        check(!d.propose_series(d.size(), 16, out, bytes, piece), "a break in the pattern leaves no pending proposal");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

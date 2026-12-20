@@ -436,6 +436,10 @@ public:
                text_tokenizer.is_special(id)
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
     }
+    int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out) const {
+        return index.propose_series(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
+                                    [this](std::string_view s) { return text_tokenizer.whole_id(s); });
+    }
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
     uint64_t gent_seq{};

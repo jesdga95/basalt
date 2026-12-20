@@ -18,6 +18,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string_view>
 #include <vector>
 
 namespace basalt::spec {
@@ -62,6 +64,10 @@ public:
     int propose(int max_k, int32_t* out);
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
     int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
+
+    /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
+    int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
+                       const std::function<int32_t(std::string_view)>& piece) const;
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
