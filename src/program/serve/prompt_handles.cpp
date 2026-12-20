@@ -34,7 +34,8 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         }
         out[b].match = match;
         out[b].turn = !media && match > 0 && match < out[b].held &&
-                      basalt::core::conversation_keeps_latest_turn(cks, match);
+                      (basalt::core::conversation_keeps_latest_turn(cks, match) ||
+                       basalt::core::conversation_keeps_anchor(cks, match));
     }
     return out;
 }

@@ -4,13 +4,21 @@
 
 namespace basalt::models::deepseek41 {
 
-// The second card that computes layer `tl`'s peer experts in --gpu-mode peer, or null without one.
+// The second card that computes layer `tl`'s peer experts in --gpu-mode peer or --gpu-mode split, or null without one.
 StqPeerPrefill* PrefillFfnImpl::stq_peer_for(int tl) const {
-    if (stq_peers_.empty() || !tier_) return nullptr;
-    if (tl < 0 || (size_t) tl >= (size_t) g_.n_layers) return nullptr;
-    const int idx = tier_->peer_card_index(tl);
-    if (idx < 0 || (size_t) idx >= stq_peers_.size()) return nullptr;
-    return stq_peers_[(size_t) idx].get();
+    if (!stq_peers_.empty() && tier_) {
+        if (tl < 0 || (size_t) tl >= (size_t) g_.n_layers) return nullptr;
+        const int idx = tier_->peer_card_index(tl);
+        if (idx >= 0 && (size_t) idx < stq_peers_.size() && stq_peers_[(size_t) idx])
+            return stq_peers_[(size_t) idx].get();
+    }
+    return split_stq_;
+}
+
+const prefill::ShareRates* PrefillFfnImpl::stq_share_rates_for(int tl) const {
+    if (tier_)
+        if (const prefill::ShareRates* r = tier_->share_rates_for(tl)) return r;
+    return split_stq_ ? &split_stq_rates_ : nullptr;
 }
 
 prefill::PeerShare* PrefillFfnImpl::active_share(int tl) const {
@@ -47,7 +55,7 @@ prefill::PeerShare::Layer PrefillFfnImpl::share_layer(int il) const {
 // fill the layer's rows from `at` on (or reduce into `rows_ + at * n_embd`, setting `peer_acc`). Returns end in `end`.
 bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
                                 const std::vector<int>& peer, int64_t at, int64_t& end, int32_t* map_h,
-                                const float*& peer_acc, void* stream, std::string& err) {
+                                const float*& peer_acc, void* stream, std::string& err, void* input_ready_event) {
     peer_acc = nullptr;
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
@@ -80,7 +88,7 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     red.w_main = w;
     red.w_count = (int64_t) T * K;
     red.acc_dst = dst;
-    if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr)) return false;
+    if (!sh->run(share_layer(il), x, T, ex, dst, stream, err, w ? &red : nullptr, input_ready_event)) return false;
     if (red.active) {
         peer_acc = dst;
         for (size_t i = 0; i < peer.size(); ++i)
@@ -89,9 +97,9 @@ bool PrefillFfnImpl::start_peer(int il, int T, const float* x, const float* w, c
     return true;
 }
 
-// Orders layer `tl`'s peer experts identically for `prepare_peer` and `routed_ahead`: up to `kPreStage` RAM experts
-// lead so `prepare_peer` hides their host-to-device transfer during pre-route attention, and the remaining RAM experts
-// interleave evenly among zero-copy peer-resident experts so staging overlaps compute without stalling `s_prod`.
+// Orders layer `tl`'s peer experts identically for `prepare_peer` and `routed_ahead`: up to `stage_capacity()` RAM
+// experts lead so `prepare_peer` hides their host-to-device transfer during pre-route attention, and the remaining RAM
+// experts interleave evenly among zero-copy peer-resident experts so staging overlaps compute without stalling `s_prod`.
 std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
     std::vector<int> ram, home;
     for (int e = g_.n_expert - 1; e >= 0; --e) {
@@ -99,10 +107,11 @@ std::vector<int> PrefillFfnImpl::peer_order(int tl) const {
         if (tier_->locate(tl, e).peer) home.push_back(e);
         else ram.push_back(e);
     }
-    constexpr size_t kPreStage = 12;   // 2 stage buffers x 6 launch_experts
+    const prefill::PeerShare* sh = active_share(tl);
+    const size_t pre_stage = sh && sh->stage_capacity() > 0 ? (size_t) sh->stage_capacity() : 12u;
     std::vector<int> out;
     out.reserve(ram.size() + home.size());
-    const size_t lead = std::min(ram.size(), kPreStage);
+    const size_t lead = std::min(ram.size(), pre_stage);
     for (size_t i = 0; i < lead; ++i) out.push_back(ram[i]);
     const size_t rem_ram = ram.size() - lead;
     const size_t nh = home.size();
@@ -157,34 +166,54 @@ int PrefillFfnImpl::peer_count(int layer, const std::vector<int64_t>& ram_rows, 
     const double out_row = 4.0 * (double) g_.n_embd;
     const double act_bytes = tokens > 0 ? (double) tokens * in_row : -1.0;
     const double out_cap = (tokens > 0 && split_share_->can_reduce(tokens)) ? (double) tokens * out_row : -1.0;
-    return prefill::peer_take(split_rates_, ram_rows, main_rows, main_bytes, peer_rows, (double) el.blob_bytes, in_row,
-                              out_row, lead, -1.0, act_bytes, out_cap);
+    const double blob = (double) el.blob_bytes;
+    const double cap_s =
+        split_rates_.link1 > 0 ? (double) split_share_->stage_capacity() * blob / split_rates_.link1 : 0.0;
+    const double peer_lead = (lead > 0.0 && cap_s > 0.0) ? std::min(lead, cap_s) : 0.0;
+    return prefill::peer_take(split_rates_, ram_rows, main_rows, main_bytes, peer_rows, blob, in_row, out_row, lead,
+                              -1.0, act_bytes, out_cap, peer_lead);
 }
 
-bool PrefillFfnImpl::share_buffers(std::string& err) {
-    if (hrows_) return true;
-    (void) err;
-    const PromptHost& host = m_.prompt_host();
-    hx_ = host.hx;
-    hrows_ = host.hrows;
-    act_ = host.act;
-    return true;
+void prefill_ffn_detail::CpuRows::add(const Geometry& g, const PromptHost& host, const uint8_t* blob,
+                                     const std::vector<int32_t>& pairs, std::vector<int32_t>& tok_row) {
+    auto& j = jobs.emplace_back();
+    j.blob = blob;
+    for (int32_t p : pairs) {
+        const int32_t token = p / g.n_used;
+        int32_t& row = tok_row[(size_t) token];
+        if (row < 0) {
+            row = (int32_t) act_tokens.size();
+            act_tokens.push_back(token);
+        }
+        j.nact[j.nt] = host.act + (size_t) row * kernels::cpu::kNativeActBytes;
+        j.out[j.nt] = host.hrows + pair.size() * (size_t) g.n_embd;
+        ++j.nt;
+        pair.push_back(p);
+    }
+}
+
+void prefill_ffn_detail::CpuRows::run(const PromptHost& host, const kernels::cpu::NativeFmt& fmt,
+                                     kernels::cpu::ExpertPool& pool) {
+    // Quantize all inputs before the first job overwrites hrows with its outputs.
+    for (size_t i = 0; i < act_tokens.size(); ++i)
+        kernels::cpu::native_quant_act(fmt, host.hrows + i * fmt.n_embd, host.act + i * kernels::cpu::kNativeActBytes);
+    pool.run_split_multi_native(fmt, jobs.data(), (int) jobs.size());
 }
 
 // Takes out of `used` what the second card and the CPU compute, and starts them; the main card's bus carries the rest.
 bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, const std::vector<std::vector<int32_t>>& by,
-                std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err) {
+                std::vector<int>& used, Share& s, int32_t* map_h, void* stream, std::string& err, void* input_ready_event) {
     const int K = g_.n_used;
     const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
     if ((int64_t) T * K >= prefillp::kAheadPairs) return true;
     int pinned = 0;
     for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
     if (pinned == 0 && !tier_->peer()) return true;
-    if (!share_buffers(err)) return false;
+    const PromptHost& host = m_.prompt_host();
     const size_t n = (size_t) g_.n_embd;
     std::vector<uint8_t> stays((size_t) g_.n_expert, 0);
-    int rows = 0;
-    // the CPU's: one-row experts, then two-row ones, while the bus would still carry as many experts as it has rows.
+    CpuRows& cpu = s.cpu;
+    // Take the smallest jobs first, keeping at least as many pinned experts on the bus as the CPU has rows.
     // When a split-mode PeerShare helper GPU is already running in parallel on its own PCIe link, skip the slower CPU
     // fallback once T >= 512 so neither GPU stalls waiting on cpu_thread.join().
     const bool skip_cpu = split_share_ != nullptr && T >= 512;
@@ -193,24 +222,10 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         for (int e : used) {
             const core::ExpertTier::Source src = tier_->locate(tl, e);
             if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
-            if (s.cpu_rows + c > pinned - (int) s.jobs.size() - 1 || rows + c > prefillp::kShareRows) break;
-            kernels::cpu::ExpertJobMulti j;
-            j.blob = src.pinned;
-            j.nt = c;
-            for (int i = 0; i < c; ++i) {
-                const int32_t p = by[(size_t) e][(size_t) i], t = p / K;
-                if (tok_row[(size_t) t] < 0) {
-                    tok_row[(size_t) t] = (int32_t) s.act_tokens.size();
-                    s.act_tokens.push_back(t);
-                }
-                j.nact[i] = act_ + (size_t) tok_row[(size_t) t] * kernels::cpu::kNativeActBytes;
-                j.out[i] = hrows_ + (size_t) rows * n;
-                s.pair.push_back(p);
-                ++rows;
-            }
-            s.jobs.push_back(j);
+            const int rows = (int) cpu.pair.size();
+            if (rows + c > pinned - (int) cpu.jobs.size() - 1 || rows + c > host.share_rows) break;
+            cpu.add(g_, host, src.pinned, by[(size_t) e], tok_row);
             stays[(size_t) e] = 1;
-            s.cpu_rows += c;
         }
     }
     // the second card's: its own experts, and the RAM ones it reads over its own link where that prices lower
@@ -241,30 +256,26 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         peer.insert(peer.end(), ram.begin(), ram.begin() + take);
         for (int e : peer) stays[(size_t) e] = 1;
     }
-    if (rows == 0 && peer.empty()) return true;
+    if (cpu.pair.empty() && peer.empty()) return true;
     used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
     int64_t at = 0;
     for (int e : used) at += (int64_t) by[(size_t) e].size();
     if (!peer.empty()) {
-        if (!start_peer(il, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err)) return false;
+        if (!start_peer(il, T, x, w, by, peer, at, at, map_h, s.peer_acc, stream, err, input_ready_event)) return false;
         s.peer = true;
         s.layer = tl;
         s.peer_share = active_share(tl);
         s.peer_stream = stream;
     }
     s.cpu_at = at;
-    for (size_t i = 0; i < s.pair.size(); ++i) map_h[(size_t) s.pair[i]] = (int32_t) (at + (int64_t) i);
-    if (rows == 0) return true;
-    if (cudaMemcpyAsync(hx_, x, (size_t) T * n * 4, cudaMemcpyDeviceToHost, ids_st_) != cudaSuccess ||
-        cudaStreamSynchronize(ids_st_) != cudaSuccess) {
+    for (size_t i = 0; i < cpu.pair.size(); ++i) map_h[(size_t) cpu.pair[i]] = (int32_t) (at + (int64_t) i);
+    if (cpu.pair.empty()) return true;
+    if (!host.read_cpu_inputs(x, n, cpu.act_tokens, ids_st_)) {
         err = "deepseek41: reading a short read's activations failed";
         return false;
     }
-    s.cpu_thread = std::thread([this, tl, &s] {
-        const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
-        for (size_t i = 0; i < s.act_tokens.size(); ++i)
-            kernels::cpu::native_quant_act(f, hx_ + (size_t) s.act_tokens[i] * g_.n_embd, act_ + i * kernels::cpu::kNativeActBytes);
-        tier_->pool()->run_split_multi_native(f, s.jobs.data(), (int) s.jobs.size());
+    s.cpu_thread = std::thread([this, tl, &s, &host] {
+        s.cpu.run(host, tier_->fmt(tl), *tier_->pool());
     });
     return true;
 }
@@ -276,9 +287,13 @@ bool PrefillFfnImpl::finish_share(Share& s, void* stream, std::string& err) {
         s.peer = false;
         if (!active_share(s.layer)->join(stream, err)) return false;
     }
-    if (s.pair.empty()) return true;
-    const size_t rows = s.pair.size(), n = (size_t) g_.n_embd;
-    cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, hrows_, rows * n * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    if (s.cpu.pair.empty()) return true;
+    const size_t rows = s.cpu.pair.size(), n = (size_t) g_.n_embd;
+    if (cudaMemcpyAsync(rows_ + (size_t) s.cpu_at * n, m_.prompt_host().hrows, rows * n * sizeof(float),
+                        cudaMemcpyHostToDevice, (cudaStream_t) stream) != cudaSuccess) {
+        err = "deepseek41: copying CPU expert outputs to the GPU failed";
+        return false;
+    }
     return true;
 }
 
@@ -493,9 +508,11 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
         err = "deepseek41: layer " + std::to_string(il) + " expert blob size does not match the layout";
         return false;
     }
+    bool has_pre_ev = false;
     if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
         cudaEventSynchronize(ids_ev_out_);
         ids_staged_layer_ = -1;
+        has_pre_ev = true;
     } else {
         cudaStreamSynchronize(st);
         basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
@@ -530,7 +547,10 @@ bool PrefillFfnImpl::routed_ahead(int il, int T, const float* x, const int32_t* 
     const std::vector<int> peer = peer_order(il - tier_lo_);
     int64_t end = 0;
     const float* peer_acc = nullptr;
-    if (!peer.empty() && !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err)) return false;
+    if (!peer.empty() &&
+        !start_peer(il, T, x, w, by, peer, (int64_t) tok_n, end, map_h, peer_acc, st, err,
+                    has_pre_ev ? (void*) ids_ev_in_ : nullptr))
+        return false;
     if (il + 1 - tier_lo_ < run_layers_) prepare_peer(il + 1);
 
     // Precompute every group's sub-range bounds and upload tok_all_, map_ and bnd_all_ together before the loop so the

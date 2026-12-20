@@ -132,7 +132,7 @@ std::vector<std::pair<double, int>> SessionRuntime::pool_idle(int keep, bool sol
 }
 
 /// Idle conversation `b` (a batch slot, -1: the solo session's) out of VRAM and its cells back to the pool: into the RAM
-/// tier outside its budget when RAM admits its capture (ConversationCache::put_slot), else kept only where the disk tier
+/// tier within its budget when enabled and RAM admits its capture (ConversationCache::put_slot), else kept only where the disk tier
 /// holds it, else dropped (a running request needs the room more than an idle one). A yield (`yield`: room a request
 /// can run without - the experts', a read's buffers of its own) drops nothing: a conversation neither tier keeps stays
 /// in VRAM, as park_idle_slot keeps it, noted for its idle spell (park_refused). True when the conversation left VRAM.
@@ -154,19 +154,25 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                      basalt::platform::ram_reserve()});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
+    if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
-    bool to_ram = keep && capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
-    if (keep && !to_ram) {
+    // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool
+    // slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
+    const bool stream_park = park_prefers_stream();
+    const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
+    bool to_ram = keep && !stream_park && slot_park_fits(est, cks, merge_solo, warm_credit) &&
+        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
+    if (keep && !stream_park && !to_ram) {
         shed_park_pool();
-        to_ram = capture_admit_shedding(est + park_prefault_inflight_bytes(), floor);
+        to_ram = slot_park_fits(est, cks, merge_solo) && capture_admit_shedding(est + park_prefault_inflight_bytes(), floor);
     }
     size_t bytes = 0;
     if (to_ram) {
         basalt::core::SavedConversation image;
         std::string e;
-        if (capture(image, ids, imgs, {}, cvec, e)) {
+        if (capture(image, ids, imgs, {}, cvec, e) && slot_park_fits(image.bytes(), cks, merge_solo)) {
             image.checkpoints = std::move(cks);
-            if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+            if (merge_solo) {
                 merge_prefix_checkpoints(
                     solo_checks(), image.checkpoints, ids, imgs,
                     [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
@@ -175,11 +181,17 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                     });
             }
             bytes = image.bytes();
-            conversations->put_slot(std::move(image), bs.size());
+            const auto lock = conversations->put_slot(std::move(image), bs.size());
+            if (lock.skipped)
+                basalt::log::warn("basalt serve", "KV pool: %s's parked conversation page-locked %llu MiB of the %llu MiB asked; %llu MiB skipped (the lock cap or the OS refused it)",
+                                  who.c_str(), (unsigned long long) (lock.locked >> 20),
+                                  (unsigned long long) ((lock.locked + lock.skipped) >> 20),
+                                  (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+            release_park_heap();
         } else {
-            basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
+            if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
             to_ram = false;
         }
     }
@@ -190,10 +202,16 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     bool to_disk = false, written = false, beside_failed = false;
     const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
     if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
+        bool refused_before = false;
         if (session().streams_cells()) {
             std::string se;
-            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true, in_window_ ? nullptr : &beside_failed);
-        } else if (disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
+            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true,
+                                     in_window_ ? nullptr : &beside_failed, &refused_before);
+        }
+        // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
+        // the single way Basalt had before --conversation-cache-park-mode
+        if (!written && (!session().streams_cells() || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
+            disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
             if (capture(image, ids, imgs, {}, cvec, e)) {
@@ -207,7 +225,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     }
     if (failed) *failed = beside_failed;
     const bool on_disk = stored || written || to_disk;
-    if (yield && keep && !to_ram && !on_disk) {
+    if (yield && keep && !to_ram && !on_disk && !idle_expired(b)) {
         set_active(active);
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
@@ -232,7 +250,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                               (double) bytes / 1048576.0, (unsigned long long) (conversations->locked_bytes() >> 20));
     else if (written) std::snprintf(where, sizeof where, "to disk from the session");
     else if (to_disk) std::snprintf(where, sizeof where, "to disk (%.0f MiB)", (double) bytes / 1048576.0);
-    else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
+    else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (no RAM or disk park)" : "dropped (below the token minimum)");
     basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                       (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                       sessions_[0]->kv_pool_line().c_str());
@@ -253,9 +271,11 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
     if (r.status != basalt::model::Status::Refused) return r;
     bool noted = false;
     for (const auto& idle : pool_idle(b, solo)) {
-        if (!noted)
+        if (!noted) {
             basalt::log::info("basalt serve", "KV pool short: slot %d needs %lld positions; idle conversations leave VRAM (%s)", b,
                               (long long) positions, s.kv_pool_line().c_str());
+            ++park_figures.yield_short;
+        }
         noted = true;
         bool beside_failed = false;
         pool_park(idle.second, false, &beside_failed);
@@ -280,13 +300,13 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     const double now = busy_now();
     std::vector<std::pair<double, int>> idle;
     for (const auto& it : pool_idle(b, solo))
-        if (now - it.first >= kParkAfterBusy) idle.push_back(it);
+        if (now - it.first >= kParkAfterBusy || idle_expired(it.second)) idle.push_back(it);
     if (idle.empty()) return false;
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     int parked = 0;
     for (const auto& it : idle) {
         if (s.kv_room_wanted(positions) == 0) break;
-        if (park_refused(it.second)) continue;
+        if (park_refused(it.second) && !idle_expired(it.second)) continue;
         bool beside_failed = false;
         if (pool_park(it.second, true, &beside_failed)) ++parked;
         failed = beside_failed;
@@ -312,7 +332,7 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
         // the same grace as pool_yield: a conversation idle for less than kParkAfterBusy keeps its KV, and the read borrows the
         // experts' slots for its buffers as it does with no idle conversation beside it (a request's first read is a few tokens:
         // evicting for it cost the other session a restore at every turn)
-        if (park_refused(it.second) || busy_now() - it.first < kParkAfterBusy) continue;
+        if (!idle_expired(it.second) && (park_refused(it.second) || busy_now() - it.first < kParkAfterBusy)) continue;
         bool beside_failed = false;
         const bool left = pool_park(it.second, true, &beside_failed);
         ok = !beside_failed;
@@ -323,6 +343,25 @@ bool SessionRuntime::pool_yield_read(int b, int64_t tokens) {
         basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
                           (long long) tokens, s.kv_pool_line().c_str());
     return ok;
+}
+
+/// Idle conversations without a turn for --conversation-idle-seconds leave VRAM: to a tier that takes them, else
+/// dropped (pool_park). pool_idle offers every model's, where idle_slots needs a session that reports kv_above_base.
+/// True when one left.
+bool SessionRuntime::expire_idle_conversations() {
+    if (o.conversation_idle_seconds <= 0) return false;
+    int left = 0;
+    for (const auto& it : pool_idle(-1, true)) {
+        const int b = it.second;
+        if (!idle_expired(b)) continue;
+        basalt::log::info("basalt serve", "KV pool: %s's idle conversation had no turn for %.0f s",
+                          b >= 0 ? ("slot " + std::to_string(b)).c_str() : "the solo session", idle_wall_s(b));
+        bool failed = false;
+        if (pool_park(b, false, &failed)) ++left;
+        if (failed) break;
+    }
+    if (left > 0) kv_ceiling_note();
+    return left > 0;
 }
 
 /// The active slots that sat out the last round for want of room (none: a new batch request is admitted).

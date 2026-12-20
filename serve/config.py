@@ -7,8 +7,12 @@ import math
 import os
 import re
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if __name__ == "__main__":  # basalt-bench runs this file from the caller's working directory
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
@@ -16,6 +20,7 @@ from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vi
 from serve.util.config_json import load_config_json
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
+from serve.util.text import THINK_CLOSE_MAX, valid_think_close, valid_think_close_seq
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
@@ -77,16 +82,24 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 # engine flags that take several values, with their form; every other engine flag takes one
 # the engine flags of several values, with the names of their values
 ENGINE_VALUE_FORMS = {k: flag_table.facts(e)["parts"] for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "two"}
+# the engine flags that take one value or a comma-separated list (form "list"): a config list is joined with commas
+ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "list")
 
 
 def engine_words(key: str, value) -> list[str]:
-    """The engine words for one config entry: a switch is true (the flag) or false (nothing), a string or number is
-    one value, and a flag that takes several values (`ENGINE_VALUE_FORMS`) is a list of exactly that many. ValueError
-    otherwise."""
+    """Convert a config entry to engine CLI words.
+
+    Booleans toggle switches. Strings and numbers take one word. Lists must
+    match the flag's argument count or supply nonnegative integers joined by commas.
+    """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
     if isinstance(value, bool):
         return [flag] if value else []
+    if name in ENGINE_COMMA_LISTS and isinstance(value, list):
+        if not value or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value):
+            raise ValueError(f"engine.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")
+        return [flag, ",".join(str(x) for x in value)]
     form = ENGINE_VALUE_FORMS.get(name)
     if form:
         if not isinstance(value, list) or len(value) != len(form):
@@ -401,6 +414,34 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 
+INTEGER_RANGES = {"int": (-(1 << 31), (1 << 31) - 1), "i64": (-(1 << 63), (1 << 63) - 1)}
+COUNT_LIMITS = {"i32": (1 << 31) - 1, "mib": ((1 << 63) - 1) // (1024 * 1024)}
+
+
+def check_engine_values(group: list[str], where: str) -> None:
+    """ValueError for an engine flag whose whole-number word the engine would refuse, worded as the engine words it;
+    `group` is one [flag, value, ...] from engine_groups. A value below an int flag's minimum is accepted: the engine
+    raises it to that minimum."""
+    entry = ENGINE_FLAGS.get(group[0][2:]) if group and group[0].startswith("--") else None
+    facts = flag_table.facts(entry) if entry else {}
+    kind = facts.get("type")
+    if kind not in ("int", "i64", "count") or len(group) != 2:
+        return
+    flag, text = group
+    if re.fullmatch(r"-?[0-9]+", text) is None:
+        ok = False
+    else:
+        number = int(text)
+        if kind == "count":
+            ok = 0 <= number <= COUNT_LIMITS.get(facts.get("limit"), (1 << 63) - 1)
+        else:
+            low, high = INTEGER_RANGES[kind]
+            ok = low <= number <= high
+    if not ok:
+        reason = "needs a nonnegative integer within range" if kind == "count" else "needs an integer within range"
+        raise ValueError(f"{where}: {flag} {reason}")
+
+
 def engine_groups(words: list[str]) -> list[list[str]]:
     """`words` as [flag, value, ...] groups, each starting at a word that begins with `--`."""
     groups: list[list[str]] = []
@@ -443,14 +484,29 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
+def slots_text(slots: int, per_slot: int, kv_pool: str, requested: int | None = None) -> str:
     """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
-    return f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
+    line = f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
+    if requested and requested > slots:
+        line += f" (requested --max-running {requested}, check KV capacity with --kv-pool {kv_pool})"
+    return line
 
 
 def with_spec(items: list[str], spec) -> list[str]:
-    """A model's items with `spec=N` the window the engine will run (its --gpu-plan answer), not the flag as given."""
-    return items if not isinstance(spec, int) else [x for x in items if not x.startswith("spec=")] + [f"spec={spec}"]
+    """A model's items with `verify-window=N` the window the engine will run (its --gpu-plan answer) in place of the
+    flag as given, and `requested-spec=M` when an explicit --spec differs from it: with prompt lookup the window is
+    wider than --spec, so naming it `spec` read as a changed flag."""
+    if not isinstance(spec, int):
+        return items
+    requested = next((x.split("=", 1)[1] for x in reversed(items) if x.startswith("spec=")), None)
+    kept = [x for x in items if not x.startswith("spec=")] + [f"verify-window={spec}"]
+    if not requested:
+        return kept
+    try:
+        differs = int(requested) != spec
+    except ValueError:
+        differs = True
+    return kept + [f"requested-spec={requested}"] if differs else kept
 
 
 def shared_line(shared: list[str], sleeps: list) -> tuple[str, bool]:
@@ -540,6 +596,12 @@ def checked_sampling(req: dict) -> None:
         value = req.get(key)
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
+    tc = req.get("think_close")
+    if tc is not None and not valid_think_close(tc):
+        raise ValueError(f"think_close: expected an integer -1..{THINK_CLOSE_MAX}, not {tc!r}")
+    tcs = req.get("think_close_seq")
+    if tcs is not None and not valid_think_close_seq(tcs):
+        raise ValueError(f"think_close_seq: expected 1 to 4 comma-separated token ids 0..{THINK_CLOSE_MAX}, not {tcs!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
@@ -610,6 +672,12 @@ def sampling_option(key: str):
 SAMPLING_NAMES = {"temperature": "temp", "presence_penalty": "pres", "frequency_penalty": "freq",
                   "repetition_penalty": "rep", "thinking_temperature": "think_temp"}   # the console's short names
 SAMPLING_OFF = {"min_p": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1, "top_k": -1}
+
+
+def unfiltered_penalty(defaults: dict) -> bool:
+    return (defaults.get("repetition_penalty", 1) > 1 and defaults.get("penalty_last_n", 64) > 0
+            and defaults.get("temperature", 1) > 0 and defaults.get("top_k", 0) <= 0
+            and defaults.get("top_p", 1) == 1 and defaults.get("min_p", 0) == 0)
 
 
 def sampling_items(effective: dict) -> list[str]:
@@ -749,3 +817,32 @@ def build_parser() -> argparse.ArgumentParser:
     for key, entry in SERVER_FLAGS.items():
         ap.add_argument(f"--{key}", **parser_arguments(key, entry))
     return ap
+
+
+def bench_args(path: str, engine_bin: str) -> list[str]:
+    """Engine arguments for a benchmark. Server options and request settings stay with the server."""
+    settings = model_settings(build_parser(), ["--config", path])
+    if len(settings) != 1:
+        raise ValueError("basalt-bench needs exactly one model in the config file")
+    args, _, words, _ = settings[0]
+    known = engine_flags_of(engine_bin)
+    if known is None:
+        raise ValueError(f"cannot run {engine_bin} --list-flags")
+    check_engine_flags(words, known, "engine")
+    out = ["--model", args.model]
+    for flag, value in (("--gpu", args.gpu), ("--gpu-mode", args.gpu_mode), ("--gpu-share", args.gpu_share)):
+        if value is not None:
+            out += [flag, value]
+    out += words
+    if any(not word or "\0" in word for word in out):
+        raise ValueError("empty argument or NUL in an engine argument")
+    return out
+
+
+if __name__ == "__main__":
+    try:
+        words = bench_args(*sys.argv[1:])
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    # Preserve spaces and newlines in paths. An empty final word marks a complete reply.
+    sys.stdout.buffer.write(("\0".join(words) + "\0\0").encode("utf-8"))

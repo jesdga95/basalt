@@ -460,7 +460,21 @@ int main(int argc, char** argv) {
         for (auto& v : h) v = nd(rng);
         cpu::native_quant_h(f, h.data(), hq.data());
         cpu::act_quant_q8_1_avx2(h.data(), FF, a);
-        for (int nt : {1, 2, 4}) {
+        {
+            cpu::ActQ aq;
+            std::vector<float> hx(H);
+            for (auto& v : hx) v = nd(rng);
+            for (int n : {FF, H}) {
+                for (int r = 0; r < 100; ++r) cpu::act_quant_q8_1_avx2(hx.data(), n, aq);
+                const double t0 = now_ms();
+                constexpr int qreps = 20000;
+                for (int r = 0; r < qreps; ++r) cpu::act_quant_q8_1_avx2(hx.data(), n, aq);
+                const double qus = (now_ms() - t0) * 1e3 / qreps;
+                std::printf("  bench act_quant_q8_1_avx2 (cols=%d): %.3f us (%.2f GB/s)\n", n, qus,
+                            (double) n * sizeof(float) / qus / 1e3);
+            }
+        }
+        for (int nt : {1, 2, 4, 5, 6, 8}) {
             const void* hp[MAXT];
             const cpu::ActQ* ap[MAXT];
             for (int t = 0; t < nt; ++t) { hp[t] = hq.data(); ap[t] = &a; }

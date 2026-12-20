@@ -380,4 +380,194 @@ void test_lazy_word_bitmask_parity() {
         for (int k = 5; k >= 0; --k) check_inactive_parity(s, vocs[(size_t) k], "lru_boundary");
     }
 }
+
+// Bit-exact parity for subtree self-loop bulk-accept and sorted-index Vocab build across:
+// - root-level and nested ASCII/UTF-8 self-loop subtrees
+// - partial coarse-bucket classes exercising the exact 128-bit fallback mask
+// - pure UTF-8 continuation subtrees on both looping and single-char grammars
+// - invalid UTF-8 descendants poisoning ancestors while clean siblings still bulk-accept
+// - non-wide_uniform and >256-class overflow grammars
+// - embedded NUL bytes, >9-byte shared prefixes, >256-byte deep tokens, >512-item buckets, duplicates, empty/EOS/<[id]>
+// - lazy word-trigger walk_range<true> bulk-accept and prune parity
+void test_self_loop_subtree_parity() {
+    auto check_active_parity = [](const GrammarState& s, const Vocab& voc, int32_t eos, const char* label) {
+        std::vector<uint8_t> m_nc, m_c;
+        unpack_mask(s, voc, m_nc, false);
+        unpack_mask(s, voc, m_c, true);
+        CHECK(m_c == m_nc);
+        int bad = 0;
+        for (size_t id = 0; id < voc.size(); ++id) {
+            bool want = false;
+            if ((int32_t) id == eos) {
+                want = s.accepting();
+            } else {
+                const std::string& b = voc.bytes((int32_t) id);
+                want = !b.empty() && s.allows(b, (int32_t) id);
+            }
+            if ((m_nc[id] != 0) != want) {
+                ++bad;
+                if (bad <= 5) {
+                    std::printf("self_loop parity mismatch (%s) id=%zu got=%u want=%d\n",
+                                label, id, (unsigned) m_nc[id], (int) want);
+                }
+            }
+        }
+        CHECK(bad == 0);
+    };
+
+    // 1. Large bucket (>512 tokens sharing byte 0), embedded NULs, >9-byte shared prefixes, >256-byte token,
+    //    duplicate texts, valid/partial/invalid UTF-8, empty and EOS tokens.
+    std::vector<std::string> toks;
+    for (int i = 0; i < 256; ++i) toks.push_back(std::string(1, (char) i));
+    // >512 clean words starting with 'a' (exercises 2nd-byte radix pass + bulk-accept on clean subtrees)
+    for (int i = 0; i < 650; ++i) {
+        std::string w = "a";
+        w.push_back((char) ('a' + (i % 26)));
+        w.push_back((char) ('a' + ((i / 26) % 26)));
+        w.push_back((char) ('a' + ((i / 13) % 26)));
+        w.push_back((char) ('a' + ((i * 7) % 26)));
+        if (i % 10 == 0) w += "mnopq";  // >9 bytes sharing long prefixes
+        if (i % 10 == 1) w += "mnopr";
+        toks.push_back(std::move(w));
+    }
+    // Poison one branch under 'a' ("az...") with quote / newline / invalid UTF-8 while keeping "ab...".."ay..." clean
+    toks.push_back("azzz\"");
+    toks.push_back("azzy\n");
+    toks.push_back(std::string("azzx\xE4") + "q");
+    // Embedded NUL edge cases (<= 9 bytes and > 9 bytes)
+    toks.push_back(std::string("\0\0", 2));
+    toks.push_back(std::string("\0a", 2));
+    toks.push_back(std::string("a\0", 2));
+    toks.push_back(std::string("a\0b", 3));
+    toks.push_back(std::string("abcdefghi", 9));
+    toks.push_back(std::string("abcdefghi\0", 10));
+    toks.push_back(std::string("abcdefghi\0a", 11));
+    // Very deep token (>256 bytes) to exercise heap_path / heap_buf
+    toks.push_back(std::string(300, 'm'));
+    toks.push_back(std::string(300, 'm') + "n");
+    // Pure CJK / accented / emoji subtrees (valid + partial + poisoned sibling)
+    for (uint32_t cp = 0x4E00; cp < 0x4E40; ++cp) {
+        std::string u;
+        u.push_back((char) (0xE0u | (cp >> 12)));
+        u.push_back((char) (0x80u | ((cp >> 6) & 0x3Fu)));
+        u.push_back((char) (0x80u | (cp & 0x3Fu)));
+        toks.push_back(u);
+        toks.push_back(u + u);
+        toks.push_back(u + "hi");
+    }
+    for (const char* u : {"\xE0\xA0\x80", "\xE0\x80\x80", "\xED\x9F\xBF", "\xED\xA0\x80",
+                          "\xF0\x90\x80\x80", "\xF0\x80\x80\x80", "\xF4\x8F\xBF\xBF", "\xF4\x90\x80\x80",
+                          "\xC3\xA0", "\xC3\xA9", "\xC3\xA9" "xyz", "\xC3\xA0" "xyz",
+                          "dup_text", "dup_text", "dup_text"}) {
+        toks.push_back(u);
+    }
+    const int32_t dup_last = (int32_t) toks.size() - 1;
+    const int32_t empty_tok = (int32_t) toks.size();
+    toks.push_back("");
+    const int32_t eos = (int32_t) toks.size();
+    toks.push_back("<eos>");  // non-empty end token omitted from trie
+    Vocab voc(toks, {eos, -1, 999999});
+
+    // Duplicate-text longest_match returns the largest token id (matching baseline insertion order)
+    {
+        size_t len = 0;
+        CHECK(voc.longest_match("dup_text_more", len) == dup_last && len == 8);
+        CHECK(voc.longest_match(std::string_view("a\0b!", 4), len) >= 0 && len == 3);
+        CHECK(voc.longest_match("<eos>", len) == '<' && len == 1);  // non-empty eos is not in the trie
+    }
+
+    // Partial coarse-bucket grammars (exercise exact 128-bit sub_masks_ fallback!) and full-bucket grammars
+    const char* grammars[] = {
+        "root ::= [a-m]+",                      // partial LOWER bucket
+        "root ::= [^x]+",                       // negated single char in LOWER bucket
+        "root ::= [^\"\\\\\\x00-\\x1F\\x7Fa-e]+",  // partial LOWER + JSON_STOP excluded
+        "root ::= .+",                          // all ASCII + wide_cls self-loop
+        "root ::= .",                           // single codepoint (no self-loop; pure UTF-8 continuation bulk-accept)
+        "root ::= [0-9a-fA-F]+",                // partial LOWER + partial UPPER + full DIGIT
+        "root ::= [^\\u00e9]+",                 // non-wide_uniform (pure ASCII subtrees still bulk-accept!)
+        "root ::= [a-z\\u0100-\\u01ff]+",       // non-wide_uniform with ASCII self-loop
+    };
+    for (const char* gstr : grammars) {
+        auto g = parse(gstr);
+        CHECK(g != nullptr);
+        if (!g) continue;
+        GrammarState s(g);
+        check_active_parity(s, voc, eos, gstr);
+        if (s.allows("a")) {
+            GrammarState s2 = s.clone();
+            CHECK(s2.accept("a"));
+            check_active_parity(s2, voc, eos, gstr);
+        }
+        if (s.allows("\xE4")) {
+            GrammarState s3 = s.clone();
+            CHECK(s3.accept("\xE4"));
+            check_active_parity(s3, voc, eos, gstr);
+        }
+    }
+
+    // 2. Root-level bulk-accept (start_node == 0 clean vocab where entire trie bulk-accepts in one shot)
+    {
+        std::vector<std::string> clean_toks = {
+            "a", "ab", "abc", "abcd", "abcde", "b", "bc", "bcd", "bcde", "m", "mn", "mno", "mnop", ""
+        };
+        const int32_t ceos = (int32_t) clean_toks.size() - 1;
+        Vocab cvoc(clean_toks, {ceos});
+        for (const char* gstr : {"root ::= [a-z]+", "root ::= [a-m]+", "root ::= [^\\u00e9]+"}) {
+            GrammarState s(parse(gstr));
+            check_active_parity(s, cvoc, ceos, "root_bulk");
+            CHECK(s.accept("ab"));
+            check_active_parity(s, cvoc, ceos, "root_bulk_after");
+        }
+    }
+
+    // 3. Token reference <[id]> mixed with character self-loop
+    {
+        auto g = parse("root ::= ([a-z] | <[" + std::to_string(empty_tok) + "]>)*");
+        CHECK(g != nullptr);
+        GrammarState s(g);
+        std::vector<uint8_t> m_nc, m_c;
+        unpack_mask(s, voc, m_nc, false);
+        unpack_mask(s, voc, m_c, true);
+        CHECK(m_c == m_nc);
+        CHECK(m_nc[(size_t) empty_tok] == 1u);
+        CHECK(m_nc[(size_t) eos] == 1u);
+        for (size_t id = 0; id < voc.size(); ++id) {
+            if ((int32_t) id == eos || (int32_t) id == empty_tok) continue;
+            const bool want = !voc.bytes((int32_t) id).empty() && s.allows(voc.bytes((int32_t) id), (int32_t) id);
+            CHECK((m_nc[id] != 0) == want);
+        }
+    }
+
+    // 4. Lazy word-trigger walk_range<true> bulk-accept (both overriding failed self-match and pruning bad child)
+    {
+        auto g = parse("root ::= \"<go>\" [a-z]+ | \"<go><go>\" [0-9]+");
+        Triggers tr;
+        tr.words = {"<go>"};
+        std::vector<std::string> ltoks = {
+            "o>a", "o>ab", "o>abc", "o>abcd", "o>abcde", "o>abcdef",
+            "o><go>1", "o><go>a", "o>1", "o>1234", "<go>a", "<go>1", "<go>", "hello", ""
+        };
+        Vocab lvoc(ltoks, {(int32_t) ltoks.size() - 1});
+        GrammarState s(g, tr);
+        CHECK(s.accept("prefix <g") && !s.active());
+        std::vector<uint8_t> m_nc, m_c;
+        unpack_mask(s, lvoc, m_nc, false);
+        unpack_mask(s, lvoc, m_c, true);
+        CHECK(m_c == m_nc);
+        for (size_t id = 0; id < lvoc.size(); ++id) {
+            CHECK((m_nc[id] != 0) == s.allows(lvoc.bytes((int32_t) id), (int32_t) id));
+        }
+        // Clean lazy subtree where sub_root itself bulk-accepts all descendants
+        std::vector<std::string> ctoks = {"o>a", "o>ab", "o>abc", "o>abcd", "o>abcde", "hello", ""};
+        Vocab clvoc(ctoks, {(int32_t) ctoks.size() - 1});
+        GrammarState s2(g, tr);
+        CHECK(s2.accept("x <g") && !s2.active());
+        unpack_mask(s2, clvoc, m_nc, false);
+        unpack_mask(s2, clvoc, m_c, true);
+        CHECK(m_c == m_nc);
+        for (size_t id = 0; id < clvoc.size(); ++id) {
+            CHECK((m_nc[id] != 0) == s2.allows(clvoc.bytes((int32_t) id), (int32_t) id));
+        }
+    }
+}
 }  // namespace grammar_test

@@ -1,5 +1,8 @@
 """A request body that stops arriving is a 408 and gives the handler thread back; a client that keeps sending,
-however slowly, is never cut off.  handler.HTTP_BODY_S is a per-read deadline, not a total one."""
+however slowly, is never cut off.  handler.HTTP_BODY_S is a per-read deadline, not a total one.  The request line and
+headers, which come before any authentication, have a total deadline: handler_body.HTTP_HEAD_S.  A refusal
+drains a body it will not read, and handler.DRAIN_BODY_S caps that wait: a stalled body holds the refusal
+for the drain deadline, not the socket one."""
 from __future__ import annotations
 
 import json
@@ -9,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve import handler
+from serve import handler, handler_body
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -22,11 +25,12 @@ REQ = json.dumps({"model": "basalt", "messages": [{"role": "user", "content": "h
 
 
 class BodyTimeout(unittest.TestCase):
-    def start(self, body_s: float):
+    def start(self, body_s: float, api_key: str = ""):
         """A server whose connection deadline is `body_s` seconds (the handler reads the constant when it is built)."""
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, "hello there", max_context=4096), tok,
                       ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"))
+        svc.api_key = api_key
         with mock.patch.object(handler, "HTTP_BODY_S", body_s):
             return serve(svc, port=0)
 
@@ -93,6 +97,98 @@ class BodyTimeout(unittest.TestCase):
                 self.assertEqual(self.status(s), -1)                            # closed, not held
         finally:
             self.stop(httpd)
+
+
+    def test_headers_that_drip_are_cut_off_at_the_head_deadline(self):
+        """Before any authentication, a head sent a byte at a time is no slow link: every read is within the
+        connection's deadline, but the head as a whole is not."""
+        httpd = self.start(1.0)
+        try:
+            with mock.patch.object(handler_body, "HTTP_HEAD_S", 1.5), \
+                    socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
+                s.settimeout(0.3)
+                t0, gone = time.monotonic(), False
+                for byte in self.head([b"Content-Length: 0"]):
+                    try:
+                        s.sendall(bytes([byte]))
+                        if s.recv(1) == b"":
+                            gone = True
+                    except TimeoutError:                                        # the pace: one byte per 0.3 s
+                        pass
+                    except OSError:
+                        gone = True
+                    if gone or time.monotonic() - t0 > 6:
+                        break
+                self.assertTrue(gone, "the connection is still open after the head's deadline")
+                self.assertLess(time.monotonic() - t0, 4)
+        finally:
+            self.stop(httpd)
+
+    def test_a_head_that_arrives_in_pieces_within_the_deadline_is_served(self):
+        httpd = self.start(1.0)
+        try:
+            with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
+                head = self.head([f"Content-Length: {len(REQ)}".encode()])
+                s.sendall(head[:20])
+                time.sleep(0.3)
+                s.sendall(head[20:] + REQ)
+                self.assertEqual(self.status(s), 200)
+        finally:
+            self.stop(httpd)
+
+    def test_a_refusal_does_not_drain_a_body_that_drips(self):
+        """A wrong key is answered after its body is drained; a body of bytes that keep coming is not held for
+        longer than the drain deadline."""
+        httpd = self.start(30.0, api_key="secret")
+        try:
+            with mock.patch.object(handler, "DRAIN_BODY_S", 1.0), \
+                    socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
+                s.sendall(self.head([b"Content-Length: 60", b"Authorization: Bearer wrong"]))
+                t0 = time.monotonic()
+                s.settimeout(0.3)
+                while time.monotonic() - t0 < 5:
+                    try:
+                        s.sendall(b"x")
+                        s.recv(1)
+                    except TimeoutError:                                        # one byte per 0.3 s
+                        continue
+                    except OSError:
+                        break
+                    break
+                self.assertLess(time.monotonic() - t0, 3.5)
+        finally:
+            self.stop(httpd)
+
+    def refuse(self, headers: list[bytes], body: bytes = b"", stop_after: float = 10.0) -> float:
+        """Posts to a refused route (401 without the key) and returns the seconds until the answer arrived."""
+        httpd = self.start(30.0, api_key="k3y")                                 # the socket deadline is far longer
+        try:
+            with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=20) as s:
+                s.sendall(b"POST /api/monitor/clear HTTP/1.1" + CRLF + b"Host: 127.0.0.1" + CRLF
+                          + CRLF.join(headers) + CRLF + CRLF + body)
+                t0 = time.monotonic()
+                self.assertEqual(self.status(s), 401)
+                elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, stop_after)
+            return elapsed
+        finally:
+            self.stop(httpd)
+
+    def test_a_stalled_body_holds_a_refusal_for_the_drain_deadline(self):
+        """f0dcdc20c (#2612): a refusal drains the body the route will not read, but a body that stops
+        arriving holds the refusal only for DRAIN_BODY_S. Patching that constant moves the hold: it is what
+        bounds the wait, not the socket deadline and not a fixed sleep."""
+        drain = mock.patch.object(handler, "DRAIN_BODY_S", 4.0)                 # read when a drain runs: keep it
+        drain.start()                                                           # patched through the request
+        self.addCleanup(drain.stop)
+        elapsed = self.refuse([b"Content-Length: 400"], b"{}")                  # 398 bytes never come
+        self.assertGreaterEqual(elapsed, 3.5, f"the 401 came at {elapsed:.1f} s: the drain did not wait its deadline")
+
+    def test_a_body_over_the_cap_is_refused_without_being_read(self):
+        """9bbf4e386: a body above the control-body cap is left unread, so the refusal comes at once: a route
+        that will not read the body must not wait for it either."""
+        elapsed = self.refuse([b"Content-Length: 99999999"])                    # nothing follows the headers
+        self.assertLess(elapsed, 1.0, f"the refusal held {elapsed:.1f} s for a body it must not read")
 
 
 if __name__ == "__main__":

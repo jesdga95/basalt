@@ -22,7 +22,8 @@ Built from Google's BF16 checkpoint and, for drafting, its assistant drafter by
 - Attention and MLP projections: FP8 E4M3 with one FP32 scale per matrix; the MLP's inner width padded with zeros to a
   multiple of 128. With `--mlp-nvfp4` the MLP's three projections are NVFP4 planes (rounded once as the experts are): the
   31B in FP8 (29 GiB of projections) does not fit a 32 GB card beside its caches.
-- Output head (the tied embedding): FP8 E4M3 rows with an FP32 scale per row. Token embedding BF16, kept in RAM.
+- Output head (the tied embedding, or `lm_head.weight` when untied): FP8 E4M3 rows with an FP32 scale per row. Token embedding
+  BF16, kept in RAM.
 - Router F32 with its input scale folded in; norms and layer scalars F32.
 - The assistant drafter's projections and head FP8 the same way.
 - Vision tower and its projection into the text model's width: BF16 and F32 as stored (`vision/mmproj`, 1.1 GiB). The 12B

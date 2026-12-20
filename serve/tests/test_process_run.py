@@ -1,0 +1,182 @@
+"""Exercise the Python engine boundary with real pipes, without loading a model."""
+import subprocess
+import sys
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
+
+from serve.engine.errors import EngineDied, EngineStartError
+from serve.engine.process import ProcessEngine
+from serve.engine.process_lines import conversation_facts
+
+CHILD = """
+import sys
+for line in sys.argv[1:]:
+    print(line, flush=True)
+for line in sys.stdin:
+    if line == "QUIT\\n":
+        break
+    if line == "STATS\\n":
+        print("TRACE online", flush=True)
+    elif line == "DELAY\\n":
+        print("CONV restored=9 restored_ms=2", flush=True)
+        print("INFO stale=1", flush=True)
+        print("BDONE 0 1 stop", flush=True)
+        print("ERR old child", flush=True)
+    elif line.startswith("GEN "):
+        print("T 7", flush=True)
+    else:
+        print("TRACE " + line.strip(), flush=True)
+"""
+
+
+class ProcessRunTest(unittest.TestCase):
+    def setUp(self):
+        self.engine = ProcessEngine("fake", [], lazy=True)
+        self.addCleanup(self.engine.close)
+        self.headers = ["READY 4096 stop"]
+        self.children = []
+
+        def launch(argv, **kw):
+            self.assertEqual(argv, ["fake", "--serve"])
+            child = subprocess.Popen([sys.executable, "-u", "-c", CHILD, *self.headers], **kw)
+            self.children.append(child)
+            return child
+
+        patch = mock.patch("serve.engine.lifeline.popen", launch)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def start(self):
+        self.engine.restart(tries=1)
+        self.assertEqual(self.engine.trace_q.get(timeout=5), "TRACE online\n")
+
+    def test_delayed_output_and_eof_belong_to_retired_child(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def delayed(line):
+            entered.set()
+            release.wait(15)
+            return conversation_facts(line)
+
+        self.headers.insert(0, "INFO batch_slots=2")
+        self.start()
+        e = self.engine
+        old_reader, old_lines, old_slot = e.pump, e.lines, e.slot_q[0]
+        with mock.patch("serve.engine.process_run.conversation_facts", delayed):
+            try:
+                e._send("DELAY")
+                self.assertTrue(entered.wait(5))
+                # The child exits while the reader is still handling its last burst.
+                self.start()
+                self.assertTrue(old_reader.is_alive())
+            finally:
+                release.set()
+                old_reader.join(5)
+        self.assertFalse(old_reader.is_alive())
+        self.assertTrue(self.children[0].stdout.closed)
+        self.assertEqual(old_slot.get_nowait(), "BDONE 0 1 stop\n")
+        self.assertIsNone(old_slot.get_nowait())
+        self.assertEqual(old_lines.get_nowait(), "ERR old child\n")
+        self.assertIsNone(old_lines.get_nowait())
+        self.assertIsNone(e.last_err)
+        self.assertNotIn("stale", e.info)
+        self.assertEqual(e.conversation, {})
+        self.assertIsNone(e.conversation_totals)
+        self.assertEqual(e.slot_ends, 0)
+        self.assertTrue(e.lines.empty() and e.slot_q[0].empty())
+        self.assertTrue(e.alive())
+
+    def test_abandoned_solo_reply_cannot_drain_or_kill_replacement(self):
+        e = self.engine
+        e.silence_s = 0.5
+        self.start()
+        reply = e.generate([1], 3, {}, threading.Event())
+        self.assertEqual(next(reply), 7)
+        self.start()
+        reply.close()
+        self.assertTrue(e.alive())
+
+    def test_old_solo_reader_cannot_consume_replacement_tokens(self):
+        e = self.engine
+        self.start()
+        reply = e.generate([1], 3, {}, threading.Event())
+        self.assertEqual(next(reply), 7)
+        self.start()
+        e._send("GEN 3 2")
+        with self.assertRaises(EngineDied):
+            next(reply)
+        self.assertEqual(e.lines.get(timeout=5), "T 7\n")
+
+    def test_control_commands_cannot_cross_a_restart_between_drain_and_send(self):
+        e = self.engine
+        self.start()
+        send = e._send
+
+        def restart_before_write(*args, **kwargs):
+            self.start()
+            return send(*args, **kwargs)
+
+        for command in (e.trace, e.clear_cache):
+            with self.subTest(command=command.__name__), mock.patch.object(e, "_send", restart_before_write):
+                with self.assertRaises(EngineDied):
+                    command(timeout=1)
+                send("ping")
+                self.assertEqual(e.trace_q.get(timeout=5), "TRACE ping\n")
+
+    def test_output_thread_start_failure_reaps_child(self):
+        original = threading.Thread.start
+
+        def fail_reader(thread):
+            if thread.name == "read_output":
+                raise RuntimeError("cannot start reader")
+            original(thread)
+
+        e = self.engine
+        with mock.patch.object(threading.Thread, "start", fail_reader):
+            with self.assertRaisesRegex(RuntimeError, "cannot start reader"):
+                e.restart(tries=1)
+        self.assertFalse(e.alive() or e.starting or e.loading)
+        self.assertIsNotNone(self.children[-1].poll())
+        self.assertTrue(self.children[-1].stdout.closed)
+        self.assertEqual(e.gen, 0)
+        self.start()
+
+    def test_bad_handshake_is_reaped_and_next_launch_can_serve(self):
+        e = self.engine
+        for headers in (["READY"], ["READY invalid"], ["INFO batch_slots=bad", "READY 128"]):
+            with self.subTest(headers=headers):
+                self.headers = headers
+                with self.assertRaises(EngineStartError):
+                    e.restart(tries=1)
+                self.assertFalse(e.loading or e.starting or e.alive())
+                self.assertIsNotNone(self.children[-1].poll())
+                self.assertTrue(self.children[-1].stdout.closed)
+                self.assertTrue(self.children[-1].stdin.closed)
+                self.assertEqual(e.gen, 0)
+        self.headers = ["READY 128"]
+        self.start()
+        self.assertEqual((e.gen, e.max_context, e.can_stop), (1, 128, False))
+
+    def test_concurrent_restarts_keep_one_live_child_and_preserve_waiters(self):
+        e = self.engine
+        locks = (e.slot_cv, e.ctl, e.admission, e.prompt_lock, e.trace_lock, e.cache_lock)
+        barrier = threading.Barrier(4, timeout=10)
+
+        def restart():
+            barrier.wait()
+            e.restart(tries=1)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            jobs = [pool.submit(restart) for _ in range(4)]
+            for job in jobs:
+                job.result(timeout=15)
+        self.assertEqual(locks, (e.slot_cv, e.ctl, e.admission, e.prompt_lock, e.trace_lock, e.cache_lock))
+        self.assertEqual(e.gen, 4)
+        self.assertEqual([p for p in self.children if p.poll() is None], [e.proc])
+        self.assertEqual(e.trace_q.get(timeout=5), "TRACE online\n")
+        e._send("ping")
+        self.assertEqual(e.trace_q.get(timeout=5), "TRACE ping\n")
+        e.unload()
+        self.assertTrue(all(p.poll() is not None for p in self.children))

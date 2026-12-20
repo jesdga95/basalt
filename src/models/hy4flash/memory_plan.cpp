@@ -22,12 +22,22 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "hy4flash: the dry run covers one card and gpu-mode peer";
         return;
     }
-    Hy4Model m;
-    std::string err;
-    if (req.paths.empty() || !open_pack(req.paths.front(), m.pack_, err)) {
-        p.reason = "hy4flash: " + (req.paths.empty() ? std::string("no model path") : err);
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "hy4flash: " + read.err;
         return;
     }
+    Hy4Model m;
+    m.pack_ = read.pack;
+    std::string err;
     const Geometry& g = m.pack_.geo;
     m.flags_ = req;
     m.flags_.kv = ask.kv;
@@ -123,6 +133,7 @@ void Hy4Model::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     peers.rooms = ask.cards;
     peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
+    for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
     model::plan_tier_card(c, t, n_moe, "hy4flash: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
 }
 

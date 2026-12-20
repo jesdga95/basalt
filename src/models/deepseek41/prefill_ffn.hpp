@@ -15,6 +15,7 @@ namespace basalt::models::deepseek41 {
 
 class DsModel;
 class LayerOps;
+class StqPeerPrefill;
 
 /// NVFP4 experts carry their matrices' FP32 scales in a 16-byte tail {s_gate, s_up, s_down, 0}: expert q of a launch at
 /// blobs + q * stride + tail_off (device, 4-byte aligned), its rows [bounds[q], bounds[q + 1]) of the launch (device,
@@ -54,7 +55,8 @@ public:
     virtual ~PrefillFfn() = default;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
     /// ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids` transfers.
-    virtual void prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream) = 0;
+    virtual void prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream,
+                                const float* x = nullptr) = 0;
     /// out[t] = sum_k weights[t][k] * expert(ids[t][k])(x[t]) for T tokens (x, out: [T][n_embd] device; ids, weights:
     /// [T][k] device). Each expert the chunk routes to is staged once, from the ops' expert tier when it has one.
     virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,
@@ -68,6 +70,12 @@ public:
     /// prompts. Pass nullptr to detach; the share must outlive any routed() calls while attached.
     virtual void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) {
         (void) share;
+        (void) rates;
+    }
+    /// Attaches an optional temporary split-mode StqPeerPrefill borrowing the idle partner GPU during --gpu-mode split
+    /// STQ/EXL3 prompts. Pass nullptr to detach; the helper must outlive any routed() calls while attached.
+    virtual void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) {
+        (void) peer;
         (void) rates;
     }
     /// out[t] = W x[t] for T tokens (x: [T][cols], out: [T][rows] device) through the MMQ tiles, a GEMM per sub-chunk

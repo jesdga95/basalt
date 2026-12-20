@@ -96,14 +96,14 @@ requires on an integrated GPU (the SoC's limit is the system's, not the GPU's) a
 ## Quality
 
 The GPU kernels are the discrete card's, compiled for 12.1, and give the same output as on that card. The NEON expert kernels sum in a different order from the AVX-512 ones, so CPU
-experts are not bit-identical to an x86 build.
+experts are not bit-identical to an x86 build. EXL3's NEON path follows the scalar EXL3 row accumulation order.
 
 ## Limits
 
 - Windows on Arm's quality is not measured.
 - Windows on Arm: with the display off (Modern Standby) the driver moves the GPU's memory out to RAM and the page file, and a
-  running engine stalls. Keep the display on while Basalt serves.
+  running engine stalls. While serving on an integrated GPU under Windows, Basalt holds a system and display wake request to
+  prevent idle display sleep; closing the lid or sleeping the machine manually still interrupts serving.
 - The GPU kernels are the ones of the discrete card, compiled for 12.1; nothing is tuned for the integrated GPU's memory.
 - Output of the NEON kernels is not bit-identical to the x86 kernels: greedy tokens can differ from an x86 build of the same pack
   when experts run on the CPU.
-- No NEON EXL3 kernels: an EXL3 pack is refused on Arm64.
