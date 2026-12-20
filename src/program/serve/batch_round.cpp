@@ -238,6 +238,8 @@ bool Runtime::batch_round() {
     };
     const auto use_draft_cost = [&](const basalt::model::ModelSession& s, int slots) {
         if (o.reproducible || s.max_window() <= 1 || s.split_pipeline_capable()) return false;
+        const int b = s.batch_rows();
+        if (slots > (int) basalt::kernels::kWindowSegsMax || (b > 0 && s.round_rows(slots) > b)) return false;
         if (s.full_draft_windows(slots)) return draft_cost_on();
         return s.measured_rounds() && s.routed_experts().first > 0;
     };
@@ -255,17 +257,20 @@ bool Runtime::batch_round() {
         const BSlot& s0 = bs[(size_t) slots_in[0]];
         if (use_draft_cost(slot_session(slots_in[0]), total_act) && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
-            const int most = std::max(1, slot_session(slots_in[0]).max_window());
+            const basalt::model::ModelSession& sess0 = slot_session(slots_in[0]);
+            const int most = std::max(1, sess0.max_window());
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
                 const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
                 double all = 1.0;
                 for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = dcost.shares(joint, most, cap);
+            const auto trim_rows = [&](int r) { return sess0.window_rows_class(r); };
+            const std::vector<int> share = dcost.shares(joint, most, cap, trim_rows);
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
+                wins[(size_t) i].cost_planned = true;
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
@@ -738,7 +743,7 @@ bool Runtime::batch_round() {
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             // (with no draft row next round the slot keeps this round's ask: its chain still advances its draft K/V)
-            if (wins[i].want > 0 && full_windows && !draft_cost_on() && next_most > 0) wins[i].want = next_most;
+            if (wins[i].want > 0 && full_windows && !dcost_on && next_most > 0) wins[i].want = next_most;
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));
@@ -746,7 +751,7 @@ bool Runtime::batch_round() {
                 dpos.push_back(sl.p);
                 // the drafts its chain may make: the ask, or under the cost planner (which can give one slot its whole
                 // window) the most a window takes
-                dn.push_back(full_windows && draft_cost_on() ? slot_session(act[i]).max_window() - 1 : wins[i].want);
+                dn.push_back(full_windows && dcost_on ? slot_session(act[i]).max_window() - 1 : wins[i].want);
             }
         }
         const Clock::time_point kept0 = Clock::now();

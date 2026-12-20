@@ -9,8 +9,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
 #include <functional>
+#include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -439,8 +440,10 @@ public:
     double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
+    /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
-    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap) {
+    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap,
+                            const std::function<int(int)>& trim_rows = {}) {
         const int n = (int) joint.size();
         if (n == 0) return {};
         std::vector<int> out((size_t) n, 1);
@@ -453,14 +456,27 @@ public:
             }
         std::stable_sort(marg.begin(), marg.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
         const int room = std::max(0, std::min((int) marg.size(), cap - n));
+        const auto exec_ok = [&](int total) {
+            return !trim_rows || std::max(n, std::min(total, trim_rows(total))) == total;
+        };
         int take = room;
         if (!ok_) {
             if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+            if (trim_rows && !exec_ok(n + take)) {
+                int best_c = 0, best_d = (std::numeric_limits<int>::max)();
+                for (int cand = 0; cand <= room; ++cand) {
+                    if (!exec_ok(n + cand)) continue;
+                    const int d = std::abs(cand - take);
+                    if (d < best_d) { best_d = d; best_c = cand; }
+                }
+                take = best_c;
+            }
         } else {
             double tok = n, best = n / (predict(n) + draft_ms_);
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
+                if (!exec_ok(n + m)) continue;
                 const double v = tok / (predict(n + m) + draft_ms_);
                 if (v > best) {
                     best = v;
