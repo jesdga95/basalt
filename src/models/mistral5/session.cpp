@@ -52,7 +52,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // The prompt's expert rows, mixer scratch and final states have disjoint lifetimes. MTP history reads
     // the final states while building only the attention keys, without running the mixer.
     const int64_t conv = (int64_t) R * g.gdp.conv_cols(), pairs = P * g.n_latent;
-    w.conv = f(share ? std::max({conv, att, pairs, hidden}) : std::max(conv, chunk ? att : 0));
+    w.conv = f(share ? std::max({g.gdp.history_floats(R), att, pairs, hidden}) : std::max(conv, chunk ? att : 0));
     if (share) w.hn = w.conv;
     // The mixer consumes xa and xr before the scan output and gate or the indexer's projected queries.
     // Its output projection writes upd only after the scan records or the attention scores have been consumed.

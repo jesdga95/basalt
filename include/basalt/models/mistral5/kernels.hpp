@@ -140,6 +140,9 @@ void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* ta
 
 /// The shapes of one DeltaProduct layer.
 struct GdpShape {
+    static constexpr int kConvRows = 32;   ///< rows sharing one initial set of convolution inputs
+    int tiles(int rows) const { return (rows + kConvRows - 1) / kConvRows; }
+    int64_t history_floats(int rows) const { return (int64_t) tiles(rows) * (conv - 1) * conv_cols(); }
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
     int q_cols() const { return heads * kGdpK; }
@@ -169,6 +172,10 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream);
+/// Prepare a prompt in place in the first conv_cols() values of each projection, leaving its gate intact.
+/// Advance the convolution state and use history_floats(rows) scratch floats. At least conv - 1 rows.
+void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
+                     float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
@@ -178,13 +185,13 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 /// Replay the kept prefix of a window in place across the layers, each with kRows of conv and ab records.
 void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream);
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
-/// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
+/// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the prepared rows in `conv` (`ld` apart), in 16 floats at
 /// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
-void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
+void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
 /// gdp_scan of a prompt slice from the inner products gdp_gram wrote: the same recurrence, each row's dots with the state
 /// reduced together in one pass and the steps' coupling from the inner products, so a row costs one reduction chain rather
 /// than one a step (the sums associate differently from gdp_scan's).
-void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream);
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).

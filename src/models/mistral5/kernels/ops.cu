@@ -291,22 +291,36 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_kernel(const float* __res
     conv_prep_row(proj, ld, wt, state, cols, taps, out, in_copy, ab, ab, ld_ab, a_log, dt_bias, heads, n, blockIdx.y, blockIdx.x, v);
 }
 
-// gdp_conv_prep for a prompt chunk: a block a 128-column vector of kConvRows consecutive rows, the convolution's taps
-// sliding in registers (a window's row loads taps - 1 inputs the row before loaded too), the same sums and norms as
-// conv_prep_row's (the bits of gdp_conv_prep_kernel).
-constexpr int kConvRows = 8;
-constexpr int kConvRowsFrom = 256;   // rows from which gdp_conv_prep runs kConvRows rows a block
+// Before the projection is overwritten, save each tile's incoming taps and advance the layer's state.
+// Only tile zero reads or writes state. Every other tile reads the ends of the preceding projection rows.
+__global__ void gdp_history_kernel(const float* __restrict__ proj, int64_t ld, float* __restrict__ state,
+                                   float* __restrict__ history, int cols, int n, int rows) {
+    bk::pdl_wait();
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * cols) return;
+    const int tile = blockIdx.y, r = (tile ? tile * GdpShape::kConvRows : rows) - n + i / cols;
+    const float x = proj[(size_t) r * ld + i % cols];
+    if (tile == 0) {
+        history[i] = state[i];
+        state[i] = x;
+    } else {
+        history[(size_t) tile * n * cols + i] = x;
+    }
+}
+
+// Each block consumes a 128-column vector of one tile. Its taps slide in registers so an input
+// can be overwritten as soon as the thread has loaded it. Norms use conv_prep_row's reduction order.
 template <int TAPS>
-__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
-                                                                   const float* __restrict__ state, int cols, float* __restrict__ out,
-                                                                   float* __restrict__ in_copy, float* __restrict__ ab, int64_t ld_ab,
+__global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
+                                                                   const float* __restrict__ history, int cols,
+                                                                   float* __restrict__ ab, int64_t ld_ab,
                                                                    const float* __restrict__ a_log, const float* __restrict__ dt_bias,
                                                                    int heads, int n, int rows) {
     bk::pdl_wait();
     __shared__ float v[kGdpK];
     __shared__ float inv_s;
     const int t = threadIdx.x, vec = blockIdx.x, nvec = cols / kGdpK;
-    const int r0 = blockIdx.y * kConvRows, r1 = min(r0 + kConvRows, rows);
+    const int r0 = blockIdx.y * GdpShape::kConvRows, r1 = min(r0 + GdpShape::kConvRows, rows);
     if (vec == nvec) {   // the decays and the betas
         for (int r = r0; r < r1; ++r) {
             float* abr = ab + (size_t) r * ld_ab;
@@ -322,17 +336,14 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* 
 #pragma unroll
     for (int j = 0; j < TAPS; ++j) wt[j] = w[(size_t) c * TAPS + j];
 #pragma unroll
-    for (int j = 0; j < TAPS - 1; ++j) {
-        const int tt = r0 - (TAPS - 1) + j;
-        xs[j] = tt >= 0 ? proj[(size_t) tt * ld + c] : state[(size_t) (TAPS - 1 + tt) * cols + c];
-    }
+    for (int j = 0; j < TAPS - 1; ++j)
+        xs[j] = history[((size_t) blockIdx.y * (TAPS - 1) + j) * cols + c];
     const bool norm = vec < heads * (1 + n);   // q of each head, then k of each (head, step): L2-normed
     for (int r = r0; r < r1; ++r) {
         xs[TAPS - 1] = proj[(size_t) r * ld + c];
         float acc = 0.f;
 #pragma unroll
         for (int j = 0; j < TAPS; ++j) acc += wt[j] * xs[j];
-        if (in_copy) in_copy[(size_t) r * cols + c] = xs[TAPS - 1];
 #pragma unroll
         for (int j = 0; j < TAPS - 1; ++j) xs[j] = xs[j + 1];
         float y = acc / (1.0f + expf(-acc));
@@ -349,7 +360,7 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_rows_kernel(const float* 
             __syncthreads();
             y = y * inv_s;
         }
-        out[(size_t) r * cols + c] = y;
+        proj[(size_t) r * ld + c] = y;
     }
 }
 
@@ -507,14 +518,14 @@ __host__ __device__ constexpr int constexpr_pow2(int n) { return n <= 2 ? 2 : n 
 
 // A warp per (row, head): the inner products k_i . k_j (i < j) and k_j . q of the prepared rows, to the tail of the row's ab.
 template <int N>
-__global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__ conv, float* __restrict__ ab, int64_t ld_ab, int heads) {
+__global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__ conv, int64_t ld, float* __restrict__ ab, int64_t ld_ab, int heads) {
     constexpr int G = N * (N - 1) / 2 + N, MV = constexpr_pow2(G);
     bk::pdl_wait();
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     if (h >= heads) return;
     const int qc = heads * kGdpK;
-    const float* cr = conv + (size_t) r * (qc + heads * N * kGdpK + heads * N * kGdpV);
+    const float* cr = conv + (size_t) r * ld;
     float q[4], k[N][4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) q[i] = cr[(size_t) h * kGdpK + lane + 32 * i];
@@ -588,7 +599,8 @@ __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t b
 }
 
 template <int N>
-__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
+__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld,
+                                                                                   const float* __restrict__ ab,
                                                                                    int64_t ld_ab, const float* __restrict__ state,
                                                                                    float* __restrict__ state_out, int rows, int heads,
                                                                                    float* __restrict__ out) {
@@ -602,7 +614,6 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
     const int lane = threadIdx.x & 31, wl = threadIdx.x >> 5, part = lane & 7, rl = lane >> 3;
     const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = blockIdx.x % (kGdpV / kScanBlkRows) * kScanBlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
-    const int cols = qc + kc + heads * N * kGdpV;
     if (threadIdx.x == 0) {
         for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps);
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
@@ -614,7 +625,7 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             const int sl = r % kScanStages;
             if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
             float* dst = stage + (size_t) sl * RS;
-            const float* cr = conv + (size_t) r * cols;
+            const float* cr = conv + (size_t) r * ld;
             mbar_expect(full + sl, RS * 4);
             bulk_copy(dst, cr + (size_t) h * kGdpK, kGdpK * 4, full + sl);
             bulk_copy(dst + kGdpK, cr + qc + (size_t) h * N * kGdpK, N * kGdpK * 4, full + sl);
@@ -802,28 +813,35 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
     if (rows <= 0) return;
     if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_prep: 2 to 9 taps");
     const int cols = s.conv_cols();
-    if (rows >= kConvRowsFrom) {   // a prompt chunk's rows: a block a vector of kConvRows rows, the same bits
-        const dim3 grid((unsigned) (cols / kGdpK + 1), (unsigned) ((rows + kConvRows - 1) / kConvRows));
-        const auto go = [&](auto kernel) {
-            bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w, state, cols, out, in_copy, ab, ld_ab, a_log,
-                           dt_bias, s.heads, s.n, rows);
-        };
-        switch (s.conv) {
-        case 2: go(gdp_conv_prep_rows_kernel<2>); break;
-        case 3: go(gdp_conv_prep_rows_kernel<3>); break;
-        case 4: go(gdp_conv_prep_rows_kernel<4>); break;
-        case 5: go(gdp_conv_prep_rows_kernel<5>); break;
-        case 6: go(gdp_conv_prep_rows_kernel<6>); break;
-        case 7: go(gdp_conv_prep_rows_kernel<7>); break;
-        case 8: go(gdp_conv_prep_rows_kernel<8>); break;
-        default: go(gdp_conv_prep_rows_kernel<9>); break;
-        }
-    } else {
-        bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
-                       (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
-                       s.heads, s.n);
-    }
+    bk::launch_pdl(gdp_conv_prep_kernel, dim3((unsigned) (cols / kGdpK + 1), (unsigned) rows), dim3(kGdpK), 0,
+                   (cudaStream_t) stream, proj, ld, w, state, cols, s.conv, out, in_copy, ab, ld_ab, a_log, dt_bias,
+                   s.heads, s.n);
     check("gdp_conv_prep");
+}
+
+void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
+                     float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream) {
+    const int cols = s.conv_cols(), n = s.conv - 1;
+    if (n < 1 || n > 8 || rows < n || ld < cols) throw std::runtime_error("mistral5 gdp_conv_prompt: taps, rows or stride");
+    const auto st = (cudaStream_t) stream;
+    const unsigned tiles = (unsigned) s.tiles(rows);
+    bk::launch_pdl(gdp_history_kernel, dim3((unsigned) ((cols * n + 255) / 256), tiles), dim3(256), 0, st,
+                   proj, ld, state, history, cols, n, rows);
+    const dim3 grid((unsigned) (cols / kGdpK + 1), tiles);
+    const auto go = [&](auto kernel) {
+        bk::launch_pdl(kernel, grid, dim3(kGdpK), 0, st, proj, ld, w, history, cols, ab, ld_ab, a_log, dt_bias, s.heads, s.n, rows);
+    };
+    switch (s.conv) {
+    case 2: go(gdp_conv_prep_rows_kernel<2>); break;
+    case 3: go(gdp_conv_prep_rows_kernel<3>); break;
+    case 4: go(gdp_conv_prep_rows_kernel<4>); break;
+    case 5: go(gdp_conv_prep_rows_kernel<5>); break;
+    case 6: go(gdp_conv_prep_rows_kernel<6>); break;
+    case 7: go(gdp_conv_prep_rows_kernel<7>); break;
+    case 8: go(gdp_conv_prep_rows_kernel<8>); break;
+    default: go(gdp_conv_prep_rows_kernel<9>); break;
+    }
+    check("gdp_conv_prompt");
 }
 
 void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows, const GdpShape& s, const float* ab_in,
@@ -904,28 +922,28 @@ void gdp_commit(const float* conv, const float* ab, float* state, int layers, in
     check("gdp_commit");
 }
 
-void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream) {
+void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream) {
     if (rows <= 0) return;
     const dim3 grid((unsigned) ((s.heads + 7) / 8), (unsigned) rows), blk(256);
     const cudaStream_t st = (cudaStream_t) stream;
     switch (s.n) {
-    case 1: bk::launch_pdl(gdp_gram_kernel<1>, grid, blk, 0, st, conv, ab, ld_ab, s.heads); break;
-    case 2: bk::launch_pdl(gdp_gram_kernel<2>, grid, blk, 0, st, conv, ab, ld_ab, s.heads); break;
-    case 3: bk::launch_pdl(gdp_gram_kernel<3>, grid, blk, 0, st, conv, ab, ld_ab, s.heads); break;
-    case 4: bk::launch_pdl(gdp_gram_kernel<4>, grid, blk, 0, st, conv, ab, ld_ab, s.heads); break;
+    case 1: bk::launch_pdl(gdp_gram_kernel<1>, grid, blk, 0, st, conv, ld, ab, ld_ab, s.heads); break;
+    case 2: bk::launch_pdl(gdp_gram_kernel<2>, grid, blk, 0, st, conv, ld, ab, ld_ab, s.heads); break;
+    case 3: bk::launch_pdl(gdp_gram_kernel<3>, grid, blk, 0, st, conv, ld, ab, ld_ab, s.heads); break;
+    case 4: bk::launch_pdl(gdp_gram_kernel<4>, grid, blk, 0, st, conv, ld, ab, ld_ab, s.heads); break;
     default: throw std::runtime_error("mistral5 gdp_gram: 1 to 4 Householder steps");
     }
     check("gdp_gram");
 }
 
-void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream) {
     if (rows <= 0) return;
     const dim3 grid((unsigned) (s.heads * (kGdpV / kScanBlkRows)));
     const cudaStream_t st = (cudaStream_t) stream;
     const auto go = [&](auto kernel, int n) {
         const size_t smem = (size_t) kScanStages * (kGdpK * (1 + n) + kScanRec + n * kScanBlkRows) * sizeof(float) + 2 * kScanStages * 8;
-        bk::launch_pdl(kernel, grid, dim3((kScanBlkWarps + 1) * 32), smem, st, conv, ab, ld_ab, state, state_out, rows, s.heads, out);
+        bk::launch_pdl(kernel, grid, dim3((kScanBlkWarps + 1) * 32), smem, st, conv, ld, ab, ld_ab, state, state_out, rows, s.heads, out);
     };
     switch (s.n) {
     case 1: go(gdp_scan_prompt_kernel<1>, 1); break;
