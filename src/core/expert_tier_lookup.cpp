@@ -128,11 +128,6 @@ void ExpertTier::begin_token(int n_tokens) {
 void ExpertTier::forget_use() { std::fill(looks_.begin(), looks_.end(), (uint16_t) 0); }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
-    if (!direct_read_err_.empty()) {
-        err = std::move(direct_read_err_);
-        direct_read_err_.clear();
-        return false;
-    }
     drain_direct_pending();
     land(layer);
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
@@ -828,12 +823,12 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     return started;
 }
 
-void ExpertTier::await_fetch(cudaStream_t main) {
-    if (direct_vram_ssd_) {
-        await_direct_ssd(main);
-        return;
-    }
-    cudaStreamWaitEvent(main, fetch_ev_, 0);
+bool ExpertTier::await_fetch(cudaStream_t main, std::string& err) {
+    if (direct_vram_ssd_) return await_direct_ssd(main, err);
+    const cudaError_t ce = cudaStreamWaitEvent(main, fetch_ev_, 0);
+    if (ce == cudaSuccess) return true;
+    err = std::string("waiting for expert fetch: ") + cudaGetErrorString(ce);
+    return false;
 }
 
 void ExpertTier::release_fetch(cudaStream_t main) {

@@ -265,18 +265,12 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
     return started;
 }
 
-void ExpertTier::await_direct_ssd(cudaStream_t main) {
-    if (direct_pending_.empty()) return;
-    std::string rerr;
-    if (!reads_.wait(rerr)) {
-        basalt::log::error(s_.area.c_str(), "VRAM direct file tier read failed: %s", rerr.c_str());
-        if (direct_read_err_.empty()) direct_read_err_ = rerr;
-        for (const DirectPending& p : direct_pending_) {
-            owner_[(size_t) p.vram_slot] = -1;
-            busy_[(size_t) p.vram_slot] = 0;
-        }
-        direct_pending_.clear();
-        return;
+bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
+    if (direct_pending_.empty()) return true;
+    // The caller has already selected the destination slots. Stop this dispatch before it can use stale bytes.
+    if (!reads_.wait(err)) {
+        drain_direct_pending();
+        return false;
     }
     SpanCopy spans[kStageSlots];
     const int n = (int) direct_pending_.size();
@@ -286,22 +280,27 @@ void ExpertTier::await_direct_ssd(cudaStream_t main) {
                     p.bytes};
     }
     if (const cudaError_t ce = core::copy_spans_sm(spans, n, main); ce != cudaSuccess) {
-        basalt::log::error(s_.area.c_str(), "VRAM direct file tier copy failed: %s", cudaGetErrorString(ce));
-        if (direct_read_err_.empty()) direct_read_err_ = std::string("direct VRAM copy failed: ") + cudaGetErrorString(ce);
-        for (const DirectPending& p : direct_pending_) {
-            owner_[(size_t) p.vram_slot] = -1;
-            busy_[(size_t) p.vram_slot] = 0;
-        }
-        direct_pending_.clear();
-        return;
+        err = std::string("direct VRAM copy failed: ") + cudaGetErrorString(ce);
+        drain_direct_pending();
+        return false;
     }
     for (const DirectPending& p : direct_pending_) {
-        if (cudaEventRecord(stage_ev_[p.stage_slot], main) == cudaSuccess) stage_in_flight_[p.stage_slot] = true;
+        if (const cudaError_t ce = cudaEventRecord(stage_ev_[p.stage_slot], main); ce != cudaSuccess) {
+            // The copy can still be reading any of the ring slots that have no fence.
+            if (cudaStreamSynchronize(main) != cudaSuccess) tier_failed_ = true;
+            err = std::string("recording direct VRAM copy completion: ") + cudaGetErrorString(ce);
+            drain_direct_pending();
+            return false;
+        }
+        stage_in_flight_[p.stage_slot] = true;
+    }
+    for (const DirectPending& p : direct_pending_) {
         res_[(size_t) p.layer * (size_t) n_expert_ + (size_t) p.expert] = p.vram_slot;
         busy_[(size_t) p.vram_slot] = 0;
         ++promoted_;
     }
     direct_pending_.clear();
+    return true;
 }
 
 }  // namespace basalt::core

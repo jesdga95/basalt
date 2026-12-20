@@ -32,7 +32,8 @@ static int g_fail = 0;
 
 namespace {
 
-constexpr int kLayers = 3, kExperts = 48, kSlots = 8, kDim = 256, kQ8_0 = 8, kQ4K = 12, kQ6K = 14;
+// Spread the fixed 16-blob staging ring over enough layers to leave base homes after staging is allocated.
+constexpr int kLayers = 8, kExperts = 48, kSlots = 8, kDim = 256, kQ8_0 = 8, kQ4K = 12, kQ6K = 14;
 
 struct Lcg {
     uint64_t s;
@@ -81,7 +82,7 @@ int main() {
     s.fd = fd;
     s.range = core::FileRange(path, 0, data.size());
     s.diag_tier_ram = 0;        // force homes_.ram == 0, homes_.file > 0 -> activates direct_vram_ssd_
-    s.diag_tier_vram = 12;      // cap total VRAM slots/layer at 12 (8 base + 4 ext) out of 48 experts
+    s.diag_tier_vram = 12;      // cap total VRAM slots/layer at 12 (base and extension) out of 48 experts
     s.victim_half_life = 64;
 
     // 1. Uniform pack: ext_ seeding, 200 multi-expert ring-wrapping windows, shrink/grow recall, >16 overflow fallback.
@@ -95,7 +96,7 @@ int main() {
         const uint64_t one_each = (uint64_t) kLayers * ((blob + 255ull) / 256ull * 256ull);
         const uint64_t floor_b = platform::ram_reserve();
         if (core::device_memory(-1, free_b, total_b, why) && free_b > floor_b + (uint64_t) kSlots * one_each + (64ull << 20)) {
-            // Leave room for 8 base homes during open(), plus 4 ext slots in attach() (up to diag_tier_vram = 12).
+            // Leave room for up to 8 base homes before staging, then add extension slots in attach() (up to diag_tier_vram = 12).
             res.homes = free_b - floor_b - (uint64_t) kSlots * one_each;
             res.beside_homes = 0;
             res.modules = 0;
@@ -141,7 +142,7 @@ int main() {
                     CHECK(tier.lookup(l, ids, 6, lk, err));
                     const int nf = tier.fetch(l, lk);
                     for (int i = 0; i < 6; ++i) CHECK(!lk.reading[i]);
-                    if (nf > 0) tier.await_fetch(st);
+                    if (nf > 0) CHECK(tier.await_fetch(st, err));
                     tier.promote(l, lk);
                 }
             }
@@ -170,7 +171,7 @@ int main() {
                 CHECK(tier.lookup(0, cold, nc, lk, err));
                 const int nf = tier.fetch(0, lk);
                 CHECK(nf > 0 && nf <= full_slots / kLayers);
-                tier.await_fetch(st);
+                CHECK(tier.await_fetch(st, err));
                 CHECK(cudaStreamSynchronize(st) == cudaSuccess);
                 int dev_cnt = 0, host_cnt = 0;
                 for (int i = 0; i < nc; ++i) {
@@ -212,6 +213,42 @@ int main() {
             CHECK(tier.fetch(0, lk) == 0);
             CHECK(!lk.dev[0] && lk.host[0] != nullptr);
             CHECK(!tier.locate(0, cold).dev);
+        }
+    }
+
+    // A short final blob must fail the fetch that requested it, even if there is no next lookup.
+    {
+        const std::string short_path = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_uma_short.bin";
+        {
+            std::ofstream f(short_path, std::ios::binary | std::ios::trunc);
+            f.write((const char*) data.data(), (std::streamsize) data.size() - 1);
+            CHECK(f.good());
+        }
+        const int short_fd = platform::open_fd_utf8(short_path);
+        CHECK(short_fd >= 0);
+        if (short_fd >= 0) {
+            core::ExpertTierSpec spec = s;
+            spec.path = short_path;
+            spec.fd = short_fd;
+            spec.range = core::FileRange(short_path, 0, data.size());
+            core::ExpertTier tier(spec);
+            core::LoadPlan plan;
+            core::Loader loader;
+            std::string err;
+            const bool ok = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
+            CHECK(ok);
+            if (ok) {
+                constexpr int layer = kLayers - 1;
+                const int32_t cold = kExperts - 1;
+                tier.begin_token(1);
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(layer, &cold, 1, lk, err));
+                CHECK(tier.fetch(layer, lk) == 1);
+                CHECK(!tier.await_fetch(st, err));
+                CHECK(err.find("cannot read an expert") != std::string::npos);
+                CHECK(!tier.locate(layer, cold).dev);
+            }
+            platform::close_fd(short_fd);
         }
     }
 
@@ -264,7 +301,7 @@ int main() {
             sv.path = v8_path;
             sv.fd = v8_fd;
             sv.range = core::FileRange(v8_path, 0, v8_data.size());
-            sv.diag_tier_vram = 14;   // 8 base + 6 multi-class ext_ slots
+            sv.diag_tier_vram = 14;   // base and multi-class extension slots
             core::ExpertTier tier(sv);
             core::LoadPlan plan;
             std::string err;
@@ -319,7 +356,7 @@ int main() {
                         }
                         core::ExpertTier::Lookup lk;
                         CHECK(tier.lookup(l, ids, 6, lk, err));
-                        if (tier.fetch(l, lk) > 0) tier.await_fetch(st);
+                        if (tier.fetch(l, lk) > 0) CHECK(tier.await_fetch(st, err));
                         tier.promote(l, lk);
                     }
                 }

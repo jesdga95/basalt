@@ -334,7 +334,7 @@ public:
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
-    void await_fetch(cudaStream_t main);
+    bool await_fetch(cudaStream_t main, std::string& err);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
@@ -729,14 +729,13 @@ private:
     cudaEvent_t stage_ev_[kStageSlots] = {};
     bool stage_in_flight_[kStageSlots] = {};
     std::vector<DirectPending> direct_pending_;
-    std::string direct_read_err_;
     bool open_direct_staging(uint64_t max_blob);
     void close_direct_staging();
     void wait_stage_all();
     void drain_direct_pending();
     void seed_direct_ext();
     int fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const int* start);
-    void await_direct_ssd(cudaStream_t main);
+    bool await_direct_ssd(cudaStream_t main, std::string& err);
 
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
