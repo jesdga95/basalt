@@ -92,7 +92,8 @@ int main() {
         if (c.slots() != 32 || c.mapped_bytes() != 32ll << 20 || c.bytes() != 32ll << 20)
             return fail("shrunk sizes");
         if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
-        const size_t tol = basalt::platform::available_commit().has_value() ? (24u << 20) : (8u << 20);
+        const bool shared_commit = basalt::core::current_device_unified_memory() && basalt::platform::available_commit().has_value();
+        const size_t tol = shared_commit ? (24u << 20) : (8u << 20);
         const size_t freed = wait_for_freed(before, (size_t) (64ll << 20), tol);
         if (freed + tol < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (plus system commit jitter if polled)
             std::fprintf(stderr, "freed %zu bytes\n", freed);

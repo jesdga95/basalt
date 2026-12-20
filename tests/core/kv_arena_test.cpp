@@ -85,7 +85,8 @@ int main() {
     const size_t before = free_vram();
     const uint64_t add = a.grow_bytes(200000);
     if (add == 0 || !a.map(200000, err) || a.cells() < 200000) return fail("map more", err);
-    const size_t tol = basalt::platform::available_commit().has_value() ? (16u << 20) : (4u << 20);
+    const bool shared_commit = basalt::core::current_device_unified_memory() && basalt::platform::available_commit().has_value();
+    const size_t tol = shared_commit ? (16u << 20) : (4u << 20);
     const size_t taken_after = free_vram();
     if (before < taken_after || before - taken_after + tol < add) return fail("VRAM taken");
     for (size_t i = 0; i < page_bytes.size(); ++i) {
