@@ -133,6 +133,7 @@ public:
     std::string info_words() const override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
+    bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return kRows; }
     bool copy_drafts() const override { return true; }
@@ -172,7 +173,8 @@ public:
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
+                                     const model::PrefillCallbacks&) override;
 
 protected:
     // session_batch.cpp: the batch driver's hooks (model/batch_driver.hpp)
@@ -290,6 +292,7 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
+    const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;
     size_t d_hist_len_ = 0;

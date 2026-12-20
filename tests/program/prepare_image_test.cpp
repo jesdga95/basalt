@@ -45,7 +45,7 @@ struct FakeSession final : basalt::model::ModelSession {
     basalt::model::Result set_logit_bias(const float*) override { return {}; }
 
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos,
-                                             basalt::model::ImageGrid) override {
+                                             basalt::model::ImageGrid, const basalt::model::PrefillCallbacks&) override {
         ++prefill_calls;
         embeds.push_back({pos, n_rows, rows && n_rows > 0 ? rows[0] : 0.0f});
         return {};

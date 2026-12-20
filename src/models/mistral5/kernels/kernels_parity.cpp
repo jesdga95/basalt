@@ -9,6 +9,9 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "bench_mma_peak.hpp"
+#include "decode_bench.hpp"
+#include "prompt_prefill_bench.hpp"
 
 #include <cuda_runtime.h>
 
@@ -949,7 +952,10 @@ void test_head_screen() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool do_bench = false;
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("mistral5_kernels_parity: no GPU\n");
@@ -963,6 +969,11 @@ int main() {
         test_topk_split();
         test_vision();
         test_head_screen();
+        if (do_bench) {
+            decode_bench_detail::run_decode_grouped_bench();
+            mma_peak_detail::run_mma_peak_bench();
+            prefill_bench_detail::run_prompt_prefill_bench();
+        }
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

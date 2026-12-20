@@ -8,6 +8,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_head_split.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -16,6 +17,7 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "basalt/model/memory_plan.hpp"
@@ -41,12 +43,13 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident) {
+    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
         basalt::core::qsa_set_kv_resident(resident);
+        basalt::core::qsa_set_kv_disk_dir(disk_dir);
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
@@ -54,6 +57,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_hybrid(false);
         basalt::core::qsa_set_kv_k8v5(false);
         basalt::core::qsa_set_kv_resident(0);
+        basalt::core::qsa_set_kv_disk_dir("");
     }
 };
 
@@ -418,30 +422,41 @@ void read_pack(const model::MemoryAsk& ask, const Options& o, bool split, PlanPa
 }  // namespace
 
 void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
-    const Options& o = static_cast<const Options&>(*ask.o);
+    const Options& raw_o = static_cast<const Options&>(*ask.o);
     const size_t n_cards = ask.cards.size();
-    const bool peer = n_cards > 1 && o.gpus.mode == program::GpuMode::Peer;
-    const bool split = n_cards > 1 && o.gpus.mode == program::GpuMode::Split;
+    const bool peer = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Peer;
+    const bool split = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Split;
     if (n_cards > 1 && !peer && !split) {
-        p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(o.gpus.mode) + " has no dry run";
+        p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(raw_o.gpus.mode) + " has no dry run";
         return;
     }
-    if (o.gpus.diag_same || o.gpus.cards.size() != n_cards) {
+    if (raw_o.gpus.diag_same || raw_o.gpus.cards.size() != n_cards) {
         p.reason = "qwen4exp: the dry run covers the chosen cards, not --diag-gpu-same";
         return;
     }
-    if (const char* reason = cli::kv_streaming_error(ask.kv, o.kv_resident)) {
+    if (const char* reason = cli::kv_streaming_error(ask.kv, raw_o.kv_resident)) {
         p.reason = std::string("qwen4exp: ") + reason;
         return;
     }
+    {
+        Options ask_o = raw_o;
+        ask_o.kv = ask.kv;
+        if (const char* reason = cli::kv_disk_error(ask_o, split)) {
+            p.reason = std::string("qwen4exp: ") + reason;
+            return;
+        }
+    }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's
-    const KvSwitches kv_switches(ask.kv, o.kv_resident);
-    const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, o, split, t); });
+    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk);
+    const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
         return;
     }
+    Options o = raw_o;
+    if (o.batch != 0 && cli::batch_slots_off_reason(o.serve, o.batch, false, split, ask.kv, (int) o.kv_resident) != nullptr)
+        o.batch = 0;
     const core::ModelSources& srcs = k.srcs;
     const core::ModelGeometry& g = k.g;
     const auto& lay = kernels::cpu::expert_layout();
@@ -522,6 +537,23 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     if (mtp_on) p.host.pinned += core::MtpDrafter::host_bytes(k.draft, want, spec, o.mtp_window, std::max(o.batch, 0));
     if (!split) {
         p.host.pinned += (uint64_t) (o.serve ? sessions : 1) * core::session_host_bytes(g, want);
+        // The kv-disk tier's shared backing store is one allocation per start when streaming is active
+        // (matching session_init's slots < pages check): add its pinned, pageable, and VRAM bytes once.
+        if (!o.kv_disk.empty() && ask.kv == "int8" && o.kv_resident > 0 && g.n_qsa_layers() > 0) {
+            const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+            const int64_t pages = (want + sh.page_size - 1) / sh.page_size;
+            const int64_t slots =
+                (std::max(o.kv_resident, basalt::core::qsa_kv_resident_min()) + sh.page_size - 1) / sh.page_size;
+            if (slots < pages) {
+                const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+                const int n_qsa = (int) std::max<int64_t>(g.n_layers / I, g.n_qsa_layers() > 0 ? 1 : 0);
+                const basalt::kernels::KvDiskBytes b =
+                    basalt::kernels::kv_disk_bytes(sh, n_qsa, pages, basalt::kernels::kKvDiskMaxWindowBlocks);
+                p.host.pinned += b.pinned;
+                p.host.pageable += b.pageable;
+                c.workspace += b.vram;
+            }
+        }
         const uint64_t ple = ask.req.ple_io == "ram" ? tensor_bytes(tensors, "per_layer_token_embd.weight") : 0;
         c.workspace += core::pin_mapping_bytes(p.host.pinned + ple);
     }

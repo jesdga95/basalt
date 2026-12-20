@@ -281,6 +281,7 @@ private:
     std::vector<float*> df_pf_tap_dev{};
     int n_stages{};
     bool pipe_batch_on{};   ///< chain B for batch windows: ver_b and stages[0]->ver_b, no pair (the batch excludes the solo pipe)
+    bool pipe_reserve_held_{};   ///< true while o.vram_reserve_mib still holds the startup kPipeReserveMib bump
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};
@@ -572,6 +573,8 @@ private:
     bool kv_drain(std::string& e);
     /// Waits until no staged window is open (see pipe_gate_). On the serving thread it also clears pipe_ok_.
     bool pipe_land(std::string& e);
+    /// Releases the startup kPipeReserveMib headroom bump once chain B's buffers and graphs are allocated (or given back).
+    void release_pipe_reserve();
     /// The batch's second chain gives its device memory and its reserve back, so the elastic KV takes it (one-way: the
     /// pipeline stays off until a restart). False, changing nothing, when there is no chain B to give or the KV cannot drain.
     bool pipe_give_back(std::string& e);

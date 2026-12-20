@@ -500,6 +500,74 @@ void check_encoder(const basalt::core::FileRange& fr, int w, int h) {
     }
 }
 
+// The pinned fallback: with the driver's page-locked memory refused, staging falls back to pageable host memory and the
+// tower's output is the pinned run's.
+void check_pinned_fallback(const basalt::core::FileRange& fr) {
+    const int w = 48, h = 48;
+    Mmproj mp;
+    std::string err;
+    if (!mp.open(fr, err, "pooled_test")) { std::printf("open: %s\n", err.c_str()); g_fail++; return; }
+    const int m = (w / P) * (h / P) / (K * K);
+    CudaEncoder enc;
+    if (!enc.stage(mp, true, err) || !enc.create(err)) {
+        std::printf("stage or create: %s\n", err.c_str());
+        g_fail++;
+        return;
+    }
+    void* arena = nullptr;
+    const size_t bytes = enc.arena_bytes(m);
+    if (cudaMalloc(&arena, bytes) != cudaSuccess) { std::printf("arena: out of device memory\n"); g_fail++; return; }
+    if (!enc.attach(arena, bytes, m, err)) {
+        std::printf("attach: %s\n", err.c_str());
+        g_fail++;
+        cudaFree(arena);
+        return;
+    }
+    const Image img = random_picture(w, h);
+    std::vector<float> ref;
+    if (!enc.encode_padded(img, ref, {})) {
+        std::printf("encode: %s\n", enc.last_error().c_str());
+        g_fail++;
+        cudaFree(arena);
+        return;
+    }
+    const std::string tag = " " + std::to_string(w) + "x" + std::to_string(h);
+    const bool pinned = enc.weights_pinned();
+    if (pinned) verdict("image encoder weights" + tag + " (page-locked)", 1.0, 1.0, /*less=*/false);
+    else std::printf("%-58s ok (the driver refuses page-locked memory)\n", ("image encoder weights" + tag).c_str());
+    // a second encoder whose pinning the driver refuses
+    CudaEncoder enc2;
+    enc2.set_fail_pinned_weights(true);
+    void* arena2 = nullptr;
+    std::vector<float> got;
+    if (!enc2.stage(mp, true, err)) {
+        std::printf("stage (fallback): %s\n", err.c_str());
+        g_fail++;
+    } else if (enc2.weights_pinned()) {
+        std::printf("%-58s FAIL\n", ("weights pageable despite the refused pin" + tag).c_str());
+        g_fail++;
+    } else if (!enc2.create(err)) {
+        std::printf("create (fallback): %s\n", err.c_str());
+        g_fail++;
+    } else if (cudaMalloc(&arena2, enc2.arena_bytes(m)) != cudaSuccess) {
+        std::printf("arena (fallback): out of device memory\n");
+        g_fail++;
+    } else if (!enc2.attach(arena2, enc2.arena_bytes(m), m, err)) {
+        std::printf("attach (fallback): %s\n", err.c_str());
+        g_fail++;
+    } else if (!enc2.encode_padded(img, got, {})) {
+        std::printf("encode (fallback): %s\n", enc2.last_error().c_str());
+        g_fail++;
+    } else if (got.size() != ref.size()) {
+        std::printf("%-58s FAIL\n", ("rows (fallback)" + tag).c_str());
+        g_fail++;
+    } else {
+        verdict("output, pageable against the pinned run" + tag, rel_l2(got.data(), ref.data(), ref.size()), 1e-6);
+    }
+    if (arena2) cudaFree(arena2);
+    cudaFree(arena);
+}
+
 // us per call of fn over 10 calls after a warm-up
 template <class Fn>
 double time_us(Fn fn) {
@@ -577,6 +645,7 @@ int main() {
     check_encoder(fr, 48, 48);      // one cell
     check_encoder(fr, 240, 144);    // 5 x 3 cells
     check_encoder(fr, 432, 288);    // 9 x 6 cells
+    check_pinned_fallback(fr);
     std::remove(path.c_str());
     bench();
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
