@@ -70,6 +70,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (l == 1 && ple_on) {
         if (!ple_side && v_.ple_dev_ != nullptr && !v_.batch_rec_) {   // --exp ple_dev: no host rows to wait for
             ple_dev_gather(*v_.ple_dev_, v_.tok_, v_.m_pprev_, (int) T, v_.ple_, cs);
+        } else if (v_.batch_rec_ && ss.ple.table->vram()) {
+            // Slots have independent histories. Never let a token from another slot enter the hash.
+            for (int64_t t = 0; t < T; ++t)
+                ple_dev_gather(*ss.ple.table->vram(), v_.tok_ + t, v_.m_pprev_ + 2 * t, 1, v_.ple_ + t * N, cs);
         } else if (!ple_side) {
             if (v_.lb_ == 1) {
                 if (!v_.batch_rec_) wait_flag_ge(v_.m_flag_ + 8, 1, cs);

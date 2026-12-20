@@ -89,6 +89,7 @@ struct CardMemory {
     int64_t experts = 0;           ///< routed experts resident here at start
     int64_t experts_full = 0;      ///< resident once the whole context is in use (elastic KV takes their room)
     uint64_t expert_bytes = 0;
+    uint64_t ple = 0;              ///< device n-gram payload already counted in weights
     uint64_t used() const { return weights + kv + workspace + runtime + vision + expert_bytes; }
 };
 

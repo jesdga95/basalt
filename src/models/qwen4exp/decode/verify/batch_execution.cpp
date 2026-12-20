@@ -83,7 +83,9 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     const int64_t CB = 2 + max_t_;
     const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
-    const bool do_ple = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
+    const bool ple_on = ss_->ple.ready() && ple_stage() && tp_rank_ != 1;
+    const bool gpu_ple = ple_on && ss_->ple.table->vram();
+    const bool do_ple = ple_on && !gpu_ple;
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
@@ -106,8 +108,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
             for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = rope_pos;
             for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = rope_pos;
-            if (do_ple) {
-                ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
+            if (do_ple || gpu_ple) {
+                if (gpu_ple) {
+                    h_pprev_[2 * t] = prev[0];
+                    h_pprev_[2 * t + 1] = prev[1];
+                } else ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
                 prev[1] = tokens[t];
             }
@@ -127,6 +132,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     }
     for (int t = R; t < Rb; ++t) {   // masked padding rows: valid token/pos for dense/MoE, slot -1 so GDN/QSA/PLE skip them
         h_tok_[t] = 0;
+        if (gpu_ple) h_pprev_[2 * t] = h_pprev_[2 * t + 1] = -1;
         int32_t* st = h_step_ + t * kStepCount;
         st[kStepPos] = 0;
         st[kStepNKv] = 0;

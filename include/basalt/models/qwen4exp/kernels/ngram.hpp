@@ -127,6 +127,8 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160, int hd = PLE_HEAD_DIM)
 /// in float; `bias160` is the row's head's 160 values (`per_layer_token_embd.head_bias`), or null for none.
 void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, float* out160, int hd = PLE_HEAD_DIM);
 
+struct PleDev;
+
 /// How the table's rows are read. `Direct` is the default: 4 KiB reads from the SSD (platform::DirectFile),
 /// so the table never occupies the process's memory. `Mmap` is the earlier memory-mapped path, kept as the
 /// A/B arm; it returns the same bytes.
@@ -134,7 +136,8 @@ void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, floa
 /// The table is a section of the model file, which the expert source maps and the loaders read. Direct mode drops
 /// its own mapping after the header parse, and its reader opens the file as one mapped elsewhere, so those views do
 /// not serialize its reads (see DirectFile::open).
-enum class PleIo { Direct, Mmap };
+/// Vram loads one complete table to the device and gathers on the GPU.
+enum class PleIo { Direct, Mmap, Vram };
 
 struct PleIoOptions {
     PleIo mode = PleIo::Direct;
@@ -256,6 +259,8 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+    /// The table's own CUDA allocation. Valid until close(), populated by the startup pass.
+    const PleDev* vram() const;
     /// The table as host memory a device gather can read: false in Direct mode, or for a format with no device decode.
     bool host_view(PleHostView& v) const;
 

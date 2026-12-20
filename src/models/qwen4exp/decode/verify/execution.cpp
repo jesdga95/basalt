@@ -168,7 +168,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     staged_ = false;
     const bool ple_on = ss.ple.ready() && ple_stage();
     static const bool ple_check = basalt::core::exp_flag("ple_dev", 0) == 2;   // both gathers, compared at the end
-    const bool do_ple = ple_on && tp_rank_ != 1 && (ple_dev_ == nullptr || ple_check);   // the host's gather
+    const bool do_ple = ple_on && tp_rank_ != 1 && (ple_dev_ == nullptr || (ple_check && !ss.ple.table->vram()));   // the host's gather
     if (ple_on && ple_dev_ != nullptr) {
         h_pprev_[0] = ss.ple_prev[0];
         h_pprev_[1] = ss.ple_prev[1];

@@ -186,7 +186,7 @@ std::string card_json(const CardMemory& c, int64_t experts_total) {
     char share[32];
     std::snprintf(share, sizeof share, "%.4f", experts_total > 0 ? (double) c.experts / (double) experts_total : 0.0);
     return "{\"device\":" + inum(c.device) + ",\"visible\":" + inum(c.visible) + ",\"role\":" + quote(c.role) + ",\"free\":" + num(c.free) + ",\"total\":" + num(c.total) +
-           ",\"reclaimed\":" + num(c.reclaimed) + ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + ",\"kv\":{\"bytes\":" + num(c.kv) +
+           ",\"reclaimed\":" + num(c.reclaimed) + ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + (c.ple ? ",\"ple\":" + num(c.ple) : "") + ",\"kv\":{\"bytes\":" + num(c.kv) +
            ",\"per_token\":" + num(c.kv_per_token) + ",\"full\":" + num(c.kv_full) + "},\"workspace\":" + num(c.workspace) +
            ",\"runtime\":" + num(c.runtime) + ",\"vision\":" + num(c.vision) +
            ",\"experts\":{\"count\":" + inum(c.experts) + ",\"full\":" + inum(c.experts_full) + ",\"bytes\":" + num(c.expert_bytes) +

@@ -1,4 +1,5 @@
 #include "run.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -113,7 +114,31 @@ bool Prefill::Run::Chunk::inputs() {
     // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
     // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
     // layer 1 on, and gathering them here first would leave the GPU idle for the whole read
-    if (ple_on && !ple_next.valid())
+    if (ple_on && ss.ple.table->vram()) {
+        // Text and image chunks use the same raw token sequence and the two predecessors from the last chunk.
+        // The normal embedding gather has finished using tok_dev on this same stream.
+        ple_pending = false;
+        if (!m.tok_dev || (size_t) T * 2 + 2 > m.tok_host.size()) {
+            err = "prefill: no room for PLE token IDs";
+            return false;
+        }
+        int32_t* const ids = m.tok_host.data() + T;
+        ids[0] = prev[0];
+        ids[1] = prev[1];
+        for (int64_t i = 0; i < T; ++i) ids[2 + i] = (int32_t) tokens[c0 + i];
+        const auto status = cudaMemcpyAsync(m.tok_dev, ids, (T + 2) * sizeof(int32_t),
+                                            cudaMemcpyHostToDevice, m.cs);
+        if (status != cudaSuccess) {
+            err = std::string("prefill: PLE token IDs: ") + cudaGetErrorString(status);
+            return false;
+        }
+        try {
+            // The CUDA gather uses grid.y for tokens. Each slice can read its own preceding pair.
+            for (int64_t a = 0; a < T; a += 65535)
+                basalt::kernels::ple_dev_gather(*ss.ple.table->vram(), m.tok_dev + a + 2, m.tok_dev + a,
+                                                (int) std::min<int64_t>(65535, T - a), m.ple_emb + a * N, m.cs);
+        } catch (const std::exception& e) { err = e.what(); return false; }
+    } else if (ple_on && !ple_next.valid())
         ple_next = std::async(std::launch::async, [&run = run, c0 = c0, b = ple_buf] {
             return run.ple_gather(c0, b, run.ple_next_err);
         });

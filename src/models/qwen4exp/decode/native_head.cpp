@@ -254,7 +254,7 @@ NativeEmbed::~NativeEmbed() {
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
 
-bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err) {
+bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, int64_t n_vocab, LoadPlan& reads, std::string& err, bool vram) {
     try {
         const basalt::GgufModel model(shards);
         err = basalt::model::check_architecture(model.meta());
@@ -281,22 +281,22 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
         it.file = reads.file(gguf.path());
         it.off = gguf.data_start() + t->offset;
         it.bytes = bytes_;
-        if (cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+        if (vram || cudaHostAlloc(&host_, bytes_, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
             // Under WSL2 the driver's pinned/mapped host budget (~1 GiB) can be spent by the GPU contexts
             // themselves (three cards). The table is only gathered from, so keep it in the current device's VRAM
             // instead: it costs its size there and reads faster than over PCIe.
-            cudaGetLastError();
+            if (!vram) cudaGetLastError();
             host_ = nullptr;
             void* d = nullptr;
             if (cudaMalloc(&d, bytes_) != cudaSuccess) {
                 cudaGetLastError();
-                err = "native embedding: cannot pin " + std::to_string(bytes_ >> 20) + " MiB, nor place it in VRAM";
+                err = "native embedding: cannot place " + std::to_string(bytes_ >> 20) + " MiB in VRAM";
                 return false;
             }
             it.dev = d;
             cudaGetDevice(&it.device);
             reads.add(it);
-            basalt::log::warn("basalt", "native embedding: cannot pin %llu MiB, kept in VRAM instead",
+            if (!vram) basalt::log::warn("basalt", "native embedding: cannot pin %llu MiB, kept in VRAM instead",
                          (unsigned long long) (bytes_ >> 20));
             dev_ = d;
         } else {

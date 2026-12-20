@@ -2,6 +2,8 @@
 //
 // See include/basalt/models/qwen4exp/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
+#include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include <cuda_runtime_api.h>
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/core/loader.hpp"
@@ -174,6 +176,7 @@ struct PleTable::Impl {
     // Direct mode: the mapping above is released after the header parse and every row comes
     // from an SSD read into `raw` (see PleReader).
     PleIo mode = PleIo::Mmap;
+    PleDev gpu{};
     basalt::ngram::PleReader reader;
     basalt::core::RamTable ram;   // --ple-io ram: the table whole in memory
     // `ring_mu` guards the single-token slot (ticket, pending, rows) and the prefetch ring (n_prefetch,
@@ -317,7 +320,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     // PleReader's row_bytes is a runtime parameter: every format's rows go through the same generic path
     // (ple_reader_test --selftest covers straddling, caching, in-flight tickets, keep-alive).
     impl_->n_rows = t->shape[1];
-    impl_->data = impl_->file->tensor_data(*t);
+    if (!impl_->n_rows || impl_->n_rows > UINT64_MAX / impl_->rb) {
+        err = "invalid n-gram row count";
+        close();
+        return false;
+    }
 
     // THE CHECK THAT MAKES THE OFFSET FALSIFIABLE.  The manifest's `shard2_tensor.offset` is 0, but that is
     // the offset within the GGUF's DATA SECTION: the file's first 192 bytes are a header, and reading at 0
@@ -330,7 +337,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     const uint64_t need = impl_->n_rows * (uint64_t) impl_->rb;
     const uint64_t have = impl_->file->file_size() - impl_->file->data_start();
     const bool alone = impl_->file->tensors().size() == 1;
-    if (alone ? need != have : t->offset + need > have) {
+    if (t->offset > have || need > have - t->offset || (alone && need != have)) {
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "PLE table size mismatch: %llu rows x %d B = %llu at offset %llu, but the file holds %llu from "
@@ -342,7 +349,48 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    if (io.mode == PleIo::Direct) {
+    if (io.mode == PleIo::Vram) {
+        if (impl_->fmt != PleFormat::Q8_0 && impl_->fmt != PleFormat::IQ4_NL) {
+            err = "--ple-io vram requires Q8_0 or IQ4_NL n-gram rows";
+            close();
+            return false;
+        }
+        core::LoadItem item;
+        item.off = impl_->file->data_start() + t->offset;
+        item.bytes = need;
+        delete impl_->file;
+        impl_->file = nullptr;
+        cudaError_t status = cudaGetDevice(&item.device);
+        if (status == cudaSuccess) status = cudaMalloc(&item.dev, need);
+        if (status != cudaSuccess) {
+            err = "--ple-io vram: allocating " + std::to_string(need) + " bytes for the n-gram table failed: " +
+                  cudaGetErrorString(status);
+            close();
+            return false;
+        }
+        auto& d = impl_->gpu;
+        d.rows = static_cast<const uint8_t*>(item.dev);
+        d.n_rows = impl_->n_rows;
+        d.row_bytes = impl_->rb;
+        d.hd = hd;
+        d.fmt = impl_->fmt == PleFormat::Q8_0 ? 2 : 0;
+        d.consts = io.consts;
+        core::LoadPlan own;
+        auto& plan = io.reads ? *io.reads : own;
+        item.file = plan.file(gguf_path);
+        plan.add(item);
+        if (io.reads == nullptr) {
+            core::Loader loader;
+            if (!loader.run(own, err)) {
+                close();
+                return false;
+            }
+        }
+        basalt::log::info("basalt ple", "VRAM allocated on GPU %d for all %llu %s rows (%llu bytes), GPU prefill and decode",
+                          item.device, (unsigned long long) d.n_rows, format(), (unsigned long long) need);
+    } else if (io.mode == PleIo::Mmap) {
+        impl_->data = impl_->file->tensor_data(*t);
+    } else if (io.mode == PleIo::Direct) {
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
@@ -403,6 +451,7 @@ void PleTable::wait_prefetches() {
 }
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
+    if (vram()) return;
     if (impl_->mode != PleIo::Direct) {
         if (!impl_->locked && impl_->ram.data() == nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows16, PLE_N_HEADS);
@@ -424,6 +473,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 }
 
 void PleTable::prefetch_batch(const uint32_t* rows, size_t n_tokens) {
+    if (vram()) return;
     if (impl_->mode != PleIo::Direct) {
         if (!impl_->locked && impl_->ram.data() == nullptr)
             basalt::ngram::prefetch_mapped_rows(impl_->data, impl_->n_rows, impl_->rb, rows, n_tokens * PLE_N_HEADS);
@@ -443,6 +493,8 @@ void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
     impl_->ram.close();
+    if (impl_->gpu.rows) cudaFree(const_cast<uint8_t*>(impl_->gpu.rows));
+    impl_->gpu = {};
     impl_->pending = false;
     impl_->locked = false;
     impl_->mode = PleIo::Mmap;
@@ -457,7 +509,8 @@ void PleTable::close() {
     impl_->head_bias.clear();
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
+const PleDev* PleTable::vram() const { return impl_->gpu.rows ? &impl_->gpu : nullptr; }
+bool PleTable::is_open() const { return impl_->gpu.rows != nullptr || impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
 bool PleTable::ram_staged() const { return impl_->ram.data() != nullptr; }
 const char* PleTable::format() const {
@@ -488,6 +541,7 @@ int PleTable::head_dim() const { return impl_->hd; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
+    if (vram()) throw std::logic_error("VRAM table requires device gather");
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
         uint8_t raw[PLE_ROW_BYTES_MAX];
         std::string err;
@@ -509,6 +563,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
 }
 
 bool PleTable::issue(const uint32_t* rows16) {
+    if (vram()) return false;
     wait_prefetches();
     {
         std::lock_guard<std::mutex> lk(impl_->ring_mu);
@@ -631,6 +686,7 @@ void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.s
 #endif
 
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+    if (vram()) { err = "VRAM table requires device gather"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
@@ -733,6 +789,7 @@ std::string PleTable::io_report() const {
 }
 
 void PleTable::gather(const uint32_t* rows16, float* out2560) const {
+    if (vram()) throw std::logic_error("VRAM table requires device gather");
     if (impl_->mode == PleIo::Direct) {
         // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
         PleTable* self = const_cast<PleTable*>(this);

@@ -56,6 +56,10 @@ public:
         c.total = ask.cards[0].total;
         c.reserve = 1024 * kMiB;
         c.weights = 8192 * kMiB;
+        if (ask.req.ple_io == "vram") {
+            c.ple = 5ull << 30;   // a payload over 32 bits, included in weights
+            p.host.ple_mode = "vram";
+        }
         c.kv_per_token = ask.kv == "fp8" ? 32768 : 65536;
         c.kv = c.kv_full = c.kv_per_token * (uint64_t) ask.context;
         const uint64_t need = c.reserve + c.weights + c.kv;
@@ -287,6 +291,14 @@ int main() {
     }
 
     const Planner planner;
+    {
+        auto a = ask("fp16", 32768);
+        a.req.ple_io = "vram";
+        const auto j = memory_json(planner, a);
+        CHECK(has(j, "\"ple_mode\":\"vram\",\"ple\":0"));
+        CHECK(has(j, "\"weights\":8589934592,\"ple\":5368709120"));
+        CHECK(has(j, "\"used\":12884901888"));
+    }
     // 32768 tokens of fp16: 2 GiB of KV, 5 GiB left for 160 experts' room, all 64 held
     {
         const std::string j = memory_json(planner, ask("fp16", 32768));

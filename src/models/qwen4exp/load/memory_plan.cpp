@@ -426,6 +426,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const size_t n_cards = ask.cards.size();
     const bool peer = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Peer;
     const bool split = n_cards > 1 && raw_o.gpus.mode == program::GpuMode::Split;
+    if (ask.req.ple_io == "vram" && n_cards != 1) {
+        p.reason = "--ple-io vram requires one GPU per engine";
+        return;
+    }
     if (n_cards > 1 && !peer && !split) {
         p.reason = std::string("qwen4exp: gpu-mode ") + program::gpu_mode_name(raw_o.gpus.mode) + " has no dry run";
         return;
@@ -504,8 +508,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                                     : core::Verifier::hc8_plan_bytes([&](const std::string& n) { return k.names.count(n) > 0; }, g);
     const uint64_t embd = tensor_bytes(tensors, "token_embd.weight");
     const int64_t n_vocab = k.n_vocab;
-    c.weights += core::cuda_malloc_bytes(embd / (uint64_t) n_vocab * (uint64_t) std::min<int64_t>(core::NativeEmbed::kHotRows, n_vocab));
-    p.host.pinned += embd;   // the embedding, mapped
+    if (ask.req.ple_io == "vram") {
+        c.ple = tensor_bytes(tensors, "per_layer_token_embd.weight");
+        if (!c.ple || !embd) {
+            p.reason = "--ple-io vram requires both n-gram and token embeddings";
+            return;
+        }
+        c.weights += core::cuda_malloc_bytes(embd) + core::cuda_malloc_bytes(c.ple);
+    } else {
+        c.weights += core::cuda_malloc_bytes(embd / (uint64_t) n_vocab * (uint64_t) std::min<int64_t>(core::NativeEmbed::kHotRows, n_vocab));
+        p.host.pinned += embd;
+    }
     const core::NativeHead::Form& head_form = k.head_form;
     c.weights += core::cuda_malloc_bytes(head_form.bytes());
     // the block drafter when speculation is on

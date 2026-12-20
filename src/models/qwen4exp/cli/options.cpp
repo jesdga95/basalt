@@ -76,7 +76,7 @@ std::optional<int> prepare_input_options(Options& o) {
         return 2;
     }
 
-    if ((o.ple_io != "direct" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
+    if ((o.ple_io != "direct" && o.ple_io != "ram" && o.ple_io != "vram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         basalt::log::error("basalt generate", "invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us");
         return 2;
@@ -85,6 +85,10 @@ std::optional<int> prepare_input_options(Options& o) {
 }
 
 std::optional<int> validate_generation_options(const Options& o, bool multi_gpu) {
+    if (o.ple_io == "vram" && multi_gpu) {
+        basalt::log::error("basalt generate", "--ple-io vram requires one GPU per engine");
+        return 2;
+    }
     // positions, cells and pooled-block indices are cast to int32 on the device path.
     if (o.max_context > 2147483647LL - 8) {
         basalt::log::error("basalt generate", "--max-context must be below 2^31");

@@ -38,6 +38,7 @@ bool Verifier::refresh_ar(std::string& err) {
 void Verifier::pick_ple_dev() {
     if (ple_dev_tried_ || ss_ == nullptr || !ss_->ple.ready() || !ple_stage()) return;
     ple_dev_tried_ = true;
+    if ((ple_dev_ = ss_->ple.table->vram()) != nullptr) return;
     if (basalt::core::exp_flag("ple_dev", 0) == 0) return;
     std::string why;
     ple_dev_ = basalt::kernels::ple_dev_get(*ss_->ple.table, ss_->ple.consts, why);

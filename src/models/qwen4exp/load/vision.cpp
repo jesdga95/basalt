@@ -15,13 +15,13 @@ int vision(Context& context) {
 
     // ================================ THE PLE ================================
     //
-    // Layer 1 carries six `blk.1.ple_*` tensors and the model is wrong without the module.  Everything below is construction - the table
-    // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
-    // three buffers are the only allocation.
+    // Layer 1 carries six PLE weights in the arena. The table is a separate allocation in RAM or VRAM,
+    // or an SSD reader. Its device allocation precedes expert-cache sizing.
     // the hash and the table's per-head bias read the same head ranges
     // (a pack without per-layer embeddings, Qwen4-MoE's default, has no PLE tensors and wires none)
     const bool has_ple = wt.find("blk.1.ple_key.weight") != nullptr;
     basalt::kernels::PleConsts ple_consts;
+    if (!has_ple && o.ple_io == "vram") return fatal_start_error("--ple-io vram needs a model with PLE weights");
     if (has_ple) {
         std::string perr;
         try {
@@ -40,7 +40,8 @@ int vision(Context& context) {
     float* ple_scratch = nullptr;
     if (has_ple) {
         basalt::kernels::PleIoOptions pio;
-        pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
+        pio.mode = o.ple_io == "vram" ? basalt::kernels::PleIo::Vram :
+                   o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
         pio.reads = context.reads;   // the table in RAM is a part of the start's one pass
         pio.consts = ple_consts;
