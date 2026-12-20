@@ -38,7 +38,7 @@ using namespace exl3_reference;
 namespace {
 constexpr double kRelTol = 1e-3;
 constexpr double kRowTol = 1e-2;   // per output row, against the mean magnitude of its token's output where smaller
-constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2, cpu::Exl3Isa::neon};
+constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2, cpu::Exl3Isa::avx512, cpu::Exl3Isa::neon};
 constexpr int kNIsa = 4;  // Arrays below are indexed by Exl3Isa values.
 
 struct Err { double max_abs = 0, rel = 0, row = 0; };
@@ -414,7 +414,10 @@ int extreme_checks() {
                                         b, act[i][t].qs[b]);
                             ++failures;
                         }
-                    if (std::memcmp(&act[i][t], &act[0][t], sizeof(cpu::Exl3Act)) != 0) {
+                    if (std::memcmp(act[i][t].qp, act[0][t].qp, sizeof(int16_t) * 32 * (n_in / 16)) != 0 ||
+                        std::memcmp(act[i][t].d, act[0][t].d, sizeof(float) * (n_in / 128)) != 0 ||
+                        std::memcmp(act[i][t].qs, act[0][t].qs, sizeof(int32_t) * (n_in / 128)) != 0 ||
+                        std::memcmp(&act[i][t].off, &act[0][t].off, 4) != 0) {
                         std::printf("  extreme %s k2 %d: activation differs from the scalar one\n", cpu::exl3_isa_name(isa), k2);
                         ++failures;
                     }
@@ -538,6 +541,17 @@ int avx2_backend_checks() {
                     ++failures;
                 }
             }
+            if (cpu::cpu_avx512_ok()) {
+                std::vector<float> o_512((size_t) nt * n_out, 0.f);
+                float* p_512[kMaxT];
+                for (int t = 0; t < nt; ++t) p_512[t] = o_512.data() + (size_t) t * n_out;
+                cpu::exl3_detail::rows_avx512(k2, w.data(), n_in, ap, nt, p_512, r0, r1);
+                if (std::memcmp(o_sc.data(), o_512.data(), o_sc.size() * sizeof(float)) != 0) {
+                    std::printf("  rows_avx512 vs scalar: DIFFER (k2=%d n_in=%d n_out=%d [%d,%d) nt=%d)\n", k2, n_in, n_out,
+                                r0, r1, nt);
+                    ++failures;
+                }
+            }
         }
     };
 
@@ -548,8 +562,9 @@ int avx2_backend_checks() {
         check_shape(k2, 4224, 176, 0, 176, false);
         check_shape(k2, FF, 256, 0, 256, true);
     }
-    std::printf("rows_avx2_base%s vs scalar (11 bitrates, nt=1..8, wide/tiled): %s\n",
-                has_vnni ? " + rows_avx2_vnni" : "", failures ? "FAIL" : "BIT-EXACT ok");
+    std::printf("rows_avx2_base%s%s vs scalar (11 bitrates, nt=1..8, wide/tiled): %s\n",
+                has_vnni ? " + rows_avx2_vnni" : "", cpu::cpu_avx512_ok() ? " + rows_avx512" : "",
+                failures ? "FAIL" : "BIT-EXACT ok");
     return failures;
 }
 
