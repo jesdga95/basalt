@@ -303,6 +303,9 @@ void window_checks(LayerCase& c, int T) {
                         for (int c = 0; c < (int) H; ++c)
                             if (late) std::memcpy(h_peer + (size_t) i * H + c, &tagw, 4);
                 *(volatile uint32_t*) (h_words + 32) = late ? 5u : 6u;
+                // Make the payload arrive with the flag. A reader that
+                // skips the acquire can otherwise see an already valid row.
+                if (late && nc) std::memset(h_cpu, 0xff, cpu.size() * sizeof(float));
                 *(volatile uint32_t*) (h_words + 48) = late ? 5u : 6u;
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 K::dec_moe_combine(d_parts, h_peer, h_cpu, d_plan, d_w, d_sh, d_bo4, H, KK, T, nullptr, nullptr, 6, s0, false,
@@ -320,6 +323,8 @@ void window_checks(LayerCase& c, int T) {
                     std::atomic_thread_fence(std::memory_order_seq_cst);
                     *(volatile uint32_t*) (h_words + 32) = 6u;
                     std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    if (nc) std::memcpy(h_cpu, cpu.data(), cpu.size() * sizeof(float));
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
                     *(volatile uint32_t*) (h_words + 48) = 6u;
                 }
                 ck(cudaStreamSynchronize(s0), "combine, own wait");

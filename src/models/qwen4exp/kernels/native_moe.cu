@@ -204,8 +204,14 @@ __global__ void dm_combine4_kernel(const float* __restrict__ parts, const float*
             }
             st_release_gpu(cpu_seen, pmark ? ring | 0x40000000u : ring);   // (pmark: waiting for the peers' rows)
         }
-        if (cpu)
-            while (ld_acquire_gpu(cpu_seen) != ring) __nanosleep(32);
+        if (cpu) {
+            // One waiter per full block. The barrier passes its acquire
+            // to all readers. A tail block may have threads that returned.
+            const bool full = (int64_t(blockIdx.x) + 1) * blockDim.x * 4 <= n_embd;
+            if (!full || threadIdx.x == 0)
+                while (ld_acquire_gpu(cpu_seen) != ring) __nanosleep(32);
+            if (full) __syncthreads();
+        }
     }
     // every other mapped row's load is issued before the first one is used
 #pragma unroll
