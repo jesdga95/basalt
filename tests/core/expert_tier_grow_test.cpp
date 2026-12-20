@@ -591,6 +591,50 @@ int main() {
             }
             platform::close_fd(mfd);
         }
+
+        // Case 8: The weighted base puts most slots on the two Q8_0 layers. Rebalancing moves some to the
+        // smaller Q4_K layers, freeing memory. A larger uniform extension would overfill the heavy layers.
+        {
+            const std::string mp = std::string(BASALT_TEST_TMPDIR) + "/expert_tier_mc_partial.bin";
+            std::vector<uint8_t> mdata;
+            core::ExpertTierSpec sp;
+            const int mfd = build_mixed_file(mp, [](int l, int) { return l < 2; }, mdata, sp.layers);
+            CHECK(mfd >= 0);
+            sp.area = "basalt test";
+            sp.name = "mc-partial";
+            sp.n_layers = kLayers;
+            sp.n_expert = kExperts;
+            sp.top_k = 4;
+            sp.n_embd = sp.n_ff = kDim;
+            sp.path = mp;
+            sp.fd = mfd;
+            sp.range = core::FileRange(mp, 0, mdata.size());
+            sp.diag_tier_ram = kExperts;
+            sp.keep_homes = false;
+            sp.layer_weights = {1.9f, 1.9f, 0.1f, 0.1f};
+            uint64_t free_b = 0, total_b = 0;
+            std::string err;
+            CHECK(core::device_memory(-1, free_b, total_b, err));
+            core::ExpertTier::Reserve res;
+            // Leave about 23 base slots per layer and room for a partial extension, not a full card.
+            res.copies = free_b - (19ull << 20);
+            res.beside_homes = free_b - (28ull << 20);
+            res.modules = 0;
+            core::ExpertTier tier(sp);
+            core::LoadPlan plan;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            CHECK(ok);
+            if (ok) {
+                int resident = 0;
+                CHECK(verify_mixed(tier, mdata, sp.layers, resident));
+                CHECK(resident == tier.slots());
+                CHECK(tier.replan(0, err));
+                CHECK(verify_mixed(tier, mdata, sp.layers, resident));
+                CHECK(resident == tier.slots());
+            }
+            platform::close_fd(mfd);
+        }
     }
 
     cudaFreeHost(h_rows);

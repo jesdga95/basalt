@@ -511,6 +511,7 @@ private:
     bool bulk_place(int layer, int e);
     bool place_with_reloc(int layer, int e, bool allow_base);
     bool rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
+    bool resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }

@@ -769,11 +769,22 @@ bool ExpertTier::rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::s
     for (int l = 0; l < n_layers_; ++l)
         if (base_n(l) > new_cap) { overflow = true; break; }
     if (!overflow) return true;
-    // Weighted base counts would exceed n_expert_ once uniform ext_ opens, wasting duplicate slots in early layers while
-    // stranding experts in late layers. Re-cap the base shares to n_expert_ - ext_n_ (uniform when all experts fit).
-    base_layer_cap_ = new_cap;
+    // Moving slots to smaller experts can free room for a larger extension. Rebalance once more if it
+    // would overfill a layer, then cap it. Only the final layout needs its experts copied back.
     settle();
     std::fill(res_.begin(), res_.end(), -1);
+    for (int pass = 0; pass < 2; ++pass) {
+        base_layer_cap_ = std::max<int64_t>(per_layer_, n_expert_ - ext_n_);
+        if (!resize_weighted_base(free_b, room, err)) return false;
+        if (ext_n_ <= n_expert_ - base_layer_cap_) break;
+    }
+    ext_n_ = std::min<int64_t>(ext_n_, n_expert_ - base_layer_cap_);
+    if (recalled() ? restore(true) : seed_copies(per_layer_, /*base_shares=*/true)) return true;
+    err = s_.name + ": failed to refill balanced VRAM expert tier";
+    return false;
+}
+
+bool ExpertTier::resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err) {
     owner_.clear();
     busy_.clear();
     phys_.clear();
@@ -781,11 +792,6 @@ bool ExpertTier::rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::s
     base_cap_.clear();
     cache_.close();
     if (!reopen_base(per_layer_, err)) return false;
-    const bool refilled = recalled() ? restore(true) : seed_copies(per_layer_, /*base_shares=*/true);
-    if (!refilled) {
-        err = s_.name + ": failed to refill balanced VRAM expert tier";
-        return false;
-    }
     uint64_t total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) {
