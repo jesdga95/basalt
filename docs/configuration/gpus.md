@@ -281,7 +281,7 @@ model's experts or caches.
 ## Tensor mode
 
 Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards: half the attention heads, half of every
-expert's rows and half the drafter on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
+expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
 16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
 
 - **Needs:** two sm_120 cards, `basalt serve` or `basalt-bench` (a one-shot `basalt` run is refused), and a pack with
@@ -295,13 +295,13 @@ expert's rows and half the drafter on each, summed across the cards after each h
   (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one.
 - **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
   the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
-- **Drafting:** DFlash 2 drafts on both cards, `--drafter mtp` on the first; greedy output is the same with drafting on or off.
-  `--drafter dmtp` is refused.
+- **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the
+  same with drafting on or off. `--drafter dmtp` is refused.
 - **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card sends
   the other the FP32 half of its partial the other sums and gets back the BF16 sums of that half, in row slices that
   overlap the next work: three bytes an element each way. The copy engines move both on either link, so the link
   does not hold the cards' SMs.
-- **A failed sum:** a sum that waits past the timeout for the other card fails its window or prompt read (its requests
+- **A failed sum:** a sum that waits more than 1 s for the other card fails its window or prompt read (its requests
   get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work
   within 5 s of the failure or reports a CUDA error.
 - **Rounding:** each card's half of a product stays FP32 until the sum, which adds card 0's partial first and rounds to
