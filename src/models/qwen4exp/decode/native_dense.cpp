@@ -18,6 +18,10 @@
 
 namespace basalt::core {
 namespace {
+thread_local const std::set<std::string>* lora_names = nullptr;
+int placed_type(const basalt::TensorInfo& t) {
+    return lora_names && lora_names->count(t.name) ? 8 : (int) t.type;
+}
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
 std::set<std::string> g_elsewhere;      // set_served_elsewhere
 bool in_range(const std::string& name) {
@@ -84,7 +88,7 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
                 if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                out += basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                out += basalt::kernels::native_mmvq_weight_bytes(placed_type(tensor), (int) tensor.shape[0],
                                                                  (int) tensor.shape[1]);
             }
         }
@@ -108,7 +112,7 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) tensor.shape[0],
+                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(placed_type(tensor), (int) tensor.shape[0],
                                                                                  (int) tensor.shape[1]);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                 if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
@@ -128,6 +132,7 @@ bool NativeDense::projection_name(const std::string& name) {
     t.name = name;
     return name != "blk.1.ple_key.weight" && eligible(t, false);
 }
+void NativeDense::promote_for_lora(const std::set<std::string>* names) { lora_names = names; }
 void NativeDense::set_served_elsewhere(std::set<std::string> names) { g_elsewhere = std::move(names); }
 bool NativeDense::keep_unquantized_ple_key(const PackFiles& pack, std::set<std::string>& skip, std::string& err) {
     const std::string key = "blk.1.ple_key.weight";
@@ -267,8 +272,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1) {
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
-                const auto bytes = basalt::kernels::native_mmvq_weight_bytes(
-                    tensor.type, (int) ref.ne0, (int) ref.ne1);
+                const int placed = placed_type(tensor);
+                const auto bytes = basalt::kernels::native_mmvq_weight_bytes(placed, (int) ref.ne0, (int) ref.ne1);
+                const auto original = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
+                if (original > bytes) { err = "LoRA promotion cannot fit " + tensor.name; return false; }
+                if (lora_names && lora_names->count(tensor.name)) src_types_[tensor.name] = (int) tensor.type;
                 void* where = nullptr;
                 DevicePtr own;
                 if (slab_base != nullptr && slab_used + bytes <= slab_bytes) {
@@ -289,13 +297,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 LoadItem it;
                 it.file = file_plan.file(gguf.path());
                 it.off = gguf.data_start() + tensor.offset;
-                it.bytes = bytes;
+                it.bytes = original;
                 it.dev = where;
                 it.device = load_dev;
                 file_plan.add(it);
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
-                pending.push_back(Pending{&ref, (int) tensor.type, bytes, where, std::move(own)});
+                pending.push_back(Pending{&ref, placed, bytes, where, std::move(own)});
             }
         }
         if (pending.empty() && !g_elsewhere.empty()) return true;   // every matrix has its int8 copy

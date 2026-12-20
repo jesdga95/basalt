@@ -94,6 +94,11 @@ def engine_words(key: str, value) -> list[str]:
     """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
+    if name == "lora":
+        specs = value if isinstance(value, list) else [value]
+        if not specs or any(not isinstance(s, str) or not s.strip() or s.startswith("--") for s in specs):
+            raise ValueError("lora expects a nonempty directory[:scale] or a list of them")
+        return [word for spec in specs for word in (flag, spec)]
     if isinstance(value, bool):
         return [flag] if value else []
     if name in ENGINE_COMMA_LISTS and isinstance(value, list):
@@ -476,7 +481,7 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     last = {g[0]: i for i, g in enumerate(groups)}
     items = []
     for i, g in enumerate(groups):
-        if last[g[0]] != i or (g[0] == "--conversation-cache-dir" and not debug):
+        if (last[g[0]] != i and g[0] != "--lora") or (g[0] == "--conversation-cache-dir" and not debug):
             continue
         items.append(engine_item(g))
     if grammar is not None:

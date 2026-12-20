@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -53,10 +54,13 @@ public:
     /// taken out of `skip` and `load` does not upload the source tensor over it.  A quantized row leaves `skip`
     /// unchanged.
     static bool keep_unquantized_ple_key(const PackFiles& pack, std::set<std::string>& skip, std::string& err);
+    static void promote_for_lora(const std::set<std::string>* names);
+    const std::map<std::string, int>& src_types() const { return src_types_; }
     uint64_t weight_bytes() const { return bytes_; }
     size_t tensor_count() const { return weights_.size(); }
 
 private:
+    std::map<std::string, int> src_types_;
     std::vector<void*> weights_;   // each matrix
     std::vector<void*> allocs_;    // the device allocations holding them
     void* scratch_ = nullptr;

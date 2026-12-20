@@ -278,6 +278,7 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
+| `lora` | entry or engine | path or array | off | Local PEFT directory with optional :scale. Entries are merged in memory at startup on one GPU. |
 | `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
 | `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
 | `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |

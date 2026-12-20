@@ -70,6 +70,9 @@ def schema(table: dict) -> dict:
             scopes[scope][key] = described(server_value(key, flag), entry, server)
     flags = {key: described(engine_value(facts(entry)), entry, engine) for key, entry in engine.items()
              if key not in server and key != "help" and not facts(entry).get("command")}
+    if "lora" in flags:
+        path = {"type": "string", "minLength": 1}
+        flags["lora"] = described({"anyOf": [path, {"type": "array", "items": path, "minItems": 1}]}, engine["lora"], engine)
     parts = {"modelSettings": scopes["entry"], "engineFlags": flags}
     refs = [{"$ref": f"#/$defs/{name}"} for name in parts]
     return {

@@ -794,7 +794,7 @@ class EveryOption(unittest.TestCase):
             if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
                 continue
             cli = [flag, "5"] if takes_value else [flag]
-            cfgv = 5 if takes_value else True
+            cfgv = "5" if flag == "--lora" else (5 if takes_value else True)
             _, _, _, cli_words = parse(cli)
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
             self.assertEqual(cli_words[:1], [flag], flag)
@@ -937,6 +937,17 @@ class Startup(unittest.TestCase):
         for bad in ([], [-1, 450], [True, 450], ["450", 2600], [450.5, 2600]):
             with self.assertRaises(ValueError):
                 engine_words("peer-reserve-mib", bad)
+
+
+class LoraConfigTest(unittest.TestCase):
+    def test_adapter_arguments(self):
+        from serve.config import engine_words
+        path = r"C:\AI\first adapter:0.5"
+        self.assertEqual(engine_words("lora", path), ["--lora", path])
+        self.assertEqual(engine_words("lora", [path, "other"]), ["--lora", path, "--lora", "other"])
+        for bad in ([], "", True, ["--other"], [42]):
+            with self.assertRaises(ValueError):
+                engine_words("lora", bad)
 
 
 if __name__ == "__main__":

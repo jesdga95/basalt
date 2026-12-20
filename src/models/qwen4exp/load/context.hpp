@@ -4,6 +4,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/decode/lora.hpp"
 #include "dense_i8.hpp"
 #include "helpers.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
@@ -19,6 +20,7 @@ struct Context {
     basalt::core::LoadPlan* reads = nullptr;
     std::vector<std::function<bool(std::string&)>>* after = nullptr;
     basalt::core::Loader* loader = nullptr;   ///< the pass's, prepared before anything is sized
+    const LoraPlan* lora = nullptr;
     Options* o = nullptr;
     std::string* ppl_base = nullptr;
     std::string* ppl_out = nullptr;

@@ -240,3 +240,13 @@ Concurrent structured-output requests of 4096 tokens each (DFlash 2, `--max-cont
 The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, not speed: the time per window is equal or lower.
 
 `--kv-resident N` streams the cache from pinned RAM. With `nvfp4` the streamed cache takes the fused decode prelude and its slots share batch windows (the resolve runs on parallel blocks, PDL-linked), and its output is bitwise the resident cache's. Streamed `nvfp4` on the same card at 32K: structured output 1,152 tok/s against 1,178 resident, and 16 concurrent requests 4,359 against 4,488. At 128K and 500K it is 7 to 9% below resident (the PCIe page copies) and frees 2.7 GiB at 500K. Streamed `fp16` and `k8v4` still take turns.
+
+## Local LoRA at startup
+
+Use one GPU and the original model. Set the model entry's `"lora": "models/adapter:1.0"`
+or pass `--lora DIR[:SCALE]`. Supply a list or repeat the flag to combine adapters. Each local directory
+must contain adapter_config.json and adapter_model.safetensors. Scale defaults to 1.
+The loader applies supported PEFT projection updates to the in-memory weights before inference.
+Dense INT8 rows are requantized with fresh row scales. Supported GGML targets use Q8_0.
+Keep disk KV and disk conversation caches disabled. Restart to change the adapter.
+Do not apply the same adapter to an already merged model. Omit the option for stock behavior.

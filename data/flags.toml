@@ -266,6 +266,9 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
+lora.flag = {value = "DIR[:SCALE]", type = "string", models = ["qwen4exp"]}
+lora.help = "merge a local PEFT adapter at load time (repeatable, one GPU)"
+lora.doc = {type = "path or array", default = "off", text = "Local PEFT directory with optional :scale. Entries are merged in memory at startup on one GPU."}
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"]}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}

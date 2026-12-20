@@ -164,6 +164,11 @@ int weights(Context& context) {
                      native_dense.tensor_count(), (double) native_dense.weight_bytes() / (1024.0 * 1024.0), load_s());
     }
 
+    if (context.lora) {
+        context.reads->after_reads([&wt, &native_dense, plan = context.lora](std::string& error) {
+            return plan->apply_device(wt, native_dense.src_types(), 0, 0, -1, error);
+        });
+    }
     // the projections' int8 form (meta.dense_i8): per tensor int8 codes [out][in] and FP32 row scales [out], CUDA0's
     // layers' read into one block of VRAM
     if (!dense_i8.empty()) {

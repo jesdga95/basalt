@@ -2,6 +2,7 @@
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "models/qwen4exp/meta.hpp"
+#include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -48,6 +49,27 @@ int model(Context& context) {
             return 2;
         }
         basalt::kernels::rope_scaling_set(rope_cfg);
+    }
+    LoraPlan adapters;
+    struct ResetPromotion {
+        ~ResetPromotion() { basalt::core::NativeDense::promote_for_lora(nullptr); }
+    } reset_promotion;
+    if (!o.lora_adapters.empty()) {
+        if (o.gpus.mode != basalt::program::GpuMode::One)
+            return fatal_start_error("--lora currently requires one GPU");
+        if (o.conversation_cache_disk_mib > 0 || !o.kv_disk.empty())
+            return fatal_start_error("--lora requires disk KV and disk conversation caching off");
+        std::vector<LoraSpec> specs;
+        for (const auto& raw : o.lora_adapters) {
+            LoraSpec spec;
+            if (!parse_lora_spec(raw, spec, err)) return fatal_start_error("--lora: " + err);
+            if (spec.scale != 0.0f) specs.push_back(std::move(spec));
+        }
+        if (!specs.empty()) {
+            if (!adapters.open(specs, g, err)) return fatal_start_error("--lora: " + err);
+            basalt::core::NativeDense::promote_for_lora(&adapters.target_names());
+            context.lora = &adapters;
+        }
     }
     basalt::core::LoadPlan reads;
     std::vector<std::function<bool(std::string&)>> after;
