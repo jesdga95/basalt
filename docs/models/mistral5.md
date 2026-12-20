@@ -59,7 +59,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 ## Prompt and decode
 
-- **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
+- **Prompt:** a read longer than 320 rows with off-card experts (176 with a second card computing, below) or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. Up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions.
@@ -84,8 +84,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
-  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed,
-  otherwise through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
+  two layers ahead of the products. Experts on a second card travel directly when peer access and a test copy succeed.
+  Without peer access, one second card computes its own experts' pairs in place and also stages about half of each
+  layer's page-locked RAM experts over its own link and computes theirs; one weighted latent row a token comes back
+  through the host, so the two cards' links share a pass, and reads from 176 rows run as chunks. With more than one
+  second card and no peer access, their experts cross through a page-locked host buffer. The expert hidden rows reuse the mixer's projection buffer, and DeltaProduct and
   sparse attention share scratch because only one runs in each block. The buffers and staging can borrow VRAM from
   cached copies until decode starts. Expert homes stay in place. If even a 512-row chunk cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.

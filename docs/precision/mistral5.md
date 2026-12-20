@@ -67,6 +67,9 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+In a prompt read with one second card and no peer access, the second card sums its pairs of a row (its homes' and the RAM experts
+it stages) into one FP32 row, which takes one slot of the main card's weighted sum, so a prompt row's latent sum is added in a
+different order from a read that stages every expert on the main card and differs in the last FP32 bits.
 
 ## Reproduce
 
