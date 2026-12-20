@@ -8,12 +8,16 @@ mixed traffic cannot starve or thrash:
     arrivals for it queue behind that request.
   * The first queued request whose model is not loaded decides the next swap. It starts when the models it ends have
     finished their running requests.
-  * A loaded model takes all the requests queued for it at that moment, in one batch.
+  * A loaded model takes all the requests queued for it at that moment, in one batch. With a queue limit set, only as
+    many as it has free slots (`max-running`, summed over a pool's replicas), in order; the rest wait here for theirs.
   * A failed load fails that batch with the load's error and the queue moves on; the next request for it tries again.
 With one model loaded at a time, every waiting request for another model needs the loaded one gone, so a request waits
 whenever another does.
 
-`max_queue` caps the requests waiting (QueueFull, a 429) and `queue_timeout` how long one waits (QueueTimeout, a 503).
+`max_queue` caps the requests waiting (QueueFull, a 429) and `queue_timeout` how long one waits (QueueTimeout, a 503),
+for a swap and for a slot alike: with either set, a request for a model whose slots are all busy waits in this queue
+rather than in the model's own admission. A request that waits for a swap and then a slot waits once: it holds one
+place, and its time counts from its arrival.
 
 With a model cache (`model-cache-mib`) a model swapped away from is not ended but put to sleep, its state kept in RAM
 (`park`), and waking it for its next turn takes the place of a load. The cache's budget, the least recently used going
@@ -71,8 +75,10 @@ class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
     __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
 
-    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = ""):
-        self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
+    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = "",
+                 at: float | None = None):
+        self.svc, self.holds, self.state, self.error = svc, holds, WAITING, None
+        self.at = time.time() if at is None else at
         self.replica, self.generation, self.session = svc, generation, session
         self.prefix = prefix[:POOL_PREFIX_CHARS]
 
@@ -86,6 +92,8 @@ def load_failure(name: str, e: Exception) -> Exception:
 
 
 class Router(RouterStatus):
+    clock = staticmethod(time.time)                     # when a request arrived and how long it waited (tests set it)
+
     def __init__(self, services: list, cache_mib: int = 0, ram_floor_mib: int = 0, shared=None, registry=None, *, pools=None,
                  max_loaded: int = 1, max_queue: int = 0, queue_timeout: float = 0, pool_spread: bool = False):
         """`cache_mib` is the model cache's budget (0: off); `ram_floor_mib` the available RAM under which the least
@@ -316,7 +324,7 @@ class Router(RouterStatus):
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
-        turn = Turn(svc, generation=generation, session=key, prefix=prefix)
+        turn = Turn(svc, generation=generation, session=key, prefix=prefix, at=self.clock())
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -324,7 +332,7 @@ class Router(RouterStatus):
                 turn.state, turn.error = FAILED, ServerPaused("the server is paused; POST /wake to serve requests again")
             elif self.slept or self._sleep_control:
                 turn.state, turn.error = FAILED, GpuBusy("GPU control is held; POST /wake before using the model")
-            elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue):
+            elif not self._held_back(svc) and not any(t.svc is svc for t in self.queue) and self._has_slot(turn):
                 self._grant(turn)
             elif self.max_queue and sum(t.holds for t in self.queue) >= self.max_queue:
                 self.refused["full"] += 1
@@ -360,11 +368,11 @@ class Router(RouterStatus):
         """How long a waiting request sleeps before it looks again: `poll_s`, or less when its queue time ends sooner."""
         if not self.queue_timeout:
             return poll_s
-        return max(0.0, min(poll_s, turn.at + self.queue_timeout - time.time()))
+        return max(0.0, min(poll_s, turn.at + self.queue_timeout - self.clock()))
 
     def check_timeout(self, turn: Turn) -> None:
         """QueueTimeout once `turn` has waited `queue_timeout`; it leaves the queue then. A turn granted meanwhile goes on."""
-        if not self.queue_timeout or time.time() - turn.at < self.queue_timeout:
+        if not self.queue_timeout or self.clock() - turn.at < self.queue_timeout:
             return
         with self.cv:
             if turn.state != WAITING:
@@ -384,7 +392,7 @@ class Router(RouterStatus):
             if turn.state == GRANTED and turn.holds:
                 self.running -= 1
                 self.busy[turn.svc] -= 1
-                if turn.generation and turn.svc in self.pools:
+                if turn.generation:
                     self.in_flight[turn.replica] -= 1
             elif turn.state == WAITING:
                 self.queue.remove(turn)
@@ -725,6 +733,7 @@ class Router(RouterStatus):
                 if turn.prefix in recent:
                     recent.remove(turn.prefix)
                 recent.append(turn.prefix)
+        if turn.generation and turn.holds:
             self.in_flight[turn.replica] += 1
         turn.state = GRANTED
         self.running += bool(turn.holds)
@@ -741,13 +750,24 @@ class Router(RouterStatus):
         return self.in_flight[least] >= self._replica_slots(least)
 
     def _replica_slots(self, replica) -> int:
-        """The slots a replica generates at once, as its engine reports them; one until it says otherwise."""
-        batch = getattr(getattr(replica, "engine", None), "batch", 0)
-        return batch if isinstance(batch, int) and batch > 0 else 1
+        """The slots a replica generates at once: its engine's count (while it starts, the one it will have); one
+        when it says nothing."""
+        engine = getattr(replica, "engine", None)
+        slots = getattr(engine, "expected_slots", None) or getattr(engine, "batch", 0)
+        return slots if isinstance(slots, int) and slots > 0 else 1
+
+    def _has_slot(self, turn: Turn) -> bool:
+        """Whether `turn` finds a free slot for it on its model: a generation needs one on some replica, anything else
+        none. Without a queue limit a generation goes at once and waits for its slot in its model (the engine's own
+        first-come admission); with one it waits here, where the limits apply. Caller holds the lock."""
+        return not (turn.generation and turn.holds and (self.max_queue or self.queue_timeout)) or any(
+            self.in_flight[r] < self._replica_slots(r) for r in self.replicas_for(turn.svc))
 
     def _grant_batch(self, svc) -> None:
-        """Every queued request for `svc` goes now. Caller holds the lock."""
+        """The queued requests for `svc` go now, in order, while each finds a slot. Caller holds the lock."""
         for turn in [t for t in self.queue if t.svc is svc]:
+            if not self._has_slot(turn):
+                break
             self.queue.remove(turn)
             self._grant(turn)
         self.cv.notify_all()
