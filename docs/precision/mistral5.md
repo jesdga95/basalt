@@ -76,3 +76,20 @@ basalt-bench --model Mistral-5-Nano-Preview-MXFP4.basalt --quality ref_mistral5_
 
 The reference file and corpus are the `mistral5-nano-preview/` folder of
 [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) ([scoring a pack](quality-suite.md#score-a-basalt-pack)).
+
+## Mapped RAM experts during decode
+
+For the single-card 768 × 4096 × 768 routed expert with ten choices and a
+clamp of 16, the GPU can read selected mapped RAM weights a tile at a time.
+The transfer plan and intermediate vectors reuse the finished resident
+product's scratch. No full expert copy is reserved on the card.
+
+Each token selects the first eligible miss at four or five mapped misses,
+or the first two at six or more, in router order. Neighbouring tokens do
+not determine where a pair runs. Other RAM work stays on the CPU.
+
+The mapped path starts from the original latent row, quantizes in blocks of
+32 and uses a 16-lane reduction and a double-precision tanh before squaring.
+It targets the CPU path, not the resident GPU product. This is not a
+guarantee of identical output across math libraries or changing placement.
+Compare both default and controlled placement when evaluating precision.

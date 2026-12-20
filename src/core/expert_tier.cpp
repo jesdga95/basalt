@@ -64,6 +64,7 @@ ExpertTier::~ExpertTier() {
         if (ram_[l] == nullptr) continue;
         if (l < ram_pins_.size()) core::unpin_ram(ram_[l], ram_pins_[l]);
     }
+    aliases_.clear();
     ram_allocations_.clear();
     platform::free_aligned(act_);
     if (held_ev_) {

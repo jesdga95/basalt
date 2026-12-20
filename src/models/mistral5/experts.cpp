@@ -57,6 +57,8 @@ struct TierExperts::Impl {
     int layers_per_event = 1;
     std::vector<cudaEvent_t> done_ev;    // after the last merge in each group
     // mapped: the bell, the experts' inputs [rows_cap][width], the choices [pairs], the host's rows [pairs][width]
+    std::vector<const uint8_t*> mapped;
+    int64_t staged = 0;
     MoeBell* bell = nullptr;
     MoeBell* bell_dev = nullptr;
     uint32_t* seq = nullptr;
@@ -93,6 +95,9 @@ struct TierExperts::Impl {
         }
         for (cudaEvent_t e : done_ev)
             if (e) cudaEventDestroy(e);
+        if (!mapped.empty()) {
+            basalt::log::info("basalt mistral5", "staged %lld RAM experts", (long long) staged);
+        }
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
         if (log_done) cudaEventDestroy(log_done);
@@ -111,11 +116,66 @@ struct TierExperts::Impl {
         std::atomic_ref<uint32_t>(bell->abort).store(1, std::memory_order_release);
     }
 
+    // Each row chooses its own first one or two mapped misses in router order. Only then
+    // coalesce transfers: a neighbour must never move a pair between CPU and GPU arithmetic.
+    void split(size_t base, int rows, uint32_t visit) {
+        for (int first = 0; first < rows; first += kStageRows) {
+            StagePlan& s = bell->stage[first / kStageRows];
+            s.count = 0;
+            const int nr = std::min(kStageRows, rows - first);
+            for (int r = 0; r < nr; ++r) {
+                unsigned eligible = 0;
+                int misses = 0;
+                for (int j = 0; j < k; ++j) {
+                    const int e = ids_m[(first + r) * k + j];
+                    if (e >= 0 && e < n_expert && mapped[base + e]) {
+                        eligible |= 1u << j;
+                        ++misses;
+                    }
+                }
+                // Leave small jobs on the host. A pass fits even if all choices are distinct.
+                const unsigned one = eligible & -eligible;
+                const unsigned rest = eligible ^ one;
+                s.mask[r] = misses < 4 ? 0 : misses < 6 ? one : one | (rest & -rest);
+            }
+            int entries = 0;
+            for (int r = 0; r < nr; ++r) {
+                for (int j = 0; j < k; ++j) {
+                    if (!(s.mask[r] & (1u << j))) continue;
+                    const int p = (first + r) * k + j;
+                    const auto src = (unsigned long long) mapped[base + ids_m[p]];
+                    int g = 0;
+                    while (g < s.count && s.src[g] != src) ++g;
+                    if (g == s.count) {
+                        s.src[g] = src;
+                        s.start[g] = entries;
+                        ++s.count;
+                    }
+                    const int at = g + 1 == s.count ? entries : s.start[g + 1];
+                    for (int i = entries; i > at; --i) {
+                        s.dst[i] = s.dst[i - 1];
+                        s.tok[i] = s.tok[i - 1];
+                    }
+                    for (int i = g + 1; i < s.count; ++i) ++s.start[i];
+                    s.dst[at] = p;
+                    s.tok[at] = first + r;
+                    ++entries;
+                }
+            }
+            s.start[s.count] = entries;
+            if (!staged && s.count) basalt::log::info("basalt mistral5", "first staged RAM experts: %d", s.count);
+            staged += s.count;
+        }
+        std::atomic_ref<uint32_t>(bell->planned).store(visit, std::memory_order_release);
+    }
+
     // On the doorbell's thread: the pool computes the layer's pairs off the card, each expert's rows in jobs of up to
     // cpu::MAXT, into the mapped rows of their pairs.
-    void run(int layer, int rows, bool peer_only) {
+    void run(int layer, int rows, bool peer_only, uint32_t visit) {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
+        const bool hybrid = !mapped.empty() && !peer_only;
+        if (hybrid) split(base, rows, visit);
         // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
         core::PeerExperts* peer = tier->peer_for(layer);
         bool peer_on = false;
@@ -137,6 +197,7 @@ struct TierExperts::Impl {
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
             if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+            if (hybrid && (bell->stage[r / kStageRows].mask[r % kStageRows] & (1u << (p % k)))) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -174,7 +235,7 @@ struct TierExperts::Impl {
             if (const uint32_t w = ring.load(std::memory_order_acquire)) {
                 const uint32_t visit = ticket.load(std::memory_order_relaxed);
                 ring.store(0, std::memory_order_relaxed);
-                run((int) (w >> 8 & 0xffu), (int) (w >> 16), (w & 2u) != 0);
+                run((int) (w >> 8 & 0xffu), (int) (w >> 16), (w & 2u) != 0, visit);
                 fin.store(visit, std::memory_order_release);
                 busy = std::chrono::steady_clock::now();
                 continue;
@@ -236,6 +297,10 @@ struct TierExperts::Impl {
                 changed = changed || h_tab[tab_n() + base + e] != r;
                 h_tab[tab_n() + base + e] = r;
                 blob[base + e] = hb;
+                if (!mapped.empty()) {
+                    const auto* alias = hb && s.pinned ? tier->mapped_blob(l, e, layout.bytes) : nullptr;
+                    mapped[base + e] = (uintptr_t) alias % 16 == 0 ? alias : nullptr;
+                }
             }
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
@@ -383,6 +448,16 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         p.pd = PeerDirect::make(tier, g, why);
         if (!p.pd) basalt::log::warn("basalt mistral5", "peer exchange through the host: %s", why.c_str());
     }
+    // The smallest window has kRows rows. Its grouped scratch holds every pass's
+    // plan and one pass's hidden vectors and two Q8 inputs.
+    constexpr size_t need = kStagePasses * sizeof(StagePlan) + kRamStageCap * (4096 * sizeof(float) + (24 + 128) * 36);
+    if (g.n_latent == 768 && g.n_ff_exp == 4096 && g.n_used == 10 && g.clamp == 16.f &&
+        !tier.peer() && tier.mapped_ram() && p.layout.down_off % 16 == 0 &&
+        p.layout.down_off >= 4096 * 24 * 17 && p.layout.bytes >= p.layout.down_off + 768 * 128 * 17 &&
+        kernels::native_expert_scratch_bytes(p.layout, kRows * g.n_used) >= need) {
+        p.mapped.resize(tab_n);
+        basalt::log::info("basalt mistral5", "RAM staging: shared tiles");
+    }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
         if (err.empty()) err = "mistral5: cannot write the expert tables";
         return nullptr;
@@ -442,11 +517,21 @@ void TierExperts::merge_peer(int l, int rows, const int32_t* ids, float* out, cu
     moe_merge(ids, rows, p.k, p.d_tab + p.tab_n() + (size_t) l * p.n_expert, p.out_dev, out, p.width, p.bell_dev, p.seq, stream);
 }
 
-void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const void* warm,
+void TierExperts::merge(int l, int rows, float* out, const float* lat, void* scratch, cudaStream_t stream, const void* warm,
                         size_t warm_bytes) {
     Impl& p = *impl_;
-    moe_merge(choices(l), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
-              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+    const auto* ids = choices(l);
+    // The resident product has joined this stream. Keep the masks until moe_merge.
+    auto* plans = p.mapped.empty() ? nullptr : static_cast<StagePlan*>(scratch);
+    for (int first = 0; plans && first < rows; first += kStageRows) {
+        const int pass = first / kStageRows;
+        StagePlan* s = plans + pass;
+        const int nr = std::min(rows - first, kStageRows);
+        moe_stage(ids + first * p.k, nr * p.k, tab(l), p.bell_dev, p.seq, pass, s, nullptr, 0, stream);
+        staged_product(s, lat, plans + kStagePasses, out, 2 * nr, int(p.layout.down_off), stream);
+    }
+    moe_merge(ids, rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
+              p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{}, plans);
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node

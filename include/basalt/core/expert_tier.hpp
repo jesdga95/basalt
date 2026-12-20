@@ -57,6 +57,7 @@ struct ExpertTierSpec {
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
         bool has_per_expert() const { return !expert_bytes.empty(); }
     };
+    bool map_ram = false;   ///< request GPU aliases of whole registered RAM spans
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals
     int n_layers = 0, n_expert = 0, top_k = 0;
@@ -357,6 +358,19 @@ public:
     const uint8_t* host_blob(int layer, int e) const;
     /// The pinned RAM bytes of (layer, e) when it is page-locked in host RAM (even if also resident on main VRAM), else null.
     const uint8_t* pinned_blob(int layer, int e) const;
+    bool mapped_ram() const {
+        for (const auto* p : aliases_)
+            if (p) return true;
+        return false;
+    }
+    /// Device address of an expert in a wholly mapped RAM span, or null.
+    const uint8_t* mapped_blob(int layer, int e, uint64_t bytes) const {
+        if ((size_t) layer >= aliases_.size() || (unsigned) e >= (unsigned) n_expert_ || !aliases_[layer] || !pinned(layer, e)) return nullptr;
+        const uint64_t off = (uint64_t) (ram_ptr(layer, e) - ram_[layer]);
+        const uint64_t span = ram_allocations_[layer].bytes();
+        if (off > span || bytes > span - off || bytes != s_.layers[layer].blob_bytes) return nullptr;
+        return aliases_[layer] + off;
+    }
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -662,6 +676,7 @@ private:
     uint64_t start_floor_ = 0, free_floor_ = 0;
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
 
+    std::vector<const uint8_t*> aliases_;
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (or exact compact bytes when ram_compact_[layer])

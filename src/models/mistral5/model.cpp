@@ -441,6 +441,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     stage_slot_ = slot;
     core::ExpertTierSpec s;
     s.area = "basalt mistral5";
+    s.map_ram = req.gpus.cards.size() <= 1;
     s.name = "mistral5";
     s.n_layers = layers;
     s.n_expert = g.n_expert;
