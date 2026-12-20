@@ -134,9 +134,6 @@ std::vector<float> run_case(const Case& cs, std::mt19937& rng, bool check, std::
                 if (sh.one) {   // K = rope(V_fp16 * k_norm)
                     std::vector<float> t(hd);
                     for (int i = 0; i < hd; ++i) t[i] = (float) vv[i] * ref.kn[i];
-                    std::vector<float> ones(hd, 1.f);
-                    double ss = 0;
-                    for (float x : t) ss += (double) x * x;
                     kk.assign(t.begin(), t.end());
                     std::vector<double> z = kk;
                     for (int i = 0; i < sh.rot; ++i) {
