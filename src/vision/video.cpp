@@ -297,7 +297,11 @@ struct Reader {
     }
 
     /// The seconds between the first and the last video packet read so far; 0 when they carry no times.
-    double span(ff::AVRational tb) const { return last_pts > first_pts ? (double) (last_pts - first_pts) * ff::q2d(tb) : 0.0; }
+    double span(ff::AVRational tb) const {
+        // Packet times may straddle zero. Their positive difference can exceed INT64_MAX.
+        if (last_pts <= first_pts) return 0.0;
+        return (double) ((uint64_t) last_pts - (uint64_t) first_pts) * ff::q2d(tb);
+    }
 
     /// The next decoded frame in `frm` (1), the end of the stream (0) or an error (-1, `err`).
     int next(std::string& err) {
@@ -563,8 +567,10 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const double seconds = length > 0 ? length : nb_frames > 0 ? (double) nb_frames / fps : 0.0;
     const auto too_long = [&](double s) {
         if (s <= o.max_seconds) return false;
-        err = "the video is " + std::to_string((int64_t) std::ceil(s)) + " s long; the limit is " +
-              std::to_string((int64_t) o.max_seconds) + " s";
+        std::ostringstream msg;
+        msg << "the video is " << std::fixed << std::setprecision(0) << std::ceil(s)
+            << " s long; the limit is " << (int64_t) o.max_seconds << " s";
+        err = msg.str();
         return true;
     };
     if (too_long(seconds)) return false;
