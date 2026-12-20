@@ -575,7 +575,7 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
 // before the row's steps (the state before the steps, decayed after the sum), the steps' coupling is the inner products
 // of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
 // A state row (kGdpK values) is spread over 8 lanes, 16 values each (4 float4 chunks, chunk c of lane p at c * 8 + p), a warp
-// holds 4 value rows, a block 4 warps: 16 value rows of one head. A fifth warp feeds them: a lane copies each row's q, k's,
+// holds 4 value rows, a block 4 warps: 16 value rows of one head. A fifth warp feeds them: separate lanes copy each row's q, k's,
 // record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
 // consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
 // lanes' dots are summed in 3 shuffle steps.
@@ -630,19 +630,30 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
-    if (wl == kScanBlkWarps) {   // the producer: one lane
-        if (lane != 0) return;
+    if (wl == kScanBlkWarps) {
+        if (lane >= N + 3) return;
+        const float* src;
+        int to, n;
+        if (lane == 0) {
+            src = conv + h * kGdpK, to = 0, n = kGdpK;
+        } else if (lane == 1) {
+            src = conv + qc + h * N * kGdpK, to = kGdpK, n = N * kGdpK;
+        } else if (lane == 2) {
+            src = ab + heads * (1 + N) + h * kScanRec, to = REC, n = kScanRec;
+        } else {
+            const int j = lane - 3;
+            src = conv + qc + kc + (h * N + j) * kGdpV + v0, to = VOFF + j * kScanBlkRows, n = kScanBlkRows;
+        }
+        const int64_t stride = lane == 2 ? ld_ab : ld;
         for (int r = 0; r < rows; ++r) {
             const int sl = r % kScanStages;
-            if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
-            float* dst = stage + (size_t) sl * RS;
-            const float* cr = conv + (size_t) r * ld;
-            mbar_expect(full + sl, RS * 4);
-            bulk_copy(dst, cr + (size_t) h * kGdpK, kGdpK * 4, full + sl);
-            bulk_copy(dst + kGdpK, cr + qc + (size_t) h * N * kGdpK, N * kGdpK * 4, full + sl);
-            bulk_copy(dst + REC, ab + (size_t) r * ld_ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec, kScanRec * 4, full + sl);
-            for (int j = 0; j < N; ++j)
-                bulk_copy(dst + VOFF + j * kScanBlkRows, cr + qc + kc + ((size_t) h * N + j) * kGdpV + v0, kScanBlkRows * 4, full + sl);
+            if (lane == 0) {
+                if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
+                mbar_expect(full + sl, RS * 4);
+            }
+            // All copies follow the wait for an empty slot and the announcement of its byte count.
+            __syncwarp((1u << (N + 3)) - 1);
+            bulk_copy(stage + (size_t) sl * RS + to, src + (size_t) r * stride, n * 4, full + sl);
         }
         return;
     }
