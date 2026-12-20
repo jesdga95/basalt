@@ -91,8 +91,9 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 
 ## Memory
 
-Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
-a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with `--max-context`, up to 1,048,576:
+Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
+4,096 positions (the window and a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with
+`--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
 | --- | --- | --- |
