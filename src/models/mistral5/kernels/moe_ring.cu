@@ -62,7 +62,8 @@ __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* _
         if (off_rows[r / 32] >> (r % 32) & 1)
             for (int c = threadIdx.x; c < width; c += kRingThreads) x_m[(size_t) r * width + c] = x[(size_t) r * width + c];
     if (threadIdx.x == 0) bk::doorbell_store_relaxed(&bell->ticket, ticket);
-    __threadfence_system();
+    // The barrier orders every writer before thread zero publishes the ring. Its system-scope
+    // release makes those stores visible to the host thread that acquires ring.
     __syncthreads();
     if (threadIdx.x == 0) bk::doorbell_store_release(&bell->ring, mode | (uint32_t) layer << 8 | (uint32_t) rows << 16);
 }

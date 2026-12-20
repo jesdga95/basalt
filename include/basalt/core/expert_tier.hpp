@@ -258,7 +258,11 @@ public:
     /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
     /// For temporary scratch, keep the surrendered tail mapped when possible. Its bytes then count
     /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
-    bool lend(uint64_t bytes, bool scratch = false);
+    /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0);
+    /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
+    /// The caller may read it until those bytes are used for scratch or the loan ends.
+    const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
     uint64_t lent_bytes() const { return lent_bytes_; }
     uint8_t* lent_data() { return lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
@@ -590,7 +594,7 @@ private:
     int64_t live_base() const;
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
-    void keep_hottest(const std::vector<int64_t>& keep);
+    void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
@@ -599,6 +603,7 @@ private:
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
+    std::vector<const uint8_t*> lent_copies_;   ///< [layer * n_expert + e] displaced copies in the mapped tail
     uint64_t lent_bytes_ = 0;              ///< the arena's mapped tail on loan as scratch
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
