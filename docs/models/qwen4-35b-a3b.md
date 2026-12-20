@@ -28,22 +28,26 @@ EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published:
 
 ### Community STQ packs
 
-STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw directly from BF16 while keeping the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) ([precision](../precision/qwen4-35b-a3b.md#stq-packs)):
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) directly from BF16 — reaching quality comparable to or better than `NVFP4` at 4.00 bpw while keeping the 6–16 GB tiers close in fidelity at a smaller VRAM footprint — and retain the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) (`v3` 5-tier lineup, [precision](../precision/qwen4-35b-a3b.md#stq-packs)):
 
 | Pack | Routed experts avg bpw | Experts VRAM | File size | Target GPU tier |
 |---|---:|---:|---:|---|
-| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.39 GiB | 26.56 GiB | 16 GB |
+| `Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt` | 4.00 | 15.15 GiB | 30.30 GiB | 16–24 GB+ |
+| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.40 GiB | 26.55 GiB | 16 GB (100% VRAM) |
 | `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.75 | 10.46 GiB | 25.62 GiB | 12 GB |
 | `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.50 | 9.52 GiB | 24.68 GiB | 8 GB |
+| `Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt` | 2.00 | 7.65 GiB | 22.80 GiB | 6–8 GB |
 
-Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
+Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), the `10.73 GiB` n-gram table stays on NVMe (`0 GiB` extra RAM/VRAM); `--ple-io ram` locks it in host RAM.
 
-EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start):
+EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start; see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples):
 
 ```sh
-bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv nvfp4 --max-context 262144 --ple-io direct --vision dynamic
-bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv nvfp4 --max-context 131072 --ple-io direct --vision dynamic
-bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv nvfp4 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv int8 --max-context 131072 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
 ```
 
 ## Architecture
@@ -95,7 +99,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
-| `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
+| `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, the server's `tensor` (two cards, every layer split between them) and `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
 
 ```sh
@@ -121,6 +125,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   with a layer split as on one card (on a split it sits on the main card and reads the tapped layers over mapped host memory). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
+- **Tensor mode:** `gpu-mode tensor` splits every layer and every expert between two cards
+  ([GPUs](../configuration/gpus.md#tensor-mode)).
 
 On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
 13,389 tok/s when the worker logged `do not fit CUDA1's slots; read on CUDA0`. With more expert slots on the peer,

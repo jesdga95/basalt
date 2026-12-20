@@ -21,6 +21,7 @@ Needs numpy.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import multiprocessing
@@ -372,6 +373,18 @@ class Plan:
                        r0, min(r, r0 + ROWS_PER_JOB), cols)
 
 
+@contextlib.contextmanager
+def drain_on_convert_error(pool):
+    with pool:
+        try:
+            yield pool
+        except S.ConvertError:
+            # A bad chunk can precede other results. Terminating a writer mid-send can lock the result queue.
+            pool.close()
+            pool.join()
+            raise
+
+
 def _job(args):
     kind = args[0]
     if kind == "experts":
@@ -595,7 +608,7 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool:
+        with tempfile.TemporaryDirectory() as tmp, drain_on_convert_error(multiprocessing.Pool(a.workers)) as pool:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
