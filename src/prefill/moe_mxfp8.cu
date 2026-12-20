@@ -34,7 +34,8 @@ constexpr int kSmemBytes = kNS * (kAStage + kBStage);   // 70656 B (< 99 KiB)
 // low and high nibbles of the same 4 bytes, each moved into place by a shift and a mask.
 constexpr int kB4Block = 17;
 constexpr int kB4Row = 4 * kB4Block;                      // 68 B a row a stage
-constexpr int kB4Stage = kBR * kB4Row;                    // 8704 B
+constexpr int kB4RowStride = 80;                         // 16B-aligned staging including up to 12B before a row
+constexpr int kB4Stage = kBR * kB4RowStride;
 constexpr int kTileTokensW4 = 48;
 constexpr int kBlockTilesW4 = 2;
 constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 96 tokens per CTA
@@ -44,7 +45,7 @@ constexpr int kACodeBytes4 = kBT4 * kBK;                 // 12288 B
 constexpr int kAScaleBytes4 = kBT4 * 4;                  // 384 B (1 uint32_t = 4 UE8M0 per row)
 constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
 constexpr int kNS4 = 2;
-constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 42752 B
+constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 45824 B
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -257,19 +258,16 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async4(as + ACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
-    if constexpr (W4) {
-        for (int i = threadIdx.x; i < kBR * (kB4Row / 4); i += kThreads) {
-            const int row = i / (kB4Row / 4), w = i - row * (kB4Row / 4);
-            cp_async4(bs + row * kB4Row + 4 * w,
-                      w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kB4Row + 4 * w);
-        }
-    } else {
-        for (int i = threadIdx.x; i < kBR * 9; i += kThreads) {
-            const int row = i / 9, part = i - row * 9;
-            const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBlockBytes;
-            const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
-            cp_async16(bs + row * kBRowStride + part * 16, src_al + part * 16);
-        }
+    // A 68- or 132-byte slice starts 0, 4, 8 or 12 bytes into a 16-byte segment.
+    // Both ends of the whole matrix are aligned, so all segments stay inside it.
+    constexpr int stride = W4 ? kB4RowStride : kBRowStride;
+    constexpr int copies = stride / 16;
+    for (int i = threadIdx.x; i < kBR * copies; i += kThreads) {
+        const int row = i / copies, part = i - row * copies;
+        const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes +
+                             (size_t) kt * (W4 ? kB4Row : kBlockBytes);
+        const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
+        cp_async16(bs + row * stride + part * 16, src_al + part * 16);
     }
 }
 
@@ -343,7 +341,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     for (int r = 0; r < 4; ++r) {
         const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
         const uint8_t* base_row = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes;
-        b_base_mod16[r] = W4 ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
+        b_base_mod16[r] = (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
     }
 
     float acc[MT][4][4] = {};
@@ -379,16 +377,14 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
+                    const int pad = (int) ((b_base_mod16[r] + kt * (W4 ? kB4Row : kBlockBytes)) & 15u);
+                    const uint8_t* p = bs + sr * (W4 ? kB4RowStride : kBRowStride) + pad;
                     unsigned v;
                     if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
-                        const uint8_t* p = bs + sr * kB4Row;
                         bp[r] = p;
                         v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
                             (unsigned) p[3 * kB4Block] << 24;
                     } else {
-                        const unsigned kt_pad = (unsigned) (kt * kBlockBytes);
-                        const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
-                        const uint8_t* p = bs + sr * kBRowStride + pad;
                         bp[r] = p + 4;
                         v = *reinterpret_cast<const uint32_t*>(p);
                     }
