@@ -98,8 +98,11 @@ def _runnable(args, cwd, env=None, executable=None) -> bool:
     path = None
     if env is not None:
         path = env.get("PATH")
-        if path is None and b"PATH" in env:
-            path = os.fsdecode(env[b"PATH"])
+        if path is None and env is not os.environ:
+            for k, v in env.items():
+                if k == b"PATH":
+                    path = os.fsdecode(v)
+                    break
         if path is None:
             path = os.defpath
     return shutil.which(prog, path=path) is not None
@@ -173,8 +176,9 @@ def popen(args, **kw) -> subprocess.Popen:
     kw["process_group"] = 0                             # its own group, set by the C fork-exec code
     if _prctl is not None and _runnable(args, kw.get("cwd"), kw.get("env"), kw.get("executable")):
         # In the C locale Python exports LC_CTYPE=C.UTF-8 (PEP 538); the engine must not inherit what the caller never set.
-        env = os.environ if kw.get("env") is None else kw["env"]
-        strip = "LC_CTYPE" not in env and b"LC_CTYPE" not in env
+        raw_env = kw.get("env")
+        env = os.environ if raw_env is None else raw_env
+        strip = "LC_CTYPE" not in env and (raw_env is None or not any(k == b"LC_CTYPE" for k in raw_env))
         args = _with_death_signal(args, os.getpid(), strip)
     return _remember(_the_anchor().call(lambda: subprocess.Popen(args, **kw)))
 
