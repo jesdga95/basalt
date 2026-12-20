@@ -47,6 +47,10 @@ class Dialect:
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
 
+    def control_mark(self, tag: str) -> str:
+        """The mark the Detokenizer writes for `tag`, one of `marked_controls`."""
+        return frontend.LITERAL_TAGS[tag]
+
     def template_kwargs(self, kwargs: dict) -> dict:
         """The frontend's template kwargs as this model's template names them: `preserve_reasoning` (keep earlier
         turns' thinking in the prompt) becomes the template's own switch."""
