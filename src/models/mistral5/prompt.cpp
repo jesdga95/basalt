@@ -466,7 +466,7 @@ void PromptPath::issue(int l) {
         cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
         cudaSetDevice(m_.device());
     }
-    // the RAM homes: the page-locked ones in one call, any other (a file's memory) a call each
+    // Batch CUDA-pinned spans. Copy pageable RAM and mapped files individually.
     for (const Staged& x : ram_[(size_t) l]) {
         if (!x.host) continue;
         uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;

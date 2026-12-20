@@ -141,7 +141,10 @@ int main() {
         bool ok = tier.open(reserve, h_rows, plan, err);
         if (ok) {
             core::Loader loader;
-            ok = loader.run(plan, err) && tier.attach(err);
+            ok = loader.run(plan, err);
+            // RAM homes exist before attach records which layers CUDA can access as pinned memory.
+            if (ok) CHECK(tier.host_blob(0, 0) && !tier.pinned_blob(0, 0));
+            if (ok) ok = tier.attach(err);
         }
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
         CHECK(ok);
