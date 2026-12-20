@@ -618,9 +618,11 @@ class EngineControl:
     def _read_moved(self) -> None:
         """The prompt read went past its high-water position: shared progress for the running slots.
 
-        A model that reads between rounds (prefill_beside_rows) runs no slot window while a chunk reads, so a chunk
-        that takes longer than the silence allowance would otherwise expire every waiting slot's deadline (#3462).
-        Only a position past the read's high-water mark counts, as for the read's own deadline.
+        A slot that waits behind a read gets no window of its own until the read ends: one preempted for the read's
+        KV room resumes only after it, and a model that reads between rounds (prefill_beside_rows) runs none while a
+        chunk reads. A read longer than the silence allowance would otherwise expire that slot's deadline and end an
+        engine that is still reading (#3462). Only a position past the read's high-water mark counts, as for the
+        read's own deadline.
         """
         self.batch_progress = time.monotonic()
 
