@@ -75,7 +75,7 @@ function drawInstalled() {
         ${pack && cfg.config.models.length > 1 ? `<button type="button" class="btn q sm" data-do="unreg" data-alias="${esc(m.id)}">${esc(BTI18N.t("manage.unregister"))}</button>` : ""}
       </div></div>`;
   }).join("")
-    + `<p class="mgr-note">${esc(BTI18N.t("manage.installedNote"))}</p>`);
+    + `<p class="mgr-note">${esc(BTI18N.t("manage.registeredNote"))}</p>`);
 }
 
 /* ---------- catalog: the packs the repos offer, the engine maker's first, then a model's other makers ---------- */
