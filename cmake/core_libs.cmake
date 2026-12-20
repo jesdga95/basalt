@@ -84,6 +84,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_q6_k.cu
     src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
     src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/expert_plan.cu
+    src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
@@ -110,6 +112,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/native_mmvq_wide_kquant.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
+                        src/kernels/cuda/mx_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -199,6 +202,8 @@ if(BASALT_PEER_ARCH_FLAGS)
       src/models/qwen4exp/kernels/cvec.cu
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu
+      src/kernels/cuda/native_mmvq_wide_q80.cu   # wide (ncols > 8) MMVQ windows the peer's head split dispatches to
+      src/kernels/cuda/native_mmvq_wide_kquant.cu
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
 endif()
 

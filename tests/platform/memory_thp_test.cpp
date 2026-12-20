@@ -369,6 +369,13 @@ int working_set_ledger_cases() {
         check(l.minimum() == prev && l.held() == 2 * GiB, "a refused minimum stays at what was in force");
         check(l.hold(1 * MiB) && l.minimum() == base + 2 * GiB + 1 * MiB + slack, "the next hold asks again");
     }
+    {
+        WorkingSetLedger l(base);
+        const uint64_t fill = slack - 16 * MiB;
+        l.hold(1 * GiB);
+        check(l.hold(fill) && l.minimum() == base + 1 * GiB + fill + slack,
+              "a hold leaving 16 MiB above the held bytes still raises the minimum");
+    }
     std::printf("working-set ledger: %s\n", fail ? "FAILED" : "OK");
     return fail;
 }

@@ -352,17 +352,17 @@ class EngineControl:
         it did not answer in time. Stale answers are drained before the send, but an earlier call that timed out
         can still have its dump finish during this one: the engine drops a TRACE while one is outstanding, so this
         call then returns that earlier dump's path - a fresh dump all the same."""
+        run = self._run
         if not self.alive():
             raise EngineDied("the engine is not running")
         with self.trace_lock:
-            q = self.trace_q   # one queue serves the whole call: the None a restart's old pump puts reaches this
-                               # waiter through the queue it took before the send (EngineDied, not a timeout)
+            q = run.trace_q
             while True:                                   # an earlier call's late answer is not this one's
                 try:
                     q.get_nowait()
                 except queue.Empty:
                     break
-            self._send("TRACE")
+            self._send("TRACE", target=(run.proc, run.wlock))
             deadline = time.monotonic() + timeout
             while True:
                 left = deadline - time.monotonic()
@@ -387,16 +387,17 @@ class EngineControl:
         flight is touched, and the engine runs it once the request it is on has ended (between two batch windows when
         slots decode). One at a time. TimeoutError when it did not answer in time; it is then still queued and runs
         when the engine reaches it. The engine's refusal comes back as its ValueError."""
+        run = self._run
         if not self.alive():
             raise EngineDied("the engine is not running")
         with self.cache_lock:
-            q = self.cache_q
+            q = run.cache_q
             while True:                                   # an earlier call's late answer is not this one's
                 try:
                     q.get_nowait()
                 except queue.Empty:
                     break
-            self._send("CACHE CLEAR")
+            self._send("CACHE CLEAR", target=(run.proc, run.wlock))
             deadline = time.monotonic() + timeout
             while True:
                 left = deadline - time.monotonic()
@@ -429,7 +430,7 @@ class EngineControl:
     def encode_video(self, video, out, words: str = "", timeout: float | None = None) -> str:
         """ENCV: the engine's in-process encoder reads the video file and writes one record per group to `out`; its
         `OK <groups> <nx> <ny> <ms> <time,...>` line. As encode_images otherwise."""
-        return self._encode(f"ENCV {video} {out} {words}".rstrip(), 1, "video", timeout)[0]
+        return self._encode(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip(), 1, "video", timeout)[0]
 
     def _retire(self, why: str) -> None:
         """End the engine after an encode timeout: a late reply leaves the command stream unsafe to
@@ -486,14 +487,12 @@ class EngineControl:
 
     def _wlock(self) -> threading.Lock:
         """The lock serializing writes, flushes and closes on `self.proc.stdin` (also for bare test instances)."""
-        lock = self.__dict__.get("wlock")
-        if lock is None:
-            lock = self.__dict__.setdefault("wlock", threading.Lock())
-        return lock
+        return self.wlock
 
     def _send(self, text: str, *, target=None):
         try:
-            proc, lock = (self.proc, self._wlock()) if target is None else target
+            run = self._run
+            proc, lock = (run.proc, run.wlock) if target is None else target
             with lock:
                 proc.stdin.write(text + "\n")
                 proc.stdin.flush()

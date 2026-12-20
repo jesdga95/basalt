@@ -47,7 +47,7 @@ struct RequestGrammar {
 };
 
 /// Builds the grammar from the request's "grammar" JSON object:
-///   {"kind":"tools","tools":[<OpenAI tool objects>],"tool_choice":<as received>}   lazy, trigger "<tool_call>"
+///   {"kind":"tools","tools":[<OpenAI tool objects>],"tool_choice":<as received>,"parallel":false}   lazy, trigger "<tool_call>"
 ///   {"kind":"json_schema","schema":{...}}                                          from the first answer token
 ///   {"kind":"json_object"}                                                         any JSON object
 ///   {"kind":"gbnf","bnf":"<grammar text>"}                                         as written, from the first answer token

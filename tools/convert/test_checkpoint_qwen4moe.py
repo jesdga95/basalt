@@ -470,6 +470,41 @@ class StandalonePackTest(unittest.TestCase):
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
 
+    def test_pack_with_sections_from_uses_config_ple_head_dim(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, base, out = Path(tmp) / "ck", Path(tmp) / "base.basalt", Path(tmp) / "out.basalt"
+            d.mkdir()
+            spec, _ = build(d)
+            self.assertNotEqual(spec.ple_head_dim, S.PLE_DIM)
+            tokenizer_files(d, spec.vocab)
+            conv = str(Path(__file__).resolve().parent / "convert.py")
+            r1 = subprocess.run([sys.executable, conv, "--checkpoint", str(d), "--out", str(base), "--workers", "2"],
+                                capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+            r2 = subprocess.run([sys.executable, conv, "--sections-from", str(base), "--checkpoint", str(d),
+                                 "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual(meta["tensors"]["per_layer_token_embd.weight"]["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
+            self.assertEqual(meta["checkpoint"]["sections_from"]["path"], base.name)
+
+    def test_pack_records_hyper_connection_side_file_in_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            hc_key = PREFIX + "layers.0.attn_hyper_connection.hc_norm.weight"
+            spec, _ = build(d, drop=(hc_key,))
+            sh = spec.tensors()[hc_key]
+            write_safetensors(d / "model-00001-weights.safetensors",
+                              {hc_key: ("BF16", sh, bytes(2 * int(np.prod(sh))))})
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual([s["path"] for s in meta["sources"]],
+                             ["model-00001-of-00001.safetensors", "model-00001-weights.safetensors"])
+
 
 def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:
     """Type-46 rows (per 128 values 4 UE8M0 scales, then 128 E4M3 codes) as float64."""

@@ -103,6 +103,45 @@ void test_ernie55_tool_form() {
     CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>\n</invoke>\n</ernie:tool_call>"));
 }
 
+// A model that writes each call as a message of its own (Muse Glimmer): the join closes one message and opens the next
+// to the tool that call names, and the reply ends on the last call.
+void test_message_per_call_form() {
+    const ToolForm saved = tool_form();
+    ToolForm f;
+    f.call_open = "<fc>\n";
+    f.call_close = "</fc>";
+    f.fn_open = "<inv name=\"";
+    f.fn_mid = "\">\n";
+    f.fn_close = "</inv>\n";
+    f.param_open = "<p name=\"";
+    f.param_mid_text = f.param_mid_value = "\">";
+    f.param_close = "</p>\n";
+    f.text_end = "</p>";
+    f.trigger = "<fc>";
+    f.call_join = "<eom><start>to=";
+    f.call_join_end = "<msg>";
+    set_tool_form(f);
+    std::string err;
+    const char* tools = R"([{"name":"fact","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}},{"name":"ping"}])";
+    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
+    ToolGrammarOptions single;
+    single.multiple_calls = false;
+    auto one = Grammar::parse(tool_call_gbnf(tools, single, err), err);
+    set_tool_form(saved);
+    CHECK(g && one);
+    if (!g || !one) return;
+    const std::string fact5 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">5</p>\n</inv>\n</fc>";
+    const std::string fact7 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">7</p>\n</inv>\n</fc>";
+    const std::string ping = "<fc>\n<inv name=\"ping\">\n</inv>\n</fc>";
+    CHECK(ok(g, fact5));
+    CHECK(ok(g, fact5 + "<eom><start>to=fact<msg>" + fact7));
+    CHECK(ok(g, fact5 + "<eom><start>to=fact<msg>" + fact7 + "<eom><start>to=ping<msg>" + ping));
+    CHECK(!pre(g, fact5 + fact7));                                   // a call is a message of its own
+    CHECK(!pre(g, fact5 + "<eom><start>to=ping<msg>" + fact7));      // the header names the call's tool
+    CHECK(!pre(g, fact5 + "<eom><start>to=other"));                  // a tool of the request
+    CHECK(ok(one, fact5) && !pre(one, fact5 + "<eom>"));              // parallel calls off: one call
+}
+
 void test_shared_block_tool_form() {
     // calls_share_block = true accepts adjacent and newline-separated calls inside one block
     const ToolForm saved = tool_form();
@@ -189,6 +228,71 @@ void test_open_parameters() {
     CHECK(closed && !pre(closed, head + par("mode", "x") + par("extra", "1")));
     auto declared = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]})");
     CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
+    // a parameter whose value is an object with "properties": {} is how generators write "any object" (#3492): it takes
+    // keys, while an object with declared properties stays closed
+    auto free_obj = tool(R"({"type":"object","properties":{"cfg":{"type":"object","properties":{},"required":[]},
+        "fixed":{"type":"object","properties":{"a":{"type":"integer"}}}},"required":["cfg"]})");
+    CHECK(free_obj && call_ok(free_obj, head + par("cfg", R"({"values": ["Car", "Truck"]})") + tail));
+    CHECK(free_obj && call_ok(free_obj, head + par("cfg", "{}") + tail));
+    CHECK(free_obj && !pre(free_obj, head + par("cfg", "{}") + "<parameter=fixed>\n" + R"({"b")"));
+}
+
+// DeepSeek-V4.1's template writes a call with no parameter as `invoke name="N">\n` + no parameter line + `\n</invoke>`.
+// The form's fn_close_empty takes that spelling for a tool with no required parameter; taking only `">\n</invoke>`
+// put the model on a parameter line, where it wrote a parameter the tool does not take.
+void test_empty_invoke_close() {
+    const ToolForm saved = tool_form();
+    std::string err;
+    const std::string dsml = "\xef\xbd\x9c" "DSML\xef\xbd\x9c";
+    ToolForm ds;
+    ds.call_open = "<" + dsml + " calls>\n";
+    ds.call_close = "\n</" + dsml + " calls>";
+    ds.fn_open = "<" + dsml + " invoke name=\"";
+    ds.fn_mid = "\">\n";
+    ds.fn_close = "</" + dsml + " invoke>";
+    ds.fn_close_empty = "\n" + ds.fn_close;
+    ds.param_open = "<" + dsml + " parameter name=\"";
+    ds.param_mid_text = "\" string=\"true\">";
+    ds.param_mid_value = "\" string=\"false\">";
+    ds.param_close = "</" + dsml + " parameter>\n";
+    ds.text_end = "</" + dsml + " parameter>";
+    ds.calls_share_block = true;
+    ds.trigger = "<" + dsml + " calls>";
+    set_tool_form(ds);
+    auto call = [&](const std::string& fn, const std::string& inner) {
+        return ds.call_open + ds.fn_open + fn + ds.fn_mid + inner + ds.call_close;
+    };
+    const std::string close = ds.fn_close, empty = ds.fn_close_empty;
+    const std::string mode = ds.param_open + "mode" + ds.param_mid_text + "x" + ds.param_close;
+    const char* tools = R"([{"name":"compile","parameters":{"type":"object","properties":{}}},
+        {"name":"ping","parameters":{"type":"object"}},
+        {"name":"opt","parameters":{"type":"object","properties":{"mode":{"type":"string"}}}},
+        {"name":"req","parameters":{"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]}}])";
+    ToolGrammarOptions opt;
+    opt.multiple_calls = true;
+    auto g = Grammar::parse(tool_call_gbnf(tools, opt, err), err);
+    CHECK(g);
+    if (g) {
+        CHECK(call_ok(g, call("compile", empty)));                 // the template's spelling
+        CHECK(call_ok(g, call("compile", close)));                 // the one taken before stays valid
+        CHECK(call_ok(g, call("ping", empty)));                    // an open tool too
+        CHECK(call_ok(g, call("opt", empty)));                     // only optional parameters
+        CHECK(call_ok(g, call("opt", mode + close)));
+        CHECK(!call_ok(g, call("opt", mode + empty)));             // after a parameter the gap is param_close's
+        CHECK(!call_ok(g, call("req", empty)));                    // a required parameter cannot be left out
+        CHECK(call_ok(g, call("req", mode + close)));
+        CHECK(!pre(g, call("compile", "\n\n")));                   // one gap, not any whitespace
+        CHECK(call_ok(g, ds.call_open + ds.fn_open + "compile" + ds.fn_mid + empty + "\n" +
+                             ds.fn_open + "ping" + ds.fn_mid + empty + ds.call_close));   // two calls in one block
+    }
+    // a form without fn_close_empty keeps its grammar: no extra newline before the close
+    ToolForm plain = ds;
+    plain.fn_close_empty.clear();
+    set_tool_form(plain);
+    auto gp = Grammar::parse(tool_call_gbnf(tools, opt, err), err);
+    CHECK(gp && call_ok(gp, call("compile", close)));
+    CHECK(gp && !call_ok(gp, call("compile", empty)));
+    set_tool_form(saved);
 }
 
 // An open tool takes its optional parameters and the ones it does not declare in any order. Before, an optional
@@ -320,6 +424,44 @@ void test_mixed_union_and_param_close_exclusion() {
     auto ds_param = [&](const std::string& name, bool is_str, const std::string& val) {
         return ds.param_open + name + (is_str ? ds.param_mid_text : ds.param_mid_value) + val + ds.param_close;
     };
+
+    // SendMessage `to` from Claude Code (#3132): a string under an allOf of patterns is text like any string, written
+    // string="true" as the template writes it. As a JSON string its pattern let raw quotes and tags into the value.
+    {
+        const char* send_to = R"([{"name": "SendMessage", "parameters": {"type": "object", "properties": {
+            "to": {"type": "string", "allOf": [{"pattern": "^[^\\n\\r]*$"}, {"pattern": "^[\\s\\S]{0,300}$"}]},
+            "message": {"type": "string"}}, "required": ["to", "message"], "additionalProperties": false}}])";
+        auto g = Grammar::parse(tool_call_gbnf(send_to, ToolGrammarOptions{}, err), err);
+        CHECK(g);
+        if (g) {
+            const std::string msg = ds_param("message", true, "hello");
+            CHECK(call_ok(g, ds_wrap("SendMessage", ds_param("to", true, "main") + msg)));
+            CHECK(!pre(g, ds.call_open + ds.fn_open + "SendMessage" + ds.fn_mid + ds.param_open + "to" + ds.param_mid_value));
+            CHECK(!call_ok(g, ds_wrap("SendMessage", ds_param("to", false, R"(">main")") + msg)));
+            CHECK(!call_ok(g, ds_wrap("SendMessage", ds_param("to", false, R"("to": "delete-advocate")") + msg)));
+        }
+    }
+
+    // an allOf that does more than check a string keeps the JSON value
+    {
+        auto tool = [&](const std::string& p) {
+            return Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":)" + p +
+                                                     R"(},"required":["p"]}}])", ToolGrammarOptions{}, err), err);
+        };
+        auto n = tool(R"({"type":"integer","allOf":[{"minimum":1}]})");                  // not a string
+        CHECK(n && call_ok(n, ds_wrap("f", ds_param("p", false, "3"))) && !call_ok(n, ds_wrap("f", ds_param("p", true, "3"))));
+        auto c = tool(R"({"type":"string","allOf":[{"const":"main"}]})");                // the const still binds
+        CHECK(c && call_ok(c, ds_wrap("f", ds_param("p", false, R"("main")"))));
+        CHECK(c && !call_ok(c, ds_wrap("f", ds_param("p", false, R"("gamma")"))));
+        CHECK(c && !call_ok(c, ds_wrap("f", ds_param("p", true, "gamma"))));
+        // inside a union it stays a JSON value too, as the parser decodes that branch
+        auto u = tool(R"({"anyOf":[{"type":"string","allOf":[{"pattern":"^[a-z]+$"}]},{"type":"object"}]})");
+        CHECK(u && call_ok(u, ds_wrap("f", ds_param("p", false, R"("main")"))));
+        CHECK(u && !call_ok(u, ds_wrap("f", ds_param("p", true, "main"))));
+        CHECK(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"type":"string","allOf":[]}},"required":["p"]}}])",
+                             ToolGrammarOptions{}, err).empty() &&
+              err.find("must not be empty") != std::string::npos);                       // an empty allOf is a schema error
+    }
 
     // Exact #1194 shape (Claude Code SendMessage): anyOf [string, anyOf [objects]]
     {
@@ -487,6 +629,13 @@ void test_mixed_union_and_param_close_exclusion() {
             CHECK(call_ok(g, R"(<|tool_call>call:send{msg:{"t":"hi"},opt:<|"|>yes<|"|>}<tool_call|>)"));
             CHECK(!call_ok(g, R"(<|tool_call>call:send{msg:"plain"}<tool_call|>)"));
         }
+        // SendMessage `to` (#3132): a string under an allOf of patterns is text here too, between <|"|> marks
+        const char* gm_send = R"([{"name": "SendMessage", "parameters": {"type": "object", "properties": {
+            "to": {"type": "string", "allOf": [{"pattern": "^[^\\n\\r]*$"}, {"pattern": "^[\\s\\S]{0,300}$"}]},
+            "message": {"type": "string"}}, "required": ["to", "message"], "additionalProperties": false}}])";
+        auto gs = Grammar::parse(tool_call_gbnf(gm_send, ToolGrammarOptions{}, err), err);
+        CHECK(gs && call_ok(gs, R"(<|tool_call>call:SendMessage{message:<|"|>hi<|"|>,to:<|"|>main<|"|>}<tool_call|>)"));
+        CHECK(gs && !call_ok(gs, R"(<|tool_call>call:SendMessage{message:<|"|>hi<|"|>,to:"main"}<tool_call|>)"));
     }
 
     // 3. Equal-mid XML form (Qwen / ERNIE): JSON string parameters still reject text_end ("</parameter>")
