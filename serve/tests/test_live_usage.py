@@ -620,6 +620,19 @@ class UsageAndStatus(unittest.TestCase):
         self.assertIn("at", s["last_timings"])
         self.assertIsNone(s["context"]["elastic_kv_ceiling"])             # an engine without an elastic KV
 
+    def test_v1_status_needs_no_history(self):
+        from serve.util.telemetry import Telemetry
+        tel = Telemetry.__new__(Telemetry)
+        tel.lock = threading.Lock()
+        tel.now = {"gpus": [{"mem_used": 3 << 20}], "ram_used": 2 << 30, "ram_total": 8 << 30}
+        tel.static = {"gpus": [{"name": "card"}]}
+        self.addCleanup(setattr, self.svc, "telemetry", self.svc.telemetry)
+        self.svc.telemetry = tel
+        machine = self.svc.v1_status()["machine"]
+        self.assertEqual(machine["gpu"]["name"], "card")
+        self.assertEqual(machine["gpu"]["used_mib"], 3)
+        self.assertEqual(machine["ram"], {"used_gib": 2, "total_gib": 8})
+
     def test_v1_status_elastic_kv_ceiling(self):
         """The ceiling is the engine's latest INFO elastic_kv_ceiling, as it moves."""
         self.assertFalse(hasattr(self.engine, "info"))                    # the mock reports no facts
