@@ -159,6 +159,19 @@ int main(int argc, char** argv) {
     }
     auto pre_dev = run_pre(x_h, coef, kHcCoef, Tmax);
     auto post_dev = run_post(f_h, x_h, coef, Tmax);
+    {   // A routed and a shared expert row, added before scaling by post.
+        const auto other = randn(f_h.size(), 15);
+        auto sum = f_h;
+        for (size_t i = 0; i < sum.size(); ++i) sum[i] += other[i];
+        const auto separate = run_post(sum, x_h, coef, Tmax);
+        Dev<float> df(f_h), ds(other), dx(x_h), dc(coef), out((size_t) Tmax * FLAT);
+        for (int t : {1, 3, Tmax}) {
+            hc_post(df.p, ds.p, dx.p, dc.p, kHcCoef, t, D, out.p, nullptr);
+            const auto fused = out.down();
+            v.expect(!std::memcmp(separate.data(), fused.data(), (size_t) t * FLAT * sizeof(float)),
+                     "hc_post fused sum differs from the separate FP32 addition");
+        }
+    }
     for (int t = 0; t < Tmax; ++t) {
         std::vector<double> cd(coef.begin() + (size_t) t * 24, coef.begin() + (size_t)(t + 1) * 24);
         auto rp = ref_pre(x_h, cd, t);

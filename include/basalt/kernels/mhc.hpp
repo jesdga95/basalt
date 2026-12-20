@@ -44,9 +44,14 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
 void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int n_embd, float* out, void* stream);
 
 /// out[T][dst][d] = post[dst]*f[t][d] + sum_src comb[src*4+dst]*x[t][src][d]. post and comb are read from coef
-/// (post at +4, comb at +8, `coef_stride` floats per token). `out` must not alias x or f.
-void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
-             float* out, void* stream);
+/// (post at +4, comb at +8, `coef_stride` floats per token). With other, first add it to f in FP32, elementwise.
+/// The output must be separate from all inputs.
+void hc_post(const float* f, const float* other, const float* x, const float* coef, int coef_stride,
+             int n_tokens, int n_embd, float* out, void* stream);
+inline void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
+                    float* out, void* stream) {
+    hc_post(f, nullptr, x, coef, coef_stride, n_tokens, n_embd, out, stream);
+}
 
 // ---- identity connections ---------------------------------------------------------------------------------------------
 // The identity-connection form: a sublayer has 8 mixes (pre 4, post 4) and no cross-stream mix: stream i keeps its own residual,

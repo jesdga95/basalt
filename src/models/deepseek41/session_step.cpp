@@ -198,9 +198,9 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
     if (!fused_) {
         if (!ops_->shared_expert(il, normed_, sh_out_, st, err_)) return false;
         dump("ffn_shexp", il, pos, sh_out_, n * sizeof(float));
-        add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
     }
-    hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
+    hc_post(fused_ ? ffn_sum_ : moe_out_, fused_ ? nullptr : sh_out_, x2_, coef_f_[il & 1],
+            kHcCoef, T, (int) n, x_, st);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
     return true;
 }
