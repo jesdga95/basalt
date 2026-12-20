@@ -80,10 +80,18 @@ KvSegs Session::kv_segs(int l) const {
 }
 
 // The attention of `rows` rows in groups of up to kRows (its split scratch holds kRows rows), each group's segments
-// those of its rows: a row's arithmetic does not depend on the rows beside it.
+// those of its rows: a row's arithmetic does not depend on the rows beside it. A batch's window of several rows is a
+// group of its own (its rows from the group's first share their tiles, attn_chunks); windows of one row group together.
 void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
-    for (int r0 = 0; r0 < rows; r0 += kRows) {
-        const int n = std::min(kRows, rows - r0);
+    for (int r0 = 0, n = 0; r0 < rows; r0 += n) {
+        n = std::min(kRows, rows - r0);
+        if (a.kv.at.n > 0) {
+            const int k = bk::seg_of(a.kv.at, r0), end = a.kv.at.row0[k + 1];
+            if (end - a.kv.at.row0[k] > 1) n = std::min(n, end - r0);
+            else
+                for (int j = k + 1; j < a.kv.at.n && j - k < n; ++j)
+                    if (a.kv.at.row0[j + 1] - a.kv.at.row0[j] > 1) n = j - k;
+        }
         Attn g = a;
         g.q = a.q + (size_t) r0 * qd;
         g.pos = a.pos + r0;
