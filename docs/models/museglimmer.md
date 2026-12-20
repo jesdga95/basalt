@@ -47,7 +47,8 @@ power-of-two scale per 32 values, the norms as the checkpoint stores them. The B
 the vision tower comes from the NVFP4 release named by `--vision-from` and the drafter from its own checkpoint, both byte
 for byte as in the NVFP4 pack (30.14 GiB with both). It is served with the same command and the same options; the engine
 takes the format from the pack's tensor types ([model file](../model-file/museglimmer.md#8-bit-packs),
-[precision](../precision/museglimmer.md#8-bit-packs)).
+[precision](../precision/museglimmer.md#8-bit-packs)). It is closer to the BF16 model than the NVFP4 pack (mean KLD 0.0084
+against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-packs)).
 
 ## Architecture
 
@@ -90,7 +91,7 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 
 ## Memory
 
-Weights 14.6 GiB on the main card. Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
+Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
 a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -177,7 +178,8 @@ include the new date in a later message when the answer depends on it.
 
 Against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md) (417 conversations, 322,164 assistant
 rows, `--kv int8`, decode): mean KLD 0.0493, top-1 agreement 93.09% (`--kv nvfp4`: 0.0538, 92.74%); the prompt path's rows and the per-kind numbers are on
-the [precision](../precision/museglimmer.md) page.
+the [precision](../precision/museglimmer.md) page. An 8-bit pack of the BF16 model over the same rows: mean KLD 0.0084,
+top-1 agreement 97.19%.
 
 ## Speed
 
@@ -208,6 +210,29 @@ all slots together), tok/s of all of them; every slot's tokens are the ones it d
 
 The drafter pays most where its drafts are taken: structured output accepts nearly every draft, conversation about one in
 five, prose about one in eight. From 8 requests on the drafter adds little: the two stay within 8% of each other.
+
+### 8-bit and NVFP4 packs
+
+The 8-bit pack beside the NVFP4 pack: `basalt-bench`, `--kv int8`, `--seed 1`, one RTX PRO 6000 at 600 W, each row a cold
+engine. Decode, one request at a time, tok/s (the mean of two runs):
+
+| Pack | Drafter | Conversation | Structured output | Prose |
+| --- | --- | ---: | ---: | ---: |
+| NVFP4 | off (`--spec 0`) | 99 | 97 | 99 |
+| NVFP4 | DFlash 2 (`--spec 16`) | 292 | 1,128 | 235 |
+| MXFP8 | off (`--spec 0`) | 53 | 52 | 53 |
+| MXFP8 | DFlash 2 (`--spec 16`) | 178 | 638 | 127 |
+
+A decode window reads 26.8 GiB of MXFP8 weights where the NVFP4 pack reads 14.6: 18.9 ms a window against 10.1 without
+the drafter, 23.6 against 13.2 with it. The drafter's acceptance on the three fixtures is 22%, 97% and 13% with the 8-bit
+pack and 19%, 97% and 14% with the NVFP4 pack.
+
+Prompt read, tok/s (`-p`, one run):
+
+| Pack | 2K | 4K | 8K | 16K | 32K | 64K | 128K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVFP4 | 11,218 | 14,940 | 14,554 | 13,496 | 12,356 | 10,170 | 7,484 |
+| MXFP8 | 5,443 | 6,271 | 6,220 | 6,063 | 5,823 | 5,283 | 4,452 |
 
 ## Not supported
 
