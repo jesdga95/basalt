@@ -598,9 +598,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
+        cut_call = finish == "length" and parser.state == "call"
         if parser_done:
             last_evs = deferred_evs
-        elif finish == "length" and isinstance(parser, OutputParser):
+        elif finish == "length" and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
             last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
         else:
             last_evs = cut(parser.finish())
@@ -610,6 +611,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         if lp_channels is not None:
             if stops is not None and stops.hit is not None:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
+            if cut_call and not last_evs and (not stream_tools or not lp_channels.last or lp_channels.last[0] != "tool"):
+                lp_channels.pending.clear()             # nor are those of a call the cap cut and the parser dropped
             for item in lp_channels.finish(last_evs):
                 yield "logprobs", item
         for ev in last_evs:
