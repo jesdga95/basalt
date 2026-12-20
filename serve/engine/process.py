@@ -49,6 +49,9 @@ Protocol (one line each):
     `ENCM`, advertised by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
+    In any other GENI embeddings file each picture or video has a head with its identity ahead of its records; one that a
+    conversation of the engine has read may have the head alone (docs/architecture/serving.md), and
+    `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
@@ -59,6 +62,7 @@ import json
 import math
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import threading
@@ -90,6 +94,19 @@ from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
+
+
+def _launch_error_path(engine_bin, cwd, env=None) -> str:
+    """Path to report when OSError has no filename (Windows CreateProcess): missing cwd if the binary exists, else engine_bin."""
+    fallback = os.fsdecode(engine_bin) if isinstance(engine_bin, (str, bytes, os.PathLike)) else str(engine_bin)
+    try:
+        if cwd and not os.path.isdir(cwd):
+            search_path = next((v for k, v in env.items() if k.upper() == "PATH"), "") if env is not None else None
+            if os.path.isfile(engine_bin) or shutil.which(engine_bin, path=search_path):
+                return os.fsdecode(cwd)
+    except (OSError, ValueError, TypeError):
+        return fallback
+    return fallback
 
 
 # A running request whose engine prints nothing for this long is out of step: the engine is ended and the request
@@ -381,7 +398,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             with self.slot_cv:
                 self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error
-            raise EngineStartError(f"the engine could not be started: {e}", log) from e
+            detail = f"{e}: {_launch_error_path(engine_bin, cwd, env)!r}" if e.filename is None else str(e)
+            raise EngineStartError(f"the engine could not be started: {detail}", log) from e
         frame_pipes(proc, sink is not None or bool(stamped))
         if stamped:
             sink = stamped_writer(self.log)
