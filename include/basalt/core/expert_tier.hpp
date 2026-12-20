@@ -259,7 +259,16 @@ public:
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
     /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
-    bool lend(uint64_t bytes);
+    /// For temporary scratch, keep the surrendered tail mapped when possible. Its bytes then count
+    /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
+    /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
+    /// The first `staged_layers` can also use copies farther into the loan before scratch overwrites them.
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
+    /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
+    /// The caller may read it until those bytes are used for scratch or the loan ends.
+    const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
+    uint64_t lent_bytes() const { return lent_bytes_; }
+    uint8_t* lent_data() { return lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
     bool replan(int64_t mib, std::string& err);
@@ -503,6 +512,9 @@ private:
     bool restore(bool ranked_too);
     void restore_enqueue(bool ranked_too);
     bool bulk_place(int layer, int e);
+    bool place_with_reloc(int layer, int e, bool allow_base);
+    bool rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
+    bool resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
@@ -571,6 +583,7 @@ private:
     int device_ = -1;                       ///< CUDA device open() bound this tier's primary cache to (-1 before open)
     int n_layers_ = 0, n_expert_ = 0;
     int64_t per_layer_ = 0;                 ///< VRAM slots per layer in the base arena (their mean, with layer_weights)
+    int64_t base_layer_cap_ = 0;            ///< optional cap on weighted base slots so base_n(l) + ext_n_ <= n_expert_
     std::vector<int64_t> base_lo_;          ///< [layer] its first base arena slot; [n_layers] the arena's size
     /// The base arena's layout for `per_layer` slots a layer on average: the layers' shares (set_base), each layer's, all.
     void set_base(int64_t per_layer);
@@ -589,7 +602,7 @@ private:
     int64_t live_base() const;
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
-    void keep_hottest(const std::vector<int64_t>& keep);
+    void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
@@ -598,6 +611,8 @@ private:
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
+    std::vector<const uint8_t*> lent_copies_;   ///< [layer * n_expert + e] displaced copies in the mapped tail
+    uint64_t lent_bytes_ = 0;              ///< the arena's mapped tail on loan as scratch
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
@@ -611,6 +626,13 @@ private:
         int32_t slot = -1;
     };
     std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    struct D2dPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t src_slot = -1;
+        int32_t dst_slot = -1;
+    };
+    std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
     bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_
     bool ext_zero_pending_ = false;         ///< ext_ arena memset queued on copy_stream_ awaiting sync
     bool bulk_submit_failed_ = false;

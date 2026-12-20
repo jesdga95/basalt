@@ -9,8 +9,10 @@ namespace {
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
 // while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
 // `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
-constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
-                                                    3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
+constexpr double kShape[] = {0.0,  1.0,  1.35, 1.7,  2.05, 2.45, 2.85, 3.25, 3.6,  3.95, 4.3,
+                             4.65, 5.0,  5.35, 5.7,  6.05, 6.4,  6.75, 7.1,  7.45, 7.8,  8.15,
+                             8.5,  8.85, 9.2,  9.55, 9.9,  10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
+static_assert(sizeof(kShape) / sizeof(kShape[0]) == DraftPolicy::kMaxT + 1, "kShape must cover 0..kMaxT");
 constexpr double kResidentRow = 0.14;
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
@@ -269,6 +271,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     t = std::clamp(t, 1, kMaxT);
     observe_cost(t, round_ms);
     if (lookup) {
+        if (!match) return;   // a series has no suffix match to train
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);

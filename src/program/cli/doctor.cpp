@@ -84,6 +84,14 @@ Finding check_ram(unsigned long long total_mib, unsigned long long available_mib
     return {false, have};
 }
 
+Finding check_wsl(const std::string& os_name) {
+    if (os_name != "WSL2") return {};
+    return {false,
+            "WSL2 limits CUDA page-locked host memory far below guest RAM: lower --conversation-cache-mib / "
+            "--checkpoint-pool-mib or use --vision cpu if pinned allocations fail",
+            true, "wsl"};
+}
+
 std::string machine_json(const MachineReport& r) {
     std::string out = "{\"driver\":";
     if (!r.queried) out += "null";

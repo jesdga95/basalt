@@ -6,7 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
-from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -223,17 +223,21 @@ class ServiceCore:
             row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
         return row
 
+    def _think_close_tag(self) -> str:
+        return (self.dialect.reasoning_close or "").strip() or "</think>"
+
     def think_close_id(self) -> int:
-        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
-        ids = self.tok.encode("</think>", parse_special=True)
+        """The token id that closes a thinking block (`dialect.reasoning_close`, default `</think>`)."""
+        tag = self._think_close_tag()
+        ids = self.tok.encode(tag, parse_special=True)
         if not ids:
-            raise ValueError("thinking_temperature: </think> does not encode to any token")
+            raise ValueError(f"thinking_temperature: {tag} does not encode to any token")
         return int(ids[-1])
 
     def think_close_seq(self) -> list[int]:
-        """The closing tag spelled as ordinary tokens (`</think>` with parse_special off), for a
+        """The closing tag spelled as ordinary tokens (`parse_special` off), for a
         model that writes the tag with its own pieces rather than one added special token."""
-        return list(self.tok.encode("</think>", parse_special=False))
+        return list(self.tok.encode(self._think_close_tag(), parse_special=False))
 
     @property
     def tok(self):
@@ -254,7 +258,7 @@ class ServiceCore:
                 ids = self.tok.encode(tag, parse_special=True)
                 if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-                marks[ids[0]] = LITERAL_TAGS[tag]
+                marks[ids[0]] = self.dialect.control_mark(tag)
             self._marks = marks
         return self._marks
 

@@ -293,7 +293,7 @@ private:
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }
     bool ensure_stq_scratch(std::string& err);
-    bool launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
+    bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
                        float* out_override = nullptr);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes

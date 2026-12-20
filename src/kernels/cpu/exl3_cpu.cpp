@@ -185,12 +185,11 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
         exl3_detail::prep_avx2(x, suh_f16, n, a);
         return;
     }
-    alignas(64) float v[kExl3MaxN];
-    for (int i = 0; i < n; ++i) v[i] = x[i] * f16(suh_f16, i);
-    hadamard128(v, n);
+    alignas(64) float vb[kExl3Had];
     float sum = 0.0f;
     for (int b = 0; b < n / kExl3Had; ++b) {
-        const float* vb = v + b * kExl3Had;
+        for (int i = 0; i < kExl3Had; ++i) vb[i] = x[b * kExl3Had + i] * f16(suh_f16, b * kExl3Had + i);
+        hadamard128(vb, kExl3Had);
         float amax = 0.0f;
         for (int i = 0; i < kExl3Had; ++i) {
             const float m = std::fabs(vb[i]);
@@ -227,11 +226,10 @@ void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Ac
         exl3_detail::prep_stq_avx2(x, suh_f16, n, a);
         return;
     }
-    alignas(64) float v[kExl3MaxN];
-    for (int i = 0; i < n; ++i) v[i] = x[i] * f16(suh_f16, i);
-    hadamard128(v, n);
+    alignas(64) float vb[kExl3Had];
     for (int b = 0; b < n / kExl3Had; ++b) {
-        const float* vb = v + b * kExl3Had;
+        for (int i = 0; i < kExl3Had; ++i) vb[i] = x[b * kExl3Had + i] * f16(suh_f16, b * kExl3Had + i);
+        hadamard128(vb, kExl3Had);
         float amax = 0.0f;
         for (int i = 0; i < kExl3Had; ++i) {
             const float m = std::fabs(vb[i]);

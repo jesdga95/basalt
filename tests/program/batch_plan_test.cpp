@@ -26,7 +26,7 @@ struct TestClock {
 
 void prompt_windows() {
     using basalt::program::serve::prompt_window_queue;
-    struct Slot { bool active, stop; };
+    struct Slot { bool active, stop; bool swapped = false; };
     std::vector<Slot> slots = {{true, false}, {false, false}};
     std::deque<std::string> commands = {"BSTOP 0", "BSTOP 1"};
     check(prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
@@ -61,6 +61,19 @@ void prompt_windows() {
           "during a read a queued admission does not hold the running slot's window, and the stop behind it waits");
     slots[0].active = false;
     check(!prompt_read_queue(commands, slots) && commands.size() == 2, "during a read with no slot running: no window");
+    // A swapped-out slot cannot decode until KV room returns; only a pending BSTOP needs a round to cancel it.
+    slots = {{true, false, true}, {false, false, false}};
+    commands.clear();
+    check(!prompt_window_queue(commands, slots) && !prompt_read_queue(commands, slots),
+          "swapped-only active slot: no window ready");
+    commands = {"BSTOP 0"};
+    check(prompt_window_queue(commands, slots) && slots[0].stop && commands.empty(),
+          "a stop for a swapped slot wakes one round to cancel it");
+    check(prompt_read_queue(commands, slots), "a stopped swapped slot stays ready during a read");
+    slots = {{true, false, true}, {true, false, false}};
+    commands.clear();
+    check(prompt_window_queue(commands, slots) && prompt_read_queue(commands, slots),
+          "a runnable slot beside a swapped one still runs windows");
 
     using basalt::program::serve::prompt_decode_windows;
     using namespace std::chrono_literals;
@@ -178,7 +191,7 @@ void prompt_yield() {
     check(!admission_can_yield(0, 4, false, 0), "a run with prompt cache off does not yield a partial read it cannot resume");
 
     using basalt::program::serve::prompt_first_windows;
-    struct Slot { bool active; int produced; int max_new; bool stop = false; };
+    struct Slot { bool active; int produced; int max_new; bool stop = false; bool swapped = false; };
     std::vector<Slot> slots = {{false, 0, 20}, {true, 0, 64}, {true, 3, 64}};
     int windows = 0;
     const auto ready = [] { return true; };
@@ -500,6 +513,23 @@ int run_batch_plan_test() {
             any.observe_round(22, 3.0 * 22);
         }
         check(all_sound, "GroupPolicy: every window is in exactly one group within the cap");
+        // switching from a stale probe on class 0 to an uncalibrated class 1 clears stale probe state
+        basalt::program::serve::GroupPolicy stale_leak;
+        for (int i = 0; i < 168; ++i) {
+            const Groups g = stale_leak.groups({2, 2}, 64, 8);
+            stale_leak.observe_round(4, g.size() == 1 ? 4.0 : 2.0);
+        }
+        stale_leak.groups({4, 4}, 64, 8);
+        stale_leak.observe_round(8, 1.0);
+        check(stale_leak.describe().find("[1: 8.00 ") != std::string::npos,
+              "GroupPolicy: stale probe from another class does not corrupt uncalibrated class mean");
+        int single = 0;
+        for (int i = 0; i < 160; ++i) {
+            const Groups g = stale_leak.groups({4, 4}, 64, 8);
+            single += g.size() == 1;
+            stale_leak.observe_round(8, g.size() == 1 ? 1.0 : 8.0 / 7.0);
+        }
+        check(single > 120, "GroupPolicy: uncalibrated class keeps faster single group after stale probe switch");
     }
 
     {   // SpecPolicy: the slots draft while drafted rounds give more tokens a ms, and stop where one row a slot gives more
@@ -523,6 +553,17 @@ int run_batch_plan_test() {
         check(sim(drift, 0.45, 0.30, 8, 640) > 640 / 2, "SpecPolicy: the drafts come back once they pay again");
         basalt::program::serve::SpecPolicy settled;
         check(sim(settled, 0.28, 0.35, 8, 2560) < 2560 / 32 / 2, "SpecPolicy: retries of an arm clearly behind back off");
+        basalt::program::serve::SpecPolicy drop;
+        bool retried = false;
+        for (int i = 0; i < 640 && !retried; ++i) {
+            const bool d = drop.draft(4);
+            drop.observe(100, 100.0 / (d ? 0.28 : 0.35));
+            retried = i >= 16 && d;
+        }
+        drop.draft(4);
+        drop.observe(100, 100.0 / 0.28);
+        drop.draft(1);
+        check(retried && !drop.draft(4), "SpecPolicy: lone slot during a retry closes it cleanly");
     }
 
     {   // DraftCost: MoE unique-expert cost model prunes low-confidence drafts down to 1 row/slot without a floor
