@@ -246,6 +246,18 @@ class BenchFlags(unittest.TestCase):
         self.assertIn("--kld-t T", r.stdout)
         self.assertNotIn("--quality-t ", r.stdout)
 
+    def test_integer_options_reject_trailing_text_and_overflow(self):
+        self.command("-r", "2", "--quality", "ref.safetensors", "--quality-boot", "0")
+        for flag, value in (("-r", "2x"), ("-r", str(2**31)), ("--quality-top", "12x"),
+                            ("--quality-max-context", "16k"), ("--quality-boot", "abc"),
+                            ("--kld-t", "3x"), ("--kld", str(2**32 + 1))):
+            with self.subTest(flag=flag, value=value):
+                r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                                    "--print-command", "--kld-base", "base.kld", flag, value, "--", "test"],
+                                   capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(f"{flag} needs an integer", r.stderr)
+
     def test_quality_and_kld_flag_validation(self):
         # --quality requires a reference file path and defaults --max-context to 5120
         cmd = self.command("--quality", "ref.safetensors")
