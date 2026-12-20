@@ -2,6 +2,7 @@
 // Mini expert shapes (E=2304, F=1152), the MXFP4-weight product (W4A8) against the same reference over its E2M1 codes,
 // and --bench TOP/s (the MXFP4 product at Mistral 5 Nano's expert shapes too). Exit 77 without a GPU.
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "../../src/kernels/cpu/sectors/planes.hpp"
 #define GGML_COMMON_DECL_CPP
 #include "basalt/ggml/ggml_common.h"
 
@@ -255,6 +256,58 @@ int mxfp4_section(int C) {
     return worst < 2e-5 && worst_n < 2e-5 && same && relu2_ok ? 0 : 1;
 }
 
+// The resident down product must give the same bits as the ordinary W4 product
+// after the CPU restores the disk layout. Cover a short tile and a one-row tail.
+bool resident_down() {
+    namespace sectors = basalt::kernels::cpu::sectors;
+    constexpr int R = 768, C = 4096, n = 2, rows = 17 + 97;
+    static_assert(R * (C / 32) * sizeof(block_mxfp4) == sectors::kPlane);
+    std::mt19937 rng(351);
+    std::vector<uint8_t> w(n * sectors::kPlane);
+    for (auto& byte : w) byte = (uint8_t) rng();
+    for (size_t off = 0; off < w.size(); off += sectors::kParity) {
+        for (int i = 0; i < 4096; ++i) w[off + i] = (uint8_t) (118 + rng() % 5);
+        for (int i = 0; i < 4; ++i) w[off + i * 65] = 255;   // reserved scale
+    }
+    std::vector<float> x(rows * C);
+    for (auto& v : x) v = (float) (int(rng() % 4097) - 2048) / 2048.f;
+    const int32_t bounds[n + 1] = {0, 17, rows};
+    int32_t *db, *blocks;
+    uint8_t* dw;
+    void* act;
+    float *dx, *out;
+    ck(cudaMalloc(&db, sizeof(bounds)), "sector bounds");
+    ck(cudaMalloc(&blocks, sizeof(bounds)), "sector blocks");
+    ck(cudaMalloc(&dw, w.size()), "sector weights");
+    ck(cudaMalloc(&dx, x.size() * sizeof(float)), "sector inputs");
+    ck(cudaMalloc(&act, mx::act_bytes(rows, C)), "sector planes");
+    ck(cudaMalloc(&out, rows * R * sizeof(float)), "sector outputs");
+    ck(cudaMemcpy(db, bounds, sizeof(bounds), cudaMemcpyHostToDevice), "sector bounds");
+    ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "sector inputs");
+    mx::plan_blocks_w4(db, n, blocks, nullptr);
+    mx::quantize_tokens(dx, rows, C, C, act, nullptr);
+    mx::Product p{};
+    p.base = dw; p.stride = sectors::kPlane; p.w_rows = R; p.w_cols = C; p.n = n; p.act = act; p.act_rows = rows;
+    p.bounds = db; p.blk_off = blocks; p.blocks = mx::max_blocks_w4(rows, n); p.dst = out; p.ld_dst = R; p.w_mxfp4 = true;
+    const auto run = [&](bool resident) {
+        p.down_sectors = resident;
+        std::vector<float> y(rows * R);
+        ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "sector weights");
+        ck(cudaMemset(out, 0xff, y.size() * sizeof(float)), "clear sector result");
+        mx::run(p, nullptr);
+        ck(cudaMemcpy(y.data(), out, y.size() * sizeof(float), cudaMemcpyDeviceToHost), "sector result");
+        return y;
+    };
+    const auto got = run(true);
+    for (int j = 0; j < n; ++j) sectors::revert(w.data() + j * sectors::kPlane);
+    const auto ref = run(false);
+    for (void* q : {(void*) db, (void*) blocks, (void*) dw, (void*) dx, act, (void*) out}) cudaFree(q);
+    const bool ok = std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }) &&
+                    !std::memcmp(got.data(), ref.data(), got.size() * sizeof(float));
+    std::printf("moe_mxfp8 MXFP4 resident down: %s\n", ok ? "bitwise equal" : "FAILED");
+    return ok;
+}
+
 // The MXFP4 product at Mistral 5 Nano's shapes: 8,192 tokens x 10 experts over 512 experts, up [4096 x 768] and down
 // [768 x 4096].
 void mxfp4_bench() {
@@ -472,7 +525,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     // Five slices per row cycle the row starts through all four offsets inside a 16-byte segment.
-    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0) {
+    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0 || !resident_down()) {
         std::printf("FAIL MXFP4 weights!\n");
         return 1;
     }
