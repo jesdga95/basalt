@@ -55,8 +55,10 @@ def encoded(line):
     return ImageInfo(n, ms, False, (int(match[1]), int(match[2])) if match else None)
 
 
-def hit(vision, key, n):
-    return ImageInfo(n, 0.0, True, getattr(vision, "_fits", {}).get(key))
+def hit(media):
+    if (report := current.get()) is not None:
+        report.infos.append(ImageInfo(media.rows, 0.0, True, media.fit))
+    return media
 
 
 def note(info):
@@ -64,10 +66,15 @@ def note(info):
         report.infos.append(info)
 
 
-def record_batch(vision, keys, results, parsed):
+def record_batch(keys, named, results, parsed):
     if current.get() is not None:
-        for k in keys:
-            note(None if k not in results else parsed.get(k) or hit(vision, k, results[k][1]))
+        for i, key in enumerate(keys):
+            if i in named:
+                hit(named[i])
+            elif key in results and key not in parsed:
+                hit(results[key])
+            else:
+                note(parsed.get(key))
 
 
 def _image_size(data: bytes) -> tuple[int, int] | None:

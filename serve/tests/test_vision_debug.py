@@ -11,6 +11,7 @@ from PIL import Image
 from serve import service
 from serve.engine import vision_debug as debug
 from serve.engine.image_source import ImageRefused
+from serve.engine.media_file import Media, VideoRows
 from serve.tests.test_vision_cache import dynamic, sidecar
 
 
@@ -54,6 +55,22 @@ class VisionDebugTests(unittest.TestCase):
         self.assertIn("status=refused", lines[1])
         self.assertIn("cache=hit", lines[2])
 
+    def test_named_hits_keep_canvas_and_tokens_after_file_eviction(self):
+        for make in (sidecar, dynamic):
+            with self.subTest(encoder=make.__name__):
+                v = make()
+                self.addCleanup(v._close_workdir)
+                info = debug.ImageInfo(7, 5.0, False, (64, 48))
+                with mock.patch.object(debug, "encoded", return_value=info):
+                    file, _ = v.encode([b"a"])
+                file.read()
+                v._forget(file.media[0].key)
+                with contextlib.redirect_stdout(io.StringIO()) as out, debug.reporting(2):
+                    again, _ = v.encode([b"a", b"a"])
+                self.assertFalse(again.with_rows)
+                self.assertEqual(out.getvalue().splitlines(), [
+                    f"[server] image {i} size=? canvas=64x48 tokens=7 cache=hit ms=0.0" for i in (1, 2)])
+
     def test_sidecar_and_mixed_media(self):
         v = sidecar()
         self.addCleanup(v._close_workdir)
@@ -63,7 +80,7 @@ class VisionDebugTests(unittest.TestCase):
         svc._vision_down = lambda: False
         img = picture(64, 64)
         v.read_video = lambda *_: b"clip"
-        v._encode_video = lambda *_: (b"video", 1)
+        v._encode_video = lambda *_: Media("clip", "abcd", VideoRows(1, 1, [0.0]), b"video")
 
         def encode(src, out):
             if src.read_bytes() != img:
