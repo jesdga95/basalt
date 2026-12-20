@@ -40,6 +40,11 @@ bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json
         if (const basalt::core::Json* t = di->get("tensors"))
             for (const auto& kv : t->members)
                 if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
+    // Each stage binds these rows from hc_fp8. The drafter places its own matrices separately.
+    if (const auto* fp8 = meta.get("hc_fp8"))
+        if (const auto* tensors = fp8->get("tensors"))
+            for (const auto& kv : tensors->members)
+                if (!kv.first.starts_with("mtp.")) skip.insert(kv.first);
     skip.insert("output.weight");
     // a PLE key the dense index holds in BF16 stays in the arena
     if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack, skip, err)) return false;
