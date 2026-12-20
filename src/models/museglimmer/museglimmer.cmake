@@ -17,7 +17,7 @@ add_library(model_museglimmer STATIC src/models/museglimmer/adapter.cpp src/mode
   src/models/museglimmer/batch_draft.cpp)
 target_include_directories(model_museglimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 cublas_library core
+target_link_libraries(model_museglimmer PUBLIC model tokenizer engine_session museglimmer_kernels session_core kernels window_gemm prefill_fp4 prefill_mxfp8 cublas_library core
   ${_gpu_runtime_target})
 include(src/models/museglimmer/vision/vision.cmake)
 include(src/models/museglimmer/split.cmake)
@@ -34,6 +34,11 @@ if(BUILD_TESTING)
   target_link_libraries(museglimmer_stq_pack_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
   basalt_cpu_test(NAME museglimmer_stq_pack COMMAND museglimmer_stq_pack_test)
   set_tests_properties(museglimmer_stq_pack PROPERTIES SKIP_RETURN_CODE 77)
+  # an 8-bit (MXFP8) pack's tensor table: accepted whole, refused by the offending tensor's name (CPU, synthetic)
+  add_executable(museglimmer_mx8_pack_test tests/models/museglimmer/mx8_pack_test.cpp)
+  target_include_directories(museglimmer_mx8_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(museglimmer_mx8_pack_test PRIVATE model_museglimmer model_file ${_gpu_runtime_target})
+  basalt_cpu_test(NAME museglimmer_mx8_pack COMMAND museglimmer_mx8_pack_test)
   # a pack's greedy tokens and repeat bits (needs the pack in BASALT_MUSEGLIMMER_PACK and a device, else skipped)
   add_executable(museglimmer_forward_test tests/models/museglimmer/forward_test.cpp)
   target_include_directories(museglimmer_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})

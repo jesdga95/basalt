@@ -80,8 +80,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
         const int Rh = h0[S];
         {
             bk::PdlScope pdl(true, true);
-            const Mat& em = m_.embedding();
-            embed_rows(em.w, em.scale, em.rows, d.tok, R, E, g_.rms_eps, d.x, s, false);
+            embed_tokens(m_, d.tok, R, d.x, s, false);
             spec::dflash2::Scratch<float> sc;
             sc.x = d.x, sc.xn = d.xn, sc.dyn = d.dyn, sc.bq = d.bq, sc.bk = d.bk, sc.bv = d.bv, sc.bqo = d.bqo;
             sc.battn = d.battn, sc.tmp = d.tmp, sc.bpos = d.bpos;
@@ -96,11 +95,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             }
             wg::norm_pack(rows, w.norm, dg.eps, E, Rh, d.act, nullptr, s);
             const Mat& hm = m_.head();
-            wg::Call c;
-            c.fmt = wg::Format::Nvfp4;
-            c.K = E;
-            c.m[0] = {hm.w, hm.rows, hm.scale, sh.hraw, hm.rows};
-            wg::gemm(c, d.act, Rh, sh.ws, s);
+            product(sh, hm, sh.hraw, hm.rows, Rh, d.act, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the

@@ -85,11 +85,11 @@ int main(int argc, char** argv) {
               "packs without a drafter match regardless of the drafter flag");
     }
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
-    bool is_stq = false;
+    bool own = false;   // an STQ or 8-bit pack: its own rounding, not the frozen tokens' NVFP4
     {
         mg::Pack pk;
         std::string perr;
-        if (mg::open_pack(pack, pk, perr)) is_stq = pk.has_stq;
+        if (mg::open_pack(pack, pk, perr)) own = pk.has_stq || pk.geo.mx8;
     }
     model::LoadRequest req;
     req.paths = {pack};
@@ -130,8 +130,8 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 3; ++i) {
         int32_t n2 = -1;
         window(&tok, 1, 5 + i, n2, nullptr);
-        if (!is_stq) check(n2 == want[i], "token " + std::to_string(i + 2) + " is " + std::to_string(want[i]));
-        else check(n2 >= 0 && n2 < nv, "STQ token " + std::to_string(i + 2) + " is valid (" + std::to_string(n2) + ")");
+        if (!own) check(n2 == want[i], "token " + std::to_string(i + 2) + " is " + std::to_string(want[i]));
+        else check(n2 >= 0 && n2 < nv, "STQ or 8-bit token " + std::to_string(i + 2) + " is valid (" + std::to_string(n2) + ")");
         tok = n2;
     }
     int32_t n3 = -1;

@@ -3,6 +3,7 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
 namespace basalt::models::museglimmer {
@@ -104,7 +105,15 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
     }
 }
 
+// y [rows][m.rows] = m times the bf16 rows of `act` (window_gemm.hpp's). An 8-bit pack's matrix (its rows `ld_y` apart
+// are m.rows apart): the rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+    if (g_.mx8) {
+        bk::to_f32(static_cast<const uint16_t*>(act), x.mx_in, (int64_t) rows * m.K, st);
+        bk::native_quantize_q8_1(x.mx_in, x.mx_q, (int) m.K, rows, st);
+        bk::native_mxfp8_mmvq(m.w, x.mx_q, y, (int) m.K, (int) m.rows, rows, st);
+        return;
+    }
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = m.K;
@@ -113,16 +122,27 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     wg::gemm(c, act, rows, x.ws, st);
 }
 
+// An 8-bit pack's MLP over the bf16 rows in x.act into x.mlp: gate and up (the two halves of ffn_gate_up) in one launch on
+// one Q8_1 input, their SwiGLU rounded to Q8_1, then down.
+void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st) {
+    const int E = g_.n_embd, F = g_.n_ff;
+    float *gate = x.mx_gu, *up = x.mx_gu + (size_t) x.R * F;
+    bk::to_f32(static_cast<const uint16_t*>(x.act), x.mx_in, (int64_t) rows * E, st);
+    bk::native_quantize_q8_1(x.mx_in, x.mx_q, E, rows, st);
+    bk::native_mxfp8_mmvq_pair(w.gate_up.w, w.gate_up.w + mx8_bytes(F, E), x.mx_q, gate, up, E, F, rows, st);
+    bk::native_swiglu_quantize_q8_1(gate, up, x.mx_q, F, rows, st);
+    bk::native_mxfp8_mmvq(w.down.w, x.mx_q, x.mlp, F, E, rows, st);
+}
+
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
-// weights against bf16 activations (A16).
+// weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
-    const Mat& em = m_.embedding();
-    embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
+    embed_tokens(m_, tok, rows, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
@@ -176,7 +196,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
-        if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+        if (g_.mx8) {
+            mx8_mlp(x, w, rows, st);
+        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
             stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
                           x.stq, st);
         } else if (w.stq_gate.blob && w.stq_up.blob) {

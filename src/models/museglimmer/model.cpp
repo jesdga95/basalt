@@ -110,25 +110,20 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets) {
     namespace wg = basalt::kernels::wgemm;
     partial = tickets = 0;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
-    wg::Call c[4];
+    wg::Call c[5];
     for (wg::Call& x : c) x.fmt = wg::Format::Nvfp4;
     c[0].K = E, c[0].m[0].rows = 2 * qd + 2 * kd;                               // the stacked attention projections
     c[1].K = qd, c[1].m[0].rows = E;                                            // the output projection
     c[2].K = E, c[2].m[0].rows = c[2].m[1].rows = g.n_ff, c[2].n = 2, c[2].epi = wg::Epilogue::SwiGLU;   // gate and up
     c[3].K = g.n_ff, c[3].m[0].rows = E;                                        // down
-    for (const wg::Call& x : c) {
-        size_t p = 0, t = 0;
-        wg::workspace_need(x, p, t);
-        partial = std::max(partial, p);
-        tickets = std::max(tickets, t);
-    }
-    wg::Call h;   // the head
-    h.fmt = wg::Format::Nvfp4;
-    h.K = E, h.m[0].rows = g.vocab_rows();
+    c[4].K = E, c[4].m[0].rows = g.vocab_rows();                                // the head
     size_t p = 0, t = 0;
-    wg::workspace_need(h, p, t);
-    partial = std::max(partial, p);
-    tickets = std::max(tickets, t);
+    if (!g.mx8)   // an 8-bit pack's text products are not window_gemm's
+        for (const wg::Call& x : c) {
+            wg::workspace_need(x, p, t);
+            partial = std::max(partial, p);
+            tickets = std::max(tickets, t);
+        }
     const DraftGeometry& d = g.draft;
     if (d.layers == 0) return;
     // the drafter's products (drafter.cpp): a tap's block of fc, q k v, o, gate and up, down, k v of the context, the
@@ -247,6 +242,34 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     return m.scale != nullptr;
 }
 
+// An 8-bit pack's matrix: its MXFP8 blocks as stored, one read; no tensor scale.
+bool MuseGlimmerModel::mx8_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mat& m, std::string& err) {
+    const TensorRef* t = pack_.find(name + ".weight");
+    if (!t || t->type != kTypeMxfp8 || t->bytes != mx8_bytes(rows, K) || t->shape.size() != 2 || (int64_t) t->shape[0] != K ||
+        (int64_t) t->shape[1] != rows) {
+        err = name + ".weight" + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+        return false;
+    }
+    void* p = device_buf(t->bytes);
+    if (!p) {
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    it.dev = p;
+    it.device = load_dev_;
+    reads.add(it);
+    m.w = static_cast<uint8_t*>(p);
+    m.scale = nullptr;
+    m.rows = rows;
+    m.K = K;
+    weight_bytes_ += t->bytes;
+    return true;
+}
+
 bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
                                 Mat& nv, StqMat& stq, std::string& err) {
     const TensorRef* t = pack_.find(name + ".weight");
@@ -319,7 +342,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    if (g.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
+              : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
+        return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -350,7 +375,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         load_dev_ = device_of(card_of(l));
         w.rope = w.sh.window > 0 ? rope_swa_[(size_t) card_of(l)] : rope_full_;
         const uint64_t before = weight_bytes_;
-        if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
+        if (g.mx8) {
+            if (!mx8_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, err) ||
+                !mx8_mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
+                !mx8_mat(b + "ffn_gate_up", 2 * (int64_t) g.n_ff, E, reads, file, w.gate_up, err) ||
+                !mx8_mat(b + "ffn_down", E, g.n_ff, reads, file, w.down, err))
+                return fail(err);
+        } else if (!proj_mat(b + "attn_qgkv", 2 * qd + 2 * kd, E, reads, file, w.qgkv, w.stq_qgkv, err) ||
             !proj_mat(b + "attn_output", E, qd, reads, file, w.o, w.stq_o, err) ||
             !proj_mat(b + "ffn_gate", g.n_ff, E, reads, file, w.gate, w.stq_gate, err) ||
             !proj_mat(b + "ffn_up", g.n_ff, E, reads, file, w.up, w.stq_up, err) ||
@@ -368,6 +399,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!w.attn_norm || !(w.post_attn = norm(b + "post_attention_norm.weight", true, err)) ||
             !(w.ffn_norm = norm(b + "ffn_norm.weight", true, err)) || !(w.post_ffw = norm(b + "post_ffw_norm.weight", true, err)))
             return fail(err);
+        if (g.mx8) continue;   // no static activation scales: the prompt path rounds an 8-bit pack's rows per block
         const bool need_gu_scale = !w.stq_gate.blob || !w.stq_up.blob;
         const bool need_down_scale = !w.stq_down.blob;
         if (need_gu_scale || pack_.find(b + "ffn_gate.input_scale")) {
@@ -449,8 +481,8 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
     basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
-                      (double) weight_bytes_ / (double) kGiB, pack_.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4 as the release stores them",
-                      (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
+                      (double) weight_bytes_ / (double) kGiB,
+                      pack_.has_stq ? "STQ_PAIR1 + NVFP4" : g.mx8 ? "MXFP8" : "NVFP4 as the release stores them", (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
 
