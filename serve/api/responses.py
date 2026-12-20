@@ -35,7 +35,7 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
+from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system, stable_tool_order
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 COMPACTION_ITEMS = ("compaction", "context_compaction")
@@ -216,8 +216,8 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict) -> list[dict]:
-    """`instructions` + `input` -> the chat template's messages."""
+def input_messages(req: dict, late_system: bool = False) -> list[dict]:
+    """`instructions` + `input` -> the chat template's messages. `late_system`: as in frontend.openai_to_messages."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -344,7 +344,7 @@ def input_messages(req: dict) -> list[dict]:
         raise ResponsesError(f"no conversation remains after skipping unreadable {omitted}; "
                              "resend readable history or send a new message", "input", "unsupported_parameter")
     _order_tool_results(messages)
-    # leading system/developer messages merge into one system message; later ones become user messages
+    # leading system/developer messages merge into one system message; later ones stay in their place
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
         lead += 1
@@ -354,7 +354,7 @@ def input_messages(req: dict) -> list[dict]:
         lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
-    return _late_system_to_user(messages)
+    return place_late_system(messages, late_system)
 
 
 def _order_tool_results(messages):

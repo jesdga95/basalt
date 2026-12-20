@@ -160,6 +160,32 @@ void put_room_names_the_check(const std::string& dir, uint64_t id) {
     CHECK(st.stats().refused_budget + st.stats().refused_volume + st.stats().refused_queue == refused);
     st.flush();
     remove_dir(dir);
+    // An open KV read pins x so it cannot be evicted: put_room() reports Budget (matching fits()) without counting
+    // a refusal, and reports Ok once the read finishes and releases the pin.
+    {
+        std::vector<int32_t> next = xi;
+        for (int i = 0; i < 5000; ++i) next.push_back(5 + i);
+        const SavedConversation later = image(next, {1000, xi.size()});
+        const uint64_t later_bytes = SavedConversation(later).bytes();
+        const std::vector<int32_t> p = prompt_at(xi, xi.size());
+        Store pinned;
+        CHECK(pinned.open(dir, id, later_bytes + (1ull << 20), err));
+        CHECK(pinned.put(SavedConversation(x), 1ull << 30));
+        pinned.flush();
+        const auto m = pinned.best(p.data(), p.size(), {}, true);
+        SavedConversation part;
+        std::unique_ptr<ConversationKvRead> kv;
+        CHECK(m.tokens == (int64_t) xi.size() && pinned.load(m, part, err, &kv) && kv);
+        const uint64_t before_refused = pinned.stats().refused_budget + pinned.stats().refused_volume +
+                                        pinned.stats().refused_queue;
+        CHECK(pinned.put_room(later_bytes, 1ull << 30) == ConversationStore::PutRoom::Budget);
+        CHECK(pinned.stats().refused_budget + pinned.stats().refused_volume + pinned.stats().refused_queue ==
+              before_refused);
+        CHECK(!pinned.fits(later_bytes, 1ull << 30));
+        kv.reset();
+        CHECK(pinned.put_room(later_bytes, 1ull << 30) == ConversationStore::PutRoom::Ok);
+        remove_dir(dir);
+    }
 }
 
 // A read with the K/V left in its files, or in the queued image: the same bytes through the sink as a whole read, at

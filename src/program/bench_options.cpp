@@ -4,6 +4,8 @@
 
 #include "bench_help.inc"   // the option lines of the usage text, from data/flags.toml
 
+#include <charconv>
+
 namespace bench_detail {
 
 void usage(const std::string& engine) {
@@ -78,6 +80,14 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             if (i + 1 >= argc) { err = std::string(what) + " needs a value"; return ""; }
             return argv[++i];
         };
+        auto next_int = [&] {
+            const auto v = next(a.c_str());
+            int n = 0;
+            const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), n);
+            if (err.empty() && (ec != std::errc{} || ptr != v.data() + v.size()))
+                err = a + " needs an integer within range";
+            return n;
+        };
         if (a == "--") {
             for (++i; i < argc; ++i) o.passthrough.push_back(argv[i]);
         } else if (a == "--help" || a == "-h") {
@@ -106,14 +116,17 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--logs") o.logs = next("--logs");
         else if (a == "--kld-base") { o.kld_base = next("--kld-base"); o.quality_mod_set = true; }
         else if (a == "--no-windows") o.no_windows = true;
-        else if (a == "-r") o.reps = std::atoi(next("-r").c_str());
+        else if (a == "-r") o.reps = next_int();
         else if (a == "--seed") {
             const std::string v = next("--seed");
-            if (!all_digits(v.c_str()) || std::strtoull(v.c_str(), nullptr, 10) == 0) { err = "--seed needs an integer >= 1"; return false; }
-            o.seed = std::strtoull(v.c_str(), nullptr, 10);
-        } else if (a == "--kld-t") { o.kld_t = std::atoi(next("--kld-t").c_str()); o.quality_mod_set = true; }
+            const auto res = std::from_chars(v.data(), v.data() + v.size(), o.seed);
+            if (res.ec != std::errc{} || res.ptr != v.data() + v.size() || o.seed == 0) {
+                err = "--seed needs a positive unsigned 64-bit integer";
+                return false;
+            }
+        } else if (a == "--kld-t") { o.kld_t = next_int(); o.quality_mod_set = true; }
         else if (a == "--smoke") { o.smoke = true; o.quality_mod_set = true; }
-        else if (a == "--quality-top") { o.quality_top = std::atoi(next("--quality-top").c_str()); o.quality_mod_set = true; }
+        else if (a == "--quality-top") { o.quality_top = next_int(); o.quality_mod_set = true; }
         else if (a == "--quality-role") {
             const std::string r = next("--quality-role");
             if (err.empty() && !basalt::program::quality::parse_role_filter(r, o.quality_role)) {
@@ -122,16 +135,18 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             }
             o.quality_mod_set = true;
         } else if (a == "--quality-max-context") {
-            o.quality_max_context = std::atoi(next("--quality-max-context").c_str());
+            o.quality_max_context = next_int();
             o.quality_max_context_set = true;
             o.quality_mod_set = true;
         } else if (a == "--quality-boot") {
-            o.quality_boot = std::atoi(next("--quality-boot").c_str());
+            o.quality_boot = next_int();
             o.quality_mod_set = true;
         }
         else if (a == "-p") {
             o.sel_prefill = true;
-            for (const auto& d : split(next("-p"), ',')) {
+            const auto depths = split(next("-p"), ',');
+            if (err.empty() && depths.empty()) err = "-p needs at least one depth";
+            for (const auto& d : depths) {
                 long long t = 0;
                 if (!parse_depth(d, t)) { err = "-p: bad depth " + d; return false; }
                 o.depths.push_back(t);
@@ -139,12 +154,13 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         } else if (a == "-t") {
             o.sel_decode = true;
             o.decode = split(next("-t"), ',');
+            if (err.empty() && o.decode.empty()) err = "-t needs at least one fixture";
         } else if (a == "--quality") {
             o.quality = true;
             o.quality_ref = next("--quality");
         } else if (a == "--kld") {
             o.kld = true;
-            if (i + 1 < argc && all_digits(argv[i + 1])) o.kld_chunks = std::atoi(argv[++i]);
+            if (i + 1 < argc && all_digits(argv[i + 1])) o.kld_chunks = next_int();
         } else if (a == "--set") {
             const std::vector<std::string> w = split(next("--set"), ' ');
             if (w.size() % 2 != 0) { err = "--set takes FLAG VALUE pairs"; return false; }

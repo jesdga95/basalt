@@ -123,12 +123,16 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 
 ## Queue limits
 
-Requests that wait for their model's turn (a swap, or a model that must finish first) queue without a limit by default.
+Requests that wait for their model's turn queue without a limit by default: for a swap, for a model that must finish first,
+or for a free slot of a model that already runs its `max-running` requests (one, by default). With either limit set, all three
+waits are in one queue, first come first served:
 
 - `max-queue` (server section or command line) is the most requests waiting. One more is answered at once with a `429` and
   `Retry-After`.
 - `queue-timeout` is the most seconds a request waits. Then it leaves the queue and is answered with a `503` and `Retry-After`. A
   streamed request that already got keep-alive comments ends with an error event instead.
+- A request that waits for a swap and then for a slot waits once: it holds one place in the queue, and its seconds count from
+  its arrival. A request that has started is never ended by either limit.
 - The error is OpenAI's shape (`"code": "rate_limit_exceeded"` or `"queue_timeout"`), and Anthropic's on `/v1/messages`
   (`rate_limit_error` or `overloaded_error`). The console prints `[server] queue    full: ...` or `[server] queue    timeout: ...`.
 - `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the
