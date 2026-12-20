@@ -231,15 +231,12 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (lane == 0) sh.wmax[warp] = m;
     if (e == 0) sh.n = 0;
     __syncthreads();
-    if (warp == 0) {
-        if (nw < k) {
-            if (lane == 0) sh.thr = -INFINITY;
-        } else if (lane < nw) {
-            const float v = sh.wmax[lane];
-            int r = 0;
-            for (int j = 0; j < nw; ++j) r += (sh.wmax[j] > v) | ((sh.wmax[j] == v) & (j < lane));
-            if (r == k - 1) sh.thr = v;
-        }
+    // Every lane still has its warp maximum. Rank it against all other warps in one vote.
+    static_assert(kMaxExpert / 32 <= 32);
+    if (nw >= k) {
+        const float v = lane < nw ? sh.wmax[lane] : -INFINITY;
+        const unsigned ahead = __ballot_sync(0xffffffffu, v > m || (v == m && lane < warp));
+        if (lane == 0 && __popc(ahead) == k - 1) sh.thr = m;
     }
     __syncthreads();
     const bool cand = nw < k || b >= sh.thr;
@@ -262,27 +259,29 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
         }
     }
     __syncthreads();
-    if (e == 0 && gate == 2) {   // softmax over the chosen logits, the largest first
+    // A lane per selected rank. Every lane folds the same scores in rank order.
+    if (e >= k) return;
+    if (gate == 2) {   // softmax over the chosen logits, the largest first
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += expf(sh.sel[r] - sh.sel[0]);
-        for (int r = 0; r < k; ++r) weights[r] = expf(sh.sel[r] - sh.sel[0]) / sum * scale;
-    } else if (e == 0) {
+        weights[e] = expf(sh.sel[e] - sh.sel[0]) / sum * scale;
+    } else {
         float sum = 0.f;
         for (int r = 0; r < k; ++r) sum += sh.sel[r];
         if (isfinite(sum)) {
             const float denom = sum + 1e-20f;
-            for (int r = 0; r < k; ++r) weights[r] = sh.sel[r] / denom * scale;
+            weights[e] = sh.sel[e] / denom * scale;
         } else {
             int n_inf = 0;
             for (int r = 0; r < k; ++r) n_inf += isinf(sh.sel[r]);
             if (n_inf > 0) {
                 const float w_inf = scale / (float) n_inf;
-                for (int r = 0; r < k; ++r) weights[r] = isinf(sh.sel[r]) ? w_inf : 0.f;
+                weights[e] = isinf(sh.sel[e]) ? w_inf : 0.f;
             } else {
                 double dsum = 0.0;
                 for (int r = 0; r < k; ++r) dsum += (double) sh.sel[r];
                 const double denom = dsum + 1e-20;
-                for (int r = 0; r < k; ++r) weights[r] = (float) ((double) sh.sel[r] / denom) * scale;
+                weights[e] = (float) ((double) sh.sel[e] / denom) * scale;
             }
         }
     }
