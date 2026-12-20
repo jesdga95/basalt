@@ -227,6 +227,7 @@ struct Reader {
     ff::AVStream* st = nullptr;
     int index = -1;
     bool eof = false;
+    int64_t first_pts = ff::kNoPts, last_pts = ff::kNoPts;   // over the video packets read so far
 
     explicit Reader(const Ffmpeg& f) : F(f) {}
     Reader(const Reader&) = delete;
@@ -295,6 +296,13 @@ struct Reader {
         return true;
     }
 
+    /// The seconds between the first and the last video packet read so far; 0 when they carry no times.
+    double span(ff::AVRational tb) const {
+        // Packet times may straddle zero. Their positive difference can exceed INT64_MAX.
+        if (last_pts <= first_pts) return 0.0;
+        return (double) ((uint64_t) last_pts - (uint64_t) first_pts) * ff::q2d(tb);
+    }
+
     /// The next decoded frame in `frm` (1), the end of the stream (0) or an error (-1, `err`).
     int next(std::string& err) {
         F.av_frame_unref(frm);
@@ -310,7 +318,14 @@ struct Reader {
                 F.avcodec_send_packet(ctx, nullptr);
                 continue;
             }
-            if (ff::field<int>(pkt, ff::kPacketStreamIndex) == index) F.avcodec_send_packet(ctx, pkt);   // a damaged packet is skipped
+            if (ff::field<int>(pkt, ff::kPacketStreamIndex) == index) {
+                const int64_t pts = ff::field<int64_t>(pkt, ff::kPacketPts);
+                if (pts != ff::kNoPts) {
+                    first_pts = first_pts == ff::kNoPts ? pts : std::min(first_pts, pts);
+                    last_pts = last_pts == ff::kNoPts ? pts : std::max(last_pts, pts);
+                }
+                F.avcodec_send_packet(ctx, pkt);   // a damaged packet is skipped
+            }
             F.av_packet_unref(pkt);
         }
     }
@@ -543,16 +558,23 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const int64_t sdur = ff::field<int64_t>(rd.st, a.st_duration), fdur = ff::field<int64_t>(rd.fmt, a.fmt_duration);
     const double avg = ff::q2d(ff::field<ff::AVRational>(rd.st, a.st_avg_frame_rate));
     const double rfr = ff::q2d(ff::field<ff::AVRational>(rd.st, a.st_r_frame_rate));
-    const double fps = avg > 0 ? avg : rfr > 0 ? rfr : 24.0;
-    const double seconds = sdur > 0 && sdur != ff::kNoPts ? (double) sdur * ff::q2d(tb)
-                         : fdur > 0 && fdur != ff::kNoPts ? (double) fdur / ff::kTimeBase
-                         : nb_frames > 0 ? (double) nb_frames / fps : 0.0;
-    if (seconds > o.max_seconds) {
-        err = "the video is " + std::to_string((int64_t) std::ceil(seconds)) + " s long; the limit is " +
-              std::to_string((int64_t) o.max_seconds) + " s";
-        return false;
-    }
-    int64_t total = nb_frames > 0 ? nb_frames : seconds > 0 ? (int64_t) std::llround(seconds * fps) : 0;
+    const double length = sdur > 0 && sdur != ff::kNoPts ? (double) sdur * ff::q2d(tb)
+                        : fdur > 0 && fdur != ff::kNoPts ? (double) fdur / ff::kTimeBase : 0.0;
+    // A browser's recording names no frame rate: FFmpeg then gives none, or the time base's one frame a tick. Neither
+    // says how many frames there are, so they are counted and the rate is measured.
+    const bool rated = avg > 0 && (nb_frames > 0 || avg * ff::q2d(tb) < 1.0);
+    double fps = rated ? avg : nb_frames > 0 && length > 0 ? (double) nb_frames / length : rfr > 0 ? rfr : 24.0;
+    const double seconds = length > 0 ? length : nb_frames > 0 ? (double) nb_frames / fps : 0.0;
+    const auto too_long = [&](double s) {
+        if (s <= o.max_seconds) return false;
+        std::ostringstream msg;
+        msg << "the video is " << std::fixed << std::setprecision(0) << std::ceil(s)
+            << " s long; the limit is " << (int64_t) o.max_seconds << " s";
+        err = msg.str();
+        return true;
+    };
+    if (too_long(seconds)) return false;
+    int64_t total = nb_frames > 0 ? nb_frames : seconds > 0 && rated ? (int64_t) std::llround(seconds * fps) : 0;
     if (total <= 0) {   // neither the container nor the length gives a count: decode once to count
         Reader count(*F);
         if (!count.open(path, err)) return false;
@@ -561,8 +583,13 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             const int cw = ff::field<int>(count.frm, ff::kFrameWidth), ch = ff::field<int>(count.frm, ff::kFrameHeight);
             if (frame_over_limit(cw, ch)) return false;
             if (++total > o.max_source_frames) break;
+            if (!rated && seconds <= 0 && too_long(count.span(tb))) return false;
         }
         if (r < 0) return false;
+        if (!rated && total > 1) {
+            const double span = count.span(tb);
+            fps = span > 0 ? (double) (total - 1) / span : seconds > 0 ? (double) total / seconds : fps;
+        }
     }
     if (total <= 0) { err = "the video has no frames"; return false; }
     if (total > o.max_source_frames) {

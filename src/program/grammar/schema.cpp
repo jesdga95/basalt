@@ -548,7 +548,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             const JsonValue* schema = params && params->is(Type::Object) ? params : &any;
             std::string args;
             try {
-                SchemaDocument d = build_schema_document(*schema);
+                SchemaDocument d = build_schema_document(*schema, nullptr, true);
                 if (form.sorted_args && d.root->kind == SchemaNode::Object) {
                     std::stable_sort(d.root->properties.begin(), d.root->properties.end(),
                                      [](const SchemaProperty& a, const SchemaProperty& b) { return a.name < b.name; });
@@ -948,9 +948,17 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             if (tc->is(Type::String) && tc->s == "none") return out;
             if (tc->is(Type::String) && tc->s == "required") out.must_call = true;
             if (tc->is(Type::Object)) {
+                const JsonValue* ty = tc->get("type");
+                if (ty && ty->is(Type::String)) {
+                    if (ty->s == "none") return out;
+                    if (ty->s == "any" || ty->s == "required") out.must_call = true;
+                }
                 const JsonValue* fn = tc->get("function");
                 const JsonValue* nm = fn && fn->is(Type::Object) ? fn->get("name") : tc->get("name");
-                if (nm && nm->is(Type::String)) only = nm->s;
+                if (nm && nm->is(Type::String) && !nm->s.empty()) {
+                    only = nm->s;
+                    out.must_call = true;
+                }
             }
         }
         JsonValue list = *tools;

@@ -16,6 +16,9 @@ check that both pages still render.
 - On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
   `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
   A snapshot alone returns HTTP 400.
+- A `system` or `developer` message after the first keeps its role and its place on Muse Glimmer and Mistral 5 Nano,
+  whose prompt formats take a system turn anywhere. On the other models it is sent as a user message in its place, and so
+  is one that holds a picture.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
