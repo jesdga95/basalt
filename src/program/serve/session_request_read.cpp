@@ -115,6 +115,14 @@ Flow SessionRequest::prepare_image() {
 // pictures as rows, then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     if (at == read_from) rt_.prefault_during_prefill(n, rt_.active_slot());
+    // The checkpoint this part ends with. A turn checkpoint the model may save behind its read end is read past to the
+    // last prompt token: the cut would leave a short part of its own (with the model's own chunking, same rows, same bits).
+    int64_t ck_to = part_checkpoint(to) ? to : -1;
+    if (rt_.session().prompt_fold_window() <= 1 && !rt_.session().prefill_yieldable() &&
+        lag_turn_checkpoint(to, turn_at, n - 1, rt_.session().checkpoint_lag_rows())) {
+        ck_to = turn_at;
+        to = n - 1;
+    }
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
     const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
@@ -367,12 +375,11 @@ Flow SessionRequest::read_to(int64_t to) {
         if (image && at < to && can_yield && n - 1 - at > kWindowReadMax && yield_requested()) return park_prompt(0);
     }
     mark_first_phase(FirstTokenTiming::Other);
-    if (part_checkpoint(to) &&
-        !rt_.checkpoint_at(to, to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
+    if (ck_to >= 0 && !rt_.checkpoint_at(ck_to, ck_to == root_at ? ConvCheckpoint::kRoot : ConvCheckpoint::kTurnEnd, ids)) {
         std::printf("ERR saving a conversation checkpoint failed: %s\n", runtime_.err.c_str());
         return Flow::error;
     }
-    if (part_checkpoint(to) && to == turn_at && to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, to);
+    if (ck_to >= 0 && ck_to == turn_at && ck_to != root_at && turn_anchor) mark_turn_anchor(runtime_.checks, ck_to);
     mark_first_phase(FirstTokenTiming::Checkpoint);
     if (after_image && can_yield && n - 1 - at > kWindowReadMax && !runtime_.halted() && yield_requested()) return park_prompt(0);
     return Flow::proceed;

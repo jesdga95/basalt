@@ -6,6 +6,7 @@
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
 
 #include <cuda_runtime.h>
@@ -118,11 +119,29 @@ int main(int argc, char** argv) {
             std::exit(1);
         }
     };
+    const auto save_state = [&](int64_t pos) {
+        core::RunningState rs;
+        if (const model::Result e = s.running_state(pos, true, rs); !e.ok()) {
+            std::fprintf(stderr, "running_state: %s\n", e.message.c_str());
+            std::exit(1);
+        }
+        std::vector<uint8_t> bytes(rs.bytes());
+        std::memcpy(bytes.data(), rs.head.data(), rs.head.size());
+        std::string e;
+        if (!core::running_copy_out(rs, bytes.data(), e)) {
+            std::fprintf(stderr, "copy out: %s\n", e.c_str());
+            std::exit(1);
+        }
+        return bytes;
+    };
     std::vector<float> whole, cut;
     read(0, 39);
     window(text.data() + 39, 1, 39, n3, &whole);
     read(0, 38);
+    const std::vector<uint8_t> at_cut = save_state(38);
     read(38, 1);
+    check(save_state(38) == at_cut,
+          "a checkpoint saved one row behind the read end has the bytes of the one at the cut");
     window(text.data() + 39, 1, 39, n3, &cut);
     check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
           "a prompt cut one row before its end: the same logits bits as in one call");
