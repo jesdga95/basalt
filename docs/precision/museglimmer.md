@@ -127,6 +127,13 @@ Per-domain mean KLD / top-1 across the six domains:
 
 In paired bootstrap (`B = 2000`), `3.50bpw-Attn4.00` improves on the published `NVFP4` pack across all six domains
 (`ΔKLD = -0.0138 +- 0.0004`, `-28.2%`, `Δtop-1 = +1.17 +- 0.05 pp`) in `2.66 GiB` less text weight VRAM, while
-`3.00bpw-Attn3.50` beats `NVFP4` on `long`, `reason`, and overall PPL ratio (`1.0689` vs. `1.0707`) at `4.12 GiB` less
-text VRAM. Switching KV cache from `--kv fp16` to `--kv int8` changes KLD by `+0.0002 +- 0.0000` (`Δtop-1 = -0.02 +-
-0.01 pp`) across all 417 conversations.
+`3.00bpw-Attn3.50` improves on `NVFP4` on `long`, `reason`, and overall PPL ratio (`1.0689` vs. `1.0707`) at `4.13 GiB`
+less text VRAM. Switching KV cache from `--kv fp16` to `--kv int8` changes KLD by `+0.0002 +- 0.0000` (`Δtop-1 = -0.02 +-
+0.01 pp`) across all 417 conversations (which is why `--kv fp16` is used above to isolate weight error, while `--kv int8`
+is recommended for serving).
+
+Reproduce any row against `ref_glimmer15_bf16_assistant.safetensors` with:
+
+```sh
+basalt-bench --model Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --kv fp16 --spec 0 --quality --quality-ref ref_glimmer15_bf16_assistant.safetensors --quality-max-context 36864 --quality-boot 2000
+```

@@ -179,7 +179,13 @@ Community [1214 STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/De
 | `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` | 2.250 | ~154 GiB | 2.9730 | 0.0912 | 0.0164 | 1.02 | 90.55% |
 | `DeepSeek-V4.1-Flash-1214-STQ-1.750bpw.basalt` | 1.750 | 122.1 GiB | 3.1752 | 0.1875 | 0.0398 | 1.97 | 85.92% |
 
-Across an additional 10-domain on-policy evaluation against native `1214` (coding, tool-calling, long-context, reasoning, multilingual and chat), the four tiers score `97.44%` (`0.0117` KLD), `96.71%` (`0.0185`), `95.35%` (`0.0356`) and `93.06%` (`0.0765`) top-1 respectively, with `0` severe loops across 16k-token generation checks (loop guard off, including greedy `T=0`) and verified live `--vision dynamic` and parallel tool-calling.
+Across an additional 10-domain on-policy evaluation against native `1214` (coding, tool-calling, long-context, reasoning, multilingual and chat; full domain breakdown on the [Hugging Face model card](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt)), the four tiers score `97.44%` (`0.0117` KLD), `96.71%` (`0.0185`), `95.35%` (`0.0356`) and `93.06%` (`0.0765`) top-1 respectively, with `0` severe loops across 16k-token generation checks (loop guard off, including greedy `T=0`) and verified live `--vision dynamic` and parallel tool-calling.
+
+Reproduce the WikiText-2 KLD row for any tier with:
+
+```sh
+basalt-bench --model DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt --kv fp16 --ple-io direct --kld 100 --kld-base dsv41-1214-base.kld
+```
 
 ## Lossy routing flags
 
