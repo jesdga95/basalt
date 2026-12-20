@@ -121,6 +121,16 @@ void moe_combine(const float* D, const int32_t* slot, const float* w, const uint
 /// moe_combine over BF16 slot rows D16 (k 8 or 10)
 void moe_combine16(const uint16_t* D16, const int32_t* slot, const float* w, const uint16_t* shared, const float* sg, uint16_t* bo,
                    int64_t T, int64_t k, void* stream);
+/// TP=2, each rank holding half of a row's columns: an int8 plane as one card's (the full row's amax, buf 2n + 4
+/// floats, `ex` summing it across the ranks): swiglu_pair_i8's, and the FP16 rows' (the attention epilogue's bits)
+void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width,
+                       float* buf, int rank, void (*ex)(void*, float*, int64_t, void*), void* user);
+void tp_quant_rows_f16(const uint16_t* x16, void* plane, int64_t n, int64_t width, float* buf, int rank,
+                       void (*ex)(void*, float*, int64_t, void*), void* user, void* stream);
+/// TP=2: one rank's MoE half in FP32, moe_combine's sum in its order (Dm16 non-null: BF16 slot rows) added in place
+/// onto the shared expert's FP32 rows in `inout`, left unrounded for the all-reduce
+void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                      const float* sg, float* inout, int64_t T, int64_t k, void* stream);
 
 // ---- QSA helpers
 /// In place: x[r, :] = x[r, :] * rsqrt(mean x^2 + eps) * w  over rows of `cols` (row stride `ld`).
@@ -139,24 +149,24 @@ void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t
 void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, int64_t d_ld, int64_t d_hs, const float* w,
                int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
                void* stream);
-/// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
-void split_q(const float* q_full, float* q, int64_t T, void* stream);
-/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream);
+/// q_full [T, nh, 512] (q | gate per head) -> q [T, nh, 256] (nh <= 0: shape's NH)
+void split_q(const float* q_full, float* q, int64_t T, void* stream, int64_t nh = 0);
+/// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized; nh <= 0: shape's NH)
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t nh = 0);
 
 /// K and V of T consecutive cells (positions pos0..pos0+T-1; K normed and rotated) into the paged pools: FP16
 /// (`k_pool`/`v_pool`) or INT8 codes + FP16 scale per 64 (`k_q`...), the decode append's arithmetic.
-/// K, V: [T, 2, 256].
+/// K, V: [T, n_head_kv, 256].
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const basalt::kernels::KvHostPools* host = nullptr,
-               const basalt::kernels::KvHostPools* stage = nullptr);
+               const basalt::kernels::KvHostPools* stage = nullptr, int n_head_kv = 2);
 
 /// kv_append over BF16 K and V rows.
 void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
                void* stream, const basalt::kernels::KvHostPools* host = nullptr,
-               const basalt::kernels::KvHostPools* stage = nullptr);
+               const basalt::kernels::KvHostPools* stage = nullptr, int n_head_kv = 2);
 
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);

@@ -9,8 +9,10 @@ namespace {
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
 // while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
 // `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
-constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
-                                                    3.95, 4.3, 4.65, 5.0, 5.35, 5.7, 6.05, 6.4};
+constexpr double kShape[] = {0.0,  1.0,  1.35, 1.7,  2.05, 2.45, 2.85, 3.25, 3.6,  3.95, 4.3,
+                             4.65, 5.0,  5.35, 5.7,  6.05, 6.4,  6.75, 7.1,  7.45, 7.8,  8.15,
+                             8.5,  8.85, 9.2,  9.55, 9.9,  10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
+static_assert(sizeof(kShape) / sizeof(kShape[0]) == DraftPolicy::kMaxT + 1, "kShape must cover 0..kMaxT");
 constexpr double kResidentRow = 0.14;
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
 // request's first windows run cold), each size's base follows its own rounds slowly, so the costs of sizes not taken
@@ -36,6 +38,15 @@ constexpr float kChanceEdge[] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.9
 constexpr double kChanceDecay = 0.98;
 constexpr double kChancePriorN = 10.0;
 constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter window one row past the best is probed
+// Drafting against plain rounds: the EMA weight of a round, the rounds a phase measures before it is judged, and the
+// plain stretch's length (doubling from the first while drafting keeps losing). Plain rounds are measured again after
+// kPlainStale rounds unless drafting returns kPlainSure times their rate.
+constexpr double kRoundAlpha = 0.2;
+constexpr int kProbeRounds = 8;
+constexpr int kDraftStretch = 64;
+constexpr int kPauseFirst = 16, kPauseMost = 256;
+constexpr long kPlainStale = 512;
+constexpr double kPlainSure = 1.5;
 
 }  // namespace
 
@@ -267,6 +278,57 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         const double got = accepted + 1.0;
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
+    }
+}
+
+bool DraftPolicy::draft_next() {
+    if (!timed_) return true;
+    ++regime_round_;
+    if (left_ > 0) {
+        --left_;
+        return drafting_;
+    }
+    // a phase ended: judge it
+    const bool d_known = d_n_ >= kProbeRounds / 2, p_known = p_n_ >= kProbeRounds / 2;
+    const double d = drafting_rate(), pl = plain_rate();
+    if (!drafting_ && !probing_plain_) {   // a plain stretch ended: draft a probe to measure drafting again
+        drafting_ = true;
+        d_n_ = 0;
+        left_ = kProbeRounds;
+    } else if (!d_known) {
+        drafting_ = true;
+        left_ = kProbeRounds;
+    } else if (!p_known || (regime_round_ - p_at_ > kPlainStale && d < kPlainSure * pl)) {   // measure plain rounds
+        drafting_ = false;
+        probing_plain_ = true;
+        p_n_ = 0;
+        left_ = kProbeRounds;
+    } else if (d >= pl) {
+        drafting_ = true;
+        probing_plain_ = false;
+        pause_ = 0;
+        left_ = kDraftStretch;
+    } else {
+        drafting_ = false;
+        probing_plain_ = false;
+        pause_ = pause_ == 0 ? kPauseFirst : std::min(2 * pause_, kPauseMost);
+        left_ = pause_;
+    }
+    if (left_ > 0) --left_;
+    return drafting_;
+}
+
+void DraftPolicy::observe_round(bool verified, bool drafted, int t, int tokens, double round_ms) {
+    if (!timed_ || round_ms <= 0.0) return;
+    const auto ema = [](double& v, int n, double x) { v = n == 0 ? x : v + kRoundAlpha * (x - v); };
+    if (verified && drafted) {
+        ema(d_tok_, d_n_, (double) tokens);
+        ema(d_ms_, d_n_, round_ms);
+        ++d_n_;
+    } else if (!verified && !drafted && t == 1) {
+        ema(p_ms_, p_n_, round_ms);
+        ++p_n_;
+        p_at_ = regime_round_;
     }
 }
 

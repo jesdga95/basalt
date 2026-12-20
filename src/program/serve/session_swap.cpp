@@ -196,7 +196,7 @@ bool SessionRuntime::next_batch_window() {
 }
 
 // ENC <image> <out> [<image> <out> ...]: one `ENC OK <n> <nx> <ny> <ms> [fit=WxH]` per image, or one `ENC ERR
-// <message>`. `fit` is the canvas the encoder read, for a model that places its rows as a sequence (no grid).
+// <message>`. `fit` is the encoder's pixel canvas, independent of the embedding grid.
 // ENCV <video> <out> [k=v ...] (a model that reads the shared preprocessor's patches): one `ENC OK <groups> <nx> <ny>
 // <ms> <time,time,...>`, the file holding one record per two-frame group.
 void SessionRuntime::enc_command(const std::string& cmd) {
@@ -230,8 +230,29 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         vo.group_tokens = geo.max_tokens;
         basalt::vision::Video v;
         const auto te = Clock::now();
-        if (!session().reads_patches()) fail = "this model reads no video";
+        if (!session().reads_patches()) vo.fps = 0;   // a request that names no rate takes the model processor's
+        if (!session().reads_patches() && !session().reads_video()) fail = "this model reads no video";
         else if (!basalt::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
+        } else if (!session().reads_patches()) {   // the model's own processor
+            std::FILE* fo = basalt::platform::open_file_utf8(opath, "wb");
+            const int we = errno;
+            if (!fo) fail = "cannot write " + opath + " (errno " + std::to_string(we) + ")";
+            int groups = 0;
+            basalt::model::ImageGrid grid;
+            std::vector<double> times;
+            const auto put = [&](const std::vector<float>& rows, int n) {
+                if (write_record(fo, rows, n, {0, 0})) return true;
+                fail = "short write to " + opath;
+                return false;
+            };
+            if (fo) {
+                const basalt::model::Result er = session().encode_video(vpath, vo.fps, vo.max_frames, put, groups, grid, times);
+                if (!er.ok() && fail.empty()) fail = er.message;
+                std::fclose(fo);
+            }
+            if (fail.empty())
+                replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) +
+                                  " " + std::to_string(ms_since(te)) + " " + basalt::vision::times_text(times));
         } else if (!basalt::vision::read_video(vpath, vo, v, fail)) {
         } else {
             std::vector<float> patches, rows;
@@ -248,7 +269,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 for (int gi = 0; fail.empty() && gi < groups; ++gi) {
                     const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                     const basalt::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
-                    if (!er.ok()) fail = er.message;
+                    if (!er.ok()) fail = er.message.empty() ? "video encoding failed" : er.message;
                     else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
                 }
                 if (fo) std::fclose(fo);
@@ -290,7 +311,10 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const auto te = Clock::now();
             const basalt::model::Result er = bytes.empty() ? basalt::model::Result{basalt::model::Status::Error, "cannot read the image " + words[i]}
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
-            if (!er.ok()) { fail = er.message; break; }
+            if (!er.ok()) { fail = er.message.empty() ? "image encoding failed" : er.message; break; }
+            if (basalt::core::diagnostics().decode_timing)
+                basalt::log::info("basalt serve", "image %zu/%zu: grid %dx%d, %d rows, encoder %d ms",
+                                  i / 2 + 1, words.size() / 2, grid.nx, grid.ny, rows_n, ms_since(te));
             std::FILE* fo = basalt::platform::open_file_utf8(words[i + 1], "wb");
             const int we = errno;                           // the code from the failed open, before write_record/fclose touch it
             const bool ok = fo && write_record(fo, rows, rows_n, grid);
@@ -307,8 +331,6 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 block.rows = std::make_shared<const std::vector<float>>(std::move(rows));
                 handle = media_cache.put(std::move(block));
             }
-            // fit=WxH: the canvas a model that places its rows as a sequence read the picture at (a merged grid's cells
-            // already say it), so the server can tell what share of the picture the encoder kept.
             const std::string fit = grid.w > 0 && grid.h > 0 ? " fit=" + std::to_string(grid.w) + "x" + std::to_string(grid.h) : "";
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
                               std::to_string(ms_since(te)) + fit + (handle.empty() ? "" : " media=" + handle));

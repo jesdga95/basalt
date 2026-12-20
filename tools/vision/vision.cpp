@@ -259,7 +259,7 @@ int main(int argc, char** argv) {
         std::fclose(o);
         if (!ok) { std::printf("ERR short write to %s\n", out_path.c_str()); std::fflush(stdout); continue; }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);
+        std::printf("OK %d %d %d %.0f fit=%dx%d\n", n, nx, ny, ms, sz.w, sz.h);
         std::fflush(stdout);
     }
     return 0;

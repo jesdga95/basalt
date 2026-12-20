@@ -53,6 +53,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/prompt_split.cpp
   src/models/qwen4exp/serve/session.cpp
   src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/slot_read.cpp
   src/models/qwen4exp/serve/prompt_read.cpp
   src/models/qwen4exp/serve/serve.cpp
   src/models/qwen4exp/serve/solo.cpp
@@ -123,6 +124,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_image_refusal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_image_refusal_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_image_refusal_test COMMAND qwen4exp_image_refusal_test)
+  # two-rank TP=2 prompt cancellation barrier and abort/drain handling (#2765; host only)
+  add_executable(qwen4exp_tp_prompt_coord_test tests/models/qwen4exp/serve/tp_prompt_coord_test.cpp)
+  target_include_directories(qwen4exp_tp_prompt_coord_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_tp_prompt_coord_test PRIVATE warnings Threads::Threads)
+  basalt_cpu_test(NAME qwen4exp_tp_prompt_coord_test COMMAND qwen4exp_tp_prompt_coord_test)
   # the elastic-KV regrow publishes only refills whose copies landed (#2822; host only)
   add_executable(qwen4exp_regrow_refill_test tests/models/qwen4exp/serve/regrow_refill_test.cpp)
   target_include_directories(qwen4exp_regrow_refill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -173,6 +179,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_dflash2_proposal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
   target_link_libraries(qwen4exp_dflash2_proposal_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_dflash2_proposal_test COMMAND qwen4exp_dflash2_proposal_test)
+  # a draft vocabulary given on its own (--draft-vocab): the lists accepted and refused, read once (host only)
+  add_executable(qwen4exp_draft_list_test tests/models/qwen4exp/draft_list_test.cpp)
+  target_include_directories(qwen4exp_draft_list_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_draft_list_test PRIVATE model_file artifact warnings)
+  basalt_cpu_test(NAME qwen4exp_draft_list_test COMMAND qwen4exp_draft_list_test)
   # the host bytes a server locks after the expert cache is sized: the experts' RAM copy and the checkpoint pool (host only)
   add_executable(qwen4exp_late_sizes_test tests/models/qwen4exp/load/late_sizes_test.cpp)
   target_include_directories(qwen4exp_late_sizes_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -301,6 +312,14 @@ if(BASALT_MODEL_ERNIE55)
   include(src/models/ernie55/ernie55.cmake)
 endif()
 
+if(BASALT_MODEL_MISTRAL5)
+  include(src/models/mistral5/mistral5.cmake)
+endif()
+
+if(BASALT_MODEL_MUSEGLIMMER)
+  include(src/models/museglimmer/museglimmer.cmake)
+endif()
+
 if(BASALT_MODEL_INKLING2)
 add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu
   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/dflash2.cu
@@ -315,10 +334,10 @@ target_link_libraries(inkling2_kernels PUBLIC inkling2_experts ${_gpu_runtime_ta
 add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/inkling2/pretok_inkling2.cpp
   src/models/inkling2/pack.cpp src/models/inkling2/model.cpp src/models/inkling2/model_experts.cpp src/models/inkling2/memory_plan.cpp src/models/inkling2/model_loans.cpp src/models/inkling2/session.cpp src/models/inkling2/session_decode.cpp src/models/inkling2/session_forward.cpp src/models/inkling2/session_prompt.cpp src/models/inkling2/session_state.cpp src/models/inkling2/walk.cpp
   src/models/inkling2/prompt.cpp src/models/inkling2/prompt_layer.cpp src/models/inkling2/vision.cpp src/models/inkling2/vision_encoder.cpp
-  src/models/inkling2/dspark.cpp src/models/inkling2/dspark_batch.cpp src/models/inkling2/dspark_hook.cpp src/models/inkling2/dflash2.cpp src/models/inkling2/dflash2_hook.cpp src/models/inkling2/draft_vocab.cpp src/models/inkling2/spill.cpp
+  src/models/inkling2/dspark.cpp src/models/inkling2/dspark_batch.cpp src/models/inkling2/dspark_hook.cpp src/models/inkling2/dflash2.cpp src/models/inkling2/dflash2_hook.cpp src/models/inkling2/spill.cpp
   src/models/inkling2/cpu_experts.cpp)
 target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_inkling2 PUBLIC model tokenizer engine_session inkling2_kernels tiers session_core kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})
+target_link_libraries(model_inkling2 PUBLIC model tokenizer spec engine_session inkling2_kernels tiers session_core kernels kernels_cpu window_gemm mmq prefill_fp4 prefill_mxfp8 prefill_q8 core vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
   add_executable(inkling2_kernels_parity src/models/inkling2/kernels/kernels_parity.cpp
                  src/models/inkling2/kernels/kernels_parity_batch.cpp
@@ -374,10 +393,6 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_walk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(inkling2_walk_test PRIVATE core)
   basalt_cpu_test(NAME inkling2_walk_test COMMAND inkling2_walk_test)
-  add_executable(inkling2_draft_vocab_test src/models/inkling2/draft_vocab_test.cpp src/models/inkling2/draft_vocab.cpp)
-  target_include_directories(inkling2_draft_vocab_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(inkling2_draft_vocab_test PRIVATE core)
-  basalt_cpu_test(NAME inkling2_draft_vocab_test COMMAND inkling2_draft_vocab_test)
   add_executable(inkling2_spill_test src/models/inkling2/spill_test.cpp src/models/inkling2/spill.cpp)
   target_include_directories(inkling2_spill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME inkling2_spill_test COMMAND inkling2_spill_test)

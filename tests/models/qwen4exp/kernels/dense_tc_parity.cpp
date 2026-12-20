@@ -564,9 +564,10 @@ void bench_pair(cudaStream_t s, bool warm) {
 
 }  // namespace
 
-// The shared expert's down projection: native_i8row_swiglu_down (1 to 3 columns, one launch) against the unfused
-// native_swiglu_quantize_q8_1 + native_mmvq of the same rows inside windows of 1, 3, 4, 8 and 32 columns: every column
-// has the same bits at every window width.
+// The shared expert's down projection: native_i8row_swiglu_down (1 to 3 columns, one launch) and the unfused
+// native_swiglu_quantize_q8_1 + native_i8row_mmvq_tiles (1 to 3 columns) against the unfused native_swiglu_quantize_q8_1 +
+// native_mmvq of the same rows inside windows of 1, 3, 4, 8 and 32 columns: every column has the same bits at every
+// window width.
 bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
     constexpr int TM = 32;
     std::mt19937 rng(99u + (unsigned) n_ff);
@@ -604,16 +605,21 @@ bool swiglu_down_identity(int n_ff, int n_embd, cudaStream_t s) {
             for (int j = 0; j < T; ++j)
                 diff += std::memcmp(&win[(std::size_t) j * n_embd], &ref[(std::size_t) j * n_embd], 4 * n_embd) != 0;
     }
-    // the fused launch's columns against the same rows of the widest window
-    for (const int T : {1, 2, 3}) {
-        basalt::kernels::native_i8row_swiglu_down(dg, du, dw, y, n_ff, n_embd, T, s);
+    // the fused launch's columns, then the tile blocks', against the same rows of the widest window
+    for (int k = 0; k < 6; ++k) {
+        const int T = k % 3 + 1;
+        if (k < 3) basalt::kernels::native_i8row_swiglu_down(dg, du, dw, y, n_ff, n_embd, T, s);
+        else {
+            basalt::kernels::native_swiglu_quantize_q8_1(dg, du, xq, n_ff, T, s);
+            basalt::kernels::native_i8row_mmvq_tiles(dw, xq, y, n_ff, n_embd, T, s);
+        }
         cudaStreamSynchronize(s);
         cudaMemcpy(got.data(), y, (std::size_t) T * n_embd * 4, cudaMemcpyDeviceToHost);
         for (int j = 0; j < T; ++j)
             diff += std::memcmp(&got[(std::size_t) j * n_embd], &ref[(std::size_t) j * n_embd], 4 * n_embd) != 0;
     }
     cudaFree(dw); cudaFree(xq); cudaFree(dg); cudaFree(du); cudaFree(y);
-    std::printf("swiglu-down %d -> %d  fused T=1..3 and unfused T=1,3,4,8 vs the T=32 window: %lld columns differ  %s\n", n_ff,
+    std::printf("swiglu-down %d -> %d  fused and tiles T=1..3, unfused T=1,3,4,8 vs the T=32 window: %lld columns differ  %s\n", n_ff,
                 n_embd, diff, diff == 0 ? "PASS" : "FAIL");
     return diff == 0;
 }
@@ -653,15 +659,27 @@ bool i8_wide_identity(const Case& a, const Case* b, cudaStream_t s) {
     if (b) cudaMemcpyAsync(one_b.data(), ob, one_b.size() * 4, cudaMemcpyDeviceToHost, s);
     long long diff = 0;
     std::vector<float> got_a(one_a.size()), got_b(one_b.size());
-    for (int T : widths) {
+    auto check_window = [&](const void* input, int T) {
         cudaMemsetAsync(ya, 0xff, (std::size_t) TM * a.n_out * 4, s);
         cudaMemsetAsync(yb, 0xff, (std::size_t) TM * (nb + 1) * 4, s);
-        run(xq, ya, yb, T);
+        run(input, ya, yb, T);
         cudaMemcpyAsync(got_a.data(), ya, (std::size_t) T * a.n_out * 4, cudaMemcpyDeviceToHost, s);
         if (b) cudaMemcpyAsync(got_b.data(), yb, (std::size_t) T * nb * 4, cudaMemcpyDeviceToHost, s);
         if (!ck(cudaStreamSynchronize(s), "run")) return false;
         diff += std::memcmp(got_a.data(), one_a.data(), (std::size_t) T * a.n_out * 4) != 0 ? 1 : 0;
         if (b) diff += std::memcmp(got_b.data(), one_b.data(), (std::size_t) T * nb * 4) != 0 ? 1 : 0;
+        return true;
+    };
+    for (int T : widths)
+        if (!check_window(xq, T)) return false;
+    if (a.type == 1001) {
+        // dense_sk accepts q8_1 inputs on a four-byte boundary. Reuse the second half of xq for shifted copies.
+        constexpr int cols = 41;
+        for (int offset : {4, 8, 12}) {
+            auto* shifted = static_cast<uint8_t*>(xq) + (TM / 2) * qcol + offset;
+            if (!ck(cudaMemcpyAsync(shifted, xq, cols * qcol, cudaMemcpyDeviceToDevice, s), "shift q8_1")) return false;
+            if (!check_window(shifted, cols)) return false;
+        }
     }
     std::printf("%-10s%s%-10s T=41..256 columns vs alone: %lld widths differ  %s\n", a.name, b ? " + " : "", b ? b->name : "",
                 diff, diff == 0 ? "PASS" : "FAIL");

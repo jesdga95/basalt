@@ -9,7 +9,7 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `pool` (server); `tensor` parses but every model refuses it | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
 | `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
@@ -97,6 +97,11 @@ The dry run covers:
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
+- Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
+  layers, weights and cells.
+- Mistral 5 Nano: one card, and peer with up to five cards (experts, a block of layers each); split is refused. A decode or batch
+  window's pairs for the second cards go from card to card, with no host step, when every second card can reach the main card in
+  both directions; otherwise they go through the host. Prompt chunks and the drafter always use the host.
 - Inkling 2: one card (the experts that leave for RAM, as the start picks them); peer, those experts dealt to the second card;
   split at the start's cut, each card with every expert of its layers.
 - DeepSeek V4.1 Flash, Hy4-flash and ERNIE 5.5 Flash: one card, and peer with any number of peers. The expert tier's placement as
@@ -126,16 +131,19 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
   experts of a mixture of experts, read the last layers of a long prompt, or both.
 - **split:** the layers are divided between the cards in order; each card holds its layers' weights and their KV cache and
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
-- **tensor:** every layer sharded across the cards. The name is reserved; no model runs it.
+- **tensor:** every layer sharded across two cards, each holding half of every weight; both cards compute every token
+  ([tensor mode](#tensor-mode)).
 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
 | [Qwen3.8-Flash-Next](../models/qwen38-flash-next.md#memory) | up to 4 cards: experts and prompt layers | up to 8 cards | refused |
 | [DeepSeek-V4.1-Flash](../models/deepseek41.md#cards) | up to 5 cards: experts, a block of layers each | 2 cards | refused |
 | [Hy4-flash](../models/hy4-flash.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards: layers up to a cut, the rest with the head | refused |
+| [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md#memory-and-cards) | up to 4 cards: experts and prompt layers | up to 8 cards | 2 cards |
 | [Qwen3.8-27B](../models/qwen38-27b.md#cards) | 2 cards: the last layers of long prompts | up to 8 cards | refused |
 | [Inkling 2 Mini](../models/inkling2.md#two-cards) | 2 cards: the experts that spill from the main card | 2 cards | refused |
-| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 4 cards: experts, a block of layers each | 2 cards | refused |
+| [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
+| [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a block of layers each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | refused |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
@@ -152,7 +160,7 @@ sizes. Pool mode has no `gpu-share` setting.
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
 Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
-less busy replica when the preferred replica is full and the other has room.
+less busy replica when the preferred replica is full and the other has room. Replicas tied on both load and slot count take turns receiving new session IDs.
 
 With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
 with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
@@ -223,9 +231,9 @@ main card that holds every expert a peer holds copies only.
   needs a larger `peer-reserve-mib`, since the start fills the card to it.
 - **Tuning:** `peer-reserve-mib` (default 600) is the VRAM each peer keeps free beside its experts and prompt buffers: one value
   for every peer, or a comma-separated list (a JSON array in a config file) with one value per peer in `gpu` order. `peer-exclusive`
-  keeps the peer's experts out of RAM when RAM is short; `no-prompt-split` gives the peer no prompt layers at all — long prompts
-  read entirely on the main card while the peer still computes its experts' rows, for a rig where the stage costs more than the
-  layers it takes; `gpu 0` keeps everything on the main card.
+  keeps the peer's experts out of RAM when RAM is short. For Qwen4-35B-A3B, `no-prompt-split` reads long prompts entirely on the
+  main card while the peer still computes its experts' rows. This helps when the peer takes longer to read its share of the layers.
+  `gpu 0` keeps everything on the main card.
 
 What a peer does and does not change:
 
@@ -270,6 +278,36 @@ model's experts or caches.
 - A split costs a fixed part of a window per crossing: use it for a model or context that does not fit one card (or for Hy4-flash on
   two symmetric 16 GB cards), and a peer where one card is much larger or faster.
 
+## Tensor mode
+
+Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards: half the attention heads, half of every
+expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
+16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
+
+- **Needs:** two sm_120 cards, `basalt serve` or `basalt-bench` (a one-shot `basalt` run is refused), and a pack with
+  `dense_i8` and `hc_fp8` rows (the published NVFP4 pack).
+- **Two different cards:** both hold the same halves, so the card with less free VRAM bounds what fits, and every step
+  waits for the slower card at each sum. The start line names both cards and, for two different ones, the card with less
+  memory bandwidth: `gpu-mode tensor: GPU 0 (RTX 5090) and GPU 1 (RTX 5060 Ti) link over host memory, paced by GPU 1
+  (RTX 5060 Ti)`. Either card may be listed first; the first card plans the window products' splits for both.
+- **Link:** with CUDA peer access both ways (`nvidia-smi topo -p2p r` shows `OK`) each card writes its sums straight into
+  the other's memory; without it (most consumer boards) they go through pinned host memory. The start line says which
+  (`link over P2P` or `link over host memory`). `--diag-tensor-link host|p2p` picks one.
+- **Room:** the first card must hold its half of every expert. When it cannot, the start is refused with the count it fits and
+  the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
+- **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the
+  same with drafting on or off. `--drafter dmtp` is refused.
+- **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card sends
+  the other the FP32 half of its partial the other sums and gets back the BF16 sums of that half, in row slices that
+  overlap the next work: three bytes an element each way. The copy engines move both on either link, so the link
+  does not hold the cards' SMs.
+- **A failed sum:** a sum that waits more than 1 s for the other card fails its window or prompt read (its requests
+  get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work
+  within 5 s of the failure or reports a CUDA error.
+- **Rounding:** each card's half of a product stays FP32 until the sum, which adds card 0's partial first and rounds to
+  BF16 once, as one card rounds the whole product. The output is not bitwise one card's: the partials split each
+  product's sum in a different order ([precision](../precision/qwen4-35b-a3b.md#tensor-mode)).
+
 ## Two 16 GB cards
 
 `gpu "0,1"` with `gpu-mode "peer"` on two cards of 16 GB (two RTX 5080s, say) has each card hold experts in what its VRAM has left. The
@@ -302,5 +340,5 @@ What such a peer does:
   Split and tensor need sm_120 cards
   (`gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on sm_120 cards`).
 
-Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three or four cards are
-welcome ([community](../community.md)).
+Three or more cards are community-tested: the path is checked on two cards. Reports from machines with three to six cards
+are welcome ([community](../community.md)).

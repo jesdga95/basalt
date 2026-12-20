@@ -38,6 +38,18 @@ void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, cons
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr,
                          float* rowmax = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr);
 
+/// TP=2: while set (this thread), the int8 norm's per-token scale is the amax over both ranks' heads
+/// (each rank's half of a row quantized with the full row's scale, the one card's codes): the norm runs once for each
+/// rank's amax into buf[rank * T + t] (buf zeroed, 2T floats), exchange sums buf across the ranks, then again with
+/// max(buf[t], buf[T + t]).
+struct GdnRowAmaxHook {
+    float* buf = nullptr;
+    int rank = 0;
+    void (*exchange)(void* user, float* buf, int64_t n, void* stream) = nullptr;
+    void* user = nullptr;
+};
+void gdn_row_amax_hook(const GdnRowAmaxHook* h);
+
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void gdn_prompt_warm();
 }  // namespace basalt::kernels
