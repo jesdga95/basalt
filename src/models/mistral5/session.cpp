@@ -43,6 +43,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t hidden = R * E;
     w.xa = f(hidden), w.xr = f(hidden), w.xf = share ? w.xr : f(hidden);
     w.upd = f(hidden), w.routed = f(hidden);
+    auto temp = [&](int64_t n, float* reuse_row) { return share && n <= hidden ? reuse_row : f(n); };
     if (!share) w.hn = f(hidden);
     const size_t proj = (size_t) R * proj_width(g) * sizeof(float);
     w.proj = (float*) a(chunk ? std::max(proj, ExpertBufs::hidden_bytes(g, R)) : proj);
@@ -53,9 +54,11 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t conv = (int64_t) R * g.gdp.conv_cols(), pairs = P * g.n_latent;
     w.conv = f(share ? std::max({conv, att, pairs, hidden}) : std::max(conv, chunk ? att : 0));
     if (share) w.hn = w.conv;
-    w.ab = f((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()));   // a prompt slice's rows also hold their inner products
+    // The mixer consumes xa and xr before the scan output and gate or the indexer's projected queries.
+    // Its output projection writes upd only after the scan records or the attention scores have been consumed.
+    w.ab = temp((int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n()), w.upd);
     const int64_t out = std::max((int64_t) R * g.gdp.out_cols(), chunk ? idx : 0);
-    w.go = f(out), w.gn = f(out);
+    w.go = temp(out, w.xa), w.gn = temp(out, w.xr);
     w.xln = share ? w.xr : f(hidden);
     w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
     w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
@@ -64,8 +67,11 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
-    w.rlog = f((int64_t) R * g.n_expert), w.rw = f(P);
-    w.lat = f((int64_t) R * g.n_latent), w.latn = share ? w.lat : f((int64_t) R * g.n_latent);
+    // The router and latent projection run side by side in the update buffer before the mixer.
+    const int64_t logits = (int64_t) R * g.n_expert, latent = (int64_t) R * g.n_latent;
+    const bool fit = share && w.upd && logits + latent <= hidden && logits % 64 == 0;
+    w.rlog = fit ? w.upd : f(logits), w.rw = f(P);
+    w.lat = fit ? w.upd + logits : f(latent), w.latn = share ? w.lat : f(latent);
     w.ids = (int32_t*) a((size_t) P * 4);
     w.exq = a(q8_bytes(R, g.n_latent));
     w.ex_ptr = (unsigned long long*) a((size_t) P * 8);
@@ -82,7 +88,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)
     w.score_cap = std::max<int64_t>((int64_t) std::min(R, kRows) * context, chunk ? (int64_t) 1 << 24 : 0);
     w.pass = batch ? kRows : (int) std::min<int64_t>(R, std::max<int64_t>(kRows, std::min<int64_t>(1024, w.score_cap / g.top_k)));
-    w.scores = f(w.score_cap);
+    w.scores = temp(w.score_cap, w.upd);
     w.sel = (int32_t*) a((size_t) (batch ? R : w.pass) * g.top_k * 4);   // a batch window's rows' picks side by side
     w.attn_scr = a(attn_scratch_bytes(batch ? R : std::min(w.pass, kRows), g.n_head, g.top_k, context));   // windows only: a chunk's rows take sdsa_attend_rows
     w.top_scr = a(std::max<size_t>(idx_topk_scratch_bytes(batch ? R : w.pass, g.top_k, context), 256));

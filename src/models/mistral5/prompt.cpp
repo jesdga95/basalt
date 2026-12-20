@@ -255,8 +255,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     };
     // the room: the buffers, and two layers' staging of the experts off the card, which grows as the tier lends
     uint64_t own = work_bytes(rows_) + kMargin;
-    // The prompt layout shares three hidden rows, the normalized latent and all chosen expert rows.
-    const uint64_t shared_row = (3 * g.n_embd + (g.n_used + 1) * g.n_latent) * sizeof(float);
+    // Estimate the space shared between the router, the mixer and the residual updates. The actual
+    // untouched prefix is known only after allocation and bounds every displaced copy used below.
+    const int mixer = std::max(g.gdp.out_cols(), g.idx_heads * g.idx_dim);
+    const int records = g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n());
+    const uint64_t shared_row = (3 * g.n_embd + (g.n_used + 2) * g.n_latent + g.n_expert + 2 * mixer + records) * sizeof(float);
     int most = most_off();
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
     uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
