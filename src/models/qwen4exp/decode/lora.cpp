@@ -69,13 +69,13 @@ bool resolve_pattern(const std::map<std::string, T>& patterns, const std::string
     T best{};
     bool matched = false;
     for (const auto& kv : patterns) {
-        const std::string pat = strip_peft_prefix(kv.first);
+        const std::string& pat = kv.first;
         if (pat.empty()) continue;
         const bool exact = module_path == pat;
         const bool suffix = module_path.size() > pat.size() &&
                             module_path[module_path.size() - pat.size() - 1] == '.' &&
                             module_path.compare(module_path.size() - pat.size(), pat.size(), pat) == 0;
-        if ((exact || suffix) && pat.size() >= best_len) {
+        if ((exact || suffix) && pat.size() > best_len) {
             best_len = pat.size();
             best = kv.second;
             matched = true;
@@ -98,6 +98,10 @@ bool permute_rows_if_needed(const float* src, int64_t rows, int64_t cols, LoraPe
         return false;
     }
     const std::vector<int64_t> idx = gdn_permute_index(rows, first, g.ssm_v_heads, g.ssm_k_heads, g.ssm_state_size);
+    if (idx.empty()) {
+        err = "LoRA GDN permutation requires valid head geometry";
+        return false;
+    }
     storage.resize((size_t) rows * (size_t) cols);
     for (int64_t r = 0; r < rows; ++r) {
         const int64_t s = idx[(size_t) r];
@@ -120,6 +124,10 @@ bool permute_cols_if_needed(const float* src, int64_t rows, int64_t cols, LoraPe
         return false;
     }
     const std::vector<int64_t> idx = gdn_permute_index(cols, 0, g.ssm_v_heads, g.ssm_k_heads, g.ssm_state_size);
+    if (idx.empty()) {
+        err = "LoRA GDN permutation requires valid head geometry";
+        return false;
+    }
     storage.resize((size_t) rows * (size_t) cols);
     for (int64_t r = 0; r < rows; ++r) {
         const float* sr = src + (size_t) r * (size_t) cols;
@@ -415,7 +423,7 @@ std::vector<int64_t> gdn_permute_index(int64_t n, int64_t first, int64_t ssm_v_h
     for (int64_t i = 0; i < first; ++i) idx[(size_t) i] = i;
     const int64_t ratio = ssm_v_heads / ssm_k_heads;
     const int64_t blocks = (n - first) / ssm_state_size;
-    if ((n - first) % ssm_state_size != 0 || blocks > ssm_v_heads) return {};
+    if ((n - first) % ssm_state_size != 0 || blocks != ssm_v_heads) return {};
     for (int64_t i = first; i < n; ++i) {
         const int64_t rel = i - first;
         const int64_t j = rel / ssm_state_size;
@@ -537,23 +545,27 @@ bool merge_quantized_to_q8_0(int src_type, const uint8_t* src_bytes, int64_t ne0
         err = "merge_quantized_to_q8_0: invalid buffer or extent";
         return false;
     }
-    const ggml_type_traits* src_tr = ggml_get_type_traits((ggml_type) src_type);
-    const ggml_type_traits* dst_tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
-    if (src_tr == nullptr || src_tr->to_float == nullptr ||
-        dst_tr == nullptr || dst_tr->from_float_ref == nullptr) {
+    // GGUF BF16 (30) is a native MMVQ type without a CPU GGML trait.
+    const bool bf16 = src_type == 30;
+    const auto* src_tr = bf16 ? nullptr : ggml_get_type_traits((ggml_type) src_type);
+    const auto* dst_tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    if ((!bf16 && (!src_tr || !src_tr->to_float)) || !dst_tr || !dst_tr->from_float_ref) {
         err = "merge_quantized_to_q8_0: unsupported quantization type " + std::to_string(src_type);
         return false;
     }
-    if (ne0 % src_tr->blck_size != 0 || ne0 % dst_tr->blck_size != 0) {
-        err = "merge_quantized_to_q8_0: ne0 is not a multiple of block size";
+    if (ne0 > INT32_MAX || ne1 > INT32_MAX || (!bf16 && ne0 % src_tr->blck_size != 0) ||
+        ne0 % dst_tr->blck_size != 0) {
+        err = "merge_quantized_to_q8_0: invalid dimensions or block alignment";
         return false;
     }
-    const size_t src_row_bytes = ggml_row_size((ggml_type) src_type, ne0);
+    const size_t src_row_bytes = bf16 ? (size_t) ne0 * 2 : ggml_row_size((ggml_type) src_type, ne0);
     const size_t dst_row_bytes = ggml_row_size(GGML_TYPE_Q8_0, ne0);
 
     return merge_rows(ne0, ne1, matrices, g,
         [&](int64_t r, std::vector<float>& row) {
-            src_tr->to_float(src_bytes + r * src_row_bytes, row.data(), ne0);
+            const auto* data = src_bytes + r * src_row_bytes;
+            if (bf16) basalt::dequantize_bf16(data, row.data(), (int) ne0);
+            else src_tr->to_float(data, row.data(), ne0);
         },
         [&](int64_t r, const std::vector<float>& row) {
             dst_tr->from_float_ref(row.data(), dst_q8_0 + r * dst_row_bytes, ne0);
@@ -662,7 +674,12 @@ bool LoraPlan::open(const std::vector<LoraSpec>& specs, const basalt::core::Mode
                     err = cfg_path + ": invalid rank_pattern value for '" + kv.first + "'";
                     return false;
                 }
-                rank_pattern[kv.first] = rv;
+                const auto key = strip_peft_prefix(kv.first);
+                const auto [it, inserted] = rank_pattern.emplace(key, rv);
+                if (key.empty() || (!inserted && it->second != rv)) {
+                    err = cfg_path + ": empty or conflicting rank_pattern key '" + kv.first + "'";
+                    return false;
+                }
             }
         }
 
@@ -676,7 +693,12 @@ bool LoraPlan::open(const std::vector<LoraSpec>& specs, const basalt::core::Mode
                     err = cfg_path + ": invalid alpha_pattern value for '" + kv.first + "'";
                     return false;
                 }
-                alpha_pattern[kv.first] = av;
+                const auto key = strip_peft_prefix(kv.first);
+                const auto [it, inserted] = alpha_pattern.emplace(key, av);
+                if (key.empty() || (!inserted && it->second != av)) {
+                    err = cfg_path + ": empty or conflicting alpha_pattern key '" + kv.first + "'";
+                    return false;
+                }
             }
         }
 

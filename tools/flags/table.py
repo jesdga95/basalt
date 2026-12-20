@@ -17,7 +17,7 @@ TYPES = {
                "answer-room", "cost", "video-tokens"},
 }
 FLAG_KEYS = {
-    "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
+    "engine": {"value", "action", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
                "models", "except", "label", "short", "command"},
     "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
@@ -79,6 +79,10 @@ def problems(table: dict, models: list[str]) -> list[str]:
                 out.append(f"{where}: models and except do not go together")
             if "scope" in flag and flag["scope"] not in SCOPES:
                 out.append(f"{where}: scope is one of {', '.join(sorted(SCOPES))}")
+            if section == "engine" and "action" in flag and (
+                flag["action"] != "append" or kind != "string" or "form" in flag
+            ):
+                out.append(f"{where}: engine action must be append on a single string value")
             if "action" in flag and flag["action"] not in ACTIONS:
                 out.append(f"{where}: action is one of {', '.join(sorted(ACTIONS))}")
             for block in help_blocks(key, entry):

@@ -51,6 +51,9 @@ def engine_value(flag: dict) -> dict:
     is one value or a list of nonnegative integers."""
     if "value" not in flag:
         return {"type": "boolean"}
+    if flag.get("action") == "append":
+        item = {"type": "string", "minLength": 1, "pattern": r"^(?!--).*\S"}
+        return {"anyOf": [item, {"type": "array", "items": item, "minItems": 1}]}
     if flag.get("form") == "two":
         return {"type": "array", "items": SCALAR, "minItems": 2, "maxItems": 2}
     if flag.get("form") == "optional":
@@ -70,9 +73,6 @@ def schema(table: dict) -> dict:
             scopes[scope][key] = described(server_value(key, flag), entry, server)
     flags = {key: described(engine_value(facts(entry)), entry, engine) for key, entry in engine.items()
              if key not in server and key != "help" and not facts(entry).get("command")}
-    if "lora" in flags:
-        path = {"type": "string", "minLength": 1}
-        flags["lora"] = described({"anyOf": [path, {"type": "array", "items": path, "minItems": 1}]}, engine["lora"], engine)
     parts = {"modelSettings": scopes["entry"], "engineFlags": flags}
     refs = [{"$ref": f"#/$defs/{name}"} for name in parts]
     return {

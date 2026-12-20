@@ -440,6 +440,8 @@ void test_q6k_q80_merge_math_and_safetensors() {
         std::vector<StEntrySpec> st;
     };
     const FailCase fails[] = {
+        {"conflicting normalized rank patterns", R"({"peft_type":"LORA","r":4,"lora_alpha":8,"rank_pattern":{"model.q_proj":4,"q_proj":5}})", {valid_q_a, valid_q_b}},
+        {"conflicting normalized alpha patterns", R"({"peft_type":"LORA","r":4,"lora_alpha":8,"alpha_pattern":{"model.q_proj":8,"q_proj":4}})", {valid_q_a, valid_q_b}},
         {"fail closed on use_dora=true", R"({"peft_type":"LORA","r":4,"lora_alpha":8,"use_dora":true,"bias":"none"})", {valid_q_a, valid_q_b}},
         {"fail closed on bias=lora_only", R"({"peft_type":"LORA","r":4,"lora_alpha":8,"bias":"lora_only"})", {valid_q_a, valid_q_b}},
         {"fail closed on lora_bias=true", R"({"peft_type":"LORA","r":4,"lora_alpha":8,"lora_bias":true})", {valid_q_a, valid_q_b}},
@@ -475,6 +477,33 @@ int dump_gdn_index() {
     for (size_t i = 0; i < zrows.size(); ++i) std::printf("%s%lld", i ? "," : "", (long long) zrows[i]);
     std::printf("]}\n");
     return 0;
+}
+
+void test_bf16_source_and_invalid_geometry() {
+    auto g = make_a3b_geometry();
+    std::string err;
+    // Two BF16 rows of 1.0, with different rank-one updates.
+    uint16_t src[64];
+    for (auto& x : src) x = 0x3f80;
+    float a[32], b[] = {2, -4};
+    for (auto& x : a) x = 1.0f;
+    uint8_t dst[2 * 34]{};
+    const auto* raw = reinterpret_cast<const uint8_t*>(src);
+    check(merge_quantized_to_q8_0(30, raw, 32, 2, {{a, b, 1, 0.5f}}, g, dst, err), "BF16 source merge");
+    float result[64];
+    ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(dst, result, 64);
+    bool ok = true;
+    for (int i = 0; i < 64; ++i) ok &= std::abs(result[i] - (i < 32 ? 2.0f : -1.0f)) < 0.002f;
+    check(ok, "BF16 source row stride and Q8_0 values");
+    g.ssm_state_size = 1;
+    g.ssm_v_heads = 2;
+    g.ssm_k_heads = 3;
+    uint8_t codes[12]{}, out[12]{};
+    for (auto perm : {LoraPerm::ZRows, LoraPerm::VCols}) {
+        err.clear();
+        check(!merge_i8_rows(codes, 2, 2, {{a, b, 1, 1, perm}}, g, out, err) &&
+              err.find("geometry") != std::string::npos, "reject non-divisible GDN heads");
+    }
 }
 
 void test_dense_i8() {
@@ -530,6 +559,7 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--dump-gdn-index") == 0) return dump_gdn_index();
     if (argc >= 2 && std::strcmp(argv[1], "--dry-run") == 0) return dry_run_adapters(argc, argv);
 
+    test_bf16_source_and_invalid_geometry();
     test_dense_i8();
     test_parse_lora_spec();
     test_key_stripping_and_mapping();

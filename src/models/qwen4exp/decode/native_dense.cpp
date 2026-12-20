@@ -1,7 +1,6 @@
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/core/loader.hpp"
-#include <cstdlib>
 #include "basalt/core/weights.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -21,6 +20,15 @@ namespace {
 thread_local const std::set<std::string>* lora_names = nullptr;
 int placed_type(const basalt::TensorInfo& t) {
     return lora_names && lora_names->count(t.name) ? 8 : (int) t.type;
+}
+// Source and destination share an allocation. BF16 is wider than Q8_0 and
+// must survive until the post-read merge copies it back to the host.
+size_t allocation_bytes(const basalt::TensorInfo& t) {
+    const int in = (int) t.shape[0], out = (int) t.shape[1];
+    const auto source = basalt::kernels::native_mmvq_weight_bytes(t.type, in, out);
+    const int placed = placed_type(t);
+    if (placed == (int) t.type) return source;
+    return (std::max)(source, basalt::kernels::native_mmvq_weight_bytes(placed, in, out));
 }
 int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
 std::set<std::string> g_elsewhere;      // set_served_elsewhere
@@ -88,8 +96,7 @@ bool NativeDense::plan_bytes(const std::vector<std::string>& shards, bool includ
                 if (!basalt::kernels::native_mmvq_supported(tensor.type) || tensor.shape.size() != 2 ||
                     tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX || tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                out += basalt::kernels::native_mmvq_weight_bytes(placed_type(tensor), (int) tensor.shape[0],
-                                                                 (int) tensor.shape[1]);
+                out += allocation_bytes(tensor);
             }
         }
         return true;
@@ -112,8 +119,7 @@ bool NativeDense::plan_bytes_by_layer(const std::vector<std::string>& shards, bo
                     tensor.shape.size() != 2 || tensor.shape[0] == 0 || tensor.shape[0] > INT_MAX ||
                     tensor.shape[1] == 0 || tensor.shape[1] > INT_MAX)
                     continue;
-                const uint64_t bytes = basalt::kernels::native_mmvq_weight_bytes(placed_type(tensor), (int) tensor.shape[0],
-                                                                                 (int) tensor.shape[1]);
+                const uint64_t bytes = allocation_bytes(tensor);
                 const long l = std::strtol(tensor.name.c_str() + 4, nullptr, 10);
                 if (tensor.name.find("ple") == std::string::npos && l >= 0 && l < n_layers) per_layer[(size_t) l] += bytes;
                 else shared += bytes;
@@ -273,9 +279,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     err = "native dense: incompatible matrix " + tensor.name; return false;
                 }
                 const int placed = placed_type(tensor);
-                const auto bytes = basalt::kernels::native_mmvq_weight_bytes(placed, (int) ref.ne0, (int) ref.ne1);
+                const auto bytes = allocation_bytes(tensor);
                 const auto original = basalt::kernels::native_mmvq_weight_bytes(tensor.type, (int) ref.ne0, (int) ref.ne1);
-                if (original > bytes) { err = "LoRA promotion cannot fit " + tensor.name; return false; }
                 if (lora_names && lora_names->count(tensor.name)) src_types_[tensor.name] = (int) tensor.type;
                 void* where = nullptr;
                 DevicePtr own;

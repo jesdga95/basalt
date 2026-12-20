@@ -248,5 +248,8 @@ or pass `--lora DIR[:SCALE]`. Supply a list or repeat the flag to combine adapte
 must contain adapter_config.json and adapter_model.safetensors. Scale defaults to 1.
 The loader applies supported PEFT projection updates to the in-memory weights before inference.
 Dense INT8 rows are requantized with fresh row scales. Supported GGML targets use Q8_0.
+A BF16 target keeps its larger source allocation for the lifetime of the loaded model.
+Scale 0 logs a skip. For rank and alpha patterns the longest matching suffix wins.
+Conflicting values for the same key after PEFT prefix removal are rejected.
 Keep disk KV and disk conversation caches disabled. Restart to change the adapter.
 Do not apply the same adapter to an already merged model. Omit the option for stock behavior.

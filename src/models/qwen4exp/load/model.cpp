@@ -63,7 +63,11 @@ int model(Context& context) {
         for (const auto& raw : o.lora_adapters) {
             LoraSpec spec;
             if (!parse_lora_spec(raw, spec, err)) return fatal_start_error("--lora: " + err);
-            if (spec.scale != 0.0f) specs.push_back(std::move(spec));
+            if (spec.scale == 0.0f) {
+                basalt::log::info("basalt lora", "skipping %s (scale=0)", spec.dir.c_str());
+                continue;
+            }
+            specs.push_back(std::move(spec));
         }
         if (!specs.empty()) {
             if (!adapters.open(specs, g, err)) return fatal_start_error("--lora: " + err);

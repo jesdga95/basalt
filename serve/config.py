@@ -82,6 +82,8 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 # engine flags that take several values, with their form; every other engine flag takes one
 # the engine flags of several values, with the names of their values
 ENGINE_VALUE_FORMS = {k: flag_table.facts(e)["parts"] for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "two"}
+# Emit an independent flag for each string in an append list.
+ENGINE_APPEND = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("action") == "append")
 # the engine flags that take one value or a comma-separated list (form "list"): a config list is joined with commas
 ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "list")
 
@@ -94,10 +96,10 @@ def engine_words(key: str, value) -> list[str]:
     """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
-    if name == "lora":
+    if name in ENGINE_APPEND:
         specs = value if isinstance(value, list) else [value]
         if not specs or any(not isinstance(s, str) or not s.strip() or s.startswith("--") for s in specs):
-            raise ValueError("lora expects a nonempty directory[:scale] or a list of them")
+            raise ValueError(f"{name} expects a nonempty string or a list of them")
         return [word for spec in specs for word in (flag, spec)]
     if isinstance(value, bool):
         return [flag] if value else []
@@ -481,7 +483,8 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     last = {g[0]: i for i, g in enumerate(groups)}
     items = []
     for i, g in enumerate(groups):
-        if (last[g[0]] != i and g[0] != "--lora") or (g[0] == "--conversation-cache-dir" and not debug):
+        repeated = g[0].removeprefix("--") in ENGINE_APPEND
+        if (last[g[0]] != i and not repeated) or (g[0] == "--conversation-cache-dir" and not debug):
             continue
         items.append(engine_item(g))
     if grammar is not None:
