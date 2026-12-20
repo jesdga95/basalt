@@ -576,7 +576,8 @@ int main(int argc, char** argv) {
     for (const int gr : {0, 120, 84, 70, 48, 36, 20, 16}) for (size_t l = 0; l < layers.size(); ++l) {
         const Layer& w = layers[l];
         grid = gr;
-        if (gr != 0 && l != 0 && l != 1 && l + 1 != layers.size()) continue;
+        // Cover the 84-CTA split with different qkv and z tile sizes (Q6_K and Q4_K).
+        if (gr != 0 && l != 0 && l != 1 && !(gr == 84 && l == 2) && l + 1 != layers.size()) continue;
         if (gr != 0 && !K::mid_chain_supported(mid_args(w, 1, true))) continue;
         if (!K::mid_chain_supported(mid_args(w, 1, true))) { std::printf("types %d/%d/%d: not supported by the mid chain\n", w.tq, w.tz, w.to); ++bad; continue; }
         for (int alias = 1; alias >= 0; --alias) {
