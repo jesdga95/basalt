@@ -29,6 +29,8 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
+inline uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+
 /// An MXFP8 matrix (type 46) [rows][K] on the card.
 struct Mx8 {
     const uint8_t* w = nullptr;
