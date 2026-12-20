@@ -631,6 +631,7 @@ class ReadBefore(BothPaths):
                 request, counts = v.encode(v.read(["img"], allowed=True))
                 self.assertEqual((carried(request), counts, calls), ([None], [7], [b"img"]))
                 seen = handed(v)
+                v.raw_keys.clear()                  # other pictures have pushed it out of the bounded map since
                 self.assertTrue(request.supply("media rows needed 0"))
                 self.assertEqual((carried(request), seen), ([SVE], [b"norm:img"]))
 

@@ -1,6 +1,7 @@
 """The file that hands a request's encoded pictures and videos to the engine, and the memory of those it has read."""
 from __future__ import annotations
 
+import hashlib
 import os
 import struct
 import threading
@@ -117,6 +118,11 @@ class MediaFile(os.PathLike):
             return False
         print(f"[server] media={len(self.jobs)} read again: {len(need - self.with_rows)} (their conversation is gone)", flush=True)
         pins = []
+        raw_keys = getattr(self.vision, "raw_keys", {})
+        with self.vision.lock:            # an image whose bytes are still as they came has to be normalized: its key says so,
+            for (kind, data, _), m in zip(self.jobs, self.media):       # and the bounded map may have dropped it since
+                if kind == "image" and (raw := hashlib.sha256(data).hexdigest()[:32]) != m.key:
+                    raw_keys[raw] = m.key
         try:
             self._write(self.vision._gather(self.jobs, pins, need))
         finally:
