@@ -24,6 +24,7 @@
 // Each output row runs the arithmetic of native_q5_k_mmvq / native_q6_k_mmvq / native_q8_0_mmvq with one column
 // (same q8_1 activation, same per-block order, same cross-warp and shuffle reduction), so the results are bitwise equal.
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/q6k_codes.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "attn_out_grouped.hpp"
@@ -154,7 +155,7 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = __vsubss4(vil | vih, 0x20202020);
+        const int vi = (int) q6k_center_bytes(vil | vih);
         sumf += d8[i] * (DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;

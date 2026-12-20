@@ -129,6 +129,9 @@ int main() {
     dstest::Verdict v;
     for (int type : {14, 13, 8, 46})
         for (int T : {1, 2, 3, 4, 6, 8}) run(type, T, true, v);
+    // Exercise odd multi-token widths where every Q6_K product reuses the same packed bytes.
+    run(14, 5, false, v);
+    run(14, 7, false, v);
     run(46, 16, true, v);
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
