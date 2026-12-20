@@ -173,8 +173,10 @@ constexpr int kKeyWords = kIdxDim / 4 + 1;
 template <int kKeys, int kThreads>
 constexpr int kKeyTileLoads = (kKeys * kKeyWords + kThreads - 1) / kThreads;
 
+// The array-reference bounds below are written out: a template-id with two arguments in such a bound is misparsed
+// by both the clang host front end and nvcc's device front end.
 template <int kKeys, int kThreads>
-__device__ __forceinline__ void key_tile_load(uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
+__device__ __forceinline__ void key_tile_load(uint32_t (&kw)[(kKeys * kKeyWords + kThreads - 1) / kThreads],
                                               const uint8_t* __restrict__ idx, int64_t cs, int64_t key0, int64_t n) {
 #pragma unroll
     for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
@@ -187,7 +189,7 @@ __device__ __forceinline__ void key_tile_load(uint32_t (&kw)[kKeyTileLoads<kKeys
 }
 
 template <int kKeys, int kThreads>
-__device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[kKeyTileLoads<kKeys, kThreads>],
+__device__ __forceinline__ void key_tile_store(const uint32_t (&kw)[(kKeys * kKeyWords + kThreads - 1) / kThreads],
                                                uint8_t (*sb)[kScoreLd], float* sks) {
 #pragma unroll
     for (int it = 0; it < kKeyTileLoads<kKeys, kThreads>; ++it) {
@@ -493,8 +495,10 @@ __global__ void __launch_bounds__(kAttnThreads, 2) attend_kernel(const float* __
     attend_tiles_stage<F, false>(q, ld_q, pos, sel, heads, top_k, scale, cache, (size_t) cs, chunks, parts, outs, nullptr, r0);
 }
 
+constexpr int kRowBlocksPerSm = 2;
+
 template <KvFmt F>
-__global__ void __launch_bounds__(kAttnThreads, 2) attend_rows_kernel(const float* __restrict__ q, int64_t ld_q,
+__global__ void __launch_bounds__(kAttnThreads, kRowBlocksPerSm) attend_rows_kernel(const float* __restrict__ q, int64_t ld_q,
                                                                       const int32_t* __restrict__ pos,
                                                                       const int32_t* __restrict__ sel, int heads,
                                                                       int top_k, float scale,
@@ -696,6 +700,14 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     const size_t slice = (size_t) std::min(rows, kAttnSlice);
     const size_t chunks = (size_t) attn_chunks(top_k, max_keys);
     return slice * chunks * kSdsaMaxHeads * (sizeof(Part) + kSdsaHeadDim * sizeof(float)) + 256;
+}
+
+int sdsa_pass_rows(int limit, void* stream) {
+    // One block per row. A few blocks in a last wave can cost nearly a full wave.
+    // Move them into the next pass when they share the last indexer tile with this wave.
+    const int wave = kRowBlocksPerSm * multiprocessors((cudaStream_t) stream);
+    const int full = limit / wave * wave;
+    return full && (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
 }
 
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

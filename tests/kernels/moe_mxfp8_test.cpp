@@ -77,19 +77,19 @@ void fill_mxfp4(uint8_t* dst, int64_t rows, int64_t cols, uint64_t seed) {
     }
 }
 
-// The MXFP4-weight product: experts of [256 x 512] with 0, 56, 67, 96, 97, 191 and 271 rows (0-row, 56-row
+// The MXFP4-weight product: experts of [256 x C] with 0, 56, 67, 96, 97, 191 and 271 rows (0-row, 56-row
 // warp_m=1 LiveMT=1 path, 96/97 block boundary, 191 just short of two full blocks and a tail past two blocks) gathered
 // from 91 tokens and scattered, against double precision over the stored activation codes and E2M1 codes; and a row
 // alone the same bits. The non-GATHER instantiation (ids = null, the down product's) runs the same pairs too.
-int mxfp4_section() {
-    const int R = 256, C = 512, tokens = 91;
+int mxfp4_section(int C) {
+    const int R = 256, tokens = 91;
     const int counts[] = {0, 56, 67, 96, 97, 191, 271};
     const int n = (int) (sizeof(counts) / sizeof(counts[0]));
     int pairs = 0;
     for (int c : counts) pairs += c;
     const size_t mat = (size_t) R * (C / 32) * sizeof(block_mxfp4);
     const size_t stride = (mat + 15) / 16 * 16;
-    std::vector<uint8_t> hw((size_t) n * stride + 64, 0);
+    std::vector<uint8_t> hw((size_t) n * stride, 0);
     for (int j = 0; j < n; ++j) fill_mxfp4(hw.data() + j * stride, R, C, 300 + j);
     std::mt19937 rng(9);
     std::normal_distribution<float> nd(0.0f, 0.5f);
@@ -466,7 +466,8 @@ int main(int argc, char** argv) {
         std::printf("FAIL parity!\n");
         return 1;
     }
-    if (mxfp4_section() != 0) {
+    // Five slices per row cycle the row starts through all four offsets inside a 16-byte segment.
+    if (mxfp4_section(512) != 0 || mxfp4_section(640) != 0) {
         std::printf("FAIL MXFP4 weights!\n");
         return 1;
     }
