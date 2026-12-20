@@ -30,22 +30,27 @@ __device__ __forceinline__ void codes4(int8_t* dst, float a, float b, float c, f
 }
 
 __device__ __forceinline__ float warp_amax(float a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
     return a;
+#else
+    // Each lane accumulates an absolute maximum from +0 with fmaxf.
+    // Its nonnegative, non-NaN bit pattern is ordered as an unsigned integer.
+    return __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(a)));
+#endif
 }
 /// The amax of a block of NT threads (each passing its own values' amax), on every thread. `red`: NT / 32 floats of
-/// shared memory; the block's threads all call it (it synchronizes).
-template <int NT>
+/// shared memory; the block's threads all call it. Reuse may be false when red is never written again.
+template <int NT, bool Reuse = true>
 __device__ __forceinline__ float block_amax(float a, float* red) {
     static_assert(NT % 32 == 0 && NT <= 1024);
     a = warp_amax(a);
     if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = a;
     __syncthreads();
-    a = red[0];
-#pragma unroll
-    for (int i = 1; i < NT / 32; ++i) a = fmaxf(a, red[i]);
-    __syncthreads();   // red may be reused
+    // Replicate the partial maxima across each warp so every lane gets the result.
+    a = warp_amax(red[(threadIdx.x & 31) % (NT / 32)]);
+    if constexpr (Reuse) __syncthreads();   // red may be reused
     return a;
 }
 

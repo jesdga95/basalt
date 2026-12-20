@@ -559,13 +559,7 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
         }
     }
     if constexpr (Out != NormOut::Half) {
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-        if (lane == 0) red[warp] = m;
-        __syncthreads();
-        float amax = 0.0f;
-#pragma unroll
-        for (int i = 0; i < kNormWarps; ++i) amax = fmaxf(amax, red[i]);
+        float amax = prefill::i8::block_amax<kNormWarps * 32, false>(m, red);
         if (amax_out != nullptr) {   // the TP pass: this rank's amax only
             if (threadIdx.x == 0) amax_out[t] = amax;
             return;

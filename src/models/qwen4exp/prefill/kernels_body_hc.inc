@@ -523,7 +523,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
             *reinterpret_cast<uint4*>(xn16 + row * N + i * 8) = make_uint4(o[0], o[1], o[2], o[3]);
         }
     }
-    amax = warp_max(amax);
+    amax = basalt::prefill::i8::warp_amax(amax);
     if (lane == 0) sh_m[wg] = amax;
 #pragma unroll
     for (int j = 0; j < HC; ++j) {
