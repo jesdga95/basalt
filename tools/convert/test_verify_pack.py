@@ -3,11 +3,12 @@ converted tensor checks, multi-chunk slices, expert-strided layouts, and worker 
 
     python3 -m unittest discover -s tools/convert -p 'test_verify_pack.py'"""
 import contextlib
+import ctypes
 import io
 import json
+import re
 import sys
 import tempfile
-import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -146,7 +147,7 @@ class VerifyPackTest(unittest.TestCase):
         d.update(kw)
         return type("A", (), d)()
 
-    def _build_pack(self, stem: str = "m", big_ple: bool = False) -> tuple[Path, Path]:
+    def _build_pack(self, stem: str = "m", big_ple: bool = False, quantized_gate: bool = False) -> tuple[Path, Path]:
         rng = np.random.default_rng(7)
         g = GGUFWriter()
         g.add("general.architecture", "qwen")
@@ -161,7 +162,11 @@ class VerifyPackTest(unittest.TestCase):
         else:
             g.add_f32("per_layer_token_embd.weight", rng.standard_normal((4, 6)).astype(np.float32))
         # Converted tensor (F32 holding exact BF16 values -> BF16 in dense, original F32 in gguf)
-        g.add_f32("blk.0.ffn_gate_inp.weight", small_ints(rng, (8, N_EXPERT)))
+        if quantized_gate:
+            blocks = b"".join(np.float16(0.125).tobytes() + rng.bytes(32) for _ in range(N_EXPERT))
+            g.add_raw("blk.0.ffn_gate_inp.weight", [32, N_EXPERT], "Q8_0", blocks)
+        else:
+            g.add_f32("blk.0.ffn_gate_inp.weight", small_ints(rng, (8, N_EXPERT)))
         # Plain float tensor (unconverted in both dense and gguf)
         g.add_f32("blk.0.attn_q.weight", rng.standard_normal((4, 8)).astype(np.float32))
         # Quantized non-expert tensor with non-multiple-of-8 byte size (3 * 34 = 102 bytes)
@@ -172,8 +177,34 @@ class VerifyPackTest(unittest.TestCase):
         g.add_raw("blk.0.ffn_down_exps.weight", [32, 3, N_EXPERT], "Q8_0", rng.bytes(3 * 34 * N_EXPERT))
         gguf = g.write(self.t / f"{stem}-00001-of-00001.gguf")
         pack = self.t / f"{stem}.basalt"
-        convert.convert(self._args([str(gguf)], pack))
+        convert.convert(self._args([str(gguf)], pack, compat_bf16=quantized_gate))
         return gguf, pack
+
+    def test_tensor_comparison_reads_windows_without_retaining_file_maps(self):
+        gguf, pack = self._build_pack("bounded")
+        m = ModelFile(str(pack))
+        layers, _, _ = verify_pack.parse_layout(m.read("experts.layout"))
+        _, _, _, off, blob = layers[0]
+        bad_pack = self.t / "bad_window.basalt"
+
+        def mutate(name, data):
+            if name != "experts":
+                return data
+            damaged = bytearray(data)
+            # The last expert falls outside the first group or the first 64-byte slice.
+            damaged[off + (N_EXPERT - 1) * blob + 97] ^= 1
+            return bytes(damaged)
+
+        rewrite_pack(pack, bad_pack, mutate)
+        for chunk in (64, 2 * blob):
+            with self.subTest(chunk=chunk), mock.patch.object(verify_pack, "CMP_CHUNK", chunk), \
+                    mock.patch.object(np, "memmap", side_effect=AssertionError("verifier mapped an entire file")):
+                ok, out = run_verify(pack, str(gguf), workers=2)
+                self.assertTrue(ok, out)
+                ok, out = run_verify(bad_pack, str(gguf), workers=2)
+                self.assertFalse(ok, out)
+                self.assertNotIn("sha256 MISMATCH", out)
+                self.assertIn("blk.0.ffn_gate_exps.weight: bytes differ", out)
 
     def test_contiguous_pass_and_multi_chunk_single_byte_mismatches(self):
         gguf, pack = self._build_pack("big", big_ple=True)
@@ -363,7 +394,7 @@ class VerifyPackTest(unittest.TestCase):
         self.assertNotIn("sha256 MISMATCH", out)
         self.assertIn("blk.0.ffn_gate_inp.weight: bytes differ from the source", out)
 
-    def test_workers_parameter_and_main_thread_memmap_prewarm(self):
+    def test_workers_parameter_and_sharded_reads(self):
         rng = np.random.default_rng(13)
         g1, g2 = GGUFWriter(), GGUFWriter()
         g1.add("general.architecture", "qwen")
@@ -391,27 +422,178 @@ class VerifyPackTest(unittest.TestCase):
         n_sections = len(ModelFile(str(pack)).names())
 
         real_pool = verify_pack.ThreadPoolExecutor
-        real_memmap = np.memmap
         for req_workers, expected_w in ((0, 1), (1, 1), (4, 4)):
             pool_sizes = []
-            memmap_on_main = []
 
             def tracked_pool(max_workers=None, *a, **kw):
                 pool_sizes.append(max_workers)
                 return real_pool(max_workers, *a, **kw)
 
-            def tracked_memmap(*a, **kw):
-                memmap_on_main.append(threading.current_thread() is threading.main_thread())
-                return real_memmap(*a, **kw)
-
             with mock.patch.object(verify_pack, "ThreadPoolExecutor", side_effect=tracked_pool), \
-                    mock.patch.object(np, "memmap", side_effect=tracked_memmap):
+                    mock.patch.object(np, "memmap", wraps=np.memmap) as memmap:
                 ok, out = run_verify(pack, [str(s1), str(s2)], workers=req_workers)
             self.assertTrue(ok, (req_workers, out))
             self.assertEqual(pool_sizes, [min(n_sections, expected_w), expected_w], req_workers)
-            # 2 source shards + 1 pack file, all mapped on the main thread
-            self.assertEqual(len(memmap_on_main), 3, req_workers)
-            self.assertTrue(all(memmap_on_main), req_workers)
+            memmap.assert_not_called()
+
+
+def same_report(out: str) -> str:
+    """The report without the timing on its last line."""
+    return re.sub(r" in \d+ s$", "", out.rstrip("\n"))
+
+
+class BoundedPathTest(unittest.TestCase):
+    """--max-ram reads the tensors in slices instead of mapping the files; every check and line printed stays the same."""
+    setUp, tearDown = VerifyPackTest.setUp, VerifyPackTest.tearDown
+    _args, _build_pack = VerifyPackTest._args, VerifyPackTest._build_pack
+
+    def both(self, pack, gguf, workers=2):
+        ok_a, out_a = run_verify(pack, gguf, workers=workers)
+        real_memmap = np.memmap
+        maps = []
+
+        def no_memmap(*a, **kw):
+            maps.append(a)
+            return real_memmap(*a, **kw)
+
+        buf = io.StringIO()
+        with mock.patch.object(np, "memmap", side_effect=no_memmap), contextlib.redirect_stdout(buf):
+            ok_b = verify_pack.verify(str(pack), gguf, workers=workers, max_ram=256 << 20)
+        self.assertEqual(maps, [], "the bounded path maps no file")
+        self.assertEqual((ok_a, same_report(out_a)), (ok_b, same_report(buf.getvalue())))
+        return ok_a, out_a
+
+    def test_same_result_and_output_clean_and_corrupted(self):
+        for stem, big in (("bexp", False), ("bbig", True)):
+            gguf, pack = self._build_pack(stem, big_ple=big)
+            ok, out = self.both(pack, str(gguf))
+            self.assertTrue(ok, out)
+            m = ModelFile(str(pack))
+            meta = json.loads(m.read("meta"))
+            rows = verify_pack.parse_index(m.read("dense.index"))
+            conv = "blk.0.ffn_gate_inp.weight"
+            layers, _, _ = verify_pack.parse_layout(m.read("experts.layout"))
+            ple = meta["tensors"]["per_layer_token_embd.weight"]
+            flips = {
+                "gguf-start": ("gguf", ple["offset"]),
+                "gguf-end": ("gguf", ple["offset"] + ple["bytes"] - 1),
+                "dense-plain": ("dense", int(rows["blk.0.attn_q.weight"][3]) + 7),
+                "dense-converted": ("dense", int(rows[conv][3]) + 1),
+                "experts-middle": ("experts", layers[0][3] + 2 * layers[0][4] + 5),
+            }
+            if big:
+                flips["gguf-past-chunk"] = ("gguf", ple["offset"] + verify_pack.CMP_CHUNK + 17)
+            for label, (section, pos) in flips.items():
+                with self.subTest(pack=stem, flip=label):
+                    bad = self.t / f"{stem}-{label}.basalt"
+
+                    def mutate(name, data, section=section, pos=pos):
+                        if name != section:
+                            return data
+                        b = bytearray(data)
+                        b[pos] ^= 1
+                        return bytes(b)
+
+                    rewrite_pack(pack, bad, mutate)
+                    ok, out = self.both(bad, str(gguf))
+                    self.assertFalse(ok, out)
+                    self.assertIn("bytes differ from the source", out)
+
+    def test_workers_lowered_to_fit_and_size_parsing(self):
+        gguf, pack = self._build_pack("bw")
+        sizes = []
+        real_pool = verify_pack.ThreadPoolExecutor
+
+        def tracked_pool(max_workers=None, *a, **kw):
+            sizes.append(max_workers)
+            return real_pool(max_workers, *a, **kw)
+
+        with mock.patch.object(verify_pack, "ThreadPoolExecutor", side_effect=tracked_pool), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(verify_pack.verify(str(pack), str(gguf), workers=16, max_ram=3 * verify_pack.RAM_PER_WORKER))
+        self.assertEqual(sizes[-1], 3)
+        self.assertEqual(verify_pack.parse_size("4G"), 4 << 30)
+        self.assertEqual(verify_pack.parse_size("512MiB"), 512 << 20)
+        self.assertEqual(verify_pack.parse_size("1000"), 1000)
+        with self.assertRaises(ValueError):
+            verify_pack.parse_size("0")
+        for invalid in ("nan", "inf", "0.1", "10000000T"):
+            with self.assertRaises(ValueError):
+                verify_pack.parse_size(invalid)
+        with self.assertRaisesRegex(verify_pack.S.ConvertError, "at least 64 MiB"):
+            verify_pack.verify(str(pack), str(gguf), max_ram=verify_pack.RAM_PER_WORKER - 1)
+
+    def test_dense_conversion_blocks_and_last_chunk_corruption(self):
+        for quantized in (False, True):
+            gguf, pack = self._build_pack(f"chunks-{quantized}", quantized_gate=quantized)
+            name = "blk.0.ffn_gate_inp.weight"
+            calls = []
+            real_convert = verify_pack.S.convert_tensor
+
+            def tracked(n, ty, raw, *args, name=name, calls=calls, real_convert=real_convert):
+                if n == name:
+                    calls.append(raw.size)
+                return real_convert(n, ty, raw, *args)
+
+            # Force several conversion chunks for both float and quantized source tensors. Patch with the plain
+            # function, not a Mock: a Mock keeps every call's arguments, and in the stock path `raw` is a view of the
+            # shard's memmap, which then stays open and Windows cannot delete the temp folder in tearDown.
+            with mock.patch.object(verify_pack, "CONVERT_VALUES", 8), \
+                    mock.patch.object(verify_pack.S, "convert_tensor", tracked):
+                ok, out = self.both(pack, str(gguf))
+            self.assertTrue(ok, out)
+            self.assertGreater(len(calls), 2)
+            self.assertTrue(all(n <= 34 for n in calls[1:]), calls)
+            m = ModelFile(str(pack))
+            row = verify_pack.parse_index(m.read("dense.index"))[name]
+            off, size = int(row[3]), int(row[4])
+            bad = self.t / f"chunks-{quantized}-bad.basalt"
+
+            def flip(section, data, off=off, size=size):
+                if section != "dense":
+                    return data
+                b = bytearray(data)
+                b[off + size - 1] ^= 1
+                return bytes(b)
+
+            rewrite_pack(pack, bad, flip)
+            with mock.patch.object(verify_pack, "CONVERT_VALUES", 8):
+                ok, out = self.both(bad, str(gguf))
+            self.assertFalse(ok, out)
+            self.assertIn(f"{name}: bytes differ from the source", out)
+
+    def test_quantized_pack_cap_refused_without_bypassing_default_dispatch(self):
+        gguf, pack = self._build_pack("quantized-dispatch")
+        def add_quantized_from(section, data):
+            if section == "meta":
+                meta = json.loads(data)
+                meta["quantized_from"] = {}
+                return json.dumps(meta).encode()
+            return data
+        quantized = self.t / "quantized-dispatch-tagged.basalt"
+        rewrite_pack(pack, quantized, add_quantized_from)
+        with mock.patch("hy4flash_bf16.verify", return_value=True) as verify_bf16:
+            self.assertTrue(verify_pack.verify(str(quantized), str(gguf), workers=3))
+            verify_bf16.assert_called_once_with(str(quantized), str(gguf), 3)
+            with self.assertRaisesRegex(verify_pack.S.ConvertError, "omit it to verify this pack"):
+                verify_pack.verify(str(quantized), str(gguf), max_ram=256 << 20)
+            self.assertEqual(verify_bf16.call_count, 1)
+
+    def test_windows_working_set_restored_on_error(self):
+        for state in (0, 1 | 4, 1 | 8, 2 | 4):
+            k32 = mock.Mock()
+            def get_limits(_h, lo, hi, flags, state=state):
+                lo._obj.value, hi._obj.value, flags._obj.value = 123, 456, state
+                return 1
+            k32.GetProcessWorkingSetSizeEx.side_effect = get_limits
+            k32.GetCurrentProcess.return_value = 7
+            with mock.patch.object(sys, "platform", "win32"), \
+                    mock.patch.object(ctypes, "WinDLL", return_value=k32, create=True), \
+                    self.assertRaisesRegex(RuntimeError, "test failure"), verify_pack._working_set_cap(256 << 20):
+                raise RuntimeError("test failure")
+            restore = (1 if state & 1 else 2) | (4 if state & 4 else 8)
+            self.assertEqual(k32.SetProcessWorkingSetSizeEx.call_args_list,
+                             [mock.call(7, 16 << 20, 256 << 20, 2 | 4), mock.call(7, 123, 456, restore)])
 
 
 if __name__ == "__main__":

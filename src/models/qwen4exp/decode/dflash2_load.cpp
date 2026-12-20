@@ -362,8 +362,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     host.clear();
     host.shrink_to_fit();
-    // the rings: a window and a block past it, so a block's own cells never cover a position the window still reads
-    cap_ = c_.window + 64;
+    cap_ = ring_cells(c_);
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
     from_.assign(rings_.size(), 0);
     if (!rings_for(0, err)) return false;

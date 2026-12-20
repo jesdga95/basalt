@@ -140,6 +140,19 @@ int main() {
         bad4 += std::memcmp(got.data(), want.data(), (size_t) values * sizeof(float)) != 0;
     }
     std::printf("Q6_K rows, 512 random super-blocks: %s\n", bad4 ? "FAIL" : "bit-exact with ggml");
+    // E4M3 lookup table: all 256 codes bit-exact against the ldexp definition (including -0.0 and NaN -> 0.0).
+    int bad_e4m3 = 0;
+    for (int c = 0; c < 256; ++c) {
+        const int e = (c >> 3) & 15, m = c & 7;
+        float want = 0.f;
+        if (!(e == 15 && m == 7)) {
+            want = e == 0 ? std::ldexp((float) m, -9) : std::ldexp(1.f + (float) m * 0.125f, e - 7);
+            if (c & 0x80) want = -want;
+        }
+        const float got_v = basalt::e4m3_to_fp32((uint8_t) c);
+        bad_e4m3 += std::memcmp(&got_v, &want, sizeof(float)) != 0;
+    }
+    std::printf("E4M3 LUT, all 256 codes: %s\n", bad_e4m3 ? "FAIL" : "bit-exact");
     // MXFP8: 512 random rows against the definition (an E4M3 code times 2^(scale - 127) per 32 values). The scales keep
     // every product finite; the reserved NaN code reads as 0.
     int bad5 = 0;
@@ -188,5 +201,5 @@ int main() {
                        engram_row_bytes(kEngramIq4Nl, 33) == 0 && engram_row_bytes(kEngramQ5K, 0) == 0 &&
                        engram_row_bytes(8, 256) == 0;
     std::printf("row sizes: %s\n", sizes ? "ok" : "FAIL");
-    return bad || bad2 || bad3 || bad4 || bad5 || !sizes ? 1 : 0;
+    return bad || bad2 || bad3 || bad4 || bad5 || bad_e4m3 || !sizes ? 1 : 0;
 }

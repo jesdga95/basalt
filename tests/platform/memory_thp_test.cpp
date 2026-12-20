@@ -349,6 +349,16 @@ int working_set_ledger_cases() {
         check(l.hold(8 * GiB) && l.minimum() == base + 9 * GiB + slack, "a large park raises the minimum");
         check(l.release(8 * GiB) && l.minimum() == before, "and releasing it lowers the minimum to where it was");
     }
+    {   // a small lock in a large process, followed by growth and the last unlock
+        WorkingSetLedger l(base);
+        check(l.hold(MiB), "raise for a small region");
+        check(l.soft_maximum(base, 16 * GiB) == 16 * GiB + slack, "a hold leaves resident pages alone");
+        check(l.soft_maximum(base, MiB) == l.minimum() + slack, "a small process leaves room above the minimum");
+        check(l.soft_maximum(32 * GiB, 16 * GiB) == 32 * GiB, "keep a larger original maximum");
+        check(l.release(MiB) && l.minimum() == base, "restore the minimum after a small region");
+        check(l.soft_maximum(base, 20 * GiB) == 20 * GiB + slack, "release uses the new resident size");
+        check(l.soft_maximum(base, UINT64_MAX - MiB) == UINT64_MAX, "adding slack does not wrap");
+    }
     {   // over-release is clamped; a refused raise leaves the old minimum in force and is retried by the next hold
         WorkingSetLedger l(base);
         l.hold(1 * GiB);
@@ -358,6 +368,13 @@ int working_set_ledger_cases() {
         l.refused(prev);
         check(l.minimum() == prev && l.held() == 2 * GiB, "a refused minimum stays at what was in force");
         check(l.hold(1 * MiB) && l.minimum() == base + 2 * GiB + 1 * MiB + slack, "the next hold asks again");
+    }
+    {
+        WorkingSetLedger l(base);
+        const uint64_t fill = slack - 16 * MiB;
+        l.hold(1 * GiB);
+        check(l.hold(fill) && l.minimum() == base + 1 * GiB + fill + slack,
+              "a hold leaving 16 MiB above the held bytes still raises the minimum");
     }
     std::printf("working-set ledger: %s\n", fail ? "FAILED" : "OK");
     return fail;

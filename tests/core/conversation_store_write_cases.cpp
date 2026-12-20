@@ -138,7 +138,7 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
     std::vector<int32_t> old_ids(300);
     for (size_t i = 0; i < old_ids.size(); ++i) old_ids[i] = (int32_t) (i * 3 + 1);
     const SavedConversation old = chat(old_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
-    const SavedConversation same = image(old_ids, {});
+    const SavedConversation same = chat(old_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
     std::vector<int32_t> longer_ids = old_ids;
     longer_ids.resize(5000, 19);
     const SavedConversation longer = chat(longer_ids, {{old_ids.size(), ConversationCheckpoint::kTurnEnd}});
@@ -198,8 +198,8 @@ void failed_write_keeps_stored(const std::string& dir, uint64_t id) {
         const auto updated = d.best(prompt.data(), prompt.size(), {}, true);
         SavedConversation replacement;
         CHECK(updated.tokens == (int64_t) old_ids.size() && d.load(updated, replacement, err));
-        CHECK(same_state(replacement.live, same.live) && same_kv(replacement.kv, same.kv));
-        CHECK(d.stats().files == 2 && files_of(dir, 0).size() == 2 && files_of(dir, 's').empty());
+        CHECK(same_state(replacement.live, same.checkpoints[0]) && same_kv(replacement.kv, same.kv));
+        CHECK(d.stats().files == 2 && files_of(dir, 0).size() == 2 && files_of(dir, 's').size() == 1);
     }
     remove_dir(dir);
     // what a write that was cut short left behind goes at open once it is an hour old; a newer one may be in progress
@@ -260,6 +260,29 @@ void index_before_name(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// A host allocation that fails while a conversation is read back (Windows refuses one at its commit limit, whatever
+// RAM is free) ends that load with an error, not with an exception out of the store: the file stays, and the next load
+// of the same match reads it.
+void failed_allocation_in_load(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    CHECK(st.write(source(x), err));
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    CHECK(m.tokens == (int64_t) ids.size());
+    SavedConversation got;
+    fail_new_of = ids.size() * sizeof(int32_t);   // the entry's tokens, copied at the start of the read
+    CHECK(!st.load(m, got, err) && err == "conversation store: allocation failed");
+    CHECK(fail_new_of == 0 && st.stats().files == 1);
+    fail_new_of = 0;
+    CHECK(st.load(m, got, err));
+    CHECK(same_state(got.live, x.live) && same_kv(got.kv, x.kv));
+    remove_dir(dir);
+}
+
 // A match names its entry: once the index has changed under it, a load reads that entry where it is now, and refuses
 // once it has left the index, never reading the conversation that took its place.
 void stale_match(const std::string& dir, uint64_t id) {
@@ -271,11 +294,6 @@ void stale_match(const std::string& dir, uint64_t id) {
     };
     const std::vector<int32_t> a_ids = ids_of(9001, 1), b_ids = ids_of(9001, 2);
     const SavedConversation b = image(b_ids, {1000});
-    const auto next_turn = [](std::vector<int32_t> ids) {
-        const size_t turn = ids.size();
-        for (int i = 0; i < 5000; ++i) ids.push_back(11 + i);
-        return image(ids, {1000, turn});
-    };
     Store st;
     CHECK(st.open(dir, id, 1ull << 30, err));
     CHECK(st.put(image(a_ids, {1000}), 1ull << 30) && st.put(SavedConversation(b), 1ull << 30));
@@ -283,17 +301,17 @@ void stale_match(const std::string& dir, uint64_t id) {
     const std::vector<int32_t> p = prompt_at(b_ids, b_ids.size());
     const auto m = st.best(p.data(), p.size(), {}, true);
     CHECK(m.tokens == (int64_t) b_ids.size());
-    // a's next turn takes a's place: b's moves
-    CHECK(st.put(next_turn(a_ids), 1ull << 30));
+    // Rewriting a replaces its entry and shifts b.
+    CHECK(st.put(image(a_ids, {1000}), 1ull << 30));
     st.flush();
     SavedConversation got;
     CHECK(st.load_bytes(m) > 0 && st.load(m, got, err));
     CHECK(got.live.ids == b_ids && same_state(got.live, b.live) && same_kv(got.kv, b.kv));
-    // b's next turn takes b's: the match is gone
-    CHECK(st.put(next_turn(b_ids), 1ull << 30));
+    // Rewriting b invalidates its old match.
+    CHECK(st.put(SavedConversation(b), 1ull << 30));
     st.flush();
     CHECK(st.load_bytes(m) == 0 && !st.load(m, got, err));
-    CHECK(st.stats().files == 2 && st.stats().dropped == 2);
+    CHECK(st.stats().files == 2 && st.stats().evicted == 0);
     remove_dir(dir);
 }
 
@@ -336,8 +354,8 @@ void touched_evicted_last(const std::string& dir, uint64_t id) {
 }
 
 // A write from a source against the budget: a conversation larger than it is not begun, one its files exceed is
-// written but not put in place, so it evicts nothing, and the files of a dropped conversation that a read still holds
-// open do not push the one just written out.
+// written but not put in place, so it evicts nothing. A read-held conversation that cannot be evicted leaves
+// insufficient room for a new write, without removing the current conversation.
 void written_within_budget(const std::string& dir, uint64_t id) {
     std::string err;
     std::vector<int32_t> ids, other(9001);
@@ -383,6 +401,21 @@ void written_within_budget(const std::string& dir, uint64_t id) {
         CHECK(st.write(source(x), err));
         one = dir_bytes(dir);
     }
+    {   // A direct streamed write reserves its footprint while reading its source.
+        Store direct;
+        CHECK(direct.open(dir + "-active", id, std::max(state, one) + 1, err));
+        bool attempted = false;
+        CHECK(direct.write(source(x), err, [&] {
+            if (attempted) return;
+            attempted = true;
+            CHECK(direct.stats().counted >= state);
+            CHECK(!direct.put(SavedConversation(y), 1ull << 30));
+            CHECK(direct.stats().refused_budget == 1);
+        }));
+        CHECK(attempted && direct.holds(ids, {}, true));
+        CHECK(direct.stats().counted == dir_bytes(dir + "-active"));
+        remove_dir(dir + "-active");
+    }
     Store st;
     CHECK(st.open(dir, id, one + one / 2, err));
     const std::vector<int32_t> p = prompt_at(ids, ids.size());
@@ -390,15 +423,132 @@ void written_within_budget(const std::string& dir, uint64_t id) {
     SavedConversation whole, part;
     std::unique_ptr<ConversationKvRead> kv;
     CHECK(m.tokens == (int64_t) ids.size() && st.load(m, whole, err) && st.load(m, part, err, &kv) && kv);
-    CHECK(st.write(source(y), err));   // the budget drops x, whose files the read holds
-    CHECK(st.stats().files == 1 && st.stats().evicted == 1 && dir_bytes(dir) > one);
+    // The read holds x's files. Refuse y before writing anything, without losing x.
+    CHECK(!st.may_take(source(y).bytes()));
+    CHECK(!st.write(source(y), err));
+    CHECK(st.stats().files == 1 && st.stats().evicted == 0 && st.holds(ids, {}, true));
+    CHECK(st.stats().counted <= st.stats().budget);
     std::vector<ConversationKv> got;
-    CHECK(kv && read_kv(*kv, part.kv, got, err) && same_kv(got, whole.kv));
+    CHECK(kv && read_kv(*kv, part.kv, got, err) && same_kv(got, whole.kv));   // the read goes on, undestroyed
     kv.reset();
-    CHECK(files_of(dir, 0).size() == 1 && files_of(dir, 'b').size() == 2);
-    const std::vector<int32_t> q = prompt_at(other, other.size());
-    check_kv_read(st, st.best(q.data(), q.size(), {}, true));
+    CHECK(dir_bytes(dir) == one);   // the original conversation is still indexed
+    CHECK(!st.holds(other, {}, true));
+    CHECK(st.write(source(y), err) && st.holds(other, {}, true));
+    CHECK(st.stats().counted <= st.stats().budget);
     remove_dir(dir);
+}
+
+// A queued write counts against the budget: the queued image counts by its estimate before any file exists, and a
+// second image that cannot stay beside it is refused while the first write is still queued or under way (nothing is
+// evictable, so no write is evicted early).
+void queued_writes_count_against_budget(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids, other(9001);
+    for (size_t i = 0; i < other.size(); ++i) other[i] = (int32_t) (i * 5 + 2);
+    const SavedConversation a = shaped(kShapes[1], ids);   // the largest shape: its write takes milliseconds
+    const SavedConversation b = image(other, {1000});
+    Store st;
+    CHECK(st.open(dir, id, a.bytes(), err));   // a budget one image fills exactly: two cannot stay together
+    {
+        auto held = ConversationStoreFixture::hold_writer(st);
+        CHECK(st.put(SavedConversation(a), 1ull << 30));
+        CHECK(st.stats().counted > 0 && st.queued_bytes() > 0);   // before any file exists
+        CHECK(!st.put(SavedConversation(b), 1ull << 30));   // nothing evictable: a's write is not evicted early
+        CHECK(st.stats().refused_budget == 1);
+    }
+    st.flush();
+    CHECK(st.stats().written >= 1);
+    remove_dir(dir);
+}
+
+// Files a read holds open count against the budget: after clear() dropped the conversation, the part files its read
+// still holds stay counted and the read is not destroyed; an image that does not fit what is left is refused (nothing
+// is evictable), and once the read is closed the held files go and the refusal gives way to admission.
+void read_held_files_count_against_budget(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids, other(9001);
+    for (size_t i = 0; i < other.size(); ++i) other[i] = (int32_t) (i * 5 + 2);
+    const SavedConversation x = shaped(kShapes[0], ids);
+    const SavedConversation y = image(other, {1000});
+    uint64_t x_files = 0, held = 0;
+    {   // measure x's footprint on disk and the part files a read of x still holds after clear() dropped its entry
+        Store probe;
+        CHECK(probe.open(dir + "-sizes", id, 1ull << 30, err));
+        CHECK(probe.write(source(x), err));
+        x_files = probe.stats().counted;   // x's files as the budget counts them
+        const std::vector<int32_t> p = prompt_at(ids, ids.size());
+        const auto m = probe.best(p.data(), p.size(), {}, true);
+        SavedConversation pw;
+        std::unique_ptr<ConversationKvRead> pkv;
+        CHECK(m.tokens == (int64_t) ids.size() && probe.load(m, pw, err, &pkv) && pkv);
+        CHECK(probe.clear().conversations == 1);
+        held = probe.stats().counted;   // the read-held part files
+        CHECK(held > 0);
+        pkv.reset();
+        remove_dir(dir + "-sizes");
+    }
+    // the budget leaves room for x's files and for y alone, but not for the read-held files beside y: y is refused
+    // while the read is open (nothing evictable makes room), and admitted once the read closed and the held files went
+    const uint64_t budget = std::max(x_files, y.bytes()) + (4ull << 20);
+    Store st;
+    CHECK(st.open(dir, id, budget, err));
+    CHECK(st.write(source(x), err));
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    SavedConversation whole, part;
+    std::unique_ptr<ConversationKvRead> kv;
+    CHECK(m.tokens == (int64_t) ids.size() && st.load(m, whole, err) && st.load(m, part, err, &kv) && kv);
+    CHECK(st.clear().conversations == 1);
+    CHECK(st.stats().files == 0 && st.stats().counted > 0);   // the read still holds x's part files: they count
+    CHECK(st.stats().counted == dir_bytes(dir));   // includes the conversation file held by the read
+    CHECK(!st.put(SavedConversation(y), 1ull << 30));   // nothing evictable: the held files beside y are over budget
+    CHECK(st.stats().refused_budget == 1);
+    std::vector<ConversationKv> got;
+    CHECK(kv && read_kv(*kv, part.kv, got, err) && same_kv(got, whole.kv));   // the read goes on, undestroyed
+    kv.reset();
+    CHECK(st.stats().counted == 0);   // the read closed: the held files went
+    CHECK(st.put(SavedConversation(y), 1ull << 30));
+    st.flush();
+    CHECK(st.stats().files == 1 && st.holds(y.live.ids, y.live.imgs, y.cvec));
+    remove_dir(dir);
+}
+
+// Refusal at the projected budget boundary, then release after an LRU trim: while a's write is queued, a second
+// image is refused (nothing is evictable).  Once a is on disk and jobless, the same image is over the projected
+// boundary but room is made by evicting a (LRU), and it is queued and written.
+void refusal_releases_after_lru_trim(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids, other(13001);
+    for (size_t i = 0; i < other.size(); ++i) other[i] = (int32_t) (i * 5 + 2);
+    const SavedConversation a = shaped(kShapes[1], ids);   // the largest shape: its write takes milliseconds
+    const SavedConversation b = image(other, {1000});
+    uint64_t files_bytes = 0;
+    {   // measure what a's files hold once written: the budget holds them, and not a and b together
+        Store probe;
+        CHECK(probe.open(dir + "-sizes", id, 1ull << 30, err));
+        CHECK(probe.put(SavedConversation(a), 1ull << 30));
+        probe.flush();
+        files_bytes = probe.stats().bytes;
+        remove_dir(dir + "-sizes");
+    }
+    Store st;
+    CHECK(st.open(dir, id, std::max<uint64_t>(a.bytes(), files_bytes) + 1, err));
+    {
+        auto held = ConversationStoreFixture::hold_writer(st);
+        CHECK(st.put(SavedConversation(a), 1ull << 30));
+        CHECK(!st.put(SavedConversation(b), 1ull << 30));   // the projected total is over and nothing is evictable
+        CHECK(st.stats().refused_budget == 1);
+    }
+    st.flush();   // a is written; its files fit the budget, so nothing was trimmed
+    // a is on disk and jobless now: the second put(b) is over the projected boundary, makes room by evicting a
+    // (LRU trim), and is queued — race-free
+    CHECK(st.fits(b.bytes(), 1ull << 30));   // reclaimable blocks are part of the LRU room, not only metadata
+    CHECK(st.put(SavedConversation(b), 1ull << 30));
+    CHECK(st.stats().evicted >= 1);
+    st.flush();
+    CHECK(st.stats().files == 1 && st.holds(b.live.ids, b.live.imgs, b.cvec));
+    remove_dir(dir);
+
 }
 
 // A conversation queued again under the name of the file a read holds open: written, its new file stays when the read
