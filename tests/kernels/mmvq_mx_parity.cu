@@ -10,6 +10,7 @@
 //
 //     build/mmvq_mx_parity [--bench]    --bench: decode GB/s (one and eight columns) and prompt TFLOPS at the model's shapes
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 
@@ -227,6 +228,21 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
         }
         std::snprintf(what, sizeof what, "%s [%d x %d]: frozen single-column output", tn, n_out, n_in);
         check(hash == frozen, what);
+        // A dependent product may prefetch weights but must wait for fresh activations.
+        for (int cols : {1, 4}) {
+            if (cols > max_cols) continue;
+            ck(cudaMemsetAsync(d_q, 0, qrow * cols, s), "clear input");
+            const basalt::kernels::PdlScope scope(true, true);
+            native_quantize_q8_1(d_x, d_q, n_in, cols, s);
+            native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, cols, s);
+            ck(cudaStreamSynchronize(s), "dependent product");
+            const auto y = host(d_y, (size_t) n_out * cols);
+            bool equal = true;
+            for (int c = 0; c < cols; ++c)
+                equal &= std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), sizeof(float) * n_out) == 0;
+            std::snprintf(what, sizeof what, "%s [%d x %d]: producer and %d-column product", tn, n_out, n_in, cols);
+            check(equal, what);
+        }
     }
     bool same = true;
     for (int T : {2, 3, 4, 6, 8, 9, 16, 17, 31, 33, 40}) {
