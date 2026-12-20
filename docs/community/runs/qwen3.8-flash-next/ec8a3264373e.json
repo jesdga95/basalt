@@ -1,0 +1,38 @@
+{
+  "submitter": "ubuntus",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX PRO 5000 Blackwell",
+      "vram_gib": 48,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.6,
+      "sm_mhz": 2520,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 93,
+  "cpu": "AMD Ryzen 9 7950X, 16 cores",
+  "ram_gbps": 67.1,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8667.4,
+  "prefill_64k_tps": 10110.3,
+  "decode_tps": 400.8,
+  "decode_conv_tps": 277.4,
+  "decode_struct_tps": 480.2,
+  "decode_prose_tps": 246.4,
+  "accept_conv_pct": 70.6,
+  "accept_struct_pct": 98.0,
+  "accept_prose_pct": 66.1,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
