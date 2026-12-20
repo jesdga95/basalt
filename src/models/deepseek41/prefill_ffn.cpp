@@ -263,10 +263,9 @@ bool PrefillFfnImpl::prepare_routed(int il, int T, const int32_t* ids, void* str
 bool PrefillFfnImpl::stage_next(int il, std::string& err) {
     const int next = il + 1 - tier_lo_;
     if (!tier_ || (size_t) next >= recent_.size()) return true;
-    const int count = prefillp::EarlyExperts::limit(layer_tokens_[(size_t) next]);
-    if (!count) return true;
     const ExpertLayer& layer = m_.pack().experts[(size_t) (il + 1)];
-    if (!direct_weights(layer, g_)) return true;
+    const int count = prefillp::EarlyExperts::limit(layer_tokens_[(size_t) next], layer.has_per_expert());
+    if (!count || !direct_weights(layer, g_)) return true;
     // The current layer has consumed both groups, including any slots exchanged between the two buffers.
     if (!stage_ok(cudaStreamWaitEvent(copy_, h_done_[il & 1], 0), err)) return false;
     const size_t stride = staged_stride(layer);
@@ -353,7 +352,6 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
     const bool zero_copy = direct_weights(el, g_);
     const bool early = il == early_layer_;
     early_layer_ = -1;
-    if (early) early_.match(used);
     const int tl = il - tier_lo_;
     if ((size_t) tl < recent_.size())
         recent_[(size_t) tl].assign(used.begin(),
@@ -377,6 +375,7 @@ bool PrefillFfnImpl::routed(int il, int T, const float* x, const int32_t* ids, c
             ++nb;
         }
         const uint64_t group = launch_ - first;
+        if (early && group == 0) early_.match(used, nb);
         Stage& B = stage_[launch_++ & 1];
         // Reuse the pinned arrays once copied, and the same set of device slots once consumed.
         if (!stage_ok(cudaEventSynchronize(B.copied), err) || !stage_ok(cudaStreamWaitEvent(copy_, B.done, 0), err))

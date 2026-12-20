@@ -49,7 +49,8 @@ inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos ==
 // Two launches share these slots. A short layer leaves less time to copy before its first product.
 struct EarlyExperts {
     static constexpr int kSlots = 2 * kStageExperts;
-    static int limit(int rows) { return std::clamp(rows / 32, 0, kSlots); }
+    // An early copy uses the layer's blob size. A per-expert layout can pack a smaller blob at the end of RAM.
+    static int limit(int rows, bool per_expert) { return per_expert ? 0 : std::clamp(rows / 32, 0, kSlots); }
 
     struct Slot {
         int expert = -1;
@@ -63,17 +64,21 @@ struct EarlyExperts {
     Slot slots[kSlots];
 
     // Match both groups before assigning misses. A hit in the second group may occupy the first buffer.
-    void match(const std::vector<int>& used) {
-        const auto end = used.begin() + std::min<size_t>(used.size(), kSlots);
+    void match(const std::vector<int>& used, int first) {
+        const auto end = used.begin() + std::min<size_t>(used.size(), first + kStageExperts);
         Slot ordered[kSlots];
         uint8_t* spare[kSlots];
         int n = 0;
         for (const Slot& s : slots) {
             // An empty slot has expert -1, which no routed ID equals.
             const auto it = std::lower_bound(used.begin(), end, s.expert);
-            if (it != end && *it == s.expert && !ordered[it - used.begin()].src) {
-                ordered[it - used.begin()] = s;
-                continue;
+            if (it != end && *it == s.expert) {
+                const int i = (int) (it - used.begin());
+                Slot& dest = ordered[i < first ? i : kStageExperts + i - first];
+                if (!dest.src) {
+                    dest = s;
+                    continue;
+                }
             }
             spare[n++] = s.dst;
         }
