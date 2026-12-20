@@ -120,7 +120,7 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l);
-    cudaError_t alloc_all();
+    cudaError_t alloc_all(uint64_t& before_work);
     bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -152,6 +152,7 @@ private:
         uint64_t bytes;
         const uint8_t* peer = nullptr;
         int card = -1, bk = -1;   // its second card (ExpertTier::peers) and slot in the bounce
+        bool ready = false;       // already in this staging slot for the first pass
         bool batch = false;       // `host` is page-locked memory: copied in with the layer's others in one batched call
     };
     // A second card's homes have no RAM place: each crosses to page-locked memory on that card's own link, then to the
