@@ -324,6 +324,9 @@ public:
 
 private:
     Flow prepare_image() override;
+    void shift_media(int64_t delta) override {
+        for (Block& b : blocks_) b.at += delta;
+    }
     Flow admit_room() override;
     Flow decode() override;
     Flow complete_begin() override;

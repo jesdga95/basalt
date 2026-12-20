@@ -42,7 +42,8 @@ struct TestRuntime final : Runtime {
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
-    bool slot0_solo() const override { return false; }
+    bool solo0 = false;
+    bool slot0_solo() const override { return solo0; }
     void enc_command(const std::string&) override {}
     size_t spill_to_disk(bool, size_t) override { return 0; }
     bool park_idle_engine(std::string&) override { return false; }
@@ -54,10 +55,20 @@ struct TestRequest final : Request {
     using Request::Request;
     using Request::prepare_prompt;
     using Request::respell_prompt;
+    using Request::restore;
+    using Request::geni;
+    using Request::ppl;
     using Request::ids;
     using Request::ids32;
     using Request::n;
     using Request::max_new;
+    using Request::resume;
+    using Request::resumed_partial;
+    using Request::resumed_from0;
+    using Request::resumed_chunk;
+    int shift_calls = 0;
+    int64_t shift_delta = 0;
+    void shift_media(int64_t delta) override { ++shift_calls; shift_delta = delta; }
     Flow prepare_image() override { return Flow::proceed; }
     Flow decode() override { return Flow::proceed; }
     Flow set_sampling() override { return Flow::proceed; }
@@ -143,6 +154,134 @@ int main() {
         h.rt.live = {10, 11, 1, 2};
         h.req.respell_prompt();
         CHECK(h.req.n == 6);
+    }
+    {   // GENI growth before first image: respell applies, shifts req_imgs preserving hashes, and notifies shift_media.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 7);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    {   // GENI shrink before first image: req_imgs shifts back by -1, hash preserved.
+        Harness h({10, 11, 1, 2, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{4, 42}};
+        h.rt.live = {10, 11, 3};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == -1);
+    }
+    {   // GENI with multiple images after respelled text: all image starts shift consistently and keep hashes.
+        Harness h({10, 11, 3, 4, 5, 4, 6}, 8);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}, {5, 99}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 8);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}, {6, 99}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    {   // GENI refusal when media starts earlier than meet.resume: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{2, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{2, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when admit_backed is insufficient: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 6);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when PPL gate is active: no splice, no shift.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.req.ppl = &basalt::program::PplGate::get();
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        h.req.ppl = nullptr;
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when held text introduces a configured media pad token.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 1;   // ordinary token "a" appears in held={10, 11, 1, 2}
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 3, 4, 5, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when an earlier media pad appears before req_imgs.front().start.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.video_pad_id = 11;
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{3, 42}}));
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // GENI refusal when req_imgs is empty but ids contain a configured media pad token.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.req.geni = true;
+        h.rt.live = {10, 11, 1, 2};
+        h.req.respell_prompt();
+        CHECK(h.req.n == 6);
+        CHECK(h.req.shift_calls == 0);
+    }
+    {   // Partial/yield resume after respell before first image matches partial_prompt and partial_imgs post-respell.
+        Harness h({10, 11, 3, 4, 5, 6}, 7);
+        h.opts.image_pad_id = 4;
+        h.opts.prompt_cache = 2;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(1);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].cvec = false;
+        h.rt.bs[0].ids = {10, 11, 1, 2};
+        h.rt.bs[0].partial = true;
+        h.rt.bs[0].partial_from0 = true;
+        h.rt.bs[0].partial_chunk = 2;
+        h.rt.bs[0].partial_prompt = {10, 11, 1, 2, 4, 5, 6};
+        h.rt.bs[0].partial_imgs = {{4, 42}};
+        h.req.geni = true;
+        h.rt.req_imgs = {{3, 42}};
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 4);
+        CHECK(h.req.resumed_partial);
+        CHECK(h.req.resumed_from0);
+        CHECK(h.req.resumed_chunk == 2);
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}}));
+        CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
     }
     if (g_fail) return 1;
     std::printf("respell_bound_test: ok\n");

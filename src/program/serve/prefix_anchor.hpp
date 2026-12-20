@@ -27,6 +27,20 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
     return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
 }
 
+/// Whether `id` is a configured image or video pad token (`< 0` disables that pad).
+inline bool is_media_pad(int64_t id, int64_t image_pad, int64_t video_pad) {
+    return (image_pad >= 0 && id == image_pad) || (video_pad >= 0 && id == video_pad);
+}
+
+/// Position of the first configured image or video pad token in `ids[0..n)`, or `-1` when none is found.
+template <class Token>
+inline int64_t first_media_pad(const Token* ids, int64_t n, int64_t image_pad, int64_t video_pad) {
+    if (image_pad < 0 && video_pad < 0) return -1;
+    for (int64_t i = 0; i < n; ++i)
+        if (is_media_pad((int64_t) ids[i], image_pad, video_pad)) return i;
+    return -1;
+}
+
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
 /// shorter than it: the prompt's last token always starts the first window. With `respell` false only an exact
 /// prefix meets the prompt. The held ids past the common prefix are walked as a byte stream against the prompt's,
@@ -117,6 +131,16 @@ inline bool respell_offer(const HeldMeet& candidate, int64_t n, int64_t want, in
 inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int64_t bn) {
     const int64_t lim = std::min(an, bn);
     return lim > 0 ? std::mismatch(a, a + lim, b).first - a : 0;
+}
+
+/// Whether a respelled held prefix introduces a configured media pad token past the shared prefix.
+inline bool respell_introduces_pad(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h,
+                                   const HeldMeet& meet, int64_t image_pad, int64_t video_pad) {
+    if (!meet.respelled() || (image_pad < 0 && video_pad < 0)) return false;
+    const int64_t k = shared_start(prompt, n, held, h);
+    for (int64_t i = k; i < meet.held; ++i)
+        if (is_media_pad((int64_t) held[i], image_pad, video_pad)) return true;
+    return false;
 }
 
 /// Whether the held ids from `k` on spell the bytes of the prompt's tokens from `k` on: the model wrote the start of
