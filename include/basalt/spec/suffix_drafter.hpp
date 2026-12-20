@@ -27,10 +27,10 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
-    /// An exact copy can outgrow the neural chain only on an unconstrained request. Keep the regular
-    /// window for a short tail, and never add rows beyond the available room.
-    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool constrained) {
-        if (constrained || room <= neural) return neural;
+    /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
+    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
+        if (!greedy || constrained || room <= neural) return neural;
         return room < lookup ? (int) room : lookup;
     }
 

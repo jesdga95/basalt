@@ -433,11 +433,12 @@ void unit_tests() {
     }
     {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and no grammar
         using S = SuffixDrafter;
-        check(S::lookup_rows(4, 16, 100, false) == 16, "a lookup can fill the verifier beyond a short neural chain");
-        check(S::lookup_rows(4, 16, 9, false) == 9, "a copied tail respects the remaining output budget");
-        check(S::lookup_rows(4, 16, 4, false) == 4, "a KV boundary keeps the normal width");
-        check(S::lookup_rows(4, 16, 16, true) == 4, "constrained requests keep the normal width");
-        check(S::lookup_rows(1, 1, 100, false) == 1, "disabled drafting stays disabled");
+        check(S::lookup_rows(4, 16, 100, true, false) == 16, "a lookup can fill the verifier beyond a short neural chain");
+        check(S::lookup_rows(4, 16, 100, false, false) == 4, "sampled continuations keep the normal width");
+        check(S::lookup_rows(4, 16, 9, true, false) == 9, "a copied tail respects the remaining output budget");
+        check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
+        check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
+        check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
         check(S::replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
         check(S::replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
         check(!S::replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");

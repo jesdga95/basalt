@@ -41,6 +41,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.next_token = &w.out[(size_t) w.T - 1];
         return;
     }
+    basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     const int own_limit = s.window_limit(sl.p);
     const int room = (int) std::min<int64_t>({slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, limit,
                                               own_limit > 0 ? own_limit : INT64_MAX});
@@ -54,7 +55,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(),
-            std::min<int64_t>(room, sl.max_new - sl.produced), sl.guard && sl.guard->on());
+            std::min<int64_t>(room, sl.max_new - sl.produced), sp.greedy || sp.temperature <= 0.0f, sl.guard && sl.guard->on());
         const int k = sl.sfx->propose(lookup - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
@@ -72,7 +73,6 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win.assign((size_t) std::max(T, most), 0);
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
-    basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
