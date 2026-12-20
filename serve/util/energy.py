@@ -6,6 +6,11 @@ one card answers several requests at once when the batch is full. A request's sh
 settles into the totals, the request's row and `/metrics` with it; seconds with nothing running belong to no request,
 so an idle server attributes nothing. What a card drew in total, idle included, is its own figure: `energy_j` on each
 hardware reading, independent of what anyone requested.
+
+Only the GPU's energy is attributed. The CPU, RAM, drives and the power supply's losses ride along with the
+work but are treated as a constant overhead and charged to no request: naming them per request needs per-component
+sensors most hosts do not expose, so that is future work. The console's Energy column and `/metrics` carry the same
+caveat (`requests.energyGpuOnlyTitle`).
 """
 from __future__ import annotations
 
