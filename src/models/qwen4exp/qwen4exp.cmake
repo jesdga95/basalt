@@ -34,6 +34,7 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/kv_q8.cu
   src/models/qwen4exp/kernels/kv_k8v5.cu
   src/models/qwen4exp/kernels/kv_stream.cu
+  src/models/qwen4exp/kernels/kv_disk.cpp
   src/models/qwen4exp/kernels/kv_q4.cu
   src/models/qwen4exp/kernels/fused_gr.cu
   src/models/qwen4exp/kernels/cvec.cu
@@ -133,7 +134,6 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/conditional.cpp
   src/models/qwen4exp/decode/mtp/prefill.cpp
   src/models/qwen4exp/decode/dflash2.cpp
-  src/models/qwen4exp/decode/dflash2_draft.cpp
   src/models/qwen4exp/decode/dflash2_load.cpp
   src/models/qwen4exp/decode/dmtp.cpp
   src/models/qwen4exp/decode/dmtp_load.cpp

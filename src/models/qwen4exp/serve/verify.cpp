@@ -18,8 +18,7 @@ void Engine::tp_recover(bool prompt) {
     if (!tp.active || !tp.sync_ready) return;
     constexpr int kDrainMs = 5000;
     std::string e;
-    if (prompt ? basalt::kernels::tp_sync_recover(tp.pf_sync, kDrainMs, e)
-               : basalt::kernels::tp_sync_recover(tp.dec_sync, kDrainMs, e) && dflash2.tp_recover(kDrainMs, e))
+    if (prompt ? basalt::kernels::tp_sync_recover(tp.pf_sync, kDrainMs, e) : basalt::kernels::tp_sync_recover(tp.dec_sync, kDrainMs, e))
         return;
     basalt::log::error("basalt tensor", "%s; exiting", e.c_str());
     basalt::platform::hard_exit(1);
@@ -70,6 +69,7 @@ int Engine::init_verify() {
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_batch_on = pipe_batch_want && n_stages == 2;
+    pipe_reserve_held_ = pipe_batch_on;
     // serve alternates the chains (job k on chain k%2), and so does the batch check
     stage_alt_ = pipe_batch_on;
     d_hist_b = nullptr;
@@ -231,10 +231,6 @@ int Engine::init_verify() {
             for (int st = 0; st < n_stages; ++st)
                 stage_ver(st).set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
             sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
-            if (tp.active && dflash2.tp_on()) {
-                tp.ver.set_dflash2_taps(dflash2.tp_taps(0), dflash2.tap_ld(), dflash2.config().targets, false);
-                tp.sp.set_dflash2_taps(dflash2.tp_taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets, false);
-            }
         } else {
             auto alloc_mapped_taps = [&](size_t bytes, float*& dev_out) -> bool {
                 float* host = nullptr;

@@ -13,11 +13,6 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-namespace {
-double g_prof_ver_ms = 0, g_prof_draft_ms = 0, g_prof_flush_ms = 0, g_prof_take_ms = 0;
-int g_prof_n = 0, g_prof_dn = 0;
-}  // namespace
-
 using basalt::model::Result;
 using basalt::model::Status;
 
@@ -198,7 +193,6 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         const int32_t ro = vis_rope_offset(b);
         ver.set_solo_rope_offset(ro);
         if (tp.active) tp.ver.set_solo_rope_offset(ro);
-        if (pipe_batch_on) ver_b.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
     drive.d.layers = 0;
@@ -211,37 +205,15 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
-            if (df_on) {
-                const cudaEvent_t tp_ev = (tp.active && dflash2.tp_on()) ? tp.ver.df_taps_event() : nullptr;
-                solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_, 0, tp_ev);
-            } else {
-                solo_early_ = dmtp.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
-            }
+            solo_early_ = df_on ? dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_)
+                                : dmtp.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
             if (!solo_early_ && solo_early_err_.empty())
                 solo_early_err_ = df_on ? "dflash2: the early commit failed" : "dmtp: the early commit failed";
         });
     }
-    const auto s_t0 = basalt::core::diagnostics().profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     tp_recover(false);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_taps_hook(nullptr);
-    if (basalt::core::diagnostics().profile) {
-        g_prof_ver_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - s_t0).count();
-        if (++g_prof_n >= 128) {
-            const int dn = std::max(g_prof_dn, 1);
-            basalt::log::raw("basalt solo wall (ms/win over %d): ver=%.3f draft_call=%.3f commit_flush=%.3f take=%.3f (draft_tot=%.3f)\n",
-                             g_prof_n, g_prof_ver_ms / g_prof_n, g_prof_draft_ms / dn, g_prof_flush_ms / dn, g_prof_take_ms / dn,
-                             (g_prof_draft_ms + g_prof_flush_ms + g_prof_take_ms) / dn);
-            g_prof_n = g_prof_dn = 0;
-            g_prof_ver_ms = g_prof_draft_ms = g_prof_flush_ms = g_prof_take_ms = 0;
-            const std::string pr0 = ver.profile_report();
-            if (!pr0.empty()) basalt::log::raw("basalt solo rank0 GPU stages (ms/window):%s\n", pr0.c_str());
-            if (tp.active) {
-                const std::string pr1 = tp.ver.profile_report();
-                if (!pr1.empty()) basalt::log::raw("basalt solo rank1 GPU stages (ms/window):%s\n", pr1.c_str());
-            }
-        }
-    }
     if (!ran || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
@@ -353,15 +325,11 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         draw.pos0 = pos;
         draw_ptr = &draw;
     }
-    const bool prof = basalt::core::diagnostics().profile;
-    const auto d0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (!dflash2.draft(sess, anchor, pos, s, e, draw_ptr))
         return {Status::Error, e};
-    const auto d1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(Host::kDraftLaunch);
     const bool flushed = ver.commit_flush(ce);
-    const auto d2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
     // The commit has advanced the bound slot's history. Only the anchor is certain
@@ -382,13 +350,6 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
         solo_drawn_pos_ = pos;
         solo_drawn_anchor_ = anchor;
         solo_drawn_n_ = solo_n_;
-    }
-    if (prof) {
-        const auto d3 = std::chrono::steady_clock::now();
-        g_prof_draft_ms += std::chrono::duration<double, std::milli>(d1 - d0).count();
-        g_prof_flush_ms += std::chrono::duration<double, std::milli>(d2 - d1).count();
-        g_prof_take_ms += std::chrono::duration<double, std::milli>(d3 - d2).count();
-        ++g_prof_dn;
     }
     return {};
 }

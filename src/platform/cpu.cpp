@@ -251,7 +251,7 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<std::vector<int>> cpu_l3_groups() {
+std::vector<std::vector<int>> cpu_l3_groups(bool) {
     std::vector<std::vector<int>> groups;
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
@@ -530,13 +530,19 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<std::vector<int>> cpu_l3_groups() {
+std::vector<std::vector<int>> cpu_l3_groups(bool respect_affinity) {
     std::vector<std::vector<int>> groups;
+    std::vector<unsigned long> allowed_mask;
+    std::vector<int> allowed;
+    if (respect_affinity && detail::get_thread_affinity(allowed_mask, &allowed) != 0) return groups;
+    const auto eligible = [&](size_t cpu) {
+        return !respect_affinity || std::binary_search(allowed.begin(), allowed.end(), (int) cpu);
+    };
     std::set<std::vector<int>> seen;
     std::vector<char> online, mark;
     if (!read_cpu_list("/sys/devices/system/cpu/online", online)) return groups;
     for (size_t c = 0; c < online.size(); ++c) {
-        if (!online[c]) continue;
+        if (!online[c] || !eligible(c)) continue;
         // the cache whose level is 3 among the CPU's index<N> entries
         for (int idx = 0; idx < 8; ++idx) {
             const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index" + std::to_string(idx);
@@ -546,8 +552,8 @@ std::vector<std::vector<int>> cpu_l3_groups() {
             if (level != 3 || !read_cpu_list((dir + "/shared_cpu_list").c_str(), mark)) continue;
             std::vector<int> g;
             for (size_t k = 0; k < mark.size(); ++k)
-                if (mark[k]) g.push_back((int) k);
-            if (seen.insert(g).second) groups.push_back(std::move(g));
+                if (mark[k] && eligible(k)) g.push_back((int) k);
+            if (!g.empty() && seen.insert(g).second) groups.push_back(std::move(g));
             break;
         }
     }

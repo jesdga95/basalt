@@ -12,6 +12,14 @@
 
 namespace basalt::models::deepseek41::ctxp {
 
+// Returning borrowed expert slots frees physical pages but cannot enlarge the logical pool.
+inline std::string pool_refusal(uint64_t budget, uint64_t first, int device) {
+    if (budget >= first) return {};
+    return "deepseek41: CUDA" + std::to_string(device) + " KV pool cannot back the first position (" +
+           std::to_string(budget) + " bytes available, " + std::to_string(first) +
+           " needed). Check --vram-reserve-mib and --max-running or free VRAM";
+}
+
 /// --kv's values: fp8 (the default) the packed rows, fp16 plain rows (attn_index.hpp's CacheFormat). An empty or other
 /// name gives false.
 inline bool cache_format(const std::string& name, CacheFormat& f) {

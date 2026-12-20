@@ -4,6 +4,8 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/kernels/native_qsa_indexer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
@@ -76,11 +78,17 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
     const bool staged = st.kv_mode == 1;
     if (staged) {
-        basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                            core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        if (st.kv_disk != nullptr) {
+            if (!st.kv_disk->stage_to_device(st.kv_disk_layer, pools_of(m.stage, m.ident_table),
+                                             (p0 + s.page_size - 1) / s.page_size, m.cs, err))
+                return false;
+        } else {
+            basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                core::qsa_kv_format(st),
+                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        }
     }
-    const basalt::kernels::KvHostPools* host_w = &st.host;
+    const basalt::kernels::KvHostPools* host_w = (staged && st.kv_disk != nullptr) ? nullptr : &st.host;
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
         if (st.kv_fp4)
             basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
@@ -112,6 +120,30 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
+    }
+    if (staged && st.kv_disk != nullptr) {
+        const int64_t b0 = p0 / s.page_size;
+        const int64_t b_complete = (p0 + T) / s.page_size;
+        if (b0 < st.kv_disk->flushed_blocks(st.kv_disk_layer))
+            st.kv_disk->rewind_blocks(st.kv_disk_layer, b0);
+        else if (b0 > st.kv_disk->flushed_blocks(st.kv_disk_layer)) {
+            if (!st.kv_disk->flush_committed(st.kv_disk_layer, b0, err)) return false;
+        }
+        if (b_complete > b0) {
+            // stage[0..b_complete) holds blocks [0, b_complete); flush only the newly completed range [b0, b_complete).
+            basalt::kernels::QsaAttnPools src = pools_of(m.stage, m.ident_table);
+            const int64_t row_off = b0 * s.n_head_kv * s.page_size;
+            src.k_q += row_off * s.head_dim;
+            src.v_q += row_off * s.head_dim;
+            src.k_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+            src.v_scale += row_off * (s.head_dim / basalt::kernels::KV_Q8_GROUP);
+            if (!st.kv_disk->flush_from_stage(st.kv_disk_layer, src, b0, b_complete - b0, m.cs, err)) return false;
+        }
+        if ((p0 + T) % s.page_size != 0) {
+            if (!st.kv_disk->copy_tail_block_to_ring(st.kv_disk_layer, pools_of(m.stage, m.ident_table), b_complete,
+                                                     m.cs, err))
+                return false;
+        }
     }
     // NVFP4 (kv_fp4 implies kv_rot) over the pools the gated kernel takes: the gated prompt attention rotates q
     // in its prologue and the output back in its epilogue and runs the gate itself, so q stays UNROTATED here.

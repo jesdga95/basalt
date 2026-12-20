@@ -8,6 +8,8 @@
 #include "context.hpp"
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
+#include "models/qwen4exp/decode/layer_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -300,11 +302,31 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (ss.kv_disk != nullptr) {
+                const basalt::kernels::QsaShapes sh = basalt::core::qsa_shapes(g);
+                const basalt::kernels::KvDiskBytes plan = basalt::kernels::kv_disk_bytes(
+                    sh, (int) ss.qsa_alloc, ss.kv_disk->max_blocks(), ss.kv_disk->staging_blocks());
+                const basalt::kernels::KvDiskBytes actual = ss.kv_disk->actual_bytes();
+                basalt::log::info("basalt generate", "KV streaming (disk): %lld of %lld cells per QSA layer in VRAM, "
+                                  "dir=%s (direct_io=%d, %.1f MiB RAM ring+scales)",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, ss.kv_disk->file_path().c_str(),
+                             (int) ss.kv_disk->bypasses_cache(),
+                             (double) ss.kv_disk->host_bytes() / 1048576.0);
+                basalt::log::info("basalt generate", "kv_disk: planned pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB; "
+                                  "actual pinned %.2f MiB / pageable %.2f MiB / VRAM %.2f MiB (per-layer rings %.2f MiB pinned)",
+                             (double) plan.pinned / 1048576.0, (double) plan.pageable / 1048576.0,
+                             (double) plan.vram / 1048576.0, (double) actual.pinned / 1048576.0,
+                             (double) actual.pageable / 1048576.0, (double) actual.vram / 1048576.0,
+                             (double) basalt::core::session_host_bytes(g, o.max_context, 0, hi0) / 1048576.0);
+            } else {
+                basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+            }
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or
@@ -355,9 +377,8 @@ int sessions(Context& context) {
             basalt::log::error("basalt generate", "layer split, CUDA%d: the session state failed", st.dev);
             return 1;
         }
-        if (o.batch <= 0 || !o.serve || split_same)
-            basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev),
-                                           basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
+        basalt::core::LoadProgress::kv(basalt::core::LoadProgress::cuda(st.dev),
+                                       basalt::core::session_bytes(g, o.max_context, K, st.lb, st.le), o.max_context);
         const bool last = i + 1 == stages.size();
         const basalt::core::WeightRef* wo_s = st.wt.find("output.weight");
         if (wo_s == nullptr ||
@@ -392,9 +413,7 @@ int sessions(Context& context) {
     // on each card that nothing reads - #2825). slot0_is_solo keeps its one-GPU meaning for the solo windows' graphs.
     bool slot0_shared = false;
     if (o.batch != 0) {
-        // one slot of a KV format batch windows cannot read is no slot: requests run one at a time, as with one slot
-        const char* off = !o.serve ? "it needs --serve" : o.batch < 1 ? "it needs 1 or more slots"
-                        : split_same ? "it needs each stage of a layer split on its own GPU" : nullptr;
+        const char* off = cli::batch_slots_off_reason(o.serve, o.batch, split_same, multi_gpu, o.kv, (int) o.kv_resident);
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "%d slots are off: %s", o.batch, off);
             o.batch = 0;
@@ -545,8 +564,8 @@ int sessions(Context& context) {
                     basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
-                    if (lazy != nullptr) delete lazy;
-                    else if (buf != nullptr) cudaFree(buf);
+                    if (lazy == nullptr && buf != nullptr) cudaFree(buf);
+                    delete lazy;
                     size_t fb = 0, tb = 0;
                     const bool measured = basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess;
                     basalt::log::warn("basalt generate", "%d slots: slot %d's session does not fit on CUDA%d "
@@ -693,11 +712,10 @@ int sessions(Context& context) {
     // the block drafter (the pack's dflash2 section) in place of the MTP: one ring set per slot
     basalt::core::Dflash2Drafter dflash2;
     if (!o.dflash2.empty() && o.spec >= 2) {
+        // tensor mode: the drafter runs whole on rank 0, from rank 0's taps (the stream is replicated on both ranks)
         const basalt::core::ModelGeometry& df_g = tp_on ? context.tp->g_full : g;
-        const int df_tp_dev = tp_on ? context.tp->dev : -1;   // tensor mode: the drafter is split as the target is
         if (!dflash2.load(srcs.dflash2, srcs.mtp_draft_vocab, model_file.meta(), df_g, std::max(o.batch, 1),
-                          basalt::models::qwen4exp::window_rows(o), err, multi_gpu, df_tp_dev,
-                          tp_on ? context.tp->link : basalt::kernels::TpLink::P2P)) {
+                          basalt::models::qwen4exp::window_rows(o), err, multi_gpu)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

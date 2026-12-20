@@ -23,7 +23,17 @@ void sort_small(int* v, int n, Less less) {
         v[j] = x;
     }
 }
+// A batch slot's MTP threshold (host and device) is its own times this while some expert has no slot on the main
+// card: its windows then wait on host or peer expert work, so a row one slot adds delays every slot of the round. With
+// every expert resident, and in a lone slot's rounds, the threshold stays its own.
+constexpr float kPartialResidencyBatchScale = 1.4f;
 }  // namespace
+
+bool Session::experts_all_resident() const {
+    const int64_t experts = e_.g.n_layers * e_.g.n_expert;
+    return e_.stages.empty() && !e_.peer.valid() && e_.xpeers.empty() && e_.ver.zero_doorbell() && experts > 0 &&
+           (int64_t) e_.host_res.size() == experts && experts_home(e_.host_res, 0, experts);
+}
 
 Session::Session(Engine& e, int b) : e_(e), b_(b) {
     draws_.init((int) e_.n_vocab, [this](size_t bytes) -> void* {
@@ -232,7 +242,7 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(kc, s.r0_ + e));
     }
     std::string err;
-    if (rt.df_on && !rt.batch_early_) {   // the block drafter's context takes every window's kept rows, all slots in one pass
+    if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
         int64_t p0[basalt::kernels::kVerifyMaxT];
         for (int i = 0; i < n; ++i) {
@@ -241,7 +251,7 @@ Result Session::decode_kept(basalt::model::ModelSession* const* sessions, const 
         }
         const basalt::core::OnDevice on_df(0);
         if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, ch.v0->stream(), err,
-                                      rt.multi_gpu ? rt.df_tap_dev[rt.pipe_batch_on ? (kc & 1) : 0] : nullptr, kc))
+                                      rt.multi_gpu ? rt.df_tap_dev[rt.pipe_batch_on ? (kc & 1) : 0] : nullptr))
             return {Status::Error, err};
     }
     if (rt.dm_on) {   // the DMTP drafter's context: the same rows, all slots in one pass
@@ -428,17 +438,24 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         }
         return {};
     }
+    // Only MTP uses the residency adjustment. Block drafters keep their own window rule.
+    const bool resident = experts_all_resident();
+    const float bscale = resident ? 1.0f : kPartialResidencyBatchScale;
+    for (int i = 0; i < count; ++i) ss[i]->batch_scale_ = bscale;
     const float* Rw = rt.mtp.keep_rows(ch.v0->final_R_all(), ch.rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
+    struct HostTh {   // the host threshold a lone slot set, scaled for this round's slots and restored after
+        basalt::core::MtpDrafter& m;
+        float th;
+        ~HostTh() { m.set_host_th(th); }
+    } host_back{rt.mtp, rt.mtp.host_th()};
+    if (host_back.th >= 0.0f) rt.mtp.set_host_th(bscale * host_back.th);
     // the drafting slots' first drafts in one pass and their chains in passes over the slots still drafting, each in
     // its own store (MtpDrafter::draft_slots); slot by slot otherwise.
     // The current end-to-end gain is verified on a single card with every target expert resident. Keep the
     // slot-by-slot draft path when the verifier has host or peer expert work, including during a cache loan.
-    const int64_t experts = rt.g.n_layers * rt.g.n_expert;
-    bool one_pass = nfull >= 2 && rt.stages.empty() && !rt.peer.valid() && rt.xpeers.empty() &&
-                    rt.ver.zero_doorbell() && experts > 0 && (int64_t) rt.host_res.size() == experts &&
-                    experts_home(rt.host_res, 0, experts);
+    bool one_pass = nfull >= 2 && resident;
     int pass_check = 0;
 #ifdef BASALT_MTP_SLOT_CHECKS
     // Test engine only: --exp mtp_slot_pass: 0 slot by slot; 2 the
@@ -460,7 +477,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
             basalt::core::MtpDrafter::SlotDraft& d = sd[(size_t) ci];
             d.id = s.b_; d.R_rows = Rw + (size_t) s.r0_ * HCN; d.T = s.rows_; d.tokens = picks; d.p = s.pos0_;
-            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = s.cum_.th();
+            d.a = s.kept_ - 1; d.cap = want != nullptr ? want[ord[ci]] : 0; d.cum_th = bscale * s.cum_.th();
             d.ple = rt.bslot_ss[0][(size_t) s.b_].get();
             d.drafts = s.dr_; d.probs = s.dp_; d.n_drafts = &s.n_dr_;
         }
@@ -481,7 +498,7 @@ Result Session::draft_batch(basalt::model::ModelSession* const* peers, const int
         rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
         s.n_dr_ = 0;
         if (ci < nfull) {
-            rt.mtp.set_cum_th(s.cum_.th());
+            rt.mtp.set_cum_th(bscale * s.cum_.th());
             rt.mtp.set_draft_cap(want != nullptr ? want[ord[ci]] : 0);   // the drafts the next round can take
             int nd = 0;
             const bool ok = rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd);
@@ -539,7 +556,8 @@ int Session::own_window(const float* chance, int n) const {
     // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.
     constexpr float kBlockKeep = 0.7f;
-    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * cum.th();
+    const float th = solo_now() ? cum.th() : batch_scale_ * cum.th();
+    const float threshold = (e_.dm_on ? 0.65f : 1.0f) * ((e_.df_on || e_.dm_on) ? kBlockKeep : 1.0f) * th;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
@@ -784,20 +802,23 @@ Result Session::set_history(const int32_t* tokens, int64_t n) {
 
 // While other slots decode, a prompt reads in chunks on the serving thread and their windows run between the chunks (as
 // deepseek41's past its grid), each chunk's loan going back before them (read_pause). The prompt path lends the expert
-// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. With a layer split
-// or a K/V format whose windows run solo, a read stays one part, and so does one of two chunks or less
-// (prefill_between_min_rows): its stall is about a split read's longest anyway (measured: 1.3 s against ~1.8 s for 16K).
+// cache's tail and the CPU pool the windows use, so a chunk never reads beside them on another thread. A read of two
+// chunks or less stays one part (prefill_between_min_rows): its stall is about a split read's longest anyway (measured:
+// 1.3 s against ~1.8 s for 16K). With a layer split or a K/V format whose windows run solo (turns), read_pause returns
+// every stage's loan and commit_settle/solo_leave settle the windows between chunks.
 // With one non-exclusive peer card whose start left the prompt split off, chunks of kBetweenRowsPeer read on CUDA0 (as
 // every read there does) and the windows run between them. With the split on, a read stays one part across the cards:
 // chunks on CUDA0 alone would read the queued prompts of a burst about three times slower than the split does.
 int Session::prefill_window_rows() const {
-    if (e_.o.batch <= 1 || !e_.stages.empty() || e_.turns) return 0;
+    if (e_.o.batch <= 1) return 0;
     if (!e_.peer.valid()) return kBetweenRows;
     return e_.xpeers.empty() && !e_.o.peer_exclusive && !e_.split_ready ? kBetweenRowsPeer : 0;
 }
 
 int Session::prefill_alone_rows() const {
-    if (prefill_window_rows() <= 0 || e_.peer.valid() || !e_.xpeers.empty() || !e_.ver.zero_doorbell()) return 0;
+    if (prefill_window_rows() <= 0 || !e_.stages.empty() || e_.turns || e_.peer.valid() || !e_.xpeers.empty() ||
+        !e_.ver.zero_doorbell())
+        return 0;
     const int64_t experts = e_.g.n_layers * e_.g.n_expert;
     // A forced zero-doorbell verifier or a transient loan is not a guarantee that every expert is resident.
     if (experts <= 0 || (int64_t) e_.host_res.size() != experts || !experts_home(e_.host_res, 0, experts)) return 0;

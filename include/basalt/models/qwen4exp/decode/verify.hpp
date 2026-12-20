@@ -358,7 +358,6 @@ public:
 
     /// Keep the first `n_keep` (1..T) tokens of the last window; advances `ss.ple_prev` by them.  `parts`: 1 launches
     /// the commit graph, 2 advances `ss.ple_prev` (3: both, in that order).
-    bool commit_self(int n_keep, std::string& err, int parts);
     bool commit(int n_keep, std::string& err, int parts = 3);
     /// The commit with its graph launched later: `ss.ple_prev` advances now, the graph at commit_flush (the drafter's
     /// launch hook, so the draft's kernels go first), or before anything that needs it (a window, wait_commit, a commit)
@@ -494,21 +493,19 @@ public:
     /// The block drafter's taps: once the attention read of layer l + 1 has completed layer l (one of `layers`, slot k),
     /// the mean of each window row's streams goes to taps + r * ld + k * n_embd.  Set before the windows are captured.
     /// The last layer of `layers` (the model's last) reads the final norm's mix instead (the head's read).
-    /// `host_dest`: `taps` is pinned host memory (an earlier stage of a layer split relaying its taps to the drafter's GPU).
-    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers, bool host_dest = false) {
-        const OnDevice on(device_);
+    void set_dflash2_taps(float* taps, int64_t ld, std::vector<int> layers) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_layers_ = std::move(layers);
-        df_taps_host_ = host_dest;
-        if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
+        if (lb_ == 0 && next_ == nullptr && df_taps_ev_ == nullptr)
+            (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
     }
-    /// The window's graph on the last stage records this once its layers (so its taps) are done (without the
-    /// device-planned MoE tail), else null: the block drafter's commit of the window's rows may start there, beside
-    /// the window's head.
-    cudaEvent_t df_taps_event() const { return next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
-    /// `f` runs on the calling thread of the next solo `run` or batch window, right after its graph is launched (once),
-    /// when that graph records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
+    /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage, its
+    /// windows without the device-planned MoE tail), else null: the block drafter's commit of the window's rows may
+    /// start there, beside the window's head.
+    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && !tail_on() ? df_taps_ev_ : nullptr; }
+    /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once), when that graph
+    /// records the taps event: a window that leaves the zero-doorbell graph drops it, and nothing ran early.
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, std::vector<int> layers) { set_dflash2_taps(taps, ld, std::move(layers)); }
@@ -581,7 +578,8 @@ private:
     void set_head_keep(int keep);
     /// After a two-stage window: the head again over its columns, every row exact (the plain kernel's bits).
     bool head_exact_again() const;
-    bool window_intact(std::string& err);   // after a window's sync: false when a bounded device wait of it timed out
+    bool window_intact(std::string& err);   // after a window's sync: false on kv_disk error or device wait timeout
+    friend struct VerifierDiskTestAccess;
     void ar_handoff();                      // the zero-doorbell window's one hand-off (its rows are staged)
     bool ar_plan_intact(std::string& err);  // after a zero-doorbell window: false when its plan met an expert out of VRAM
     /// One step of the host's service of the window's rings: 1 = every ring served, 0 = the GPU has not reached the next
@@ -600,7 +598,6 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0;
     std::vector<int> df_layers_;
-    bool df_taps_host_ = false;
     cudaEvent_t wait_ev_ = nullptr;
     cudaEvent_t ev_opt_ = nullptr;         ///< recorded behind an optimistic commit
     bool pdl_rec_ = false;   // record_window may use programmatic dependent launch
@@ -801,8 +798,6 @@ private:
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
     bool commit_pending_ = false;
-    bool commit_slots_pending_ = false;
-    bool wait_commit_slots_self(std::string& err);
     int commit_deferred_ = 0;   ///< commit_defer's kept rows, its graph not launched yet
     bool go_recorded_ = false;  ///< ev_commit_go_ already marks the window the deferred commit follows
     bool early_ = false;        ///< commit_early launched the last window's commit graph

@@ -94,14 +94,24 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
 }
 #endif
 
+// Read-only loads can move before a grid dependency wait. Use coherent reads
+// of the activations when an independent weight prefetch precedes the wait.
+template <bool COHERENT, class T>
+__device__ __forceinline__ T mx_input(const T* p) {
+    if constexpr (COHERENT) return *p;
+    else return __ldg(p);
+}
+
 /// Stage: rows [row0, row0 + RPB) of `w_base` times columns [col0, col0 + 8 CT) of `x_base` (column c at
 /// `x_base + c * x_col_words`), written to `y_base + (col0 + col) * y_col_stride + row0 + row`.
 /// WPB is 8 (4 chains/warp), 16 (2 chains/warp), or 32 (1 chain/warp); RPB is 8 or 16 rows/block.
-/// BF16_U4 uses 16-byte cache-streaming loads for BF16.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16>
-__device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
+/// BF16_U4 uses 16-byte cache-streaming loads for BF16. GATHER: the block's rows are w_base's rows gather[row0 + i]
+/// (written at row0 + i as before), each the bits it has in place.
+template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, bool COHERENT_X = false>
+__device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* x_base,
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
-                                              int64_t y_col_stride, int row0, int col0, int tid, float* s_part) {
+                                              int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
+                                              const int* __restrict__ gather = nullptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(WPB == 8 || WPB == 16 || WPB == 32);
     static_assert(RPB == 8 || RPB == 16);
@@ -112,8 +122,8 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
     const int wp_lo = wp & 7, wp_hi = wp >> 3;
     const int nb = n_in / 32;
     const int64_t rb = row_bytes<TY>(n_in);
-    const uint8_t* wra = w_base + (int64_t) (row0 + g) * rb;
-    const uint8_t* wrb = wra + 8 * rb;
+    const uint8_t* wra = w_base + (int64_t) (GATHER ? gather[row0 + g] : row0 + g) * rb;
+    const uint8_t* wrb = GATHER ? w_base + (int64_t) gather[row0 + 8 + g] * rb : wra + 8 * rb;
     // the thread's activation columns: B fragment column 8 ct + g, C fragment columns 8 ct + 2 t and the next
     const uint32_t* xg[CT];
     const uint32_t* x0[CT];
@@ -206,10 +216,12 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
             if (ct > 0 && col0 + 8 * ct >= ncols) break;   // block-uniform: the column tiles past the call's columns
-            const uint32_t q0 = xg[ct] ? __ldg(xg[ct] + 9 * u + 1 + t) : 0u;
-            const uint32_t q1 = xg[ct] ? __ldg(xg[ct] + 9 * u + 5 + t) : 0u;
-            const float d0 = x0[ct] ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
-            const float d1 = x1[ct] ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
+            const uint32_t q0 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 1 + t) : 0u;
+            const uint32_t q1 = xg[ct] ? mx_input<COHERENT_X>(xg[ct] + 9 * u + 5 + t) : 0u;
+            const float d0 =
+                x0[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
+            const float d1 =
+                x1[ct] ? __half2float(__ushort_as_half(mx_input<COHERENT_X>(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
             float c[4];
             if constexpr (TY == 46) {
                 uint32_t b00, b01, b10, b11;
@@ -279,23 +291,33 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
     }
 #else
     (void) w_base; (void) x_base; (void) y_base; (void) n_in; (void) ncols;
-    (void) x_col_words; (void) y_col_stride; (void) row0; (void) col0; (void) tid; (void) s_part;
+    (void) x_col_words; (void) y_col_stride; (void) row0; (void) col0; (void) tid; (void) s_part; (void) gather;
     __trap();
 #endif
 }
 
 /// Rows [RPB * blockIdx.x, + RPB) times columns [8 CT blockIdx.y, + 8 CT) of the Q8_1 activations X (column c's blocks at
 /// X + 9 c (n_in / 32) words). TY 46: block_mxfp8 rows; TY 30: BF16 rows.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16>
-__global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, int Width = 0>
+__global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* X,
                                                            float* __restrict__ Y, int n_in, int n_out, int ncols) {
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
+    if constexpr (Width == 1536) {
+        // Each warp prefetches one short weight row while the producer finishes the activations.
+        static_assert(TY == 46 && WPB == RPB);
+        constexpr int bytes = (Width / 128) * kMxBlock;
+        const int row = (int) blockIdx.x * RPB + (threadIdx.x >> 5);
+        const int off = (threadIdx.x & 31) * 128;
+        if (off < bytes)
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(W + (int64_t) row * bytes + off));
+    }
     pdl_wait();
+    if constexpr (Width) n_in = Width;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
-                                             (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT, (int) threadIdx.x,
-                                             s_part);
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (Width == 1536)>(
+        W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out, (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT,
+        (int) threadIdx.x, s_part);
 }
 
 /// Two equal-shape matrices sharing one Q8_1 input: blockIdx.y selects matrix 0 or 1, blockIdx.z the column tile.
@@ -332,6 +354,21 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_grouped_kernel(const uint8_t
                                            (int) blockIdx.z * 8 * CT, (int) threadIdx.x, s_part);
 }
 
+/// Listed rows: column blockIdx.y's rows list[c * cap + i] for i < count[c] (16 a block), their logits into
+/// y[c * cap + i]. The list is padded with valid rows to a multiple of 16.
+__global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
+                                                           int n_in, const int* __restrict__ list,
+                                                           const int* __restrict__ count, int cap, float* __restrict__ Y) {
+    __shared__ float s_part[8 * 16 * (16 + 1)];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int c = (int) blockIdx.y, row0 = (int) blockIdx.x * 16;
+    if (row0 >= count[c]) return;   // block-uniform
+    const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
+    mx_mmvq_stage<46, 1, 16, false, 16, true>(W, X + (int64_t) c * x_col_words, Y + (int64_t) c * cap, n_in, 1,
+                                              x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap);
+}
+
 template <int TY>
 void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
@@ -357,17 +394,28 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         // Wave-fit warp and row-block selection from SM count and K length:
         // - <= sms/4 blocks with long K (ct==1): 8 rows/block x 32 warps doubles active SM occupancy.
         // - <= sms blocks with long K: 32 warps/block fills a single wave at 1 block/SM.
-        // - (sms, 2*sms] blocks (nb>=64) or multi-wave long rows (nb>=160): 16 warps/block fits 2 blocks/SM in one
-        //   wave and widens contiguous per-row bursts without spilling into a partial 32-warp tail wave.
+        // - <= 2*sms blocks (nb>=48) or multi-wave rows of nb>=96: 16 warps/block fits 2 blocks/SM in one wave and
+        //   widens contiguous per-row bursts without spilling into a partial 32-warp tail wave (a [18432 x 3072] at
+        //   T=1: 41.0 -> 38.9 us; [3072 x 1536]: 8.2 -> 6.1 us; a [262144 x 3072] head: 537 -> 500 us).
         const bool narrow_32w = ct == 1 && nb >= 128 && sms > 0 && blocks <= sms / 4;
         const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
-        const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 64) || nb >= 160);
+        const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
         if (ct == 1) {
             if (narrow_32w) {
                 const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 8>, grid8, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
             } else if (wide_32w) {
                 launch_pdl(mx_mmvq_kernel<46, 1, 32, false, 16>, grid, dim3(1024), 0, s, w, x, y, n_in, n_out, ncols);
+            } else if (mid_16w && n_out == 3072 && n_in == 1536) {
+                // Three full iterations for the short output projection.
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 1536>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+            } else if (mid_16w && n_out == 3072 && (n_in == 12288 || (n_in == 4096 && ncols <= 4))) {
+                // Spread longer rows over more blocks without changing which warps sum a row.
+                const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+            } else if (mid_16w && n_in == 3072) {
+                // Six full iterations per warp. Keep the same two accumulation chains and reduction.
+                launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16, 3072>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
             } else if (mid_16w) {
                 launch_pdl(mx_mmvq_kernel<46, 1, 16, false, 16>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
             } else {
@@ -426,7 +474,7 @@ void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1,
     const int sms = device_sms(s);
     const int blocks = 2 * row_blocks * y_tiles;
     const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
-    const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 64) || nb >= 160);
+    const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
     const dim3 grid((unsigned) row_blocks, 2u, (unsigned) y_tiles);
     const auto* w0 = static_cast<const uint8_t*>(weights0);
     const auto* w1 = static_cast<const uint8_t*>(weights1);
@@ -494,6 +542,14 @@ void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const vo
 void native_mxfp8_mmvq_grouped(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int n_groups,
                                int ncols, void* stream) {
     launch_grouped<46>(weights, x_q8_1, y, n_in, n_out, n_groups, ncols, stream);
+}
+
+void native_mxfp8_mmvq_rows(const void* weights, const void* x_q8_1, int n_in, const int* list, const int* count, int cap,
+                            int ncols, float* y, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0 || cap <= 0 || cap % 16 != 0 || ncols <= 0)
+        throw std::invalid_argument("native_mxfp8_mmvq_rows: n_in a multiple of 128, cap a multiple of 16");
+    launch_pdl(mx_mmvq_rows_kernel, dim3((unsigned) (cap / 16), (unsigned) ncols), dim3(512), 0, (cudaStream_t) stream,
+               (const uint8_t*) weights, (const uint32_t*) x_q8_1, n_in, list, count, cap, y);
 }
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
