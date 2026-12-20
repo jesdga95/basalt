@@ -398,7 +398,8 @@ void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t 
 }
 
 void stq_dense_prepare_device() {
-    // Decode kernels use <= 24 KiB static SMEM; MXFP8 prompt GEMM uses 66 KiB dynamic SMEM (configured before capture).
+    // Decode kernels use <= 17 KiB static SMEM; cache current device SM count and configure MXFP8 prompt SMEM before capture.
+    (void) current_device_sm_count();
     stq_prompt_mxfp8_prepare_device();
 }
 
@@ -478,6 +479,18 @@ void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDens
     bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (down.rows / kHad), (unsigned) T), dim3(kHad), 0, st,
                    sc.inner_u, down.svh, y, (int) down.rows, ld_y);
     check_cuda("stq_dense_down_out");
+}
+
+void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
+                            void* stream) {
+    if (T <= 0) return;
+    validate_mat(m, T, sc);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    __half* hi = reinterpret_cast<__half*>(sc.act_hi);
+    launch_rows(make_rows_args(m, nullptr, T, sc, sc.inner_u, hi, sc.act_inv), st);
+    bk::launch_pdl(stq_dense_out_kernel, dim3((unsigned) (m.rows / kHad), (unsigned) T), dim3(kHad), 0, st, sc.inner_u,
+                   m.svh, y, (int) m.rows, ld_y);
+    check_cuda("stq_dense_out_prepped");
 }
 
 }  // namespace basalt::models::museglimmer

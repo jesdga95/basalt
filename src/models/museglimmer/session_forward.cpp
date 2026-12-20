@@ -88,6 +88,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+        if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
@@ -162,8 +163,15 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
+        if (w.stq_o.blob) {
+            a.stq_suh = w.stq_o.suh();
+            a.stq_hi = x.stq.act_hi;
+            a.stq_inv = x.stq.act_inv;
+            a.stq_r0 = 0;
+            a.stq_T = rows;
+        }
         attn_rows(a, qd, rows, st);
-        if (w.stq_o.blob) stq_dense_gemm(dense_of(w.stq_o), x.act, true, x.tmp, E, rows, x.stq, st);
+        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);

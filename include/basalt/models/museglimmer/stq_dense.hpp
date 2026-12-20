@@ -20,8 +20,8 @@ struct StqDenseMat {
 
 /// Carved device scratch for dense STQ decode calls of up to R rows.
 struct StqDecodeScratch {
-    uint16_t* act_hi = nullptr;   ///< [R][max(2 * max(E, qd), F)] fp16 (mma B-fragment order per 16-input tile)
-    float* act_inv = nullptr;     ///< [R][max(2 * max(E, qd), F) / 128] fp32
+    uint16_t* act_hi = nullptr;   ///< tile-major [2][K/16][R][16] fp16 (mma B-fragment order per 16-input tile)
+    float* act_inv = nullptr;     ///< coalesced [2][K/128][R] fp32 per-128-block inverse scales
     float* inner_u = nullptr;     ///< [2][R][max(F, QG)] fp32 pre-Hadamard inner product
     int max_rows = 0;
     int64_t max_k = 0;
@@ -69,7 +69,7 @@ void stq_prompt_scratch_init(StqPromptScratch& s, void* base, int rows, int64_t 
 /// Configures kernel attributes on the current CUDA device ahead of any CUDA graph capture. Safe to call repeatedly.
 void stq_dense_prepare_device();
 
-// ---- Decode kernels (T = 1..64, hi+lo 22-bit activations, bit-identical across T and position) ------------------------
+// ---- Decode kernels (T = 1..64, per-128-block scaled FP16 activations, bit-identical across T and position) ----------
 
 /// y[t * ld_y + r] = (W * x[t])_r for T in 1..64. `x` is [T][m.K] in BF16 (`x_bf16` true) or FP32 (`x_bf16` false).
 void stq_dense_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* y, int64_t ld_y, int T,
@@ -84,6 +84,10 @@ void stq_dense_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void
 /// with down's input Hadamard + hi/lo split in FP32 without a BF16 round-trip.
 void stq_dense_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x, bool x_bf16,
                    float* y, int64_t ld_y, int T, const StqDecodeScratch& sc, void* stream);
+
+/// Same as stq_dense_gemm, skipping input Hadamard+scale when sc.act_hi/sc.act_inv were populated by a fused producer.
+void stq_dense_gemm_prepped(const StqDenseMat& m, float* y, int64_t ld_y, int T, const StqDecodeScratch& sc,
+                            void* stream);
 
 // ---- Prompt kernels (M = 1..kChunk, fused on-the-fly PAIR1 decode + row-invariant FP16 tensor-core GEMM) -------------
 
