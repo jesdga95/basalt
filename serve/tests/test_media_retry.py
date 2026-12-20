@@ -3,6 +3,7 @@ import unittest
 from unittest import mock
 
 from serve.engine.errors import EngineError
+from serve.engine.media_file import MediaFile
 from serve.engine.process import ProcessEngine
 
 
@@ -65,3 +66,59 @@ class MediaRetry(unittest.TestCase):
         with self.assertRaisesRegex(EngineError, "media cache miss"):
             list(engine.generate([1], 1, {}, threading.Event(), embeddings=manifest))
         self.assertEqual(engine._generate_once.call_count, 2)
+
+
+class NamedMedia(unittest.TestCase):
+    """A request that names media the engine has read before: it asks for the rows of those it has to read again."""
+
+    def setUp(self):
+        self.engine = object.__new__(ProcessEngine)
+        self.media = mock.Mock(spec=MediaFile)
+
+    def run_with(self, *passes, cancel=None):
+        """The tokens of a request whose engine answers with `passes` in turn (an exception ends its pass)."""
+        passes = iter(passes)
+
+        def generate(ids, limit, sampling, cancel, embeddings, *rest):
+            self.assertIs(embeddings, self.media)
+            for item in next(passes):
+                if isinstance(item, Exception):
+                    raise item
+                yield item
+        self.engine._generate_once = mock.Mock(side_effect=generate)
+        return self.engine.generate([1], 1, {}, cancel or threading.Event(), embeddings=self.media)
+
+    def test_the_rows_asked_for_are_supplied_until_the_request_runs(self):
+        self.media.supply.return_value = True
+        out = list(self.run_with([None, EngineError("media rows needed 0")], [EngineError("media rows needed 0,1")], [None, 41, 42]))
+        self.assertEqual(out, [None, None, 41, 42])
+        self.assertEqual([c.args for c in self.media.supply.call_args_list], [("media rows needed 0",), ("media rows needed 0,1",)])
+        self.media.read.assert_called_once_with()
+
+    def test_media_count_as_read_at_the_first_token_only(self):
+        out = self.run_with([None, 41, 42])
+        next(out)
+        self.media.read.assert_not_called()
+        self.assertEqual(next(out), 41)
+        self.media.read.assert_called_once_with()
+        self.assertEqual(list(out), [42])
+        self.media.read.assert_called_once_with()
+
+    def test_a_request_that_cannot_be_helped_fails(self):
+        for passes, supplied in (([EngineError("media rows needed 0")], False), ([EngineError("another refusal")], True),
+                                 ([41, EngineError("media rows needed 0")], True)):
+            with self.subTest(passes=passes):
+                self.media.supply.return_value = supplied
+                with self.assertRaises(EngineError):
+                    list(self.run_with(passes))
+                self.assertEqual(self.engine._generate_once.call_count, 1)
+
+    def test_a_cancelled_request_is_not_sent_again(self):
+        cancel = threading.Event()
+        cancel.set()
+        self.assertEqual(list(self.run_with([EngineError("media rows needed 0")], cancel=cancel)), [])
+        self.media.supply.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

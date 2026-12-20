@@ -1,0 +1,145 @@
+"""The file that hands a request's encoded pictures and videos to the engine, and the memory of those it has read."""
+from __future__ import annotations
+
+import os
+import struct
+import threading
+import uuid
+from collections import OrderedDict
+from pathlib import Path
+from typing import NamedTuple
+
+MEDIA_HEAD = struct.Struct("<4iQ")              # ahead of a picture or video in a request's file: magic, parts, rows, 0, identity
+MEDIA_MAGIC = 0x31495653                        # "SVI1"
+MEDIA_NEEDED = "media rows needed "             # the engine's refusal of a request that names media it does not hold: their places
+MEDIA_READ_MAX = 4096                           # pictures and videos the engine has read, remembered by key
+
+
+def _unlink_quietly(path: Path) -> None:
+    """Drop a scratch file; on Windows the encoder can still hold it open, and a request must not fail for that."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+class VideoRows(NamedTuple):
+    """An encoded video: `groups` records of `rows` rows each, and each group's time in seconds."""
+    groups: int
+    rows: int
+    times: list
+
+
+def video_rows(line: str) -> VideoRows:
+    """A video reply's `OK <groups> <nx> <ny> <ms> <time,...>` as VideoRows."""
+    w = line.split()
+    return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")])
+
+
+class Media(NamedTuple):
+    """A picture or video of a request: its key in the server's cache, its name for the engine (the digest of its rows as
+    they were first encoded), its rows (an image's token count or a video's VideoRows) and their verified bytes, None
+    when its name stands for them."""
+    key: str
+    name: str
+    rows: object
+    blob: bytes | None
+
+
+class ReadMedia:
+    """The pictures and videos the engine has read, by key; the latest MEDIA_READ_MAX of them. Under a lock of its own: a
+    request notes its media while another one's encode, waiting for the engine, holds the vision lock."""
+
+    def __init__(self):
+        self.lock, self.media = threading.Lock(), OrderedDict()
+
+    def note(self, media: list[Media]) -> None:
+        with self.lock:
+            for m in media:
+                self.media[m.key] = m
+                self.media.move_to_end(m.key)
+            while len(self.media) > MEDIA_READ_MAX:
+                self.media.popitem(last=False)
+
+    def get(self, key: str) -> Media | None:
+        with self.lock:
+            return self.media.get(key)
+
+    def clear(self) -> None:
+        with self.lock:
+            self.media.clear()
+
+
+class MediaFile(os.PathLike):
+    """A request's embeddings file. Each picture or video has a head with its identity (from its name), then its rows; one
+    the engine has read before is named by its head alone, since the conversation that read it needs no rows of it. An
+    engine that has to read one again refuses the request before its first token, and `supply` puts those rows in the
+    file."""
+
+    def __init__(self, vision, jobs: list, media: list[Media]):
+        self.vision, self.jobs, self.path = vision, jobs, None
+        self._write(media)
+
+    def __fspath__(self):
+        return os.fspath(self.path)
+
+    def __str__(self):
+        return str(self.path)
+
+    def _write(self, media: list[Media]) -> None:
+        path = self.vision._ensure_workdir() / f"req-{uuid.uuid4().hex[:12]}.sve"
+        try:
+            with open(path, "wb") as f:
+                for m in media:
+                    parts, rows = (m.rows.groups, m.rows.rows) if isinstance(m.rows, VideoRows) else (1, m.rows)
+                    f.write(MEDIA_HEAD.pack(MEDIA_MAGIC, parts, rows if m.blob is None else 0, 0, int(m.name[:16], 16)))
+                    if m.blob is not None:
+                        f.write(m.blob)
+        except BaseException:
+            _unlink_quietly(path)
+            raise
+        if self.path is not None:
+            _unlink_quietly(self.path)
+        self.path, self.media = path, [m._replace(blob=None) for m in media]
+        self.with_rows = {i for i, m in enumerate(media) if m.blob is not None}
+
+    def read(self) -> None:
+        """The engine has read this request's prompt: from now on its media can be named."""
+        if (seen := getattr(self.vision, "seen", None)) is not None:
+            seen.note(self.media)
+
+    def supply(self, error: str) -> bool:
+        """Put the rows `error` (the engine's refusal) asks for in the file; False when it asks for none this file lacks."""
+        if not error.startswith(MEDIA_NEEDED):
+            return False
+        need = {int(i) for i in error[len(MEDIA_NEEDED):].split(",")} | self.with_rows
+        if need == self.with_rows:
+            return False
+        print(f"[server] media={len(self.jobs)} read again: {len(need - self.with_rows)} (their conversation is gone)", flush=True)
+        pins = []
+        try:
+            self._write(self.vision._gather(self.jobs, pins, need))
+        finally:
+            self.vision._unpin(pins)
+        return True
+
+
+class MediaManifest(os.PathLike):
+    """Engine-owned media handles with a verified-byte fallback for cache eviction or restart."""
+
+    def __init__(self, path: Path, blobs: list[bytes], invalidate):
+        self.path, self.blobs = path, blobs
+        self.invalidate = invalidate
+
+    def __fspath__(self):
+        return os.fspath(self.path)
+
+    def __str__(self):
+        return str(self.path)
+
+    def legacy_path(self) -> Path:
+        self.invalidate()
+        with open(self.path, "wb") as f:
+            for blob in self.blobs:
+                f.write(blob)
+        return self.path
