@@ -41,7 +41,7 @@ bool cpu_avx512_ok() {
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
-#if defined(_MSC_VER)
+#if defined(BASALT_REQUIRE_AVX512CD)
         if (!(ebx & (1u << 28))) return false;   // /arch:AVX512 also permits AVX512CD
 #endif
         // F, DQ, BW, VL, VNNI, VBMI, and BMI2 (the i-quant rows' sign masks)
