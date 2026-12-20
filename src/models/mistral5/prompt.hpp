@@ -106,7 +106,8 @@ public:
     /// product's epilogue to MXFP8 planes, never to FP32 rows.
     void mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
     /// y [rows][ld_y] = x [rows][K] . w^T (w BF16 [n_out][K], K at most the model width) on the BF16 tensor cores.
-    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st);
+    void bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y, cudaStream_t st,
+              void* scratch = nullptr);
     /// The router and the latent projection of the rows' normed inputs `x` [rows][n_embd]: x rounded to BF16 once for
     /// both products (lat [rows][n_latent] = x . lat_down^T); the router's scores from x's BF16 split hi + lo (two
     /// products, near-FP32), then its choice (ids, rw) as kernels::router_select makes it.
@@ -117,7 +118,7 @@ public:
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
-    void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
+    void gemm_xb(const void* input, const uint16_t* w, int64_t n_out, int64_t K, int rows, float* y, int64_t ld_y, bool accumulate,
                  cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;

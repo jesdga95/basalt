@@ -147,6 +147,20 @@ void test_residual() {
         stream_step(sc, dub, du2, d_wl, d_rl, mf, &rm, 1, eps, RB, WB, nullptr);
         expect(host(qa, mb) == host(qb2, mb) && host(sa, sb.size()) == host(sc, sb.size()),
                "stream_step: a direct MXFP8 read matches the materialised row and quantize_tokens");
+        for (int count : {1, 2}) {
+            StreamRead rd[2] = {{d_lg, dnb, ob}, {d_lg2, dnb2, ob2}};
+            rd[count - 1].out_mx = qb2;
+            cudaMemcpy(sc, sb.data(), sb.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemset(ob, 0xff, (size_t) RB * WB * 4);
+            cudaMemset(ob2, 0xff, (size_t) RB * WB * 4);
+            cudaMemset(qb2, 0xff, mb);
+            mx::quantize_tokens(count == 1 ? oa : oa2, RB, WB, WB, qa, nullptr);
+            stream_step(sc, dub, du2, d_wl, d_rl, mf, rd, count, eps, RB, WB, nullptr);
+            expect(host(qa, mb) == host(qb2, mb) && host(sa, sb.size()) == host(sc, sb.size()) &&
+                       host(oa, (size_t) RB * WB) == host(ob, (size_t) RB * WB) &&
+                       (count == 1 || host(oa2, (size_t) RB * WB) == host(ob2, (size_t) RB * WB)),
+                   "stream_step: mixer planes, FP32 reads and updated streams match separate quantization");
+        }
         for (void* p : {(void*) sa, (void*) sc, (void*) dub, (void*) du2, (void*) dnb, (void*) dnb2, (void*) oa, (void*) oa2, (void*) ob,
                         (void*) ob2, (void*) qa, (void*) qb2})
             cudaFree(p);

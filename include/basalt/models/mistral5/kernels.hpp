@@ -40,7 +40,7 @@ struct StreamRead {
     const float* norm = nullptr;
     float* out = nullptr;
     void* out_q = nullptr;
-    void* out_mx = nullptr;   ///< single prompt read directly into MXFP8 planes in place of out and out_q
+    void* out_mx = nullptr;   ///< last prompt read into MXFP8 planes, optionally also retaining out for a second product
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
