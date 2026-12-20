@@ -10,11 +10,13 @@
 // variants (mx_mmvq_stage, mx_mmvq_cpasync_stage, pair, grouped, rows) replay the exact same tree, so every output is
 // bitwise identical across warp counts, row block sizes, load widths, and column counts.
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/mxfp8_tile.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <stdexcept>
@@ -322,20 +324,47 @@ __device__ __forceinline__ void mx_cp_async_wait() {
 }
 #endif
 
+// A thread moves one unmodified word of a four-block row slice. The inverse reads just the requested rows.
+template <bool Gather>
+__device__ __forceinline__ void mx_tile_stage(const void* src, void* dst, const int32_t* ids, int chunks, int rows,
+                                              int chunk, int row, int step, int word) {
+    const int block = word / 33, part = word % 33;
+    for (int64_t r = row; r < rows; r += step) {
+        const int rr = Gather ? ids[r] : (int) r;
+        const size_t tile = (size_t) (rr / Mxfp8Tile::rows) * chunks + chunk;
+        const int lane = rr % Mxfp8Tile::rows;
+        const size_t at = ((size_t) r * chunks + chunk) * 132 + word;
+        if constexpr (Gather) {
+            const auto& t = static_cast<const Mxfp8Tile*>(src)[tile];
+            static_cast<uint32_t*>(dst)[at] = part ? t.codes[lane][block * 32 + part - 1] : t.scales[lane][block];
+        } else {
+            auto& t = static_cast<Mxfp8Tile*>(dst)[tile];
+            const uint32_t v = static_cast<const uint32_t*>(src)[at];
+            if (part) t.codes[lane][block * 32 + part - 1] = v;
+            else t.scales[lane][block] = v;
+        }
+    }
+}
+
+template <bool Gather>
+__global__ void mx_tile_kernel(const void* src, void* dst, const int32_t* ids, int rows) {
+    mx_tile_stage<Gather>(src, dst, ids, gridDim.x, rows, blockIdx.x, blockIdx.y, gridDim.y, threadIdx.x);
+}
+
 // Coalesced 16-byte cp.async.ca pipelined MXFP8 MMVQ stage for integrated GPUs.
 // Requires n_in % 512 == 0 and 16-byte aligned weights so each 4-superblock chunk (528 B = 33 x 16 B)
 // stages contiguously per row into shared memory while preserving mx_mmvq_stage's exact MMA and FP32
 // reduction order.
-template <int CT, int WPB, int STAGES>
+template <int CT, int WPB, int STAGES, bool Tiled>
 __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict__ w_base,
                                                       const uint32_t* __restrict__ x_base,
                                                       float* __restrict__ y_base, int n_in, int n_out, int ncols,
                                                       int row0, int col0, int tid) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(WPB == 16 || WPB == 8);
-    constexpr int RPB = 16;
+    constexpr int RPB = Mxfp8Tile::rows;
     constexpr int kChunkBytes = 4 * kMxBlock;   // 528 B = 33 x 16 B
-    constexpr int kStrideU32 = 140;             // 560 B: 16B-aligned, stride mod 32 == 12 avoids bank conflicts
+    constexpr int kStrideU32 = Tiled ? 132 : 140;   // stride mod 32 is 4 or 12 words
     constexpr int kThreads = 32 * WPB;
     constexpr int kChains = 32 / WPB;
     __shared__ union {
@@ -367,13 +396,16 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
 
     auto issue_chunk = [&](int chunk_idx, int stage) {
         if (chunk_idx >= n_chunks) return;
+        const auto* tiles = reinterpret_cast<const Mxfp8Tile*>(w0);
 #pragma unroll
         for (int r = wp; r < RPB; r += WPB) {
-            const uint8_t* src = w0 + (int64_t) r * rb + (int64_t) chunk_idx * kChunkBytes;
+            const uint8_t* src = Tiled ? reinterpret_cast<const uint8_t*>(tiles[chunk_idx].codes[r])
+                                       : w0 + (int64_t) r * rb + (int64_t) chunk_idx * kChunkBytes;
             uint8_t* dst = reinterpret_cast<uint8_t*>(smem.s_w[stage][r]);
             mx_cp_async_ca_16(dst + lane * 16, src + lane * 16);
-            if (lane == 0) mx_cp_async_ca_16(dst + 512, src + 512);
+            if (!Tiled && lane == 0) mx_cp_async_ca_16(dst + 512, src + 512);
         }
+        if (Tiled && tid < RPB) mx_cp_async_ca_16(smem.s_w[stage][tid] + 128, tiles[chunk_idx].scales[tid]);
     };
 
 #pragma unroll
@@ -397,19 +429,19 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
             const int sb = u_in_chunk >> 2;
             const int sub = u_in_chunk & 3;
 
-            const uint32_t* ba = smem.s_w[stage][g] + sb * 33;
-            const uint32_t wa0 = ba[1 + 8 * sub + t];
-            const uint32_t wa1 = ba[1 + 8 * sub + 4 + t];
-            const uint32_t* bb = smem.s_w[stage][8 + g] + sb * 33;
-            const uint32_t wb0 = bb[1 + 8 * sub + t];
-            const uint32_t wb1 = bb[1 + 8 * sub + 4 + t];
+            const uint32_t* ba = smem.s_w[stage][g];
+            const uint32_t* bb = smem.s_w[stage][8 + g];
+            const int code = (Tiled ? sb * 32 : sb * 33 + 1) + 8 * sub + t;
+            const int scale = Tiled ? 128 + sb : sb * 33;
+            const uint32_t wa0 = ba[code], wa1 = ba[code + 4];
+            const uint32_t wb0 = bb[code], wb1 = bb[code + 4];
             uint32_t a0[4], a1[4];
             a0[0] = mxmma::e4m3x2_half2(wa0); a0[2] = mxmma::e4m3x2_half2(wa0 >> 16);
             a1[0] = mxmma::e4m3x2_half2(wa1); a1[2] = mxmma::e4m3x2_half2(wa1 >> 16);
             a0[1] = mxmma::e4m3x2_half2(wb0); a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
             a1[1] = mxmma::e4m3x2_half2(wb1); a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
-            const float dwa = mxmma::ue8m0_f32((ba[0] >> (8 * sub)) & 0xffu);
-            const float dwb = mxmma::ue8m0_f32((bb[0] >> (8 * sub)) & 0xffu);
+            const float dwa = mxmma::ue8m0_f32((ba[scale] >> (8 * sub)) & 0xffu);
+            const float dwb = mxmma::ue8m0_f32((bb[scale] >> (8 * sub)) & 0xffu);
 
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
@@ -493,13 +525,13 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
 #endif
 }
 
-template <int CT, int WPB = 16, int STAGES = 3>
+template <int CT, int WPB = 16, int STAGES = 3, bool Tiled = false>
 __global__ void __launch_bounds__(32 * WPB)
 mx_mmvq_cpasync_kernel(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
                        float* __restrict__ y_base, int n_in, int n_out, int ncols) {
     pdl_launch_dependents();
     pdl_wait();
-    mx_mmvq_cpasync_stage<CT, WPB, STAGES>(w_base, x_base, y_base, n_in, n_out, ncols,
+    mx_mmvq_cpasync_stage<CT, WPB, STAGES, Tiled>(w_base, x_base, y_base, n_in, n_out, ncols,
                                            (int) blockIdx.x * 16, (int) blockIdx.y * 8 * CT, (int) threadIdx.x);
 }
 
@@ -567,7 +599,7 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
                                               x_col_words, 0, row0, 0, (int) threadIdx.x, s_part, list + (int64_t) c * cap);
 }
 
-template <int TY>
+template <int TY, bool Tiled = false>
 void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
         throw std::invalid_argument(TY == 46 ? "native MXFP8 MMVQ requires n_in a positive multiple of 128"
@@ -587,14 +619,17 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     if constexpr (TY == 46) {
-        const MxDeviceInfo dev = device_info(s);
-        if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
+        const bool aligned = n_in % Mxfp8Tile::cols == 0 && (reinterpret_cast<uintptr_t>(w) & 15) == 0;
+        if (Tiled && !aligned)
+            throw std::invalid_argument("native MXFP8 tiled MMVQ requires aligned 512-column tiles");
+        const MxDeviceInfo dev = Tiled ? MxDeviceInfo{} : device_info(s);
+        if (Tiled || (dev.integrated && aligned)) {
             if (ct == 1)
-                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3, Tiled>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
             else if (ct == 2)
-                launch_pdl(mx_mmvq_cpasync_kernel<2, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_cpasync_kernel<2, 16, 3, Tiled>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
             else
-                launch_pdl(mx_mmvq_cpasync_kernel<4, 8, 3>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_cpasync_kernel<4, 8, 3, Tiled>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess)
                 throw std::runtime_error(std::string("native MXFP8 cp.async MMVQ launch: ") + cudaGetErrorString(e));
@@ -743,6 +778,44 @@ void launch_grouped(const void* weights, const void* x_q8_1, float* y, int n_in,
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     launch<46>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool native_mxfp8_pack_tiles(void* weights, int n_in, int n_out, void* scratch, size_t bytes, void* stream) {
+    const uintptr_t src = reinterpret_cast<uintptr_t>(weights), tmp = reinterpret_cast<uintptr_t>(scratch);
+    if (!src || !tmp || ((src | tmp) & 15u) || n_in <= 0 || n_out <= 0 || n_in % Mxfp8Tile::cols || n_out % Mxfp8Tile::rows)
+        return false;
+    const int chunks = n_in / Mxfp8Tile::cols;
+    const size_t stripe = sizeof(Mxfp8Tile) * chunks, capacity = bytes / stripe, stripes = n_out / Mxfp8Tile::rows;
+    if (!capacity || (tmp >= src ? tmp - src < stripes * stripe : src - tmp < bytes)) return false;
+    // Both layouts span the same bytes per stripe. Finish copying each batch back before reusing scratch.
+    auto* w = static_cast<uint8_t*>(weights);
+    auto st = static_cast<cudaStream_t>(stream);
+    for (size_t left = stripes; left;) {
+        const size_t count = std::min(left, capacity);
+        const int rows = (int) count * Mxfp8Tile::rows;
+        const dim3 grid(chunks, std::min(rows, 65535));
+        mx_tile_kernel<false><<<grid, 132, 0, st>>>(w, scratch, nullptr, rows);
+        if (auto e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+        if (auto e = cudaMemcpyAsync(w, scratch, count * stripe, cudaMemcpyDeviceToDevice, st); e != cudaSuccess)
+            throw std::runtime_error(cudaGetErrorString(e));
+        w += count * stripe;
+        left -= count;
+    }
+    return true;
+}
+
+void native_mxfp8_mmvq_tiled(const void* tiles, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    launch<46, true>(tiles, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+void native_mxfp8_gather_tiles(const void* tiles, int n_in, const int32_t* ids, int count, void* dst, void* stream) {
+    if (!count) return;
+    if (!tiles || !ids || !dst || count < 0 || n_in <= 0 || n_in % Mxfp8Tile::cols || (reinterpret_cast<uintptr_t>(tiles) & 15u) ||
+        ((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(ids)) & 3u))
+        throw std::invalid_argument("native MXFP8 gather: invalid shape or alignment");
+    const dim3 grid(n_in / Mxfp8Tile::cols, std::min(count, 65535));
+    mx_tile_kernel<true><<<grid, 132, 0, (cudaStream_t) stream>>>(tiles, dst, ids, count);
+    if (auto e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
 
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,

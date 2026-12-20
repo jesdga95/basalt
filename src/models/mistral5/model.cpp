@@ -16,6 +16,7 @@
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
@@ -30,6 +31,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <iterator>
+#include <stdexcept>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -148,7 +150,10 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
     // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
     cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
-    kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
+    auto* dst = const_cast<uint8_t*>(dhead_.w) + at * rb;
+    const int32_t* src = dctx_ids_ + (at - dbase_);
+    if (head_.tiled) kernels::native_mxfp8_gather_tiles(head_.w, (int) head_.K, src, (int) k, dst, s);
+    else kernels::gather_rows(head_.w, rb, src, k, dst, s);
     basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
     cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
 }
@@ -517,6 +522,38 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, uint64_t need, uint
     return true;
 }
 
+// After the load and initial draft gather, the window's score buffer is free until the first session starts.
+void Mistral5Model::tile_weights() {
+    if (!core::current_device_integrated()) return;
+    const Work& w = batch().solo;
+    auto pack = [&](Mx8& m) {
+        if (m.rows < 3072 || m.K < 1536 || m.tiled) return;
+        m.tiled = kernels::native_mxfp8_pack_tiles(const_cast<uint8_t*>(m.w), (int) m.K, (int) m.rows, w.scores,
+                                                  (size_t) w.score_cap * sizeof(float), stream_);
+    };
+    auto shared = [&](SdsaWeights& s, MoeWeights& e) {
+        pack(s.qkv);
+        pack(s.out);
+        pack(s.idx_q);
+        pack(e.sh_up);
+        pack(e.sh_down);
+    };
+    for (auto& b : blocks_) {
+        pack(b.gdp.in);
+        pack(b.gdp.out);
+        pack(b.up);
+        pack(b.down);
+        shared(b.sdsa, b.moe);
+    }
+    if (mtp_) {
+        pack(mtp_w_.eh);
+        shared(mtp_w_.sdsa, mtp_w_.moe);
+    }
+    // The drafter's exact rescore reads ordinary rows, either the subset or the target head itself.
+    if (!mtp_ || dmap_) pack(head_);
+    if (auto e = cudaStreamSynchronize(stream_); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
@@ -549,6 +586,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's copy failed"};
     }
     if (!shared_init(err)) return {model::Status::Error, "mistral5: " + err};
+    try {
+        tile_weights();
+    } catch (const std::exception& e) {
+        return {model::Status::Error, std::string("mistral5: packing MXFP8 weights: ") + e.what()};
+    }
     for (int i = 0; i < slots_; ++i) {
         auto s = make_session(*this, err);
         if (!s) return {model::Status::Error, "mistral5: " + err};

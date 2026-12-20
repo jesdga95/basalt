@@ -579,6 +579,7 @@ void PromptPath::plan_rows(int rows, cudaStream_t st) {
 mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     mx::Product p;
     p.base = m.w;
+    p.w_tiled = m.tiled;
     p.w_rows = m.rows;
     p.w_cols = m.K;
     p.n = 1;

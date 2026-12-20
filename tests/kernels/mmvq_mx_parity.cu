@@ -31,6 +31,10 @@
 namespace {
 
 namespace mmq = basalt::prefill::mmq;
+namespace mx = basalt::prefill::mxfp8;
+using basalt::kernels::native_mxfp8_gather_tiles;
+using basalt::kernels::native_mxfp8_mmvq_tiled;
+using basalt::kernels::native_mxfp8_pack_tiles;
 using basalt::kernels::native_mmvq;
 using basalt::kernels::native_mxfp8_mmvq_grouped;
 using basalt::kernels::native_mxfp8_mmvq_pair;
@@ -163,6 +167,43 @@ double cold_us(F&& call, cudaStream_t s, int reps = 15) {
     return t[t.size() / 2];
 }
 
+// Reuse a short buffer across stripes. Rejection must leave the entire input usable as ordinary rows.
+void tile_case() {
+    constexpr int rows = 80, K = 1536, rb = K / 128 * 132, stripe = 16 * rb;
+    std::mt19937 rng(173);
+    std::vector<uint8_t> data(rows * rb);
+    for (auto& v : data) v = (uint8_t) rng();
+    uint8_t* w = dev(data);
+    uint8_t* tmp = dev(data);
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "stream");
+    check(!native_mxfp8_pack_tiles(w, K, rows, tmp, stripe - 1, s) &&
+          !native_mxfp8_pack_tiles(w, K, rows, w + 16, stripe, s) &&
+          !native_mxfp8_pack_tiles(w + 8, K, rows, tmp, stripe, s) &&
+          !native_mxfp8_pack_tiles(w, K, rows, tmp + 4, stripe, s) &&
+          !native_mxfp8_pack_tiles(w, K - 128, rows, tmp, stripe, s) &&
+          !native_mxfp8_pack_tiles(w, K, rows - 1, tmp, stripe, s) && host(w, data.size()) == data,
+          "MXFP8 tiles: short or overlapping scratch, alignment and shape fallback");
+    check(native_mxfp8_pack_tiles(w, K, rows, tmp, 2 * stripe + 3, s), "MXFP8 tiles: partial final batch");
+    native_mxfp8_gather_tiles(w, K, nullptr, 0, nullptr, s);
+    std::vector<int32_t> ids(rows + 3);
+    for (int i = 0; i < rows; ++i) ids[i] = rows - i - 1;
+    ids[rows] = 15, ids[rows + 1] = 16, ids[rows + 2] = 15;
+    int32_t* map = dev(ids);
+    uint8_t* dst = dev(std::vector<uint8_t>(ids.size() * rb));
+    native_mxfp8_gather_tiles(w, K, map, (int) ids.size(), dst, s);
+    const auto got = host(dst, ids.size() * rb);
+    bool same = true;
+    for (size_t i = 0; i < ids.size(); ++i)
+        same &= std::memcmp(data.data() + ids[i] * rb, got.data() + i * rb, rb) == 0;
+    check(same, "MXFP8 tiles: reversed and duplicate rows, all scale and code bytes");
+    cudaFree(map);
+    cudaFree(dst);
+    cudaFree(tmp);
+    cudaFree(w);
+    cudaStreamDestroy(s);
+}
+
 void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0) {
     const int n_in = m.cols, n_out = m.rows;
     if (bench) max_cols = std::max(max_cols, 8);
@@ -256,12 +297,34 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
         check(align_same, what);
     }
     if (bench) {
-        for (int T : {1, 6, 8}) {
+        for (int T : {1, 4, 6, 8}) {
             if (T > max_cols) continue;
             const double us = cold_us([&] { native_mmvq(m.type, d_w, d_q, d_y, n_in, n_out, T, s); }, s);
             std::printf("  bench %-5s [%6d x %5d] T=%d  %8.1f us  %7.1f GB/s of weights (L2 cold)\n", tn, n_out, n_in, T,
                         us, (double) m.bytes.size() / (us * 1e3));
         }
+    }
+    if (m.type == 46 && n_in % 512 == 0) {
+        void* tmp = nullptr;
+        const size_t bytes = std::min<size_t>(m.bytes.size(), 16 << 20);
+        ck(cudaMalloc(&tmp, bytes), "tile scratch");
+        check(native_mxfp8_pack_tiles(d_w, n_in, n_out, tmp, bytes, s), "MXFP8 tile conversion");
+        bool exact = true;
+        for (int T = 1; T <= max_cols; ++T) {
+            ck(cudaMemsetAsync(d_y, 0xff, (size_t) n_out * T * 4, s), "poison");
+            native_mxfp8_mmvq_tiled(d_w, d_q, d_y, n_in, n_out, T, s);
+            const auto y = host(d_y, (size_t) n_out * T);
+            for (int c = 0; c < T; ++c)
+                exact &= std::memcmp(y.data() + (size_t) c * n_out, single[c].data(), 4 * n_out) == 0;
+            if (bench && (T == 1 || T == 4 || T == 8)) {
+                const double us = cold_us([&] { native_mxfp8_mmvq_tiled(d_w, d_q, d_y, n_in, n_out, T, s); }, s);
+                std::printf("  bench tiled [%6d x %5d] T=%d  %8.1f us  %7.1f GB/s of weights (L2 cold)\n", n_out, n_in, T,
+                            us, (double) m.bytes.size() / (us * 1e3));
+            }
+        }
+        std::snprintf(what, sizeof what, "MXFP8 tiled [%d x %d]: T=1..%d bitwise equal to single columns", n_out, n_in, max_cols);
+        check(exact, what);
+        cudaFree(tmp);
     }
     cudaFree(d_w);
     cudaFree(d_x);
@@ -498,7 +561,7 @@ void mmq_case(int rows, int cols, int T, bool bench) {
     ctx.run(p, s);
     ck(cudaStreamSynchronize(s), "run");
     const std::vector<float> y = host(d_y, (size_t) T * rows);
-    double worst = 0.0;
+    double worst = 0.0, worst_abs = 0.0;
     for (int t = 0; t < T; t += std::max(1, T / 37))
         for (int r = 0; r < rows; r += 7) {
             double sum = 0.0, mag = 0.0;
@@ -509,13 +572,47 @@ void mmq_case(int rows, int cols, int T, bool bench) {
                 mag += std::fabs(pr);
             }
             const double v = y[(size_t) t * rows + r];
+            worst_abs = std::max(worst_abs, std::fabs(v - sum));
             worst = std::max(worst, std::isfinite(v) ? std::fabs(v - sum) / std::max(mag, 1e-30) : 1e9);
         }
     // fp32 accumulation once per 128-value K step of the GEMM: cols / 128 roundings of at most 2^-24 of the running sum
     const double tol = (cols / 128 + 1) * std::ldexp(1.0, -23);
-    std::snprintf(what, sizeof what, "mmq MXFP8 [%d x %d] x %d rows vs exact sums over its planes (worst %.2e, bound %.1e)",
-                  rows, cols, T, worst, tol);
+    std::snprintf(what, sizeof what, "mmq MXFP8 [%d x %d] x %d vs exact (abs %.2e, rel %.2e, bound %.1e)",
+                  rows, cols, T, worst_abs, worst, tol);
     check(worst < tol, what);
+    if (cols % 512 == 0) {
+        uint8_t* tiled = dev(m.bytes);
+        void* tmp = nullptr;
+        ck(cudaMalloc(&tmp, m.bytes.size()), "tile scratch");
+        check(native_mxfp8_pack_tiles(tiled, cols, rows, tmp, m.bytes.size(), s), "mmq tile conversion");
+        int32_t* plan = dev(std::vector<int32_t>{0, 0});
+        mx::plan_blocks(d_bounds, 1, plan, s);
+        mx::Product a;
+        a.w_rows = rows, a.w_cols = cols, a.n = 1, a.act = d_q2, a.act_rows = T;
+        a.bounds = d_bounds, a.blk_off = plan, a.blocks = mx::max_blocks(T, 1);
+        a.dst = d_y, a.ld_dst = rows, a.base = tiled, a.w_tiled = true;
+        ck(cudaMemsetAsync(d_y, 0xff, (size_t) T * rows * 4, s), "poison");
+        mx::run(a, s);
+        const auto out = host(d_y, (size_t) T * rows);
+        bool exact = true;
+        for (int t = 0; t < T; ++t)
+            exact &= std::memcmp(out.data() + (size_t) t * rows, y.data() + (size_t) rev[t] * rows, 4 * rows) == 0;
+        check(exact, "MXFP8 tiled prefill: bitwise equal at reversed token positions");
+        const size_t nb = mx::act_bytes(T, rows);
+        uint8_t* h = nullptr;
+        ck(cudaMalloc(&h, nb), "relu2");
+        a.relu2_act = h, a.relu2_rows = T, a.relu2_cap = 10.0f;
+        mx::run(a, s);
+        const auto planes = host(h, nb);
+        a.base = d_w, a.w_tiled = false;
+        ck(cudaMemsetAsync(h, 0xff, nb, s), "poison");
+        mx::run(a, s);
+        check(planes == host(h, nb), "MXFP8 tiled prefill: squared-ReLU codes and scales bitwise equal");
+        cudaFree(h);
+        cudaFree(plan);
+        cudaFree(tmp);
+        cudaFree(tiled);
+    }
     // the clamped SwiGLU's planes: gate/up [T][2 cols] -> h [T][cols]
     std::vector<float> gu((size_t) T * 2 * cols);
     for (float& f : gu) f = 4.0f * nd(rng);
@@ -582,8 +679,13 @@ void capture_case() {
     ck(cudaEventCreateWithFlags(&ev0, cudaEventDisableTiming), "event ev0");
     ck(cudaEventCreateWithFlags(&ev1, cudaEventDisableTiming), "event ev1");
 
+    uint8_t* tiled = dev(m0.bytes);
+    void* tmp = nullptr;
+    ck(cudaMalloc(&tmp, m0.bytes.size()), "tile scratch");
+    check(native_mxfp8_pack_tiles(tiled, n_in, n_out, tmp, m0.bytes.size(), st), "graph tile conversion");
     native_quantize_q8_1(d_x, d_q, n_in, T, st);
     ck(cudaStreamSynchronize(st), "quantize");
+    cudaFree(tmp);
 
     const struct {
         cudaStreamCaptureMode mode;
@@ -612,6 +714,7 @@ void capture_case() {
         if (cudaStreamBeginCapture(st, mc.mode) == cudaSuccess) {
             try {
                 native_mmvq(46, d_w0, d_q, d_y0, n_in, n_out, T, st);
+                native_mxfp8_mmvq_tiled(tiled, d_q, d_r0, n_in, n_out, T, st);
                 if (cudaEventRecord(ev0, st) != cudaSuccess || cudaStreamWaitEvent(br, ev0, 0) != cudaSuccess) {
                     throw std::runtime_error("fork event failed");
                 }
@@ -630,6 +733,8 @@ void capture_case() {
                         note = std::string("replay: ") + cudaGetErrorString(cudaGetLastError());
                     } else {
                         cap_y0[mi] = host(d_y0, n);
+                        const auto tiles = host(d_r0, n);
+                        check(std::memcmp(cap_y0[mi].data(), tiles.data(), ybytes) == 0, "MXFP8 tiled graph replay vs ordinary rows");
                         cap_p0[mi] = host(d_p0, n);
                         cap_p1[mi] = host(d_p1, n);
                     }
@@ -678,6 +783,7 @@ void capture_case() {
     cudaEventDestroy(ev1);
     cudaStreamDestroy(st);
     cudaStreamDestroy(br);
+    cudaFree(tiled);
     cudaFree(d_w0);
     cudaFree(d_w1);
     cudaFree(d_x);
@@ -773,6 +879,12 @@ int main(int argc, char** argv) {
         return 77;
     }
     std::printf("native_mmvq MXFP8 / BF16 (tensor cores, Q8_1 activations)\n");
+    tile_case();
+    if (argc > 1 && std::strcmp(argv[1], "--tiles-check") == 0) {
+        native_case(make_matrix(46, 32, 2560, 28), 33, false);
+        mmq_case(128, 512, 129, false);
+        return failures ? 1 : 0;
+    }
     capture_case();
     // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], sh_down [5120 x 2304], q_b [32768 x 1280],
     // o_b [5120 x 8192], and multi-wave long-K [6144 x 5120] covering 8/16/32-warp and 8/16-row dispatches.
@@ -783,6 +895,7 @@ int main(int argc, char** argv) {
     native_case(make_matrix(46, 3072, 1536, 15), 9, false, 0x88ee3991b5bb9a72ULL);
     native_case(make_matrix(46, 3072, 4096, 17), 9, false, 0x28cd5b5d19cbc9c3ULL);
     native_case(make_matrix(46, 3072, 12288, 20), 9, false, 0x4e87363ef64baf9dULL);
+    native_case(make_matrix(46, 3072, 6144, 21), 4, false);
     native_case(make_matrix(46, 1280, 5120, 1), 40, bench);
     native_case(make_matrix(46, 512, 5120, 2), 17, bench);
     native_case(make_matrix(46, 5120, 2304, 11), 17, bench);     // 16-warp single-wave path with non-multiple-of-16 nb tail
@@ -812,6 +925,7 @@ int main(int argc, char** argv) {
     }
     std::printf("prefill::mmq MXFP8 (FP8 block-scaled tensor cores, MXFP8 activations)\n");
     mmq_case(1280, 5120, 300, false);
+    mmq_case(4096, 3072, 129, false);
     mmq_case(512, 2304, 77, false);
     if (bench) {
         mmq_case(1280, 5120, 4096, true);

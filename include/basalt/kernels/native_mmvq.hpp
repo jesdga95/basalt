@@ -170,6 +170,13 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 /// times d_x d_w into fp32, in one fixed order (src/kernels/cuda/native_mmvq_mx.cu). n_out a multiple of 16, any ncols;
 /// every column bitwise equal to a single-column call.
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Reorder a matrix in place into 16 x 512 tiles with a separate scale plane. Scratch must be disjoint.
+/// Returns false without writing for an incompatible shape, alignment or scratch smaller than 16 rows.
+bool native_mxfp8_pack_tiles(void* weights, int n_in, int n_out, void* scratch, size_t bytes, void* stream);
+/// Read a matrix packed by native_mxfp8_pack_tiles with the same arithmetic as native_mxfp8_mmvq.
+void native_mxfp8_mmvq_tiled(const void* tiles, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// Gather valid device row indices from a tiled matrix into ordinary block_mxfp8 rows.
+void native_mxfp8_gather_tiles(const void* tiles, int n_in, const int32_t* ids, int count, void* dst, void* stream);
 /// Two equal-shape MXFP8 matrices sharing one Q8_1 activation buffer in one launch: each output is bitwise equal to its
 /// own native_mxfp8_mmvq call.
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,
