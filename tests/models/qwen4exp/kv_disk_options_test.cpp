@@ -78,16 +78,17 @@ int main() {
         if (!expect_err(o, false, "20480", "below min resident")) ++fail;
     }
 
-    // Concurrent slots rejected.
+    // Concurrent slots are accepted: each session owns its own KvDiskBacking and
+    // the memory planner counts the tier once per slot.
     {
         Options o = base_valid();
         o.max_running = 2;
-        if (!expect_err(o, false, "single active conversation", "max_running=2")) ++fail;
+        if (!expect_null(o, false, "max_running=2")) ++fail;
     }
     {
         Options o = base_valid();
         o.batch = 2;
-        if (!expect_err(o, false, "single active conversation", "batch=2")) ++fail;
+        if (!expect_null(o, false, "batch=2")) ++fail;
     }
 
     // Conversation parking/restoration rejected.
