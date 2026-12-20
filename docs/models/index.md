@@ -4,7 +4,7 @@ A model is one `.basalt` file, mixture-of-experts or dense. The server reads the
 file and picks the chat format, tool syntax and thinking switch. Several models can share one address ([router](../configuration/models.md)).
 [models.json](models.json) lists the same models for programs to read. Each entry with a pack also has `recommend`, suggested
 defaults for programs that write a config: `kv` is the `--kv` values to try in order, and `context` the `--max-context` the guide's
-setups use (never above `maxContext`; a card that holds less takes less). What each model supports:
+setups use (never above `maxContext`; a card that holds less takes less). An entry may name a `successor`, the newer model that replaces this one; tools that suggest a model should prefer the successor when it runs. What each model supports:
 
 | | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | Qwen3.8-27B | Qwen4-35B-A3B | Qwen3.6-35B-A3B | Hy4-flash | Inkling 2 Mini | ERNIE-5.5-Flash | Gemma 4 | GLM-5.3-Flash | Mistral 5 Nano | Muse Glimmer 1.5 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
