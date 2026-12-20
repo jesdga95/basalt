@@ -12,6 +12,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/core/on_device.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt_pass.hpp"
 #include "models/mistral5/prompt_host.hpp"
@@ -526,9 +527,13 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
     cudaEventRecord(staged_, st);
 }
 
+static void require_stage(cudaError_t rc) {
+    if (rc != cudaSuccess) throw std::runtime_error(std::string("staging prompt experts: ") + cudaGetErrorString(rc));
+}
+
 void PromptPath::issue(int l) {
     const int b = l & 1;
-    cudaStreamWaitEvent(copy_, done_[b], 0);
+    require_stage(cudaStreamWaitEvent(copy_, done_[b], 0));
     // a layer's second-card homes are all on one card; where it reaches the main card they go card to card (below)
     int card = -1;
     for (const Staged& x : ram_[(size_t) l])
@@ -539,8 +544,8 @@ void PromptPath::issue(int l) {
     const bool direct = card >= 0 && !direct_.empty() && direct_[(size_t) card];
     // otherwise a second card's homes go out to the bounce first, on its own link, once the copies in of this half before have landed
     if (card >= 0 && !direct) {
-        cudaSetDevice(m_.tier()->peers()[(size_t) card]->device());
-        cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0);
+        core::OnDevice on_peer(m_.tier()->peers()[(size_t) card]->device());
+        require_stage(cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0));
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;
             batch_dst_.push_back(bounce_slot(b, x.bk));
@@ -548,8 +553,7 @@ void PromptPath::issue(int l) {
             batch_len_.push_back(x.bytes);
         }
         flush_copies(cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
-        cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]);
-        cudaSetDevice(m_.device());
+        require_stage(cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]));
     }
     // the RAM homes: the page-locked ones in one call, any other (a file's memory) a call each
     for (const Staged& x : ram_[(size_t) l]) {
@@ -560,7 +564,7 @@ void PromptPath::issue(int l) {
             batch_src_.push_back(x.host);
             batch_len_.push_back(x.bytes);
         } else {
-            cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_);
+            require_stage(cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_));
         }
     }
     flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
@@ -573,7 +577,7 @@ void PromptPath::issue(int l) {
         }
         flush_copies(cudaMemcpyDeviceToDevice, copy_);
     } else if (card >= 0) {
-        cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
+        require_stage(cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0));
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;
             batch_dst_.push_back(stage_ptr(b, x.k));
@@ -582,7 +586,7 @@ void PromptPath::issue(int l) {
         }
         flush_copies(cudaMemcpyHostToDevice, copy_);
     }
-    cudaEventRecord(copied_[b], copy_);
+    require_stage(cudaEventRecord(copied_[b], copy_));
 }
 
 // The listed copies on `st` as one batched call: one call for a layer's hundreds of experts costs the host far less than a call
@@ -610,10 +614,6 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
 
 // A selected transfer uses the original slot and device address for every blob. Ranking only
 // changes when its bytes travel. A nonempty expert that missed the early batch always follows.
-static void require_stage(cudaError_t rc) {
-    if (rc != cudaSuccess) throw std::runtime_error(std::string("staging prompt experts: ") + cudaGetErrorString(rc));
-}
-
 void PromptPath::stage_selected(int l, const int32_t* bounds, bool retry) {
     const int b = l & 1;
     const auto& slots = ram_[(size_t) l];
@@ -935,14 +935,13 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
         run_group(l, rows, out, eb_.exp, ready, st);
         return;
     } else if (staging_) {
-        cudaStreamWaitEvent(st, copied_[l & 1], 0);
+        require_stage(cudaStreamWaitEvent(st, copied_[l & 1], 0));
     }
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st, -1, m_.tier()->fmt(l).down_sectors);
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
-        const auto rc = cudaEventRecord(done_[l & 1], st);
-        if (refill_last_) require_stage(rc);
+        require_stage(cudaEventRecord(done_[l & 1], st));
         if (l + 2 < g.n_moe) issue(l + 2);
         else if (refill_last_ && l + 2 == g.n_moe) refill_draft();
     }
