@@ -493,6 +493,25 @@ bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_by
 bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
 void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
 
+bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
+                     uint64_t available_bytes, uint64_t cgroup_limit_bytes) {
+    if (file_bytes < kPageCacheMinBytes) return false;
+    if (extra_host_bytes > UINT64_MAX - file_bytes) return false;
+    const uint64_t sum = file_bytes + extra_host_bytes;
+    if (kPageCacheMarginBytes > UINT64_MAX - sum) return false;
+    const uint64_t need = sum + kPageCacheMarginBytes;
+    return available_bytes >= need && cgroup_limit_bytes >= need;
+}
+
+bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
+                            uint64_t* available_bytes_out) {
+    if (file_bytes < kPageCacheMinBytes) return false;
+    platform::HostMemory hm;
+    if (!platform::host_available_memory(hm)) return false;
+    if (available_bytes_out != nullptr) *available_bytes_out = hm.available;
+    return page_cache_fits(file_bytes, extra_host_bytes, hm.available, hm.cgroup_limit);
+}
+
 namespace {
 
 // `n` bytes of the file at `pos` in `buf` (aligned), the unbuffered way when the file allows it; where they start in `buf`
@@ -567,18 +586,13 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         }
     }
     bool allow_direct = true;
-    constexpr uint64_t kCacheMinFile = 1ull << 30;
-    constexpr uint64_t kCacheMargin = 32ull << 30;
-    if (plan_file_bytes >= kCacheMinFile) {
-        platform::HostMemory hm;
-        const uint64_t need = plan_file_bytes + plan_host_bytes + kCacheMargin;
-        if (platform::host_available_memory(hm) && hm.available >= need && hm.cgroup_limit >= need) {
-            allow_direct = false;
-            basalt::log::info("basalt loader",
-                              "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
-                              (double) hm.available / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
-                              (double) plan_host_bytes / 1073741824.0);
-        }
+    uint64_t avail_bytes = 0;
+    if (should_keep_page_cache(plan_file_bytes, plan_host_bytes, &avail_bytes)) {
+        allow_direct = false;
+        basalt::log::info("basalt loader",
+                          "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
+                          (double) avail_bytes / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
+                          (double) plan_host_bytes / 1073741824.0);
     }
     for (size_t i = 0; i < handles.size(); ++i)
         if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
