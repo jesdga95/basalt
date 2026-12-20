@@ -41,6 +41,11 @@ struct Lcg {
     }
 };
 
+bool load_tier(core::ExpertTier& tier, core::LoadPlan& plan, std::string& err) {
+    core::Loader loader;
+    return loader.run(plan, err) && tier.attach(err);
+}
+
 // Lending needs replaceable copies. UMA normally keeps permanent homes even when the RAM cap covers every expert.
 core::ExpertTier::Reserve copies_only() {
     core::ExpertTier::Reserve reserve;
@@ -148,10 +153,7 @@ int main() {
         std::string err;
         core::ExpertTier::Reserve reserve;
         bool ok = tier.open(reserve, h_rows, plan, err);
-        if (ok) {
-            core::Loader loader;
-            ok = loader.run(plan, err) && tier.attach(err);
-        }
+        if (ok) ok = load_tier(tier, plan, err);
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
         CHECK(ok);
         if (!ok) return 1;
@@ -258,10 +260,7 @@ int main() {
         std::string err;
         const auto reserve = copies_only();
         bool ok = tier.open(reserve, h_rows, plan, err);
-        if (ok) {
-            core::Loader loader;
-            ok = loader.run(plan, err) && tier.attach(err);
-        }
+        if (ok) ok = load_tier(tier, plan, err);
         if (!ok) std::fprintf(stderr, "bounded lend: %s\n", err.c_str());
         CHECK(ok);
         CHECK(tier.partial_lend());
@@ -452,10 +451,7 @@ int main() {
         std::string err;
         core::ExpertTier::Reserve reserve;
         bool ok = tier.open(reserve, h_rows, plan, err);
-        if (ok) {
-            core::Loader loader;
-            ok = loader.run(plan, err) && tier.attach(err);
-        }
+        if (ok) ok = load_tier(tier, plan, err);
         if (!ok) std::fprintf(stderr, "two cards: %s\n", err.c_str());
         CHECK(ok);
         if (ok) {
@@ -570,10 +566,7 @@ int main() {
             std::string err;
             core::ExpertTier::Reserve reserve;
             bool ok = tier.open(reserve, h_rows, plan, err);
-            if (ok) {
-                core::Loader loader;
-                ok = loader.run(plan, err) && tier.attach(err);
-            }
+            if (ok) ok = load_tier(tier, plan, err);
             if (!ok) std::fprintf(stderr, "v8 compact homes: %s\n", err.c_str());
             CHECK(ok);
             if (ok) {
@@ -643,10 +636,7 @@ int main() {
                 core::LoadPlan plan2;
                 const auto res2 = copies_only();
                 bool ok2 = tier2.open(res2, h_rows, plan2, err);
-                if (ok2) {
-                    core::Loader loader2;
-                    ok2 = loader2.run(plan2, err) && tier2.attach(err);
-                }
+                if (ok2) ok2 = load_tier(tier2, plan2, err);
                 if (!ok2) std::fprintf(stderr, "v8 tiered copies: %s\n", err.c_str());
                 CHECK(ok2);
                 if (ok2) {
@@ -808,10 +798,7 @@ int main() {
                     core::LoadPlan plan3;
                     const auto res3 = copies_only();
                     bool ok3 = tier3.open(res3, h_rows, plan3, err);
-                    if (ok3) {
-                        core::Loader loader3;
-                        ok3 = loader3.run(plan3, err) && tier3.attach(err);
-                    }
+                    if (ok3) ok3 = load_tier(tier3, plan3, err);
                     if (!ok3) std::fprintf(stderr, "v8 3-class: %s\n", err.c_str());
                     CHECK(ok3);
                     if (ok3) {
