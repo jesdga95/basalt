@@ -46,11 +46,12 @@ class EngineSlots:
                 step = 0.2 if stop_ev is not None else 5.0
                 wait = min(step, end - time.monotonic())
                 if silence:
-                    wait = min(wait, heard + silence - time.monotonic())
+                    deadline = max(heard, getattr(self, "batch_progress", 0.0)) + silence
+                    wait = min(wait, deadline - time.monotonic())
                 try:
                     line = q.get(timeout=max(0.0, wait))
                 except queue.Empty:
-                    if silence and time.monotonic() >= heard + silence:
+                    if silence and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + silence:
                         self._batch_timeout(proc, f"the engine stopped answering BSTOP for slot {slot}")
                         return "gone", None
                     if stop_ev is not None and not self.alive():
