@@ -95,6 +95,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // Copies-only beside a second card (ram_places_ > homes_.ram, set by open() only for a lead-copies tier): the hottest
     // experts the second card homes are held in RAM as well, as many a layer as the estimate counted (lead_dup_in_layer).
     int most = cover_;
+    std::vector<double> peer_group_share(peers_.size(), 0.0);
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
@@ -105,6 +106,23 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             double main_gbps = 0.0, peer_gbps = 0.0;
             peer_bandwidths(l, main_gbps, peer_gbps);
             stripe_share = core::policy::peer_stripe_share(main_gbps, peer_gbps, uniform);
+            if (stripe_share > 0.0) {
+                if (split_.on() && split_.total() > 0) {
+                    for (size_t c = 0; c < peers_.size() && c < split_.per.size(); ++c) {
+                        if (split_.per[c] > 0) {
+                            const double card_share = stripe_share * (double) split_.per[c] / (double) split_.total();
+                            peer_group_share[c] = std::max(peer_group_share[c], card_share);
+                        }
+                    }
+                } else {
+                    for (size_t c = 0; c < peers_.size(); ++c) {
+                        if (l >= blocks_.lo[c] && l < blocks_.hi[c]) {
+                            peer_group_share[c] = std::max(peer_group_share[c], stripe_share);
+                            break;
+                        }
+                    }
+                }
+            }
         }
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
@@ -160,6 +178,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         most = std::max(most, (int) held.size());
     }
     cover_ = most;
+    for (size_t c = 0; c < peers_.size(); ++c) peers_[c]->set_group_share(peer_group_share[c]);
     if (cover_ <= 0 && device_home.empty()) return true;
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
@@ -809,10 +828,11 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const bool has_main = main_slot >= 0 && on_main != tick_;
     if (has_main && owner_[(size_t) main_slot] < 0) return false;   // fill a free main slot before evicting a peer home
     double main_gbps = 0.0, peer_gbps = 0.0;
-    peer_bandwidths(layer, main_gbps, peer_gbps);
+    const bool uniform = !has_per_expert(layer);
+    if (uniform) peer_bandwidths(layer, main_gbps, peer_gbps);
     const float em = ema_main_.empty() ? 0.0f : ema_main_[(size_t) layer];
     const float ep = ema_peer_.empty() ? 0.0f : ema_peer_[(size_t) layer];
-    if (!core::policy::prefer_peer_promotion(oldest, on_main, has_main, main_gbps, peer_gbps, em, ep))
+    if (!core::policy::prefer_peer_promotion(oldest, on_main, has_main, main_gbps, peer_gbps, em, ep, uniform))
         return false;
     const size_t base = (size_t) layer * n_expert_;
     if (s_.admit_margin > 0 && !looks_.empty() && (int) looks_[base + e] < (int) best_looks + s_.admit_margin)
@@ -836,7 +856,7 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
 
 void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     if (s_.diag_tier_frozen || peers_.empty() || homes_.peer == 0 || homes_.main != 0 || homes_.file != 0) return;
-    if (lead_on_ || has_per_expert(layer) || spare_[(size_t) layer] < 0) return;
+    if (lead_on_ || has_per_expert(layer) || !cuda_pinned(layer) || spare_[(size_t) layer] < 0) return;
     const uint32_t obs = ema_obs_[(size_t) layer];
     if (obs < 8u || (obs & 3u) != 0u) return;
     double main_gbps = 0.0, peer_gbps = 0.0;
