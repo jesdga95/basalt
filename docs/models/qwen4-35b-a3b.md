@@ -243,8 +243,9 @@ The cells a little below int8 (prose, C=64 steady, 500K) differ in acceptance, n
 
 ## Local LoRA at startup
 
-Use one GPU and the original model. Set the model entry's `"lora": "models/adapter:1.0"`
-or pass `--lora DIR[:SCALE]`. Supply a list or repeat the flag to combine adapters. Each local directory
+Use one GPU or `gpu-mode peer` and the original model. Peer mode merges the adapter into the main card's
+dense and shared-expert weights while peers hold and compute routed experts. Set the model entry's
+`"lora": "models/adapter:1.0"` or pass `--lora DIR[:SCALE]`. Supply a list or repeat the flag to combine adapters. Each local directory
 must contain adapter_config.json and adapter_model.safetensors. Scale defaults to 1.
 The loader applies supported PEFT projection updates to the in-memory weights before inference.
 Dense INT8 rows are requantized with fresh row scales. Supported GGML targets use Q8_0.

@@ -55,8 +55,9 @@ int model(Context& context) {
         ~ResetPromotion() { basalt::core::NativeDense::promote_for_lora(nullptr); }
     } reset_promotion;
     if (!o.lora_adapters.empty()) {
-        if (o.gpus.mode != basalt::program::GpuMode::One)
-            return fatal_start_error("--lora currently requires one GPU");
+        // Peer mode keeps every mapped target on the main card; peers hold routed experts only.
+        if (o.gpus.mode != basalt::program::GpuMode::One && o.gpus.mode != basalt::program::GpuMode::Peer)
+            return fatal_start_error("--lora requires one GPU or gpu-mode peer");
         if (o.conversation_cache_disk_mib > 0 || !o.kv_disk.empty())
             return fatal_start_error("--lora requires disk KV and disk conversation caching off");
         std::vector<LoraSpec> specs;
