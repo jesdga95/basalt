@@ -940,6 +940,7 @@ int main(int argc, char** argv) {
     check_mmvq_mma(s, rng);
     check_q8_1_finite(s, rng);
     auto staged_rng = rng;
+    check_grouped_ref(8, 8, 2560, 640, s, staged_rng);   // Q8_0 down with 20 staged activation blocks
     check_grouped(39, 39, 768, 4096, s, staged_rng);   // staged MXFP4 rows, including the aligned last eight bytes
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
