@@ -52,6 +52,11 @@ struct CommonOptions {
     int expert_cache = model::flag_default::expert_cache;
     /// Multi-GPU: the VRAM a card after the main one leaves free
     int peer_reserve_mib = model::flag_default::peer_reserve_mib;
+    bool peer_reserve_given = false;  // honour an explicit reserve even when it equals the default
+    std::vector<int> peer_reserves_mib; ///< --gpu order, excluding the main card
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
@@ -80,8 +85,10 @@ struct CommonOptions {
     bool grammar = false;
     /// --script-filter off|auto|ban-cjk: suppress cross-lingual script leakage (CJK, Hangul, Kana, Cyrillic, Thai,
     /// Arabic) in replies without touching the hot path. off (default, exact): disabled; auto: -10.0 logit penalty on
-    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul.
-    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2 };
+    /// scripts absent from the prompt with adaptive unlock; ban-cjk: hard -inf ban on CJK/Hangul;
+    /// ban-latin: -10.0 penalty on Latin letters when the last user turn has none, with Latin allowed
+    /// inside inline code and fenced code.
+    enum class ScriptFilter : uint8_t { off = 0, auto_mode = 1, ban_cjk = 2, ban_latin = 3 };
     ScriptFilter script_filter = ScriptFilter::off;
     /// --more-samplers on|off: --serve takes a request's tfs, typ, top_a, xtc, dyna and sm keys.  Off (the default)
     /// a request that sets one of them to more than off is refused, naming the flag.
@@ -108,6 +115,9 @@ struct CommonOptions {
     std::string gpu, gpu_mode, gpu_share;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
+    /// --plan-reclaim-mib: memory --gpu-plan counts as free on top of the driver's figure, per card (a running server the
+    /// planned start replaces holds it now)
+    std::vector<GpuReclaim> plan_reclaim;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
@@ -175,6 +185,7 @@ struct CommonOptions {
     int64_t conversation_cache_min_free_mib = model::flag_default::conversation_cache_min_free_mib;
     /// --serve: park only conversations of at least N tokens (0 = park every one)
     int conversation_cache_min_tokens = model::flag_default::conversation_cache_min_tokens;
+    int conversation_idle_seconds = model::flag_default::conversation_idle_seconds;   // 0: an idle conversation never expires
     /// --serve: the disk tier stores only conversations of at least N tokens (-1 = the model's own floor)
     int conversation_cache_disk_min_tokens = model::flag_default::conversation_cache_disk_min_tokens;
     /// --serve: the folder of the disk tier (the server names one inside the model cache folder): a conversation
@@ -184,13 +195,22 @@ struct CommonOptions {
     /// byte budget of the disk tier, least recently used first; above 0 turns it on
     int64_t conversation_cache_disk_mib = model::flag_default::conversation_cache_disk_mib;
     /// --serve: the RAM, in MiB, the conversations on their way to the disk hold at one time (each is whole in RAM from
-    /// its copy off the card until its files are written).  A conversation whose image is larger is not written.
+    /// its copy off the card until its files are written).  A conversation whose image is larger is not written that
+    /// way: a park the RAM tier cannot hold may instead be written from the session (--conversation-cache-park-mode).
     int64_t conversation_cache_disk_queue_mib = model::flag_default::conversation_cache_disk_queue_mib;
     /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
     /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
     /// often it was reused and how long it has sat idle since)
     enum class ConversationEviction { Lru, Value };
     ConversationEviction conversation_cache_eviction = ConversationEviction::Lru;
+    /// --serve: how a parked conversation reaches the disk tier.  Auto (the default): written from the session when the
+    /// RAM tier could never hold its image or RAM cannot admit it, and as a whole image otherwise.  Stream: written
+    /// from the session wherever the disk tier will take it, the RAM tier keeping only what streaming cannot take
+    /// (conversations below the disk tier's token floor, models that copy their cells, no disk tier).  Image: always a
+    /// whole image admitted into RAM first, held there until the writer has it.  A stream that cannot run (another one
+    /// going on, the disk tier not taking it) falls back to Auto's routes either way.
+    enum class ConversationParkMode { Auto, Stream, Image };
+    ConversationParkMode conversation_cache_park_mode = ConversationParkMode::Auto;
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = model::flag_default::prompt_cache_root;

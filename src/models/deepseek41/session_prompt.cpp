@@ -66,12 +66,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
                 }
             }
-            if (split_) prefill_->open_split_shares(plan_tokens);
-            prefill_->progress = r.progress;
-            prefill_->live = r.live;
-            prefill_->stop = r.stop;
+            if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n))
+            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
@@ -98,6 +95,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 
 model::Result Session::prepare() {
     std::string e;
+    // Allocate small pinned staging (CardScratch, h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
+    for (int c = 0; c < nc_; ++c)
+        if (op_[(size_t) c] && !op_[(size_t) c]->ensure_staging(e)) return {model::Status::Error, e};
     for (int c = 0; c < nc_; ++c)
         if (op_[(size_t) c] && !op_[(size_t) c]->expert_tier(e) && !e.empty()) return {model::Status::Error, e};
     return {};
@@ -205,12 +205,17 @@ void Session::images_done() {
         core::OnDevice here(cs_[(size_t) c].dev);
         if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) {
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-            t->grow();
+            t->grow_start();
         }
+    }
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr) t->grow_finish();
     }
 }
 
-model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                          const model::PrefillCallbacks& callbacks) {
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
@@ -231,9 +236,9 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
         }
     }
-    if (split_) prefill_->open_split_shares(n_rows);
+    if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
-    if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
+    if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false);
     return {};
@@ -356,7 +361,11 @@ model::Result Session::prompt_failed(const std::string& err, model::Status statu
         core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
         if (!t) continue;
         if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-        t->grow();
+        t->grow_start();
+    }
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(e)) t->grow_finish();
     }
     return {status, err};
 }
@@ -414,6 +423,9 @@ void Session::close_prompt_path(bool reset_prompt) {
     if (!t) return;
     if (short_prompt_) {
         if (prefill_) prefill_->close_split_shares();
+        for (int c = 0; c < nc_; ++c) {
+            if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->release_peer_reduce();
+        }
         return;
     }
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
@@ -422,8 +434,13 @@ void Session::close_prompt_path(bool reset_prompt) {
         core::OnDevice here(cs_[(size_t) c].dev);
         core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
         if (!tc) continue;
+        tc->release_peer_reduce();
         if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-        tc->grow();
+        tc->grow_start();
+    }
+    for (int c = 0; c < nc_; ++c) {
+        core::OnDevice here(cs_[(size_t) c].dev);
+        if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->grow_finish();
     }
 }
 

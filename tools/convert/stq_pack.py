@@ -97,12 +97,12 @@ def read_sf_tensor_f32(path: Path, key: str) -> np.ndarray:
 def read_base_tensor_f32(base_path: Path, mf: ModelFile, meta: dict, name: str) -> np.ndarray:
     tinfo = meta["tensors"][name]
     sec_name = tinfo.get("section", "gguf")
-    sec_off, sec_sz, _ = mf.sections[sec_name]
+    sec_path, sec_off, sec_sz = mf.at(sec_name)
     off = tinfo["offset"]
     nbytes = tinfo["bytes"]
     if off + nbytes > sec_sz:
         raise ValueError(f"base tensor {name} out of bounds in section {sec_name}")
-    with open(base_path, "rb") as f:
+    with open(sec_path, "rb") as f:
         f.seek(sec_off + off)
         raw = f.read(nbytes)
     tid = tinfo["type_id"]
@@ -569,14 +569,16 @@ def build_pack(
     try:
         def copy_engram() -> None:
             assert engram_mf is not None
-            e_off, e_sz, e_sha = engram_mf.sections["engram"]
+            e_path, e_off, e_sz = engram_mf.at("engram")
+            e_sha = engram_mf.sections["engram"][2]
             print(f"Copying section 'engram' ({e_sz / 1024**3:.2f} GiB) from {engram_from}...", flush=True)
-            w.add_file("engram", str(engram_from), e_off, e_sz)
+            w.add_file("engram", e_path, e_off, e_sz)
             if w.entries[-1][3] != e_sha:
                 raise IOError(f"{engram_from}: copied 'engram' section SHA-256 does not match header")
 
         wrote_engram = False
-        for sec_name, (sec_off, sec_sz, _) in mf.sections.items():
+        for sec_name in mf.sections:
+            sec_path, sec_off, sec_sz = mf.at(sec_name)
             if sec_name in ("experts", "experts.layout", "meta"):
                 continue
             if sec_name == "engram" and engram_mf is not None:
@@ -585,7 +587,7 @@ def build_pack(
                 continue
             if sec_sz >= 100 << 20:
                 print(f"Copying section '{sec_name}' ({sec_sz / 1024**3:.2f} GiB) from {base_path.name}...", flush=True)
-            w.add_file(sec_name, str(base_path), sec_off, sec_sz)
+            w.add_file(sec_name, sec_path, sec_off, sec_sz)
 
         if engram_mf is not None and not wrote_engram:
             copy_engram()

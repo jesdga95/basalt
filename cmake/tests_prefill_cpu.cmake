@@ -42,6 +42,10 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_ple_warm_race_test PRIVATE model_qwen4exp_prefill platform ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_ple_warm_race_test COMMAND prefill_ple_warm_race_test)
   set_tests_properties(prefill_ple_warm_race_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(prefill_cancel_stream_sync_test tests/models/qwen4exp/prefill/prefill_cancel_stream_sync_test.cpp)
+  target_link_libraries(prefill_cancel_stream_sync_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_cancel_stream_sync_test COMMAND prefill_cancel_stream_sync_test)
+  set_tests_properties(prefill_cancel_stream_sync_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
@@ -54,6 +58,12 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME prefill_layout_${_mode} COMMAND prefill_layout_test ${_mode})
     set_tests_properties(prefill_layout_${_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()
+  # a stale residency entry in each fused path: the refusal, in the streamed walk's words
+  add_executable(prefill_fused_refusal_test tests/models/qwen4exp/prefill/prefill_fused_refusal_test.cpp)
+  target_include_directories(prefill_fused_refusal_test PRIVATE src)
+  target_link_libraries(prefill_fused_refusal_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_fused_refusal_test COMMAND prefill_fused_refusal_test)
+  set_tests_properties(prefill_fused_refusal_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # MMQ for the K-quant experts against the FP16 dequant + cuBLAS path and a double-precision reference (--bench: timings)
   add_executable(prefill_mmq_iq1s_test tests/cuda/prefill_mmq_iq1s_test.cpp)
   target_link_libraries(prefill_mmq_iq1s_test PRIVATE model_qwen4exp_prefill mmq kernels ${_gpu_runtime_target})
@@ -136,7 +146,8 @@ if(BUILD_TESTING)
     tests/kernels/native_expert_parity.cpp
     tests/kernels/native_expert_parity_cpu.cpp
     tests/kernels/native_expert_parity_gpu_pair.cpp
-    tests/kernels/native_expert_parity_mxfp4.cpp)
+    tests/kernels/native_expert_parity_mxfp4.cpp
+    tests/kernels/native_expert_parity_gateless.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   if(BASALT_BUILD_BENCH)
@@ -201,6 +212,13 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic ${_pair})
     set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
   endforeach()
+  # Check both scale-tail layouts at the two expert geometries, including the guard on streamed down.
+  foreach(_pair nvfp4/q8_0 q8_0/nvfp4)
+    string(REPLACE "/" "_" _name "${_pair}")
+    basalt_gpu_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic
+                    ${_pair}@2560:640 ${_pair}@2304:1152)
+    set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
+  endforeach()
   # GLM-5.3-Flash's own expert geometry: IQ1_S gate/up and IQ3_XXS down at 4096x2048 with the SwiGLU clamp 10.
   # The tier sends a routed expert either to these device kernels or to the CPU pool's vec_dots, each over the
   # activation its own quantizer makes, so this pair's spread is how far the tier's choice can move a window.
@@ -213,6 +231,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
   # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
   basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
+  basalt_gpu_test(NAME native_expert_parity_gateless COMMAND native_expert_parity --gateless)   # gateless squared-ReLU MXFP4 experts, CPU tier and GPU
   # the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
   basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
   # MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert
@@ -303,7 +322,11 @@ if(BUILD_TESTING)
   add_executable(mxfp4_cpu_rows_test tests/kernels/cpu/mxfp4_cpu_rows_test.cpp)
   target_link_libraries(mxfp4_cpu_rows_test PRIVATE kernels_cpu)
   basalt_cpu_test(NAME mxfp4_cpu_rows_test COMMAND mxfp4_cpu_rows_test)
-  set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  if(BASALT_ARM64)
+    set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;neon")
+  else()
+    set_tests_properties(mxfp4_cpu_rows_test PROPERTIES SKIP_RETURN_CODE 77 LABELS "cpu;avx2")
+  endif()
 
   # the MXFP8 CPU dot on each instruction set, bit for bit against the scalar row (the AVX-512 rows run where the host has them)
   add_executable(mxfp8_cpu_rows_test tests/kernels/cpu/mxfp8_cpu_rows_test.cpp)

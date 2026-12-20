@@ -26,9 +26,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.experts.clear();
     p.experts_range = {};
     p.engram = {};
+    p.gguf_path.clear();
     p.vision = {};
     p.dspark = {};
-    if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
+    if (!p.file.open(path, err, true) || !p.file.load_meta(err)) return false;
+    p.gguf_path = p.file.find("gguf") != nullptr ? p.file.find("gguf")->path : path;
     const Json& meta = p.file.meta();
     const Json* arch = meta.get("arch");
     if (!arch || !arch->is_string() || arch->s != "deepseek41") {
@@ -316,6 +318,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.engram is missing rows, row_bytes or row_values";
             return false;
         }
+        e.path = sec->path;
         e.file_offset = sec->offset;
         e.rows = rows_j->u64();
         const uint64_t row_bytes_u = rb_j->u64();

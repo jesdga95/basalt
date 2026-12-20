@@ -57,7 +57,7 @@ class PleNvfp4:
     with `.weight_scale`, UE4M3 per 16 values) and one FP32 `...ngram_embedding.weight_scale_2`, as Q8_0 rows: values
     are code x block scale x weight_scale_2, re-blocked per 32 values. The shards may sit in several files."""
 
-    def __init__(self, ck: Checkpoint, chunk_rows: int = 65536, dim: int = S.PLE_DIM):
+    def __init__(self, ck: Checkpoint, chunk_rows: int = 65536, *, dim: int):
         self.chunk_rows, self.dim = chunk_rows, dim
         g = [k for k in ck.t if k.endswith("ngram_embedding.weight_scale_2")]
         if len(g) != 1:

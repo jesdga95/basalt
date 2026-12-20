@@ -10,7 +10,10 @@ namespace basalt::program::serve {
 
 Flow Request::parse() {
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
-    runtime_.ram_stop.store(false);
+    {
+        std::lock_guard<std::mutex> lock(runtime_.ram_stop_mu);
+        runtime_.ram_stop_reason.clear();
+    }
     runtime_.err.clear();
     if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
     geni = runtime_.line.rfind("GENI ", 0) == 0;
@@ -55,14 +58,19 @@ Flow Request::parse() {
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (basalt/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
-    // the chunk teacher-forced through verify windows of T tokens, every token committed
+    // the chunk teacher-forced through verify windows of T tokens, every token committed; ppl_score=0 forces
+    // the same tokens through the same windows without scoring or writing rows (a timing mode); ppl_force=1
+    // drafts and sizes the windows as decoding does and judges the drafts against the chunk's tokens, so every
+    // drafting rule writes the same text (a timing mode for drafting, rows not scored)
     req_ppl = -1;
     req_ppl_t = 3;
+    req_ppl_score = 1;
+    req_ppl_force = 0;
     // score=N [score_top=K]: the ids are a token stream scored from position N on (basalt/program/ppl_gate.hpp)
     req_score = -1;
     req_score_top = 20;
     req_logprobs = -1;   // logprobs=K (0..20): each sent pick's log probability and the row's K likeliest tokens
-    req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
+    req_clip = 0;   // clip=1: the cap follows the room left after tokenizing or respelling the prompt
     auto req_script_filter = runtime_.o.script_filter;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
@@ -83,7 +91,8 @@ Flow Request::parse() {
                 if (val == "off") req_script_filter = basalt::program::CommonOptions::ScriptFilter::off;
                 else if (val == "auto") req_script_filter = basalt::program::CommonOptions::ScriptFilter::auto_mode;
                 else if (val == "ban-cjk") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_cjk;
-                else { std::printf("ERR script_filter: expected off, auto, or ban-cjk\n"); return Flow::next; }
+                else if (val == "ban-latin") req_script_filter = basalt::program::CommonOptions::ScriptFilter::ban_latin;
+                else { std::printf("ERR script_filter: expected off, auto, ban-cjk or ban-latin\n"); return Flow::next; }
             }
             else if (key == "reply") req_reply = std::atoll(tok.c_str() + eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
@@ -123,6 +132,8 @@ Flow Request::parse() {
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl") req_ppl = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ppl_t") req_ppl_t = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "ppl_score") req_ppl_score = std::atoi(tok.c_str() + eq + 1);
+            else if (key == "ppl_force") req_ppl_force = std::atoi(tok.c_str() + eq + 1);
             else if (key == "score") req_score = std::atoll(tok.c_str() + eq + 1);
             else if (key == "score_top") req_score_top = std::atoi(tok.c_str() + eq + 1);
             // unknown keys are skipped: the ids start at the first token without '='
@@ -188,7 +199,8 @@ Flow Request::parse() {
 
     if (geni && endp != nullptr) {
         while (*endp == ' ') ++endp;
-        char* gap = std::strchr(endp, ' ');
+        // the path may contain spaces; the ids after it are one comma-separated token, so the last space separates them
+        char* gap = std::strrchr(endp, ' ');
         if (gap != nullptr) { emb_path.assign(endp, (size_t) (gap - endp)); endp = gap; }
     }
 

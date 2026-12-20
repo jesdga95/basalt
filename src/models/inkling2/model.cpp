@@ -36,6 +36,7 @@
 #include "models/inkling2/loan_layout.hpp"
 #include "models/inkling2/plan_charge.hpp"
 #include "models/inkling2/prompt.hpp"
+#include "models/inkling2/sizing.hpp"
 #include "models/inkling2/walk.hpp"
 #include "models/inkling2/wide_chunk.hpp"
 #include "models/inkling2/peer_prefill_arena.hpp"
@@ -62,8 +63,6 @@ constexpr int kTypeQ8_0 = 8;
 // kernels' modules and the driver; what the sessions share once is charged by shared_bytes, whose fixed part and
 // batch-width slab come from plan_charge.hpp
 constexpr uint64_t kSessionMargin = 12 * kMiB;   // a session's small buffers and the allocator's rounding
-// free VRAM below which the driver pages GPU memory
-uint64_t driver_floor() { return (platform::gpu_memory_pages() ? 256 : 128) * kMiB; }
 
 // The fused projection rows of a layer: tensor suffix, first row, rows, needed on a full layer only.
 struct ProjPart {
@@ -109,6 +108,24 @@ uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, b
     for (const Visit& v : g.visits)
         if (!g.swa[(size_t) v.layer] && (cut > 0 && v.layer >= cut ? 1 : 0) == card) n += 2 * ((cells + gran - 1) / gran * gran);
     return n;
+}
+
+core::KvFloorShape kv_floor_shape(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card,
+                                  int slots, const std::string& label) {
+    const uint64_t ring = session_ring_bytes(g, context, fp8, int8, nvfp4, cut, card);
+    core::KvFloorShape s;
+    s.label = label;
+    s.plan.slots = std::max(slots, 1);
+    s.plan.context = context;
+    s.plan.conv = [=](int64_t positions) { return pool_bytes(g, positions, fp8, int8, nvfp4, gran, cut, card) + ring; };
+    return s;
+}
+
+std::string floor_fit_refusal(int64_t floor, const core::KvFloorShape& shape, int64_t fit) {
+    if (fit < 0)
+        return core::refuse_settings("--max-running " + std::to_string(shape.plan.slots) + " with --max-context " + std::to_string(shape.plan.context) +
+                                     " does not fit even without a KV floor; lower --max-running or --max-context");
+    return core::kv_floor_refusal(floor, {{shape.label, shape.plan, shape.plan.bytes(fit)}});
 }
 
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head, int sessions) {
@@ -296,7 +313,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // A pack converted with --trunk bf16 carries the fused projections in BF16. The pack says so itself — the probe is
     // the first layer's q rows — and decode may then read them as they are (session_forward.cpp), while every other path keeps
     // the Q8_0 copy the loader rounds from the same tensor.
-    trunk_bf16_ = pack_trunk_bf16();
+    trunk_bf16_ = trunk_bf16(pack_);
     if (trunk_bf16_) log::info("basalt inkling2", "trunk: BF16 in the pack, decode reads it as BF16");
     for (int l = 0; l < g.n_layers; ++l) {
         LayerWeights& w = layers_[(size_t) l];
@@ -402,6 +419,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         }
         // the experts' layout; they load once the context has said how many stay on the card
         const ExpertLayer& el = pack_.experts[(size_t) l];
+        if ((el.gu_type == GGML_TYPE_NVFP4) != (el.d_type == GGML_TYPE_NVFP4))
+            return fail("layer " + std::to_string(l) + ": prefill requires NVFP4 on all three projections or none");
         if (!basalt::kernels::native_expert_supported(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp))
             return fail("layer " + std::to_string(l) + ": no grouped expert kernels for gate/up type " +
                         std::to_string(el.gu_type) + ", down type " + std::to_string(el.d_type));
@@ -466,13 +485,14 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         // the card's idle room holds expert copies that give way as caches grow; a conversation beyond the pool waits for room
         // or is refused)
         const auto pool_at = [&](int c, int64_t positions) { return one_on(c, positions, gran) + ring_on(c); };
-        // --kv-pool full|N: the floor held from start (card c's pages), which the pool is at least
-        // (the drafter's rings stay elastic: they are not pages of the floor)
-        const auto floor_conv = [&](int c) {
-            return [&, c](int64_t positions) { return pool_bytes(g, positions, fp8_, int8_, nvfp4_, gran, cut_, c) + ring_on(c); };
+        // --kv-pool full|N: the floor held from start (card c's pages, kv_floor_shape), which the pool is at least; it is
+        // sized for the slots asked
+        const auto floor_shape = [&](int c) {
+            return kv_floor_shape(g, want, fp8_, int8_, nvfp4_, gran, cut_, c, std::max(req.sessions, 1),
+                                  cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string());
         };
         int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit below tries smaller ones)
-        const auto floor_on = [&](int c) { return core::kv_floor_size(floor_tok, n_sess, want, floor_conv(c)); };
+        const auto floor_on = [&](int c) { return core::kv_floor_size(floor_tok, n_sess, want, floor_shape(c).plan.conv); };
         const auto pool_on = [&](int c) { return std::max(pool_at(c, want), floor_on(c)); };
         // a position's bytes in card c's pool, granules aside
         const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
@@ -500,9 +520,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             if (floor_tok != 0) {
                 core::OnDevice here(card_device(c));
                 std::string e;
-                if (!core::hold_kv_floor(kv_pool_[c], floor_tok, {n_sess, want, floor_conv(c)}, kv_pool_[c].pool.budget(),
-                                         cards() > 1 ? "CUDA" + std::to_string(card_device(c)) : std::string(), e))
-                    return {model::Status::Error, e};
+                if (!core::hold_kv_floor(kv_pool_[c], floor_tok, floor_shape(c), kv_pool_[c].pool.budget(), e)) return {model::Status::Error, e};
             }
             return {};
         };
@@ -519,10 +537,10 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             cudaSetDevice(device_);
             // a floor past either card's room is refused with the count both cards hold, once the context itself fits
             if (req.kv_floor != 0 && fb[0] >= kept_on(0) + pool_at(0, want) && fb[1] >= kept_on(1) + pool_at(1, want)) {
-                std::vector<core::KvFloorCard> rooms;
-                for (int c = 0; c < 2; ++c)
-                    rooms.push_back({"CUDA" + std::to_string(card_device(c)), {n_sess, want, floor_conv(c)}, fb[(size_t) c] - kept_on(c)});
-                if (const std::string e = core::kv_floor_refusal(req.kv_floor, rooms); !e.empty()) return {model::Status::Error, e};
+                std::vector<model::KvFloorAt> rooms;
+                for (int c = 0; c < 2; ++c) rooms.push_back({floor_shape(c), fb[(size_t) c] - kept_on(c)});
+                std::vector<model::KvFloorLaid> laid;
+                if (const std::string e = model::plan_kv_floor(req.kv_floor, rooms, laid); !e.empty()) return {model::Status::Error, e};
             }
             for (int c = 0; c < 2; ++c) {
                 cudaSetDevice(card_device(c));
@@ -585,32 +603,16 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 return vmm && plan_spill(g.n_layers, g.n_expert, stride, vg, rank, need, keep, probe, probe_err, visits, resident);
             };
             const int asked = n_sess;
-            // with a floor: the largest count of tokens whose floor fits beside `slots` slots (the experts spilled as far as
-            // they go), -1 when the slots do not fit without one; the floor asked is put back
-            const auto floor_fit = [&](int slots) -> int64_t {
-                const int64_t kept_floor = floor_tok;
-                int64_t lo = -1, hi = (int64_t) slots * want;
-                while (lo < hi) {
-                    const int64_t mid = lo + (hi - lo + 1) / 2;
-                    floor_tok = std::max<int64_t>(mid, 0);
-                    if (fits(slots)) lo = mid;
-                    else hi = mid - 1;
-                }
-                floor_tok = kept_floor;
-                return lo;
-            };
-            // the floor's refusal: what it needs beside `slots` slots and the largest count that fits them
+            // the floor's refusal beside `slots` slots: the largest count of tokens whose floor fits them, the experts spilled
+            // as far as they go (floor_fit); the floor asked is put back
             const auto floor_refusal = [&](int slots) -> model::Result {
-                const int64_t fit = floor_fit(slots);
+                const int64_t kept_floor = floor_tok;
+                core::KvFloorShape shape = floor_shape(0);
+                shape.plan.slots = slots;
+                const int64_t fit = floor_fit(shape, [&](int64_t count) { return floor_tok = count, fits(slots); });
+                floor_tok = kept_floor;
                 n_sess = slots;
-                std::string e;
-                if (fit < 0)
-                    e = core::refuse_settings("--max-running " + std::to_string(slots) + " with --max-context " + std::to_string(want) +
-                                              " does not fit even without a KV floor; lower --max-running or --max-context");
-                else
-                    e = core::kv_floor_refusal(req.kv_floor, {{"", {slots, want, floor_conv(0)},
-                                                               core::kv_floor_size(fit, slots, want, floor_conv(0))}});
-                return {model::Status::Error, e};
+                return {model::Status::Error, floor_fit_refusal(req.kv_floor, shape, fit)};
             };
             if (asked > 1 && !fits(asked)) {
                 int lo = 1, hi = asked - 1;   // the most that fit; 1 when none past the first does (that start's own error)
@@ -621,7 +623,8 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 }
                 // a floor is never cut with the slots: one that would hold less on fewer slots (full, or more tokens than
                 // they hold) is refused with the numbers for the slots asked
-                if (req.kv_floor != 0 && core::kv_floor_size(req.kv_floor, lo, want, floor_conv(0)) < core::kv_floor_size(req.kv_floor, asked, want, floor_conv(0)))
+                if (req.kv_floor != 0 && core::kv_floor_size(req.kv_floor, lo, want, floor_shape(0).plan.conv) <
+                                             core::kv_floor_size(req.kv_floor, asked, want, floor_shape(0).plan.conv))
                     return floor_refusal(asked);
                 if (fits(lo))
                     basalt::log::warn("basalt inkling2", "slots: %d of the %d --max-running allows fit beside one conversation of "

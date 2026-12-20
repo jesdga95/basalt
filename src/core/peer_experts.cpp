@@ -145,10 +145,10 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     if (!prepare(device, src, n_layers, n_expert, n_embd, n_ff, err)) return false;
     // the pairs the primary does not hold, in rank order, as many as fit
     On on(device);
-    size_t free_b = 0, total_b = 0;
-    if (!ck(basalt::core::gpu_mem_info(&free_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
+    size_t budget_b = 0, total_b = 0;
     const uint64_t reserve = (uint64_t) std::max(reserve_mib, 128) << 20;
-    const uint64_t budget = free_b > reserve ? free_b - reserve : 0;
+    if (!ck(basalt::core::gpu_mem_info_after_reserve((size_t) reserve, &budget_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
+    const uint64_t budget = budget_b;
     std::vector<std::pair<int32_t, int32_t>> pick;
     uint64_t used = 0;
     for (const auto& pr : ranked) {
@@ -209,6 +209,7 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaMalloc((void**) &d_q8_, (size_t) g_cap * act_row_bytes(n_embd)), "activations", err) &&
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
+    if (!preload_kernels(err)) { close(); return false; }
     return true;
 }
 
@@ -249,6 +250,7 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     }
     d_scratch_bytes_ = scratch;
     std::memset(go_, 0, 64);   // the word, and the empty plan a layout's first run reads
+    if (!preload_kernels(err)) { close(); return false; }
     return true;
 }
 
@@ -400,6 +402,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     L.gate_softcap = f.gate_softcap;
     L.up_softcap = f.up_softcap;
     L.gelu = f.gelu;
+    if (f.relu2_cap > 0.f) basalt::kernels::native_expert_gateless(L, f.relu2_cap);
     return launch_layout(layer, L, x, ids, n_tok, k, kind, err, out);
 }
 bool PeerExperts::idle(std::string& err) {

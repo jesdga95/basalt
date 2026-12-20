@@ -50,6 +50,24 @@ def dynamic():
     return v
 
 
+def handed(v) -> list:
+    """The bytes the encoder is handed from here on, one entry an image, in order."""
+    seen = []
+    if isinstance(v, EngineVision):
+        class Reading(Eng):
+            def encode_images(self, jobs):
+                seen.extend(img.read_bytes() for img, _ in jobs)
+                return super().encode_images(jobs)
+        v.engine = Reading()
+    else:
+        def enc(img, out):
+            seen.append(img.read_bytes())
+            out.write_bytes(SVE)
+            return "OK 7 2 2 5"
+        v._enc = enc
+    return seen
+
+
 def key(name):
     return hashlib.sha256(name.encode()).hexdigest()[:32]
 
@@ -379,6 +397,67 @@ class VisionCache(unittest.TestCase):
                 combined, counts = v.encode(v.read(["img"], allowed=True))   # the raw source takes the fast path
                 self.assertEqual(combined.read_bytes(), SVE)       # verified / re-encoded, never the tampered evil
                 self.assertEqual(counts, [7])
+
+    def test_a_lost_cached_answer_is_encoded_again_from_the_normalized_image(self):
+        # read() skips normalize for raw bytes it knows, so the encode gets them as they came. When their cached answer
+        # turns out to be gone, the encoder must be handed the normalized image again. Fail-before: `--vision dynamic`
+        # wrote the raw bytes under the normalized key, so the engine got a format it does not read, or a photo still
+        # turned, and cached what it made of that.
+        def deleted(v, sve):
+            sve.unlink()
+
+        def tampered(v, sve):
+            sve.write_bytes(b"evil")
+
+        def folder_gone(v, sve):
+            shutil.rmtree(v.dir)
+
+        def folder_replaced(v, sve):
+            shutil.rmtree(v.dir)
+            v.encode(blobs(["another image"]))              # a new work folder: the entry still names the old one
+
+        for lose in (deleted, tampered, folder_gone, folder_replaced):
+            for v in self.each_path():
+                with self.subTest(lost=lose.__name__):
+                    v.raw_keys = {}
+                    v.normalize = lambda raw: b"norm:" + raw
+                    seen = handed(v)
+                    with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+                        v.encode(v.read(["img"], allowed=True))
+                        lose(v, v.dir / f"{key('norm:img')}.sve")
+                        combined, counts = v.encode(v.read(["img"], allowed=True))
+                    self.assertEqual((seen[0], seen[-1], b"img" in seen), (b"norm:img", b"norm:img", False))
+                    self.assertEqual((combined.read_bytes(), counts), (SVE, [7]))
+
+    def test_an_answer_read_at_the_hit_holds_while_another_image_is_normalized(self):
+        # `--vision dynamic` normalizes outside its lock. The answer read at the hit is pinned from then on, and so is
+        # the key of an image that came normalized, so an eviction in that window leaves both; and were the file of
+        # the first lost there all the same, the bytes read are the ones used: the raw bytes they stood for never go
+        # to the engine in their place.
+        v = dynamic()
+        self.addCleanup(lambda: shutil.rmtree(v.dir, ignore_errors=True))
+        v.raw_keys = {}
+        v.normalize = lambda raw: raw if raw == b"c" else b"norm:" + raw    # "c" comes as the engine reads it
+        kept = []
+        with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
+            v.encode(v.read(["a", "b", "c"], allowed=True))
+            images = v.read(["a", "b", "c"], allowed=True)  # "a" and "b" known: the raw bytes
+            with v.lock:
+                v._forget(key("norm:b"))                    # "b" has to be normalized again
+
+            def meanwhile(raw):
+                with v.lock, mock.patch.object(vision, "VISION_CACHE_BYTES", 0):
+                    v._evict()                              # another request ends: all that is not pinned goes
+                    kept.append((key("norm:a") in v.cache, key("c") in v.cache))
+                    v._forget(key("norm:a"))
+                return b"norm:" + raw
+            v.normalize = meanwhile
+            seen = handed(v)
+            combined, counts = v.encode(images)
+        self.assertEqual(kept, [(True, True)])
+        self.assertEqual(seen, [b"norm:b"])
+        self.assertEqual((combined.read_bytes(), counts), (SVE * 3, [7, 7, 7]))
+        self.assertEqual(v.pinned, {})
 
     def test_evict_survives_permission_error_on_locked_sve(self):
         real_unlink = Path.unlink

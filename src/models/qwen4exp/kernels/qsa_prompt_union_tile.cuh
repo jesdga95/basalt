@@ -4,6 +4,7 @@
 #pragma once
 
 #include "qsa_prompt_union_common.cuh"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -41,6 +42,9 @@ __global__ void __launch_bounds__(256, 1)
     extern __shared__ __align__(16) unsigned char smem_raw[];
     S& s = *reinterpret_cast<S*>(smem_raw);
     const int group = (int) gridDim.x - 1 - (int) blockIdx.x, head = blockIdx.y;
+    // split-D, launched after this grid, may start on the SMs these CTAs leave free: it reads only the tiles (written
+    // by the union kernel, complete before this grid began) and writes only the other tiles' rows
+    pdl_launch_dependents();
     const UnionTile& tile = tiles[group];
     const int count = tile.count;
     if (count == UFALLBACK) return;

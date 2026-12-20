@@ -46,8 +46,7 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
 /// block_union, qsa_prompt_union.cu): eight adjacent queries of the call share one CTA per KV head that walks the union
 /// of their selections once. `q_full` non-null: the gated FP16 output into out16 (as qsa_prompt_attn_gated);
 /// null: FP32 rows into attn. `scratch` holds the unions (qsa_prompt_union_scratch_bytes). A query's bits depend on
-/// the other queries of its tile (call index / 8). A tile whose union is too wide, or whose last query's context is
-/// deep (steps' n_kv), takes split-D per query.
+/// the other queries of its tile (call index / 8). A tile whose union is too wide takes split-D per query.
 /// `q_codes` non-null (gated only): the epilogue also writes the rows' int8 image for an i8_gemm product
 /// (prefill/i8_rows.cuh: codes [n_q][n_head * 256], scales [n_q]), the bits of i8::quantize over out16.
 /// False (nothing usable launched) for another geometry or KV form.
@@ -63,6 +62,9 @@ bool qsa_prompt_attn_union_bf16(const uint16_t* q, const QsaAttnPools& pools, co
                                 int64_t cap, const QsaShapes& s, const uint16_t* q_full, uint16_t* out16, int64_t n_q,
                                 void* scratch, uint64_t scratch_bytes, void* stream, int8_t* q_codes = nullptr,
                                 float* q_scales = nullptr);
+
+/// Whether the direct-decode NVFP4 BF16 gated union kernel can launch on the active CUDA device.
+bool qsa_prompt_union_nvfp4_ready();
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void qsa_prompt_union_warm();

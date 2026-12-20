@@ -397,6 +397,8 @@ bool Gemm::prepare_handle(std::string& err) {
     cudaDeviceSynchronize();
     note(cublasSetWorkspace(h, nullptr, 0), "cublasSetWorkspace");
     cudaFree(tmp);
+    // the warm-up is best-effort, as its malloc path is: an error it left set would fail the first read's next drain
+    (void) cudaGetLastError();
     return true;
 }
 

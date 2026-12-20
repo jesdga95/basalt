@@ -17,6 +17,7 @@ using Type = JsonValue::Type;
 class Builder {
     const JsonValue& root_;
     SchemaDocument& doc_;
+    bool tool_params_;
     // the targets built here, moved into doc_ once the whole schema is built
     std::map<std::string, SchemaPtr> refs_;
     // ref nodes get their target once every $ref is built, a cycle would otherwise need it too early
@@ -208,6 +209,10 @@ class Builder {
         } else if (!schema.contains("properties")) {
             // {"type": "object"} on its own accepts any object
             node->additional_properties = std::make_unique<SchemaNode>();
+        } else if (!(tool_params_ && path == "#") && schema.get("properties")->type == Type::Object && schema.get("properties")->members.empty()) {
+            // "properties": {} on a value is how generators write "any object" (#3492); only a tool's own parameter
+            // list keeps it closed ("a tool that takes no parameter")
+            node->additional_properties = std::make_unique<SchemaNode>();
         }
         return node;
     }
@@ -381,7 +386,7 @@ class Builder {
     }
 
 public:
-    Builder(const JsonValue& root, SchemaDocument& doc) : root_(root), doc_(doc) {}
+    Builder(const JsonValue& root, SchemaDocument& doc, bool tool_params) : root_(root), doc_(doc), tool_params_(tool_params) {}
 
     SchemaPtr build(const JsonValue& node) {
         auto out = build_node(node, "#");
@@ -393,9 +398,9 @@ public:
 
 }  // namespace
 
-SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root) {
+SchemaDocument build_schema_document(const JsonValue& schema, const JsonValue* root, bool tool_params) {
     SchemaDocument doc;
-    doc.root = Builder(root ? *root : schema, doc).build(schema);
+    doc.root = Builder(root ? *root : schema, doc, tool_params).build(schema);
     return doc;
 }
 

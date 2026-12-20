@@ -6,6 +6,7 @@ import io
 import json
 import os
 import socket
+import struct
 import sys
 import tempfile
 import threading
@@ -57,7 +58,7 @@ class WaitingImages(ImageServer):
             self.assertTrue(done.wait(5))
 
     def test_a_request_past_the_waiting_budget_is_told_to_retry(self):
-        import serve.service as service
+        import serve.service_prompt as service
         self.start()
         with mock.patch.object(service, "IMAGE_WAITING_BYTES", len(PNG) - 1):
             reply = self.post("/v1/chat/completions", openai_body(DATA))
@@ -69,7 +70,7 @@ class WaitingImages(ImageServer):
         self.assertEqual(self.svc.images_waiting, 0)
 
     def test_requests_waiting_for_the_turn_count_together(self):
-        import serve.service as service
+        import serve.service_prompt as service
         self.start()
         with mock.patch.object(service, "IMAGE_WAITING_BYTES", len(PNG) + 1):
             with self.svc.fifo:                                  # a request is encoding: the next ones wait
@@ -84,6 +85,33 @@ class WaitingImages(ImageServer):
             first.join(30)
         self.assertEqual(out[0][0], 200)
         self.assertEqual(self.svc.images_waiting, 0)
+
+    def test_a_client_that_leaves_before_its_stream_begins_leaves_no_file(self):
+        self.start()
+        encode, reading, gone = self.vision.encode, threading.Event(), threading.Event()
+
+        def slow(images):
+            reading.set()
+            gone.wait(10)
+            return encode(images)
+        self.vision.encode = slow
+        for name in ("openai stream", "anthropic stream", "responses stream"):
+            with self.subTest(name):
+                path, body = frontends(DATA)[name]
+                body = json.dumps(body).encode()
+                reading.clear()
+                gone.clear()
+                with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
+                    s.sendall(b"POST %s HTTP/1.0\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n"
+                              % (path.encode(), len(body)) + body)
+                    self.assertTrue(reading.wait(10))
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+                gone.set()                                       # the images are encoded for a client that has left
+                end, ended = time.monotonic() + 10, lambda: not any(t.name.endswith("(process_request_thread)") for t in threading.enumerate())
+                while not ended() and time.monotonic() < end:
+                    time.sleep(0.01)
+                self.assertTrue(ended())
+                self.assertEqual(list(self.vision.dir.iterdir()), [])
 
     def test_a_failed_encode_gives_its_budget_back(self):
         self.start()

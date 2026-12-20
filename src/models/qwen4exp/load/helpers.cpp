@@ -31,6 +31,22 @@ void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::
     for (const auto& st : stages) add(st->ss);
 }
 
+bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json& meta, const basalt::core::PackFiles& pack,
+                std::set<std::string>& skip, std::string& err) {
+    if (!basalt::core::NativeDense::served_names(shards, true, skip, err)) return false;
+    // the projections the pack holds as int8 copies are served from those (meta.dense_i8; an int8-only pack has no GGUF
+    // blocks for them)
+    if (const basalt::core::Json* di = meta.get("dense_i8"))
+        if (const basalt::core::Json* t = di->get("tensors"))
+            for (const auto& kv : t->members)
+                if (basalt::core::NativeDense::projection_name(kv.first)) skip.insert(kv.first);
+    skip.insert("output.weight");
+    // a PLE key the dense index holds in BF16 stays in the arena
+    if (!basalt::core::NativeDense::keep_unquantized_ple_key(pack, skip, err)) return false;
+    skip.insert("token_embd.weight");
+    return true;
+}
+
 // " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
 std::string vram_free_note() {
     (void) cudaGetLastError();

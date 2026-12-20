@@ -55,7 +55,8 @@ constexpr uint64_t kSplitPromptFloor = 1ull << 30;
 // the HCA window ring's capacity (session_internal.hpp's kHcaWinCap)
 constexpr int kSplitHcaWinCap = 256;
 
-/// The device bytes `name` takes as it loads (the tensor loop's own roundings: the Q8_0 head, the BF16 routers).
+}  // namespace
+
 uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
     if (name == "output.weight" && t.type == kTypeBF16 && t.shape.size() == 2 && t.shape[0] % 32 == 0)
         return t.shape[0] * t.shape[1] / 32 * 34;
@@ -63,8 +64,6 @@ uint64_t tensor_dev_bytes(const std::string& name, const TensorRef& t) {
                              name.compare(name.size() - kRouterSuffix.size(), kRouterSuffix.size(), kRouterSuffix) == 0;
     return router_bf16 ? t.bytes / 2 : t.bytes;
 }
-
-}  // namespace
 
 ErnieModel::ErnieModel() = default;
 
@@ -147,6 +146,7 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
     s.route_prior = flags_.route.prior;
     s.vram_reserve_mib = flags_.vram_reserve_mib;
     s.peer_reserve_mib = flags_.peer_reserve_mib;
+    s.peer_reserves_mib = flags_.peer_reserves_mib;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
     if (cards() == 1) {
@@ -191,7 +191,8 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
     const Geometry& g = pack_.geo;
     const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
     const uint64_t sessions = (uint64_t) std::max(req_->sessions, 1);   // every session runs its own caches
-    const int64_t dsa_base = ctxp::dsa_base_positions(want, (int) sessions, req_->kv_floor);
+    // the MLA-DSA caches' positions at start, every session's: their bases, or the --kv-pool floor when more
+    const int64_t dsa_held = ctxp::startup_positions(want, (int) sessions, req_->kv_floor);
     const bool fp8 = cache_fp8();
     const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
     const uint64_t dsa_row = layout::dsa_row_bytes(fp8, g.mla_kv_lora, g.mla_qk_rope);
@@ -204,12 +205,12 @@ model::SplitSpec ErnieModel::split_spec(const model::GpuCards& c) const {
         for (const auto& [name, t] : pack_.tensors)
             if (model::pack_json::tensor_layer(name) == l) bytes += tensor_dev_bytes(name, t);
         uint64_t cache_bytes = 0;
-        if (g.is_dsa(l))   // elastic MLA-DSA caches: back dsa_base positions at start; more come from the expert tier on demand
-            cache_bytes = (uint64_t) dsa_base * (dsa_row + idx_row);
-        else   // the HCA window ring, its compressed rows and the compressor's partial-group state
-            cache_bytes = (uint64_t) win_cap * hca_row + ((uint64_t) want / hca_ratio + 2) * hca_row +
-                          2ull * (uint64_t) hca_ratio * (uint64_t) g.hca_head_dim * 4;
-        s.layer.push_back(bytes + cache_bytes * sessions);
+        if (g.is_dsa(l))   // elastic MLA-DSA caches: dsa_held positions at start; more come from the expert tier on demand
+            cache_bytes = (uint64_t) dsa_held * (dsa_row + idx_row);
+        else   // every session's HCA window ring, its compressed rows and the compressor's partial-group state
+            cache_bytes = ((uint64_t) win_cap * hca_row + ((uint64_t) want / hca_ratio + 2) * hca_row +
+                           2ull * (uint64_t) hca_ratio * (uint64_t) g.hca_head_dim * 4) * sessions;
+        s.layer.push_back(bytes + cache_bytes);
     }
     // what each card holds whatever its layers: the head side's global tensors and the drafter on card 1, the prompt
     // buffers' floor on both
@@ -432,31 +433,31 @@ model::Result ErnieModel::plan(const model::LoadRequest& req, core::LoadPlan& re
                    // there the main model's expert tier wants every byte)
             const int64_t est_ctx = req.max_context > 0 ? req.max_context : kDefaultContext;
             const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-            const int64_t dsa_base = ctxp::dsa_base_positions(est_ctx, (int) n_sess, req.kv_floor);
+            const int64_t dsa_held = ctxp::startup_positions(est_ctx, (int) n_sess, req.kv_floor);
             const bool fp8 = cache_fp8();
             const uint64_t hca_row = layout::hca_row_bytes(fp8, g.hca_head_dim);
             const int win_cap = std::max(g.window, kSplitHcaWinCap);
             const int hca_ratio = g.compress_ratios.empty() ? 128 : std::max(1, (int) g.compress_ratios.front());
-            uint64_t cache_bytes = 0;   // the head card's per-session startup caches, priced as split_spec does
+            uint64_t cache_bytes = 0;   // the head card's startup caches, every session's, priced as split_spec does
             for (int l = 0; l < g.n_layers; ++l) {
                 if (cards() == 2 && !req.gpus.diag_same && card_of(l) != head_card()) continue;   // the card's own layers
-                if (g.is_dsa(l))   // elastic MLA-DSA caches backed up to dsa_base at start
-                    cache_bytes += (uint64_t) dsa_base *
+                if (g.is_dsa(l))   // elastic MLA-DSA caches: dsa_held positions at start
+                    cache_bytes += (uint64_t) dsa_held *
                                    (layout::dsa_row_bytes(fp8, g.mla_kv_lora, g.mla_qk_rope) +
                                     layout::idx_row_bytes(fp8, g.idx_dim));
                 else   // the HCA window ring, its compressed rows and the compressor's partial-group state
-                    cache_bytes += (uint64_t) win_cap * hca_row +
-                                   ((uint64_t) est_ctx / hca_ratio + 2) * hca_row +
-                                   2ull * (uint64_t) hca_ratio * (uint64_t) g.hca_head_dim * 4;
+                    cache_bytes += ((uint64_t) win_cap * hca_row +
+                                    ((uint64_t) est_ctx / hca_ratio + 2) * hca_row +
+                                    2ull * (uint64_t) hca_ratio * (uint64_t) g.hca_head_dim * 4) * n_sess;
             }
-            const uint64_t reserve = cache_bytes * n_sess + kGiB;   // + 1 GiB: the drafter's dense and scratch
+            const uint64_t reserve = cache_bytes + kGiB;   // + 1 GiB: the drafter's dense and scratch
             size_t free_b = 0, total_b = 0;
             {
                 core::OnDevice here(card_device(head_card()));
                 if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) free_b = 0;   // probe failed: no cache
             }
             const uint64_t avail = free_b > reserve ? (uint64_t) free_b - reserve : 0;
-            gpu_cache = avail >= (72ull << 30) ? 96 : avail >= (48ull << 30) ? 64 : avail >= (20ull << 30) ? 32 : 0;
+            gpu_cache = dspark_auto_cache(avail);
             basalt::log::info("basalt ernie55", "dspark: auto gpu-cache %d experts/stage (%.1f GiB free after caches)",
                               gpu_cache, (double) avail / (double) kGiB);
         }

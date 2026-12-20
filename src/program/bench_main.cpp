@@ -18,7 +18,10 @@ Hardware measure_hardware() {
     h.ram_gbps = basalt::program::measure_ram_read_gbps();
     const std::string dev = device_default();
     if (!dev.empty() && fs::exists(dev))
-        if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) h.h2d = basalt::program::parse_link_rates(*out);
+        if (const auto out = basalt::platform::capture_output({dev, "--link-rates"}, false)) {
+            h.h2d = basalt::program::parse_link_rates(*out);
+            h.integrated = basalt::program::parse_integrated_devices(*out);
+        }
     return h;
 }
 
@@ -93,8 +96,12 @@ int main(int argc, char** argv) {
     }
     for (const auto& kv : o.sets) set_arg(args, kv.first, kv.second);
     if (!o.spec.empty()) set_arg(args, "--spec", o.spec);
-    if (o.model.empty()) for (const auto& a : o.passthrough) args.push_back(a);
+    if (o.model.empty() && o.config.empty()) for (const auto& a : o.passthrough) args.push_back(a);
     else merge_args(args, o.passthrough);
+    if (!o.config.empty() && !config_defaults(o, engine_bin, args, err)) {
+        basalt::log::error("basalt-bench", "--config %s: %s", o.config.c_str(), err.c_str());
+        return 2;
+    }
     const std::string model_path = o.model.empty() ? arg_value(args, "--model") : o.model;
     // the GPUs, chosen here once as the server chooses them: the engine sees only those cards and says nothing again
     std::string gpu_value;
@@ -160,13 +167,11 @@ int main(int argc, char** argv) {
             community_model = asked == 0 ? basalt::program::plan_field(answer, "model") : std::string();
             community_arch = basalt::program::plan_field(answer, "arch");
             const std::string adapter_kv = basalt::program::plan_field(answer, "community_kv");
-            if (asked != 0) community_plan_err = plan_complaint(plan_log);   // read it before the probes below reuse the log
-            // the cache format users run, when the engine accepts one of the flags for this model
-            std::string unused;
-            if (engine_plan(engine_bin, probe_args(abs_model, {"--kv", "int8"}), plan_log, unused) == 0) community_kv = "int8";
-            // else the format the model's adapter names for community rows; a model that names none runs its default
-            else if (!adapter_kv.empty() &&
-                     engine_plan(engine_bin, probe_args(abs_model, {"--kv", adapter_kv}), plan_log, unused) == 0) community_kv = adapter_kv;
+            if (asked != 0) community_plan_err = plan_complaint(plan_log);   // read it before the log is removed
+            // the cache format users run: int8 when the model's list has it
+            if (basalt::program::plan_takes_kv(answer, "int8")) community_kv = "int8";
+            // else the format the model's registry entry names for community rows; a model that names none runs its default
+            else if (!adapter_kv.empty() && basalt::program::plan_takes_kv(answer, adapter_kv)) community_kv = adapter_kv;
         }
         std::error_code rm_ec;
         fs::remove(plan_log, rm_ec);

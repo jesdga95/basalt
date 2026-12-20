@@ -58,10 +58,10 @@ int cache_fill(Context& context) {
         return hs + gs;
     };
     // what one peer card can hold of experts: its free memory less its tier's buffers and reserve
-    auto card_room = [&](int dev, int cur) -> uint64_t {
+    auto card_room = [&](int dev, size_t peer_idx, int cur) -> uint64_t {
         size_t pfree = 0, ptotal = 0;
         if (cudaSetDevice(dev) != cudaSuccess || basalt::core::gpu_mem_info(&pfree, &ptotal) != cudaSuccess) return 0;
-        const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_mib, 128) << 20) +
+        const uint64_t reserve = ((uint64_t) std::max(o.peer_reserve_for(peer_idx), 128) << 20) +
                                  (dev == o.peer_device ? peer_prompt_bytes() : 0) +
                                  basalt::core::PeerExperts::device_overhead_bytes(g.n_embd, g.n_ff) +
                                  (dev == o.peer_device ? (uint64_t) peer_split_bytes(cur) : 0);
@@ -75,8 +75,8 @@ int cache_fill(Context& context) {
             (void) cudaGetLastError();
             return 0;
         }
-        for (int dev : o.peer_devices)   // (each card once: gpu names a card once)
-            if (dev < count) room += card_room(dev, cur);
+        for (size_t p = 0; p < o.peer_devices.size(); ++p)   // (each card once: gpu names a card once)
+            if (o.peer_devices[p] < count) room += card_room(o.peer_devices[p], p, cur);
         (void) cudaSetDevice(cur);
         (void) cudaGetLastError();
         return room;
@@ -210,8 +210,10 @@ int cache_fill(Context& context) {
             }
             return out;
         };
-        const uint64_t verify_arena = o.serve ? basalt::core::Verifier::arena_bytes(
-            st.wt, g, st.ss, st.head.loaded() ? &st.head : nullptr, rows) : 0;
+        const basalt::core::NativeHead::Form st_form = st.head.loaded() ? st.head.form() : basalt::core::NativeHead::Form{};
+        const basalt::core::WeightRef* st_wo = st.wt.find("output.weight");   // a stage without the head has no windows' logits
+        const uint64_t verify_arena = o.serve && st_wo != nullptr ? basalt::core::Verifier::arena_bytes(
+            g, st.head.loaded() ? &st_form : nullptr, st_wo->ne1, st.ss.k, st.ss.qsa_states[st.ss.qsa_primary()].max_cells, rows) : 0;
         st.window_arena_planned = verify_arena;
         // what this stage allocates after its cache, from the sizing functions that allocate it
         auto post_cache_bytes = [&]() -> uint64_t {
@@ -220,7 +222,7 @@ int cache_fill(Context& context) {
             spc.verify_arena = verify_arena;
             spc.verify_copies = (*context.pipe_batch_want && si == 0) ? 2 : 1;   // chain B's own verifier
             if (stage_batch_slots > 0)
-                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss, stage_batch_slots, rows);
+                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss.k, stage_batch_slots, rows);
             spc.start_runtime = serve::kStartRuntimeBytes;
             if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
             if (o.prefill_chunk > 0 && (!pf_borrow || mc.holds_all))
@@ -268,7 +270,8 @@ int cache_fill(Context& context) {
             };
             add(st.ss);
             if (bk < context.bslot_ss->size())
-                for (const auto& u : (*context.bslot_ss)[bk]) add(*u);
+                for (const auto& u : (*context.bslot_ss)[bk])
+                    if (u.get() != &st.ss) add(*u);   // (slot 0 is the stage's own session)
             // as CUDA0's tail (cache_size.cpp): the reserve and the window graphs' headroom come out of it, and the request
             // is rounded up to a granule
             st.cache.set_elastic_tail(basalt::program::kv_tail_bytes(

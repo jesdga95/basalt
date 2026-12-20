@@ -1,0 +1,150 @@
+// tests/models/museglimmer/vision_pack_test.cpp - the image encoder on a pack's tower, on non-square patterned pictures:
+// the geometry's video pool (compression 4); a still picture and a two-frame group of the same bytes give the same rows; a
+// group pooled 2 x 2 against the same group run unpooled and pooled on the host as vLLM pools (_pool_video_features: the
+// bf16 ln_post rows averaged in float32, then the 2 x 2 shuffle), within two bf16 steps of the largest input and a row
+// cosine of 0.9999 (tools/museglimmer_video_pool_check.py's bounds). Needs a pack (argument or BASALT_MUSEGLIMMER_PACK)
+// and a GPU; exits 77 without either. The cases follow PierpaoloPernici's Muse Glimmer vision parity test.
+#include "basalt/platform/file.hpp"
+#include "models/museglimmer/pack.hpp"
+#include "models/museglimmer/vision/encoder.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace {
+
+using basalt::models::museglimmer::Pack;
+using basalt::models::museglimmer::TensorRef;
+using basalt::models::museglimmer::open_pack;
+using namespace basalt::models::museglimmer::vision;
+
+int failures = 0;
+
+void check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "ok  " : "FAIL", what.c_str());
+    if (!ok) ++failures;
+}
+
+// a picture of w x h with structure at every scale: gradients, a checker of 7-pixel squares and a diagonal band
+Rgb pattern(int w, int h) {
+    Rgb p;
+    p.w = w;
+    p.h = h;
+    p.px.resize((size_t) w * h * 3);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t* c = &p.px[((size_t) y * w + x) * 3];
+            c[0] = (uint8_t) (255 * x / std::max(w - 1, 1));
+            c[1] = (uint8_t) ((((x / 7) + (y / 7)) & 1) ? 220 : 35);
+            c[2] = (uint8_t) (std::abs(x - 2 * y) % 64 < 12 ? 250 : 255 * y / std::max(h - 1, 1));
+        }
+    return p;
+}
+
+float bf16(float v) {
+    uint32_t u;
+    std::memcpy(&u, &v, 4);
+    u = (u + 0x7FFFu + ((u >> 16) & 1u)) & 0xFFFF0000u;
+    std::memcpy(&v, &u, 4);
+    return v;
+}
+
+void group_case(ImageEncoder& enc, const Geometry& g, int w, int h) {
+    const Rgb pic = pattern(w, h);
+    const int gh = h / g.patch, gw = w / g.patch, W = g.width, p = g.video_pool;
+    std::string err;
+    std::vector<float> still, pair, pre_rows, pooled_rows, pre, got;
+    if (!enc.run(pic, nullptr, 1, still, err) || !enc.run(pic, &pic, 1, pair, err, &pre) ||
+        !enc.run(pic, &pic, p, pooled_rows, err, &got)) {
+        check(false, "encode " + std::to_string(w) + "x" + std::to_string(h) + ": " + err);
+        return;
+    }
+    const std::string at = std::to_string(w) + "x" + std::to_string(h) + " (" + std::to_string(gh) + " x " + std::to_string(gw) +
+                           " patches)";
+    check(still == pair, at + ": the still picture and the two-frame group of the same bytes give the same rows");
+    const size_t cells = (size_t) gh * gw / (4 * p * p);
+    check(got.size() == cells * 4 * W && pooled_rows.size() == cells * (size_t) g.text_width,
+          at + ": the group pools to " + std::to_string(cells) + " rows");
+    if (got.size() != cells * 4 * W || pre.size() != (size_t) gh * gw * W) return;
+    // unshuffle the unpooled rows ([gh/2 * gw/2][4W], value c of patch (2 bi + dy, 2 bj + dx) at c * 4 + dy * 2 + dx)
+    auto patch_value = [&](int y, int x, int c) {
+        return pre[((size_t) (y / 2) * (gw / 2) + x / 2) * 4 * W + (size_t) c * 4 + (y % 2) * 2 + x % 2];
+    };
+    const int pw = gw / p;
+    double worst_steps = 0, worst_cos = 1;
+    size_t equal = 0;
+    for (int m = 0; m < (int) cells; ++m) {
+        double dot = 0, n1 = 0, n2 = 0;
+        for (int q = 0; q < 4; ++q) {
+            const int pr = (m / (pw / 2)) * 2 + q / 2, pc = (m % (pw / 2)) * 2 + q % 2;
+            for (int c = 0; c < W; ++c) {
+                float sum = 0, big = 0;
+                for (int dy = 0; dy < p; ++dy)
+                    for (int dx = 0; dx < p; ++dx) {
+                        const float v = patch_value(pr * p + dy, pc * p + dx, c);
+                        sum += v;
+                        big = std::max(big, std::fabs(v));
+                    }
+                const float want = bf16(sum / (float) (p * p)), have = got[(size_t) m * 4 * W + (size_t) c * 4 + q];
+                const double step = std::ldexp(1.0, std::ilogb(std::max(big, 1e-30f)) - 7);
+                worst_steps = std::max(worst_steps, std::isnan(have) ? 1e9 : std::fabs(have - want) / step);
+                equal += have == want;
+                dot += (double) have * want;
+                n1 += (double) have * have;
+                n2 += (double) want * want;
+            }
+        }
+        worst_cos = std::min(worst_cos, dot / (std::sqrt(n1 * n2) + 1e-30));
+    }
+    char what[240];
+    std::snprintf(what, sizeof what,
+                  "%s: pooled %d x %d like vLLM: %.2f%% of values equal, max %.2f bf16 steps of the largest input, row cosine "
+                  "min %.6f",
+                  at.c_str(), p, p, 100.0 * (double) equal / (double) got.size(), worst_steps, worst_cos);
+    check(worst_steps <= 2 && worst_cos >= 0.9999, what);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
+    const std::string path = argc > 1 ? argv[1] : env ? env : "";
+    int devices = 0;
+    if (path.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
+        std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
+        return 77;
+    }
+    Pack pack;
+    std::string err;
+    if (!open_pack(path, pack, err)) return std::fprintf(stderr, "open: %s\n", err.c_str()), 1;
+    Geometry g;
+    if (!read_geometry(*pack.file.meta().get("gguf_kv"), pack.geo.n_embd, pack.geo.rms_eps, g, err))
+        return std::fprintf(stderr, "geometry: %s\n", err.c_str()), 1;
+    check(g.video_pool == 2, "the pack's video compression ratio is 4 (a 2 x 2 pool)");
+    check(g.grid == 32 && g.patch == 14 && g.merge == 2, "a 32 x 32 position table, 14-pixel patches merged 2 x 2");
+    const int fd = basalt::platform::open_fd_utf8(path);
+    ImageEncoder enc;
+    const TensorFind find = [&](const std::string& n, int& type, uint64_t& off, uint64_t& bytes) {
+        const TensorRef* t = pack.find(n);
+        if (!t) return false;
+        type = t->type;
+        off = t->offset;
+        bytes = t->bytes;
+        return true;
+    };
+    if (!enc.stage(g, fd, find, err)) return std::fprintf(stderr, "stage: %s\n", err.c_str()), 1;
+    group_case(enc, g, 224, 112);   // wider than tall
+    group_case(enc, g, 112, 336);   // taller than wide
+    enc.release();
+    basalt::platform::close_fd(fd);
+    std::printf("%s\n", failures ? "FAILED" : "all ok");
+    return failures ? 1 : 0;
+}

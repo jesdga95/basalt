@@ -96,7 +96,24 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     bool any_slept = false;
     if (down)
         for (size_t i = 0; i < all_peers.size(); ++i) any_slept = any_slept || peer_ok[i] != 0;
-    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply);
+    bool wakes_joined = false;
+    std::function<bool(std::string&)> finish_wake;
+    if (!down) finish_wake = [&](std::string& err) {
+        if (!wakes_joined) {
+            for (size_t i = 0; i < all_peers.size(); ++i)
+                if (peer_ok[i] && !all_peers[i]->wake_wait(perrs[i])) peer_ok[i] = 0;
+            wakes_joined = true;
+        }
+        for (size_t i = 0; i < all_peers.size(); ++i)
+            if (!peer_ok[i]) {
+                if (err.empty()) err = "WAKE: the peer card's tier could not come back (" + perrs[i] + ")";
+                return false;
+            }
+        return true;
+    };
+    vram_command(down ? "VRAM " + std::to_string(1ll << 30) : std::string("VRAM"), verr, true, &reply, finish_wake);
+    // Even if the main refill failed or had no homes to reclaim, join before changing the repin state.
+    if (finish_wake) (void) finish_wake(verr);
     // after vram_command: its shrink step clears the error string on a path it does not fail on, so a
     // refusal said before it would be wiped before the gates below see it
     if (down && o.diag_sleep_refuse && verr.empty())
@@ -116,15 +133,11 @@ bool Engine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     }
     bool any_peer_fail = false;
     for (size_t i = 0; i < all_peers.size(); ++i) {
-        if (!down && peer_ok[i] && !all_peers[i]->wake_wait(perrs[i])) peer_ok[i] = 0;
         if (!peer_ok[i]) {
             any_peer_fail = true;
-            if (!down) {
-                if (verr.empty()) verr = "WAKE: the peer card's tier could not come back (" + perrs[i] + ")";
-            } else {
+            if (down)
                 basalt::log::warn("basalt serve", "SLEEP: the peer tier on CUDA%d stays as it is (%s)",
                                   all_peers[i]->device(), perrs[i].c_str());
-            }
         }
     }
     if (down && !verr.empty() && any_slept) {
@@ -193,6 +206,11 @@ Engine::~Engine() {
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();
     if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
+    for (float* dh : df_tap_hosts)
+        if (dh != nullptr) cudaFreeHost(dh);
+    df_tap_hosts.clear();
+    df_pf_tap_dev.clear();
+    df_tap_dev[0] = df_tap_dev[1] = nullptr;
     if (d_hist != nullptr) {
         const basalt::core::OnDevice on_h(hist_dev >= 0 ? hist_dev : 0);
         cudaFree(d_hist);

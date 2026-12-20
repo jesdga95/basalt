@@ -17,6 +17,7 @@ add_library(model_ernie55 STATIC
     src/models/ernie55/dspark.cpp
     src/models/ernie55/dspark_draft.cpp
     src/models/ernie55/model.cpp
+    src/models/ernie55/memory_plan.cpp
     src/models/ernie55/session.cpp
     src/models/ernie55/session_decode.cpp
     src/models/ernie55/session_forward.cpp
