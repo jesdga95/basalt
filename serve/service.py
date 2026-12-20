@@ -598,6 +598,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
+        in_call = not parser_done and parser.state == "call"
         if parser_done:
             last_evs = deferred_evs
         elif finish == "length" and isinstance(parser, OutputParser):
@@ -610,7 +611,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         if lp_channels is not None:
             if stops is not None and stops.hit is not None:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
-            for item in lp_channels.finish(last_evs):
+            for item in lp_channels.finish(last_evs, dropped_call=in_call):
                 yield "logprobs", item
         for ev in last_evs:
             yield "event", ev
