@@ -40,12 +40,12 @@ WinStats window_stats(const LogBlock& b) {
     if (b.empty()) return s;
     s.present = true;
     s.windows = (long long) b.size();
-    std::array<std::vector<double>, 17> by;
+    std::array<std::vector<double>, WinStats::kMaxT + 1> by;
     double sum_t = 0, toks = 0;
     for (const auto& w : b) {
         sum_t += w[0];
         toks += w[1] + 1;
-        const int t = std::clamp((int) w[0], 0, 16);
+        const int t = std::clamp((int) w[0], 0, WinStats::kMaxT);
         if (w[2] == 0) by[(size_t) t].push_back(w[4]);
     }
     s.mean_t = sum_t / (double) b.size();

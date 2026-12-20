@@ -283,6 +283,64 @@ void failed_allocation_in_load(const std::string& dir, uint64_t id) {
     remove_dir(dir);
 }
 
+// A host allocation that fails inside the background writer() thread drops the queued write cleanly instead of
+// terminating the process; the store stays usable and a later write succeeds and reloads.
+void failed_allocation_in_writer(const std::string& dir, uint64_t id) {
+    std::string err;
+    std::vector<int32_t> ids;
+    const SavedConversation x = shaped(kShapes[0], ids);
+    const std::vector<int32_t> p = prompt_at(ids, ids.size());
+    uint64_t table_bytes = 0;
+    {
+        Store probe;
+        CHECK(probe.open(dir + "-probe", id, 1ull << 30, err));
+        CHECK(probe.write(source(x), err));
+        const std::vector<std::string> files = files_of(dir + "-probe", 0);
+        CHECK(files.size() == 1);
+        if (!files.empty()) {
+            const std::string path = dir + "-probe/" + files[0];
+            uint64_t file_bytes = 0;
+            conversation_store_format::ReadFd rf(path);
+            conversation_store_format::Header h{};
+            std::vector<conversation_store_format::Section> tab;
+            std::vector<uint64_t> hashes;
+            CHECK(rf.fd >= 0 && basalt::platform::file_size(path, file_bytes) &&
+                  conversation_store_format::read_index(rf.fd, file_bytes, h, tab, hashes, err));
+            table_bytes = h.table_bytes;
+        }
+        remove_dir(dir + "-probe");
+    }
+    CHECK(table_bytes > 0);
+    Store st;
+    CHECK(st.open(dir, id, 1ull << 30, err));
+    {
+        auto held = ConversationStoreFixture::hold_writer(st);
+        CHECK(st.put(SavedConversation(x), 1ull << 30));
+        fail_new_of = x.kv.size() * 5 * sizeof(uint64_t);   // fails rates(img.kv.size()) inside write_job()
+    }
+    st.flush();
+    CHECK(fail_new_of == 0);
+    fail_new_of = 0;
+    CHECK(st.stats().dropped == 1 && st.stats().files == 0 && st.queued_bytes() == 0 && files_of(dir, 0).empty());
+    {
+        auto held = ConversationStoreFixture::hold_writer(st);
+        CHECK(st.put(SavedConversation(x), 1ull << 30));
+        fail_new_of = table_bytes;   // fails table.resize() inside writer()'s post-write read_index()
+    }
+    st.flush();
+    CHECK(fail_new_of == 0);
+    fail_new_of = 0;
+    CHECK(st.stats().dropped == 2 && st.stats().files == 0 && st.queued_bytes() == 0 && files_of(dir, 0).empty());
+    CHECK(st.put(SavedConversation(x), 1ull << 30));
+    st.flush();
+    CHECK(st.stats().files == 1);
+    const auto m = st.best(p.data(), p.size(), {}, true);
+    SavedConversation got;
+    CHECK(m.tokens == (int64_t) ids.size() && st.load(m, got, err));
+    CHECK(same_state(got.live, x.live) && same_kv(got.kv, x.kv));
+    remove_dir(dir);
+}
+
 // A match names its entry: once the index has changed under it, a load reads that entry where it is now, and refuses
 // once it has left the index, never reading the conversation that took its place.
 void stale_match(const std::string& dir, uint64_t id) {

@@ -4,6 +4,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
 #include "q8_1_put.cuh"
 
@@ -97,12 +98,6 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     }
 }
 
-__global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
-    bk::pdl_wait();
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        y[i] = a[i] + b[i];
-}
-
 __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float hi = __uint_as_float((uint32_t) hl[i] << 16);
@@ -112,10 +107,16 @@ __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict
 
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
+template <bool Full>
 __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                    int k, int width, const float* __restrict__ norm,
                                                                    float eps, float* __restrict__ out) {
     bk::pdl_wait();
+    // Ten experts at width 768 fill three columns per thread. Keep their weighted sums
+    // through the norm reduction, in the same column and slot order for every row count.
+    if constexpr (Full) k = 10, width = 3 * kThreads;
+    const int count = Full ? 3 : (width + kThreads - 1 - (int) threadIdx.x) / kThreads;
+    float saved[3];
     const int r = blockIdx.x;
     float* o = out + (size_t) r * width;
     // the slots' loads unrolled (k <= kMaxSlots), so they are in flight together; the sum keeps its slot order
@@ -123,7 +124,8 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
 #pragma unroll
     for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
     float ss = 0.f;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
         float ev[kMaxSlots];
 #pragma unroll
         for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
@@ -131,11 +133,15 @@ __global__ void __launch_bounds__(kThreads) latent_combine_kernel(const float* _
 #pragma unroll
         for (int j = 0; j < kMaxSlots; ++j)
             if (j < k) v += wj[j] * ev[j];
-        o[i] = v;
+        if constexpr (Full) saved[c] = v;
+        else o[i] = v;
         ss += v * v;
     }
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
-    for (int i = threadIdx.x; i < width; i += kThreads) o[i] = o[i] * inv * norm[i];
+    for (int c = 0; c < count; ++c) {
+        const int i = threadIdx.x + c * kThreads;
+        o[i] = (Full ? saved[c] : o[i]) * inv * norm[i];
+    }
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -564,7 +570,7 @@ __global__ void __launch_bounds__(256) gdp_gram_kernel(const float* __restrict__
 // before the row's steps (the state before the steps, decayed after the sum), the steps' coupling is the inner products
 // of gdp_gram: step j sees k_j . s + sum_{i<j} d_i (k_i . k_j), and the output is q . s + sum_j d_j (k_j . q).
 // A state row (kGdpK values) is spread over 8 lanes, 16 values each (4 float4 chunks, chunk c of lane p at c * 8 + p), a warp
-// holds 4 value rows, a block 4 warps: 16 value rows of one head. A fifth warp feeds them: a lane copies each row's q, k's,
+// holds 4 value rows, a block 4 warps: 16 value rows of one head. A fifth warp feeds them: separate lanes copy each row's q, k's,
 // record and the block's v values to a ring of kScanStages rows in shared memory with bulk copies and an mbarrier a row, the
 // consumers' arrivals on a second one freeing the slot; the consumers' per-row reads are shared-memory ones and their 8
 // lanes' dots are summed in 3 shuffle steps.
@@ -615,23 +621,34 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
     const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = blockIdx.x % (kGdpV / kScanBlkRows) * kScanBlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
     if (threadIdx.x == 0) {
-        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps);
+        // Each producer announces its own copy. Every consumer lane releases the slot after its last read.
+        for (int i = 0; i < kScanStages; ++i) {
+            mbar_init(full + i, N + 3);
+            mbar_init(empty + i, kScanBlkWarps * 32);
+        }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
-    if (wl == kScanBlkWarps) {   // the producer: one lane
-        if (lane != 0) return;
+    if (wl == kScanBlkWarps) {
+        if (lane >= N + 3) return;
+        const float* src;
+        int to, n;
+        if (lane == 0) {
+            src = conv + h * kGdpK, to = 0, n = kGdpK;
+        } else if (lane == 1) {
+            src = conv + qc + h * N * kGdpK, to = kGdpK, n = N * kGdpK;
+        } else if (lane == 2) {
+            src = ab + heads * (1 + N) + h * kScanRec, to = REC, n = kScanRec;
+        } else {
+            const int j = lane - 3;
+            src = conv + qc + kc + (h * N + j) * kGdpV + v0, to = VOFF + j * kScanBlkRows, n = kScanBlkRows;
+        }
+        const int64_t stride = lane == 2 ? ld_ab : ld;
         for (int r = 0; r < rows; ++r) {
             const int sl = r % kScanStages;
             if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
-            float* dst = stage + (size_t) sl * RS;
-            const float* cr = conv + (size_t) r * ld;
-            mbar_expect(full + sl, RS * 4);
-            bulk_copy(dst, cr + (size_t) h * kGdpK, kGdpK * 4, full + sl);
-            bulk_copy(dst + kGdpK, cr + qc + (size_t) h * N * kGdpK, N * kGdpK * 4, full + sl);
-            bulk_copy(dst + REC, ab + (size_t) r * ld_ab + (size_t) heads * (1 + N) + (size_t) h * kScanRec, kScanRec * 4, full + sl);
-            for (int j = 0; j < N; ++j)
-                bulk_copy(dst + VOFF + j * kScanBlkRows, cr + qc + kc + ((size_t) h * N + j) * kGdpV + v0, kScanBlkRows * 4, full + sl);
+            mbar_expect(full + sl, n * 4);
+            bulk_copy(stage + (size_t) sl * RS + to, src + (size_t) r * stride, n * 4, full + sl);
         }
         return;
     }
@@ -697,8 +714,7 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
-        __syncwarp();
-        if (lane == 0) mbar_arrive(empty + sl);
+        mbar_arrive(empty + sl);
     }
 #pragma unroll
     for (int c = 0; c < 4; ++c)
@@ -706,9 +722,10 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
 }
 
 // A warp per (row, head): kGdpV values, 2 a lane.
+template <bool MX>
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
-                                     Q81* __restrict__ yq) {
+                                     void* __restrict__ codes) {
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     float wn[2] = {0.f, 0.f};   // the norm's weights, read before the wait
@@ -727,12 +744,13 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
         ss += t[i] * t[i];
     }
     const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
-    float* yr = y + ((size_t) r * heads + h) * kGdpV;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const float v = t[i] * inv * wn[i];
-        yr[lane + 32 * i] = v;
-        if (yq) q8_1_put(v, yq, ((int64_t) r * heads + h) * kGdpV + lane + 32 * i);
+        const size_t col = ((size_t) r * heads + h) * kGdpV + lane + 32 * i;
+        if (y) y[col] = v;
+        if constexpr (MX) prefill::mxfp8::put_block(v, codes, col, gridDim.y, heads * kGdpV);
+        else q8_1_put(v, static_cast<Q81*>(codes), col);
     }
 }
 
@@ -768,8 +786,8 @@ void latent_combine(const float* e, const float* w, int rows, int k, int width, 
                     void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_combine: more than 16 slots a row");
-    bk::launch_pdl(latent_combine_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm,
-        eps, out);
+    auto kernel = k == 10 && width == 3 * kThreads ? latent_combine_kernel<true> : latent_combine_kernel<false>;
+    bk::launch_pdl(kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, norm, eps, out);
     check("latent_combine");
 }
 
@@ -777,12 +795,6 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
     if (n <= 0) return;
     bf16_lo_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, hi_lo, n);
     check("bf16_lo");
-}
-
-void add(const float* a, const float* b, float* y, int64_t n, void* stream) {
-    if (n <= 0) return;
-    bk::launch_pdl(add_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, a, b, y, n);
-    check("add");
 }
 
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
@@ -960,10 +972,11 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* yq, void* stream) {
+                   float* y, void* codes, GdpCodes format, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
-        (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
+    const auto kernel = format == GdpCodes::MXFP8 ? gdp_gate_norm_kernel<true> : gdp_gate_norm_kernel<false>;
+    bk::launch_pdl(kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+                   (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, codes);
     check("gdp_gate_norm");
 }
 
