@@ -223,6 +223,11 @@ if(BUILD_TESTING)
   target_link_libraries(head_split_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME head_split_plan_test COMMAND head_split_plan_test)
 
+  add_executable(prefill_peer_balance_test tests/models/qwen4exp/prefill/prefill_peer_balance_test.cpp)
+  target_include_directories(prefill_peer_balance_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(prefill_peer_balance_test PRIVATE warnings)
+  basalt_cpu_test(NAME prefill_peer_balance_test COMMAND prefill_peer_balance_test)
+
 endif()
 endif()
 

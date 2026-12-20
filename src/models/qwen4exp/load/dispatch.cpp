@@ -156,6 +156,7 @@ int dispatch(Context& context) {
     if (o.serve) {
         // read before the declaration below: inside its initializer `context` names the serve context itself
         const uint64_t window_arena_planned = context.window_arena_planned;
+        const double peer_link_gbps = context.peers ? context.peers->link_gbps(1) : 0.0;
         basalt::models::qwen4exp::serve::Context context{
             .o = o,
             .ppl_base = ppl_base,
@@ -169,6 +170,7 @@ int dispatch(Context& context) {
             .no_spec = no_spec,
             .err = err,
             .main_link_gbps = main_link_gbps,
+            .peer_link_gbps = peer_link_gbps,
             .g = g,
             .K = K,
             .profile = profile,

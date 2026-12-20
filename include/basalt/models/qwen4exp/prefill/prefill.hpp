@@ -66,6 +66,13 @@ struct TpPleShare {
     }
 };
 
+/// Options for `Prefill::set_peer` per-layer load balancing.
+struct PeerOptions {
+    double main_link_gbps = 0.0;   ///< measured main card H2D bandwidth in GB/s (0: derive from device_rates)
+    double peer_link_gbps = 0.0;   ///< measured peer card H2D bandwidth in GB/s (0: derive from device_rates)
+    bool calibrate = true;         ///< false under --reproducible: skip startup kernel probe, use analytical rates
+};
+
 class Prefill {
 public:
     /// The draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
@@ -189,12 +196,13 @@ public:
     /// and the prompt tokens they cover into `tokens`, and stops counting.  False when counting was not started.
     bool route_hist_take(std::vector<uint32_t>& out, int64_t& tokens);
 
-    /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
-    /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
-    bool set_peer(core::PeerExperts* peer, std::string& err);
+    /// multi-GPU: the experts the peer GPU holds are computed THERE for routed-only prompt chunks, balanced per layer
+    /// between the peer and main cards using startup-calibrated (or analytical, when `opts.calibrate` is false)
+    /// throughput rates.  Allocates the peer's buffers for routed-only chunks.
+    bool set_peer(core::PeerExperts* peer, std::string& err, PeerOptions opts = {});
     /// The bytes `set_peer` needs on both cards (including the host-memory mappings), and in pinned host memory.
     struct PeerMemory { uint64_t main = 0, peer = 0, host = 0; };
-    static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev);
+    static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk);
     /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
     /// through host staging into the ring.  Independent of set_peer.
     void set_ring_peer(core::PeerExperts* peer);
@@ -205,8 +213,8 @@ public:
     /// Off: the peer card's share (set_peer) is skipped, every expert of a chunk stays on this card - while the peer
     /// card runs a stage of the same prompt.
     void set_peer_share(bool on);
-    /// The longest routed-only chunk whose rows of its experts the peer computes (0: no peer share).
-    int64_t peer_routed_rows_max() const;
+    /// The longest routed-only chunk for which prompt-split defers to CUDA0 + PeerShare (0: no peer share).
+    int64_t peer_split_defer_max() const;
 
     /// The CPU expert pool (idle while a prompt is read). A chunk below stream_all_min() tokens hands it the
     /// non-resident experts with a host copy that few of its tokens route to, instead of streaming them; their rows

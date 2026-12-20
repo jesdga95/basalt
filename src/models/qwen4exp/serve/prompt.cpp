@@ -350,11 +350,17 @@ int Engine::init_prompt() {
     }
     if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
     if (peer.valid()) {
-        if (!sp.set_peer(&peer, err)) {   // the routed-only chunks' rows, up to kPeerSlowRows
+        basalt::prefill::PeerOptions po;
+        po.main_link_gbps = main_link_gbps;
+        po.peer_link_gbps = peer_link_gbps;
+        po.calibrate = !o.reproducible;
+        if (!sp.set_peer(&peer, err, po)) {
             basalt::log::warn("basalt serve", "%s - the prompt path stays on the primary GPU", err.c_str());
             err.clear();
         }
-        split_peer_rows = sp.peer_routed_rows_max();
+        // Keep prompt-split deferral decoupled from PeerShare's buffer cap so layer-split chunks >= kSplitMinChunk
+        // keep splitting across cards.
+        split_peer_rows = sp.peer_split_defer_max();
     }
 
     // its buffers' and the hand-off buffers' size; a larger chunk reads on CUDA0
