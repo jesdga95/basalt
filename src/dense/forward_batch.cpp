@@ -31,9 +31,10 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
     cudaEventRecord(m.gate_join, m.gate_side);
     prod_group(m, b.xn, xq, L.qkv.type, {{&L.qkv, b.rq}, {&L.z, b.z}}, rows, s);
     cudaStreamWaitEvent(s, m.gate_join, 0);
-    // the raw output in b.y, normed there in place when the out product reads fp32 rows
+    // the raw output in b.y, normed there in place when the out product reads fp32 rows -- the folded out (type 42)
+    // reads fp32 rows too: keep a.y, and fold (with the v-perm) below
     a.o = b.y;
-    if (on_wg(L.out.type)) { a.y16 = (uint16_t*) b.xq; a.y = nullptr; }
+    if (on_wg(L.out.type) && L.out.type != 42) { a.y16 = (uint16_t*) b.xq; a.y = nullptr; }
     // a block row a segment, its GDN rows straight into its session's store (the commit's)
     // in a graph the recurrence still starts early behind the product (its edge from the gates is programmatic too,
     // and it reads them after its wait); launched directly it follows the join the plain way
@@ -44,7 +45,8 @@ void batch_gdn(Model& m, const Layer& L, int gi, size_t gdn_floats, int S, int r
         kernels::dec_gdn_rec_seg_split(a, b.btab->first, (size_t) gi * gdn_floats, S, max_n, rows, s,
                                        b.btab->sdst, (size_t) gi * m.rows * C, (size_t) gi * m.rows * g.gdn_v_heads, b.gab);
     }
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), rows, s), b.x, rows, s);
+    prod_add(m, L.out, on_wg(L.out.type) && L.out.type != 42 ? b.xq
+                                                              : wact(m, b.y, L.out.type, g.value_width(), rows, s, true), b.x, rows, s);
 }
 
 }  // namespace

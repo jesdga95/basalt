@@ -224,6 +224,68 @@ void parity_q8(int64_t rows, int64_t K) {
     cudaFree(d_blk); cudaFree(d_pl); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+// Q2_0 blocks (rows x K, 64 elements per 18-byte block: fp16 scale + 16 code bytes, codes {0,1,2,3} -> {-1,0,+1,+2})
+// against a double reference on code x scale (each weight rounded to bf16 in the kernel); rows bitwise at any T.
+// Random weights with NO Hadamard fold: this isolates the kernel's dequant + mma operand mapping.
+void parity_q2_0(int64_t rows, int64_t K) {
+    const int64_t nb = K / 64;   // 64-value blocks per row
+    std::vector<uint8_t> blk((size_t) rows * nb * 18);
+    std::normal_distribution<float> nd;
+    for (size_t b = 0; b < blk.size() / 18; ++b) {
+        const __half d = __float2half(0.02f * (1.0f + 0.5f * nd(rng)));
+        std::memcpy(&blk[b * 18], &d, 2);
+        for (int i = 0; i < 16; ++i) blk[b * 18 + 2 + i] = (uint8_t) (rng() & 0xFF);
+    }
+    uint8_t* d_w = up(blk);
+    const auto x = make_x(K);
+    float* d_x = up(x);
+    void* act;
+    cudaMalloc(&act, wg::act_bytes(K));
+    float *d_y, *d_y2;
+    cudaMalloc(&d_y, (size_t) R * rows * 4);
+    cudaMalloc(&d_y2, (size_t) R * rows * 4);
+    wg::pack(d_x, K, K, R, act, nullptr);
+    wg::Call c;
+    c.fmt = wg::Format::Q2_0;
+    c.K = K;
+    c.m[0] = {d_w, rows, nullptr, d_y, rows};
+    need(c);
+    wg::gemm(c, act, R, ws, nullptr);
+    const auto y = down(d_y, (size_t) R * rows);
+    const auto hx = bf16_rows(act, (size_t) R * K);
+    auto q20v = [&](int64_t r, int64_t k) {
+        const size_t b = (size_t) r * nb + (size_t) (k / 64);
+        __half d;
+        std::memcpy(&d, &blk[b * 18], 2);
+        const int j = (int) (k % 64);
+        const int code = (blk[b * 18 + 2 + j / 4] >> ((j % 4) * 2)) & 0x03;
+        return (double) (code - 1) * (double) __half2float(d);
+    };
+    double worst = 0;
+    for (int t = 0; t < R; ++t)
+        for (int64_t r = 0; r < rows; r += 7) {
+            double sum = 0, sa = 0;
+            for (int64_t k = 0; k < K; ++k) {
+                const double w = q20v(r, k);
+                sum += w * hx[(size_t) t * K + k];
+                sa += std::fabs(w * hx[(size_t) t * K + k]);
+            }
+            worst = std::max(worst, std::fabs(y[(size_t) t * rows + r] - sum) / std::max(sa, 1e-30));
+        }
+    int diff = 0;
+    for (int T : {1, 5, 8, 9, 16, 17, 32}) {
+        cudaMemset(d_y2, 0, (size_t) R * rows * 4);
+        c.m[0].y = d_y2;
+        wg::gemm(c, act, T, ws, nullptr);
+        diff += std::memcmp(down(d_y2, (size_t) T * rows).data(), y.data(), (size_t) T * rows * 4) != 0;
+    }
+    const bool ok = worst < 1e-2 && diff == 0;   // each weight rounds to bf16 (code x bf16 scale)
+    std::printf("%-24s vs double (bf16 weights): %.3g; rows bitwise across T: %s%s\n", "Q2_0", worst, diff ? "NO" : "yes",
+                ok ? "" : "  FAIL");
+    if (!ok) ++fails;
+    cudaFree(d_w); cudaFree(d_x); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
+}
+
 // q, k, v as one call: each matrix against the reference
 void parity_multi() {
     const int64_t K = 5120;
@@ -865,6 +927,7 @@ int main(int argc, char** argv) {
     parity_multi();
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
+    parity_q2_0(5120, 5120);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);

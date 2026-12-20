@@ -146,9 +146,10 @@ void wgemm_need(const Geometry& g, int rows, size_t& partial, size_t& tickets) {
         }
 }
 
-size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int rows) {
+size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_context, int rows, bool fold = false) {
     const size_t W = (size_t) rows, H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim;
     size_t f = 4 * W * H + W * g.value_width() + W * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) + 3 * W * g.n_ff;
+    if (fold) f += W * std::max<size_t>({(size_t) g.n_ff, (size_t) g.value_width(), (size_t) 6144});   // the fold's output scratch
     if (g.attn_layers() > 0) f += kernels::gqa_decode_scratch_floats(max_context, rows, g.n_head);
     f += W * (2 * (size_t) g.conv_channels() + 2 * (size_t) g.gdn_v_heads) + (sizeof(BatchTable) + 3) / 4;
     f += (std::max<size_t>(1, (size_t) g.attn_layers()) * W * sizeof(kernels::AttnSegKv) + 3) / 4;
@@ -161,13 +162,15 @@ size_t window_bytes(const Geometry& g, const BlockDrafter& bd, int64_t max_conte
     return f * 4 + 2 * act_slot(g, rows) + q8_slot(g, rows) + (wp + wt + 1) * 4 + W * 4 * 6 + 78 * 256;
 }
 
-size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
+size_t chunk_bytes(const Geometry& g, size_t T = kChunk, bool fold = false) {
     const size_t H = (size_t) g.n_embd, AQ = (size_t) g.n_head * g.head_dim, C = (size_t) g.conv_channels();
     const size_t VD = (size_t) g.value_width(), HV = (size_t) g.gdn_v_heads;
     const size_t widest = std::max<size_t>({H, (size_t) g.n_ff, VD, AQ});
+    // the fold's output scratch (a folded linear's activation before the pack), the widest product input's worth of rows
+    const size_t foldb = fold ? T * std::max<size_t>({(size_t) g.n_ff, VD, (size_t) 6144}) * 4 : 0;
     const size_t keep = 6 * T * H * 4 + H * 4 +
                         std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)) +
-                        prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256;
+                        prefill::fp4_dense::act_bytes((int64_t) T, (int64_t) widest) + 2 * T * 4 + 5 * 256 + foldb;
     const size_t gdn = g.gdn_layers() ? (T * C + 3 * T * VD + 4 * T * HV) * 4 + kernels::gdn_work_bytes(T, HV) : 0;
     const size_t attn = g.attn_layers() ? T * (2 * AQ + 2 * (size_t) g.n_kv * g.head_dim + 3 * AQ) * 4 +
                                               kernels::gqa_prompt_split_floats((int64_t) T, g.n_head, kAttnSplits) * 4
@@ -207,10 +210,10 @@ int64_t resident_cells(int64_t max_context, int64_t kv_resident) {
     return kv_resident > 0 && kv_resident < max_context ? kv_resident : max_context;
 }
 
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident) {
+uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv, int64_t kv_resident, bool fold) {
     const uint64_t stage = g.attn_layers() > 0 ? (uint64_t) (max_context - resident_cells(max_context, kv_resident)) * cell_bytes(g, kv) : 0;
     const uint64_t kv8 = g.attn_layers() > 0 && kv == 2 ? (uint64_t) max_context * cell_bytes(g, 1) : 0;
-    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions)) + chunk_bytes(g, kMinChunk) + stage + kv8 + (512ull << 20);
+    return window_bytes(g, BlockDrafter{}, max_context, window_rows(sessions), fold) + chunk_bytes(g, kMinChunk, fold) + stage + kv8 + (512ull << 20);
 }
 
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident) {
@@ -241,7 +244,7 @@ uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd) {
 }
 
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights, int n_cards) {
+                            uint64_t main_weights, int n_cards, bool fold) {
     model::SplitSpec s;
     const bool mtp = o.drafter == Drafter::Mtp;
     // with the KV pool one conversation of the whole context counts: the slots beside it are made as the pool allows
@@ -254,7 +257,7 @@ model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDraf
     }
     const uint64_t slot_rest = session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident) - layers +
                                (o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
-    const uint64_t scratch = shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident);
+    const uint64_t scratch = shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident, fold);
     const uint64_t later = scratch + 2ull * kChunk * g.n_embd * 2;   // a later card: its scratch and the landing residuals
     s.fixed.assign((size_t) std::max(n_cards, 2), later);
     s.fixed[0] = main_weights + scratch + slots * slot_rest + stage_main_bytes(g, bd);
@@ -364,7 +367,7 @@ bool Model::ensure_chunk(std::string& err) {
     // than kChunkHeadroom for the decode windows' graphs. The layer and prompt splits size their hand-offs by kChunk.
     int rows = kChunk;
     for (;;) {
-        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows));
+        const bool fits = pre_arena.reserve(chunk_bytes(gg, (size_t) rows, w.fold.present));
         const bool fixed = split || prompt_split || rows <= kMinChunk;
         size_t free_b = 0, total_b = 0;
         if (fits && (fixed || (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= kChunkHeadroom))) break;
@@ -386,6 +389,7 @@ bool Model::ensure_chunk(std::string& err) {
     b.x = pre_arena.take<float>(T * H);
     b.xn = pre_arena.take<float>(T * H);
     b.tmp = pre_arena.take<float>(T * H);
+    b.fold = w.fold.present ? pre_arena.take<float>(T * std::max<size_t>({(size_t) gg.n_ff, VD, (size_t) 6144})) : nullptr;
     b.xq = pre_arena.take_bytes(std::max(prefill::mmq::q8_bytes(T, (int64_t) widest), prefill::fp8::act_bytes(T, (int64_t) widest)));
     b.tok = pre_arena.take<int32_t>(T);
     b.pos = pre_arena.take<int32_t>(3 * T);
@@ -523,7 +527,7 @@ uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); 
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g, kChunk, m.w.fold.present));
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace
@@ -670,7 +674,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         err = o.arch + ": out of device memory for the routed experts' scratch";
         return nullptr;
     }
-    if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows))) {
+    if (!m->dec_arena.reserve(window_bytes(g, o.drafter == Drafter::Block ? w.dflash : BlockDrafter{}, o.max_context, m->rows, w.fold.present))) {
         err = o.arch + ": out of device memory for the decode scratch";
         return nullptr;
     }
@@ -680,6 +684,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
     b.x = a.take<uint16_t>(W * H);
     b.xn = a.take<float>(W * H);
     b.tmp = a.take<float>(W * H);
+    b.fold = w.fold.present ? a.take<float>((size_t) W * std::max<int64_t>({(int64_t) g.n_ff, (int64_t) g.value_width(), (int64_t) 6144})) : nullptr;
     b.dacc = a.take<float>(W * H);
     b.xq = a.take_bytes(act_slot(g, m->rows));
     b.hq = a.take_bytes(act_slot(g, m->rows));

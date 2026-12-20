@@ -81,7 +81,9 @@ if(_qwen4exp_cuobjdump)
   foreach(_archive IN LISTS _qwen4exp_kernel_archives)
     list(APPEND _qwen4exp_stack_inputs "$<TARGET_FILE:${_archive}>")
   endforeach()
-  set(_qwen4exp_stack_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/qwen4exp/$<CONFIG>")
+  # ${CMAKE_BUILD_TYPE}, not $<CONFIG>: with BUILD_TESTING=ON, CMake 4.5 evaluates $<CONFIG> empty for target_sources
+  # here (generate fails); the build type is fixed at configure time on this single-config generator anyway.
+  set(_qwen4exp_stack_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/qwen4exp/${CMAKE_BUILD_TYPE}")
   set(_qwen4exp_stack_header "${_qwen4exp_stack_dir}/qwen4exp_kernel_stack.hpp")
   set(_qwen4exp_stack_script "${CMAKE_CURRENT_SOURCE_DIR}/cmake/check_kernel_stack.cmake")
   add_custom_command(OUTPUT "${_qwen4exp_stack_header}"

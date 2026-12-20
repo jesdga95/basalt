@@ -118,6 +118,26 @@ struct Geometry {
     std::string check() const;
 };
 
+/// The prism Hadamard fold: a folded linear's input activation gets elementwise signs (D) then a normalized block
+/// Walsh-Hadamard rotation (H) before the product (x' = H·(D·x), so W_f·x' = W·x).  The embedding's rows are
+/// inverse-folded (H then D) once at load.  `sign` is the device ±1 vector, one entry per element position, the three
+/// input widths concatenated in sign_widths order (5120, 6144, 17408).  The v-perm reorders ssm_out's value heads from
+/// tiled [hd, nk, rep] to grouped [hd, rep, nk] before signs and rotation (gdn_v_grouped).
+struct HadamardFold {
+    bool present = false;
+    int block = 1024;
+    const int8_t* sign = nullptr;
+    int perm_hd = 0, perm_nk = 0, perm_rep = 0;   ///< 0: no v-perm
+    /// The sign vector for a folded linear of `cols` inputs (null when the width has no signs).
+    const int8_t* signs_for(int64_t cols) const {
+        if (!sign) return nullptr;
+        if (cols == 5120) return sign;
+        if (cols == 6144) return sign + 5120;
+        if (cols == 17408) return sign + 11264;
+        return nullptr;
+    }
+};
+
 struct Weights {
     std::vector<Layer> layers;
     const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
@@ -125,6 +145,7 @@ struct Weights {
     Linear head;
     Mtp mtp;
     BlockDrafter dflash;
+    HadamardFold fold;
 };
 
 /// Which drafter a model's sessions run.
@@ -237,7 +258,7 @@ uint64_t session_layer_bytes(const Geometry& g, int il, int64_t max_context, int
 uint64_t session_host_bytes(const Geometry& g, int64_t max_context, int kv, int64_t kv_resident);
 /// Device bytes the model's shared scratch takes for `sessions` sessions (with streaming, the VRAM copy a prompt chunk reads
 /// one layer's far cells from).
-uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0);
+uint64_t shared_bytes(const Geometry& g, int64_t max_context, int sessions, int kv = 0, int64_t kv_resident = 0, bool fold = false);
 /// Device bytes a session's block drafter keeps (its context ring and its window rows); 0 without one.
 uint64_t block_session_bytes(const Geometry& g, const BlockDrafter& bd);
 /// Device bytes one position of context takes from the KV pool: every attention layer's cell on the card, and the MTP
@@ -257,8 +278,8 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing
-/// residuals. The rooms are the caller's.
+/// residuals. The rooms are the caller's. `fold`: the pack carries Hadamard-folded matrices (their scratch is counted).
 model::SplitSpec split_spec(const Geometry& g, const Options& o, const BlockDrafter& bd, const std::vector<uint64_t>& layer_weights,
-                            uint64_t main_weights, int n_cards = 2);
+                            uint64_t main_weights, int n_cards = 2, bool fold = false);
 
 }  // namespace basalt::dense

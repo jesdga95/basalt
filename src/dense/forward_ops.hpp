@@ -15,6 +15,7 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/hadamard_fold.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/spec/dflash2_block.hpp"
@@ -50,7 +51,7 @@ namespace wg = kernels::wgemm;
 // window's rows (up to Model::rows) and which applies the tensor scale; others (the drafters' Q8_0) on MMQ with the tile of
 // kNarrow or Model::rows rows whatever the window's rows (activations quantized for the whole tile, the bounds {0, T} saying
 // which rows are written), the scale applied after.  The window gemm's activations go to m.ws.xq, MMQ's to m.ws.x8.
-static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P; }
+static inline bool on_wg(int type) { return type == kTypeF8 || type == kTypeNvfp4Planes || type == kTypeQ8P || type == 42; }
 // the scale the step after a prompt chunk product applies: an NVFP4 matrix's on MMQ (its product leaves it out), none after
 // F8 and NVFP4 planes (their products apply it)
 static inline const float* post_scale(const Linear& l) { return l.type == kTypeF8 || l.type == kTypeNvfp4Planes ? nullptr : l.scale; }
@@ -61,8 +62,23 @@ static inline int64_t draft_vocab(const Model& m) {
     return (hd.type == kTypeNvfp4Planes || hd.type == kTypeF8) && hd.rows > kDraftVocab ? kDraftVocab : m.g.n_vocab;
 }
 
-// rows 0..T-1 of x readied for products of `type`
-static inline const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
+// Fold x's rows into the fold scratch (the signs, then the rotation; `perm` gathers the tiled value heads first --
+// ssm_out's activation), then pack them to the window gemm's bf16 rows
+static inline const void* fold_pack(Model& m, const float* x, const int8_t* sign, int64_t cols, int T, cudaStream_t s, bool perm) {
+    const auto& f = m.wd.fold;
+    if (perm && f.perm_hd > 0)
+        kernels::hadamard_fold_perm(x, sign, (int) cols, f.block, T, f.perm_hd, f.perm_nk, f.perm_rep, m.ws.fold, s);
+    else
+        kernels::hadamard_fold(x, sign, (int) cols, f.block, T, false, m.ws.fold, s);
+    wg::pack(m.ws.fold, cols, cols, T, m.ws.xq, s);
+    return m.ws.xq;
+}
+// rows 0..T-1 of x readied for products of `type` (`perm`: ssm_out's activation, the v-perm then the fold)
+static inline const void* wact(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s, bool perm = false) {
+    if (type == 42 && m.wd.fold.present) {
+        const int8_t* sign = m.wd.fold.signs_for(cols);
+        if (sign) return fold_pack(m, x, sign, cols, T, s, perm);
+    }
     if (on_wg(type)) {
         wg::pack(x, cols, cols, T, m.ws.xq, s);
         return m.ws.xq;
@@ -70,22 +86,49 @@ static inline const void* wact(Model& m, const float* x, int type, int64_t cols,
     prefill::mmq::quantize(x, nullptr, m.ws.x8, type, cols, cols, mmq_tile(m, T), s);
     return m.ws.x8;
 }
-// the RMS norm of x's rows into xn, readied for products of `type` (one kernel on the window gemm)
+// the RMS norm of x's rows into xn, readied for products of `type` (one kernel on the window gemm; `perm`: ssm_out's
+// activation).  A caller that keeps no norm rows (xn null) gets them in the fold's scratch instead.
 static inline const void* wnorm(Model& m, const float* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
-                  cudaStream_t s) {
-    if (on_wg(type)) {
+                  cudaStream_t s, bool perm = false) {
+    if (on_wg(type) && type != 42) {
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
+    }
+    if (type == 42 && m.wd.fold.present) {
+        const int8_t* sign = m.wd.fold.signs_for(cols);
+        if (sign) {
+            float* src = xn;
+            if (!src) {   // the norm lands in the fold's scratch, folded in place (the fold stages shared memory)
+                kernels::rms_norm_rows(x, w, m.ws.fold, T, cols, eps, s);
+                src = m.ws.fold;
+            } else {
+                kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
+            }
+            return fold_pack(m, src, sign, cols, T, s, perm);
+        }
     }
     kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
     return wact(m, xn, type, cols, T, s);
 }
 // the same for BF16 rows (the residual)
 static inline const void* wnorm(Model& m, const uint16_t* x, const float* w, float* xn, int type, int64_t cols, int T, float eps,
-                  cudaStream_t s) {
-    if (on_wg(type)) {
+                  cudaStream_t s, bool perm = false) {
+    if (on_wg(type) && type != 42) {
         wg::norm_pack(x, w, eps, cols, T, m.ws.xq, xn, s);
         return m.ws.xq;
+    }
+    if (type == 42 && m.wd.fold.present) {
+        const int8_t* sign = m.wd.fold.signs_for(cols);
+        if (sign) {
+            float* src = xn;
+            if (!src) {   // the norm lands in the fold's scratch, folded in place (the fold stages shared memory)
+                kernels::rms_norm_rows(x, w, m.ws.fold, T, cols, eps, s);
+                src = m.ws.fold;
+            } else {
+                kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
+            }
+            return fold_pack(m, src, sign, cols, T, s, perm);
+        }
     }
     kernels::rms_norm_rows(x, w, xn, T, cols, eps, s);
     return wact(m, xn, type, cols, T, s);
@@ -116,7 +159,10 @@ static inline void mmq_run(Model& m, const Linear& l, const void* xq, float* y, 
 }
 static inline wg::Call wcall(const Linear& l, wg::Epilogue epi = wg::Epilogue::Store) {
     wg::Call c;
-    c.fmt = l.type == kTypeF8 ? wg::Format::F8 : l.type == kTypeQ8P ? wg::Format::Q8 : wg::Format::Nvfp4;
+    c.fmt = l.type == kTypeF8 ? wg::Format::F8
+            : l.type == kTypeQ8P ? wg::Format::Q8
+            : l.type == 42 ? wg::Format::Q2_0
+            : wg::Format::Nvfp4;
     c.K = l.cols;
     c.epi = epi;
     return c;
@@ -228,8 +274,20 @@ static inline void gemm(Model& m, const Linear& l, float* y, int T, cudaStream_t
 
 // a prompt chunk's FP32 rows x readied for products of `type`: E4M3 (a scale per row) or MMQ's blocks in cs.xq; for NVFP4
 // planes W4A4, E2M1 with a UE4M3 scale per 16 values against a per-row FP32 scale, in cs.a4 and cs.gs
-static inline void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s) {
+// (`perm`: ssm_out's activation, the v-perm then the fold)
+static inline void chunk_act(Model& m, const float* x, int type, int64_t cols, int T, cudaStream_t s, bool perm = false) {
     ChunkScratch& b = m.cs;
+    if (type == 42 && m.wd.fold.present) {
+        const int8_t* sign = m.wd.fold.signs_for(cols);
+        if (sign) {
+            const auto& f = m.wd.fold;
+            if (perm && f.perm_hd > 0)
+                kernels::hadamard_fold_perm(x, sign, (int) cols, f.block, T, f.perm_hd, f.perm_nk, f.perm_rep, b.fold, s);
+            else
+                kernels::hadamard_fold(x, sign, (int) cols, f.block, T, false, b.fold, s);
+            x = b.fold;
+        }
+    }
     if (type == kTypeF8) prefill::fp8::quantize(x, T, cols, cols, b.xq, s);
     else if (type == kTypeNvfp4Planes) prefill::fp4_dense::quantize(x, T, cols, cols, b.a4, b.gs, s);
     else prefill::mmq::quantize(x, nullptr, b.xq, type, cols, cols, T, s);
@@ -249,7 +307,9 @@ static inline void win_attn_out(Model& m, const Layer& L, int T, cudaStream_t s,
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const void* yq;
-    if (on_wg(L.o.type) && !k8v5) {   // K8V5's merge cannot gate (the rows are rotated): the gate runs below
+    // a folded out (type 42) projects the gated fp32 rows, folded below; K8V5's merge cannot gate either (the rows are
+    // rotated): the gate runs below
+    if (on_wg(L.o.type) && L.o.type != 42 && !k8v5) {
         yq = b.xq;
     } else {
         kernels::attn_gate(b.ao, b.qfull, b.ag, T, g.n_head, s);
@@ -310,7 +370,7 @@ static inline void win_attn(Model& m, const Layer& L, uint16_t* kc, uint16_t* vc
     // K8V5 stores V rotated: the merge cannot gate, so the output is rotated back here and the gate runs in the epilogue.
     // The MTP drafter's own cache is fp16 and takes no part in this.
     const bool k5 = q8.k8v5;
-    const bool gated = on_wg(L.o.type) && !k5;
+    const bool gated = on_wg(L.o.type) && L.o.type != 42 && !k5;   // a folded out gates its fp32 rows below
     kernels::gqa_decode_attn(b.qo, kc, vc, g.n_head, g.n_kv, pos, T, b.attn, m.o.max_context, gated ? nullptr : b.ao, s, b.pos0, q8,
                              gated ? b.qfull : nullptr, gated ? (uint16_t*) b.xq : nullptr, far_kv, tree_mask);
     if (k5) kernels::kv8_rotate_rows(b.ao, (int64_t) T * g.n_head, s);
@@ -331,10 +391,12 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     a.gate = b.rec_gate + (size_t) gi * m.rows * g.gdn_v_heads;
     a.beta = b.rec_beta + (size_t) gi * m.rows * g.gdn_v_heads;
     a.tree_parent = tree_parent;
-    if (on_wg(L.out.type)) a.y16 = (uint16_t*) b.xq;   // the out product's rows
+    // a folded out (type 42) reads fp32 rows: the recurrence writes them to b.y, folded (with the v-perm) below
+    if (on_wg(L.out.type) && L.out.type != 42) a.y16 = (uint16_t*) b.xq;   // the out product's rows
     if (T == 1 && st.gdn_alt) a.state_out = st.gdn_alt + (size_t) gi * st.gdn_floats;   // the state after the row
     kernels::dec_gdn_rec(a, T, s);
-    prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
+    prod_add(m, L.out, on_wg(L.out.type) && L.out.type != 42 ? b.xq
+                                                              : wact(m, b.y, L.out.type, g.value_width(), T, s, true), b.x, T, s);
 }
 
 // The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
@@ -460,9 +522,9 @@ static inline void chunk_residual_f8(Model& m, const Linear& l, int T, cudaStrea
 }
 // x += W . a for a chunk's output projection on other matrix types (FP32 a): F8 and NVFP4 planes add into the BF16
 // residual in their epilogue (in fp32, rounded once), others through tmp
-static inline void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s) {
+static inline void chunk_residual(Model& m, const Linear& l, const float* a, int64_t cols, int T, cudaStream_t s, bool perm = false) {
     ChunkScratch& b = m.cs;
-    chunk_act(m, a, l.type, cols, T, s);
+    chunk_act(m, a, l.type, cols, T, s, perm);
     if (l.type == kTypeF8) {
         chunk_residual_f8(m, l, T, s);
         return;
@@ -654,7 +716,7 @@ static inline void chunk_gdn(Model& m, SessionState& st, const Layer& L, int gi,
     }
     kernels::gdn_gating_proj(b.xn, L.w_ab, L.dt, L.ssm_a, b.gate, b.beta, T, HV, H, s);
     kernels::gdn_recurrence(state, hist, b.qkv, L.conv, b.gate, b.beta, b.z, L.gamma, g.eps, b.work, b.y, nullptr, T, s, g.gdn_gate, b.yn, nullptr, nullptr, HV);
-    chunk_residual(m, L.out, b.yn, VD, T, s);
+    chunk_residual(m, L.out, b.yn, VD, T, s, true);   // the folded out: the v-perm then the fold
 }
 
 
@@ -888,7 +950,7 @@ static inline void batch_attn(Model& m, const Layer& L, int ai, int rows, int to
     const bool k5 = !mtp && m.o.kv_k8v5;   // the MTP drafter's own cache is fp16
     const bool i8 = !mtp && m.o.kv_quantized();
     const bool f4 = i8 && m.o.kv_fp4;
-    const bool gated = on_wg(L.o.type) && !k5;
+    const bool gated = on_wg(L.o.type) && L.o.type != 42 && !k5;   // a folded out gates its fp32 rows below
     kernels::gqa_decode_attn_segs_dev(b.qo, g.n_head, g.n_kv, rows, total_tiles, meta, kv, kv_stride, i8, f4, b.attn,
                                       m.o.max_context, gated ? nullptr : b.ao, s, gated ? b.qfull : nullptr,
                                       gated ? (uint16_t*) b.xq : nullptr, ntl);

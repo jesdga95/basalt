@@ -73,6 +73,7 @@ struct BatchTable {
 struct WindowScratch {
     uint16_t* x = nullptr;                       // the residual rows, BF16 (every add in fp32, rounded once)
     float *xn = nullptr, *tmp = nullptr;
+    float* fold = nullptr;                       ///< the Hadamard fold's output (type-42 activations before pack)
     void* xq = nullptr;                          // the window gemm's activations (bf16 rows)
     void* hq = nullptr;                          // the down product's (SwiGLU's bf16 rows)
     void* x8 = nullptr;                          // MMQ's (q8_1 rows)
@@ -127,6 +128,7 @@ struct MoeScratch {
 /// The prompt chunk's scratch (kChunk rows), its mixer and FFN buffers sharing memory.
 struct ChunkScratch {
     float *x = nullptr, *xn = nullptr, *tmp = nullptr;
+    float* fold = nullptr;                       ///< the Hadamard fold's output (type-42 activations before quantize)
     void* xq = nullptr;                           // MMQ activations
     float *qkv = nullptr, *z = nullptr, *gate = nullptr, *beta = nullptr, *ab = nullptr;
     float *y = nullptr, *yn = nullptr;

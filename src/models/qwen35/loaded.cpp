@@ -5,12 +5,137 @@
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/artifact/dequant.hpp"
+#include "basalt/kernels/hadamard_fold.hpp"
+
+#include <cstring>
+#include <fstream>
 
 namespace basalt::models::qwen35 {
 
 // --vram-reserve-mib on this model: given as it is, none when unset (program/flag_rules.hpp)
 program::VramReserve vram_reserve(const model::LoadRequest& req) {
     return program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kQwen35Reserve.mib, 0);
+}
+
+// The prism Hadamard fold's sign vector: the pack's raw meta holds 28672 int8 ±1 values (the core Json parser keeps
+// only the first 64 array items, so the raw text is scanned).  Returns true when the pack has no fold (not an error).
+bool hadamard_signs(const std::string& path, dense::HadamardFold& fold, std::string& err) {
+    core::ModelFile mf;
+    if (!mf.open(path, err)) return false;
+    std::vector<uint8_t> raw;
+    if (!mf.read("meta", raw, err)) return false;
+    const std::string text(raw.begin(), raw.end());
+    const std::string key = "\"prism.hadamard.sign_values\":[";
+    const size_t pos = text.find(key);
+    if (pos == std::string::npos) return true;   // no fold in this pack
+    size_t p = pos + key.size();
+    std::vector<int8_t> signs;
+    signs.reserve(28672);
+    while (p < text.size() && text[p] != ']') {
+        while (p < text.size() && (text[p] == ' ' || text[p] == ',')) ++p;
+        if (p < text.size() && text[p] == ']') break;
+        int v = 0;
+        bool neg = false;
+        if (p < text.size() && text[p] == '-') { neg = true; ++p; }
+        while (p < text.size() && text[p] >= '0' && text[p] <= '9') { v = v * 10 + (text[p] - '0'); ++p; }
+        signs.push_back(neg ? (int8_t) (-v) : (int8_t) v);
+    }
+    if (signs.empty()) { err = "prism.hadamard.sign_values is empty"; return false; }
+    void* dev = nullptr;
+    if (cudaMalloc(&dev, signs.size()) != cudaSuccess) { err = "cudaMalloc for Hadamard signs failed"; return false; }
+    if (cudaMemcpy(dev, signs.data(), signs.size(), cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(dev);
+        err = "cudaMemcpy for Hadamard signs failed";
+        return false;
+    }
+    fold.present = true;
+    fold.sign = (const int8_t*) dev;
+    return true;
+}
+
+// float -> bf16, rounded to nearest even (the table's stored rounding)
+inline uint16_t embd_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+// The prism pack's folded token embedding: every vocab row of H values is a Q2_0-encoded Hadamard-folded row (the
+// fold D then H, applied at merge time).  Dequantize, inverse-fold (H then D -- the stored rows are the rotated ones,
+// the runtime reads them as primal activations), and round to BF16 into the table (`dst`, H * vocab * 2 bytes:
+// mapped host memory is written in place, a VRAM table is uploaded chunk by chunk).  The fold runs on the card
+// (the validated kernel) through a small fp32 scratch; `sign` is the card's H-entry sign vector.
+bool unfold_embedding(const std::string& path, uint64_t off, uint64_t raw_bytes, const int8_t* sign, int H, int blk,
+                      int64_t vocab, void* dst, bool dst_host, std::string& err) {
+    constexpr int64_t kRows = 2048;
+    const size_t chunk = (size_t) std::min<int64_t>(kRows, vocab);
+    std::vector<uint8_t> raw((size_t) raw_bytes);
+    {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) {
+            err = "qwen35: cannot open the pack for the token embedding";
+            return false;
+        }
+        f.seekg((std::streamoff) off);
+        if (!f.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) raw_bytes)) {
+            err = "qwen35: cannot read the token embedding's payload";
+            return false;
+        }
+    }
+    void* dev = nullptr;
+    uint16_t* up = nullptr;
+    if (cudaMalloc(&dev, chunk * (size_t) H * 4) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "qwen35: no VRAM for the embedding's unfold scratch";
+        return false;
+    }
+    if (!dst_host && cudaMallocHost(reinterpret_cast<void**>(&up), chunk * (size_t) H * 2) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cudaFree(dev);
+        err = "qwen35: cannot pin the embedding's upload chunks";
+        return false;
+    }
+    std::vector<float> rows(chunk * (size_t) H);
+    const int64_t n_blk = H / 64;
+    bool ok = true;
+    for (int64_t r0 = 0; r0 < vocab && ok; r0 += (int64_t) chunk) {
+        const size_t n = (size_t) std::min<int64_t>(chunk, vocab - r0);
+        const uint8_t* src = raw.data() + (size_t) r0 * (size_t) n_blk * 18;
+        for (size_t t = 0; t < n; ++t)
+            for (int64_t b = 0; b < n_blk; ++b)
+                dequantize_q2_0(src + (size_t) (t * n_blk + b) * 18, rows.data() + t * (size_t) H + (size_t) b * 64);
+        if (cudaMemcpy(dev, rows.data(), n * (size_t) H * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            ok = false;
+        } else {
+            kernels::hadamard_fold(static_cast<const float*>(dev), sign, H, blk, (int) n, true, static_cast<float*>(dev),
+                                   nullptr);
+            ok = cudaMemcpy(rows.data(), dev, n * (size_t) H * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
+        if (!ok) {
+            err = "qwen35: the embedding's unfold failed on the card";
+            break;
+        }
+        if (dst_host) {
+            uint16_t* d = static_cast<uint16_t*>(dst) + (size_t) r0 * (size_t) H;
+            for (size_t i = 0; i < n * (size_t) H; ++i) d[i] = embd_bf16(rows[i]);
+        } else {
+            for (size_t i = 0; i < n * (size_t) H; ++i) up[i] = embd_bf16(rows[i]);
+            if (cudaMemcpyAsync(static_cast<uint8_t*>(dst) + (size_t) r0 * (size_t) H * 2, up, n * (size_t) H * 2,
+                                cudaMemcpyHostToDevice, nullptr) != cudaSuccess) {
+                ok = false;
+                err = "qwen35: the embedding's upload failed";
+                break;
+            }
+        }
+    }
+    if (ok && !dst_host) ok = cudaDeviceSynchronize() == cudaSuccess;
+    cudaFree(dev);
+    if (up) cudaFreeHost(up);
+    if (!ok) return false;
+    basalt::log::info("basalt qwen35", "token embedding unfolded: %lld rows dequantized, inverse-folded, rounded to BF16",
+                      (long long) vocab);
+    return true;
 }
 
 // the pack's DFlash 2 block drafter's shape (qwen35.dflash.* metadata)
@@ -111,7 +236,10 @@ model::SplitSpec plan_pack(const GgufFile& gg, const dense::Geometry& g, const d
     uint64_t main_weights = 0;
     for (const TensorInfo& t : gg.tensors())
         if (!t.name.starts_with("blk.") && on_card(t.name, o, 0, 0)) main_weights += weight_bytes(t);
-    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) free.size());
+    // the pack's fold signs live in the raw meta text (the Json parser keeps only the first 64 array items), so the
+    // key's presence tells whether the split must count the fold's scratch beside the chunk and window budgets
+    const bool fold = gg.get("prism.hadamard.sign_values") != nullptr;
+    model::SplitSpec s = dense::split_spec(g, o, bd, layer, main_weights, (int) free.size(), fold);
     for (size_t i = 0; i < free.size(); ++i) {
         const uint64_t keep = split_keep(i, reserve_mib);
         s.room.push_back(free[i] > keep ? free[i] - keep : 0);
@@ -237,16 +365,40 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
     if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
     dense::Weights w;
+    if (!hadamard_signs(path, w.fold, err)) return false;
+    // the fold's block size and v-perm geometry from the pack's metadata
+    if (w.fold.present) {
+        if (const MetaValue* v = gg.get("prism.hadamard.block_size")) w.fold.block = (int) v->u;
+        // the GDN ssm_out v-perm: value heads arrive tiled [hd, nk, rep] but the fold expects grouped [hd, rep, nk]
+        if (const MetaValue* v = gg.get("prism.hadamard.gdn_v_grouped")) {
+            if (v->u != 0) {
+                w.fold.perm_hd = g.gdn_state;   // ssm.state_size = 128
+                w.fold.perm_nk = g.gdn_k_heads; // ssm.group_count = 16
+                w.fold.perm_rep = g.value_width() / (w.fold.perm_hd * w.fold.perm_nk);   // 6144 / 2048 = 3
+            }
+        }
+    }
     const int H = g.n_embd;
     // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
     // budget) is already reflected in card 0's live free VRAM when split/peer room is measured.
-    const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
-    if (!te) return false;
-    const uint64_t embd_bytes = tensor_payload_bytes(*te);
+    auto ite = tensors_.find("token_embd.weight");
+    if (ite == tensors_.end()) {
+        err = "qwen35: the pack has no token_embd.weight";
+        return false;
+    }
+    const TensorInfo* te = &ite->second;
+    const int etype = (int) te->type;
+    if ((int64_t) te->elements() != (int64_t) H * g.n_vocab || (etype != kTypeBf16 && etype != 42)) {
+        err = "qwen35: token_embd.weight is not the expected type and size";
+        return false;
+    }
+    // the table is BF16 [vocab][H] either way: a BF16 payload is read in by the plan; the prism pack's folded
+    // Q2_0 payload is dequantized, inverse-folded (H then D) and rounded to BF16 here, at load
+    const uint64_t embd_bytes = (uint64_t) H * g.n_vocab * 2;
     core::LoadItem embd_it;
     embd_it.file = plan_file_;
     embd_it.off = gg.data_start() + te->offset;
-    embd_it.bytes = embd_bytes;
+    embd_it.bytes = etype == kTypeBf16 ? tensor_payload_bytes(*te) : (te->elements() / 64) * 18;
     core::MappedTable embd;
     {
         int main_dev = 0;
@@ -261,10 +413,20 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         };
         if (!core::alloc_mapped_or_vram(embd_bytes, embd_it, "basalt qwen35", "the token embedding", alloc_embd, embd, err))
             return false;
+        if (etype == 42) {
+            const int8_t* sign = w.fold.signs_for(H);
+            if (!w.fold.present || !sign || H % w.fold.block != 0) {
+                err = "qwen35: token_embd.weight is folded Q2_0 but the pack has no usable fold signs";
+                return false;
+            }
+            if (!unfold_embedding(path, embd_it.off, embd_it.bytes, sign, H, w.fold.block, g.n_vocab, embd.dev,
+                                  embd.host != nullptr, err))
+                return false;
+        }
     }
     embd_ = embd.host;
     embd_dev_id_ = embd.device;
-    plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
+    if (etype == kTypeBf16) plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
     w.embd = static_cast<const uint16_t*>(embd.dev);
     if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
     stage_file_ = stage_plan_.file(path);
@@ -389,7 +551,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     // dense::size_kv_pool alone: the count its refusal names is the one a start with it holds
     const bool mtp = o.drafter == dense::Drafter::Mtp;
     const uint64_t full_s = dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident, 0, split_at_);
-    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+    const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident, w.fold.present) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s) +
                             (req.gpus.cards.size() < 2 ? 0
                              : split_at_ > 0           ? dense::stage_main_bytes(g, w.dflash)
@@ -783,19 +945,54 @@ const float* Loaded::floats(const GgufFile& gg, const std::string& name, int64_t
     return t ? (const float*) upload(gg, *t, err) : nullptr;
 }
 
-// two BF16 tensors in one buffer, the first then the second
+// two tensors of one type in one buffer, the first then the second.  BF16 goes straight in (the plan reads it);
+// an F32 source (this prism pack stores ssm_alpha/beta F32) is converted to BF16 here -- the embedding's rounding --
+// and uploaded, so the GDN path's bf16 contract holds for either pack.
 const uint16_t* Loaded::bf16_pair(const GgufFile& gg, const std::string& a, const std::string& b, int64_t elems, std::string& err) {
-    const TensorInfo* ta = need(gg, a, kTypeBf16, elems, err);
-    const TensorInfo* tb = ta ? need(gg, b, kTypeBf16, elems, err) : nullptr;
+    const auto find = [&](const std::string& name) -> const TensorInfo* {
+        auto it = tensors_.find(name);
+        if (it == tensors_.end()) {
+            err = "qwen35: the pack has no " + name;
+            return nullptr;
+        }
+        const TensorInfo* t = &it->second;
+        if ((int64_t) t->elements() != elems || ((int) t->type != kTypeBf16 && (int) t->type != kTypeF32)) {
+            err = "qwen35: " + name + " is not the expected type and size";
+            return nullptr;
+        }
+        return t;
+    };
+    const TensorInfo* ta = find(a);
+    const TensorInfo* tb = ta ? find(b) : nullptr;
     if (!tb) return nullptr;
-    void* d = take(tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb), a, err);
-    if (!d) return nullptr;
-    uint64_t at = 0;
-    for (const TensorInfo* t : {ta, tb}) {
-        queue(gg, *t, (char*) d + at);
-        at += tensor_payload_bytes(*t);
+    if ((int) ta->type != (int) tb->type) {
+        err = "qwen35: " + a + " and " + b + " are not the same type";
+        return nullptr;
     }
-    dev_bytes_ += at;
+    const bool f32 = (int) ta->type == kTypeF32;
+    const uint64_t bytes = f32 ? (uint64_t) elems * 2 * 2 : tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb);
+    void* d = take(bytes, a, err);
+    if (!d) return nullptr;
+    if (!f32) {
+        uint64_t at = 0;
+        for (const TensorInfo* t : {ta, tb}) {
+            queue(gg, *t, (char*) d + at);
+            at += tensor_payload_bytes(*t);
+        }
+        dev_bytes_ += at;
+        return (const uint16_t*) d;
+    }
+    std::vector<uint16_t> h((size_t) elems * 2);
+    const float* fa = (const float*) gg.tensor_data(*ta);
+    const float* fb = (const float*) gg.tensor_data(*tb);
+    for (int64_t i = 0; i < elems; ++i) h[(size_t) i] = embd_bf16(fa[i]);
+    for (int64_t i = 0; i < elems; ++i) h[(size_t) elems + (size_t) i] = embd_bf16(fb[i]);
+    if (cudaMemcpy(d, h.data(), (size_t) elems * 2 * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "qwen35: " + a + " could not be uploaded as BF16";
+        return nullptr;
+    }
+    dev_bytes_ += bytes;
     return (const uint16_t*) d;
 }
 

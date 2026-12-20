@@ -68,9 +68,16 @@ __device__ __forceinline__ const WMap* maps_of(const TmArgs& p) { return p.wmap;
 template <int F, int RS, int NM, int CH, int ST>
 struct Cfg {
     static constexpr int kThreads = 32 * NM * RS / 16;   // with one 16-row tile per warp
-    static constexpr int CB = F == (int) Format::Q8 ? CH : F == (int) Format::Bf16 ? 2 * CH : CH / 2;   // weight bytes per row per chunk
+    // Q2_0: 64 elements per 18-byte block (2 bytes fp16 scale + 16 bytes codes), so CH/64 * 18 bytes per row per chunk
+    static constexpr int CB = F == (int) Format::Q8 ? CH 
+                              : F == (int) Format::Bf16 ? 2 * CH 
+                              : F == (int) Format::Q2_0 ? (CH / 64) * 18
+                              : CH / 2;   // weight bytes per row per chunk
     static constexpr int P = CB / 16;                                        // 16-byte pieces per row per chunk
-    static constexpr int SB = F == (int) Format::Nvfp4 ? (CH / 64) * RS * 4 : F == (int) Format::Q8 ? RS * (CH / 16) : 0;   // scale bytes per matrix per chunk
+    // Q2_0: scales are embedded in the blocks (first 2 bytes of each 18-byte block), no separate scale plane
+    static constexpr int SB = F == (int) Format::Nvfp4 ? (CH / 64) * RS * 4 
+                              : F == (int) Format::Q8 ? RS * (CH / 16) 
+                              : 0;   // scale bytes per matrix per chunk
     static constexpr int MB = RS * CB + SB;                                  // bytes per matrix per stage
     static constexpr int kStage = NM * MB;
     static constexpr int kSmem = ST * kStage;
@@ -81,7 +88,8 @@ struct Cfg {
 
 // the piece a row's 16-byte piece q lands on in shared memory (bank spread for the reads below)
 template <int F, int P> __device__ __forceinline__ int swz(int r) {
-    if constexpr (F == (int) Format::Q8) return P >= 8 ? (r & 1) << 2 : 0;
+    if constexpr (F == (int) Format::Q2_0) return 0;   // Q2_0 stages linearly (18-byte blocks, no bank spread)
+    else if constexpr (F == (int) Format::Q8) return P >= 8 ? (r & 1) << 2 : 0;
     else if constexpr (F == (int) Format::Bf16) return P >= 16 ? (r & 1) << 3 : 0;
     else if constexpr (P >= 8) return (r & 3) << 1;
     else if constexpr (P == 4) return ((r >> 1) & 1) << 1;
@@ -167,7 +175,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     // an item of the grid is (row tile, K slice, row group), the group fastest: the blocks that run together read the
     // same weights, so a call of several groups reads each weight tile once from memory
     const int ks = a.ks, groups = a.groups, items = a.tiles * ks * groups, G = gridDim.x;
-    const int64_t row_bytes = kQ8 ? a.K : kBf16 ? 2 * a.K : a.K / 2;
+    // Q2_0: 18 bytes per 64 elements, so K/64 * 18 bytes per row
+    constexpr bool kQ2_0 = F == (int) Format::Q2_0;
+    const int64_t row_bytes = kQ8 ? a.K : kBf16 ? 2 * a.K : kQ2_0 ? (a.K / 64) * 18 : a.K / 2;
 
     // a work item is (row tile, K slice); a block takes items blockIdx.x, + G, ... and streams their chunks as one
     // sequence through the stages
@@ -286,7 +296,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 
         // the activations of chunk i + 1 load while chunk i computes (NT <= 2), per-chunk (NT == 4), or per-subchunk (NT == 8)
         constexpr bool kAhead = NT <= 2;
-        constexpr int kHoldB = NT <= 4 ? KB : 1;
+        constexpr int kHoldB = (NT <= 4 && !kQ2_0) ? KB : 1;
         uint4 na[kHoldB][NT], nb[kHoldB][NT];
         auto load_x = [&](int i) {
 #pragma unroll
@@ -327,7 +337,35 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
                 for (int b = 0; b < KB; ++b) {
                     unsigned a0[4], a1[4], a2[4], a3[4];   // step s: rows g, g + 8 at k-slots 2c.., then 2c + 8..
-                    if constexpr (kBf16) {   // values 16c .. 16c + 15 as eight bf16 pairs, two 16-byte pieces
+                    if constexpr (kQ2_0) {   // Q2_0: 64 elements per 18-byte block, dequant in-register
+                        // Each 64-value block is one 18-byte Q2_0 block: 2 bytes fp16 scale + 16 bytes codes.
+                        // Thread (g, c), step s: the four values 16c + 4s .. 16c + 4s + 3 all live in code
+                        // byte (4c + s), value j at bits 2j..2j+1 (LSB-first).  a0/a1 = values +0,+1 (rows
+                        // g, g+8); a2/a3 = values +2,+3.  Each value = (code - 1) * scale, to bf16.
+                        const uint8_t* blk0 = q0 + b * 18;
+                        const uint8_t* blk1 = q1 + b * 18;
+                        const float d0 = __half2float(*reinterpret_cast<const __half*>(blk0));
+                        const float d1 = __half2float(*reinterpret_cast<const __half*>(blk1));
+                        const uint8_t* qs0 = blk0 + 2;
+                        const uint8_t* qs1 = blk1 + 2;
+#pragma unroll
+                        for (int s = 0; s < 4; ++s) {
+                            const uint8_t cb0 = qs0[4 * c + s];
+                            const uint8_t cb1 = qs1[4 * c + s];
+                            const __nv_bfloat162 p0 = __float22bfloat162_rn(make_float2(
+                                (float) ((int) (cb0 & 3) - 1) * d0, (float) ((int) ((cb0 >> 2) & 3) - 1) * d0));
+                            const __nv_bfloat162 p1 = __float22bfloat162_rn(make_float2(
+                                (float) ((int) ((cb0 >> 4) & 3) - 1) * d0, (float) ((int) ((cb0 >> 6) & 3) - 1) * d0));
+                            const __nv_bfloat162 q0p = __float22bfloat162_rn(make_float2(
+                                (float) ((int) (cb1 & 3) - 1) * d1, (float) ((int) ((cb1 >> 2) & 3) - 1) * d1));
+                            const __nv_bfloat162 q1p = __float22bfloat162_rn(make_float2(
+                                (float) ((int) ((cb1 >> 4) & 3) - 1) * d1, (float) ((int) ((cb1 >> 6) & 3) - 1) * d1));
+                            a0[s] = *reinterpret_cast<const unsigned*>(&p0);
+                            a1[s] = *reinterpret_cast<const unsigned*>(&q0p);
+                            a2[s] = *reinterpret_cast<const unsigned*>(&p1);
+                            a3[s] = *reinterpret_cast<const unsigned*>(&q1p);
+                        }
+                    } else if constexpr (kBf16) {   // values 16c .. 16c + 15 as eight bf16 pairs, two 16-byte pieces
                         const int pc = 8 * b + 2 * c;
                         const uint4 p0 = *(const uint4*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4));
                         const uint4 p1 = *(const uint4*) (q0 + (((pc + 1) ^ swz<F, C::P>(r0l)) << 4));
@@ -389,7 +427,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             a3[s] = h1[2 * s + 1];
                         }
                     }
-                    if constexpr (NT > 4) {
+                    if constexpr (NT > 4 || kQ2_0) {
 #pragma unroll
                         for (int t = 0; t < NT; ++t) {
                             const uint16_t* xp = xcol[t] + k0 + i * CH + b * 64;
@@ -397,7 +435,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             xb[0][t] = live[t] ? ld_nc16(xp + 8) : make_uint4(0, 0, 0, 0);
                         }
                     }
-                    const int bi = NT <= 4 ? b : 0;
+                    const int bi = (NT <= 4 && !kQ2_0) ? b : 0;
 #pragma unroll
                     for (int t = 0; t < NT; ++t) {
                         const unsigned xw[8] = {xa[bi][t].x, xa[bi][t].y, xa[bi][t].z, xa[bi][t].w,

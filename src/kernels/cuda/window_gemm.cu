@@ -273,6 +273,7 @@ const Kernel& kernel_for(const Call& c, int nt) {
     if (c.fmt == Format::F8) return detail::f8(f8_warps(c), nt);
     if (c.fmt == Format::Bf16) return detail::bf16(nt);
     if (c.fmt == Format::Q8) return detail::q8(nt);
+    if (c.fmt == Format::Q2_0) return detail::q2_0(nt);
     return swiglu ? detail::nvfp4_swiglu() : detail::nvfp4();
 }
 

@@ -19,13 +19,15 @@ inline std::string linear_type_error(const std::string& base, uint32_t type, int
     if (type == kTypeNvfp4)
         return "qwen35: " + base + ".weight is NVFP4 in ggml blocks, from a pack older than NVFP4_PLANES: re-convert the "
                "pack (tools/convert/convert.py --checkpoint, docs/model-file.md)";
-    if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeF8)
-        return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0, NVFP4_PLANES and F8_E4M3";
+    if (type != kTypeQ8_0 && type != kTypeNvfp4Planes && type != kTypeF8 && type != 42)
+        return "qwen35: " + base + ".weight is " + ggml_type_name(type) + "; the dense kernels read Q8_0, NVFP4_PLANES, F8_E4M3 and Q2_0";
     if (type == kTypeNvfp4Planes && !kernels::nvfp4p::fits(rows, cols))
         return "qwen35: " + base + ".weight: NVFP4_PLANES of " + std::to_string(rows) + " x " + std::to_string(cols) +
                " (planes need rows in 128s and 64-value groups)";
     if (type == kTypeF8 && cols % 256 != 0)
         return "qwen35: " + base + ".weight: F8_E4M3 rows of " + std::to_string(cols) + " values (the kernels read multiples of 256)";
+    if (type == 42 && cols % 64 != 0)
+        return "qwen35: " + base + ".weight: Q2_0 rows of " + std::to_string(cols) + " values (the kernels read multiples of 64)";
     return {};
 }
 
@@ -76,6 +78,19 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
 inline dense::Geometry geometry(const GgufFile& g, std::string& err) {
     dense::Geometry o;
     o.n_layers = (int) key_u(g, "block_count");
+    // The merge pipeline counts its nextn (MTP) layers as the last blocks.  When the pack's tail blocks carry
+    // nextn.eh_proj.weight, they are the MTP module -- not main-stack layers -- so drop them from the stack;
+    // the drafter path reads MTP weights under its own names when drafting is on.
+    const int64_t nextn = key_u(g, "nextn_predict_layers");
+    if (nextn > 0 && o.n_layers >= (int) nextn) {
+        bool tail = true;
+        for (int64_t b = o.n_layers - nextn; b < o.n_layers; ++b)
+            if (g.find("blk." + std::to_string(b) + ".nextn.eh_proj.weight") == nullptr) {
+                tail = false;
+                break;
+            }
+        if (tail) o.n_layers -= (int) nextn;
+    }
     o.n_embd = (int) key_u(g, "embedding_length");
     if (is_moe(g)) {   // the FFN dense kernels run is the shared expert; the routed experts are the layer's own
         o.moe_experts = (int) key_u(g, "expert_count");
