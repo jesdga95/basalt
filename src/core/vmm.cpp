@@ -245,6 +245,40 @@ unsigned long long map(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
     return (unsigned long long) h;
 }
 
+unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
+    const Fns& v = fns();
+    CUmemAllocationProp prop{};
+    size_t g = 0;
+    if (!v.ok || !host_prop(prop, g)) return 0;
+    const int dev = current_device();
+    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
+    CUmemGenericAllocationHandle h = 0;
+    if (const CUresult r = v.create(&h, (size_t) bytes, &prop, 0); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "host VMM cuMemCreate failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
+        return 0;
+    }
+    if (const CUresult r = v.map(p, (size_t) bytes, 0, h, 0); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "host VMM cuMemMap failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
+        v.release(h);
+        return 0;
+    }
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, false);
+    if (const CUresult r = v.set_access(p, (size_t) bytes, access.data(), access.size()); r != CUDA_SUCCESS) {
+        if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+        basalt::log::warn("basalt memory", "host VMM cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
+                          (unsigned long long) bytes);
+        v.unmap(p, (size_t) bytes);
+        v.release(h);
+        return 0;
+    }
+    return (unsigned long long) h;
+}
+
 bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     const Fns& v = fns();
     if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;
