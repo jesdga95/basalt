@@ -135,12 +135,13 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // once, each warp computing its own row's tiles as a block of one row would
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
-    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
-    for (int j = 0; j < RG && r0 + j < rows; ++j) {
-        const Split sp = split_of(a.pos[r0 + j], W);
-        if (ch >= sp.chunks) continue;
+    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, jhi[RG];
+    for (int j = 0; j < RG; ++j) {
+        jhi[j] = -1;
+        const Split sp = split_of(a.pos[r0 + j < rows ? r0 + j : r0], W);
+        if (r0 + j >= rows || ch >= sp.chunks) continue;
         const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
-        kmin = min(kmin, lo), kmax = max(kmax, hi);
+        kmin = min(kmin, lo), kmax = max(kmax, hi), jhi[j] = hi;
         if (j == rg) wlo = lo, whi = hi;
     }
     if (kmax < 0) return;
@@ -177,7 +178,10 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
 
     constexpr bool kDirect = KF == (int) KvType::F16;
-    const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
+    // the key table the tiles are staged from: a one-row block's row's; a tree window's block of RG rows stages the tiles
+    // before the window's first key w0 alike for every row (no table), then each row's tiles from w0 on from its own
+    const int32_t* tt = a.tree && RG == 1 ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;
+    const int tl = a.tree && RG > 1 ? min(t1, a.tree[(size_t) r0 * kTreeSlots] / kKeys - 1) : t1;   // the shared tiles' last
     const auto cell_of = [&](int key) { return tree_cell(tt, key) % cache.cap; };
     const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
@@ -369,7 +373,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
     };
 
-    if constexpr (kDirect) {
+    if (t0 > tl) {
+    } else if constexpr (kDirect) {
         stage_tiles(t0, 0);
     } else if constexpr (R::kFrag) {
         stage_raw(t0, 0);
@@ -379,21 +384,21 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         cp_wait_all();
         __syncthreads();
         convert(0, 0);
-        if (t0 < t1) stage_raw(t0 + 1, 1);
+        if (t0 < tl) stage_raw(t0 + 1, 1);
     }
     cp_commit();
-    for (int tile = t0; tile <= t1; ++tile) {
+    for (int tile = t0; tile <= tl; ++tile) {
         const int buf = (int) ((tile - t0) & 1);
         cp_wait_all();
         __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
                            // done with the last tile
         if constexpr (kDirect) {
-            if (tile < t1) stage_tiles(tile + 1, buf ^ 1);
+            if (tile < tl) stage_tiles(tile + 1, buf ^ 1);
         } else if constexpr (R::kFrag) {
-            if (tile < t1) stage_raw(tile + 1, buf ^ 1);
-        } else if (tile < t1) {
+            if (tile < tl) stage_raw(tile + 1, buf ^ 1);
+        } else if (tile < tl) {
             convert(buf ^ 1, buf ^ 1);
-            if (tile + 1 < t1) stage_raw(tile + 2, buf);
+            if (tile + 1 < tl) stage_raw(tile + 2, buf);
         }
         cp_commit();
         if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
@@ -407,6 +412,26 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             qk(Kt, s);
             soft_pv(tile, s, Kt + kKeys * C::kLd);
         }
+    }
+    if constexpr (RG > 1) {   // a tree window's tiles from w0 on: row j's from its own table and up to its own last key
+        const int keep = kmax;
+        for (int tile = max(t0, tl + 1); tile <= t1; ++tile)
+            for (int j = 0; j < RG; ++j) {
+                if (jhi[j] < tile * kKeys) continue;
+                tt = a.tree + (size_t) (r0 + j) * kTreeSlots, kmax = jhi[j];
+                __syncthreads();   // every warp is done with the tiles
+                if constexpr (kDirect) stage_tiles(tile, 0); else stage_raw(tile, 0);
+                cp_commit();
+                cp_wait_all();
+                __syncthreads();
+                if constexpr (!kDirect) convert(0, 0), __syncthreads();
+                if (j != rg || !wact || tile < wt0 || tile > wt1) continue;
+                float s[kKeys / 8][4] = {};
+                const __half* Kt = reinterpret_cast<const __half*>(sm);
+                qk(Kt, s);
+                soft_pv(tile, s, Kt + kKeys * C::kLd);
+            }
+        kmax = keep;
     }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
@@ -454,10 +479,10 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     // a window's rows share their tiles: kDecRows rows of one segment a block, so every segment starts on a multiple of
-    // kDecRows (a batch's windows of whole groups; a tree's rows each read their own keys)
+    // kDecRows (a batch's windows of whole groups; a tree's rows share theirs up to the window)
     bool one_segment = true;
     for (int k = 0; k < d.kv.at.n; ++k) one_segment &= d.kv.at.row0[k] % kDecRows == 0;
-    const int rg = rows > 1 && !d.tree && one_segment ? kDecRows : 1;
+    const int rg = rows > 1 && one_segment ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);

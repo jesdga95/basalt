@@ -232,6 +232,32 @@ void decode(int rows, int window, int pos0) {
         std::snprintf(what, sizeof what, "decode NVFP4 a batch of %d + %d rows == alone: window %d pos %d", sp, rows - sp, window, pos0);
         check(down(a16, on) == h1, what);
     }
+    // a tree window (two branches from its first row, its keys from the window on in their ancestors' cells): each row's
+    // bits alone with its own key table
+    if (rows >= 4 && window == 0) {
+        const int half = rows / 2;
+        std::vector<int32_t> tab((size_t) rows * mg::kTreeSlots), tp(rows);
+        for (int r = 0; r < rows; ++r) {
+            const int depth = r < half ? r : r - half + 1;
+            tp[(size_t) r] = pos0 + depth, tab[(size_t) r * mg::kTreeSlots] = pos0;
+            for (int j = 0; j < mg::kTreeSlots - 1; ++j)
+                tab[(size_t) r * mg::kTreeSlots + 1 + j] = pos0 + (j > depth ? r : r < half || j == 0 ? j : half - 1 + j);
+        }
+        int32_t *dt = up(tab), *dtp = up(tp);
+        mg::Attn t = a;
+        t.pos = dtp, t.tree = dt, t.act = a16;
+        mg::attn_decode(t, rows, nullptr);
+        for (int r = 0; r < rows; ++r) {
+            mg::Attn o = t;
+            o.q = dq + (size_t) r * H * HD, o.pos = dtp + r, o.gate = dg + (size_t) r * H * HD, o.tree = dt + (size_t) r * mg::kTreeSlots;
+            o.act = one + (size_t) r * H * HD;
+            mg::attn_decode(o, 1, nullptr);
+        }
+        ck(cudaDeviceSynchronize());
+        std::snprintf(what, sizeof what, "decode NVFP4 a tree window's rows == alone: rows %d pos %d", rows, pos0);
+        check(down(a16, on) == down(one, on), what);
+        cudaFree(dt), cudaFree(dtp);
+    }
     for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
                     (void*) a16, (void*) one})
         cudaFree(t);
