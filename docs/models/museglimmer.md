@@ -63,9 +63,10 @@ a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with 
 tensor scale, sliding-window layers BF16): only the 13 global layers' cells are quantized, and the 39 rings stay fp16. A
 group's scale is its largest magnitude divided by 6 rounded to E4M3, and each channel takes the nearest E2M1 code
 (0, 0.5, 1, 1.5, 2, 3, 4 or 6, ties to the even code) against that scale; a decoded value is exact in fp16. `fp8` and `int8`
-quantize the rings too. Every reader decodes the cells to fp16 tiles for the same attention: a decode window, a prompt chunk
-(the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored as
-quantized) and a tree window's kept path.
+quantize the rings too. Every reader decodes the cells to the same fp16 values for the same attention: a decode window, a
+prompt chunk (the same tensor-core kernel), the slots' batch windows, a split's cards, a parked conversation's cells (stored
+as quantized) and a tree window's kept path. A decode block's rows of one window (a conversation's, or a tree's up to its
+first drafted position) share fp16 tiles; a row alone reads its values from the cells.
 
 ## Slots
 
@@ -163,6 +164,15 @@ all slots together), tok/s of all of them; every slot's tokens are the ones it d
 
 The drafter pays most where its drafts are taken: structured output accepts nearly every draft, conversation about one in
 five, prose about one in eight. From 8 requests on the drafter adds little: the two stay within 8% of each other.
+
+Long context with `--kv nvfp4` (RTX 5090 Laptop at 175 W, `--max-running 2 --max-context 1048576 --vram-reserve-mib 256`,
+one ABBA quad): a restored conversation of 256K decodes at 84.6 to 84.9 tok/s with the drafter (`--spec 16`), a 4K one at
+44.7 to 44.8 tok/s with `--spec 0`. One global layer's decode attention over the cells as the engine lays them out (at a
+150 W limit), µs per call:
+
+| Rows | 1 at 256K | 1 at 1M | 1 each of 2 conversations at 1M | a 16-row tree window at 256K | windows of 11 and 16 rows at 256K |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| µs | 425.4 | 1,689.3 | 1,839.8 | 1,670.3 | 2,923.4 |
 
 ## Not supported
 
