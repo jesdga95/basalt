@@ -238,6 +238,44 @@ class Parse(unittest.TestCase):
         for chunk in (None, 1, 3, 7):
             self.assertEqual(merged(parse(" to=user" + MESSAGE + glued, chunk, WEATHER)), [("content", glued)], chunk)
 
+    def test_bare_header_length_limit_matches_full_and_streaming(self):
+        from serve.models.museglimmer import _BARE_HEADER_MAX
+
+        prefix = "to=user constrain="
+        exact_n = _BARE_HEADER_MAX - len(prefix) - len(MESSAGE)
+        # Exact limit (with and without leading space): recognized identically whole and chunked.
+        for lead in ("", " "):
+            reply = " to=self" + MESSAGE + "plan." + lead + prefix + "a" * exact_n + MESSAGE + "answer" + EOT
+            for chunk in (None, 1, 3, 7):
+                self.assertEqual(
+                    merged(parse(reply, chunk, WEATHER)),
+                    [("reasoning", "plan."), ("content", "answer")],
+                    (lead, chunk),
+                )
+        # One character past limit (with and without leading space): stays reasoning identically whole and chunked.
+        for lead in ("", " "):
+            over = lead + prefix + "a" * (exact_n + 1) + MESSAGE + "answer"
+            reply = " to=self" + MESSAGE + "plan." + over + EOT
+            for chunk in (None, 1, 3, 7):
+                self.assertEqual(
+                    merged(parse(reply, chunk, WEATHER)),
+                    [("reasoning", "plan." + over)],
+                    (lead, chunk),
+                )
+        # Review counterexample: 500-char constrain value exceeds the 512-char core cap in both modes.
+        review_reply = " to=self" + MESSAGE + "plan. to=user constrain=" + "a" * 500 + MESSAGE + "answer" + EOT
+        self.assertEqual(merged(parse(review_reply, 1, WEATHER)), merged(parse(review_reply, None, WEATHER)))
+        # An overlong false bare header does not mask a valid short bare header after it.
+        after = " to=a-" + "b" * 500 + "-to=user" + MESSAGE + "ok"
+        reply_after = " to=self" + MESSAGE + "plan." + after + EOT
+        for chunk in (None, 1, 3, 7):
+            self.assertEqual(merged(parse(reply_after, chunk, WEATHER)), merged(parse(reply_after, None, WEATHER)), chunk)
+        # The streaming holdback buffer stays strictly bounded at _BARE_HEADER_MAX.
+        p = GlimmerParser(True, WEATHER)
+        for ch in " to=self" + MESSAGE + "plan. to=user constrain=" + "a" * 2000:
+            p.feed(ch)
+            self.assertLessEqual(len(p.buf), _BARE_HEADER_MAX)
+
 
 class ForcedCall(unittest.TestCase):
     """A forced call (tool_choice required) after the model opened a commentary message: the message ends first, so

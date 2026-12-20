@@ -48,6 +48,7 @@ _HEADER_STOPS = (MESSAGE, EOM, EOT, START)
 _RECIPIENT = r"[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+)*"
 _IDENT = r"[A-Za-z0-9_\-]+"
 _CONSTRAIN = " constrain="
+_BARE_HEADER_MAX = 512
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
 _BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{re.escape(MESSAGE)}")
 _BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
@@ -59,9 +60,22 @@ def _is_word(ch: str) -> bool:
     return ch.isascii() and (ch.isalnum() or ch == "_")
 
 
+def _find_bare_header(buf: str, after: int) -> int:
+    """Start index of the earliest bare header at/after `after` whose `to=...<|message|>` core is at most
+    `_BARE_HEADER_MAX` characters (matching `_bare_tail`'s incremental lookback contract), or -1."""
+    pos = after
+    while h := _BARE_HEADER.search(buf, pos):
+        core_len = h.end() - h.start() - (1 if buf[h.start()].isspace() else 0)
+        if core_len <= _BARE_HEADER_MAX:
+            return h.start()
+        pos = h.start() + 1
+    return -1
+
+
 def _bare_tail(buf: str, prev_word: bool = False) -> int:
-    """How many characters at the end of `buf` may still grow into a bare header (held back while they stream)."""
-    for m in _BARE_START.finditer(buf, max(0, len(buf) - 512)):
+    """How many characters at the end of `buf` may still grow into a bare header of at most `_BARE_HEADER_MAX`
+    core characters (held back while they stream; bounded so `self.buf` never grows past `_BARE_HEADER_MAX`)."""
+    for m in _BARE_START.finditer(buf, max(0, len(buf) - _BARE_HEADER_MAX)):
         rest = buf[m.start():]
         if m.start() == 0 and prev_word and not rest[0].isspace():
             continue
@@ -70,13 +84,23 @@ def _bare_tail(buf: str, prev_word: bool = False) -> int:
         r = _BARE_RECIP.match(rest)
         if not r:
             continue
+        core = len(rest) - (1 if rest[0].isspace() else 0)
         tail = rest[r.end():]
-        if tail == "." or _CONSTRAIN.startswith(tail) or MESSAGE.startswith(tail):
-            return len(rest)
-        if tail.startswith(_CONSTRAIN):
+        if tail == ".":
+            need = 1 + len(MESSAGE)
+        elif MESSAGE.startswith(tail):
+            need = len(MESSAGE) - len(tail)
+        elif _CONSTRAIN.startswith(tail):
+            need = len(_CONSTRAIN) - len(tail) + 1 + len(MESSAGE)
+        elif tail.startswith(_CONSTRAIN):
             c = _BARE_IDENT.match(tail, len(_CONSTRAIN))
-            if c and MESSAGE.startswith(tail[c.end():]):
-                return len(rest)
+            if not c or not MESSAGE.startswith(tail[c.end():]):
+                continue
+            need = len(MESSAGE) - len(tail[c.end():])
+        else:
+            continue
+        if core + need <= _BARE_HEADER_MAX:
+            return len(rest)
     return 0
 
 
@@ -151,8 +175,8 @@ class GlimmerParser:
             after = self.buf.find(CALLS_END)
         else:
             after = 1 if (self._prev_word and self.buf and not self.buf[0].isspace()) else 0
-        if after >= 0 and (h := _BARE_HEADER.search(self.buf, after)):
-            ends.append((h.start(), -1))       # a bare header: the message ends here, the header stays for _header
+        if after >= 0 and (h := _find_bare_header(self.buf, after)) >= 0:
+            ends.append((h, -1))       # a bare header: the message ends here, the header stays for _header
         if not ends:
             return -1, 0
         i, n = min(ends)
