@@ -83,3 +83,17 @@ The reference file and corpus are the `mistral5-nano-preview/` folder of
 it can speed up prompt reads when two full layers of staging cannot fit. The tiled path keeps Q8_1
 activations for projections and routed products and evaluates every selected expert. The chunks use a
 different DeltaProduct scan order and batched reductions. Even with frozen placement, greedy output can change.
+
+The comparison used 417 conversations and 491,059 assistant positions with frozen expert placement
+and the same FP8 cache on both paths. Errors are one standard error from 2,000 conversation bootstrap samples.
+
+| Path | Mean KLD | Top-1 agreement | PPL ratio |
+|---|---:|---:|---:|
+| Decode windows | 0.0059048 ± 0.0001590 | 97.3284% ± 0.0607 pp | 1.005120 ± 0.000187 |
+| Tiled prefill | 0.0059045 ± 0.0001587 | 97.3221% ± 0.0605 pp | 1.005112 ± 0.000188 |
+
+The paired change with tiling enabled was -0.0000003 ± 0.0000065 in mean KLD and
+-0.0063 ± 0.0045 percentage points in top-1 agreement.
+The two paths picked different first tokens at 649 positions. The tiled version matched the
+reference 31 fewer times. The KLD change is smaller than its paired standard error.
+The top-1 decrease exceeds one paired standard error, so this option stays off by default.
