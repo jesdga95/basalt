@@ -416,12 +416,12 @@ __device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict
 // A warp per (head, value row): the row of the state in registers (4 values a lane), the rows of the call in order, the
 // next row's inputs loaded while this one runs.
 constexpr int kScanWarps = 8;
-template <int N>
+template <int N, int Warps = kScanWarps>
 __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                                           const float* state, float* state_out, int rows, int heads,
                                           float* __restrict__ out) {
     const int lane = threadIdx.x & 31;
-    const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
+    const int gw = blockIdx.x * Warps + (threadIdx.x >> 5);   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
     const int h = gw / kGdpV, v = gw % kGdpV;
     const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
@@ -458,13 +458,13 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
     for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
 }
 
-template <int N>
-__global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
+template <int N, int Warps = kScanWarps>
+__global__ void __launch_bounds__(Warps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
                                                                    int64_t ld_ab, const float* __restrict__ state,
                                                                    float* __restrict__ state_out, int rows, int heads,
                                                                    float* __restrict__ out) {
     bk::pdl_wait();
-    scan_rows<N>(conv, ab, ld_ab, state, state_out, rows, heads, out);
+    scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
 
 // The kept prefix is the same for every layer. Replay the layers together without writing the window's outputs.
@@ -909,10 +909,18 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
         bk::launch_pdl(gdp_scan_kernel<2>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
                        s.heads, out);
         break;
-    case 3:
-        bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
-                       s.heads, out);
+    case 3: {
+        // A multi-row scan keeps two sets of inputs live. Four warps per
+        // block give the scheduler smaller units for that longer recurrence.
+        constexpr int W = 4;
+        if (rows > 1)
+            bk::launch_pdl(gdp_scan_kernel<3, W>, dim3((warps + W - 1) / W), dim3(W * 32), 0, st, conv, ab, ld_ab,
+                           state, state_out, rows, s.heads, out);
+        else
+            bk::launch_pdl(gdp_scan_kernel<3>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
+                           s.heads, out);
         break;
+    }
     case 4:
         bk::launch_pdl(gdp_scan_kernel<4>, grid, dim3(kScanWarps * 32), 0, st, conv, ab, ld_ab, state, state_out, rows,
                        s.heads, out);
