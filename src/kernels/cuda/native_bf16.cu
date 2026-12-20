@@ -389,6 +389,79 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     }
 }
 
+// For the short token tiles with an integral number of weight pairs per thread, stage every weight before the
+// dependency wait. Each thread walks its pairs in the ordinary MMVF order. A lane per output then reads the warp
+// partials without bank conflicts and replays the padded second xor reduction (distances 16, 8, 4, 2, 1).
+template <int K, int BS, int R, int NT, bool Wide = false>
+__global__ void __launch_bounds__(BS, 2) bf16_f32_mmvf_tile_kernel(const float* x, int64_t ldx,
+                                                                    const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                                    int64_t ldy, int n_tok) {
+    constexpr int pairs = K / (2 * BS), warps = BS / 32, items = R * NT;
+    static_assert(K % (2 * BS) == 0 && BS % 32 == 0 && warps <= 8 && items <= 32);
+    const int t = threadIdx.x, r0 = blockIdx.x * R, lane = t & 31;
+    if constexpr (Wide) {
+        const int k0 = blockIdx.y * NT;
+        x += (size_t) k0 * ldx;
+        y += (size_t) k0 * ldy;
+        n_tok -= k0;
+    }
+    uint32_t wd[R][pairs];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int i = 0; i < pairs; ++i)
+            wd[r][i] = reinterpret_cast<const uint32_t*>(w + (size_t) (r0 + r) * K)[t + i * BS];
+    pdl_wait();
+    float acc[items] = {};
+#pragma unroll
+    for (int i = 0; i < pairs; ++i) {
+        float2 v[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            v[k] = k < n_tok ? reinterpret_cast<const float2*>(x + (size_t) k * ldx)[t + i * BS] : make_float2(0.f, 0.f);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float a = f32_from_bf16((uint16_t) wd[r][i]), b = f32_from_bf16((uint16_t) (wd[r][i] >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                acc[r * NT + k] = __fmaf_rn(a, v[k].x, acc[r * NT + k]);
+                acc[r * NT + k] = __fmaf_rn(b, v[k].y, acc[r * NT + k]);
+            }
+        }
+    }
+    __shared__ float part[items][9];
+    const float sum = mmvf_warp_scatter<items>(acc);
+    if (lane < items) part[lane][t >> 5] = sum;
+    __syncthreads();
+    if (t < items && t % NT < n_tok) {
+        float q[8] = {};
+#pragma unroll
+        for (int i = 0; i < warps; ++i) q[i] = __fadd_rn(__fadd_rn(part[t][i], 0.f), 0.f);
+        y[(size_t) (t % NT) * ldy + r0 + t / NT] =
+            ((q[0] + q[4]) + (q[2] + q[6])) + ((q[1] + q[5]) + (q[3] + q[7]));
+    }
+}
+
+template <int K, int BS, int R>
+void launch_mmvf_tile(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_out,
+                      int n_tok, cudaStream_t stream) {
+    const dim3 grid(n_out / R);
+    if (n_tok > 4) {
+        // Independent y-tiles retain the single-column accumulation and XOR tree.
+        constexpr int tile = 8;
+        launch_pdl(bf16_f32_mmvf_tile_kernel<K, BS, R, tile, true>,
+                   dim3(n_out / R, (n_tok + tile - 1) / tile), dim3(BS), 0, stream,
+                   x, ldx, w, y, ldy, n_tok);
+    } else if (n_tok == 1)
+        launch_pdl(bf16_f32_mmvf_tile_kernel<K, BS, R, 1>, grid, dim3(BS), 0, stream, x, ldx, w, y, ldy, n_tok);
+    else if (n_tok == 2)
+        launch_pdl(bf16_f32_mmvf_tile_kernel<K, BS, R, 2>, grid, dim3(BS), 0, stream, x, ldx, w, y, ldy, n_tok);
+    else
+        launch_pdl(bf16_f32_mmvf_tile_kernel<K, BS, R, 4>, grid, dim3(BS), 0, stream, x, ldx, w, y, ldy, n_tok);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(e));
+}
+
 int sm_count() {
     static int sms[64] = {};
     int dev = 0;
@@ -406,6 +479,17 @@ int sm_count() {
 
 void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    const bool wide = n_tok >= 5 && n_tok <= 32 &&
+                      ((n_in == 3072 && (n_out == 96 || n_out == 144)) || (n_in == 768 && n_out == 3072));
+    if ((n_in == 3072 || n_in == 768) && n_tok >= 1 && (n_tok <= 4 || wide) &&
+        n_out > 0 && n_out <= std::numeric_limits<int>::max() &&
+        (n_out & 3) == 0 && ldy >= n_out && !(ldx & 1) && x && w && y && !(reinterpret_cast<uintptr_t>(x) & 7u) &&
+        !(reinterpret_cast<uintptr_t>(w) & 3u) && !(reinterpret_cast<uintptr_t>(y) & 3u)) {
+        const auto st = (cudaStream_t) stream;
+        if (n_in == 768) return launch_mmvf_tile<768, 192, 4>(x, ldx, w, y, ldy, (int) n_out, n_tok, st);
+        if (!wide && n_out <= 256) return launch_mmvf_tile<3072, 256, 1>(x, ldx, w, y, ldy, (int) n_out, n_tok, st);
+        return launch_mmvf_tile<3072, 256, 2>(x, ldx, w, y, ldy, (int) n_out, n_tok, st);
+    }
     if (n_tok == 1 && ldy >= n_out) { bf16_gemv_fp32_mmvf(x, w, y, n_in, n_out, stream); return; }
     if (n_tok < 1 || n_in <= 0 || (n_in & 1) != 0 || n_out <= 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)

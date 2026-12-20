@@ -164,6 +164,91 @@ double cold_us(F&& call, cudaStream_t s, int reps = 15) {
     return t[t.size() / 2];
 }
 
+// Reuse the frozen single-column results, placing the same columns at different offsets of a full window.
+void verify32_case(const Matrix& m, uint8_t* weights, const float* tokens, const std::vector<uint8_t>& q, size_t stride,
+                   const std::vector<std::vector<float>>& single, cudaStream_t stream) {
+    using namespace basalt::kernels;
+    constexpr int width = 32;
+    std::vector<uint8_t> input(width * stride);
+    std::vector<float> expected((size_t) width * m.rows);
+    for (int i = 0; i < width; ++i) {
+        const size_t col = (5 * i + 1) % single.size();
+        std::memcpy(input.data() + i * stride, q.data() + col * stride, stride);
+        std::memcpy(expected.data() + i * m.rows, single[col].data(), m.rows * sizeof(float));
+    }
+    auto* x = dev(input);
+    float* y = nullptr;
+    void* tmp = nullptr;
+    const bool pairable = m.rows == 3072 && (m.cols == 4096 || m.cols == 12288);
+    const size_t bytes = pairable ? m.bytes.size() + sizeof(unsigned) : input.size();
+    ck(cudaMalloc(&tmp, bytes), "packing scratch");
+    ck(cudaMalloc(&y, expected.size() * sizeof(float)), "packed result");
+    const std::string shape = "MXFP8 [" + std::to_string(m.rows) + " x " + std::to_string(m.cols) + "]";
+    auto equal = [&](int n) {
+        ck(cudaStreamSynchronize(stream), "packed projection");
+        const auto got = host(y, (size_t) n * m.rows);
+        return !std::memcmp(got.data(), expected.data(), got.size() * sizeof(float));
+    };
+    auto full = [&](bool paired) {
+        ck(cudaMemsetAsync(y, 0xff, expected.size() * sizeof(float), stream), "clear packed result");
+        return native_mxfp8_full32(weights, x, y, m.cols, m.rows, paired, tmp, input.size(), stream) && equal(width);
+    };
+    check(!native_mxfp8_full32(weights, x, y, m.cols, m.rows, false, tmp, input.size() - 1, stream),
+          shape + " declines short input scratch");
+    if (m.cols != 12288) check(full(false), shape + " packed input matches all single columns");
+    if (pairable) {
+        // The same resident matrix also serves prompt chunks with MXFP8 activations.
+        namespace mx = basalt::prefill::mxfp8;
+        const int rows = (int) single.size();
+        int32_t* plan = dev(std::vector<int32_t>{0, rows, 0, 0});
+        mx::plan_blocks(plan, 1, plan + 2, stream);
+        auto prompt = [&](bool paired) {
+            mx::quantize_tokens(tokens, rows, m.cols, m.cols, tmp, stream);
+            mx::Product p;
+            p.base = weights;
+            p.w_rows = p.ld_dst = m.rows;
+            p.w_cols = m.cols;
+            p.n = 1;
+            p.act = tmp;
+            p.act_rows = rows;
+            p.bounds = plan;
+            p.blk_off = plan + 2;
+            p.blocks = mx::max_blocks(rows, 1);
+            p.pairs = paired;
+            p.dst = y;
+            ck(cudaMemsetAsync(y, 0xff, rows * m.rows * sizeof(float), stream), "clear prompt result");
+            mx::run(p, stream);
+            ck(cudaStreamSynchronize(stream), "prompt projection");
+            return host(y, (size_t) rows * m.rows);
+        };
+        const auto plain = prompt(false);
+        bool packed = false;
+        // A nonfinite code would make skipping zero products unsafe. No source bytes may move.
+        ck(cudaMemset(weights + 4, 0x7f, 1), "nonfinite weight");
+        const bool rejected = native_mxfp8_pairs(weights, m.cols, tmp, bytes, packed) && !packed;
+        ck(cudaMemcpy(weights + 4, m.bytes.data() + 4, 1, cudaMemcpyHostToDevice), "restore code");
+        check(rejected && host(weights, m.bytes.size()) == m.bytes, shape + " declines nonfinite codes");
+        const bool ok = native_mxfp8_pairs(weights, m.cols, tmp, bytes, packed) && packed;
+        check(ok, shape + " paired weight layout");
+        if (ok) {
+            const auto paired = prompt(true);
+            check(!std::memcmp(plain.data(), paired.data(), plain.size() * sizeof(float)), shape + " paired prompt");
+            bool same = true;
+            for (int n : {1, 3, 4, 5, 9, 16, 17, 32}) {
+                ck(cudaMemsetAsync(y, 0xff, expected.size() * sizeof(float), stream), "clear paired result");
+                native_mxfp8_paired_mmvq(weights, x, y, m.cols, n, stream);
+                same &= equal(n);
+            }
+            check(same && full(true), shape + " paired projections match all single columns");
+        }
+        cudaFree(plan);
+    }
+    check(host(x, input.size()) == input, shape + " preserves Q8_1 inputs");
+    cudaFree(x);
+    cudaFree(y);
+    cudaFree(tmp);
+}
+
 void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0) {
     const int n_in = m.cols, n_out = m.rows;
     if (bench) max_cols = std::max(max_cols, 8);
@@ -279,6 +364,7 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
                         us, (double) m.bytes.size() / (us * 1e3));
         }
     }
+    if (frozen && m.type == 46) verify32_case(m, d_w, d_x, q, qrow, single, s);
     cudaFree(d_w);
     cudaFree(d_x);
     cudaFree(d_q);

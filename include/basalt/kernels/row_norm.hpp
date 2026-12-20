@@ -14,6 +14,13 @@ void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float ep
 void add_rms_norm(const float* x, const float* y, const float* z, const float* w, int n_tokens, int n, float eps,
                   float* sum, float* out, void* stream);
 
+/// A single input row, two independent weight rows and outputs.
+void rms_norm_pair(const float* x, const float* wa, const float* wb, int n, float eps, float* a, float* b, void* stream);
+
+/// Normalise a single row of (a + b) [+ c] in that order. When c is null, store a + b in residual as well.
+void rms_norm_sum(const float* a, const float* b, const float* c, const float* w, int n, float eps, float* residual,
+                  float* out, void* stream);
+
 /// hc_pre followed by rms_norm_rows in one launch: cur = hc_pre(x, pre) is stored, out = rms_norm(cur) * w.
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream);

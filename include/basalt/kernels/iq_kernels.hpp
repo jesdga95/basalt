@@ -67,6 +67,7 @@ struct NativeExpertLayout {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
     bool gelu = false;
+    bool down_sectors = false;           ///< resident MXFP4 down projection, 64 rows per tile
     /// > 0: no gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(c tanh(u / c))^2 with
     /// c = relu2_cap (not with the other activations).
     float relu2_cap = 0.0f;

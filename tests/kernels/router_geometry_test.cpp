@@ -9,6 +9,7 @@
 // ties and NaNs, where only the rule decides.
 #include "basalt/core/pinned.hpp"
 #include "basalt/kernels/router.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 
 #include <cuda_runtime.h>
 
@@ -135,6 +136,33 @@ bool test_select() {
     }
     std::printf("select vs FP64 max abs %.3g relative %.3g ids %016llx weights %016llx\n", abs_err, rel,
                 (unsigned long long) hash(ids), (unsigned long long) hash(w));
+    // Compare the fused selection and latent projection against the same tokens' independent calls.
+    constexpr int D = 3072, L = 768;
+    std::vector<float> x(32 * D);
+    std::vector<uint16_t> lat(L * D);
+    for (float& v : x) v = sample();
+    for (auto& code : lat) {
+        const float v = sample() / 32.f;
+        uint32_t bits;
+        std::memcpy(&bits, &v, sizeof(bits));
+        code = (uint16_t) (bits >> 16);
+    }
+    Dev<float> input(x), fused(32 * L), ref(32 * L);
+    Dev<uint16_t> gate(lat);
+    bf16_gemv_fp32_mmvf_multi(input.p, D, gate.p, ref.p, L, D, L, 32, st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+    const auto expected = ref.down(32 * L);
+    for (int n : {1, 2, 3, 4, 6, 8, 12, 16, 32}) {
+        cudaMemsetAsync(di.p, 0xff, n * K * sizeof(int32_t), st);
+        cudaMemsetAsync(dw.p, 0xff, n * K * sizeof(float), st);
+        cudaMemsetAsync(fused.p, 0xff, n * L * sizeof(float), st);
+        router_select_latent(dx.p, db.p, n, a.weight_scale, di.p, dw.p, input.p, gate.p, fused.p, st);
+        if (cudaStreamSynchronize(st) != cudaSuccess) return false;
+        ok &= std::memcmp(di.down(n * K).data(), ids.data(), n * K * sizeof(int32_t)) == 0;
+        ok &= std::memcmp(dw.down(n * K).data(), w.data(), n * K * sizeof(float)) == 0;
+        ok &= std::memcmp(fused.down(n * L).data(), expected.data(), n * L * sizeof(float)) == 0;
+    }
+    std::printf("fused selection and latent projection: %s\n", ok ? "ok" : "FAIL");
     cudaEvent_t start, stop;
     cudaEventCreate(&start);
     cudaEventCreate(&stop);
@@ -199,6 +227,12 @@ bool bf16_logits() {
     std::printf("BF16 router vs FP64: max abs %.3e relative %.3e, hash %016llx\n", max_abs, max_rel, (unsigned long long) hash);
     if (hash != 0xeb0f0bcf2787a8ddull || std::memcmp(actual.data(), expected.data(), bytes) || max_abs > 1e-5) return false;
     for (int n : {1, 2, 3, 4, 8, 16, 31}) {
+        if (n <= 4) {
+            cudaMemset(y.p, 0xff, n * NE * sizeof(float));
+            router_logits_3072(dx.p + (T - n) * E, w.p, n, y.p, nullptr);
+            if (std::memcmp(y.down(n * NE).data(), expected.data() + (T - n) * NE, (size_t) n * NE * sizeof(float))) return false;
+            cudaMemset(y.p, 0xff, n * NE * sizeof(float));
+        }
         router_logits_bf16(dx.p + (T - n) * E, w.p, n, a, y.p, nullptr);
         if (std::memcmp(y.down(n * NE).data(), expected.data() + (T - n) * NE, (size_t) n * NE * sizeof(float))) return false;
     }

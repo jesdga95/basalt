@@ -52,6 +52,7 @@ __device__ __forceinline__ float mxfp4_apply_q8_half(const Split<39>::W& w, cons
     return (w.dw * x.d) * sumi;
 }
 
+template<bool Staged = false>
 __device__ __forceinline__ Split<39>::W mxfp4_load_smem(const uint8_t* __restrict__ s_base, int kbx_local, int iqs) {
     const int blk_off = kbx_local * 17;
     const uint8_t e = s_base[blk_off];
@@ -59,7 +60,13 @@ __device__ __forceinline__ Split<39>::W mxfp4_load_smem(const uint8_t* __restric
     const unsigned rem = static_cast<unsigned>(p_off & 3);
     const uint32_t* wp = reinterpret_cast<const uint32_t*>(s_base + (p_off & ~3));
     int q0, q1;
-    if (rem == 0u) {
+    if constexpr (Staged) {
+        // Every pair takes the same two shifts. Avoid reading past an aligned final pair.
+        const uint32_t sh = rem * 8u;
+        const uint32_t w0 = wp[0], w1 = wp[1], w2 = rem ? wp[2] : 0u;
+        q0 = static_cast<int>(__funnelshift_r(w0, w1, sh));
+        q1 = static_cast<int>(__funnelshift_r(w1, w2, sh));
+    } else if (rem == 0u) {
         q0 = static_cast<int>(wp[0]);
         q1 = static_cast<int>(wp[1]);
     } else {

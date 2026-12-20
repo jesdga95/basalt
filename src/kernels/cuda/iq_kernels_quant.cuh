@@ -23,11 +23,20 @@ namespace {
 
 // ---------------------------------------------------------------- q8_1 (quantize.cu)
 // value i of a q8_1 row set (the warp holds block i / 32, lane = i % 32)
+template<bool CappedRelu = false>
 __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restrict__ y, const long long i) {
     float amax = fabsf(xi), sum = xi;
+#if __CUDA_ARCH__ >= 800
+    // Capped squared ReLU gives nonnegative numbers. Their unsigned
+    // IEEE-754 encodings have the same order. Keep the floating sum tree.
+    constexpr bool reduce = CappedRelu;
+    if constexpr (reduce) amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(amax)));
+#else
+    constexpr bool reduce = false;
+#endif
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        if constexpr (!reduce) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
         sum += __shfl_xor_sync(0xffffffffu, sum, o);
     }
     const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block

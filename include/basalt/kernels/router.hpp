@@ -37,8 +37,15 @@ void router(const float* x, const float* gate, const float* bias, int n_tokens, 
 /// Same as `router_logits` / `router` with BF16 gate weights (exact bit-for-bit match to fp32 weights whose low 16 bits
 /// are zero, at half the VRAM and half the memory traffic).
 void router_logits_bf16(const float* x, const uint16_t* gate, int n_tokens, const RouterArgs& a, float* logits, void* stream);
+/// Target gate, one to four 3072-wide rows by 512 experts.
+/// The BF16 gate is read-only and independent of all preceding work.
+void router_logits_3072(const float* x, const uint16_t* gate, int rows, float* logits, void* stream);
 void router_bf16(const float* x, const uint16_t* gate, const float* bias, int n_tokens, const RouterArgs& a, float* logits,
                  int32_t* ids, float* weights, void* stream);
+
+/// 1-4, 6, 8, 12, 16 or 32 tokens, 512 sigmoid experts and top-10. Also project [nt,3072] by BF16 [768,3072].
+void router_select_latent(const float* logits, const float* bias, int nt, float scale, int32_t* ids, float* weights,
+                          const float* x, const uint16_t* w, float* y, void* stream);
 
 /// router's choice from logits computed another way (a prompt chunk's scores as one product): the same selection and
 /// weights `router` makes from the same logits.

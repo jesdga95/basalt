@@ -42,10 +42,12 @@
 #include "iq_kernels_down.cuh"
 #include "mxfp4_cpasync.cuh"
 #include "mxfp4_expert_staged.cuh"
+#include "mxfp4_sectors.cuh"
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
+#include "mxfp4_resident.cuh"
 #include "mx_mma.cuh"
 namespace basalt::kernels {
 #include "nvfp4_grouped_mma.cuh"
@@ -494,11 +496,22 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const NativeExpertLayout& Lg = Lh;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
-    if (g_exp_phase != 2) {
-    if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
+    if (g_exp_phase != 2 && ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
         basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
         std::exit(1);
     }
+    // Only the normal gateless MXFP4 pass. The phase probes still materialize the
+    // same intermediates as before, and down still consumes the same Q8_1 buffer.
+    if (ACT == Act::Relu2 && !v1 && !g_old_kernels && g_exp_phase == 0 && L.up_off == 0 &&
+        mxfp4_gu_staged_usable(Lg) && mxfp4_down_staged_usable(L)) {
+        const dim3 grid(kStNff / 32, (unsigned) gy);
+        if (L.down_sectors && chain && cap_entries == cap_groups && cap_entries <= 40 && cap_entries % 10 == 0 &&
+            L.down_off == 1671168 && L.bytes == 3342336 && L.relu2_cap == 16.f)
+            native_gu_relu2_halfwarp_kernel<<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lg, hq);
+        else
+            native_gu_relu2_staged_kernel<<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, Lg, hq);
+        check("native_expert_grouped/relu2");
+    } else if (g_exp_phase != 2) {
     if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
@@ -576,6 +589,18 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+    if (L.down_sectors) {
+        if (ACT != Act::Relu2 || L.relu2_cap != 16.f || L.n_embd != 768 || L.up_type != 39 ||
+            L.up_off || L.down_off != 1671168 || L.bytes != 3342336 || !mxfp4_down_staged_usable(L)) {
+            basalt::log::error("basalt", "invalid MXFP4 sector layout");
+            std::exit(1);
+        }
+        const dim3 grid(24, (unsigned) gy);
+        if (chain) launch_dependent_smem<512>(sector_down, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else sector_down<<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/sectors");
+        return;
+    }
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     // The streamed NVFP4 down kernel uses a different reduction order. Mixed experts keep the per-entry order.
@@ -584,6 +609,13 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else if (sm90 && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+    } else if (ACT == Act::Relu2 && !v1 && !g_old_kernels && g_exp_phase == 0 && L.n_embd == 768 &&
+               L.gu_type == 39 && L.up_type == 39 && mxfp4_down_staged_usable(L) &&
+               cap_groups == cap_entries && cap_entries >= 10 && cap_entries <= 40 && cap_entries % 10 == 0) {
+        // One through four ten-route tokens. Keep the weight tile resident while
+        // processing each expert's entries in strips of three (31,232 B per CTA).
+        if (chain) launch_dependent(native_down_staged_kernel<true, 3>, gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else native_down_staged_kernel<false, 3><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync); break;
         D_FMTS(DOWN_CASE)

@@ -1,6 +1,5 @@
 // src/prefill/moe_mxfp8.cu - see include/basalt/prefill/moe_mxfp8.hpp.
 #include "basalt/prefill/moe_mxfp8.hpp"
-#include "basalt/prefill/mxfp8_scale.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -34,8 +33,7 @@ constexpr int kSmemBytes = kNS * (kAStage + kBStage);   // 70656 B (< 99 KiB)
 // low and high nibbles of the same 4 bytes, each moved into place by a shift and a mask.
 constexpr int kB4Block = 17;
 constexpr int kB4Row = 4 * kB4Block;                      // 68 B a row a stage
-constexpr int kB4RowStride = 80;                         // 16B-aligned staging including up to 12B before a row
-constexpr int kB4Stage = kBR * kB4RowStride;
+constexpr int kB4Stage = kBR * kB4Row;                    // 8704 B
 constexpr int kTileTokensW4 = 48;
 constexpr int kBlockTilesW4 = 2;
 constexpr int kBT4 = kBlockTilesW4 * kTileTokensW4;      // 96 tokens per CTA
@@ -45,7 +43,7 @@ constexpr int kACodeBytes4 = kBT4 * kBK;                 // 12288 B
 constexpr int kAScaleBytes4 = kBT4 * 4;                  // 384 B (1 uint32_t = 4 UE8M0 per row)
 constexpr int kAStage4 = kACodeBytes4 + kAScaleBytes4;
 constexpr int kNS4 = 2;
-constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 45824 B
+constexpr int kSmemBytes4 = kNS4 * (kAStage4 + kB4Stage);   // 42752 B
 
 void ck(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -54,6 +52,8 @@ void ck(const char* what) {
         std::exit(1);
     }
 }
+
+size_t scale_off(int64_t rows, int64_t cols) { return ((size_t) rows * (size_t) cols + 15) & ~(size_t) 15; }
 
 __device__ __forceinline__ unsigned smem_addr(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned addr) {
@@ -76,15 +76,13 @@ __device__ __forceinline__ void mma_mxfp8(float* c, const unsigned* a, unsigned 
                                           unsigned sfb) {
     constexpr unsigned short kBid = (unsigned short) KS;
     constexpr unsigned short kTid = 0;
-    if constexpr (BF4) {
-        // Each lane supplies one scale in its low byte. The K step selects the lane within the group.
-        constexpr unsigned short scale_byte = 0, scale_lane = KS;
+    if constexpr (BF4)
         asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e2m1.f32.ue8m0 "
                      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1),
-                       "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(scale_byte), "h"(scale_lane));
-    } else
+                       "r"(sfa), "h"(kBid), "h"(kTid), "r"(sfb), "h"(kBid), "h"(kTid));
+    else
         asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
                      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%11,%12}, {%13}, {%14,%15};\n"
                      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
@@ -140,8 +138,17 @@ __device__ __forceinline__ void store_mxfp8_4(float4 v, int64_t r, int64_t cols,
 #pragma unroll
     for (int m = 4; m >= 1; m >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, m));
 
-    float inv;
-    const uint8_t sb = block_scale(amax, inv);
+    uint8_t sb = 0u;
+    float inv = 0.0f;
+    if (amax > 0.0f) {
+        const float ratio = amax * (1.0f / 448.0f);
+        const uint32_t bits = __float_as_uint(ratio);
+        int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+        if (e < -127) e = -127;
+        if (e > 127) e = 127;
+        sb = (uint8_t) (e + 127);
+        inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+    }
 
     const uint16_t p0 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.x * inv, v.y * inv), __NV_SATFINITE, __NV_E4M3);
     const uint16_t p1 = (uint16_t) __nv_cvt_float2_to_fp8x2(make_float2(v.z * inv, v.w * inv), __NV_SATFINITE, __NV_E4M3);
@@ -237,7 +244,7 @@ __device__ __forceinline__ int b_tile_row(int warp_n, int r) {
     return SWIGLU ? (r < 2 ? warp_n * 16 + r * 8 : 64 + warp_n * 16 + (r - 2) * 8) : warp_n * 32 + r * 8;
 }
 
-template <bool GATHER, bool SWIGLU, bool W4>
+template <bool GATHER, bool SWIGLU, bool W4, bool Sectors = false, bool Pairs = false>
 __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, const int32_t* tok_s, int ntiles,
                                            int brow0, int cnt, int first, const uint8_t* a_codes,
                                            const uint8_t* a_scales, int w_cols, const uint8_t* w_src,
@@ -249,12 +256,10 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
     constexpr int BStage = W4 ? kB4Stage : kBStage;
     uint8_t* as = smem + stage * AStage;
     uint8_t* bs = smem + NS * AStage + stage * BStage;
-    const int n_rows = ntiles * Tile;
-    static_assert((W4 ? kBT4 : kBT) * 8 % kThreads == 0);
-#pragma unroll
-    for (int j = 0; j < (W4 ? kBT4 : kBT) * 8 / kThreads; ++j) {
-        const int i = threadIdx.x + j * kThreads;
-        if (i >= n_rows * 8) break;
+    // Each W4 warp reads only its live 16-row MMA groups. The final group
+    // still pads inactive lanes from row zero, including the gathered case.
+    const int n_rows = W4 ? min(ntiles * Tile, ((cnt - first + 15) / 16) * 16) : ntiles * Tile;
+    for (int i = threadIdx.x; i < n_rows * 8; i += kThreads) {
         const int r = i >> 3, q = i & 7;
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async16(as + swa(r, q << 4), a_codes + (size_t) src_row * (size_t) w_cols + (size_t) kt * kBK + (q << 4));
@@ -264,20 +269,58 @@ __device__ __forceinline__ void load_stage(int stage, int kt, uint8_t* smem, con
         const int src_row = GATHER ? tok_s[r] : (brow0 + (first + r < cnt ? r : 0));
         cp_async4(as + ACodeBytes + r * 4, a_scales + (size_t) src_row * (size_t) (w_cols >> 5) + (size_t) kt * 4);
     }
-    // A 68- or 132-byte slice starts 0, 4, 8 or 12 bytes into a 16-byte segment.
-    // Both ends of the whole matrix are aligned, so all segments stay inside it.
-    constexpr int stride = W4 ? kB4RowStride : kBRowStride;
-    constexpr int copies = stride / 16;
-    for (int i = threadIdx.x; i < kBR * copies; i += kThreads) {
-        const int row = i / copies, part = i - row * copies;
-        const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes +
-                             (size_t) kt * (W4 ? kB4Row : kBlockBytes);
-        const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
-        cp_async16(bs + row * stride + part * 16, src_al + part * 16);
+    if constexpr (Pairs) {
+        static_assert(!GATHER && !SWIGLU && !W4 && !Sectors && kBStage >= 16896);
+        // Eight 16-output tiles, each with four 512-byte strips of codes.
+        // Read the aligned strips as stored. The four scales follow below.
+#pragma unroll
+        for (int i = threadIdx.x; i < 1024; i += kThreads) {
+            const uint8_t* tile = w_src + (rb * 8 + (i >> 7)) * 16 * row_bytes;
+            cp_async16(bs + 16 * i, tile + kt * 2048 + 16 * (i & 127));
+        }
+        if (threadIdx.x < 32) {
+            const int i = threadIdx.x;
+            const uint8_t* tile = w_src + (rb * 8 + (i >> 2)) * 16 * row_bytes;
+            cp_async16(bs + 16384 + 16 * i, tile + 16 * w_cols + 64 * kt + 16 * (i & 3));
+        }
+    } else if constexpr (Sectors) {
+        static_assert(W4 && !SWIGLU && !GATHER && kThreads == 256 && kBR == 128 && kBK == 128 && kB4Stage == 8704);
+        // Two 64-row tiles, four blocks each. Split the 64-byte source
+        // lines into 32-row warp tiles. Lay out the two halves of each
+        // quartet 128 bytes apart, keeping one word per bank and lane.
+#pragma unroll
+        for (int i = threadIdx.x; i < 512; i += 256) {
+            const int tile = i >> 8, ks = (i >> 6) & 3;
+            const uint8_t* src = w_src + (2 * rb + tile) * 139264 + (ks & 1) * 69632;
+            const int b = 2 * kt + (ks >> 1);
+            const int offset = tile * 4096 + (i & 2) * 1024 + 512 * ks
+                             + (i & 32) * 4 + (i & 16) * 16 + (i & 12) * 8 + (i & 1) * 16;
+            // Consecutive 16-byte stores alternate between two 32-row tiles.
+            // Swap 64-byte halves for the second tile to cover all 32 banks.
+            cp_async16(bs + (offset ^ ((i & 2) * 32)), src + 4096 + 1024 * b + 16 * (i & 63));
+        }
+        if (threadIdx.x < 32) {
+            const int i = threadIdx.x, tile = i >> 3, ks = (i >> 1) & 3;
+            const uint8_t* src = w_src + (2 * rb + (tile >> 1)) * 139264 + (ks & 1) * 69632;
+            cp_async16(bs + 8192 + 16 * i, src + 64 * (2 * kt + (ks >> 1)) + 32 * (tile & 1) + 16 * (i & 1));
+        }
+    } else if constexpr (W4) {
+        for (int i = threadIdx.x; i < kBR * (kB4Row / 4); i += kThreads) {
+            const int row = i / (kB4Row / 4), w = i - row * (kB4Row / 4);
+            cp_async4(bs + row * kB4Row + 4 * w,
+                      w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kB4Row + 4 * w);
+        }
+    } else {
+        for (int i = threadIdx.x; i < kBR * 9; i += kThreads) {
+            const int row = i / 9, part = i - row * 9;
+            const uint8_t* src = w_src + (size_t) b_row<SWIGLU>(rb, row, half) * row_bytes + (size_t) kt * kBlockBytes;
+            const uint8_t* src_al = reinterpret_cast<const uint8_t*>(reinterpret_cast<uintptr_t>(src) & ~(uintptr_t) 15);
+            cp_async16(bs + row * kBRowStride + part * 16, src_al + part * 16);
+        }
     }
 }
 
-template <bool GATHER, bool SWIGLU, bool W4>
+template <bool GATHER, bool SWIGLU, bool W4, bool Sectors = false, bool Pairs = false>
 __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmArgs a) {
     constexpr int BT = W4 ? kBT4 : kBT;
     constexpr int Tile = W4 ? kTileTokensW4 : kTileTokens;
@@ -322,7 +365,8 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     const int brow0 = a.bounds[j] + first;
 
     if constexpr (GATHER) {
-        if ((int) threadIdx.x < ntiles * Tile)
+        const int mapped = W4 ? min(ntiles * Tile, ((cnt - first + 15) / 16) * 16) : ntiles * Tile;
+        if ((int) threadIdx.x < mapped)
             tok_s[threadIdx.x] = a.ids[brow0 + (first + (int) threadIdx.x < cnt ? (int) threadIdx.x : 0)];
         __syncthreads();
     }
@@ -347,28 +391,25 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
     for (int r = 0; r < 4; ++r) {
         const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
         const uint8_t* base_row = w_src + (size_t) b_row<SWIGLU>(rb, sr, a.half) * row_bytes;
-        b_base_mod16[r] = (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
+        b_base_mod16[r] = W4 ? 0u : (unsigned) (reinterpret_cast<uintptr_t>(base_row) & 15u);
     }
 
-    static_assert(NS == 2);
     float acc[MT][4][4] = {};
 #pragma unroll
     for (int s0 = 0; s0 < NS - 1; ++s0) {
         if (s0 < nkt)
-            load_stage<GATHER, SWIGLU, W4>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
+            load_stage<GATHER, SWIGLU, W4, Sectors, Pairs>(s0, s0, smem, tok_s, ntiles, brow0, cnt, first, a.a_codes, a.a_scales, a.w_cols,
                                        w_src, row_bytes, rb, a.half);
         cp_commit();
     }
 
     for (int kt = 0; kt < nkt; ++kt) {
-        // The same barrier covers the copies into this stage and the last reads from the other one.
-        cp_wait<0>();
+        if (kt + NS - 1 < nkt)
+            load_stage<GATHER, SWIGLU, W4, Sectors, Pairs>((kt + NS - 1) % NS, kt + NS - 1, smem, tok_s, ntiles, brow0, cnt, first,
+                                       a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
+        cp_commit();
+        cp_wait<NS - 1>();
         __syncthreads();
-        if (kt + 1 < nkt) {
-            load_stage<GATHER, SWIGLU, W4>((kt + 1) % NS, kt + 1, smem, tok_s, ntiles, brow0, cnt, first,
-                                           a.a_codes, a.a_scales, a.w_cols, w_src, row_bytes, rb, a.half);
-            cp_commit();
-        }
 
         if (live) {
             const int st = kt % NS;
@@ -386,17 +427,29 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const int sr = b_tile_row<SWIGLU>(warp_n, r) + group;
-                    const int pad = (int) ((b_base_mod16[r] + kt * (W4 ? kB4Row : kBlockBytes)) & 15u);
-                    const uint8_t* p = bs + sr * (W4 ? kB4RowStride : kBRowStride) + pad;
-                    if constexpr (W4) {   // one raw block's scale per lane
+                    unsigned v;
+                    if constexpr (Pairs) {
+                        const int tile = 2 * warp_n + (r >> 1);
+                        const uint8_t* p = bs + 16384 + 64 * tile + 2 * group + (r & 1);
+                        bp[r] = bs + tile * 2048 + 32 * tig + 4 * group;
+                        v = (unsigned) p[0] | (unsigned) p[16] << 8 | (unsigned) p[32] << 16 | (unsigned) p[48] << 24;
+                    } else if constexpr (Sectors) {
+                        const uint8_t* p = bs + 8192 + warp_n * 128 + (sr & 31);
+                        bp[r] = bs + warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group;
+                        v = (unsigned) p[0] | (unsigned) p[32] << 8 | (unsigned) p[64] << 16 | (unsigned) p[96] << 24;
+                    } else if constexpr (W4) {   // the row's 4 raw blocks: their scales at 0, 17, 34, 51
+                        const uint8_t* p = bs + sr * kB4Row;
                         bp[r] = p;
-                        const unsigned v = p[tig * kB4Block];
-                        sfb[r] = v == 255u ? 0u : v;
+                        v = (unsigned) p[0] | (unsigned) p[kB4Block] << 8 | (unsigned) p[2 * kB4Block] << 16 |
+                            (unsigned) p[3 * kB4Block] << 24;
                     } else {
+                        const unsigned kt_pad = (unsigned) (kt * kBlockBytes);
+                        const int pad = (int) ((b_base_mod16[r] + kt_pad) & 15u);
+                        const uint8_t* p = bs + sr * kBRowStride + pad;
                         bp[r] = p + 4;
-                        const unsigned v = *reinterpret_cast<const uint32_t*>(p);
-                        sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
+                        v = *reinterpret_cast<const uint32_t*>(p);
                     }
+                    sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
                 }
 
                 auto step = [&]<int KS>() {
@@ -408,7 +461,20 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                     for (int r = 0; r < 4; ++r) {
                         unsigned b0, b1;
-                        if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
+                        if constexpr (Pairs) {
+                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + 512 * KS);
+                            const int perm = r & 1 ? 0x7632 : 0x5410;
+                            b0 = __byte_perm(w[0], w[32], perm);
+                            b1 = __byte_perm(w[64], w[96], perm);
+                        } else if constexpr (Sectors) {
+                            const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + 512 * KS);
+                            const int perm = r & 1 ? 0x7632 : 0x5410;
+                            const uint32_t x = __byte_perm(w[0], w[32], perm);
+                            const uint32_t y = __byte_perm(w[64], w[96], perm);
+                            const unsigned shift = r < 2 ? 0 : 4;
+                            b0 = ((x >> shift) & 0x0F0F0F0Fu) << 2;
+                            b1 = ((y >> shift) & 0x0F0F0F0Fu) << 2;
+                        } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
                             constexpr int kOff = (KS * kB4Block + 1) & 3;
                             const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
                             const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
@@ -443,7 +509,9 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 compute.template operator()<MT>();
             }
         }
+        __syncthreads();
     }
+    cp_wait<0>();
 
     if (!live) return;
 
@@ -517,8 +585,15 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
                 if (!row_live) continue;
-                float inv;
-                const uint8_t sb = block_scale(amax, inv);
+                uint8_t sb = 0u;
+                float inv = 0.0f;
+                if (amax > 0.0f) {
+                    const uint32_t bits = __float_as_uint(amax * (1.0f / 448.0f));
+                    int e = (int) ((bits >> 23) & 0xFFu) - 127 + ((bits & 0x7FFFFFu) != 0u ? 1 : 0);
+                    e = max(-127, min(127, e));
+                    sb = (uint8_t) (e + 127);
+                    inv = sb == 0u ? __uint_as_float(0x7F000000u) : __uint_as_float((uint32_t) (254 - sb) << 23);
+                }
                 const int64_t out_row = a.dst_ids ? (int64_t) a.dst_ids[brow0 + lr] : (int64_t) (brow0 + lr);
                 uint8_t* row = a.mx_codes + out_row * F + rb * kBR + warp_n * 32 + 2 * tig;
 #pragma unroll
@@ -673,6 +748,10 @@ void write_table(const BlobTable& t, unsigned long long* dst, void* stream) {
 
 void run(const Product& p, void* stream) {
     if (p.blocks <= 0 || p.n <= 0) return;
+    if (p.down_sectors && (!p.w_mxfp4 || p.swiglu || p.ids || p.relu2_act || p.w_rows != 768 || p.w_cols != 4096)) {
+        basalt::log::error("basalt", "bad resident MXFP4 down product");
+        std::exit(1);
+    }
     if (p.w_rows % kBR != 0 || p.w_cols % kBK != 0 || p.n > 1024) {
         basalt::log::error("basalt", "prefill mxfp8: bad shape [%lld x %lld] n=%d",
                            (long long) p.w_rows, (long long) p.w_cols, p.n);
@@ -688,11 +767,14 @@ void run(const Product& p, void* stream) {
                 std::exit(1);
             }
         };
+        opt(gemm_kernel<false, false, false, false, true>);
         opt(gemm_kernel<true, true, false>);
         opt(gemm_kernel<false, true, false>);
         opt(gemm_kernel<true, false, false>);
         opt(gemm_kernel<false, false, false>);
-        if (cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
+        if (cudaFuncSetAttribute(gemm_kernel<false, false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
+                cudaSuccess ||
+            cudaFuncSetAttribute(gemm_kernel<true, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess ||
             cudaFuncSetAttribute(gemm_kernel<false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes4) !=
                 cudaSuccess) {
@@ -739,9 +821,11 @@ void run(const Product& p, void* stream) {
             std::exit(1);
         }
         const dim3 wgrid((unsigned) (p.blocks * a.row_tiles));
-        if (p.ids) gemm_kernel<true, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+        if (p.down_sectors) gemm_kernel<false, false, true, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
+        else if (p.ids) gemm_kernel<true, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
         else       gemm_kernel<false, false, true><<<wgrid, kThreads, kSmemBytes4, s>>>(a);
     }
+    else if (p.pairs) gemm_kernel<false, false, false, false, true><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (p.ids && p.swiglu)  gemm_kernel<true, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (!p.ids && p.swiglu) gemm_kernel<false, true, false><<<grid, kThreads, kSmemBytes, s>>>(a);
     else if (p.ids && !p.swiglu) gemm_kernel<true, false, false><<<grid, kThreads, kSmemBytes, s>>>(a);
