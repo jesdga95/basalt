@@ -336,6 +336,21 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
+        if (!lent && extra > 0 && rows_ > kHomeChunk) {
+            // One narrower chunk before giving up on a shared pass: halving
+            // saves well over a GiB of own, so the trial usually fits outright.
+            const int wide = rows_, half = rows_ / 2;
+            const int cap = pass_limit() * kMaxChunk / half;   // a row cap, not a chunk cap
+            const uint64_t own_h = work_bytes(half) + kMargin;
+            const uint64_t extra_h = (uint64_t) (std::min(cap, (rows + half - 1) / half) - 1) * half * pass_row_bytes(g);
+            if (avail >= own_h + extra_h + 2 * (uint64_t) most * slot) {
+                rows_ = fit_ = half; own = own_h; extra = extra_h;
+                basalt::log::info("basalt mistral5", "prompt path: chunks of %d rows (the card is %llu MiB short for %d rows)",
+                                  rows_, (unsigned long long) (short_b >> 20), wide);
+                round = -1;
+                continue;
+            }
+        }
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
             extra = 0;
             round = -1;
