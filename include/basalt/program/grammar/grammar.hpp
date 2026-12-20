@@ -99,6 +99,8 @@ public:
     uint64_t id() const { return id_; }
     /// Longest token in the trie matching a prefix of `text`, writing its byte length to `len`; -1 if none.
     int32_t longest_match(std::string_view text, size_t& len) const;
+    /// All tokens in the trie whose bytes are a non-empty prefix of `text`.
+    void prefix_matches(std::string_view text, std::vector<int32_t>& out) const;
 
 private:
     friend class GrammarState;
@@ -133,6 +135,8 @@ struct Triggers {
     /// ECMAScript regexes over the output so far; the grammar starts at the first non-empty capture group, else at the
     /// match. A pattern wrapped in ^...$ is first matched against the whole output.
     std::vector<std::string> patterns;
+    /// The grammar fires once: when its root completes, nothing but an end token follows (no second trigger).
+    bool once = false;
     bool lazy() const { return !words.empty() || !tokens.empty() || !patterns.empty(); }
     /// False, with `err` set, if a pattern is not a valid regex.
     bool valid(std::string& err) const;

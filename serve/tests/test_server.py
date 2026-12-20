@@ -136,6 +136,23 @@ class MaxTokens(unittest.TestCase):
                 self.assertEqual(status, 200, answer)
                 self.assertEqual(counted["input_tokens"], answer["usage"]["input_tokens"])
 
+    def test_count_tokens_counts_a_forced_call_opening(self):
+        # A forced tool_choice ends the prompt with the call's opening when thinking is off, so the count counts
+        # it: a count is the prompt /v1/messages reads, with or without media in the messages
+        tools = [{"name": "get_weather", "description": "the weather",
+                  "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+        choice = {"type": "tool", "name": "get_weather"}
+        msgs = [{"role": "user", "content": "what is the weather?"}]
+        for thinking in ({"type": "disabled"}, {"type": "enabled", "budget_tokens": 128}):
+            body = {"model": "basalt", "messages": msgs, "tools": tools, "tool_choice": choice,
+                    "thinking": thinking}
+            s, counted = self.post("/v1/messages/count_tokens", body)
+            self.assertEqual(s, 200, counted)
+            s2, _, n_in, _ = self.call("anthropic", "what is the weather?", tools=tools, tool_choice=choice,
+                                       thinking=thinking, max_tokens=8)
+            self.assertEqual(s2, 200)
+            self.assertEqual(counted["input_tokens"], n_in)
+
     def test_unset_budget_is_the_rest_of_the_context(self):
         cases = {"openai": [{"max_tokens": -1}, {"max_tokens": 0}, {}, {"max_tokens": None},
                             {"max_completion_tokens": -1}, {"max_completion_tokens": None, "max_tokens": None}],
@@ -229,14 +246,21 @@ class FitMaxTokens(unittest.TestCase):
     def test_overshoot_is_clamped_to_the_room(self):
         for api in ("openai", "anthropic"):
             with self.subTest(api=api):
-                s, b, pt, ct = self.call(api, max_tokens=CTX)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    s, b, pt, ct = self.call(api, max_tokens=CTX)
                 self.assertEqual(s, 200, b)
                 self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
+                self.assertEqual(out.getvalue().count("shortened to"), 1)
+                self.assertIn(f"max_tokens {CTX} shortened to {CTX - CTX_SLACK - pt}", out.getvalue())
 
     def test_a_budget_that_fits_is_unchanged(self):
-        s, b, _, ct = self.call("openai", max_tokens=50)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            s, b, _, ct = self.call("openai", max_tokens=50)
         self.assertEqual(s, 200, b)
         self.assertEqual(self.engine.last_max_new, 50)
+        self.assertNotIn("shortened to", out.getvalue())
 
     def test_no_room_is_still_a_400(self):
         _, _, pt0, _ = self.call("openai", max_tokens=1)
@@ -924,6 +948,15 @@ class UnfinishedToolCall(unittest.TestCase):
     def test_a_whole_call(self):
         whole = {"path": "notes.txt", "content": "all of it"}
         a = self.answers(self.WHOLE)
+        self.assertEqual((a["openai", False][0], [json.loads(x) for x in a["openai", False][1]]), ("tool_calls", [whole]))
+        self.assertEqual((a["openai", True][0], json.loads(a["openai", True][1])), ("tool_calls", whole))
+        self.assertEqual(a["anthropic", False], ("tool_use", [whole]))
+        self.assertEqual((a["anthropic", True][0], json.loads(a["anthropic", True][1])), ("tool_use", whole))
+
+    def test_literal_parameter_closers(self):
+        content = "a\n</parameter>\nb\n</parameter>"
+        whole = {"path": "notes.txt", "content": content}
+        a = self.answers(self.CALL + content + "\n</parameter>\n</function>\n</tool_call>")
         self.assertEqual((a["openai", False][0], [json.loads(x) for x in a["openai", False][1]]), ("tool_calls", [whole]))
         self.assertEqual((a["openai", True][0], json.loads(a["openai", True][1])), ("tool_calls", whole))
         self.assertEqual(a["anthropic", False], ("tool_use", [whole]))

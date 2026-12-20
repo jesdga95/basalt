@@ -5,7 +5,10 @@
 #include "batch_plan.hpp"
 #include "console_stats.hpp"
 #include "decode_gaps.hpp"
+#include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
+#include "park_route.hpp"
+#include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -95,6 +98,25 @@ struct DecodeTiming {
     basalt::core::DecodeHostTiming::AdaptStats adapt0;
     int64_t rows{}, first_tokens{};
     double verify_ms{}, launch_ms{}, host_ms{}, emit_ms{};
+};
+
+// The stay-awake sync's steps over the Runtime's own state (stay_awake_sync.hpp): the predicate's flag, the asleep
+// flag and the guard itself.
+struct StayAwakeSyncSteps {
+    bool& enabled_flag;
+    bool& asleep_flag;
+    basalt::platform::StayAwake& guard;
+    bool enabled() const { return enabled_flag; }
+    bool asleep() const { return asleep_flag; }
+    void write_asleep(bool next) { asleep_flag = next; }
+    bool held() const { return static_cast<bool>(guard); }
+    void release() { guard.release(); }
+    bool acquire() {
+        guard = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
+        return static_cast<bool>(guard);
+    }
+    void granted() { basalt::log::info("basalt serve", "keeping the system and display awake while serving"); }
+    void refused() { basalt::log::warn("basalt serve", "stay-awake request refused: display sleep may stall serving"); }
 };
 
 // The server's state every model shares: its input, its requests' conversation chain, its slots.
@@ -195,6 +217,7 @@ public:
     virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     /// Another slot's checkpoint (a decoding slot's too) can be copied into the request's slot: copy_from_slot with `at`.
     virtual bool slots_copy_checkpoints() const { return slots_share_cells(); }
+    virtual int64_t idle_copy_limit() const { return 0; }
     virtual bool slot_copy_possible(int, int64_t) { return true; }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
@@ -324,6 +347,8 @@ public:
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
+    /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
+    bool checks_read = false;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
     /// (conv_cache::pool_checkpoints), set by the runtime once it knows that state's bytes (check_bytes).  Shorter
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most
@@ -349,7 +374,11 @@ public:
     void set_park_prefault_target(int64_t positions, bool exact, int slot = 0);
     void wake_park_prefault();
     void run_park_prefault();
+    void release_park_heap();
     basalt::core::RefusalEpisodes parking_refusals;
+    // park refusals grouped by the check that decided them, plus the two paths that never asked admission:
+    // refused= stays the total; these name which gate turned the capture away
+    basalt::core::ParkFigures park_figures;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
@@ -361,6 +390,32 @@ public:
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
+    using ParkMode = basalt::program::CommonOptions::ConversationParkMode;
+    // --conversation-cache-park-mode: whether the disk tier takes parks even where RAM could hold one.
+    bool park_prefers_stream() const { return o.conversation_cache_park_mode == ParkMode::Stream; }
+    /// --conversation-cache-park-mode, in the terms park_route chooses between.
+    basalt::program::serve::ParkModeRoute park_mode_route() const {
+        switch (o.conversation_cache_park_mode) {
+            case ParkMode::Image: return basalt::program::serve::ParkModeRoute::Image;
+            case ParkMode::Stream: return basalt::program::serve::ParkModeRoute::Stream;
+            case ParkMode::Auto: break;
+        }
+        return basalt::program::serve::ParkModeRoute::Auto;
+    }
+    /// which route this park asks for first: written from the session, or held as a whole image for the writer.
+    /// `tier_refuses` is the RAM tier's verdict on a park of this size, `ram_admits` whether RAM admits its image.
+    basalt::program::serve::ParkRoute chosen_park_route(bool can_stream, bool tier_refuses, bool ram_admits) const {
+        return basalt::program::serve::park_route(park_mode_route(), can_stream, tier_refuses, ram_admits);
+    }
+    /// what the boot line says the mode is.
+    const char* park_mode_text() const {
+        switch (o.conversation_cache_park_mode) {
+            case ParkMode::Stream: return "from the session";
+            case ParkMode::Image: return "as whole images";
+            case ParkMode::Auto: break;
+        }
+        return "auto";
+    }
     uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
@@ -418,10 +473,13 @@ public:
     std::condition_variable in_cv{};
     std::deque<std::string> in_lines{};
     bool in_eof{};
-    std::atomic<bool> ram_stop{};
+    std::mutex ram_stop_mu{};
+    std::string ram_stop_reason{};
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_footprint{};
+    uint64_t ready_file_cache{};
+    uint64_t ready_rss{};
     uint64_t shed_drop{};
     std::string line{};
     // ---- the slots: the slots of the batch windows
@@ -433,6 +491,7 @@ public:
         int64_t drawn0 = 0;            ///< the reply's tokens before this run: its draws count on from them
         Clock::time_point t0;
         std::optional<DecodeTiming> decode_timing;
+        std::optional<FirstTokenTiming> first_token_timing;   ///< a request's, when this slot writes its first token
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
         // instead of reading its history again (see `slot_source` in the request path).
@@ -458,6 +517,7 @@ public:
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<basalt::program::grammar::Guard> guard;
+        int64_t grammar_resamples = 0;
         basalt::program::ScriptGuard script_guard{};
         std::vector<float> bias;
         int lp_top = -1;   ///< the request's logprobs=K: a BP line ahead of the BT line for every kept pick (-1: off)
@@ -477,9 +537,9 @@ public:
         double sum_ms = 0;
         int64_t sum_drafts_accepted = 0, sum_drafts_offered = 0, sum_hits = 0, sum_lookups = 0, sum_offloaded = 0;
         // a short prompt the slot reads in its windows (Request::defer_read): the prompt tokens after `x`, fed as forced
-        // rows, then the turn checkpoint at the prompt's last token when `pend_check`
+        // rows, and the position of the turn checkpoint in that read (-1: none)
         std::vector<int32_t> pend;
-        bool pend_check = false;
+        int64_t pend_check = -1;
         bool pend_anchor = false;   ///< that turn checkpoint becomes the chain's anchor (ConversationCheckpoint::anchor)
         // the decode gap warnings (decode_gaps.hpp): the gap from this slot's previous emit.  Admission does
         // `sl = BSlot{}`, which resets these: the first window after admission is never judged
@@ -546,6 +606,7 @@ public:
     void release_unheld_slots();
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
+    static void log_grammar_counts(const basalt::program::grammar::Guard& g, int64_t resamples);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
     // no request works there) keeps its KV in VRAM until the work beside it has run kParkAfterBusy seconds: the
     // expert-cache slots its cells hold have then cost that work about what moving it out and back costs, both
@@ -612,27 +673,21 @@ public:
                              basalt::platform::StayAwake::supported();
         sync_stay_awake();
     }
+    // the decisions live in stay_awake_sync.hpp over the steps above, so they can be tested without an engine
     void set_asleep(bool next) {
-        if (asleep == next) return;
-        asleep = next;
-        sync_stay_awake();
+        StayAwakeSyncSteps steps{stay_awake_enabled, asleep, stay_awake};
+        serve::set_asleep(steps, next);
     }
     void sync_stay_awake() {
-        if (!stay_awake_enabled) return;
-        if (asleep) {
-            stay_awake.release();
-            return;
-        }
-        if (stay_awake) return;
-        stay_awake = basalt::platform::StayAwake::acquire("Basalt serving on integrated GPU");
-        if (stay_awake)
-            basalt::log::info("basalt serve", "keeping the system and display awake while serving");
-        else
-            basalt::log::warn("basalt serve", "stay-awake request refused: display sleep may stall serving");
+        StayAwakeSyncSteps steps{stay_awake_enabled, asleep, stay_awake};
+        serve::sync_stay_awake(steps);
     }
     int admit_slot{};
     int solo_slot{};
     long long admit_max_new{};
+    // The cells admit_room() backed for the request (n + cap): a respell may grow the prompt not past them, the
+    // read writes K/V up to its length and backs nothing of its own.
+    long long admit_backed{};
     // BGEN ... more=1: the server has another request waiting for admission, so the next round waits for its lines
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};
@@ -650,6 +705,10 @@ public:
     std::vector<int64_t> cur{};
     int next_line_within(std::string& out, int ms);
     bool halted();
+    bool ram_stopped() {
+        std::lock_guard<std::mutex> lock(ram_stop_mu);
+        return !ram_stop_reason.empty();
+    }
     bool batch_on();
     bool try_next_line(std::string& out);
 };

@@ -35,7 +35,7 @@ LateBytes late_bytes(const LateAsk& a, int rows, uint64_t graph_budget, bool tak
     if (!a.serve) return b;
     b.windows = rows > 0 ? window_bytes(a, rows) : 0;
     b.draft_bind = a.draft_bind;
-    b.runtime = serve::kStartRuntimeBytes;
+    b.runtime = serve::kStartRuntimeBytes + a.peer_prompt;
     if (a.prompt_reads) b.first += serve::kPromptLateBytes;
     if (a.one_card) {
         b.hist = serve::kHistSlots * sizeof(int32_t);

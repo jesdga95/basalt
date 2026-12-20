@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "pool_floor_room.hpp"
 #include "prompt_read.hpp"
+#include "regrow_refill.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 
@@ -246,7 +247,15 @@ void Engine::trims_due_apply() {
 void Engine::room_take() {
     if (loan_return_.state.active()) return;   // keep the return's slot addresses fixed until it lands
     if (!stages.empty() && !pending.empty()) return;   // a swap in flight owns its slot: regrow after it lands (regrow_due_ stays set)
-    if (!regrow_due_) return;
+    if (!regrow_due_) {
+        // one card: an earlier regrow fell short of the evicted experts (no room then). Try again now and then, and only
+        // with no read open and no loan out, so the retry never moves the cache under a prompt's layout.
+        if (!regrow_short_ || --regrow_wait_ > 0) return;
+        regrow_wait_ = kRegrowRetryRounds;
+        if (!reading_claims.empty()) return;
+        for (const PfPart& p : pf_parts)
+            if (!p.lent.empty()) return;
+    }
     // a prompt's loan is out between its parts: its experts are not home yet, so regrow waits (regrow_due_ stays set)
     for (const PfPart& p : pf_parts)
         if (!stages.empty() && !p.lent.empty()) return;
@@ -259,22 +268,38 @@ void Engine::room_take() {
         }
     }
     regrow_due_ = !stages.empty() && !all;   // a split side that failed stays due, so the next room_take retries it
+    // A single card retries while its slots still need their experts, including failed refills after a successful map.
+    const bool was_short = regrow_short_;
+    regrow_short_ = stages.empty() && xcache.segmented() && !vram_evicted.empty() &&
+                    (xcache.mapped_bytes() < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots()));
+    if (regrow_short_ && (!was_short || regrow_wait_ <= 0)) regrow_wait_ = kRegrowRetryRounds;
+    if (was_short && !regrow_short_)
+        basalt::log::info("basalt serve", "elastic KV: the expert cache is whole again after a deferred regrow (%lld slots)",
+                          (long long) xcache.slots());
 }
 
-// the most VRAM any one side's device is short of for slot b's grow (each device has its own room, so the sides do not add up)
+// the most VRAM any one side's device is short of for slot b's grow and any evicted expert-cache tail
+// (each device has its own room, so the sides do not add up)
 uint64_t Engine::slot_room_wanted(int b, int64_t positions) {
     if (kv_floor <= 0) return 0;
     uint64_t want = 0;
     for (int k = 0; k <= (int) stages.size(); ++k) {
         const KvSide sd = kv_side(k);
         basalt::core::SessionState& u = stage_state((size_t) k, b);
-        if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) continue;   // no grow is due (slot_kv_back)
-        const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
-        const int64_t add = kv_fresh_bytes(sd, u, cells);   // (a held floor's free pages need no room)
-        if (add <= 0) continue;
+        int64_t add = 0;
+        if (o.batch <= 0 || cells_needed(u, positions) > basalt::core::session_kv_cells(u)) {
+            const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
+            add = std::max<int64_t>(0, kv_fresh_bytes(sd, u, cells));   // (a held floor's free pages need no room)
+        }
+        const int64_t unmapped =
+            sd.cache->segmented() && sd.cache->mapped_bytes() < sd.cache->full_bytes() && !sd.evicted->empty()
+                ? (int64_t) (sd.cache->full_bytes() - sd.cache->mapped_bytes())
+                : 0;
+        const int64_t need = add + unmapped;
+        if (need <= 0) continue;
         const basalt::core::OnDevice on(sd.dev);
         const int64_t room = room_above_reserve(k);
-        if (add > room) want = std::max<uint64_t>(want, (uint64_t) (add - room));
+        if (need > room) want = std::max<uint64_t>(want, (uint64_t) (need - room));
     }
     return want;
 }

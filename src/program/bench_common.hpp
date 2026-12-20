@@ -131,12 +131,18 @@ struct WinStats {
     double mix = 0;                       // sum over T of share * median verify ms
 };
 
+struct GpuClock {
+    std::string bus;
+    int sm_mhz = -1, mem_mhz = -1;
+};
+
 struct Result {
     std::string name;   // conv, struct, prose, prefill
     int run = 0;
     long long depth = 0;   // prefill: requested depth in tokens
     Done d;
     int sm_mhz = -1, mem_mhz = -1;
+    std::vector<GpuClock> gpu_clocks;
     WinStats win;
 };
 

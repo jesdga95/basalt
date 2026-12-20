@@ -118,9 +118,10 @@ namespace {
 // memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
 // stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
 // card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
-std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
+std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    if (!all_devices) return a;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return a; }
     for (int d = 0; d < count; ++d)
@@ -130,7 +131,7 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
 }
 }  // namespace
 
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     mapped = 0;
     const Fns& v = fns();
     CUmemAllocationProp prop{};
@@ -146,7 +147,7 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
     };
     CUresult error = v.reserve(&p, n, 0, 0, 0);
     if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
-    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev);
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices);
     uint64_t off = 0;
     for (; off < n;) {
         const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
@@ -188,7 +189,7 @@ unsigned long long map_host(uint8_t* va, uint64_t bytes) {
     size_t g = 0;
     if (va == nullptr || bytes == 0 || !host_prop(prop, g) || bytes % g != 0) return 0;
     const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
-    const std::vector<CUmemAccessDesc> access = host_access(prop.location, current_device());
+    const std::vector<CUmemAccessDesc> access = host_access(prop.location, current_device(), true);
     CUmemGenericAllocationHandle h = 0;
     const char* op = "create";
     CUresult r = v.create(&h, (size_t) bytes, &prop, 0);
@@ -208,10 +209,10 @@ unsigned long long map_host(uint8_t* va, uint64_t bytes) {
     return 0;
 }
 
-uint8_t* reserve(uint64_t bytes) {
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
     const Fns& v = fns();
     CUdeviceptr va = 0;
-    if (!v.ok || v.reserve(&va, (size_t) bytes, 0, 0, 0) != CUDA_SUCCESS) return nullptr;
+    if (!v.ok || v.reserve(&va, (size_t) bytes, (size_t) align, 0, 0) != CUDA_SUCCESS) return nullptr;
     return reinterpret_cast<uint8_t*>(va);
 }
 

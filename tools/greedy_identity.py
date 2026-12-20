@@ -12,8 +12,8 @@ check that its expert count ("peer GPU 1: N experts" in both logs) matches.
 
 --slots: one build, one engine with batch slots. Each prompt runs alone as a solo request, then alone in every slot, then
 all prompts together with the prompt-to-slot order rotated through every slot; each run is compared token by token with
-the solo one. A slot reads its prompt through the batched prompt path, so BASE_SLOTS sets `--short-read 0` and the solo
-request reads it that way too (a short read through the decode windows is a different computation, see
+the solo one. A slot reads its prompt through the batched prompt path, so BASE_SLOTS sets `--short-read 0` (for the models
+that take it) and the solo request reads it that way too (a short read through the decode windows is a different computation, see
 docs/precision/qwen38-flash-next.md#prefill).
 
 Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference (exit 1); exit 2 when an engine fails.
@@ -30,13 +30,17 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 from batch_identity import run_slots  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+
+from serve.flag_table import facts, load, spelling  # noqa: E402
 
 PROMPTS = ("conv", "struct", "prose")
 # flags after `--` replace these
 BASE = ["--spec", "7", "--max-context", "8192"]
 PINNED = ["--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
+# BASE_SLOTS and PINNED hold flags only some models take; each is kept for the models data/flags.toml lists for it
 # --slots: drafting and the prompt and conversation caches off, so every run starts from the prompt alone
 SLOTS = 4
 BASE_SLOTS = ["--max-running", str(SLOTS), "--spec", "0", "--max-context", "8192", "--prompt-cache", "0",
@@ -53,10 +57,27 @@ def model_arch(model_path: str) -> str | None:
     return (meta.get("gguf_kv") or {}).get("general.architecture")
 
 
+def for_arch(args: list[str], arch: str | None) -> list[str]:
+    """`args` without the flags (and values) that data/flags.toml restricts to models other than `arch`."""
+    takes = {}
+    for section in load().values():
+        for key, entry in section.items():
+            if "models" in facts(entry):
+                takes[spelling(key)] = facts(entry)["models"]
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        has_value = i + 1 < len(args) and not args[i + 1].startswith("--")
+        if arch in takes.get(args[i], [arch]):
+            out += args[i:i + 1 + has_value]
+        i += 1 + has_value
+    return out
+
+
 def build_args(model_path: str, extra: list[str]) -> list[str]:
-    """Engine args for `model_path`: qwen4exp-only adaptive-swap pinning is added only for qwen4exp packs."""
-    pinned = PINNED if model_arch(model_path) == "qwen4exp" else []
-    return set_args(["--model", model_path, *BASE], pinned + extra)
+    """Engine args for `model_path`: the pinned flags go to the models that take them."""
+    arch = model_arch(model_path)
+    return set_args(["--model", model_path, *BASE], for_arch(PINNED, arch) + extra)
 
 
 def set_args(args: list[str], extra: list[str]) -> list[str]:
@@ -252,9 +273,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_args(a.model, extra)
     logs = Path(tempfile.mkdtemp(prefix="greedy-identity-"))
     if a.slots is not None:
-        pinned = PINNED if model_arch(a.model) == "qwen4exp" else []
-        return slots_check(a.slots, set_args(["--model", a.model, *BASE_SLOTS], pinned + extra), PROMPTS, prompts,
-                           a.tokens, logs)
+        base = for_arch(PINNED + BASE_SLOTS, arch)
+        return slots_check(a.slots, set_args(["--model", a.model, *base], extra), PROMPTS, prompts, a.tokens, logs)
     results = {}
     for label, engine_bin in (("ref", a.ref), ("new", a.new)):
         r = run(label, engine_bin, args, prompts, a.tokens, logs)

@@ -120,6 +120,17 @@ class EffortTest(unittest.TestCase):
 
 
 class ParserTest(unittest.TestCase):
+    def test_orphan_controls_at_the_end_of_prose(self):
+        tools = [{"name": "read", "parameters": {"type": "object"}}]
+        tail = "\n</parameter>\n</function>\n</tool_call>"
+        for cuts in ((), tuple(range(1, 55))):
+            for end in (tail, tail + "\n", "<tool_call>"):
+                self.assertEqual(split(events("Story." + end, False, tools, cuts)), ("", "Story.", []))
+            for text in ("Example:" + tail + "\nMore", "Example:\n```" + tail):
+                self.assertEqual(split(events(text, False, tools, cuts)), ("", text, []))
+        parser = Qwen4().parser(False, tools)
+        self.assertEqual(split(parser.feed("Literal" + tail) + parser.finish())[1], "Literal" + tail)
+
     def test_compact_thinking_then_the_answer(self):
         for cuts in ((), (5, 9), tuple(range(1, 40, 3))):
             r, c, calls = split(events("let me see</think>The answer is 4.", cuts=cuts))
@@ -128,6 +139,18 @@ class ParserTest(unittest.TestCase):
     def test_thinking_off_is_all_content(self):
         r, c, _ = split(events("Hello.", thinking=False))
         self.assertEqual((r, c), ("", "Hello."))
+
+    def test_native_calls_are_text_without_tools(self):
+        call = "<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+        for tools in (None, []):
+            for thinking, reasoning, content in ((False, "", "Before\n" + call + "\nAfter"),
+                                                 (True, "checking\n" + call, "Answer."),
+                                                 (True, "checking", call + "\nDone.")):
+                text = reasoning + "</think>" + content if thinking else content
+                for cuts in ((), range(1, len(controls(text)))):
+                    evs = events(text, thinking, tools, cuts)
+                    self.assertTrue(all(e.kind in ("reasoning", "content") for e in evs), evs)
+                    self.assertEqual(split(evs), (reasoning, content, []), cuts)
 
     def test_a_call_straight_after_the_thinking(self):
         text = ("need the file</think><tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n"
