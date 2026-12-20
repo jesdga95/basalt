@@ -40,6 +40,8 @@ struct StreamRead {
     const float* norm = nullptr;
     float* out = nullptr;
     void* out_q = nullptr;
+    void* out_mx = nullptr;   ///< prompt read into MXFP8 planes in place of out and out_q
+    uint16_t* out_bf16 = nullptr;   ///< with out_mx on the last read, also round the same float to BF16 for GDP
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -56,8 +58,6 @@ void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* 
 /// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
 void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
                     void* stream);
-/// y = a + b over n values.
-void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
 /// products of FP32 rows on the BF16 tensor cores at near-FP32 precision.
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
@@ -77,21 +77,72 @@ struct MoeBell {
     uint32_t abort;
 };
 constexpr int kMoePairs = kRows * 16;   ///< a session window's (row, slot) pairs at most (a batch window's: rows x 16)
+constexpr int kPeerRows = 64;                ///< rows of a window the card-to-card exchange takes (wider windows use the host)
+constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
+// ---- the peer card's experts without the host: flags and rows go card to card
+//
+// A layer's choices and latent rows are stored into the peer card's memory by a kernel on this card, which then raises the
+// peer's flag for the layer; the peer's chain for the window (queued ahead, a spin on that flag first) computes the
+// experts it holds and stores their rows into this card's `rows` and raises this card's `done` flag; the merge waits for
+// that flag. Both flags count the layer's windows (`sent` is this card's count), so neither side needs the other's epoch.
+// Every wait gives up after kPeerWaitNs and sets `lost` (mapped host memory), which releases every other wait.
+constexpr int kPeerFlagStride = 16;                   ///< u64 words between two layers' flags
+constexpr unsigned long long kPeerWaitNs = 10000000000ull;
+/// One layer's wires as the main card's kernels see them.
+struct PeerLink {
+    unsigned long long* go = nullptr;           ///< the peer's flag for the layer
+    int32_t* ids = nullptr;                     ///< the peer's [kPeerPairs] choices
+    float* lat = nullptr;                       ///< the peer's [kPeerRows][width] latent rows
+    unsigned long long* sent = nullptr;         ///< this card's count of the layer's sends
+    unsigned* arrive = nullptr;                 ///< this card's block counter of the send
+    const unsigned long long* done = nullptr;   ///< this card's flag, raised by the peer to the send count
+    const float* rows = nullptr;                ///< this card's [kPeerPairs][width], the peer's rows by pair
+    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where the peer computes the expert
+    volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
+};
+/// One layer's wires as the peer card's kernels see them.
+struct PeerChain {
+    const unsigned long long* go = nullptr;     ///< this card's flag for the layer
+    unsigned long long* last = nullptr;         ///< the go value the last window took
+    unsigned long long* done = nullptr;         ///< the main card's flag
+    volatile int32_t* lost = nullptr;
+    int layer = 0;
+    int live = 0;                               ///< 0: no waits and no stores (a warm-up launch loads the kernels)
+};
+/// Main card: stores ids [rows * k] and x [rows][width] into the peer and raises its flag for the layer.
+void peer_send(const PeerLink& link, const int32_t* ids, const float* x, int rows, int k, int width, void* stream);
+/// Main card: waits for the peer's flag of the layer's last send (the last layer's, once the window is done). With `warm`,
+/// more blocks pull `warm_bytes` from it into L2 while the flag is awaited (the next weights to read).
+void peer_wait(const PeerLink& link, void* stream, const void* warm = nullptr, size_t warm_bytes = 0);
+/// Peer card: waits for the layer's next go and takes it.
+void peer_take(const PeerChain& c, void* stream);
+/// Peer card: `bytes` of `out` (the grouped kernels' rows by pair) to `rows` on the main card (device `to`) through the copy
+/// engines (a kernel storing across the link is several times slower), then the main card's flag. `from`: this card.
+void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes, int to, int from, void* stream);
+
 /// `rows` at most kBatchCap, rows * k at most 16 * kBatchCap. When a pair's expert is off the card (tab[e] == 0): advances `seq` (device), publishes the choices to ids_m and the
 /// experts' inputs x[r] of the rows with such a pair to x_m (width floats each, mapped), then the ticket and the ring.
 /// `peer_only`: the ring asks for the second card's pairs alone (a drafter's layer, whose table marks only those).
+/// With `peer_has` ([n_expert], non-zero: the peer card computes the expert, see PeerLink; not with `peer_only`) the pairs of
+/// those experts are neither rung nor published (their ids_m entries are -1): the host only sees the pairs the CPU computes.
 void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* x, int width, int layer,
-              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false);
-/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`. With
+              float* x_m, int32_t* ids_m, MoeBell* bell, uint32_t* seq, void* stream, bool peer_only = false,
+              const uint8_t* peer_has = nullptr);
+/// Pair p off the card takes row p of `host_rows` (mapped) into row p of `out` once the bell's done matches `seq`; with
+/// `link` (link.has non-null) a pair the peer card computes takes its row from link.rows instead (the peer's flag has been
+/// waited for by peer_wait, which the caller launches first). With
 /// `warm`, while some pair waits on the host, more blocks pull `warm_bytes` from `warm` into L2 (the next weights to read).
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
-               size_t warm_bytes = 0);
+               size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
 /// The shapes of one DeltaProduct layer.
 struct GdpShape {
+    static constexpr int kConvRows = 32;   ///< rows sharing one initial set of convolution inputs
+    int tiles(int rows) const { return (rows + kConvRows - 1) / kConvRows; }
+    int64_t history_floats(int rows) const { return (int64_t) tiles(rows) * (conv - 1) * conv_cols(); }
     int heads = 24, n = 3;    ///< heads, Householder steps a token
     int conv = 4;             ///< the causal convolution's taps
     int q_cols() const { return heads * kGdpK; }
@@ -121,20 +172,26 @@ void gdp_prep(float* conv, float* ab, int64_t ld_ab, const float* a_log, const f
 void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* state, int rows, const GdpShape& s,
                    float* out, float* in_copy, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias,
                    void* stream);
+/// Prepare a prompt in place in the first conv_cols() values of each projection, leaving its gate intact.
+/// Advance the convolution state and use history_floats(rows) scratch floats. At least conv - 1 rows.
+void gdp_conv_prompt(float* proj, int64_t ld, const float* w, float* state, int rows, const GdpShape& s,
+                     float* history, float* ab, int64_t ld_ab, const float* a_log, const float* dt_bias, void* stream);
 /// The recurrence over the call's rows in order from `state` (fp32 [heads][kGdpV][kGdpK]), the state after the last row
 /// into `state_out` (it may be `state`): each row decays the state by its decay, then for each step j moves it toward v_j
 /// along k_j by beta_j; the row's output is state . q / sqrt(kGdpK) into out [rows][heads][kGdpV] (null: none). conv and
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
+/// Replay the kept prefix of a window in place across the layers, each with kRows of conv and ab records.
+void gdp_commit(const float* conv, const float* ab, float* state, int layers, int kept, const GdpShape& s, void* stream);
 /// A prompt slice's records for gdp_scan_prompt: per row and head the decay, the betas, the inner products k_i . k_j (i < j,
-/// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the rows gdp_prep left in `conv`, in 16 floats at
+/// pair order (0,1), (0,2) .. (n-2,n-1)) and k_j . q of the prepared rows in `conv` (`ld` apart), in 16 floats at
 /// ab + r * ld_ab + heads * (1 + n) + h * rec_n (ld_ab at least heads * (1 + n + rec_n), a multiple of 4).
-void gdp_gram(const float* conv, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
+void gdp_gram(const float* conv, int64_t ld, float* ab, int64_t ld_ab, int rows, const GdpShape& s, void* stream);
 /// gdp_scan of a prompt slice from the inner products gdp_gram wrote: the same recurrence, each row's dots with the state
 /// reduced together in one pass and the steps' coupling from the inner products, so a row costs one reduction chain rather
 /// than one a step (the sums associate differently from gdp_scan's).
-void gdp_scan_prompt(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
+void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
                      const GdpShape& s, float* out, void* stream);
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
@@ -155,10 +212,11 @@ void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows,
                         void* stream);
 /// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
+enum class GdpCodes { Q8_1, MXFP8 };
 /// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
-/// apart. With `yq`, also y's q8_1 codes (the bits of basalt::kernels::native_quantize_q8_1 of y).
+/// apart. Write y as q8_1 blocks or MXFP8 planes in `codes`, and optionally the unrounded floats in `y`.
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* yq, void* stream);
+                   float* y, void* codes, GdpCodes format, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
@@ -219,6 +277,8 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
                       const uint8_t* const* row_kv = nullptr);
+/// Row count for a full prompt pass within the score buffer's limit, leaving the last pass its remaining rows.
+int sdsa_pass_rows(int limit, void* stream);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

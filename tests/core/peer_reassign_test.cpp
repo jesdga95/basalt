@@ -41,6 +41,16 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
     PeerExperts peer;
     check(peer.prepare(1, src, layers, experts, dim, dim, err), err);
     check(peer.open_slots(std::vector<int64_t>(2, (int64_t) bytes), err), err);
+    if (!exclusive) {
+        check(peer.open_scratch(1, bytes, err), err);
+        const int available = peer.scratch_free();
+        // A nonempty copy from a null source is rejected at submission.
+        check(!peer.fetch(2, nullptr, bytes), "published a rejected peer fetch");
+        check(cudaGetLastError() == cudaSuccess, "peer fallback left a pending CUDA error");
+        check(!peer.fetched(2) && peer.scratch_free() == available && peer.scratch_fits(bytes), "lost peer scratch");
+        check(peer.run_fetched(err), err);
+        check(peer.fetch(3, src.blob(0, 3), bytes) && peer.fetched(3), "could not reuse peer scratch");
+    }
     check(peer.slot_stats().unaccounted == 2, "slots without an owner");
     for (int e = 0; e < 2; ++e) {
         peer.admit(0, e, e);

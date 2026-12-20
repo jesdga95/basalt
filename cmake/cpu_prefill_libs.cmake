@@ -39,6 +39,7 @@ if(BUILD_TESTING)
     tests/program/prefix_anchor_test.cpp
     tests/program/prompt_parts_test.cpp
     tests/program/batch_plan_test.cpp
+    tests/program/park_route_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
   target_link_libraries(program_header_tests PRIVATE platform warnings)
@@ -47,7 +48,8 @@ if(BUILD_TESTING)
   add_executable(kernels_header_tests
     tests/kernels/kernels_header_suite_main.cpp
     tests/kernels/bf16_bits_test.cpp
-    tests/kernels/route_lossy_test.cpp)
+    tests/kernels/route_lossy_test.cpp
+    tests/kernels/sampler_rows_batchable_test.cpp)
   target_include_directories(kernels_header_tests PRIVATE include)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()

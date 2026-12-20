@@ -84,6 +84,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_q6_k.cu
     src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
     src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/expert_plan.cu
+    src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
@@ -242,6 +244,12 @@ if(BUILD_TESTING)
   basalt_embed_manifest(peer_reassign_test)
   basalt_gpu_test(NAME peer_reassign_test COMMAND peer_reassign_test)
   set_tests_properties(peer_reassign_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+  add_executable(peer_capacity_test tests/core/peer_capacity_test.cpp)
+  target_link_libraries(peer_capacity_test PRIVATE tiers)
+  basalt_embed_manifest(peer_capacity_test)
+  basalt_cpu_test(NAME peer_capacity_test COMMAND peer_capacity_test)
+  set_tests_properties(peer_capacity_test PROPERTIES TIMEOUT 60)
 
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)

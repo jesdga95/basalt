@@ -2,7 +2,7 @@
 checked against mistral_common 1.13.1), and the incremental parser of reasoning, content and calls."""
 import unittest
 
-from serve.models import dialect_for
+from serve.models import Dialect, dialect_for
 from serve.models.mistral5 import Mistral5, Mistral5Parser, Mistral5Template
 
 tool = {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}
@@ -39,12 +39,12 @@ cases = {
 }
 
 
-def parse(pieces, **kw):
+def parse(pieces, capped=False, **kw):
     p = Mistral5Parser(**kw)
     events = []
     for piece in pieces:
         events += p.feed(piece)
-    events += p.finish()
+    events += p.finish(capped=True) if capped else p.finish()
     return events
 
 
@@ -70,6 +70,32 @@ class RenderTests(unittest.TestCase):
                                          {"role": "user", "content": [picture, {"type": "text", "text": "c"}]}])
         self.assertTrue(out.endswith("[INST]a[IMG]b[IMG]c[/INST]"))
 
+    def test_a_picture_after_all_of_a_user_turns_text_leads_the_turn(self):
+        picture, text = {"type": "image"}, lambda t: {"type": "text", "text": t}
+        user = lambda *content: {"role": "user", "content": list(content)}
+        for messages, want in (([user(text("a"), picture)], "[INST][IMG]a[/INST]"),
+                               ([user(text("a"), text("b"), picture)], "[INST][IMG]ab[/INST]"),
+                               ([user(text("a")), user(text("b"), picture)], "[INST][IMG]a\n\nb[/INST]"),
+                               ([user(text("a")), user(picture)], "[INST][IMG]a[/INST]"),
+                               ([user(picture, text("a"))], "[INST][IMG]a[/INST]"),
+                               ([user(picture)], "[INST][IMG][/INST]"),
+                               ([user(text("a"), picture, text("b"))], "[INST]a[IMG]b[/INST]"),
+                               ([user(text("a"), picture), user(text("b"))], "[INST]a[IMG]b[/INST]"),
+                               ([user(text("a"), picture, picture)], "[INST]a[IMG][IMG][/INST]"),
+                               ([user(picture, text("a"), picture)], "[INST][IMG]a[IMG][/INST]"),
+                               ([user(text("a"), picture), user(text("b"), picture)], "[INST]a[IMG]b[IMG][/INST]")):
+            with self.subTest(messages=messages):
+                self.assertTrue(Mistral5Template().render(messages).endswith(want))
+        prompt, plain, _ = Mistral5Template().render_spans([user(text("say [IMG]"), picture)])
+        self.assertTrue(prompt.endswith("[INST][IMG]say [IMG][/INST]"))
+        self.assertEqual(prompt[slice(*plain[-1])], "say [IMG]")
+
+    def test_a_picture_after_the_text_of_a_tool_result_keeps_its_place(self):
+        call = {"role": "assistant", "content": "", "tool_calls": [tc("a", "f", "{}")]}
+        result = {"role": "tool", "content": [{"type": "text", "text": "a"}, {"type": "image"}]}
+        out = Mistral5Template().render([{"role": "user", "content": "x"}, call, result])
+        self.assertTrue(out.endswith("[TOOL_RESULTS]a[IMG][/TOOL_RESULTS]"))
+
     def test_a_picture_in_a_tool_result_keeps_its_place_and_one_in_a_reply_is_refused(self):
         from serve.frontend import TemplateRequestError
         picture = {"type": "image"}
@@ -81,6 +107,30 @@ class RenderTests(unittest.TestCase):
             self.assertTrue(out.endswith("[TOOL_RESULTS]a[IMG]b[/TOOL_RESULTS]"))
         with self.assertRaises(TemplateRequestError):
             Mistral5Template().render([{"role": "user", "content": "x"}, {"role": "assistant", "content": [picture]}])
+
+    def test_a_json_response_format_puts_its_schema_in_the_settings(self):
+        # the settings' names in order and the schema as the request wrote it, non-ASCII text kept
+        d, t = Mistral5(), Mistral5Template()
+        schema = {"type": "object", "properties": {"z": {"type": "string", "description": "café"}, "a": {"type": "number"}},
+                  "required": ["z", "a"], "additionalProperties": False}
+        text = ('{"type": "object", "properties": {"z": {"type": "string", "description": "café"}, "a": {"type": "number"}}, '
+                '"required": ["z", "a"], "additionalProperties": false}')
+        any_json = '{"anyOf": [{"type": "object"}, {"type": "array"}]}'
+        named = {"type": "json_schema", "json_schema": {"name": "w", "schema": schema}}
+        strict = {"type": "json_schema", "json_schema": {"name": "w", "description": "x", "schema": schema, "strict": True}}
+        for fmt, effort, settings in ((named, "high", f'{{"json_schema": {text}, "reasoning_effort": "high"}}'),
+                                      (strict, "max", f'{{"json_schema": {text}, "reasoning_effort": "max"}}'),
+                                      ({"type": "json_object"}, "low", f'{{"json_schema": {any_json}, "reasoning_effort": "low"}}'),
+                                      ({"type": "text"}, "high", '{"reasoning_effort": "high"}'),
+                                      (None, "high", '{"reasoning_effort": "high"}')):
+            with self.subTest(response_format=fmt, effort=effort):
+                out = t.render([{"role": "user", "content": "x"}], reasoning_effort=effort, **d.format_kwargs(fmt))
+                self.assertEqual(out, f"<s>[MODEL_SETTINGS]{settings}[/MODEL_SETTINGS][INST]x[/INST]")
+        out = t.render([{"role": "user", "content": "x"}], tools=[tool], **d.format_kwargs(named))
+        self.assertEqual(out, '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": '
+                              '{"type": "object", "properties": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{"json_schema": ' + text +
+                              ', "reasoning_effort": "high"}[/MODEL_SETTINGS][INST]x[/INST]')
+        self.assertEqual(Dialect().format_kwargs(named), {})       # a model whose prompt states no schema takes none
 
     def test_thinking_off_asks_for_low(self):
         out = Mistral5Template().render([{"role": "user", "content": "x"}], enable_thinking=False)
@@ -103,6 +153,25 @@ class ParserTests(unittest.TestCase):
                 calls = [e.call for e in ev if e.kind == "tool_call"]
                 self.assertEqual([c.name for c in calls], ["get_weather", "f"])
                 self.assertEqual(calls[0].arguments, {"city": "Paris"})
+
+    def test_a_call_the_token_cap_cuts_is_dropped_not_text(self):
+        head, call = "[THINK]t[/THINK]Looking.", '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        content = lambda ev: "".join(e.text for e in ev if e.kind == "content")
+        for end in (len("[TOOL_CALLS]"), call.index("ather"), call.index("{"), call.index("Paris") + 2, len(call) - 1):
+            for step in (1, 7, len(head) + end):
+                for stream in (True, False):
+                    with self.subTest(end=end, step=step, stream=stream):
+                        text = head + call[:end]
+                        ev = parse([text[i:i + step] for i in range(0, len(text), step)], capped=True, stream_tools=stream)
+                        self.assertEqual(content(ev), "Looking.")
+                        self.assertFalse([e for e in ev if e.kind == "tool_call"])
+        # a call that is whole at the cap is a call, and the calls before a cut one are kept
+        whole = parse([head + call], capped=True)
+        self.assertEqual([(e.call.name, e.call.arguments) for e in whole if e.kind == "tool_call"], [("get_weather", {"city": "Paris"})])
+        two = parse([head + call + '[TOOL_CALLS]f[ARGS]{"a": '], capped=True)
+        self.assertEqual(([e.call.name for e in two if e.kind == "tool_call"], content(two)), (["get_weather"], "Looking."))
+        # at a stop the arguments that do not parse are still the model's own text
+        self.assertEqual(content(parse([head + call[:-3]])), 'Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Pari')
 
     def test_dialect_is_registered(self):
         self.assertIsInstance(dialect_for("mistral5"), Mistral5)
