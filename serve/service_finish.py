@@ -7,6 +7,9 @@ import time
 from serve.service_core import done_line, prompt_tokens_seen, request_timings
 
 
+_COUNTER_GROUPS = (("drafts_offered", "drafts_accepted"), ("hits", "lookups"), ("offloaded",), ("file_reads",))
+
+
 class ServiceFinish:
     """Service's request accounting: what a request writes to the status, the totals, the history and the log."""
 
@@ -18,7 +21,7 @@ class ServiceFinish:
             st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
                       generated=0, started=time.time(), first_token=None, tool=None, tail="",
                       path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
-                      window_tokens=None,
+                      window_tokens=None, pass_counts=None,
                       max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
                       api="anthropic" if path == "/v1/messages" else "openai",
                       model=getattr(self.request_ctx, "model", None) or self.model)
@@ -28,23 +31,35 @@ class ServiceFinish:
             self.last_request_at = time.time()
             rate.clear()                    # drop the previous request's samples
 
-    def _count_pass(self, st, run_last, counted_last, timed_last, pass_tokens):
-        """Add one engine pass's windows and decode time to the request's status; the `last` records counted so far."""
+    def _count_pass(self, st, run_last, pass_last0, pass_tokens):
+        """Count this pass once after draining its generator, including a soft stop or disconnect."""
         with self.status_lock:
             st["run_windows"] = st["run_tokens"] = 0
-            if isinstance(run_last, dict) and run_last is not counted_last and run_last.get("windows"):
+            if not isinstance(run_last, dict) or run_last is pass_last0:
+                return  # no new DONE
+            # Each engine record already includes its runs. Keep only counters reported by every pass.
+            totals = st["pass_counts"]
+            if totals is None:
+                totals = st["pass_counts"] = {key: 0 for group in _COUNTER_GROUPS for key in group}
+            for group in _COUNTER_GROUPS:
+                if group[0] not in totals:
+                    continue
+                if all(run_last.get(key) is not None for key in group):
+                    for key in group:
+                        totals[key] += run_last[key]
+                else:
+                    for key in group:
+                        del totals[key]
+            if run_last.get("windows"):
                 # the pass's windows as the engine counted them over all its runs (solo and slot)
                 st["windows"] = (st.get("windows") or 0) + run_last["windows"]
                 st["window_tokens"] = (st.get("window_tokens") or 0) + pass_tokens
-                counted_last = run_last
-            if isinstance(run_last, dict) and run_last is not timed_last and run_last.get("decode_ms"):
+            if run_last.get("decode_ms") is not None:
                 # a request that took several passes (a thinking budget closed, answer now) decoded in all
                 # of them: its rate is every pass's tokens over every pass's time, not the last pass's
                 st["decode_ms"] = (st.get("decode_ms") or 0.0) + float(run_last["decode_ms"])
                 st["decoded"] = (st.get("decoded") or 0) + int(run_last.get("generated") or 0)
                 st["passes"] = (st.get("passes") or 0) + 1
-                timed_last = run_last
-        return counted_last, timed_last
 
     def _settle_request(self, st, par, path, *, ids, n, finish, cancel, engine_last0, before, reused0, prompt_ms0,
                         arrived, admitted, kv_refused, cut_thinking, raw_ids):
@@ -57,6 +72,11 @@ class ServiceFinish:
                 # same object as before: no DONE arrived
                 last = dict(getattr(self.engine, "last", {}) or {}) \
                     if getattr(self.engine, "last", None) is not engine_last0 else {}
+                counts = st["pass_counts"]
+                if last and counts is not None:
+                    for group in _COUNTER_GROUPS:
+                        for key in group:
+                            last[key] = counts.get(key)
                 if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
                     last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
                 timings = self._finish_request(
@@ -95,7 +115,7 @@ class ServiceFinish:
         started = st.get("started", time.time())
         hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
         # experts read over PCIe or computed elsewhere are not in the hit rate's lookups
-        routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
+        routed = last["lookups"] + (last.get("offloaded") or 0) if last.get("lookups") is not None else 0
         pcie_share = round(last["offloaded"] / routed, 3) if last.get("offloaded") is not None and routed else None
         ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
         seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read

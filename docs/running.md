@@ -135,6 +135,8 @@ The API's `timings` object and the matching `done`-line values are request-level
 
 When the engine reports decode windows, `timings.decode_windows` counts them and `timings.decode_window_tokens` counts output tokens from those passes. Dividing the latter by the former gives the server log's `dl` before rounding. The counts include prompt-lookup windows and are independent of draft acceptance.
 
+`timings.draft_n` and `timings.draft_n_accepted` count drafts offered and accepted across all engine passes of a reply, including thinking and the answer. The log and request history compute expert hit and transfer rates from pooled counts. An optional counter is available only when every pass that returned a completion record reported it. A reported zero counts. Engine work can differ from the client token total when a pass stops early or the server closes a thinking block.
+
 When the engine reports its net read time, `timings.read_ms` is the prompt read from the engine's RESUME to the read's end, the conversation restore's time left out, summed over the request's engine runs, and `timings.read_per_second` counts the newly read tokens per second of it. An engine that reports no read time leaves both out.
 
 The engine's own `basalt ...` lines go to `~/.cache/basalt/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
