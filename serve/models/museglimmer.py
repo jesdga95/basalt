@@ -166,10 +166,12 @@ class GlimmerParser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call."""
+        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
+        cut before that is dropped, not sent as text."""
         out: list[Event] = []
         if self.state == "call":
-            self._emit_calls(out, self.buf)
+            if parse_calls(self.buf, self.tools):
+                self._emit_calls(out, self.buf)
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(Event(self.state, self.buf))
@@ -241,6 +243,8 @@ class MuseGlimmer(Dialect):
     stop_texts = (EOT, END_TEXT)
     # reasoning that reached its budget ends its message; the next message opens and the model names its recipient
     reasoning_close = EOM + START + ROLE
+    closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
+    late_system = True                  # the template writes a system turn wherever the conversation holds one
     answer_lead = ""
     call_newlines = 0
     image_pad = IMAGE_PAD
@@ -286,7 +290,9 @@ class MuseGlimmer(Dialect):
         return GlimmerParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 
     def literal_tags(self, controls):
-        own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS)}
+        # the template breaks "<|", "<image>" and "<video>" in every text ("< |", "< video>") to keep it from reading as
+        # a marker; marked, they are encoded as text anyway, and code and HTML arrive as they were written
+        own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS + ("<|", "<image>", "<video>"))}
         tags = {**frontend.literal_tags(controls), **own}
         return dict(sorted(tags.items(), key=lambda kv: -len(kv[0])))
 

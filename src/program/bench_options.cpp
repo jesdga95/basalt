@@ -131,7 +131,9 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         }
         else if (a == "-p") {
             o.sel_prefill = true;
-            for (const auto& d : split(next("-p"), ',')) {
+            const auto depths = split(next("-p"), ',');
+            if (err.empty() && depths.empty()) err = "-p needs at least one depth";
+            for (const auto& d : depths) {
                 long long t = 0;
                 if (!parse_depth(d, t)) { err = "-p: bad depth " + d; return false; }
                 o.depths.push_back(t);
@@ -139,6 +141,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         } else if (a == "-t") {
             o.sel_decode = true;
             o.decode = split(next("-t"), ',');
+            if (err.empty() && o.decode.empty()) err = "-t needs at least one fixture";
         } else if (a == "--quality") {
             o.quality = true;
             o.quality_ref = next("--quality");

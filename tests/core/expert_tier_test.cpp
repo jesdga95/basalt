@@ -328,19 +328,55 @@ int main() {
             run(400);
             CHECK(bytes_right());
             for (int l = 0; l < kLayers; ++l) CHECK(held(l) == before[l]);
+            // A scratch loan keeps the same prefix, even across a retry. Writing the entire
+            // borrowed range must leave every retained expert intact.
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            const uint64_t need = (uint64_t) free_b - tier.free_floor() + arena / 2;
+            CHECK(tier.lend(need, true, arena));
+            CHECK(tier.slots() == kept);
+            CHECK(!tier.lend(need));   // the same pages cannot be lent to an allocation and scratch together
+            const uint64_t lent = tier.lent_bytes();
+            CHECK(lent >= arena / 2 && tier.lent_data() != nullptr);
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + lent + spec.lend_segment, true));
+            CHECK(tier.slots() > 0 && tier.slots() < kept && tier.lent_bytes() > lent);
+            int copies = 0;
+            std::vector<uint8_t> back(blob);
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) {
+                    const uint8_t* p = tier.lent_copy(l, e, tier.lent_bytes());
+                    if (!p) continue;
+                    ++copies;
+                    const size_t end = (size_t) (p - tier.lent_data()) + blob;
+                    CHECK(!tier.locate(l, e).dev && tier.lent_copy(l, e, end) == p && !tier.lent_copy(l, e, end - 1));
+                    CHECK(cudaMemcpy(back.data(), p, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                    CHECK(!std::memcmp(back.data(), data.data() + ((size_t) l * kExperts + e) * blob, blob));
+                }
+            CHECK(copies > 0);
+            CHECK(cudaMemset(tier.lent_data(), 0x5a, tier.lent_bytes()) == cudaSuccess);
+            CHECK(cudaDeviceSynchronize() == cudaSuccess);
+            CHECK(bytes_right());
+            CHECK(tier.reclaim(err, true));
+            CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr && tier.slots() == full);
+            CHECK(bytes_right());
+            run(200);
+            CHECK(bytes_right());
             // a lend that the arena cannot cover gives nothing up
             core::gpu_mem_info(&free_b, &total_b);
             CHECK(!tier.lend((uint64_t) free_b - tier.free_floor() + 4 * arena));
             CHECK(tier.slots() == full);
-            // a part lent, then all of it (a prompt that needs more): reclaim opens the whole arena, which lends in parts again
-            core::gpu_mem_info(&free_b, &total_b);
-            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
-            tier.lend_all();
-            CHECK(tier.slots() == 0 && !tier.partial_lend());
-            CHECK(tier.reclaim(err));
-            CHECK(tier.slots() == full && tier.partial_lend());
-            run(400);
-            CHECK(bytes_right());
+            // Even a mapped loan ends when a prompt gives up the entire arena.
+            for (bool scratch : {false, true}) {
+                CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+                CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2, scratch));
+                CHECK((tier.lent_data() != nullptr) == scratch);
+                tier.lend_all();
+                CHECK(tier.lent_bytes() == 0 && tier.lent_data() == nullptr);
+                CHECK(tier.slots() == 0 && !tier.partial_lend());
+                CHECK(tier.reclaim(err));
+                CHECK(tier.slots() == full && tier.partial_lend());
+                run(400);
+                CHECK(bytes_right());
+            }
             core::gpu_mem_info(&free_b, &total_b);
             CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + arena / 2));
             CHECK(tier.slots() > 0 && tier.slots() < full);

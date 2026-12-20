@@ -8,7 +8,7 @@ from serve.engine.errors import EngineStarting, ModelBusy
 from serve.frontend import EFFORT_TIERS, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
-from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES
+from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
@@ -244,10 +244,15 @@ class ServicePrompt:
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
         except BaseException:
-            if self.embeddings.path:
-                Path(self.embeddings.path).unlink(missing_ok=True)
-                self.embeddings.path = None
+            self.drop_embeddings()
             raise
+
+    def drop_embeddings(self) -> None:
+        """Remove the file of rows this thread's request was given for its images, if it is still there. A run removes it
+        at its end; a request whose client left before the run began (a stream's first event) ends here."""
+        path, self.embeddings.path = getattr(self.embeddings, "path", None), None
+        if path:
+            _unlink_quietly(Path(path))
 
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
@@ -285,9 +290,7 @@ class ServicePrompt:
         try:
             return len(self._prompt_ids(messages, tools, self.thinking_kwargs(kwargs), force, image_access, media))
         finally:
-            if self.embeddings.path:
-                Path(self.embeddings.path).unlink(missing_ok=True)
-                self.embeddings.path = None
+            self.drop_embeddings()
 
     def _prepare(self, messages, tools, kwargs, max_new, force, image_access):
         media = media_of(messages)
@@ -501,9 +504,7 @@ class ServicePrompt:
         except ValueError as e:
             return e
         finally:
-            if self.embeddings.path:
-                Path(self.embeddings.path).unlink(missing_ok=True)
-                self.embeddings.path = None
+            self.drop_embeddings()
         return None
 
     def _encode_media(self, media, images, videos, image_access) -> tuple[list, float]:
