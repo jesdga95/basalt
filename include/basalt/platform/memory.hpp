@@ -366,11 +366,12 @@ uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping
 /// engine, whose GPU state the driver holds in RAM until the wake. Unpausing judges a fresh reading before it returns.
 void ram_guard_pause(bool paused);
-/// On Windows, a new allocation must fit inside both free physical RAM (`avail_phys`) and free commit charge
-/// (`avail_commit`, RAM plus page file). Returning their minimum keeps sizing, parking admission and the RAM guard
-/// from overrunning the commit limit while physical RAM still looks free.
+/// A successful Windows reading is bounded by both free physical RAM and remaining commit.
+/// Zero means a failed query to the guard and the RAM planner. Encode exhaustion as one byte,
+/// below a single page, so the guard still sees the hard floor and the planner sees a known limit.
 inline uint64_t capped_commit_available(uint64_t avail_phys, uint64_t avail_commit) {
-    return avail_phys < avail_commit ? avail_phys : avail_commit;
+    const uint64_t available = avail_phys < avail_commit ? avail_phys : avail_commit;
+    return available == 0 ? 1 : available;
 }
 
 /// Minimum allocation size backed directly by the OS on platforms whose CRT heap retains freed large blocks.
