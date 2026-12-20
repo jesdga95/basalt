@@ -123,8 +123,7 @@ int main() {
         spec.n_layers = kLayers;
         spec.n_expert = kExperts;
         spec.top_k = 1;
-        spec.n_embd = kDim;
-        spec.n_ff = kDim;
+        spec.n_embd = spec.n_ff = kDim;
         for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
         spec.path = path;
         spec.fd = fd;
@@ -142,8 +141,7 @@ int main() {
         if (ok) {
             core::Loader loader;
             ok = loader.run(plan, err);
-            // RAM homes exist before attach records which layers CUDA can access as pinned memory.
-            if (ok) CHECK(tier.host_blob(0, 0) && !tier.pinned_blob(0, 0));
+            if (ok) CHECK(tier.host_blob(0, 0) && !tier.pinned_blob(0, 0));  // attach records CUDA pinning
             if (ok) ok = tier.attach(err);
         }
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
