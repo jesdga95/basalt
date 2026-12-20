@@ -190,14 +190,13 @@ __global__ void native_small_mmvq_kernel(const Weight* __restrict__ w,
 // for all of them; each column's sums are the one-column kernel's in the same order, so it is BITWISE a one-column
 // call on that column, like native_mmvq_multi_kernel's exact layout (which this replaces for Q8_0).
 // The body takes the block's index `bx` (blockIdx.x in its own launch; a segment's own index in a segmented launch).
-template<bool SmallK, bool Stream, int NCOLS>
+template<bool SmallK, bool Stream, int NCOLS, int NPRE = 3>
 __device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
                                                float* __restrict__ y, int n_in, int n_out, int bx) {
     static_assert(NCOLS == 1 || !SmallK, "columns take the one-row layout");
     constexpr int Qi = 8;
     constexpr int ROWS = SmallK ? WARPS : 1;
     constexpr int BLOCKS_PER_ITER = 2 * WARPS * WARP / Qi;
-    constexpr int NPRE = 3;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * bx;
     const int blocks_per_row = n_in / 32;
@@ -287,12 +286,14 @@ __device__ __forceinline__ void small_q80_body(const Q80Block* __restrict__ w, c
     }
 }
 
-template<bool SmallK, bool Stream = false, int NCOLS = 1>
+// Streaming rows stage only the first iteration. The remaining loads can
+// overlap the dot products without keeping three sets of packed words live.
+template<bool SmallK, bool Stream = false, int NCOLS = 1, int NPRE = Stream ? 1 : 3>
 __launch_bounds__(WARPS * WARP, NCOLS > 1 ? 8 : 1)
 __global__ void native_small_q80_kernel(const Q80Block* __restrict__ w,
                                         const Q81Block* __restrict__ x,
                                         float* __restrict__ y, int n_in, int n_out) {
-    small_q80_body<SmallK, Stream, NCOLS>(w, x, y, n_in, n_out, int(blockIdx.x));
+    small_q80_body<SmallK, Stream, NCOLS, NPRE>(w, x, y, n_in, n_out, int(blockIdx.x));
 }
 
 // A segmented launch: up to three row ranges of one matrix, each with its own input and output, the blocks of segment

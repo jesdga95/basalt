@@ -195,8 +195,13 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     // measured slower: the preloaded words cost occupancy where the activation loads bind)
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS <= 3) {
         if (n_in / F::DIV >= F::BPI) {
-            launch_pdl(native_small_q80_kernel<false, false, NCOLS>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in,
-                       n_out);
+            // At three columns, or two with work left after three iterations,
+            // stage one iteration before the wait. Short two-column rows can
+            // stage the whole row. Both paths visit the same blocks in order.
+            const bool brief = NCOLS == 3 || (NCOLS == 2 && n_in / F::DIV > 3 * F::BPI);
+            const auto kernel = brief ? native_small_q80_kernel<false, false, NCOLS, 1>
+                                      : native_small_q80_kernel<false, false, NCOLS>;
+            launch_pdl(kernel, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in, n_out);
             return;
         }
     }

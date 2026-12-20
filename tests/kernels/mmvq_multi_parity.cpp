@@ -633,6 +633,9 @@ int q80_mma_edges_section(cudaStream_t s) {
     constexpr int Q8_0 = 8, BYTES = 34;
     struct Edge { int n_in, n_out, w_off, t_lo, t_hi; const char* tag; };
     const Edge edges[] = {
+        {3072,   517, 0, 2, 3, "three passes"},
+        {3104,   517, 0, 2, 3, "one more block"},
+        {5120,  2304, 0, 2, 3, "five passes"},
         {1024,   517, 0, 7, 8, "min-K nb=32"},
         {1056,   517, 0, 7, 8, "odd nb=33"},
         {1280,   517, 4, 7, 8, "4B-aligned w"},
