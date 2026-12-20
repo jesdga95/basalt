@@ -77,7 +77,9 @@ _BETWEEN_TOKENS = frozenset((
     "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
     "<|content_tool_error|>", "<|content_invoke_tool_text|>",
     "<|end_message|>", "<|content_model_end_sampling|>",
+    "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
 ))
+_FRAMING_STATES = frozenset(("between", "header"))
 
 
 class Channels:
@@ -119,15 +121,21 @@ class Channels:
             entry = None                                 # the thinking's close: in neither text
             if not any(ev.kind == "reasoning" and ev.text for ev in evs):
                 self.pending.clear()                     # (held pieces of the tag)
-        elif state0 != "between" and state1 == "between":
+        elif state0 not in _FRAMING_STATES and state1 in _FRAMING_STATES:
             if state0 in ("content", "literal_call") and not any(ev.kind == "content" and ev.text for ev in evs):
                 self._drop_tag(entry)
+            elif state0 == "call" and entry is not None:
+                self._drop_tag(entry)
             entry = None                                 # a block's close (or an unclosed block's next header)
-        elif state0 == "between":
-            if state1 != "between":
-                self.frame.clear()                       # header/opener tokens before the block's body
-                if not shows and state1 in ("reasoning", "content"):
-                    entry = None                         # block opener tag (<|content_thinking|>, <|content_text|>, ...)
+        elif state0 in _FRAMING_STATES:
+            if state1 not in _FRAMING_STATES:
+                if shows and self.frame:
+                    self.pending.extend(self.frame)      # malformed/overlong header fell back to body text
+                    self.frame.clear()
+                else:
+                    self.frame.clear()                   # header/opener tokens before the block's body
+                    if not shows and (state1 in ("reasoning", "content") or state0 == "header"):
+                        entry = None                     # block/message opener tag (<|content_thinking|>, <|content_text|>, <|message|>)
             elif not shows:
                 if entry is not None and entry["token"] not in _BETWEEN_TOKENS:
                     self.frame.append(entry)
@@ -135,7 +143,7 @@ class Channels:
             elif self.frame:
                 self.pending.extend(self.frame)
                 self.frame.clear()
-        if entry is not None and (state0 == "between" or state1 == "between") and entry["token"] in _BETWEEN_TOKENS:
+        if entry is not None and (state0 in _FRAMING_STATES or state1 in _FRAMING_STATES) and entry["token"] in _BETWEEN_TOKENS:
             entry = None
         if entry is not None:
             self.pending.append(entry)

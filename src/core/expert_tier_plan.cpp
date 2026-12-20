@@ -329,6 +329,7 @@ void ExpertTier::lend_all() {
     phys_.clear();
     live_.clear();
     base_cap_.clear();
+    lent_bytes_ = 0;
     cache_.close();
     close_fetch_scratch();
 }
@@ -439,9 +440,11 @@ int64_t ExpertTier::live_base() const {
     return n;
 }
 
-void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
+void ExpertTier::keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end) {
+    const bool scratch = save_end != nullptr;
+    if (scratch && !lent_bytes_) lent_copies_.assign((size_t) n_layers_ * n_expert_, nullptr);
     const int64_t nb = base_slots();
-    std::vector<int32_t> held;
+    std::vector<int32_t> held, before_e;
     std::vector<uint8_t> hot((size_t) n_expert_);
     for (int l = 0; l < n_layers_; ++l) {
         const size_t base = (size_t) l * n_expert_;
@@ -457,12 +460,38 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             const uint64_t sa = stamp_[base + ea], sb = stamp_[base + eb];
             return sa != sb ? sa > sb : ea < eb;
         });
-        std::vector<int32_t> before_e;
+        // A layer with no kept slots must recall all its experts, even those hot in the previous layer.
+        std::fill(hot.begin(), hot.end(), 0);
+        before_e.clear();
         before_e.reserve(held.size());
         for (int32_t s : held) before_e.push_back(owner_[(size_t) s]);
+        auto copy = [&](uint8_t* dst, const uint8_t* src, uint64_t bytes) {
+            if (const cudaError_t ce = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, copy_stream_); ce != cudaSuccess) {
+                basalt::log::error(s_.area.c_str(), "tier keep copy: %s", cudaGetErrorString(ce));
+                tier_failed_ = true;
+            }
+        };
+        uint8_t* vacant = nullptr;
+        auto move_slot = [&](int32_t src, int32_t dst) {
+            const int e = owner_[(size_t) src], old = owner_[(size_t) dst];
+            uint8_t* to = const_cast<uint8_t*>(slot_ptr(dst));
+            if (old >= 0) {
+                // For equal-sized slots the previous move left a slot free on the same stream. Save the
+                // displaced copy there without making it resident or changing the order of later refills.
+                if (vacant && vacant < save_end) {
+                    copy(vacant, to, blob_bytes_at(l, old));
+                    lent_copies_[base + old] = vacant;
+                }
+                res_[base + old] = -1;
+            }
+            copy(to, slot_ptr(src), blob_bytes_at(l, e));
+            vacant = scratch && base_cap_.empty() && src < nb ? const_cast<uint8_t*>(slot_ptr(src)) : nullptr;
+            owner_[(size_t) dst] = e;
+            res_[base + e] = dst;
+            owner_[(size_t) src] = -1;
+        };
         if (base_cap_.empty()) {
             const size_t nh = std::min<size_t>(held.size(), (size_t) kept);
-            std::fill(hot.begin(), hot.end(), 0);
             for (size_t i = 0; i < nh; ++i) hot[(size_t) owner_[(size_t) held[i]]] = 1;
             // the hot ones outside the kept slots move into kept slots that hold none of them
             int64_t d = lo;
@@ -470,13 +499,7 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                 const int32_t src = held[i];
                 if (src >= lo && src < lo + kept) continue;
                 while (owner_[(size_t) d] >= 0 && hot[(size_t) owner_[(size_t) d]]) ++d;
-                const int e = owner_[(size_t) src];
-                if (owner_[(size_t) d] >= 0) res_[base + owner_[(size_t) d]] = -1;
-                cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr((int32_t) d)), slot_ptr(src), blob_bytes_at(l, e),
-                                cudaMemcpyDeviceToDevice, copy_stream_);
-                owner_[(size_t) d] = e;
-                res_[base + e] = (int32_t) d;
-                owner_[(size_t) src] = -1;
+                move_slot(src, (int32_t) d);
                 ++d;
             }
         } else if (kept > 0) {
@@ -495,7 +518,6 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
                     avail.insert(avail.begin() + (ptrdiff_t) pos, 1);
                 }
             }
-            std::fill(hot.begin(), hot.end(), 0);
             std::vector<int32_t> outside_hot;
             for (int32_t src : held) {
                 const int e = owner_[(size_t) src];
@@ -520,15 +542,6 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
             auto is_free_kept = [&](int64_t s) {
                 const int32_t o = owner_[(size_t) s];
                 return o < 0 || !hot[(size_t) o];
-            };
-            auto move_slot = [&](int32_t src, int32_t dst) {
-                const int e = owner_[(size_t) src];
-                if (owner_[(size_t) dst] >= 0) res_[base + owner_[(size_t) dst]] = -1;
-                cudaMemcpyAsync(const_cast<uint8_t*>(slot_ptr(dst)), slot_ptr(src), blob_bytes_at(l, e),
-                                cudaMemcpyDeviceToDevice, copy_stream_);
-                owner_[(size_t) dst] = e;
-                res_[base + e] = dst;
-                owner_[(size_t) src] = -1;
             };
             std::vector<int64_t> parent((size_t) kept), q;
             q.reserve((size_t) kept);
@@ -590,25 +603,40 @@ void ExpertTier::keep_hottest(const std::vector<int64_t>& keep) {
         std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) { return stamp_[base + a] > stamp_[base + b]; });
         auto drop = [&](int64_t s) {
             const int32_t o = owner_[(size_t) s];
-            if (o >= 0 && res_[base + o] == (int32_t) s) res_[base + o] = -1;
+            if (o >= 0 && res_[base + o] == (int32_t) s) {
+                if (scratch && s < nb) lent_copies_[base + o] = slot_ptr((int32_t) s);
+                res_[base + o] = -1;
+            }
             owner_[(size_t) s] = -1;
         };
         for (int64_t s = lo + kept; s < lo + live_n(l); ++s) drop(s);
         for (int64_t s = nb + (int64_t) l * ext_per_layer_; ext_per_layer_ && s < nb + (int64_t) (l + 1) * ext_per_layer_; ++s) drop(s);
     }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
+    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess) {
         basalt::log::error(s_.area.c_str(), "tier keep sync: %s", cudaGetErrorString(ce));
+        tier_failed_ = true;
+    }
 }
 
-bool ExpertTier::lend(uint64_t bytes) {
-    if (!partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
+const uint8_t* ExpertTier::lent_copy(int layer, int expert, uint64_t untouched) const {
+    if (!untouched || untouched > lent_bytes_ || tier_failed_) return nullptr;
+    const uint8_t* p = lent_copies_[(size_t) layer * n_expert_ + expert];
+    if (!p) return nullptr;
+    // A segment boundary can cut a slot. Check both ends against the final loan after all retries.
+    const uint8_t* base = cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_);
+    return p >= base && p + blob_bytes_at(layer, expert) <= base + untouched ? p : nullptr;
+}
+
+bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve) {
+    if (tier_failed_ || (!scratch && lent_bytes_) || !partial_lend() || lent_per_layer_ > 0 || !cache_.valid()) return false;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
+    free_b += lent_bytes_;
     if (free_b >= bytes + free_floor_) return true;
     const uint64_t miss = bytes + free_floor_ - free_b;
     const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
-    const int64_t mapped = cache_.mapped_bytes();
+    const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
         const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
@@ -624,9 +652,17 @@ bool ExpertTier::lend(uint64_t bytes) {
     }
     settle();
     const int64_t had = slots();
-    keep_hottest(keep);
+    const bool reuse = scratch && keep_b < mapped && cache_.mapped_bytes() >= cache_.full_bytes();
+    const uint8_t* save_end = reuse ? cache_.device_slot(0) + keep_b + std::min<uint64_t>(preserve, mapped - keep_b) : nullptr;
+    keep_hottest(keep, save_end);
+    if (tier_failed_) return false;
     shrink();
-    if (keep_b < mapped) {
+    if (reuse) {
+        // The caller can write the very same pages. keep_hottest has removed the owners in the
+        // tail and synchronized their copies. The shorter live prefixes exclude it from placement.
+        live_ = std::move(keep);
+        lent_bytes_ += (uint64_t) (mapped - keep_b);
+    } else if (keep_b < mapped) {
         std::string e;
         const bool ok = cache_.shrink(keep_b, e);
         count_live();
@@ -635,8 +671,9 @@ bool ExpertTier::lend(uint64_t bytes) {
             return false;
         }
     }
+    const int64_t now = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     basalt::log::info(s_.area.c_str(), "VRAM expert tier lends %.2f GiB: %lld of its %lld slots stay (their most recent experts)",
-                      (double) (beside + (uint64_t) (mapped - cache_.mapped_bytes())) / 1073741824.0, (long long) slots(), (long long) had);
+                      (double) (beside + (uint64_t) (mapped - now)) / 1073741824.0, (long long) slots(), (long long) had);
     return true;
 }
 
@@ -646,6 +683,12 @@ bool ExpertTier::lend(uint64_t bytes) {
 bool ExpertTier::reclaim(std::string& err, bool restore_lent, bool* no_room) {
     if (no_room) *no_room = false;
     if (tier_failed_) { err = s_.name + ": the VRAM expert tier could not be restored safely"; return false; }
+    if (lent_bytes_) {
+        lent_bytes_ = 0;
+        count_live();
+        if (restore_lent && !restore(false)) { err = s_.name + ": failed to restore the VRAM expert tier"; return false; }
+        return true;
+    }
     // A copies-only tier (homes_.main == 0) has no fixed homes that prompts must fit beside: prompts borrow/lend from
     // this arena directly, so reclaiming down to modules_ + free_floor_ keeps expert slots alive without starving CUDA
     // graph capture or kernel module loading when vram-reserve-mib is 0. On v8 tiered caches, once decode has started
