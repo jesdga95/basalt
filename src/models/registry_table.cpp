@@ -30,6 +30,7 @@ const ModelShape kShapes[] = {
     {"GLM-5.3-Flash", "glm5next", "glm5-next", 46, 4096, 288, "", "glm5-next"},
     {"Nemotron-3-Super-120B-A12B", "nemotronh", "nemotron_h_moe", 88, 4096, 512, "fp16", "nemotron_h_moe"},
     {"Nemotron-3-Nano-30B-A3B", "nemotronh", "nemotron_h_moe", 52, 2688, 128, "fp16", "nemotron_h_moe"},
+    {"Hy-MT3-30B-A3B", "hyv3", "hy_v3", 48, 2048, 128, "", "hy_v3"},
     {"Mistral-5-Nano", "mistral5", "mistral5", 72, 3072, 512, "", nullptr},
     {"Muse-Glimmer-1.5-30B", "museglimmer", "museglimmer", 52, 6656, 0, "", nullptr},
 };

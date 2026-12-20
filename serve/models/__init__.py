@@ -126,6 +126,9 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()
+    if arch in ("hyv3", "hy_v3"):
+        from serve.models.hyv3 import HyMT3
+        return HyMT3()
     if arch in ("nemotronh", "nemotron_h_moe", "nemotron_h"):
         from serve.models.nemotronh import NemotronH
         return NemotronH()

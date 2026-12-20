@@ -887,6 +887,12 @@ def main():
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
         if a.trunk:
             ap.error("--trunk goes with an inkling2 checkpoint")
+        if checkpoint_model_type(Path(a.checkpoint)) == "hy_v3":
+            if a.drafter or a.head:
+                ap.error("--drafter and --head go with a qwen35 checkpoint")
+            import checkpoint_hyv3 as H3
+            H3.build(a, Job, fingerprint, die)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) in ("nemotron_h", "nemotron_h_omni"):
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")

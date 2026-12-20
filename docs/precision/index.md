@@ -27,6 +27,7 @@ Each model has one page for what it computes in and what each rounding costs. Th
   the pack beside both ([parity](../models/glm-5-3-flash.md#parity), [against the BF16
   reference](../models/glm-5-3-flash.md#against-the-bf16-reference)).
 - [Nemotron 3](nemotron-3.md): the packs' per-part formats and the stages' roundings.
+- [Hy-MT3](hy-mt3.md): the Q8_0 pack's per-part formats, the stages' roundings, greedy identity against the transformers BF16 run and speed.
 - [How quality is measured](quality.md): the suite in brief, the lossy routing flags, greedy identity and wikitext KLD
   (its BF16 bases and reproduction commands).
 - [Quality suite](quality-suite.md): the quality measure. A stored BF16 reference on chat conversations, scored by KLD, top-1
