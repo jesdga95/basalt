@@ -96,6 +96,12 @@ target_link_libraries(engine_session_test PRIVATE engine_session warnings)
 basalt_embed_manifest(engine_session_test)
 basalt_cpu_test(NAME engine_session_test COMMAND engine_session_test)
 set_tests_properties(engine_session_test PROPERTIES TIMEOUT 60)
+if(Python3_Interpreter_FOUND)
+  basalt_cpu_test(NAME bench_windows_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_windows_test.py
+                          $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
+  set_tests_properties(bench_windows_test PROPERTIES TIMEOUT 60)
+endif()
 
 # the idle wait's length: when it stays open for a conversation to ripen for parking (CPU only)
 add_executable(park_due_test tests/program/park_due_test.cpp)
