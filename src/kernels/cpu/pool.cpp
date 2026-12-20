@@ -528,16 +528,19 @@ int ExpertPool::part_row(int part, int parts, int rows) const {
     return (int) ((int64_t) rows * units / (4 * (int64_t) big + small));
 }
 
-int ExpertPool::part_row_gran(int part, int parts, int rows, int gran) const {
-    if (gran <= 1 || rows % gran != 0) return part_row(part, parts, rows);
+int ExpertPool::part_row_gran_split(int part, int parts, int rows, int gran, int tail) {
     const int nblk = rows / gran;
     if (parts >= nblk) return (std::min)(part, nblk) * gran;
-    const int tail = (std::min)(fused_tail_, (std::max)(0, parts - 1));
-    const int head = parts - tail;
-    const int head_blks = nblk - tail;
-    if (head <= 0 || head_blks < head) return (int) ((int64_t) nblk * part / parts) * gran;
-    if (part <= head) return (int) ((int64_t) head_blks * part / head) * gran;
-    return (head_blks + (part - head)) * gran;
+    const int small = (std::min)(tail, parts / 2), big = parts - small;
+    const int64_t denom = 4 * (int64_t) big + small;
+    const int64_t units = 4 * (int64_t) (std::min)(part, big) + (std::max)(0, part - big);
+    if (nblk >= denom) return (int) ((int64_t) nblk * units / denom) * gran;
+    return (part + (int) ((int64_t) (nblk - parts) * units / denom)) * gran;
+}
+
+int ExpertPool::part_row_gran(int part, int parts, int rows, int gran) const {
+    if (gran <= 1 || rows % gran != 0) return part_row(part, parts, rows);
+    return part_row_gran_split(part, parts, rows, gran, fused_tail_);
 }
 
 int ExpertPool::set_active_workers(int k) {
@@ -664,7 +667,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     // Q5_K and Q6_K also benefit from shorter tails on hybrid CPUs when both projections use the AVX2 K-quant kernel.
     const auto fine_kq = [](int type) { return type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K; };
     const bool hybrid_kq = topo_.is_hybrid && cpu_avx2_ok() && !cpu_avx512_ok() && fine_kq(f.gu_type) && fine_kq(f.d_type);
-    const int tpt = any_exl3 || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2);
+    const int tpt = (any_exl3 && topo_.is_hybrid) || hybrid_kq ? 16 : (cpu_avx512_ok() ? kTasksPerThread : (any_exl3 ? 12 : kTasksPerThreadAvx2));
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
@@ -692,7 +695,7 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
         const int d_blks = (std::max)(1, (int) f.n_embd / fused_d_gran_);
         fused_gu_parts_ = (std::min)(fused_gu_parts_, gu_blks);
         // Keep down-proj at 128-row Hadamard block granularity (<=40 blocks) so E-core stragglers never hold 256-512 rows.
-        fused_d_parts_ = d_blks;
+        fused_d_parts_ = topo_.is_hybrid ? d_blks : (std::min)(fused_d_parts_, d_blks);
     }
     if (nb > 0 && nb * (fused_gu_parts_ + fused_d_parts_) > 0xffff) {
         const int cap = (std::max)(2, 0xffff / nb);

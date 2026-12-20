@@ -810,5 +810,25 @@ int main(int argc, char** argv) {
         }
         trellis_pool_bench(pool);
     }
+    // part_row_gran balance check: homogeneous split must cover [0..rows] in gran multiples without collapsing into part 0
+    for (int tail : {0, 1, 2, 4}) {
+        const int rows = 4096, gran = 128, parts = 16;
+        int prev = cpu::ExpertPool::part_row_gran_split(0, parts, rows, gran, tail);
+        int max_span = 0;
+        for (int p = 1; p <= parts; ++p) {
+            const int cur = cpu::ExpertPool::part_row_gran_split(p, parts, rows, gran, tail);
+            if (cur < prev || (cur % gran) != 0) {
+                std::printf("  FAIL part_row_gran tail=%d p=%d prev=%d cur=%d\n", tail, p, prev, cur);
+                ++bad;
+            }
+            max_span = std::max(max_span, cur - prev);
+            prev = cur;
+        }
+        if (prev != rows || max_span > 512) {
+            std::printf("  FAIL part_row_gran tail=%d end=%d max_span=%d (want end=%d, max_span<=512)\n",
+                        tail, prev, max_span, rows);
+            ++bad;
+        }
+    }
     return bad == 0 ? 0 : 1;
 }
