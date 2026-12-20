@@ -560,10 +560,12 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
     return "".join(out), spans
 
 
-def _late_system_to_user(messages: list[dict]) -> list[dict]:
-    """Turn system messages after the first into user messages in place; the template allows system only first,
-    and merging would change the prompt start and lose the cache."""
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
+def place_late_system(messages: list[dict], keep: bool) -> list[dict]:
+    """System messages after the first keep their role where the model's template takes a system turn anywhere (`keep`,
+    Dialect.late_system). Else, and for one that holds pictures, they become user messages in place: merging them into
+    the first would change the prompt start and lose the cache."""
+    return [dict(m, role="user") if m.get("role") == "system" and i > 0 and not (keep and isinstance(m.get("content"), str))
+            else m for i, m in enumerate(messages)]
 
 
 def _object_list(value, name: str) -> list[dict]:
@@ -691,8 +693,9 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs). `late_system`: the template takes
+    a system turn after the first message (place_late_system)."""
     messages = []
     for m in _object_list(req.get("messages"), "messages"):
         role = m.get("role")
@@ -757,7 +760,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
-    return _late_system_to_user(messages), tools, kwargs
+    return place_late_system(messages, late_system), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -787,9 +790,10 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True,
+                          late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, tools, kwargs). `think_unasked`: a request that asks nothing about
-    thinking gets the template default; False renders it without thinking."""
+    thinking gets the template default; False renders it without thinking. `late_system`: as in openai_to_messages."""
     messages = []
     system = req.get("system")
     if system:
@@ -850,4 +854,4 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # opt-in thinking: short helper calls that ask for none would otherwise spend their tokens thinking
         kwargs["enable_thinking"] = False
     _order_chat_tool_results(messages)
-    return _late_system_to_user(messages), tools, kwargs
+    return place_late_system(messages, late_system), tools, kwargs

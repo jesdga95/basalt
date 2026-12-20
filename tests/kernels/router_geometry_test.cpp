@@ -7,6 +7,7 @@
 // prompt logits paths). The chosen ids must be exactly the host's top-k of the biased scores (the lower index wins a
 // tie), and the weights must match the host's to float rounding. A second pass hands router_select logits with exact
 // ties and NaNs, where only the rule decides.
+#include "basalt/core/pinned.hpp"
 #include "basalt/kernels/router.hpp"
 
 #include <cuda_runtime.h>
@@ -15,6 +16,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -94,6 +96,115 @@ void compare(const char* what, int n_expert, int k, int gate, bool has_bias, int
     }
 }
 
+// The 512-expert sigmoid route, including a repeated token at a different offset and a tied row.
+bool test_select() {
+    constexpr int NE = 512, K = 10, T = 64;
+    RouterArgs a;
+    a.n_expert = NE, a.k = K, a.gate = RouterGate::Sigmoid, a.weight_scale = 1.25f;
+    std::mt19937 rng(871);
+    auto sample = [&] { return ((int) (rng() >> 8) - 8388608) / 8388608.f; };
+    std::vector<float> l(T * NE), bias(NE);
+    for (float& v : l) v = sample() * 2;
+    for (float& v : bias) v = sample() / 32;
+    std::fill_n(l.data(), NE, 0.25f);
+    std::fill_n(bias.data(), 32, 0.5f);
+    Dev<float> dx(l), db(bias), dw(T * K);
+    Dev<int32_t> di(T * K);
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    auto run = [&](int n, int offset) {
+        router_select(dx.p + offset * NE, db.p, n, a, di.p, dw.p, st);
+    };
+    run(T, 0);
+    cudaStreamSynchronize(st);
+    const auto ids = di.down(T * K);
+    const auto w = dw.down(T * K);
+    const auto hash = [](const auto& v) {
+        return basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(v.data()), v.size() * 4);
+    };
+    double abs_err = 0, rel = 0;
+    bool ok = true;
+    for (int t = 0; t < T; ++t) {
+        const Pick want = host_pick(l.data() + t * NE, bias.data(), a);
+        for (int j = 0; j < K; ++j) {
+            ok &= ids[t * K + j] == want.ids[j];
+            const double err = std::fabs(w[t * K + j] - want.w[j]);
+            abs_err = std::max(abs_err, err);
+            rel = std::max(rel, err / want.w[j]);
+        }
+    }
+    std::printf("select vs FP64 max abs %.3g relative %.3g ids %016llx weights %016llx\n", abs_err, rel,
+                (unsigned long long) hash(ids), (unsigned long long) hash(w));
+    cudaEvent_t start, stop;
+    cudaEventCreate(&start);
+    cudaEventCreate(&stop);
+    for (int n : {1, 4, 16, 32, 64}) {
+        const int off = T - n;
+        run(n, off);
+        cudaStreamSynchronize(st);
+        ok &= std::memcmp(di.down(n * K).data(), ids.data() + off * K, n * K * sizeof(int32_t)) == 0;
+        ok &= std::memcmp(dw.down(n * K).data(), w.data() + off * K, n * K * sizeof(float)) == 0;
+        cudaEventRecord(start, st);
+        for (int i = 0; i < 1000; ++i) run(n, off);
+        cudaEventRecord(stop, st);
+        cudaEventSynchronize(stop);
+        float ms;
+        cudaEventElapsedTime(&ms, start, stop);
+        const double bytes = 4. * (NE * (n + 1) + 2 * n * K);
+        std::printf("select n=%d %.3f us, %.2f effective GB/s\n", n, ms, bytes / (1000. * ms));
+    }
+    cudaEventDestroy(start);
+    cudaEventDestroy(stop);
+    cudaStreamDestroy(st);
+    return ok && hash(ids) == 0x7e8c0b6bda6386baull && hash(w) == 0x3cdc1775669fde67ull && abs_err < 1e-6 &&
+           cudaGetLastError() == cudaSuccess;
+}
+
+// A BF16 gate with three groups of four columns per thread. The FP32 gate holds the same values.
+bool bf16_logits() {
+    constexpr int E = 3072, NE = 512, T = 32;
+    RouterArgs a;
+    a.n_embd = E, a.n_expert = NE, a.k = 10, a.gate = RouterGate::Sigmoid;
+    std::mt19937 rng(305);
+    auto sample = [&] { return ((int) (rng() >> 8) - 8388608) / 8388608.f; };
+    std::vector<float> gate(NE * E), x(T * E);
+    std::vector<uint16_t> codes(gate.size());
+    for (size_t i = 0; i < gate.size(); ++i) {
+        const float v = sample() / 32.f;
+        uint32_t u;
+        std::memcpy(&u, &v, sizeof(u));
+        u &= 0xffff0000u;
+        codes[i] = (uint16_t) (u >> 16);
+        std::memcpy(&gate[i], &u, sizeof(u));
+    }
+    for (float& v : x) v = sample();
+    Dev<float> dx(x), dw(gate), y(NE * T), ref(NE * T);
+    Dev<uint16_t> w(codes);
+    router_logits(dx.p, dw.p, T, a, ref.p, nullptr);
+    router_logits_bf16(dx.p, w.p, T, a, y.p, nullptr);
+    auto expected = ref.down(NE * T), actual = y.down(NE * T);
+    const size_t bytes = actual.size() * sizeof(float);
+    // First eight tokens on the general BF16 kernel.
+    const uint64_t hash = basalt::core::fnv1a64(reinterpret_cast<const uint8_t*>(actual.data()), 8 * NE * sizeof(float));
+    double max_abs = 0., max_rel = 0.;
+    for (int t = 0; t < T; ++t) {
+        for (int e = 0; e < NE; ++e) {
+            double sum = 0.;
+            for (int i = 0; i < E; ++i) sum += (double) x[t * E + i] * gate[e * E + i];
+            const double err = std::fabs(sum - actual[t * NE + e]);
+            max_abs = std::max(max_abs, err);
+            if (sum != 0.) max_rel = std::max(max_rel, err / std::fabs(sum));
+        }
+    }
+    std::printf("BF16 router vs FP64: max abs %.3e relative %.3e, hash %016llx\n", max_abs, max_rel, (unsigned long long) hash);
+    if (hash != 0xeb0f0bcf2787a8ddull || std::memcmp(actual.data(), expected.data(), bytes) || max_abs > 1e-5) return false;
+    for (int n : {1, 2, 3, 4, 8, 16, 31}) {
+        router_logits_bf16(dx.p + (T - n) * E, w.p, n, a, y.p, nullptr);
+        if (std::memcmp(y.down(n * NE).data(), expected.data() + (T - n) * NE, (size_t) n * NE * sizeof(float))) return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 }  // namespace
 
 int main() {
@@ -102,6 +213,25 @@ int main() {
         cudaGetLastError();
         std::printf("router_geometry_test: no CUDA device, skipped\n");
         return 77;
+    }
+    if (!test_select() || !bf16_logits()) return 1;
+    // The largest selection spans exactly as many ranks as there are warp maxima.
+    // First distribute tied winners across all warps, then put them all in the last warp.
+    {
+        constexpr int NE = 512, K = 16, T = 2;
+        RouterArgs a;
+        a.n_expert = NE, a.k = K, a.gate = RouterGate::Sigmoid, a.weight_scale = 1.25f;
+        std::vector<float> logits(T * NE, -2.f);
+        for (int j = 0; j < K; ++j) {
+            logits[32 * j + 31 - j] = 1.f;
+            logits[2 * NE - 1 - j] = 0.125f * j;
+        }
+        Dev<float> dl(logits), dw(T * K);
+        Dev<int32_t> di(T * K);
+        router_select(dl.p, nullptr, T, a, di.p, dw.p, nullptr);
+        if (cudaGetLastError() != cudaSuccess) return 1;
+        const std::vector<Pick> want = {host_pick(logits.data(), nullptr, a), host_pick(logits.data() + NE, nullptr, a)};
+        compare("select", NE, K, (int) a.gate, false, T, di.down(T * K), dw.down(T * K), want, false);
     }
     std::mt19937 rng(20261219);
     std::normal_distribution<float> nrm(0.f, 1.f);

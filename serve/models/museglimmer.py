@@ -41,6 +41,9 @@ IMAGE_START, IMAGE_END = "<|image_start|>", "<|image_end|>"
 VID_START, VID_END, VID_SEP = "<|vid_start|>", "<|vid_end|>", "<|vid_frame_separator|>"
 OWN_TOKENS = (BOS, END_TEXT, START, MESSAGE, EOM, EOT, IMAGE_PAD, VIDEO_PAD)
 MARK0 = 0xF2600                         # the marks of the dialect's own tokens while a message is rendered
+FRAMING = (START, MESSAGE, EOM, EOT)    # the reply's framing tokens, which its parser reads by id
+MARK = {tag: chr(MARK0 + OWN_TOKENS.index(tag)) for tag in FRAMING}   # each as the Detokenizer writes it
+M_START, M_MESSAGE, M_EOM, M_EOT = (MARK[tag] for tag in FRAMING)
 EFFORTS = {"low": 8, "medium": 32, "high": 256, "xhigh": 512}
 _INVOKE = re.compile(r'<atem:invoke\b[^>]*?\bname="([^"]+)">')
 _PARAM = re.compile(r'<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>(.*?)</atem:parameter>', re.S)
@@ -50,7 +53,7 @@ _IDENT = r"[A-Za-z0-9_\-]+"
 _CONSTRAIN = " constrain="
 _BARE_HEADER_MAX = 512
 # A header without `<|eom|><|start|>assistant` before it (Meta's framing makes `<|start|>assistant` optional).
-_BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{re.escape(MESSAGE)}")
+_BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{_IDENT})?{M_MESSAGE}")
 _BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
 _BARE_RECIP = re.compile(rf"\s?to={_RECIPIENT}")
 _BARE_IDENT = re.compile(_IDENT)
@@ -65,7 +68,8 @@ def _find_bare_header(buf: str, after: int) -> int:
     `_BARE_HEADER_MAX` characters (matching `_bare_tail`'s incremental lookback contract), or -1."""
     pos = after
     while h := _BARE_HEADER.search(buf, pos):
-        core_len = h.end() - h.start() - (1 if buf[h.start()].isspace() else 0)
+        # Count the spelled-out marker even though the detokenizer sends it as one character.
+        core_len = h.end() - h.start() + len(MESSAGE) - 1 - (1 if buf[h.start()].isspace() else 0)
         if core_len <= _BARE_HEADER_MAX:
             return h.start()
         pos = h.start() + 1
@@ -88,15 +92,15 @@ def _bare_tail(buf: str, prev_word: bool = False) -> int:
         tail = rest[r.end():]
         if tail == ".":
             need = 1 + len(MESSAGE)
-        elif MESSAGE.startswith(tail):
-            need = len(MESSAGE) - len(tail)
+        elif not tail:
+            need = len(MESSAGE)
         elif _CONSTRAIN.startswith(tail):
             need = len(_CONSTRAIN) - len(tail) + 1 + len(MESSAGE)
         elif tail.startswith(_CONSTRAIN):
             c = _BARE_IDENT.match(tail, len(_CONSTRAIN))
-            if not c or not MESSAGE.startswith(tail[c.end():]):
+            if not c or c.end() != len(tail):
                 continue
-            need = len(MESSAGE) - len(tail[c.end():])
+            need = len(MESSAGE)
         else:
             continue
         if core + need <= _BARE_HEADER_MAX:
@@ -129,8 +133,9 @@ def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
 
 class GlimmerParser:
     """The reply's messages. `state` is "header" (a message's header is arriving), "reasoning" or "content" (a text
-    message's body) or "call" (a tool message's body, read whole at its end); text is held back while it may still be
-    the start of a marker."""
+    message's body) or "call" (a tool message's body, read whole at its end). Fed the Detokenizer's marks for the
+    framing tokens (MuseGlimmer.marked_controls): the same characters written as ordinary text are text, so a message
+    that quotes a marker keeps it."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "header"
@@ -142,13 +147,13 @@ class GlimmerParser:
 
     def _header(self, out: list) -> bool:
         b = self.buf
-        if b.startswith(START):
-            self.buf = b[len(START):]
+        if b.startswith(M_START):
+            self.buf = b[1:]
             return True
-        at = b.find(MESSAGE)
+        at = b.find(M_MESSAGE)
         if at < 0:
             # a header that cannot be one (an end, or too long): the text is the answer's
-            stray = min((i for i in (b.find(EOM), b.find(EOT)) if i >= 0), default=-1)
+            stray = min((i for i in (b.find(M_EOM), b.find(M_EOT)) if i >= 0), default=-1)
             if stray >= 0 or len(b) > 512:
                 self.state, self.recipient = "content", "user"
                 return True
@@ -157,7 +162,7 @@ class GlimmerParser:
         if head.startswith(ROLE):
             head = head[len(ROLE):].strip()
         recipient = head[3:].split(_CONSTRAIN, 1)[0].strip() if head.startswith("to=") else head
-        self.buf = b[at + len(MESSAGE):]
+        self.buf = b[at + 1:]
         self.recipient = recipient
         self._prev_word = False
         if recipient == "self":
@@ -170,7 +175,7 @@ class GlimmerParser:
 
     def _end(self) -> tuple[int, int]:
         """Where the current message ends: (index, marker length), or (-1, 0) while it goes on."""
-        ends = [(i, len(m)) for m in (EOM, EOT, START) if (i := self.buf.find(m)) >= 0]
+        ends = [(i, len(m)) for m in (M_EOM, M_EOT, M_START) if (i := self.buf.find(m)) >= 0]
         if self.state == "call":
             after = self.buf.find(CALLS_END)
         else:
@@ -180,20 +185,20 @@ class GlimmerParser:
         if not ends:
             return -1, 0
         i, n = min(ends)
-        return i, (0 if n < 0 or self.buf.startswith(START, i) else n)
+        return i, (0 if n < 0 or self.buf.startswith(M_START, i) else n)
 
     def _text(self, out: list) -> bool:
         i, n = self._end()
         kind = self.state
         if i >= 0:
             if i:
-                out.append(Event(kind, self.buf[:i]))
+                out.append(Event(kind, self.buf[:i].replace(M_MESSAGE, MESSAGE)))
             self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
             return True
-        keep = max(frontend.hold_back(self.buf, (EOM, EOT, START)), _bare_tail(self.buf, self._prev_word))
+        keep = _bare_tail(self.buf, self._prev_word)
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
-            out.append(Event(kind, chunk))
+            out.append(Event(kind, chunk.replace(M_MESSAGE, MESSAGE)))
             self._prev_word = _is_word(chunk[-1])
             self.buf = self.buf[len(self.buf) - keep:]
         return False
@@ -215,7 +220,7 @@ class GlimmerParser:
         i, n = self._end()
         if i < 0:
             return False
-        self._emit_calls(out, self.buf[:i])
+        self._emit_calls(out, self.buf[:i].replace(M_MESSAGE, MESSAGE))
         self.buf, self.state = self.buf[i + n:], "header"
         return True
 
@@ -233,17 +238,20 @@ class GlimmerParser:
                 return out
 
     def finish(self) -> list[Event]:
-        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call."""
+        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
+        cut before that is dropped, not sent as text."""
         out: list[Event] = []
         if self.state == "call":
-            self._emit_calls(out, self.buf)
+            body = self.buf.replace(M_MESSAGE, MESSAGE)
+            if parse_calls(body, self.tools):
+                self._emit_calls(out, body)
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(Event(self.state, self.buf))
-        elif self.buf.strip() and MESSAGE not in self.buf:
+        elif self.buf.strip() and M_MESSAGE not in self.buf:
             text = self.buf
-            if text.startswith(START):
-                text = text[len(START):]
+            if text.startswith(M_START):
+                text = text[1:]
             if text.strip() and not text.strip().startswith(("to=", ROLE)):
                 out.append(Event("content", text))
         self.buf = ""
@@ -309,6 +317,8 @@ class MuseGlimmer(Dialect):
     # reasoning that reached its budget ends its message; the next message opens and the model names its recipient
     reasoning_close = EOM + START + ROLE
     closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
+    marked_controls = FRAMING
+    late_system = True                  # the template writes a system turn wherever the conversation holds one
     answer_lead = ""
     call_newlines = 0
     image_pad = IMAGE_PAD
@@ -341,6 +351,11 @@ class MuseGlimmer(Dialect):
         out.pop("preserve_reasoning", None)    # the template keeps every message's reasoning_content
         return out
 
+    def format_kwargs(self, response_format):
+        """A json_schema format goes to the template, which states its schema in the system message."""
+        kind = response_format.get("type") if isinstance(response_format, dict) else None
+        return {"response_format": response_format} if kind == "json_schema" else {}
+
     def template(self, source):
         return _Renderer(source)
 
@@ -350,11 +365,16 @@ class MuseGlimmer(Dialect):
     def video_text(self, times, rows):
         return video_text(times, rows)
 
+    def control_mark(self, tag):
+        return MARK[tag]
+
     def parser(self, thinking, tools, stream_tools=True):
         return GlimmerParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
 
     def literal_tags(self, controls):
-        own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS)}
+        # the template breaks "<|", "<image>" and "<video>" in every text ("< |", "< video>") to keep it from reading as
+        # a marker; marked, they are encoded as text anyway, and code and HTML arrive as they were written
+        own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS + ("<|", "<image>", "<video>"))}
         tags = {**frontend.literal_tags(controls), **own}
         return dict(sorted(tags.items(), key=lambda kv: -len(kv[0])))
 
