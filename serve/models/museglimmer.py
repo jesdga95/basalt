@@ -274,6 +274,11 @@ class MuseGlimmer(Dialect):
         out.pop("preserve_reasoning", None)    # the template keeps every message's reasoning_content
         return out
 
+    def format_kwargs(self, response_format):
+        """A json_schema format goes to the template, which states its schema in the system message."""
+        kind = response_format.get("type") if isinstance(response_format, dict) else None
+        return {"response_format": response_format} if kind == "json_schema" else {}
+
     def template(self, source):
         return _Renderer(source)
 
