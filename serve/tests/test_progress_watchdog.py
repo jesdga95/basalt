@@ -374,8 +374,8 @@ class ControlReaderTest(unittest.TestCase):
         self.assertEqual(lines.drains, 0, "the stale latch must not enter the drain branch")
 
     def test_a_prompt_read_that_moves_is_shared_progress(self):
-        # A long prompt chunk read between rounds holds every running slot's windows (#3462): the read's own PP and PL
-        # past their high-water positions are what the waiting slots' deadlines see.
+        # A slot preempted for a long read's KV room gets no window until the read ends (#3462): the read's own PP and
+        # PL past their high-water positions are what the waiting slots' deadlines see.
         clock = FakeClock()
         lines = FakeQueue(["PL 100 1000", "PP 200 1000 1 100.0"], tick=0.1, clock=clock)
         eng = self._engine(lines)
