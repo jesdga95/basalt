@@ -243,6 +243,7 @@ class MuseGlimmer(Dialect):
     stop_texts = (EOT, END_TEXT)
     # reasoning that reached its budget ends its message; the next message opens and the model names its recipient
     reasoning_close = EOM + START + ROLE
+    reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer." + EOM + START + ROLE
     closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
     late_system = True                  # the template writes a system turn wherever the conversation holds one
     answer_lead = ""
@@ -306,3 +307,7 @@ class MuseGlimmer(Dialect):
         if name is None:
             return " to="
         return " to=" + name + MESSAGE + CALLS + '\n<atem:invoke name="' + name + '">\n'
+
+    def answer_lead_for(self, tools) -> str:
+        # without tools the only answer recipient is user; with tools the model still chooses user, commentary, or a tool
+        return "" if tools else " to=user" + MESSAGE
