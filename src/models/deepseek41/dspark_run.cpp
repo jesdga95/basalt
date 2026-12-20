@@ -24,7 +24,7 @@ void DsparkDrafter::Impl::run_body() {
         if (l == 0) {
             rms_norm_rows(cur, s.attn_norm, kT, kN, kEps, normed, st);   // cur holds stream 0 of each input row
         } else {
-            hc_pre_rms_norm(x, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, kT, kN, kEps, cur, normed, st);
+            hc_pre_rms_norm(x, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, kT, kN, kEps, nullptr, normed, st);
         }
         kernels::native_quantize_q8_1(normed, xq, kN, kT, st);
         after(st, br_st, ev_br[0]);
@@ -57,7 +57,7 @@ void DsparkDrafter::Impl::run_body() {
 
         after(st, br_st, ev_br[0]);
         hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, kT, hca, hc_ws, coef_f[l & 1], br_st);
-        hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, cur, normed, st);
+        hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, kT, kN, kEps, nullptr, normed, st);
         ra.n_expert = s.n_exp;
         router(normed, s.router, s.router_bias, kT, ra, rlogits, ids, rw, st);
         kernels::native_quantize_q8_1(normed, sh_q1, kN, kT, st);   // the routed and the shared experts' input
@@ -132,7 +132,7 @@ void DsparkDrafter::Impl::run_stage_pre_attn_batch(int S, int l) {
     if (l == 0) {
         rms_norm_rows(cur, s.attn_norm, rows, kN, kEps, normed, st);
     } else {
-        hc_pre_rms_norm(x, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, rows, kN, kEps, cur, normed, st);
+        hc_pre_rms_norm(x, coef_f[(l - 1) & 1], kHcCoef, s.attn_norm, rows, kN, kEps, nullptr, normed, st);
     }
     kernels::native_quantize_q8_1(normed, xq, kN, rows, st);
     after(st, br_st, ev_br[0]);
@@ -163,7 +163,7 @@ void DsparkDrafter::Impl::run_stage_post_ffn_batch(int S, int l) {
 
     after(st, br_st, ev_br[0]);
     hc_mixes(x2, s.hc_ffn_fn, s.hc_ffn_scale, s.hc_ffn_base, rows, hca, hc_ws, coef_f[l & 1], br_st);
-    hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, rows, kN, kEps, cur, normed, st);
+    hc_pre_rms_norm(x2, coef_a, kHcCoef, s.ffn_norm, rows, kN, kEps, nullptr, normed, st);
     router(normed, s.router, s.router_bias, rows, ra, rlogits, ids, rw, st);
     kernels::native_quantize_q8_1(normed, sh_q1, kN, rows, st);
     after(st, br_st, ev_br[0]);
