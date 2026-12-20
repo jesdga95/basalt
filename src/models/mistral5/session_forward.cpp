@@ -125,11 +125,15 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
     const int E = g_.n_embd;
     const int64_t cc = s.conv_cols(), abw = (int64_t) s.heads * (1 + s.n), P = b.gdp.in.rows;
     const size_t sf = (size_t) s.heads * kGdpV * kGdpK;
-    mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
     const bool batch = !segs_.empty();
     float* ab = window && !batch ? rec_ab_ + (size_t) b.state * kRows * abw : w.ab;
     const int64_t lab = window ? abw : abw + (int64_t) s.heads * s.rec_n();   // a prompt slice's rows keep their inner products after the decays
-    bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
+    if (prompt_rows(rows) && !prompt_->tiled()) {
+        prompt_->gdp_input(b.gdp, reinterpret_cast<const uint16_t*>(w.xa), rows, w.proj, ab, lab, stream_);
+    } else {
+        mx8(w, b.gdp.in, xq ? nullptr : w.xa, rows, w.proj);
+        bf16(b.gdp.ab.w, abw, E, w.xa, rows, ab, lab);
+    }
     float* st = gs_ + (size_t) b.state * sf;
     float* cst = gconv_ + (size_t) b.state * (s.conv - 1) * cc;
     if (window) {
@@ -362,13 +366,32 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
             continue;
         }
+        // After sparse attention the card's experts can finish before the shared MLP. Collect
+        // and project the routed rows on their own stream while the mixer writes its update.
+        const bool overlap = fork && b.moe.layer >= 0 && b.b.kind == Kind::Sdsa && !m_.experts()->peer();
+        const auto finish = [&] {
+            Mx8 warm;
+            if (bi + 1 < blocks.size()) {
+                const BlockWeights& next = blocks[bi + 1];
+                warm = next.b.kind == Kind::Gdp ? next.gdp.in : next.b.kind == Kind::Mlp ? next.up : next.sdsa.qkv;
+                if (overlap) warm.rows /= 4;   // leave bandwidth for the shared MLP
+            }
+            moe_finish(w, b.moe, rows, true, w.routed, &warm);
+        };
+        StreamRead attn{b.attn.read, b.attn_norm, w.xa, xq};
+        if (!fork && !prompt_->tiled() && b.b.kind == Kind::Gdp) {
+            // Both projections read after the routed branch has used the prompt's own input planes.
+            // The BF16 rows and the MXFP8 planes (33 bytes per 32 values) fit in the FP32 rows.
+            attn.out = nullptr;
+            attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
+            attn.out_mx = attn.out_bf16 + (size_t) rows * E;
+        }
         if (b.moe.layer >= 0 && only_block >= 0 && prompt_->tiled_pass()) {
-            // The prepass computed the routed products for all chunks. Combine
-            // this chunk before its mixer reuses the expert rows.
+            // The routing prepass filled all chunks. Combine before the mixer reuses the rows.
             moe_finish(w, b.moe, rows, true, w.routed);
-            step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
+            step(attn, {}, 1);
         } else if (b.moe.layer >= 0) {
-            step({b.moe.read, b.moe.norm, w.xr, nullptr}, {b.attn.read, b.attn_norm, w.xa, xq}, 2);
+            step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {   // the card's own experts beside the mixer
                 // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
                 // product fills every SM for a while, and a kernel forked behind it waits for that. The route ends with
@@ -382,6 +405,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 {
                     const bk::PdlScope pdl(true, true);
                     decode_own(w, b.moe, rows, ids);
+                    if (overlap) finish();
                 }
                 std::swap(stream_, side_);
                 cudaEventRecord(join_ev_, side_);
@@ -389,7 +413,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                 moe(w, b.moe, w.xr, rows, true, w.routed);   // release the expert rows for the mixer
             }
         } else {
-            step({b.attn.read, b.attn_norm, w.xa, xq}, {}, 1);
+            step(attn, {}, 1);
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
@@ -398,9 +422,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         ffn(b, b.moe.sh_up, b.moe.sh_down);
         if (fork) {
             cudaStreamWaitEvent(stream_, join_ev_, 0);
-            const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
-            const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
-            moe_finish(w, b.moe, rows, true, w.routed, warm);
+            if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
+            else finish();
         }
         pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
     }

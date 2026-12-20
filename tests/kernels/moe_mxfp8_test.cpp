@@ -91,6 +91,9 @@ int mxfp4_section(int C) {
     const size_t stride = (mat + 15) / 16 * 16;
     std::vector<uint8_t> hw((size_t) n * stride, 0);
     for (int j = 0; j < n; ++j) fill_mxfp4(hw.data() + j * stride, R, C, 300 + j);
+    // Exercise the reserved scale in every lane of a group on the first nonempty expert.
+    auto* first = reinterpret_cast<block_mxfp4*>(hw.data() + stride);
+    for (int r = 0; r < 4; ++r) first[r * (C / 32) + r].e = 255;
     std::mt19937 rng(9);
     std::normal_distribution<float> nd(0.0f, 0.5f);
     std::vector<float> hx((size_t) tokens * C);
@@ -136,6 +139,7 @@ int mxfp4_section(int C) {
                     sum += part * ue8m0_d(ha[soff + (size_t) hids[i] * (C / 32) + b]) * ue8m0_d(wb[b].e);
                 }
                 const double got = hout[(size_t) hdst[i] * R + r];
+                if (!std::isfinite(got)) worst = INFINITY;
                 worst = std::max(worst, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
             }
     // one pair alone: the last expert's first row through a one-row plan
@@ -243,6 +247,7 @@ int mxfp4_section(int C) {
                     sum += part * ue8m0_d(han[nsoff + (size_t) i * (C / 32) + b]) * ue8m0_d(wb[b].e);
                 }
                 const double got = houtn[(size_t) hdst[i] * R + r];
+                if (!std::isfinite(got)) worst_n = INFINITY;
                 worst_n = std::max(worst_n, std::abs(got - sum) / std::max(1.0, std::abs(sum)));
             }
     std::printf("moe_mxfp8 MXFP4 weights, non-GATHER: max_rel=%.3e\n", worst_n);

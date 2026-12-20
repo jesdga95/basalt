@@ -231,15 +231,12 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
     if (lane == 0) sh.wmax[warp] = m;
     if (e == 0) sh.n = 0;
     __syncthreads();
-    if (warp == 0) {
-        if (nw < k) {
-            if (lane == 0) sh.thr = -INFINITY;
-        } else if (lane < nw) {
-            const float v = sh.wmax[lane];
-            int r = 0;
-            for (int j = 0; j < nw; ++j) r += (sh.wmax[j] > v) | ((sh.wmax[j] == v) & (j < lane));
-            if (r == k - 1) sh.thr = v;
-        }
+    // Every lane still has its warp maximum. Rank it against all other warps in one vote.
+    static_assert(kMaxExpert / 32 <= 32);
+    if (nw >= k) {
+        const float v = lane < nw ? sh.wmax[lane] : -INFINITY;
+        const unsigned ahead = __ballot_sync(0xffffffffu, v > m || (v == m && lane < warp));
+        if (lane == 0 && __popc(ahead) == k - 1) sh.thr = m;
     }
     __syncthreads();
     const bool cand = nw < k || b >= sh.thr;
