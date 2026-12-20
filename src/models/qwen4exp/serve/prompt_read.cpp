@@ -2,9 +2,11 @@
 // memory of its own, and gives them back.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "prompt_read.hpp"
 #include "slot_read.hpp"
+#include "tp_prompt_coord.hpp"
 
 #include <system_error>
 
@@ -630,6 +632,63 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
 
 // the whole part on the main card, in the prompt path's own chunks
 bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
+    if (rt_.tp.active) {
+        rt_.tp_recover(true);
+        // Run Rank 0 and Rank 1 concurrently over the FULL prompt [a0, b0) so async next-chunk PLE prefetching
+        // overlaps GPU compute, while synchronizing cancellation at every chunk/layer boundary via `TpChunkBarrier`
+        // and sharing Rank 0's gathered PLE rows with Rank 1 via `TpPleShare` (zero duplicate SSD reads).
+        basalt::prefill::TpPleShare ple_share;
+        const auto stop_fn = rt_.sp.should_stop;
+        rt_.sp.set_tp_ple_share(&ple_share);
+        rt_.tp.sp.set_tp_ple_share(&ple_share);
+        rt_.tp.sp.embd_rows = rt_.sp.embd_rows;
+        rt_.tp.sp.set_head_chunk(0);
+        rt_.sp.set_head_chunk(0);
+        struct Restore {
+            basalt::prefill::Prefill& sp0;
+            basalt::prefill::Prefill& sp1;
+            std::function<bool()> fn;
+            ~Restore() {
+                sp0.set_tp_ple_share(nullptr);
+                sp1.set_tp_ple_share(nullptr);
+                sp0.should_stop = std::move(fn);
+                sp1.should_stop = nullptr;
+                sp1.embd_rows = nullptr;
+            }
+        } restore{rt_.sp, rt_.tp.sp, stop_fn};
+
+        const int64_t total = b0 - a0;
+        return run_tp_prompt_pair(
+            stop_fn,
+            [this](auto&& fn) { rt_.tp.pf_runner.run(std::forward<decltype(fn)>(fn)); },
+            [this] { rt_.tp.pf_runner.join(); },
+            [this, a0, total](const std::function<bool()>& sync_stop, std::string& e0) {
+                rt_.sp.should_stop = sync_stop;
+                return rt_.sp.run(ids + a0, total, a0, e0);
+            },
+            [this, a0, total](const std::function<bool()>& sync_stop, std::string& e1) {
+                const basalt::core::OnDevice on1(rt_.tp.dev);
+                rt_.tp.sp.should_stop = sync_stop;
+                return rt_.tp.sp.run(ids + a0, total, a0, e1);
+            },
+            [&ple_share] { ple_share.abort(); },
+            [this](int rank) { basalt::kernels::tp_sync_abort(rt_.tp.pf_sync[rank]); },
+            [this](std::string& drain_err) {
+                const cudaError_t s0 = cudaDeviceSynchronize();
+                cudaError_t s1 = cudaSuccess;
+                {
+                    const basalt::core::OnDevice on1(rt_.tp.dev);
+                    s1 = cudaDeviceSynchronize();
+                }
+                if (s0 != cudaSuccess || s1 != cudaSuccess) {
+                    drain_err = std::string("TP=2 prefill cancel drain: ") +
+                                cudaGetErrorString(s0 != cudaSuccess ? s0 : s1);
+                    return false;
+                }
+                return true;
+            },
+            e);
+    }
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
     if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }

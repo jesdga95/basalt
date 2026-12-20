@@ -16,7 +16,7 @@ namespace {
 // Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
 // later card runs no head).
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false) {
+void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false, bool has_stq = false) {
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -36,6 +36,12 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     if (s.ws.tickets_n) {
         s.ws.partial = f((int64_t) s.ws.partial_floats);
         s.ws.tickets = (int32_t*) a(s.ws.tickets_n * 4);
+    }
+    if (has_stq) {
+        const int64_t max_k = std::max<int64_t>(2 * std::max(E, qd), g.n_ff);
+        const int64_t max_out = std::max<int64_t>(g.n_ff, QG);
+        void* p = a(stq_decode_scratch_bytes((int) R, max_k, max_out));
+        stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);
     }
 }
 
@@ -68,10 +74,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool draf
     };
     {
         Shared s;
-        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, use_draft);
-        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft);   // the side scratch
+        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, use_draft, pack.has_stq);
+        if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq);   // the side scratch
     }
-    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft));
+    sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
@@ -79,7 +85,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool draf
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -87,8 +93,8 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter) {
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false);
-    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0));
+    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq);
+    return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq));
 }
 
 bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& err, bool head) {
@@ -103,7 +109,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter());
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

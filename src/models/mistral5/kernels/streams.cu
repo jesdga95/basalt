@@ -5,6 +5,7 @@
 // blocks' through each other's shared memory): a row's bits do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
 
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include "q8_1_put.cuh"
@@ -227,10 +228,15 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
+            const size_t col = (size_t) r * W + i;
             if constexpr (MX) {
-                prefill::mxfp8::put_block(y, rd.out_mx, (size_t) r * W + i, gridDim.x, W);
+                prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
+            } else if (rd.out_bf16) {
+                // Each projection rounds the normed value directly, before it leaves the register.
+                rd.out_bf16[col] = bk::bf16_from_f32(y);
+                prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
             } else {
-                rd.out[(size_t) r * W + i] = y;
+                rd.out[col] = y;
                 if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
             }
         }
@@ -267,9 +273,10 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
     StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    if (n_reads == 1 && reads[0].out_mx)
+    const bool gdp = n_reads && reads[n_reads - 1].out_bf16;
+    if (!gdp && n_reads == 1 && reads[0].out_mx)
         bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
-    else if (rows >= kStepRowsFrom)   // a prompt chunk's rows: a block a row, the same sums in the same order
+    else if (gdp || rows >= kStepRowsFrom)   // a block a row, the same sums in the same order
         bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
         auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;

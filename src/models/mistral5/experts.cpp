@@ -240,7 +240,9 @@ struct TierExperts::Impl {
         }
         if (pd && !pd->push(stream, stream == nullptr, err)) return false;
         if (changed) {
-            const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, 2 * tab_n() * sizeof(unsigned long long),
+            // With no peers the ring table stays all ones after the full upload.
+            const size_t words = (incremental && tier->peers().empty() ? 1 : 2) * tab_n();
+            const cudaError_t ce = cudaMemcpyAsync(d_tab, h_tab, words * sizeof(unsigned long long),
                                                     cudaMemcpyHostToDevice, stream);
             if (ce != cudaSuccess) {
                 err = std::string("mistral5: expert tables: ") + cudaGetErrorString(ce);
@@ -402,11 +404,20 @@ const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + 
 
 int32_t* TierExperts::choices(int l) const { return impl_->d_log + (size_t) l * impl_->pairs; }
 
-bool TierExperts::begin_window(cudaStream_t stream, std::string& err) {
+bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
     p.wake();
+    // The drafter uses the final layer. Only earlier layers promote experts, within their own
+    // slots. With its table still current, leave those copies in flight until the next window.
+    if (draft && p.tables && p.tier->peers().empty() && !p.tier->tier_failed() && p.same_backing() &&
+        p.n_layers == p.learn_layers + 1) {
+        const auto& res = p.tier->residency_table();
+        if (res.size() == p.seen_res.size() && res.size() == p.tab_n() &&
+            std::equal(res.end() - p.n_expert, res.end(), p.seen_res.end() - p.n_expert))
+            return true;
+    }
     return p.ready(stream, err, true);
 }
 
