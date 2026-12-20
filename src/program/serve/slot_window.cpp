@@ -292,6 +292,30 @@ template <class Slot> static int row_forecast(const Runtime& rt, const Slot& sl,
     return span ? span : edit_forecast(rt, sl, cap, out);
 }
 
+// A confident neural chain may re-enter earlier text several positions
+// before the current anchor alone would have matched. The lookup reads
+// only this slot's existing history. A disagreement ends verification.
+static int rejoin_tail(const Runtime& rt, const basalt::spec::SuffixDrafter& index,
+                       const int32_t* picks, const float* probability, int rows,
+                       int capacity, int32_t* tail) {
+    if (rows < 3 || rows > 4 || capacity < 8) return 0;
+    float confidence = 1.0f;
+    for (int i = 0; i < rows - 1; ++i) {
+        const float p = probability[i];
+        if (!(p > 0.0f && p <= 1.0f)) return 0;
+        confidence *= p;
+    }
+    if (confidence < 0.80f) return 0;
+    int matched = 0;
+    const int available = index.propose_after(picks, rows - 1, std::min(16, capacity) - rows, tail, &matched);
+    if (matched < 6 || available < 8 - rows) return 0;
+    const int n = (matched >= 16 && available >= 16 - rows ? 16 : 8) - rows;
+    for (int i = 0; i < n; ++i)
+        if (tail[i] < 0 || tail[i] >= rt.n_vocab || rt.token_bytes(tail[i]).empty())
+            return i >= 8 - rows ? 8 - rows : 0;
+    return n;
+}
+
 // A matching suffix or repeated record proposes plain ids, never draws from
 // the draft distribution. The target still samples each row at its absolute
 // counter and discards the suffix starting at the first disagreement.
@@ -435,6 +459,27 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         }
         if (n) {
             // The policy can choose three while the allocated window still holds four.
+            w.win.resize((size_t) T);
+            w.win.insert(w.win.end(), sl.sbuf, sl.sbuf + n);
+            std::fill_n(w.chance + T - 1, n, 0.0f);
+            w.T = T += n;
+            appended = true;
+        }
+    }
+    // Only unmasked single-slot requests can extend the neural chain.
+    // Preserve the original picks for calibration and log no confidence for
+    // the suffix. The target draws at the original absolute token counters.
+    if (!appended && (T == 3 || T == 4) && w.n_neural == T - 1 && sl.n_dr >= T - 1 &&
+        !w.from_sfx && !w.from_grammar && !is_tree && !w.confident &&
+        lone_round && bs.size() == 1 && !o.reproducible && sl.sfx && sl.imgs.empty() &&
+        sl.lp_top < 0 && !sl.script_guard.on && sl.bias.empty() && (!sl.guard || !sl.guard->on()) &&
+        verify_plain_ids(sl, sp) && s.max_window() == 4 && s.max_verify_window() >= WideVerify::kRows && s.copy_drafts() &&
+        s.measured_rounds() && s.batch_rows() == 0) {
+        const int cap = (int) std::min<int64_t>({16, limit, own_limit > 0 ? own_limit : 16,
+                                                slot_context(b) - sl.p, sl.max_new - sl.produced,
+                                                s.max_verify_window()});
+        const int n = rejoin_tail(*this, *sl.sfx, w.win.data() + 1, sl.dprob, T, cap, sl.sbuf);
+        if (n) {
             w.win.resize((size_t) T);
             w.win.insert(w.win.end(), sl.sbuf, sl.sbuf + n);
             std::fill_n(w.chance + T - 1, n, 0.0f);

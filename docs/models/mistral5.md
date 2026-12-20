@@ -67,10 +67,12 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
 - **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. An in-memory
   conversation can share complete KV segments with its matching prefix. Before a write or unmap, the engine
-  preserves any bytes the parked conversation still needs. An early edit can require reading the entire prompt.
+  preserves any bytes the parked conversation still needs. With enough cache slots and scratch space, a
+  staged read of 8,192 to 49,152 tokens can save a midpoint for later edits. An early edit may require a full read.
 - **Verification** can use 32 positions for a single text session at `--spec 4`. A long suffix match or a
   repeating record supplies up to 31 history proposals after the anchor. The neural draft limit stays at
-  three. A partial acceptance replays only the kept prefix from the recorded inputs. The remaining proposals
+  three. A confident chain can also match a previous passage and extend to 8 or 16 positions.
+  A partial acceptance replays only the kept prefix from the recorded inputs. The remaining proposals
   are discarded. Batched sessions retain the ordinary per-session width.
 - **Memory pressure** limits long history windows to 16 positions while the RAM guard is active. If a cached
   32-position window takes over 1.5 times its rolling average after off-card misses, the next four windows
