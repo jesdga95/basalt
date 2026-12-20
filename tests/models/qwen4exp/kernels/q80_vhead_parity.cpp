@@ -504,7 +504,7 @@ int main(int argc, char** argv) {
             k::q80p_vhead_list(y2, r1, nc, kd1, scr1, list, link, s);
             k::q80p_vhead_merge(y1, rows, r0, nc, r1, kd, list, link, s);
         };
-        for (int K : {1, 20, 64, 0}) {
+        for (int K : {1, 20, 31, 32, 33, 64, 0}) {
             ck(cudaMemcpyAsync(kd, &K, sizeof(int), cudaMemcpyHostToDevice, s), "k up");
             for (int nc = 1; nc <= kMaxT; ++nc) {
                 split_head(nc);

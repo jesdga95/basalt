@@ -377,21 +377,15 @@ __device__ __forceinline__ void screen_load(const uint8_t* __restrict__ row, int
     }
 }
 
-// Flush one warp's disjoint chunk of rows' per-column maximum lower bounds into the histogram and reset lmax.
+// One lane per column owns both the upper bound and the chunk maximum lower bound.
 template <int NC>
-__device__ __forceinline__ void emit_screen_max(float (&lmax)[NC], const int* bad, int lane, VScratch* vs) {
-#pragma unroll
-    for (int j = 0; j < NC; ++j) {   // the lanes holding column j share its maximum
-        float m = lmax[j];
-#pragma unroll
-        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffff, m, o));
-        if (lane == 0 && !bad[j] && m > __int_as_float(0xff800000)) {
-            m = fminf(fmaxf(m, -1000.0f), 1000.0f);
-            const int bin = min(VHIST - 1, max(0, (int) floorf(m * VBIN) + VHIST / 2));
-            atomicAdd(&vs->hist[j][bin], 1u);
-        }
-        lmax[j] = __int_as_float(0xff800000);
+__device__ __forceinline__ void emit_screen_max(float& lmax, const int* bad, int col, VScratch* vs) {
+    if (col < NC && !bad[col] && lmax > __int_as_float(0xff800000)) {
+        const float m = fminf(fmaxf(lmax, -1000.0f), 1000.0f);
+        const int bin = min(VHIST - 1, max(0, (int) floorf(m * VBIN) + VHIST / 2));
+        atomicAdd(&vs->hist[col][bin], 1u);
     }
+    lmax = __int_as_float(0xff800000);
 }
 
 // Every screened row's upper bound into y (rows [0, n_scr); the entries of the rows past it -inf); each warp flushes
@@ -449,14 +443,14 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
     __syncthreads();
     const int chunk = max(1, n_scr / VTARGET);
     int sub_cnt = 0;
-    float lmax[NC];
-#pragma unroll
-    for (int j = 0; j < NC; ++j) lmax[j] = __int_as_float(0xff800000);
+    constexpr int P = NC <= 1 ? 1 : NC <= 2 ? 2 : NC <= 4 ? 4 : 8;   // the columns, padded to a power of two
+    // sum_scatter replicates each column across 16/P lanes in the lower half warp.
+    const int col = lane % (16 / P) == 0 ? lane / (16 / P) : NC;
+    float lmax = __int_as_float(0xff800000);
     for (int row = row0; row < n_scr; row += stride) {
         const int nrow = row + stride;
         ScreenRow<NB> nxt;
         if (nrow < n_scr) screen_load<NB>(w + (size_t) nrow * RB, lane, nxt);
-        constexpr int P = NC <= 1 ? 1 : NC <= 2 ? 2 : NC <= 4 ? 4 : 8;   // the columns, padded to a power of two
         float v[2 * P];   // c of each column, then its half-width
 #pragma unroll
         for (int j = 0; j < 2 * P; ++j) v[j] = 0.0f;
@@ -490,20 +484,19 @@ __global__ void __launch_bounds__(WPB * WARP) q80p_screen_kernel(const uint8_t* 
         // lane L holds c of column (L / (16 / P)) % P when L < 16, and lane L + 16 its half-width
         const float cs = sum_scatter<2 * P>(v, lane);
         const float ws = __shfl_xor_sync(0xffffffff, cs, 16);
-        const int col = (lane / (16 / P)) % P;
         // the rounding of both sides is far inside the 1/16 margin (see the header)
         const float m = fmaf(ws, 1.0625f, 1e-6f);
-        if (lane < 16 && lane % (16 / P) == 0 && col < NC) y[(size_t) col * n_out + row] = cs + m;
-#pragma unroll
-        for (int j = 0; j < NC; ++j)
-            if (col == j && lane < 16) lmax[j] = fmaxf(lmax[j], cs - m);
+        if (col < NC) {
+            y[(size_t) col * n_out + row] = cs + m;
+            lmax = fmaxf(lmax, cs - m);
+        }
         cur = nxt;
         if (++sub_cnt == chunk) {
-            emit_screen_max<NC>(lmax, bad, lane, vs);
+            emit_screen_max<NC>(lmax, bad, col, vs);
             sub_cnt = 0;
         }
     }
-    if (sub_cnt > 0) emit_screen_max<NC>(lmax, bad, lane, vs);
+    if (sub_cnt > 0) emit_screen_max<NC>(lmax, bad, col, vs);
     __syncthreads();
     if (tid == 0) {
         __threadfence();
