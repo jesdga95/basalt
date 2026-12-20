@@ -213,6 +213,58 @@ class ChannelRules(unittest.TestCase):
         self.assertEqual(c.token(lp(END_TURN), "between", "between", []), [])
         self.assertEqual(c.finish([]), [])
 
+    def test_museglimmer_framing_tokens_stay_out_of_logprobs(self):
+        from serve.models.museglimmer import EOM, EOT, MESSAGE, START, GlimmerParser
+
+        frame = {START, MESSAGE, EOM, EOT, " to", "=", "self", "user", "assistant", "search"}
+        tools = [{"name": "search", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
+        call_body = ('<atem:function_calls>\n<atem:invoke name="search">\n'
+                     '<atem:parameter name="q">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+
+        def drive(tokens, stream_tools=True):
+            p, c, out = GlimmerParser(thinking=True, tools=tools, stream_tools=stream_tools), logprobs.Channels(True), []
+            for tok in tokens:
+                st0 = p.state
+                evs = p.feed(tok)
+                out += c.token(lp(tok), st0, p.state, evs)
+            out += c.finish(p.finish())
+            return out
+
+        seq = [" to", "=", "self", MESSAGE, "Let", " me", EOM,
+               START, "assistant", " to", "=", "user", MESSAGE, "Hi", " ", "there", EOM,
+               START, "assistant", " to", "=", "search", MESSAGE, call_body, EOM,
+               START, "assistant", " to", "=", "user", MESSAGE, "Done", EOT]
+        for stream_tools in (True, False):
+            out = drive(seq, stream_tools=stream_tools)
+            leaked = [e["token"] for ch, e, _ in out if ch in ("reasoning", "content") and e["token"] in frame]
+            self.assertEqual(leaked, [], stream_tools)
+            self.assertEqual("".join(e["token"] for ch, e, _ in out if ch == "reasoning"), "Let me")
+            self.assertEqual("".join(e["token"] for ch, e, _ in out if ch == "content"), "Hi thereDone")
+            self.assertEqual("".join(e["token"] for ch, e, i in out if ch == "tool" and i == 0), call_body)
+
+        split_seq = [" to", "=", "self", "<|mess", "age|>", "hm", "<|e", "om|>",
+                     "<|st", "art|>", "assistant", " to=search", "<|mess", "age|>",
+                     call_body, "<|e", "om|>",
+                     "<|st", "art|>", "assistant to=user", "<|mess", "age|>", "ok", "<|e", "ot|>"]
+        out2 = drive(split_seq)
+        self.assertEqual([(ch, e["token"]) for ch, e, _ in out2 if ch in ("reasoning", "content")],
+                         [("reasoning", "hm"), ("content", "ok")])
+        self.assertEqual("".join(e["token"] for ch, e, i in out2 if ch == "tool" and i == 0), call_body)
+
+        # Plain text with no <|message|> terminated by EOT keeps its text tokens in content logprobs.
+        out3 = drive(["Hello", " world", EOT])
+        self.assertEqual([(ch, e["token"]) for ch, e, _ in out3], [("content", "Hello"), ("content", " world")])
+
+        # Overlong text (>512 chars) with no <|message|> falls back to content and keeps its held tokens.
+        long_seq = ["a" * 300, "b" * 250, EOT]
+        out4 = drive(long_seq)
+        self.assertEqual("".join(e["token"] for ch, e, _ in out4), "a" * 300 + "b" * 250)
+
+        # Standalone EOT fed in header emits nothing.
+        c = logprobs.Channels(thinking=True)
+        self.assertEqual(c.token(lp(EOT), "header", "header", []), [])
+        self.assertEqual(c.finish([]), [])
+
 
 class Responses(unittest.TestCase):
     def test_request(self):
@@ -264,6 +316,26 @@ class Responses(unittest.TestCase):
         self.assertEqual([x["token"] for x in rdelta["logprobs"]], ["hm"])
         adelta = [e for e in events if e["type"] == "response.function_call_arguments.delta"][0]
         self.assertEqual([x["token"] for x in adelta["logprobs"]], ["<call", "args"])
+
+    def test_tool_search_call_keeps_logprobs_aligned_with_following_call(self):
+        asm = Assembler({logprobs.REQUEST_KEY: 0}, "m", 3,
+                        {"tool_search": (None, "tool_search", "tool_search")}, False)
+        events = asm.start()
+        ts = ToolCall("tool_search", {"query": "weather"})
+        asm.logprob("tool", lp("TS_TOK"), 0)
+        events += asm.feed(Event("tool_call", call=ts))
+        asm.logprob("tool", lp("TS_END"), 0)
+        gw = ToolCall("get_weather", {"city": "Paris"})
+        asm.logprob("tool", lp("GW_TOK"), 1)
+        events += asm.feed(Event("tool_start", call=gw))
+        events += asm.feed(Event("tool_args", '{"city":"Paris"}', call=gw))
+        events += asm.feed(Event("tool_call", call=gw))
+        events += asm.finish({"finish": "stop", "completion_tokens": 3})
+        out = events[-1]["response"]["output"]
+        self.assertEqual(out[0]["type"], "tool_search_call")
+        self.assertEqual([x["token"] for x in out[0]["logprobs"]], ["TS_TOK", "TS_END"])
+        self.assertEqual(out[1]["type"], "function_call")
+        self.assertEqual([x["token"] for x in out[1]["logprobs"]], ["GW_TOK"])
 
     def test_responses_flushes_residual_content_and_reasoning_logprobs(self):
         # Residual tokens held back at close() (reasoning -> message transition and end-of-stream)
@@ -444,6 +516,205 @@ class Api(unittest.TestCase):
         self.assertEqual(e.exception.code, 400)
         self.assertIn("pipelined", json.loads(e.exception.read().decode())["error"]["message"])
         self.assertEqual(self.post({})["choices"][0]["message"]["content"], "ok, done.")   # the engine serves on
+
+
+class ToolMarkupHoldLogprobs(unittest.TestCase):
+    """ToolMarkupHold defers parser.finish() and hold.release() until lp_channels.finish() runs, and clears dropped
+    dead-markup logprobs on retry."""
+
+    TOOLS = [{"name": "ping", "description": "d", "parameters": {"type": "object", "properties": {}}}]
+
+    def _run_service(self, scripts, stream=False):
+        from pathlib import Path
+        from serve.frontend import ChatTemplate
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        root = Path(__file__).resolve().parents[2]
+        tok = ByteTokenizer()
+        queue = list(scripts)
+        prompts = []
+
+        class LpEngine:
+            max_context = 200000
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                prompts.append(list(ids))
+                text = queue.pop(0)
+                for tid in tok.encode(text, parse_special=True)[:max_new]:
+                    t = logprobs.Token(tid)
+                    t.lp = (-0.25, [(tid, -0.25)])
+                    yield t
+
+        svc = Service(LpEngine(), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        req = {"stream": stream, logprobs.REQUEST_KEY: 1}
+        chunks = openai_chunks(svc, req, tok.encode("hi"), False, self.TOOLS, 2000, threading.Event())
+        out = list(chunks) if stream else openai_collect(chunks)
+        return out, prompts
+
+    def test_trailing_bracket_after_tool_call_stays_in_content_logprobs(self):
+        call = "<tool_call>\n<function=ping>\n</function>\n</tool_call><"
+        out, _ = self._run_service([call], stream=False)
+        choice = out["choices"][0]
+        self.assertEqual(choice["message"]["content"], "<")
+        self.assertEqual([e["token"] for e in choice["logprobs"]["content"]], ["<"])
+        tc_tokens = [e["token"] for e in choice["logprobs"]["tool_calls"][0]["content"]]
+        self.assertEqual(tc_tokens[-1], ">")
+        self.assertNotIn("<", tc_tokens[-2:])
+
+    def test_streaming_partial_opener_carries_logprobs_on_its_content_chunk(self):
+        chunks, _ = self._run_service(["hi <tool"], stream=True)
+        seen = []
+        for c in chunks:
+            ch = c["choices"][0]
+            txt = ch["delta"].get("content") or ""
+            lps = [e["token"] for e in ((ch.get("logprobs") or {}).get("content") or [])]
+            if txt == "<tool":
+                self.assertEqual(lps, ["<", "t", "o", "o", "l"])
+            elif not txt and lps:
+                self.fail(f"unexpected empty-delta chunk carrying content logprobs: {c}")
+            seen.append((txt, lps))
+        self.assertIn("<tool", [t for t, _ in seen])
+
+    def test_dead_markup_retry_drops_dead_tokens_and_keeps_prose_logprobs(self):
+        call = "<tool_call>\n<function=ping>\n</function>\n</tool_call>"
+        # Pure dead markup (dead[0] == 0): dropped markup tokens must not leak into retry reply logprobs.
+        pure_dead = "<tool_call>\nnot-a-call\n</tool_call>"
+        out, prompts = self._run_service([pure_dead, call], stream=False)
+        self.assertEqual(len(prompts), 2)
+        choice = out["choices"][0]
+        self.assertEqual(choice["message"]["tool_calls"][0]["function"]["name"], "ping")
+        self.assertEqual(choice["logprobs"]["content"], [])
+        self.assertEqual("".join(e["token"] for e in choice["logprobs"]["tool_calls"][0]["content"]), call)
+
+        # Prose before dead markup: prose logprobs stay aligned with prose; dead markup logprobs are dropped.
+        with_prose = (
+            "first part.\n```\n```python\ncode\n```\n<tool_call>...</tool_call>\n```\nsecond part.\n\n"
+            "<tool_call>\nnot-a-call\n</tool_call>"
+        )
+        out2, prompts2 = self._run_service([with_prose, "ok"], stream=False)
+        self.assertEqual(len(prompts2), 2)
+        choice2 = out2["choices"][0]
+        content = choice2["message"]["content"]
+        self.assertNotIn("not-a-call", content)
+        self.assertIn("first part.", content)
+        self.assertIn("second part.", content)
+        self.assertTrue(content.endswith("ok"))
+        lp_text = "".join(e["token"] for e in choice2["logprobs"]["content"])
+        self.assertEqual(lp_text, content)
+
+        # dead[0] > 0 inside hold.held: hold.split(dead[0]) emits held prose before the dead block while drop() drops it.
+        held_prose = "<tool_call>\nprose\n<tool_call>\nnot-a-call\n</tool_call>"
+        out3, prompts3 = self._run_service([held_prose, "ok"], stream=False)
+        self.assertEqual(len(prompts3), 2)
+        choice3 = out3["choices"][0]
+        content3 = choice3["message"]["content"]
+        self.assertIn("prose", content3)
+        self.assertNotIn("not-a-call", content3)
+        self.assertTrue(content3.endswith("ok"))
+        lp_text3 = "".join(e["token"] for e in choice3["logprobs"]["content"])
+        self.assertEqual(lp_text3, content3)
+        self.assertNotIn("not-a-call", lp_text3)
+
+
+class DroppedCallLogprobs(unittest.TestCase):
+    TOOLS = [{"name": "ping", "description": "d", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}}]
+
+    def _run_dialect(self, dialect, script, max_tokens=2000, stream=False, tok=None):
+        from pathlib import Path
+        from serve.frontend import ChatTemplate
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        root = Path(__file__).resolve().parents[2]
+        tok = tok or ByteTokenizer()
+
+        class LpEngine:
+            max_context = 200000
+
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+                for tid in tok.encode(script, parse_special=True)[:max_new]:
+                    t = logprobs.Token(tid)
+                    t.lp = (-0.25, [(tid, -0.25)])
+                    yield t
+
+        svc = Service(LpEngine(), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"), dialect=dialect)
+        req = {"stream": stream, logprobs.REQUEST_KEY: 1}
+        chunks = openai_chunks(svc, req, tok.encode("hi"), False, self.TOOLS, max_tokens, threading.Event())
+        return list(chunks) if stream else openai_collect(chunks)
+
+    def test_museglimmer_truncated_call_drops_pending_logprobs(self):
+        from serve.models.museglimmer import END_TEXT, EOM, EOT, MESSAGE, START, MuseGlimmer
+        from serve.util.text import ByteTokenizer
+
+        # Give MuseGlimmer specials single token ids so Service.stop_ids does not treat raw ASCII bytes as stops.
+        class GlimmerByteTok(ByteTokenizer):
+            SPECIALS = {s: 300 + i for i, s in enumerate((START, MESSAGE, EOM, EOT, END_TEXT))}
+            INV = {v: k for k, v in SPECIALS.items()}
+
+            def encode(self, text, parse_special=False):
+                if not parse_special:
+                    return super().encode(text, False)
+                out, i = [], 0
+                while i < len(text):
+                    hit = next((s for s in self.SPECIALS if text.startswith(s, i)), None)
+                    if hit:
+                        out.append(self.SPECIALS[hit])
+                        i += len(hit)
+                    else:
+                        out.extend(super().encode(text[i], False))
+                        i += 1
+                return out
+
+            def decode(self, ids):
+                return "".join(self.INV[i] if i in self.INV else super().decode([i]) for i in ids)
+
+            def token_bytes(self, tid):
+                return self.INV[tid].encode("utf-8") if tid in self.INV else bytes([tid])
+
+        gtok = GlimmerByteTok()
+        truncated = " to=ping" + MESSAGE + '<atem:function_calls>\n<atem:invoke name="ping">'
+        for stream in (False, True):
+            out = self._run_dialect(MuseGlimmer(), truncated, stream=stream, tok=gtok)
+            if stream:
+                content = [e["token"] for c in out for e in ((c["choices"][0].get("logprobs") or {}).get("content") or [])]
+                tools = [t for c in out for t in ((c["choices"][0].get("logprobs") or {}).get("tool_calls") or [])]
+                self.assertEqual(content, [])
+                self.assertEqual(tools, [])
+            else:
+                choice = out["choices"][0]
+                self.assertIsNone(choice["message"]["content"])
+                self.assertEqual(choice["logprobs"]["content"], [])
+                self.assertNotIn("tool_calls", choice["logprobs"])
+
+        first_body = '<atem:function_calls>\n<atem:invoke name="ping">\n<atem:parameter name="q">1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>'
+        two = (" to=ping" + MESSAGE + first_body + EOM +
+               START + "assistant to=ping" + MESSAGE + '<atem:function_calls>\n<atem:invoke name="ping">cut')
+        out2 = self._run_dialect(MuseGlimmer(), two, stream=False, tok=gtok)
+        choice2 = out2["choices"][0]
+        self.assertEqual(choice2["logprobs"]["content"], [])
+        self.assertEqual([t["index"] for t in choice2["logprobs"]["tool_calls"]], [0])
+        self.assertEqual("".join(e["token"] for e in choice2["logprobs"]["tool_calls"][0]["content"]), first_body)
+
+    def test_qwen_capped_call_drops_pending_logprobs(self):
+        first = '<tool_call>\n<function=ping>\n<parameter=q>1</parameter>\n</function>\n</tool_call>'
+        cut = '<tool_call>\n<function=ping>\n<parameter=q>hello'
+        out = self._run_dialect(None, cut, max_tokens=len(cut), stream=False)
+        choice = out["choices"][0]
+        self.assertEqual(choice["finish_reason"], "length")
+        self.assertEqual(choice["logprobs"]["content"], [])
+        self.assertNotIn("tool_calls", choice["logprobs"])
+
+        both = first + cut
+        standalone = self._run_dialect(None, first, max_tokens=len(first), stream=False)
+        standalone_tc0 = [e["token"] for e in standalone["choices"][0]["logprobs"]["tool_calls"][0]["content"]]
+        out2 = self._run_dialect(None, both, max_tokens=len(both), stream=False)
+        choice2 = out2["choices"][0]
+        self.assertEqual(choice2["finish_reason"], "length")
+        self.assertEqual(choice2["logprobs"]["content"], [])
+        self.assertEqual([t["index"] for t in choice2["logprobs"]["tool_calls"]], [0])
+        tc0 = [e["token"] for e in choice2["logprobs"]["tool_calls"][0]["content"]]
+        self.assertEqual(tc0, standalone_tc0)
 
 
 if __name__ == "__main__":

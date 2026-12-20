@@ -190,6 +190,9 @@ public:
     ~KernelOps() override;
     bool init(uint64_t extra_fixed, std::string& err);
     bool shared_scratch();
+    /// The device bytes of a session's fixed region of card `card`'s pool (init): the layers' positions, each of the card's
+    /// layers' window ring, its kv-source layers' compressor state, and `extra_fixed` bytes of the session's own rows.
+    static uint64_t fixed_bytes(const DsModel& m, int card, uint64_t extra_fixed);
 
     // each kv-source layer's latents and index keys, in layer order
     template <class Fn>
@@ -235,7 +238,6 @@ public:
     bool graph_capable() const override { return true; }
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
-    uint64_t kv_floor_bytes(int64_t positions) const override;
 
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
     void trim_to(int64_t keep) override;
@@ -255,10 +257,7 @@ public:
                    const float* x, float* out, void* stream, std::string& err);
     Staging staging() const { return expert_staging(m_); }
     core::ExpertTier::Reserve tier_reserve() const { return m_.tier_reserve(card_); }
-    // the tier's least placement and the staging made before it (each buffer counted at the driver's 2 MiB rounding)
-    uint64_t kv_floor_after() const override {
-        return (sc_->experts ? 0 : staged_bytes(staging())) + core::ExpertTier::least_free(m_.tier_spec(card_), tier_reserve());
-    }
+    bool ensure_staging(std::string& err) override;
     bool ensure_tier(std::string& err);
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
@@ -276,6 +275,10 @@ public:
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
+    void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
+        overlap_fn_ = fn;
+        overlap_ctx_ = ctx;
+    }
     void await_ids(cudaStream_t st, int n_ids);
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
@@ -340,6 +343,8 @@ private:
     int win_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
+    bool (*overlap_fn_)(void*) = nullptr;
+    void* overlap_ctx_ = nullptr;
 };
 
 }  // namespace basalt::models::deepseek41

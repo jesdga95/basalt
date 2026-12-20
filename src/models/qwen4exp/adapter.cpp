@@ -2,6 +2,7 @@
 // mtp); this adapter owns the architecture guard, the geometry and the side-table/tokenizer descriptions.
 #include "basalt/model/memory_plan.hpp"
 #include "models/qwen4exp/adapter.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "models/qwen4exp/load/engine_local.hpp"
 #include "models/qwen4exp/meta.hpp"
 
@@ -47,7 +48,9 @@ public:
     // or a context the elastic base covers) holds every slot's cells whole.
     bool pooled_slots(const program::CommonOptions& o) const override {
         const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
-        const bool split = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0;   // (--gpu-mode, as given)
+        const bool split = gb != std::string::npos &&
+                           (o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0 ||
+                            o.gpu_mode.compare(gb, ge - gb + 1, "tensor") == 0);   // (--gpu-mode, as given)
         const bool elastic = !split && o.kv_resident == 0 && !static_cast<const Options&>(o).vram_elastic &&
                              o.max_context > core::kElasticKvBaseBatch;
         return elastic;
@@ -60,8 +63,9 @@ public:
     size_t kernel_stack_limit_bytes() const override { return kKernelStackLimitBytes; }
 #endif
 
-    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive)
-    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 0, true}; }
+    // peer: the main card, kDmMaxX peers with their own rings and one more; split: one stage per card (SplitDrive);
+    // tensor: two cards, each with half of every layer (experts split along their ff rows)
+    program::GpuModes gpu_modes() const override { return {kernels::kDmMaxX + 2, engine_local::SplitDrive::kMax, 2, true}; }
 
     // pinned tiers; without --resident-experts a pack larger than free RAM is refused
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }
@@ -89,9 +93,9 @@ public:
                     int& code) const override {
         return qwen4exp::apply_flag(row, value, args, static_cast<Options&>(o), code);
     }
-    // the pack's drafter runs in windows of 8 unless --spec says otherwise (resolve_model_options)
+    // The verifier includes the extra rows for prompt lookup. A pack's drafter defaults to 8.
     int planned_spec(const program::CommonOptions& o) const override {
-        if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
+        if (o.spec_given) return o.spec >= 2 ? cli::lookup_window(o).value_or(o.spec) : 0;
         core::ModelFile file;
         std::string err;
         if (o.model.empty() || !file.open(o.model, err)) return 0;

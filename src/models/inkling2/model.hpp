@@ -441,6 +441,26 @@ uint64_t session_ring_bytes(const Geometry& g, int64_t context, bool fp8, bool i
 /// The KV pool bytes of card `card` the full visits' caches of one session take at `positions` positions, the drafter aside,
 /// each cache's allocation granules of `gran` bytes counted whole.
 uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
+/// The KV floor (--kv-pool full|N) on card `card` of a run cut at `cut` (core::KvFloorShape) from the pack and the flags
+/// alone, the one the start holds and --gpu-plan lays out: a conversation maps its full visits' cells (pool_bytes) and its
+/// rings (the drafter's stay elastic: not pages of the floor). The floor is held last on its card.
+core::KvFloorShape kv_floor_shape(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card,
+                                  int slots, const std::string& label);
+/// One card's room for a floor is what spilling its experts frees beside the slots, not a fixed figure: `fits(count)` says
+/// whether a floor of that many tokens starts. The largest count (at most every slot at the whole context) that does, -1
+/// when not even no floor does; and the start's refusal of `floor` naming it (core::kv_floor_refusal, its room the bytes of
+/// that count).
+template <class Fits>
+int64_t floor_fit(const core::KvFloorShape& shape, Fits&& fits) {
+    int64_t lo = -1, hi = (int64_t) shape.plan.slots * shape.plan.context;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (fits(std::max<int64_t>(mid, 0))) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+std::string floor_fit_refusal(int64_t floor, const core::KvFloorShape& shape, int64_t fit);
 /// The device bytes every session shares once on a card: the forward's scratch, the prompt path, the drafter's tap (the
 /// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit. The
 /// batch-width part of the scratch follows `sessions`, the rows one window of the run can hold (plan_charge.hpp).

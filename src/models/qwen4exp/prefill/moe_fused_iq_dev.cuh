@@ -29,10 +29,19 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
         a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, o));
         a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, o));
     }
+    const int q0 = a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0;
+    const int q1 = a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0;
+    int s0 = q0, s1 = q1;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        s0 += __shfl_xor_sync(0xffffffffu, s0, o);
+        s1 += __shfl_xor_sync(0xffffffffu, s1, o);
+    }
     uint8_t* out = xa + w * AB;
-    out[lane] = (uint8_t) (int8_t) (a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0);
-    out[32 + lane] = (uint8_t) (int8_t) (a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0);
-    if (lane == 0) *(float4*) (out + 64) = make_float4(a0 / 127.0f, a1 / 127.0f, 0.0f, 0.0f);
+    out[lane] = (uint8_t) (int8_t) q0;
+    out[32 + lane] = (uint8_t) (int8_t) q1;
+    const float d0 = a0 / 127.0f, d1 = a1 / 127.0f;
+    if (lane == 0) *(float4*) (out + 64) = make_float4(d0, d1, d0 * (float) s0, d1 * (float) s1);
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -227,13 +236,14 @@ __device__ __forceinline__ uint32_t ksign_nib(uint32_t s7, uint32_t hn) {
     return ((s7 >> (4 * hn)) & 15u) | (((uint32_t) __popc(s7) & hn) << 3);
 }
 // Lane t's part of an A fragment row for 32-value sub-block `ib` of the raw unit at shared offset `ro`: `lo` the
-// values 4t..4t+3, `hi` the values 16 + 4t.., and the scales of the sub-block's two halves.  Gate/up: the unit is a
-// 256-value super-block and `ds` its d times the format's factor.  Down: the unit is a 128-value chunk of 18-byte
-// blocks (four of IQ4_NL, two of Q2_0).
+// values 4t..4t+3, `hi` the values 16 + 4t.., and the scales of the sub-block's two halves (for Q4_K, `dw0` is d*sc
+// and `dw1` is -dmin*m).  For split super-blocks (IQ4_XS, Q4_K), `hro` is the super-block header offset in shared
+// memory and `ro` is the current half's qs offset (64 bytes, sub-blocks j = ib & 3).  For Q8_0, `ro` is a 64-value
+// pair of 34-byte blocks (sub-block ib & 1).
 template <int WT>
-__device__ __forceinline__ void v2_dec(const uint8_t* sm, uint32_t ro, int ib, uint32_t t, const uint32_t* grid,
-                                       const uint32_t (&kv)[4], float ds, uint32_t& lo, uint32_t& hi, float& dw0,
-                                       float& dw1) {
+__device__ __forceinline__ void v2_dec(const uint8_t* sm, uint32_t ro, uint32_t hro, int ib, uint32_t t,
+                                       const uint32_t* grid, const uint32_t (&kv)[4], float ds, uint32_t& lo,
+                                       uint32_t& hi, float& dw0, float& dw1) {
     const uint32_t l = t >> 1, hn = t & 1;   // the 8-value group of the 16 values, the entry's half of it
     if constexpr (WT == T_IQ3_XXS) {
         const uint32_t qa = sm[ro + 2 + 8 * ib + t], qb = sm[ro + 6 + 8 * ib + t];
@@ -271,6 +281,40 @@ __device__ __forceinline__ void v2_dec(const uint8_t* sm, uint32_t ro, int ib, u
         const uint32_t sc = sm[ro + 74 + ib];
         dw0 = ds * (float) (2 * (sc & 15u) + 1);
         dw1 = ds * (float) (2 * (sc >> 4) + 1);
+    } else if constexpr (WT == T_IQ4_XS) {
+        const uint32_t j = (uint32_t) ib & 3u;
+        table16(lds32_2a(sm, ro + 16 * j + 4 * t), kv, lo, hi);
+        const uint32_t sh = lds16(sm, hro + 2);
+        const uint32_t sl = (sm[hro + 4 + (ib >> 1)] >> (4 * (ib & 1))) & 15u;
+        const int ls = (int) (sl | (((sh >> (2 * ib)) & 3u) << 4)) - 32;
+        dw0 = dw1 = ds * (float) ls;
+    } else if constexpr (WT == T_Q4_K) {
+        const uint32_t j = (uint32_t) ib & 3u;
+        const uint32_t qo = ro + 32 * (j >> 1);
+        const uint32_t w0 = lds32_2a(sm, qo + 4 * t), w1 = lds32_2a(sm, qo + 16 + 4 * t);
+        if (j & 1u) {
+            lo = (w0 >> 4) & 0x0F0F0F0Fu;
+            hi = (w1 >> 4) & 0x0F0F0F0Fu;
+        } else {
+            lo = w0 & 0x0F0F0F0Fu;
+            hi = w1 & 0x0F0F0F0Fu;
+        }
+        const uint32_t so = hro + 4;
+        int sc, m;
+        if (ib < 4) {
+            sc = sm[so + ib] & 63;
+            m = sm[so + ib + 4] & 63;
+        } else {
+            sc = (sm[so + ib + 4] & 15) | ((sm[so + ib - 4] >> 6) << 4);
+            m = (sm[so + ib + 4] >> 4) | ((sm[so + ib] >> 6) << 4);
+        }
+        dw0 = half_at(lds16(sm, hro)) * (float) sc;
+        dw1 = -half_at(lds16(sm, hro + 2)) * (float) m;
+    } else if constexpr (WT == T_Q8_0) {
+        const uint32_t bo = ro + 34 * ((uint32_t) ib & 1u);
+        lo = lds32_2a(sm, bo + 2 + 4 * t);
+        hi = lds32_2a(sm, bo + 18 + 4 * t);
+        dw0 = dw1 = half_at(lds16(sm, bo));
     } else if constexpr (WT == T_IQ4_NL) {
         const uint32_t bo = ro + 18 * ib;
         table16(lds32_2a(sm, bo + 2 + 4 * t), kv, lo, hi);

@@ -91,12 +91,21 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "inkling2: --diag-gpu-same has no dry run";
         return;
     }
-    Pack pack;
-    std::string err;
-    if (req.paths.empty() || !open_pack(req.paths.front(), pack, err)) {
-        p.reason = "inkling2: " + (req.paths.empty() ? std::string("no model path") : err);
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "inkling2: " + read.err;
         return;
     }
+    const Pack& pack = read.pack;
+    std::string err;
     if (!core::vmm::supported()) {
         p.reason = "inkling2: the KV pool needs virtual memory management, which this card does not offer";
         return;
@@ -195,9 +204,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return pool_bytes(g, positions, fp8, int8, nvfp4, round, 0, 0) + (drafter ? dspark_pool_bytes(pack, positions, round, int8) : 0);
     };
     const auto pool_at = [&](int64_t positions) { return one_at(positions, gran) + ring; };
-    const auto conv = [&](int64_t positions) { return pool_bytes(g, positions, fp8, int8, nvfp4, gran, 0, 0) + ring; };
+    const core::KvFloorShape floor_shape = kv_floor_shape(g, want, fp8, int8, nvfp4, gran, 0, 0, n_sess_asked, "");
     int n_sess = n_sess_asked;
-    const auto pool_on = [&] { return std::max(pool_at(want), core::kv_floor_size(req.kv_floor, n_sess, want, conv)); };
+    int64_t floor_tok = req.kv_floor;   // the floor the placement is sized for (floor_fit tries smaller ones)
+    const auto pool_on = [&] { return std::max(pool_at(want), core::kv_floor_size(floor_tok, n_sess, want, floor_shape.plan.conv)); };
     const auto kept = [&] { return own * (uint64_t) n_sess + shared_bytes(g, drafter, true, n_sess) + batch_graphs_bytes(n_sess) + spare; };
     // every expert as load_experts maps it, each layer's range rounded to the granule past what the products read beyond it
     uint64_t full = 0;
@@ -222,6 +232,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         std::string e;
         return plan_spill(g.n_layers, g.n_expert, stride, gran, rank, short_now(), keep, probe, e, visits, resident);
     };
+    // the start's floor refusal beside `slots` slots (floor_fit: the largest count the experts' spill makes room for)
+    const auto floor_refusal = [&](int slots) {
+        core::KvFloorShape shape = floor_shape;
+        shape.plan.slots = slots;
+        const int64_t fit = floor_fit(shape, [&](int64_t count) { return floor_tok = count, fits(slots); });
+        floor_tok = req.kv_floor;
+        n_sess = slots;
+        return floor_fit_refusal(req.kv_floor, shape, fit);
+    };
     if (n_sess_asked > 1 && !fits(n_sess_asked)) {   // the most slots that fit beside one conversation of the whole context
         int lo = 1, hi = n_sess_asked - 1;
         while (lo < hi) {
@@ -230,6 +249,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             else hi = mid - 1;
         }
         n_sess = lo;
+        // a floor is never cut with the slots: one that would hold less on fewer slots is refused for the slots asked
+        if (req.kv_floor != 0 && core::kv_floor_size(req.kv_floor, lo, want, floor_shape.plan.conv) <
+                                     core::kv_floor_size(req.kv_floor, n_sess_asked, want, floor_shape.plan.conv))
+            p.why = floor_refusal(n_sess_asked);
     }
     SpillPlan spill;
     const uint64_t short_b = short_now();
@@ -237,12 +260,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv = pool_on();
     c.kv_per_token = one_at(2, 1) - one_at(1, 1);
     c.runtime = vmm_margin(pool_on());
-    if (c.weights > c.free) {
+    if (!p.why.empty()) {
+    } else if (c.weights > c.free) {
         p.why = "inkling2: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
     } else if ((short_b > 0 || keep >= 0) &&
                !plan_spill(g.n_layers, g.n_expert, stride, gran, rank, short_b, keep, spill, err, visits, resident)) {
-        p.why = "inkling2: " + err + " (--max-context " + std::to_string(want) + ")";
+        // a floor that the context alone does not need: its own refusal
+        p.why = req.kv_floor != 0 && core::kv_floor_size(req.kv_floor, n_sess, want, floor_shape.plan.conv) > pool_at(want)
+                    ? floor_refusal(n_sess)
+                    : "inkling2: " + err + " (--max-context " + std::to_string(want) + ")";
     }
     if (spill.any()) {
         c.expert_bytes = spill.device;
@@ -275,6 +302,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     p.host.experts = p.experts_total - on_card;
     for (const auto& [l, e] : spill.ram) p.host.expert_bytes += stride[(size_t) l];
+    if (p.why.empty() && ask.host_available && p.host.expert_bytes > ask.host_available)
+        p.why = "inkling2: spilled experts need " + std::to_string(p.host.expert_bytes >> 20) +
+                " MiB of page-locked RAM but only " + std::to_string(ask.host_available >> 20) +
+                " MiB of physical memory are available";
 }
 
 }  // namespace basalt::models::inkling2

@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from pathlib import Path
 
 from serve import service as service_module
+from serve import service_turn
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.service import Service
@@ -28,11 +29,11 @@ def run(svc, tok, cancel=None, tools=None):
 
 class QueueKeepAlive(unittest.TestCase):
     def setUp(self):
-        self.beat = service_module.QUEUE_BEAT_S
-        service_module.QUEUE_BEAT_S = 0.02
+        self.beat = service_turn.QUEUE_BEAT_S
+        service_turn.QUEUE_BEAT_S = 0.02
 
     def tearDown(self):
-        service_module.QUEUE_BEAT_S = self.beat
+        service_turn.QUEUE_BEAT_S = self.beat
 
     def test_a_waiting_request_pings_then_runs(self):
         svc, tok = service("</think>\n\nok")

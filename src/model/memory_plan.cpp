@@ -14,11 +14,41 @@ void ModelAdapter::plan_memory(const MemoryAsk& ask, MemoryPlan& out) const {
     out.reason = std::string(arch()) + ": this model's start sizes its memory as it allocates, with no dry run";
 }
 
+void reclaim(CardRoom& r, uint64_t bytes) {
+    const uint64_t add = std::min<uint64_t>(bytes, r.total > r.free ? r.total - r.free : 0);
+    r.free += add;
+    r.reclaimed += add;
+}
+
 bool MemoryPlan::fits_full() const {
     if (!why.empty()) return false;
     int64_t held = 0;
     for (const CardMemory& c : cards) held += c.experts_full;
     return held >= experts_total;
+}
+
+std::string plan_kv_floor(int64_t floor, const std::vector<KvFloorAt>& cards, std::vector<KvFloorLaid>& laid) {
+    laid.assign(cards.size(), {});
+    if (floor == 0) return "";
+    std::vector<core::KvFloorCard> rooms;
+    for (size_t i = 0; i < cards.size(); ++i) {
+        const KvFloorAt& c = cards[i];
+        const core::KvFloorPlan& plan = c.shape.plan;
+        const uint64_t bytes = plan.bytes(floor);
+        laid[i] = {bytes, bytes > c.held ? bytes - c.held : 0, plan.conv ? plan.conv(plan.context) : 0};
+        const uint64_t budget = c.budget > c.unmapped ? c.budget - c.unmapped : 0;
+        rooms.push_back({c.shape.label, plan, core::kv_floor_room(budget, c.free + c.held, c.shape.after)});
+    }
+    return core::kv_floor_refusal(floor, rooms);
+}
+
+void lay_kv_floor(CardMemory& c, const KvFloorLaid& l, TierAsk* t) {
+    c.kv += l.extra;
+    c.kv_full = std::max(c.kv_full, c.kv);
+    if (t) {
+        t->kv_floor = l.bytes;
+        t->kv_floor_one_conv = l.one_conv;
+    }
 }
 
 void settle(MemoryPlan& p) {
@@ -43,7 +73,7 @@ TierFit plan_tier(const TierAsk& a) {
     const auto credit = [&](uint64_t beside) { return core::policy::kv_floor_credit(a.kv_floor, a.kv_floor_one_conv, a.caches, beside, a.modules); };
     const auto slots = [&](uint64_t room, uint64_t keep) { return (int) core::policy::slots_beside(room, keep, f.one_each, a.n_expert); };
     int copies = slots(a.free + credit(a.copies), a.copies + a.vram_floor);
-    int main_homes = slots(a.free + credit(a.homes), a.homes + a.vram_floor);
+    int main_homes = (int) core::policy::homes_beside(a.free + credit(a.homes), a.homes + a.vram_floor, f.one_each, a.per_off, a.n_expert);
     if (a.cap >= 0) {
         copies = (int) std::min<int64_t>(copies, a.cap);
         main_homes = (int) std::min<int64_t>(main_homes, a.cap);
@@ -94,6 +124,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
         for (uint64_t b : t.blob) s.unit.push_back((b + 255) / 256 * 256);
         s.block_most = t.n_expert;
         s.reserve = peers->reserve;
+        s.reserves = peers->reserves;
         s.main_holds_all = plan_tier(t).room >= t.n_expert;
         const PeerPlacement d = plan_peers(*peers->cards, peers->rooms, s, std::vector<uint64_t>(peers->rooms.size(), peers->keep), p);
         t.peer_slots = d.homes;
@@ -155,7 +186,7 @@ std::string card_json(const CardMemory& c, int64_t experts_total) {
     char share[32];
     std::snprintf(share, sizeof share, "%.4f", experts_total > 0 ? (double) c.experts / (double) experts_total : 0.0);
     return "{\"device\":" + inum(c.device) + ",\"visible\":" + inum(c.visible) + ",\"role\":" + quote(c.role) + ",\"free\":" + num(c.free) + ",\"total\":" + num(c.total) +
-           ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + ",\"kv\":{\"bytes\":" + num(c.kv) +
+           ",\"reclaimed\":" + num(c.reclaimed) + ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + ",\"kv\":{\"bytes\":" + num(c.kv) +
            ",\"per_token\":" + num(c.kv_per_token) + ",\"full\":" + num(c.kv_full) + "},\"workspace\":" + num(c.workspace) +
            ",\"runtime\":" + num(c.runtime) + ",\"vision\":" + num(c.vision) +
            ",\"experts\":{\"count\":" + inum(c.experts) + ",\"full\":" + inum(c.experts_full) + ",\"bytes\":" + num(c.expert_bytes) +
@@ -169,7 +200,7 @@ std::string plan_json(const MemoryPlan& p) {
     return "\"kv\":" + quote(p.kv) + ",\"context\":" + inum(p.context) + ",\"verdict\":" + quote(p.verdict) + ",\"why\":" + quote(p.why) +
            ",\"experts\":{\"total\":" + inum(p.experts_total) + ",\"bytes\":" + num(p.experts_total_bytes) + "},\"cards\":[" + cards +
            "],\"host\":{\"experts\":" + inum(h.experts) + ",\"expert_bytes\":" + num(h.expert_bytes) + ",\"ple_mode\":" +
-           quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"total\":" + num(h.total()) +
+           quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"pageable\":" + num(h.pageable) + ",\"total\":" + num(h.total()) +
            ",\"available\":" + num(h.available) + "}";
 }
 
@@ -224,7 +255,7 @@ PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, 
         m.role = "peer";
         m.free = rooms[i].free;
         m.total = rooms[i].total;
-        m.reserve = s.reserve;
+        m.reserve = s.reserve_for(i - 1);
         m.runtime = i < keep.size() ? keep[i] : 0;
         m.experts = i < d.held.size() ? d.held[i] : 0;
         m.expert_bytes = i < d.bytes.size() ? d.bytes[i] : 0;
@@ -246,7 +277,10 @@ std::string memory_json(const ModelAdapter& adapter, MemoryAsk ask) {
     MemoryPlan plan;
     adapter.plan_memory(ask, plan);
     if (!plan.reason.empty()) return memory_null_json(plan.reason);
-    for (size_t i = 0; i < plan.cards.size() && i < ask.cards.size(); ++i) plan.cards[i].visible = ask.cards[i].visible;
+    for (size_t i = 0; i < plan.cards.size() && i < ask.cards.size(); ++i) {
+        plan.cards[i].visible = ask.cards[i].visible;
+        plan.cards[i].reclaimed = ask.cards[i].reclaimed;
+    }
     settle(plan);
     // each KV format's largest contexts, up to the longest the model takes
     std::string largest;

@@ -133,6 +133,9 @@ int main() {
             check(basalt::core::kv_floor_refusal(n, card).empty() && !basalt::core::kv_floor_refusal(n + 1, card).empty(),
                   "the count starts, the next is refused");
         }
+    // the pool's headroom for the batch windows' graphs: only beside slots that run batch kernels
+    check(pool_graph_headroom(true, true) == kGraphHeadroom && pool_graph_headroom(false, true) == 0 && pool_graph_headroom(true, false) == 0,
+          "the graph headroom stands beside batch slots alone");
     if (fails == 0) std::printf("pool_floor_room_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

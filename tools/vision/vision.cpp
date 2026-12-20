@@ -137,7 +137,7 @@ int main(int argc, char** argv) {
     std::string err;
     Mmproj mp;
     basalt::core::ModelFile file;
-    if (!file.open(model, err) || file.range("vision/mmproj").empty()) {
+    if (!file.open(model, err, true) || file.range("vision/mmproj").empty()) {
         if (err.empty()) err = model + " has no vision/mmproj section";
         std::printf("ERR cannot load the vision encoder: %s\n", err.c_str());
         std::fflush(stdout);

@@ -1,6 +1,8 @@
 """The numeric codecs: Q2_0, Q8_0, IQ4_NL and Q6_K quantizers and the FP8 E4M3 table."""
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 
 
@@ -61,30 +63,54 @@ def q8_0(x: np.ndarray) -> bytes:
     if nb == 0:
         return b""
     out = np.empty((nb, 34), dtype=np.uint8)
-    step = min(nb, 4096)
+    out_d16 = out[:, :2].view(np.float16)[:, 0]
+    out_i8 = out[:, 2:].view(np.int8)
+    step = min(nb, 1024)
     v = np.empty((step, 32), dtype=np.float32)
     a = np.empty((step, 32), dtype=np.float32)
-    zero, one, half, c127 = np.float32(0.0), np.float32(1.0), np.float32(0.5), np.float32(127.0)
+    d_b = np.empty(step, dtype=np.float32)
+    inv_b = np.empty(step, dtype=np.float32)
+    v_u = v.view(np.uint32)
+    a_u = a.view(np.uint32)
+    d_u = d_b.view(np.uint32)
+    zero, one, c127 = np.float32(0.0), np.float32(1.0), np.float32(127.0)
+    sign_mask = np.uint32(0x80000000)
+    half_bits = np.uint32(0x3F000000)
     for i in range(0, nb, step):
         j = min(i + step, nb)
         n = j - i
-        bc, vc, ac = b[i:j], v[:n], a[:n]
-        np.abs(bc, out=vc)
-        d = vc.max(axis=1) / c127
-        inv = np.where(d > zero, one / np.where(d > zero, d, one), zero).astype(np.float32)
+        bc = b[i:j]
+        vc, ac = v[:n], a[:n]
+        vuc, auc = v_u[:n], a_u[:n]
+        d, du, inv = d_b[:n], d_u[:n], inv_b[:n]
+        # IEEE-754 non-negative float32 bit patterns share uint32 order, including inf and NaN
+        np.abs(bc, out=ac)
+        auc.max(axis=1, out=du)
+        d /= c127
+        nz = d > zero
+        if nz.all():
+            np.divide(one, d, out=inv)
+        else:
+            inv.fill(0.0)
+            np.divide(one, d, out=inv, where=nz)
         np.multiply(bc, inv[:, None], out=vc)
-        np.abs(vc, out=ac)
-        np.add(ac, half, out=ac)
-        np.floor(ac, out=ac)
-        np.sign(vc, out=vc)
-        np.multiply(vc, ac, out=vc)
-        out[i:j, :2] = d.astype(np.float16).view(np.uint8).reshape(n, 2)
-        out[i:j, 2:] = vc.astype(np.int8).view(np.uint8)
+        # round half away from zero via trunc(v + copysign(0.5, v)) directly into int8
+        np.bitwise_and(vuc, sign_mask, out=auc)
+        np.bitwise_or(auc, half_bits, out=auc)
+        vc += ac
+        np.copyto(out_d16[i:j], d, casting="unsafe")
+        np.copyto(out_i8[i:j], vc, casting="unsafe")
     return out.tobytes()
 
 
 def _bf16_to_f32(u16: np.ndarray) -> np.ndarray:
-    return (u16.astype(np.uint32) << 16).view(np.float32)
+    if sys.byteorder == "little" and isinstance(u16, np.ndarray) and u16.size >= 131072 and u16.dtype == np.uint16:
+        out = np.zeros(u16.shape, dtype=np.uint32)
+        out.view(np.uint16)[..., 1::2] = u16
+        return out.view(np.float32)
+    out = u16.astype(np.uint32)
+    out <<= np.uint32(16)
+    return out.view(np.float32)
 
 
 

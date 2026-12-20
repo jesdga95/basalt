@@ -53,11 +53,12 @@ public:
         f.trigger = "<|tool_call>";
         return f;
     }
-    // A reply's thinking: <|channel>thought\n ... <channel|>, then the answer.
+    // A reply's thinking: <|channel>thought\n ... <channel|>, then the answer (the model emits <|channel> itself).
     program::grammar::ReplyForm reply_form() const override {
         program::grammar::ReplyForm f;
         f.think_open = "<|channel>";
         f.think_close = "<channel|>";
+        f.reply_opens_think = true;
         return f;
     }
     PreTokenizer pretokenizer() const override {

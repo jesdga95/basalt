@@ -167,8 +167,12 @@ bool adapter_prompt(basalt::model::ModelSession& sess, const std::vector<int32_t
             if (r.ok()) report_at(pos);
         }
         if (r.ok() && i < images.size()) {
+            basalt::model::PrefillCallbacks callbacks;
+            const int64_t base = pos;
+            if (report) callbacks.progress = [&, base](int n) { report_at(base + n); };
+            if (report) callbacks.live = [&, base](int n) { live_at(base + n); };
             const auto tp = Clock::now();
-            r = sess.prefill_embeddings(images[i].rows.data(), images[i].n_rows, pos, images[i].grid);
+            r = sess.prefill_embeddings(images[i].rows.data(), images[i].n_rows, pos, images[i].grid, callbacks);
             basalt::log::info("basalt generate", "image prefill %d rows in %.0f ms", images[i].n_rows,
                          std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
             pos += images[i].n_rows;
@@ -429,6 +433,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.pool_affinity = o.pool_affinity;
     lreq.pool_affinity_given = o.pool_affinity_given;
     lreq.peer_reserve_mib = o.peer_reserve_mib;
+    lreq.peer_reserve_given = o.peer_reserve_given;
+    lreq.peer_reserves_mib = o.peer_reserves_mib;
     lreq.prompt_skip = !o.no_prompt_skip;
     lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
     lreq.vram_reserve_given = o.vram_reserve_given;
@@ -451,7 +457,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
 std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::model::ModelAdapter& adapter) {
     basalt::core::ModelFile file;
     std::string err;
-    if (!file.open(o.model, err) || !file.load_meta(err) || !file.register_gguf_view(err))
+    if (!file.open(o.model, err, true) || !file.load_meta(err) || !file.register_gguf_view(err))
         return basalt::model::memory_null_json("--model: " + err);
     o.native_shards = {o.model};
     basalt::model::MemoryAsk ask;
@@ -472,6 +478,7 @@ std::string memory_plan_json(basalt::program::CommonOptions& o, const basalt::mo
         }
         r.free = free_b;
         r.total = total_b;
+        basalt::model::reclaim(r, basalt::program::reclaim_of(o.plan_reclaim, c.index));
         ask.cards.push_back(r);
     }
     if (!load_request(o, file, adapter, ask.req, err)) return basalt::model::memory_null_json(err);
@@ -483,7 +490,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
     basalt::core::ModelFile model_file;
     {
         std::string merr;
-        if (!model_file.open(o.model, merr) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr))
+        if (!model_file.open(o.model, merr, true) || !model_file.load_meta(merr) || !model_file.register_gguf_view(merr))
             return fatal_start_error("--model: " + merr);
     }
     o.native_shards = {o.model};

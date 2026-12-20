@@ -11,7 +11,8 @@ from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.prompt import CTX_SLACK, PromptText
-from serve.service import WRAP_SOFT_MAX, Service
+from serve.service_core import WRAP_SOFT_MAX
+from serve.service import Service
 from serve.util.text import ByteTokenizer
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -126,6 +127,20 @@ class BudgetWrap(unittest.TestCase):
         self.assertEqual(len(self.engine.passes[0][1]) - len(self.engine.passes[0][0]), budget, "the pass was capped")
         self.assertTrue(self.engine.continuations)
         self.assertTrue(all("clip=1" not in keys for keys in self.engine.continuations))
+        self.assert_extends()
+
+    def test_bare_close_does_not_inject_a_sentence_or_reserve_its_tokens(self):
+        self.start(WindowEngine)
+        self.svc.reasoning_wrap_up_mode = "bare"
+        self.assertEqual(self.svc.wrap_up_cost(), 0)
+        code, reply = self.chat(max_tokens=300)
+        self.assertEqual(code, 200, reply)
+        message = reply["choices"][0]["message"]
+        self.assertEqual(self.thinking(message), WindowEngine.THOUGHT[:150])
+        self.assertEqual(message["content"], WindowEngine.ANSWER)
+        next_prompt = self.svc.tok.decode(self.engine.passes[-1][0])
+        self.assertIn("</think>", next_prompt)
+        self.assertNotIn("I have thought about this long enough", next_prompt)
         self.assert_extends()
 
     def test_a_clipped_cap_stops_soon_and_keeps_the_window(self):

@@ -21,6 +21,7 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_vocab_map.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/decode/native_head.hpp"
 
 #include <cuda_runtime.h>
 
@@ -30,7 +31,6 @@
 
 namespace basalt::core {
 
-class NativeHead;
 
 /// The drafter's projections on the device.  Rounding changes the drafts; the target verifies each one.  Nvfp4: the
 /// interleaved q/gate, k, v, o, gate, up and down in NVFP4 planes rounded from their Q8_0 (an fp16 scale per 32 values),
@@ -74,9 +74,10 @@ public:
               int64_t ctx_cells, DmtpWeights wf, std::string& err);
     /// The target's head (Q8_0 rows the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
-    /// The device bytes `bind` allocates for `head` after `load`: the int8 head's top-k scratch (and map), the Q8_0
-    /// 2-bit screen, or the logits and their log-prob scratch.
-    uint64_t bind_bytes(const NativeHead& head, int64_t n_vocab) const;
+    /// The device bytes `bind` allocates after a `load` of this config and draft vocabulary, for a head of this form and
+    /// `n_vocab` rows: the int8 head's top-k scratch (and map), the Q8_0 2-bit screen, or the logits and their log-prob
+    /// scratch. From the pack and the flags alone: the start sizes its expert cache beside it, and --gpu-plan counts it.
+    static uint64_t bind_bytes(const DmtpConfig& c, const FileRange& vocab, int64_t n_embd, const NativeHead::Form& head, int64_t n_vocab);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
     bool on() const { return loaded_; }

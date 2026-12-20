@@ -136,10 +136,7 @@ struct MxCols {
     uint32_t b[CT][kMxSteps<K>][4];
     float d0[CT][kMxSteps<K>], d1[CT][kMxSteps<K>];
 };
-__device__ __forceinline__ uint32_t s8x2_half2(uint32_t w) {
-    const __half2 h = __halves2half2(__short2half_rn((short) (int8_t) (w & 0xFFu)), __short2half_rn((short) (int8_t) (w >> 8)));
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
+using mxmma::s8x2_half2;
 template<int TY, int K, bool GU, int CT>
 __device__ __forceinline__ void mx_cols_load(MxCols<K, CT>& x, const block_q8_1* __restrict__ xq, const int32_t* __restrict__ ent, int e,
                                              int ne, int wp, int g, int t) {
@@ -174,16 +171,8 @@ __device__ __forceinline__ void mx_cols_load(MxCols<K, CT>& x, const block_q8_1*
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
-    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
-}
-// two E4M3 codes (the low 16 bits) as an f16 pair, exactly
-__device__ __forceinline__ uint32_t e4m3x2_half2(uint32_t w) {
-    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
-    return *reinterpret_cast<const uint32_t*>(&h);
-}
+using mxmma::mma_f16_k16;
+using mxmma::e4m3x2_half2;
 // two E2M1 codes (the low byte, the first in its low nibble) as an f16 pair, exactly
 // (an f16 E2M1 value has a zero low byte: the high byte of magnitude m comes from a table, the sign from bit 3)
 __device__ __forceinline__ uint32_t e2m1x2_half2(uint32_t w) {

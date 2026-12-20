@@ -2,20 +2,22 @@
 from __future__ import annotations
 
 import io
+import threading
 import time
 
 from serve.engine.console import LINES as CONSOLE_LINES
-from serve.engine.errors import EngineError, split_err
-from serve.prompt import kv_room_error
+from serve.engine.errors import EngineError, KvRoomRefused, split_err
+from serve.prompt import ContextOverflow, kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
 from serve.engine.progress import server_line
 
 
 def conversation_facts(line: str) -> dict:
-    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ restored=N restored_ms=X][ disk_*]`): the
-    cache's figures after a park or, with restored and restored_ms, after a restore; the disk tier's own figures, when it
-    is on, as the `disk_*` keys."""
+    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ locked_mib=N lock_skipped_mib=N][
+    refused_*][ not_stored=N yield_short=N][ restored=N restored_ms=X][ disk_*]`): the cache's figures after a park or,
+    with restored and restored_ms, after a restore; what the page-lock got and what it left skipped; the park path's
+    decisions under their own names; the disk tier's own figures, when it is on, as the `disk_*` keys."""
     facts = {}
     for kv in line.split()[1:]:
         k, _, v = kv.partition("=")
@@ -38,6 +40,27 @@ def info_facts(line: str) -> dict:
         k, _, v = kv.partition("=")
         facts[k] = int(v) if v.lstrip("-").isdigit() else v
     return facts
+
+
+class PreemptClock:
+    """Slot-seconds spent preempted, from the engine's `INFO running=N preempted=N ...` lines: each line says how many
+    slots sit preempted (their cells in RAM, waiting for KV room) from then on, so the time to the next line counts that
+    many times. The open stretch counts up to the moment it is read."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.lock = clock, threading.Lock()
+        self.n, self.since, self.total = 0, None, 0.0
+
+    def note(self, preempted: int) -> None:
+        with self.lock:
+            now = self.clock()
+            if self.since is not None:
+                self.total += self.n * (now - self.since)
+            self.n, self.since = max(0, int(preempted)), now
+
+    def seconds(self) -> float:
+        with self.lock:
+            return self.total + (self.n * (self.clock() - self.since) if self.since is not None else 0.0)
 
 
 def info_kv_rooms(line: str) -> list:
@@ -131,9 +154,14 @@ REQUEST_ERRS = ("prompt (", "bad request:", "sampling ", "logit_bias:", "grammar
 
 def request_err(err: str, shown: str | None = None) -> ValueError:
     """The exception for a request's ERR text, raised with `shown` when given: ValueError when the request caused it,
-    else EngineError. A prompt the KV pool cannot back is worded as the API words a prompt over the context, on every
-    path (a slot's admission has no text prompt to explain it)."""
-    code, _, message = split_err(err)
-    if shown is None and code == "context_kv_room":
-        shown = str(kv_room_error(message))
+    else EngineError. A prompt the KV pool cannot back is a KvRoomRefused, worded as the API words a prompt over the
+    context on every path (a slot's admission has no text prompt to explain it)."""
+    code, fields, message = split_err(err)
+    if code == "context_kv_room":
+        return KvRoomRefused(shown if shown is not None else str(kv_room_error(message)))
+    if code == "context_overflow" and {"prompt", "context", "max_new"} <= fields.keys():
+        return ContextOverflow(message if shown is None else shown, prompt=fields["prompt"],
+                               context=fields["context"], max_new=fields["max_new"])
+    if code == "context_no_room" and {"prompt", "context"} <= fields.keys():
+        return ContextOverflow(message if shown is None else shown, prompt=fields["prompt"], context=fields["context"])
     return (ValueError if message.startswith(REQUEST_ERRS) else EngineError)(message if shown is None else shown)

@@ -1,8 +1,10 @@
 // src/dense/model.cpp - the dense stack's shared scratch and geometry checks.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/vmm.hpp"
 #include "internal.hpp"
 
 #include "basalt/kernels/gdn_prompt.hpp"
@@ -495,11 +497,13 @@ uint64_t pool_spare_bytes(const Options& o) { return o.vision ? (3ull << 29) : (
 
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd) {
     const int rows = window_rows(o.sessions);
-    uint64_t b = window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows) + chunk_bytes(g);
-    if (g.moe_experts > 0) b += moe_scratch_bytes(g, kMoeTile, true) + moe_scratch_bytes(g, (size_t) rows, false);
+    // one allocation each (the arenas and the cell buffers), as the start makes them
+    const auto one = [](uint64_t bytes) { return core::cuda_malloc_bytes(bytes); };
+    uint64_t b = one(window_bytes(g, o.drafter == Drafter::Block ? bd : BlockDrafter{}, o.max_context, rows)) + one(chunk_bytes(g));
+    if (g.moe_experts > 0) b += one(moe_scratch_bytes(g, kMoeTile, true)) + one(moe_scratch_bytes(g, (size_t) rows, false));
     if (const int64_t kept = resident_cells(o.max_context, o.kv_resident); kept < o.max_context && g.attn_layers() > 0)
-        b += (uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format());
-    if (o.kv_fp4 && g.attn_layers() > 0) b += (uint64_t) o.max_context * cell_bytes(g, 1);
+        b += one((uint64_t) (o.max_context - kept) * cell_bytes(g, o.kv_format()));
+    if (o.kv_fp4 && g.attn_layers() > 0) b += one((uint64_t) o.max_context * cell_bytes(g, 1));
     return b;
 }
 
@@ -524,37 +528,71 @@ uint64_t pool_room(const Model& m, uint64_t reserve) {
 }
 }  // namespace
 
-namespace {
-// with the KV pool: what one conversation of p positions takes from the pool, the first slot's pages (the largest slot's: it
-// keeps the second GDN buffer) and its window graphs. One count for every check of the pool's room at start.
-uint64_t pool_conv_bytes(const model::ModelSession& first, int64_t p) { return first.kv_floor_bytes(0, p) + kSessionGraphs; }
-}  // namespace
-
-bool room_for_session(Model& m, uint64_t reserve, const model::ModelSession& first) {
-    if (!m.o.kv_pool) return true;
-    const core::OnDevice on(m.dev);
-    return pool_room(m, reserve) >= pool_conv_bytes(first, m.o.max_context);
+std::vector<uint64_t> pool_cells(const Geometry& g, const Options& o) {
+    const uint64_t kv_row = (uint64_t) g.n_kv * g.head_dim;   // one cell's values
+    std::vector<uint64_t> per;
+    for (int il = o.layer_begin; il < (o.layer_end > 0 ? o.layer_end : g.n_layers); ++il) {
+        if (g.kinds[(size_t) il] != Mixer::Attention) continue;
+        if (o.kv_k8v5) per.insert(per.end(), {kernels::kv8_key_bytes(kv_row), kernels::kv8_value_bytes(kv_row)});
+        else if (o.kv_quantized())
+            per.insert(per.end(), {kernels::kv_code_bytes(kv_row, o.kv_fp4), kernels::kv_code_bytes(kv_row, o.kv_fp4),
+                                   kernels::kv_scale_bytes(kv_row, o.kv_fp4), kernels::kv_scale_bytes(kv_row, o.kv_fp4)});
+        else per.insert(per.end(), {kv_row * 2, kv_row * 2});
+    }
+    if (o.layer_begin == 0 && o.drafter == Drafter::Mtp) per.insert(per.end(), {kv_row * 2, kv_row * 2});
+    return per;
 }
 
-bool size_kv_pool(Model& m, uint64_t reserve, const model::ModelSession& first, std::string& err) {
+core::KvFloorShape kv_floor_shape(const Geometry& g, const Options& o, const BlockDrafter& bd, uint64_t gran) {
+    const bool head = o.layer_begin == 0, mtp = head && o.drafter == Drafter::Mtp;
+    // the first session's own region (make_session: with the pool its arena is a fixed region of it) and a position's cells
+    // side by side, each cache at a 16-byte offset
+    const uint64_t own = session_bytes(g, 0, mtp, o.kv_format(), o.kv_resident, o.layer_begin, o.layer_end) +
+                         (head && o.drafter == Drafter::Block ? block_session_bytes(g, bd) : 0);
+    uint64_t stride = 0;
+    for (const uint64_t c : pool_cells(g, o)) stride += (c + 15) & ~(uint64_t) 15;
+    const int64_t ctx = o.max_context;
+    core::KvFloorShape s;
+    s.plan.slots = std::max(o.sessions, 1);
+    s.plan.context = ctx;
+    s.plan.conv = [own, stride, ctx, gran](int64_t p) {
+        return core::kv_pages(own, gran) + core::kv_pages((uint64_t) std::min(p, ctx) * stride, gran);
+    };
+    return s;
+}
+
+namespace {
+// with the KV pool: what one conversation of p positions takes from the pool, its pages and its window graphs
+uint64_t pool_conv_bytes(const Model& m, int64_t p) {
+    return kv_floor_shape(m.g, m.o, m.w.dflash, core::vmm::supported() ? core::vmm::granularity() : 0).plan.conv(p) + kSessionGraphs;
+}
+}  // namespace
+
+bool room_for_session(Model& m, uint64_t reserve) {
+    if (!m.o.kv_pool) return true;
+    const core::OnDevice on(m.dev);
+    return pool_room(m, reserve) >= pool_conv_bytes(m, m.o.max_context);
+}
+
+bool size_kv_pool(Model& m, uint64_t reserve, std::string& err) {
     if (!m.o.kv_pool) return true;
     const core::OnDevice on(m.dev);
     if (!m.ensure_chunk(err)) return false;   // the prompt workspaces before the pool takes what is left
     const uint64_t budget = pool_room(m, reserve);
     const uint64_t pos_bytes = pool_position_bytes(m);
-    // a floor is sized for the slots asked: when fewer were made (the pool's room ran out), a full floor of the slots made
-    // would run with less than asked, so it is refused with the count that fits instead
-    const int slots = std::max(m.o.kv_floor != 0 ? m.o.sessions : m.sessions_made, 1);
-    const core::KvFloorPlan plan{slots, m.o.max_context, [&](int64_t p) { return pool_conv_bytes(first, p); }};
-    if (err = core::kv_pool_start_refusal("", m.o.kv_floor, plan, budget); !err.empty()) return false;
+    const core::KvFloorPlan one{1, m.o.max_context, [&](int64_t p) { return pool_conv_bytes(m, p); }};
+    if (err = core::kv_pool_context_refusal("", one, budget); !err.empty()) return false;
     m.kv_pool.pool.set_budget(budget);
-    if (m.o.kv_floor != 0) {   // the floor holds the pages alone: the graphs are not pages
-        const auto conv = [&](int64_t p) { return first.kv_floor_bytes(0, p); };
-        if (!core::hold_kv_floor(m.kv_pool, m.o.kv_floor, {slots, m.o.max_context, conv}, budget, "", err))
+    // the floor, sized for the slots asked (a full floor of fewer slots would run with less than asked), beside each running
+    // slot's window graphs, which the pool counts beside its pages
+    if (m.o.kv_floor != 0) {
+        const core::KvFloorShape shape = kv_floor_shape(m.g, m.o, m.w.dflash, core::vmm::supported() ? core::vmm::granularity() : 0);
+        if (!core::hold_kv_floor(m.kv_pool, m.o.kv_floor, shape, budget, err, true) ||
+            !core::check_kv_floors({{&m.kv_pool, (uint64_t) shape.plan.slots * kSessionGraphs}}, err))
             return false;
     }
     basalt::log::info("basalt dense", "KV pool: %.2f GiB for the running slots' own buffers (%.0f MiB each at least) and cells, %lld positions in all (%.1f KiB each)",
-                      (double) budget / 1073741824.0, (double) pool_conv_bytes(first, 1) / 1048576.0,
+                      (double) budget / 1073741824.0, (double) pool_conv_bytes(m, 1) / 1048576.0,
                       (long long) (budget / std::max<uint64_t>(pos_bytes, 1)), (double) pos_bytes / 1024.0);
     return true;
 }
@@ -623,8 +661,9 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
             return nullptr;
         }
         m->mmproj->release();
-        basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in page-locked RAM, on the card per request",
-                          (double) m->encoder->weights_bytes() / 1073741824.0);
+        basalt::log::info("basalt dense", "image encoder: %.2f GiB staged in %s RAM, on the card per request",
+                          (double) m->encoder->weights_bytes() / 1073741824.0,
+                          m->encoder->weights_pinned() ? "page-locked" : "pageable");
     }
     if (g.moe_experts > 0 && (!moe_scratch(*m, m->moe_arena, m->moe, kMoeTile, true) ||
                               !moe_scratch(*m, m->wmoe_arena, m->wmoe, (size_t) m->rows, false))) {
@@ -676,6 +715,7 @@ ModelPtr make_model(const Geometry& g, const Weights& w, const Options& o, std::
         b.bh = a.take<float>(W * H);
         b.blp = a.take<float>(W * kernels::kLogprobStride);
         b.bsel = a.take<float>(W * bd.rank);
+        b.bpairs = a.take<float>(kernels::candidate_path_pair_floats((int) W, bd.top_k));
         b.bpos = a.take<int32_t>(W * 3);
         b.battn = a.take<float>(kernels::gqa_decode_scratch_floats(bd.window + 256, m->rows, bd.n_head, bd.head_dim));
     }

@@ -150,7 +150,8 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     void images_done() override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
+                                     const model::PrefillCallbacks&) override;
     // session.cpp
     model::Result prepare() override;
     bool drafter_init(std::string& e);
@@ -164,18 +165,11 @@ public:
     // session_state.cpp
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
-    uint64_t kv_floor_bytes(int card, int64_t positions) const override {
-        return card >= 0 && card < 2 ? pk_[(size_t) card].pages_growth(positions) : 0;
-    }
-    // the card's tier opens after the floor is held (its staging is pinned host memory)
-    uint64_t kv_floor_after(int card) const override {
-        return card >= 0 && card < 2 ? core::ExpertTier::least_free(m_.tier_spec(card), tier_reserve()) : 0;
-    }
     std::string kv_pool_line() const override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     // device bytes a sparse layer's pooled keys take a position (a key of idx_dim fp16 values per idx_pool positions)
-    uint64_t pool_cell() const { return (uint64_t) g_.idx_dim * 2 / (uint64_t) g_.idx_pool; }
+    uint64_t pool_cell() const { return m_.pool_key_bytes(); }
     // the bytes of a sparse layer's pooled keys that `positions` positions back (the last, partial group's key past them is
     // never read: a group's key is written once its last position is)
     size_t pool_backed_bytes(int64_t positions) const { return (size_t) positions * (size_t) pool_cell(); }
@@ -199,8 +193,8 @@ public:
     // at `pos` is intact while the session has not run more than kMaxRows rows past it.
 
     int cell_format() const { return fp8() ? 1 : f32() ? 2 : 3; }   // 3: fp16 rows
-    size_t ring_bytes() const { return (size_t) swa_ring() * kRowWidth * elem(); }
-    size_t raw_bytes() const { return (size_t) kRawRing * g_.idx_dim * 4; }
+    size_t ring_bytes() const { return (size_t) m_.ring_bytes(); }
+    size_t raw_bytes() const { return (size_t) m_.raw_bytes(); }
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
@@ -226,7 +220,7 @@ private:
     bool fp8() const { return m_.cache_fp8(); }
     bool f32() const { return m_.cache_f32(); }
     int elem() const { return f32() ? 4 : 2; }
-    int sparse_row_bytes() const { return fp8() ? kFp8RowBytes : kRowWidth * elem(); }
+    int sparse_row_bytes() const { return (int) m_.cache_row_bytes(); }
     void put_i32(int32_t* dst, const int32_t* src, size_t n);
     void put_f32(float* dst, const float* host_src, const float* dev_src, int64_t n);
     void q8_sc_reset();
@@ -430,6 +424,7 @@ private:
     bool ffn(int l, int R, std::string& err, bool fuse_tail = false);
     // What a card's expert tier leaves free beside its slots.
     static core::ExpertTier::Reserve tier_reserve() { return expert_tier_reserve(); }
+    bool ensure_tier_staging(std::string& err);
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
     void moe_head(int l, int R, bool prompt);

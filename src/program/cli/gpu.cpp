@@ -52,6 +52,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         gc.given = choice.shares;
         gc.diag_cut = o.diag_gpu_cut;
         gc.diag_same = o.diag_gpu_same;
+        gc.main_first = adapter != nullptr && adapter->gpu_modes().split_main_first;
         for (size_t d = 0; d < choice.cards.size(); ++d) {
             const int i = choice.cards[d];
             basalt::model::GpuCards::Card c;
@@ -59,12 +60,25 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
             c.info = (size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{};
             c.index = i;
             c.label = bp::gpu_label(visible, i);
-            if (read_free) c.free = basalt::core::card_free_bytes((int) d);
+            if (read_free) {   // with what the start replaces counted free (--plan-reclaim-mib), up to the card's memory
+                const uint64_t free = basalt::core::card_free_bytes((int) d), add = bp::reclaim_of(o.plan_reclaim, i);
+                c.free = c.info.vram > free ? std::min(free + add, c.info.vram) : free + (c.info.vram ? 0 : add);
+            }
             gc.cards.push_back(c);
             chosen_cards.push_back(c.info);
         }
         return true;
     };
+    if (choice.error.empty() && !o.peer_reserves_mib.empty()) {
+        const size_t peers = choice.cards.size() > 1 ? choice.cards.size() - 1 : 0;
+        if (choice.mode != bp::GpuMode::Peer || peers == 0) {
+            choice.error = "peer-reserve-mib: a per-peer list needs gpu-mode peer with two or more cards";
+        } else if (o.peer_reserves_mib.size() != peers) {
+            choice.error = "peer-reserve-mib: expected one value for every peer or one per peer (" +
+                           std::to_string(peers) + (peers == 1 ? " peer" : " peers") + "), got " +
+                           std::to_string(o.peer_reserves_mib.size());
+        }
+    }
     if (o.gpu_plan) {
         // the dry run of the start on the chosen cards: a context on each and its free memory, nothing allocated past them
         std::string memory;

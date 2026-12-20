@@ -62,6 +62,12 @@ int main(int argc, char** argv) {
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
             std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
         }
+        // Raw GGUF tensors have no packed scale tail. Including it in the stride shifts every later expert.
+        if (f.tail) {
+            std::printf("layer %d: use packed experts for layouts with scale tails\n", l);
+            ++failures;
+            continue;
+        }
         cpu::NativeFmt ff;    // the full expert's geometry, for strides into the GGUF
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF_FULL, ff, err)) {
             std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;

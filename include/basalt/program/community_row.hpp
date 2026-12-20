@@ -12,6 +12,7 @@ struct CommunityGpu {
     double vram_gib = 0, power_w = 0;
     std::string pcie;          ///< maximum generation and current width, e.g. "5.0 x16"; omitted when empty
     double h2d_gbps = 0;       ///< pinned host-to-device copy speed; omitted when 0
+    int sm_mhz = 0, mem_mhz = 0;   ///< highest SM and memory clock samples after measured requests (MHz); omitted when 0
 };
 
 /// One decode fixture of the preset. Each figure is omitted from the row when 0.

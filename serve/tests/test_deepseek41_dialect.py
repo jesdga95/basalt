@@ -282,6 +282,14 @@ class Parse(unittest.TestCase):
         self.assertEqual([(c.name, c.arguments) for c in calls],
                          [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in ref["tool_calls"]])
 
+    def test_parameter_without_invoke_is_neither_a_call_nor_answer_text(self):
+        broken = CALLS + '<｜DSML｜ parameter name="code">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+        for text, expected in ((broken, ""), (broken + CALLS_END + "After.", "After.")):
+            for cuts in ([], list(range(1, len(text)))):
+                result = parse(text, False, cuts, tools=[{"name": "run"}])
+                self.assertEqual(result, ("", expected, [], []))
+        self.assertEqual(parse(broken, False)[1], broken)
+
     def test_malformed_invoke_does_not_stall_or_drop_tail(self):
         # malformed parameter tag inside invoke recovers cleanly and preserves trailing text
         bad_param = CALLS + '<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="x">1</｜DSML｜ parameter>\nHello after.'

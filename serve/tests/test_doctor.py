@@ -9,6 +9,7 @@ import socket
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from serve import ROOT, doctor
 import serve.server  # noqa: F401  # imported before a test captures stderr: it enables faulthandler on the real one
@@ -45,6 +46,32 @@ class Lock(unittest.TestCase):
         with self.assertRaises(ValueError):
             doctor.locked_versions('version = 1\n[[package]]\nname = "numpy"\nversion = "2.0"\n')
 
+    def test_every_locked_package_has_wheels_for_requires_python(self):
+        import re
+        import tomllib
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        req = project["requires-python"]
+        self.assertEqual(req, lock["requires-python"])
+        m = re.fullmatch(r">=3\.(\d+),\s*<3\.(\d+)", req)
+        self.assertIsNotNone(m, f"expected bounded requires-python, got {req!r}")
+        low, high = int(m.group(1)), int(m.group(2))
+        self.assertEqual(low, 12)
+        minors = [f"cp3{n}" for n in range(low, high)]
+        platforms = ("win_amd64", "win_arm64", r"manylinux.*x86_64", r"manylinux.*aarch64")
+        for pkg in lock["package"]:
+            wheels = pkg.get("wheels")
+            if not wheels:
+                continue
+            urls = [w["url"] for w in wheels]
+            if any(u.endswith("-none-any.whl") for u in urls):
+                continue
+            for plat in platforms:
+                for minor in minors:
+                    pat = re.compile(rf"-(?:{minor}-{minor}[^-]*|cp3\d+-abi3)-.*{plat}\.whl$")
+                    self.assertTrue(any(pat.search(u) for u in urls),
+                                    f"{pkg['name']} {pkg['version']} lacks a {minor} wheel for {plat}")
+
 
 class Packages(unittest.TestCase):
     WANTED = {"numpy": "2.5.3", "pillow": "12.3.0", "regex": "2026.9.10"}
@@ -60,6 +87,30 @@ class Packages(unittest.TestCase):
         self.assertIn("uv sync", line)
         self.assertNotIn("regex", line)
         self.assertNotIn("\n", line)
+
+    def test_an_externally_managed_python_takes_other_versions(self):
+        have = {"numpy": "2.4.0", "pillow": "12.0.0", "regex": "2026.9.10"}
+        self.assertIsNone(doctor.package_problem(self.WANTED, have.get, managed=True))
+
+    def test_an_externally_managed_python_names_the_package_manager(self):
+        have = {"numpy": "2.4.0", "regex": "2026.9.10"}
+        line = doctor.package_problem(self.WANTED, have.get, managed=True)
+        self.assertIn("lacks pillow", line)
+        self.assertNotIn("numpy", line)
+        self.assertIn("system's package manager", line)
+        self.assertNotIn("uv sync", line)
+
+    def test_a_virtual_environment_is_not_externally_managed(self):
+        with mock.patch.object(doctor.sys, "prefix", "/somewhere/.venv"), \
+             mock.patch.object(doctor.sys, "base_prefix", "/usr"):
+            self.assertFalse(doctor.externally_managed())
+
+    def test_the_marker_makes_a_system_python_externally_managed(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(doctor.sys, "base_prefix", doctor.sys.prefix), \
+             mock.patch("sysconfig.get_path", return_value=d):
+            self.assertFalse(doctor.externally_managed())
+            Path(d, "EXTERNALLY-MANAGED").write_text("[externally-managed]\n")
+            self.assertTrue(doctor.externally_managed())
 
 
 class Settings(unittest.TestCase):
@@ -95,6 +146,65 @@ class Settings(unittest.TestCase):
         self.assertEqual(code, doctor.PROBLEMS)
         self.assertEqual(len(lines), 1, lines)
         self.assertRegex(lines[0], rf"^basalt doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
+
+    def test_port_held_by_this_server_is_ok(self):
+        self.check_basalt_port()
+
+    def test_port_held_by_this_server_ignores_http_proxy(self):
+        # urlopen caches its first opener. Exercise the proxy even after other HTTP tests and with NO_PROXY set.
+        proxy = "http://127.0.0.1:1"
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": proxy, "http_proxy": proxy, "NO_PROXY": "", "no_proxy": ""}), \
+                mock.patch("urllib.request._opener", None):
+            self.check_basalt_port()
+
+    def check_basalt_port(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class Health(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = json.dumps({"status": "ok", "service": "basalt"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Health) as srv:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = srv.server_address[1]
+            try:
+                self.assertTrue(doctor.serves_basalt("127.0.0.1", port))
+                code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
+            finally:
+                srv.shutdown()
+        self.assertEqual(code, 0, lines)
+        self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
+
+    def test_port_held_by_another_http_server_is_a_problem(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = b'{"service": "other"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Other) as srv:
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            port = srv.server_address[1]
+            code, lines = run(self.args("--quiet", "--model", str(self.model), "--port", str(port)))
+            srv.shutdown()
+        self.assertEqual(code, doctor.PROBLEMS)
+        self.assertRegex(lines[0], rf"port {port} on 127\.0\.0\.1 is not free")
 
     def test_ports_out_of_range(self):
         for flag in ("--port", "--web-port"):
@@ -188,6 +298,13 @@ class JsonReport(Settings):
     MACHINE = {"driver": {"name": "610.57.04", "cuda": "13.3"}, "gpus": [], "cuda": {"cublas": None},
                "ram": {"total_mib": 1, "available_mib": 1},
                "checks": [{"id": "ram", "status": "warn", "message": "low"}]}
+    HEALTHY_DISK_BYTES = 2 * doctor.DISK_WARN_BYTES
+    LOW_DISK_BYTES = doctor.DISK_WARN_BYTES - 1
+
+    @staticmethod
+    def disk_usage(free_bytes: int):
+        usage = mock.Mock(free=free_bytes, total=1 << 40)
+        return mock.patch.object(doctor.shutil, "disk_usage", return_value=usage)
 
     def report(self, *more: str) -> tuple[int, dict, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -196,13 +313,14 @@ class JsonReport(Settings):
         return code, json.loads(out.getvalue()), err.getvalue()
 
     def test_healthy_report_keeps_the_machines_facts_and_adds_ours(self):
-        code, doc, err = self.report("--model", str(self.model), "--port", str(free_port()))
+        with self.disk_usage(self.HEALTHY_DISK_BYTES):
+            code, doc, err = self.report("--model", str(self.model), "--port", str(free_port()))
         self.assertEqual((code, doc["ok"], err), (0, True, ""))
         self.assertEqual((doc["schema"], doc["driver"], doc["ram"]), (1, self.MACHINE["driver"], self.MACHINE["ram"]))
         status = {c["id"]: c["status"] for c in doc["checks"]}
         self.assertEqual(status, {"ram": "warn", "python": "ok", "model": "ok", "port": "ok", "disk": "ok"})
         self.assertEqual(doc["disk"]["path"], str(self.here.resolve()))
-        self.assertGreater(doc["disk"]["free_bytes"], 0)
+        self.assertEqual(doc["disk"]["free_bytes"], self.HEALTHY_DISK_BYTES)
 
     def test_a_problem_fails_the_report_and_the_exit_code(self):
         code, doc, _ = self.report("--model", str(self.here / "gone.basalt"), "--port", str(free_port()))
@@ -242,25 +360,26 @@ class JsonReport(Settings):
         self.assertEqual(doc["disk"]["path"], str(folder))
 
     def test_low_free_space_is_a_warning(self):
-        from unittest import mock
-        usage = mock.Mock(free=doctor.DISK_WARN_BYTES - 1, total=1 << 40)
-        with mock.patch.object(doctor.shutil, "disk_usage", return_value=usage):
+        with self.disk_usage(self.LOW_DISK_BYTES):
             code, doc, _ = self.report("--model", str(self.model), "--port", str(free_port()))
         self.assertEqual(code, 0)
         self.assertEqual({c["id"]: c["status"] for c in doc["checks"]}["disk"], "warn")
 
     def test_text_and_json_say_the_same(self):
-        args = ("--model", str(self.model), "--port", str(free_port()))
-        _, doc, _ = self.report(*args)
-        code, lines = run(self.args(*args))
-        self.assertEqual(code, 0)
-        self.assertEqual([c["message"] for c in doc["checks"] if c["id"] != "ram"],
-                         [line.removeprefix("basalt doctor: ") for line in lines])
+        prefixes = {"ok": "basalt doctor: ", "warn": "basalt doctor: warning: "}
+        cases = ((self.HEALTHY_DISK_BYTES, "ok"), (self.LOW_DISK_BYTES, "warn"))
+        for free_bytes, status in cases:
+            with self.subTest(disk=status), self.disk_usage(free_bytes):
+                args = ("--model", str(self.model), "--port", str(free_port()))
+                report_code, doc, err = self.report(*args)
+                code, lines = run(self.args(*args))
+                self.assertEqual((report_code, code, err), (0, 0, ""))
+                checks = [check for check in doc["checks"] if check["id"] != "ram"]
+                self.assertEqual({check["id"]: check["status"] for check in checks}["disk"], status)
+                self.assertEqual([prefixes[check["status"]] + check["message"] for check in checks], lines)
 
     def test_a_warning_is_a_warning_line_and_no_failure(self):
-        from unittest import mock
-        usage = mock.Mock(free=doctor.DISK_WARN_BYTES - 1, total=1 << 40)
-        with mock.patch.object(doctor.shutil, "disk_usage", return_value=usage):
+        with self.disk_usage(self.LOW_DISK_BYTES):
             code, lines = run(self.args("--model", str(self.model), "--port", str(free_port())))
         self.assertEqual(code, 0)
         self.assertTrue(lines[-1].startswith("basalt doctor: warning: disk: "), lines)

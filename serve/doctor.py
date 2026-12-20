@@ -22,6 +22,8 @@ import json
 import os
 import shutil
 import sys
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +31,24 @@ MIN_PYTHON = (3, 12)
 UV_URL = "https://docs.astral.sh/uv/getting-started/installation/"
 DISK_WARN_BYTES = 10 << 30                  # less free space than this where the models live is a warning
 PROBLEMS = 3                                # the exit code that says the problems were named; src/program/cli/doctor_run.cpp
+
+
+def serves_basalt(host: str, port: int) -> bool:
+    """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it starts, 503)."""
+    target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    url = f"http://[{target}]:{port}/health" if ":" in target else f"http://{target}:{port}/health"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=2) as r:
+            body = r.read(1 << 16)
+    except urllib.error.HTTPError as e:
+        body = e.read(1 << 16)
+    except (OSError, ValueError):
+        return False
+    try:
+        return json.loads(body).get("service") == "basalt"
+    except (ValueError, AttributeError):
+        return False
 
 
 def sync_fix(root: Path = ROOT) -> str:
@@ -47,15 +67,27 @@ def locked_versions(lock_text: str) -> dict[str, str]:
     return {d["name"]: versions.get(d["name"], "") for d in project.get("dependencies", [])}
 
 
-def package_problem(wanted: dict[str, str], installed) -> str | None:
+def externally_managed() -> bool:
+    """True for an interpreter whose packages the system's package manager installs: a Python with PEP 668's
+    EXTERNALLY-MANAGED marker, run outside a virtual environment. `uv sync` does not change its packages, and the
+    distribution picks their versions."""
+    import sysconfig
+    if sys.prefix != sys.base_prefix:
+        return False
+    stdlib = sysconfig.get_path("stdlib")
+    return bool(stdlib) and os.path.isfile(os.path.join(stdlib, "EXTERNALLY-MANAGED"))
+
+
+def package_problem(wanted: dict[str, str], installed, managed: bool = False) -> str | None:
     """One line for every locked package that is missing or at another version, or None. `installed(name)` is the
-    version installed, None when the package is not."""
+    version installed, None when the package is not. For an externally managed interpreter (`managed`) only a missing
+    package is a problem, and the fix is the system's package manager."""
     missing, other = [], []
     for name, version in sorted(wanted.items()):
         have = installed(name)
         if have is None:
             missing.append(name)
-        elif version and have != version:
+        elif version and have != version and not managed:
             other.append(f"{name} {have} (uv.lock: {version})")
     if not missing and not other:
         return None
@@ -64,7 +96,9 @@ def package_problem(wanted: dict[str, str], installed) -> str | None:
         parts.append("lacks " + ", ".join(missing))
     if other:
         parts.append("has " + ", ".join(other))
-    return f"the Python environment of {sys.executable} {' and '.join(parts)}: {sync_fix()}"
+    fix = ("install them with the system's package manager (the interpreter is externally managed), or name another "
+           "with --python" if managed else sync_fix())
+    return f"the Python environment of {sys.executable} {' and '.join(parts)}: {fix}"
 
 
 def installed_version(name: str) -> str | None:
@@ -85,7 +119,7 @@ def environment_problems() -> list[str]:
         wanted = locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Basalt again"]
-    line = package_problem(wanted, installed_version)
+    line = package_problem(wanted, installed_version, managed=externally_managed())
     return [line] if line else []
 
 
@@ -114,8 +148,11 @@ def settings_checks(argv: list[str]) -> list[Check]:
     except ValueError as e:
         checks.append(("port", False, str(e)))
     except OSError as e:
-        checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
-                                      "or give another with --port N"))
+        if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
+            checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
+        else:
+            checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
+                                          "or give another with --port N"))
     else:
         checks.append(("port", True, f"port {a.port} on {a.host} is free"))
     try:
@@ -168,7 +205,8 @@ def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], 
         add("python", False, line)
     disk = None
     if not problems:
-        add("python", True, f"Python {sys.version.split()[0]} ({sys.executable}) with the packages uv.lock pins")
+        packages = "the packages uv.lock names" if externally_managed() else "the packages uv.lock pins"
+        add("python", True, f"Python {sys.version.split()[0]} ({sys.executable}) with {packages}")
         try:
             for id_, ok, text in settings_checks(argv):
                 add(id_, ok, text)

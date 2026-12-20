@@ -84,6 +84,7 @@ MachineReport machine_report() {
         r.cublas_version = std::to_string(lib.major) + "." + std::to_string(lib.minor) + "." + std::to_string(lib.patch);
     }
     add_ram(r);
+    if (Finding w = check_wsl(basalt::platform::host_os_name()); !w.text.empty()) r.findings.push_back(w);
     return r;
 }
 
@@ -182,7 +183,8 @@ int doctor_subcommand(int argc, char** argv) {
     }
     if (says(sa.args, "--json")) return doctor_json(exe, root, sa);
     const bool ok = run_checks("basalt doctor", exe, root, sa, /*quiet=*/false);
-    basalt::log::info("basalt doctor", "%s", ok ? "no problems found" : "a problem above stops `basalt serve`");
+    if (ok) basalt::log::info("basalt doctor", "no problems found");
+    else basalt::log::error("basalt doctor", "a problem above stops `basalt serve`");
     return ok ? 0 : 1;
 }
 

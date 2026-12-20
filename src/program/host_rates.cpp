@@ -5,6 +5,7 @@
 #include <atomic>
 #include <chrono>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
@@ -85,6 +86,34 @@ std::vector<std::pair<std::string, double>> parse_link_rates(const std::string& 
         char* end = nullptr;
         const double v = std::strtod(gbps.c_str(), &end);
         if (end != gbps.c_str() && v > 0) out.emplace_back(bus, v);
+    }
+    return out;
+}
+
+std::vector<std::string> parse_integrated_devices(const std::string& text) {
+    std::vector<std::string> out;
+    std::istringstream in(text);
+    for (std::string line; std::getline(in, line);) {
+        std::istringstream w(line);
+        std::string tag, bus, extra;
+        if (!(w >> tag >> bus) || tag != "integrated" || (w >> extra)) continue;
+        const auto is_hex = [](unsigned char c) { return std::isxdigit(c) != 0; };
+        const size_t first_colon = bus.find(':');
+        if (first_colon == std::string::npos) continue;
+        bool valid_bus = true;
+        for (size_t pos = 0; pos <= bus.size();) {
+            const size_t next = bus.find(':', pos);
+            const size_t end = next == std::string::npos ? bus.size() : next;
+            if (!std::any_of(bus.begin() + (std::ptrdiff_t) pos, bus.begin() + (std::ptrdiff_t) end, is_hex)) {
+                valid_bus = false;
+                break;
+            }
+            if (next == std::string::npos) break;
+            pos = next + 1;
+        }
+        if (!valid_bus) continue;
+        const std::string k = normalize_bus_id(bus);
+        if (!k.empty() && std::find(out.begin(), out.end(), k) == out.end()) out.push_back(k);
     }
     return out;
 }

@@ -21,12 +21,22 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "deepseek41: the dry run covers one card and gpu-mode peer";
         return;
     }
-    DsModel m;
-    std::string err;
-    if (req.paths.empty() || !open_pack(req.paths.front(), m.pack_, err)) {
-        p.reason = "deepseek41: " + (req.paths.empty() ? std::string("no model path") : err);
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "deepseek41: " + read.err;
         return;
     }
+    DsModel m;
+    m.pack_ = read.pack;
+    std::string err;
     const Geometry& g = m.pack_.geo;
     CacheFormat fmt = CacheFormat::Fp8;
     if (!ask.kv.empty() && !ctxp::cache_format(ask.kv, fmt)) {
@@ -85,6 +95,22 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const core::ExpertTierSpec spec = m.tier_spec(0);
     const core::ExpertTier::Reserve r = m.tier_reserve(0);
     model::TierAsk t;
+    // the KV floor (--kv-pool full|N), held before the tier out of the pool's budget (what the weights and the first session
+    // leave above the reserve and a long chunk's prompt workspaces) and what the tier's least placement leaves
+    if (p.why.empty()) {
+        const uint64_t free_now = c.free > c.weights ? c.free - c.weights : 0;
+        const uint64_t keep = c.reserve + prefillp::chunk_bytes(m.prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        std::vector<model::KvFloorLaid> laid;
+        const uint64_t slots = (uint64_t) (std::max(req.sessions, 1) - 1) * m.slot_buffer_bytes(0);   // out of the budget, as the start takes them
+        const auto shape = m.kv_floor_shape(0);
+        const uint64_t budget = free_now > keep ? free_now - keep : 0;
+        if (!req.kv_floor) p.why = ctxp::pool_refusal(budget > slots ? budget - slots : 0, shape.plan.conv(1), c.device);
+        if (!p.why.empty()) return;
+        p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_now > c.kv ? free_now - c.kv : 0, budget,
+                                                     slots, c.kv}},
+                                     laid);
+        model::lay_kv_floor(c, laid[0], &t);
+    }
     for (const core::ExpertTierSpec::Layer& l : spec.layers) t.blob.push_back(l.blob_bytes);
     t.n_expert = g.n_expert;
     t.top_k = g.n_used;
@@ -105,6 +131,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     peers.rooms = ask.cards;
     peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
+    for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
     model::plan_tier_card(c, t, g.n_layers, "deepseek41: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
 }
 

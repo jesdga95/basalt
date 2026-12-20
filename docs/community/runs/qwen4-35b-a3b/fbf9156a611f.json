@@ -1,0 +1,32 @@
+{
+  "submitter": "markvizfofo",
+  "date": "2026-12-12",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 510
+    }
+  ],
+  "ram_gib": 95,
+  "os": "Windows",
+  "quant": "MXFP8",
+  "kv": "int8",
+  "prefill_16k_tps": 13657.7,
+  "prefill_64k_tps": 19975.1,
+  "decode_tps": 622.3,
+  "decode_conv_tps": 363.9,
+  "decode_struct_tps": 838.9,
+  "decode_prose_tps": 310.6,
+  "accept_conv_pct": 66.2,
+  "accept_struct_pct": 93.9,
+  "accept_prose_pct": 60.6,
+  "draft_len_conv": 2.3,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.5,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

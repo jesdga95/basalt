@@ -7,18 +7,22 @@ Several models share one server. A request's `model` field picks one, and one is
 ```json
 {
   "version": 2,
-  "engine": { "conversation-cache-disk-mib": 32768, "idle-sleep": 300, "vram-reserve-mib": 500 },
+  "engine": { "conversation-cache-disk-mib": 32768, "conversation-cache-disk-queue-mib": 16384,
+              "idle-sleep": 300, "vram-reserve-mib": 500 },
   "models": [
     { "alias": "Flash-Next", "model": "flash-next.basalt", "gpu": "all", "gpu-mode": "peer", "kv": "int8", "max-context": 262144, "max-running": 4,
       "vision": "dynamic" },
-    { "alias": "DeepSeek", "model": "deepseek.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic" }
+    { "alias": "DeepSeek", "model": "deepseek.basalt", "gpu": "all", "gpu-mode": "peer", "max-context": 1048576, "vision": "dynamic",
+      "conversation-cache-disk-queue-mib": 4096 }
   ],
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
 ```
 
 - `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports.
-- `engine`: applies to every model that takes it. An entry's own value wins.
+- `engine`: applies to every model that takes it. An entry's own value wins. Here both models have a 32 GiB disk
+  budget. Flash Next inherits the 16 GiB [write queue](../running.md#conversations-on-disk---conversation-cache-disk-mib)
+  limit and DeepSeek overrides it with 4 GiB.
 - `server`: shared by the whole server: `host`, `port`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
   `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
@@ -55,7 +59,13 @@ models are configured. With one model configured, a request may leave `model` ou
 `/v1/models` shows `loaded`, `loading`, `unloaded` or `failed`. A checked model's row also names its context as `context_length`
 (beside `meta.n_ctx`) and the reasoning effort tiers its template takes as `reasoning.supported_efforts`, the two fields following
 OpenRouter's /models shape: the tiers run highest first and `none` (thinking off) last, so a client already parsing OpenRouter's
-listing reads the row as is. The KV cache formats the model takes for `kv` are the row's `kv` object: `supported` lists them
+listing reads the row as is. The tiers are read from the model's own template: client tiers it renders the same are one level,
+named by the dialect's own tier name where it is a client tier (a Qwen4 row lists `xhigh`, `high`, `low`, `none`, a Muse
+Glimmer 1.5 row lists `xhigh`, `high`, `medium`, `low`, `none`, and an ERNIE 5.5 row lists `high`, `medium`, `low`,
+`none`; aliased tiers like `max` or Qwen4's `medium` are still accepted on requests), and `minimal` is listed only
+where the template has that level. `reasoning.default_effort` is the level a request naming no effort gets, one of the listed tiers
+(`--reasoning-effort` when set, else the template's own default), `none` when thinking is off by default and `null` for a model with
+no effort levels, whose only tier is `none`. The KV cache formats the model takes for `kv` are the row's `kv` object: `supported` lists them
 with the default first, `default` names the default and `experimental` lists the supported ones that are experimental (empty for none), as in
 `"kv": {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}`. A model that takes no `kv` has no such
 field. Each model declares its list once in the engine, and the `kv` row of [the settings table](index.md#context-and-kv-cache) matches
@@ -113,12 +123,16 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 
 ## Queue limits
 
-Requests that wait for their model's turn (a swap, or a model that must finish first) queue without a limit by default.
+Requests that wait for their model's turn queue without a limit by default: for a swap, for a model that must finish first,
+or for a free slot of a model that already runs its `max-running` requests (one, by default). With either limit set, all three
+waits are in one queue, first come first served:
 
 - `max-queue` (server section or command line) is the most requests waiting. One more is answered at once with a `429` and
   `Retry-After`.
 - `queue-timeout` is the most seconds a request waits. Then it leaves the queue and is answered with a `503` and `Retry-After`. A
   streamed request that already got keep-alive comments ends with an error event instead.
+- A request that waits for a swap and then for a slot waits once: it holds one place in the queue, and its seconds count from
+  its arrival. A request that has started is never ended by either limit.
 - The error is OpenAI's shape (`"code": "rate_limit_exceeded"` or `"queue_timeout"`), and Anthropic's on `/v1/messages`
   (`rate_limit_error` or `overloaded_error`). The console prints `[server] queue    full: ...` or `[server] queue    timeout: ...`.
 - `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the

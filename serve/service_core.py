@@ -7,6 +7,7 @@ import time
 
 from serve.engine.mock import Engine
 from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
@@ -35,6 +36,9 @@ WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly 
 QUOTE_CONTINUE_MAX = 8      # markers the answer may end on inside a quote that the reply goes on past
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
+# the engine ended a running request with finish `room`: the KV pool could not back its next tokens
+KV_GROW_ERR = ("the KV pool had no room for this conversation to grow while every running request waited for room; "
+               "the conversation is kept, so asking again continues it")
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
 RATE_WINDOW_S = 2.0
 RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the window at up to ~500 tok/s, one per token
@@ -73,6 +77,31 @@ def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:
     if read is None or last.get("finish") != "cancel":
         return prompt_tokens
     return min(prompt_tokens, int(last.get("reused") or 0) + int(read))
+
+
+def pass_effective(engine, pass_last0, cap: int, max_new: int, n: int, seg_len: int,
+                   *, rest_of_ctx: bool = False, drained: bool = False, live: bool = False) -> tuple[int, int, bool]:
+    """Effective pass cap, remaining physical room, and whether the pass reached its cap."""
+    run_last = getattr(engine, "last", None)
+    fresh_last = run_last if isinstance(run_last, dict) and run_last is not pass_last0 else None
+    pp = engine.prompt_progress() if hasattr(engine, "prompt_progress") else {}
+    last_cap = fresh_last.get("effective_cap") if fresh_last is not None else None
+    last_prompt = fresh_last.get("effective_prompt") if fresh_last is not None else None
+    eff_cap = (pp.get("cap") or last_cap) if live else (last_cap or pp.get("cap"))
+    eff_prompt = (pp.get("prompt") or last_prompt) if live else (last_prompt or pp.get("prompt"))
+    pass_cap = min(cap, int(eff_cap)) if eff_cap and int(eff_cap) > 0 else cap
+    ctx_now = getattr(engine, "max_context", 0) or getattr(engine, "known_ctx", 0)
+    room_left = max_new - n
+    if pass_cap < cap:
+        room_left = min(room_left, pass_cap - seg_len)
+    if rest_of_ctx and eff_prompt and ctx_now > 0:
+        room_left = min(room_left, ctx_now - CTX_SLACK - int(eff_prompt) - seg_len)
+    room_left = max(0, room_left)
+    hit_cap = (
+        room_left == 0
+        or (drained and fresh_last is not None and fresh_last.get("finish") == "length")
+    )
+    return pass_cap, room_left, hit_cap
 
 
 READ_PRINT_EVERY = 5.0      # seconds between the prompt-reading lines
@@ -131,12 +160,21 @@ def request_timings(prompt_tokens: int, generated: int, last: dict, *, windows: 
     cache_n = int(last.get("reused") or 0)
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
     decoded = int(last.get("generated") or generated)          # the engine's count gives the rate
+    read_ms = float(last["read_ms"]) if last.get("read_ms") is not None else None   # the engine's net read, or none
+    # the rate's numerator: the tokens read by exactly the runs whose times sum into read_ms — the merged request
+    # figure (`read_n`), or, in a line no merge touched, the last run's own `prompt_read`, which pairs with its
+    # own `read_ms`.  Zero tokens or zero ms report their figures but never a rate; nothing reported, no figures.
+    read_n = int(last["read_n"]) if last.get("read_n") is not None else int(last.get("prompt_read") or 0)
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            # the net read only when the engine reported it, over the tokens those same runs read (never the reused ones)
+            **({"read_ms": round(read_ms, 1),
+                "read_per_second": round(read_n / (read_ms / 1000), 1) if read_n and read_ms > 0 else None}
+               if read_ms is not None else {}),
             **({"decode_windows": windows, "decode_window_tokens": window_tokens} if windows else {}),
             # draft counts only when reported
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
@@ -158,6 +196,7 @@ class ServiceCore:
     kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
+    _effort_probe = None                                # (template, dialect, effort) -> effort_tiers()'s answer
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
@@ -175,7 +214,7 @@ class ServiceCore:
                "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
-               "reasoning": {"supported_efforts": self.dialect.supported_efforts()}}
+               "reasoning": self.reasoning_entry()}
         if self.kv_formats:
             row["kv"] = dict(self.kv_formats)
         if self.card:
@@ -184,17 +223,21 @@ class ServiceCore:
             row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
         return row
 
+    def _think_close_tag(self) -> str:
+        return (self.dialect.reasoning_close or "").strip() or "</think>"
+
     def think_close_id(self) -> int:
-        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
-        ids = self.tok.encode("</think>", parse_special=True)
+        """The token id that closes a thinking block (`dialect.reasoning_close`, default `</think>`)."""
+        tag = self._think_close_tag()
+        ids = self.tok.encode(tag, parse_special=True)
         if not ids:
-            raise ValueError("thinking_temperature: </think> does not encode to any token")
+            raise ValueError(f"thinking_temperature: {tag} does not encode to any token")
         return int(ids[-1])
 
     def think_close_seq(self) -> list[int]:
-        """The closing tag spelled as ordinary tokens (`</think>` with parse_special off), for a
+        """The closing tag spelled as ordinary tokens (`parse_special` off), for a
         model that writes the tag with its own pieces rather than one added special token."""
-        return list(self.tok.encode("</think>", parse_special=False))
+        return list(self.tok.encode(self._think_close_tag(), parse_special=False))
 
     @property
     def tok(self):
@@ -343,6 +386,7 @@ class ServiceCore:
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
+        self.reasoning_wrap_up_mode = "model"
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
@@ -450,10 +494,13 @@ class ServiceCore:
             return min(self.answer_room, max_new - 1)          # thinking keeps at least one token
         return 0
 
+    def wrap_up_text(self) -> str:
+        return "" if self.reasoning_wrap_up_mode == "bare" else self.dialect.reasoning_wrap_up
+
     def wrap_up_cost(self) -> int:
         """The tokens of the wrap-up the server writes when thinking reaches its budget."""
-        return len(self.tok.encode(self.dialect.reasoning_wrap_up + self.dialect.answer_lead, parse_special=True)) \
-            if self.dialect.reasoning_wrap_up else 0
+        wrap_up = self.wrap_up_text()
+        return len(self.tok.encode(wrap_up + self.dialect.answer_lead, parse_special=True)) if wrap_up else 0
 
     def wrap_up_fits(self, max_new: int) -> bool:
         """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with

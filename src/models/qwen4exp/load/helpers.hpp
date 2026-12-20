@@ -38,6 +38,11 @@ std::string vram_free_note();
 void checkpoint_parts(const basalt::core::ModelGeometry& g, const basalt::core::SessionState& ss,
                       const std::vector<std::unique_ptr<GpuStage>>& stages, uint64_t& bytes, std::vector<uint64_t>& parts);
 bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f);
+/// The tensors the weight arena leaves out because another copy serves them: the native shards' projections, those the pack
+/// holds as int8 copies (meta.dense_i8), the head and the token embedding; a PLE key the dense index holds in BF16 stays.
+/// The start's arena and --gpu-plan's count.
+bool arena_skip(const std::vector<std::string>& shards, const basalt::core::Json& meta, const basalt::core::PackFiles& pack,
+                std::set<std::string>& skip, std::string& err);
 int argmax(const std::vector<float>& v);
 double pcie_frac_for_gbps(double gbps, double base);
 int adapt_swaps_for_gbps(double gbps, int base, int floor);

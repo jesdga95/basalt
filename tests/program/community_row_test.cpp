@@ -3,9 +3,9 @@
 //   community_row_test                    the built-in cases
 //   community_row_test --apply DIR CASE   writes the case row's run file under DIR and prints its path (community_row_fix_test.py
 //                                         compares the file and its path with what tools/check_benchmarks.py spells)
-//   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree)
+//   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree); "-" reads paths from stdin
 //   community_row_test --dup FILE...      prints "I J" for each row file I that has the setup of an earlier one J (the first such J),
-//                                         for community_row_fix_test.py to compare with the checker
+//                                         for community_row_fix_test.py to compare with the checker; "-" reads paths from stdin
 #include "basalt/program/community_row.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/program/host_rates.hpp"
@@ -31,7 +31,7 @@ CommunityRow plain_row() {
     CommunityRow r;
     r.submitter = "tester"; r.date = "2026-10-24"; r.commit = "abc1234"; r.engine_version = BASALT_VERSION; r.preset = "community-1";
     r.model = "Qwen3.8-Flash-Next"; r.kv = "int8";
-    r.gpus = {{"RTX 5090", 32, 400, "5.0 x16", 55.3}, {"RTX 5060 Ti", 16, 180, "5.0 x8", 27.9}};
+    r.gpus = {{"RTX 5090", 32, 400, "5.0 x16", 55.3, 2910, 14001}, {"RTX 5060 Ti", 16, 180, "5.0 x8", 27.9, 2572, 14001}};
     r.cpu = "Test CPU 9, 16 cores";
     r.ram_gib = 64; r.ram_gbps = 78.2; r.os = "Linux"; r.quant = "NVFP4";
     r.prefill_16k_tps = 1234.5; r.prefill_64k_tps = 2345.6; r.decode_tps = 345.7;
@@ -65,12 +65,23 @@ bool read_all(const char* path, std::string& s) {
 
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::strcmp(argv[1], "--dup") == 0 || std::strcmp(argv[1], "--ids") == 0)) {
+        std::vector<std::string> paths;
+        if (argc == 3 && std::strcmp(argv[2], "-") == 0) {
+            char line[4096];
+            while (std::fgets(line, sizeof line, stdin)) {
+                size_t len = std::strlen(line);
+                while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) --len;
+                if (len > 0) paths.emplace_back(line, len);
+            }
+        } else {
+            for (int k = 2; k < argc; ++k) paths.emplace_back(argv[k]);
+        }
         std::vector<CommunityRow> rows;
-        for (int k = 2; k < argc; ++k) {
+        for (const std::string& path : paths) {
             std::string text, err;
             rows.emplace_back();
-            if (!read_all(argv[k], text) || !community_parse_row(text, rows.back(), err)) {
-                std::printf("community_row: %s: %s\n", argv[k], err.c_str());
+            if (!read_all(path.c_str(), text) || !community_parse_row(text, rows.back(), err)) {
+                std::printf("community_row: %s: %s\n", path.c_str(), err.c_str());
                 return 1;
             }
         }
@@ -115,8 +126,8 @@ int main(int argc, char** argv) {
     const std::string one =
         "{\n  \"submitter\": \"tester\",\n  \"date\": \"2026-10-24\",\n  \"commit\": \"abc1234\",\n  \"engine_version\": \"" BASALT_VERSION "\",\n"
         "  \"preset\": \"community-1\",\n  \"model\": \"Qwen3.8-Flash-Next\",\n  \"gpus\": [\n    {\n      \"name\": \"RTX 5090\",\n"
-        "      \"vram_gib\": 32,\n      \"power_w\": 400,\n      \"pcie\": \"5.0 x16\",\n      \"h2d_gbps\": 55.3\n    },\n    {\n      \"name\": \"RTX 5060 Ti\",\n"
-        "      \"vram_gib\": 16,\n      \"power_w\": 180,\n      \"pcie\": \"5.0 x8\",\n      \"h2d_gbps\": 27.9\n    }\n  ],\n  \"ram_gib\": 64,\n"
+        "      \"vram_gib\": 32,\n      \"power_w\": 400,\n      \"pcie\": \"5.0 x16\",\n      \"h2d_gbps\": 55.3,\n      \"sm_mhz\": 2910,\n      \"mem_mhz\": 14001\n    },\n    {\n      \"name\": \"RTX 5060 Ti\",\n"
+        "      \"vram_gib\": 16,\n      \"power_w\": 180,\n      \"pcie\": \"5.0 x8\",\n      \"h2d_gbps\": 27.9,\n      \"sm_mhz\": 2572,\n      \"mem_mhz\": 14001\n    }\n  ],\n  \"ram_gib\": 64,\n"
         "  \"cpu\": \"Test CPU 9, 16 cores\",\n  \"ram_gbps\": 78.2,\n"
         "  \"os\": \"Linux\",\n  \"quant\": \"NVFP4\",\n  \"kv\": \"int8\",\n  \"prefill_16k_tps\": 1234.5,\n"
         "  \"prefill_64k_tps\": 2345.6,\n  \"decode_tps\": 345.7,\n"
@@ -125,6 +136,16 @@ int main(int argc, char** argv) {
         "  \"engine_args\": \"--gpu 0,1 --max-context 8192 --kv int8\"\n}";
     std::string out, err;
     check(community_row_text(plain_row()) == one, "the row text", community_row_text(plain_row()));
+    {
+        CommunityRow r = plain_row();
+        r.gpus[0].sm_mhz = 0;
+        r.gpus[1].mem_mhz = -1;
+        const std::string row = community_row_text(r);
+        check(row.find("\"sm_mhz\"") == row.rfind("\"sm_mhz\"") && row.find("\"mem_mhz\"") == row.rfind("\"mem_mhz\"") &&
+                  row.find("\"mem_mhz\": 14001") != std::string::npos && row.find("\"sm_mhz\": 2572") != std::string::npos,
+              "unobserved GPU clocks omitted independently", row);
+        check(community_run_id(r) == community_run_id(plain_row()), "the id ignores clock figures");
+    }
 
     check(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
               sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
@@ -209,6 +230,36 @@ int main(int argc, char** argv) {
     const auto links = parse_link_rates("noise\npcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 bad\npcie_h2d 0000:03:00.0 27.9\n");
     check(links.size() == 2 && links[0].second == 55.3 && normalize_bus_id(links[1].first) == normalize_bus_id("00000000:03:00.0"),
           "parse_link_rates keeps the good lines, bus ids compare across domain widths");
+    {
+        const std::string mixed =
+            "noise\n"
+            "integrated 0000:0A:00.0\r\n"
+            "pcie_h2d 0000:0A:00.0 59.3\n"
+            "integrated 00000000:0a:00.0\n"
+            "integrated 01:00.0\n"
+            "integrated\n"
+            "integrated   \n"
+            "integrated notabus\n"
+            "integrated 0000\n"
+            "integrated :\n"
+            "integrated ::\n"
+            "integrated 0000:\n"
+            "integrated :00\n"
+            "integrated 0000:02:00.0 extra\n"
+            "integrat 0000:03:00.0\n"
+            "pcie_h2d 0000:04:00.0 27.9\n"
+            "integrated 0000:04:00.0\n";
+        const auto mixed_links = parse_link_rates(mixed);
+        check(mixed_links.size() == 2 && mixed_links[0].second == 59.3 && mixed_links[1].second == 27.9,
+              "parse_link_rates ignores integrated lines");
+        const auto integ = parse_integrated_devices(mixed);
+        check(integ.size() == 3 && integ[0] == normalize_bus_id("0000:0a:00.0") &&
+                  integ[1] == normalize_bus_id("01:00.0") && integ[2] == normalize_bus_id("0000:04:00.0"),
+              "parse_integrated_devices normalizes, deduplicates and skips malformed lines");
+        check(parse_integrated_devices("pcie_h2d 0000:01:00.0 55.3\npcie_h2d 0000:02:00.0 27.9\n").empty(),
+              "parse_integrated_devices is empty on discrete-only output");
+        check(parse_integrated_devices("").empty(), "parse_integrated_devices is empty on empty input");
+    }
 
     // the setup rule: a row with no figure of its own matches (an old row lacks cpu), a different system does not
     {

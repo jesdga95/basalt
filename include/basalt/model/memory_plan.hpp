@@ -9,9 +9,11 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/peer_hooks.hpp"
@@ -26,8 +28,32 @@ namespace basalt::model {
 struct CardRoom {
     int device = 0;          ///< CUDA device in the start's view (0: the main card)
     int visible = 0;         ///< its place in the --gpu-plan "cards" list (the chosen cards' visible index)
-    uint64_t free = 0;       ///< cudaMemGetInfo once a context exists on it
+    uint64_t free = 0;       ///< cudaMemGetInfo once a context exists on it, with `reclaimed`
     uint64_t total = 0;
+    uint64_t reclaimed = 0;  ///< of `free`: what processes the start replaces hold now (--plan-reclaim-mib)
+};
+
+/// `bytes` more of the card counted free, up to its total.
+void reclaim(CardRoom& r, uint64_t bytes);
+
+/// What a planner reads from the pack, kept for every plan of one ask and its copies: memory_json plans the asked flags,
+/// then each KV format's largest contexts over the same pack, flags and cards, so a planner reads and parses its inputs
+/// (header, metadata, index sections) on the first plan and takes them as they are in the rest. Holds one object of the
+/// planner's own type, made on first use.
+class PackReads {
+public:
+    /// The object `read(T&)` filled on the first call; the same one after.
+    template <class T, class Read> const T& get(Read&& read) {
+        if (!held_) {
+            auto t = std::make_shared<T>();
+            read(*t);
+            held_ = std::move(t);
+        }
+        return *static_cast<const T*>(held_.get());
+    }
+
+private:
+    std::shared_ptr<const void> held_;
 };
 
 /// What the dry run is asked: the flags as the start reads them, the request a session model's start is handed, and the
@@ -41,6 +67,8 @@ struct MemoryAsk {
     uint64_t host_available = 0;   ///< RAM available now (platform::available_memory)
     std::string kv;
     int64_t context = 0;
+    /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
+    std::shared_ptr<PackReads> reads = std::make_shared<PackReads>();
 };
 
 /// One card's part of the start.
@@ -49,6 +77,7 @@ struct CardMemory {
     int visible = 0;               ///< CardRoom::visible of the card asked
     std::string role;              ///< "main", "peer" (experts beside the main card), "split" (later layers)
     uint64_t free = 0, total = 0;  ///< as read before the start
+    uint64_t reclaimed = 0;        ///< of `free`: CardRoom::reclaimed
     uint64_t reserve = 0;          ///< what the start keeps free on it (--vram-reserve-mib, or the model's default)
     uint64_t weights = 0;          ///< dense weights and the copies made of them (head, int8 or FP8 forms), drafters included
     uint64_t kv = 0;               ///< KV cache and recurrent state the start backs
@@ -70,8 +99,9 @@ struct HostMemory {
     std::string ple_mode;          ///< --ple-io for a model with an n-gram table: "direct" (read from the file per token) or "ram"
     uint64_t ple = 0;              ///< the table's RAM (ram mode; direct mode reads it from the drive)
     uint64_t pinned = 0;           ///< other page-locked buffers: the token embedding, codebooks, checkpoints
+    uint64_t pageable = 0;         ///< ordinary (non page-locked) host RAM the start takes, counted apart from `pinned`
     uint64_t available = 0;        ///< RAM available before the start
-    uint64_t total() const { return expert_bytes + ple + pinned; }
+    uint64_t total() const { return expert_bytes + ple + pinned + pageable; }
 };
 
 /// The dry run's answer. An empty `reason` holds a plan; otherwise `reason` says why the model has none.
@@ -107,7 +137,7 @@ SplitCut plan_split(const GpuCards& c, const std::vector<CardRoom>& rooms, const
 
 /// gpu-mode peer with experts dealt as the start deals them: model::deal_peers of `s` over the peers' rooms, each a card's
 /// free memory less `keep` (per card: what it holds before its experts); one CardMemory a peer ("peer"), `keep` as its
-/// runtime and the spec's reserve as its reserve, its experts at start and at the whole context. A peer that would hold
+/// runtime and the spec's reserve for that peer as its reserve, its experts at start and at the whole context. A peer that would hold
 /// nothing sets p.why to the start's refusal. Returns the deal.
 PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, const PeerSpec& s, const std::vector<uint64_t>& keep,
                          MemoryPlan& p);
@@ -120,6 +150,7 @@ struct TierAsk {
     int n_expert = 0, top_k = 1;
     uint64_t free = 0;              ///< the card's free memory when the tier opens
     uint64_t copies = 0, homes = 0, beside_homes = 0, modules = 0, caches = 0;
+    uint64_t per_off = 0;           ///< more kept free beside the homes for each expert a layer leaves off the card (a prompt's staging of it)
     uint64_t vram_floor = 0;        ///< --vram-reserve-mib (the model's default)
     uint64_t kv_floor = 0, kv_floor_one_conv = 0;   ///< a KV floor held before the tier, and one whole-context conversation of it
     int peer_slots = 0;             ///< homes per layer on the second cards
@@ -139,11 +170,12 @@ struct TierFit {
 TierFit plan_tier(const TierAsk& a);
 
 /// gpu-mode peer of an expert tier: the cards (the main one first), each second card's room less `keep` (what it holds before
-/// its slots) and the reserve it leaves free beside them.
+/// its slots) and the reserve it leaves free beside them (`reserves`: one a peer in --gpu order, past its end `reserve`).
 struct TierPeers {
     const GpuCards* cards = nullptr;
     std::vector<CardRoom> rooms;
     uint64_t keep = 0, reserve = 0;
+    std::vector<uint64_t> reserves;
 };
 
 /// The main card of an expert-tier start once its weights, KV and workspace are counted in `c`: the tier's placement
@@ -152,6 +184,30 @@ struct TierPeers {
 /// beyond what the reserve keeps for it, takes the tier's slots past its homes), and the experts the host computes. A tier
 /// that cannot open sets p.why to `refusal`.
 void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& refusal, MemoryPlan& p, const TierPeers* peers = nullptr);
+
+/// One card's KV floor (--kv-pool full|N) in a dry run: its shape, the family's own function the start holds it by
+/// (core::KvFloorShape), beside the plan's figures where the start holds it: `free` the card's free memory then, `budget`
+/// the KV pool's budget (none: UINT64_MAX), `unmapped` what the slots take from that budget beside their pages
+/// (core::check_kv_floors) and `held` the pages the start backed already, part of the floor.
+struct KvFloorAt {
+    core::KvFloorShape shape;
+    uint64_t free = 0, budget = UINT64_MAX, unmapped = 0, held = 0;
+};
+
+/// A floor laid out on a card: its `bytes`, the `extra` they add beside the pages held already (what kv.bytes grows by) and
+/// one whole-context conversation's pages (`one_conv`), what an expert tier opened after it counts (TierAsk::kv_floor).
+struct KvFloorLaid {
+    uint64_t bytes = 0, extra = 0, one_conv = 0;
+};
+
+/// The KV floor as the start holds it, card by card: `laid[i]` for `cards[i]`, all 0 for no floor. Returns the start's
+/// refusal (core::kv_floor_refusal over each card's room, core::kv_floor_room(budget - unmapped, free + held, after): the
+/// card it does not fit, the numbers, the largest count that does), "" when the floor fits every card.
+std::string plan_kv_floor(int64_t floor, const std::vector<KvFloorAt>& cards, std::vector<KvFloorLaid>& laid);
+
+/// A laid floor in a card's figures: kv.bytes grows by its extra (kv.full at least as much), and an expert tier opened after
+/// it (`t`, when given) counts it held.
+void lay_kv_floor(CardMemory& c, const KvFloorLaid& l, TierAsk* t = nullptr);
 
 /// The verdict once a planner filled the cards and host: "no" when `why` is set, "ram" when experts are off the cards at
 /// start or at the whole context, else "fits".

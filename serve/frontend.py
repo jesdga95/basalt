@@ -24,7 +24,7 @@ from serve.output_parser import CodeTracker, JsonPrefix, OutputParser, ends_in_a
 from serve.tool_calls import (CALL_END, CALL_START, FUNC_END, FUNC_START, PARAM_END, PARAM_START,  # noqa: F401
                               THINK_END, THINK_QUOTE_WINDOW, Event, ToolCall, _APOSTROPHE, _DQUOTE, _QUOTE_OPENERS,
                               _QUOTED_OPEN, _closes_again, _decode_param, _deref, _full_close_end, _hold_prefixes,
-                              _is_string_choice_union, _param_end_info, _tail, _text_kinds, _tool_properties,
+                              _is_string_choice_union, _param_end_info, _string_object_union, _tail, _text_kinds, _tool_properties,
                               _union_variants, call_end, forced_call, hold_back, param_end, parse_tool_call,
                               tool_choice_of)
 
@@ -115,6 +115,7 @@ VIDEO_OPTIONS = ("fps", "max_frames")         # a video part's own sampling, as 
 # for each (minimal is thinking off for a template with no such level: Service.thinking_kwargs)
 EFFORT = {"none": None, "off": None, "minimal": "minimal", "disabled": None, "false": None, "no_think": None,
           "low": "low", "medium": "medium", "high": "high", "xhigh": "max", "max": "max", "maximum": "max"}
+EFFORT_TIERS = ("max", "xhigh", "high", "medium", "low", "minimal")   # the tiers a client names, highest first
 
 
 def effort_kwargs(value) -> dict:
@@ -559,10 +560,12 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
     return "".join(out), spans
 
 
-def _late_system_to_user(messages: list[dict]) -> list[dict]:
-    """Turn system messages after the first into user messages in place; the template allows system only first,
-    and merging would change the prompt start and lose the cache."""
-    return [dict(m, role="user") if m.get("role") == "system" and i > 0 else m for i, m in enumerate(messages)]
+def place_late_system(messages: list[dict], keep: bool) -> list[dict]:
+    """System messages after the first keep their role where the model's template takes a system turn anywhere (`keep`,
+    Dialect.late_system). Else, and for one that holds pictures, they become user messages in place: merging them into
+    the first would change the prompt start and lose the cache."""
+    return [dict(m, role="user") if m.get("role") == "system" and i > 0 and not (keep and isinstance(m.get("content"), str))
+            else m for i, m in enumerate(messages)]
 
 
 def _object_list(value, name: str) -> list[dict]:
@@ -627,7 +630,7 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     shape = ('{"type": "function", "function": {"name": ..., "parameters": {...}}}' if wrapper else
              '{"name": ..., "input_schema": {...}}')
     try:
-        tools = _object_list(value, "tools")
+        tools = _object_list(value, "tools").copy()
     except ValueError:
         raise ValueError(f"tools must be a list of tool objects, each {shape}") from None
     key = "parameters" if wrapper else "input_schema"
@@ -635,10 +638,20 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
         fn = t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t
         if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
             raise ValueError(f"tools[{i}] has no name: each tool must be {shape}")
+        # MCP tools/list entries can arrive alongside native function definitions.
+        # Normalize before validation so the template and the grammar see the same schema.
+        if "inputSchema" in fn and key not in fn:
+            normalized = fn.copy()
+            normalized[key] = normalized.pop("inputSchema")
+            tools[i] = normalized if fn is t else {**t, wrapper: normalized}
+            fn = normalized
         schema = fn.get(key)
         if schema is not None and not isinstance(schema, dict):
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
+        if isinstance(schema, dict) and schema.get("properties") is not None and not isinstance(schema["properties"], dict):
+            raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}.properties" must be an object, '
+                             f'not {type(schema["properties"]).__name__}')
     return stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
@@ -680,8 +693,9 @@ def _checked_tool_call(call: dict, label: str = "each tool call") -> dict:
     return {**call, "function": {"name": name, "arguments": args}}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
-    """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+def openai_to_messages(req: dict, late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
+    """OpenAI Chat Completions -> (template messages, template tools, template kwargs). `late_system`: the template takes
+    a system turn after the first message (place_late_system)."""
     messages = []
     for m in _object_list(req.get("messages"), "messages"):
         role = m.get("role")
@@ -746,7 +760,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
-    return _late_system_to_user(messages), tools, kwargs
+    return place_late_system(messages, late_system), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -776,9 +790,10 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True,
+                          late_system: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, tools, kwargs). `think_unasked`: a request that asks nothing about
-    thinking gets the template default; False renders it without thinking."""
+    thinking gets the template default; False renders it without thinking. `late_system`: as in openai_to_messages."""
     messages = []
     system = req.get("system")
     if system:
@@ -839,4 +854,4 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         # opt-in thinking: short helper calls that ask for none would otherwise spend their tokens thinking
         kwargs["enable_thinking"] = False
     _order_chat_tool_results(messages)
-    return _late_system_to_user(messages), tools, kwargs
+    return place_late_system(messages, late_system), tools, kwargs
