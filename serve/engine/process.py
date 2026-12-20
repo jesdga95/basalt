@@ -123,6 +123,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     silence_s = ENGINE_SILENCE_S         # kept across restart()
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    ran_slots = 0                        # the requests it ran at once at its last READY; kept across restart()
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
@@ -291,6 +292,15 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
         self._start(lazy=lazy)
 
+    @property
+    def expected_slots(self) -> int:
+        """The requests it runs at once: its slots once READY; while it starts, those of its last run, before its first
+        the --max-running asked (one by default)."""
+        if self.batch or self.ran_slots:
+            return self.batch or self.ran_slots
+        spawn = getattr(self, "spawn", None)
+        return (flag_int(spawn[1], "--max-running") if spawn else None) or 1
+
     def _start(self, *, lazy=False):
         engine_bin, args, cwd, log, env = self.spawn
         with self.slot_cv:
@@ -443,6 +453,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.info.update(batch_slots_asked=asked, batch_slots_granted=self.batch or 1)
         if asked and (self.batch or 1) != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
+        self.ran_slots = self.batch or 1
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
