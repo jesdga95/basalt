@@ -73,12 +73,12 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // the last window's deferred commit lands on both ranks before rank 1 takes this window's rows
             if (!commit_flush(err)) return false;
             if (!refresh_ar(err)) return false;
-            if (!capture(T, err) || !capture_commit(err)) return false;
+            if (!capture(T, err) || !capture_commit(T, err)) return false;
         }
         {
             const OnDevice on1(tp_peer_->device_);
             if (!tp_peer_->refresh_ar(err)) return false;
-            if (!tp_peer_->capture(T, err) || !tp_peer_->capture_commit(err)) return false;
+            if (!tp_peer_->capture(T, err) || !tp_peer_->capture_commit(T, err)) return false;
         }
         set_head_keep(T <= basalt::kernels::TpSync::kHeadMaxT ? head_keep() : 0);
         if (!tp_peer_->run_begin(T, tokens, pos0, err)) {
