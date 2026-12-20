@@ -135,8 +135,9 @@ int main() {
         CHECK(pick("0,1", v, "split", "1e308,1e308").shares == pick("0,1", v, "split", "1,1").shares);
         c = pick("1,0", v, "split", " 1 , 1 ");
         CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.5);
-        c = pick("all", v, "tensor", "2.5,7.5");
-        CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.25);
+        CHECK_STR(pick("all", v, "tensor", "2.5,7.5").error,
+                  "gpu-share is unavailable with gpu-mode tensor: each card holds an equal half");
+        CHECK(pick("all", v, "tensor").error.empty() && pick("all", v, "tensor").shares.empty());
         CHECK_STR(gpu_plan_json(v, pick("1,0", v, "peer", "3,1")),
                   "{\"devices\":\"1,0\",\"cards\":[{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"},"
                   "{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"}],\"mode\":\"peer\",\"shares\":[0.75,0.25],"
@@ -145,9 +146,9 @@ int main() {
                   "{\"devices\":\"0,1\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"},"
                   "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"}],\"mode\":\"split\",\"shares\":[],"
                   "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
-        CHECK_STR(gpu_plan_json(v, pick("0,1", v, "tensor", "1,1")),
+        CHECK_STR(gpu_plan_json(v, pick("0,1", v, "tensor")),
                   "{\"devices\":\"0,1\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"},"
-                  "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"}],\"mode\":\"tensor\",\"shares\":[0.5,0.5],"
+                  "{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 5060 Ti\"}],\"mode\":\"tensor\",\"shares\":[],"
                   "\"notes\":[],\"warning\":\"\",\"error\":\"\",\"visible_count\":2}");
         CHECK_STR(gpu_plan_json(v, pick("0", v)),
                   "{\"devices\":\"0\",\"cards\":[{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 5090\"}],\"mode\":\"\","
@@ -208,8 +209,8 @@ int main() {
         CHECK_STR(check_gpu_modes(pick("0", v), "Hy4-flash", hy4), "");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Hy4-flash", hy4), "gpu-mode split: Hy4-flash does not run it; it runs peer");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Qwen3.8-27B", dense),
-                  "gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split");
-        CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Hy4-flash", hy4), "gpu-mode tensor: Hy4-flash does not run it (not built); it runs peer");
+                  "gpu-mode tensor: Qwen3.8-27B does not run it; it runs peer or split");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Hy4-flash", hy4), "gpu-mode tensor: Hy4-flash does not run it; it runs peer");
         // a model that runs no multi-card mode (Gemma 4) still names what it runs
         CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode split: Gemma-4-31B does not run it; it runs on one card");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode peer: Gemma-4-31B does not run it; it runs on one card");
