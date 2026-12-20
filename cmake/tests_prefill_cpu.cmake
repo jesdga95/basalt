@@ -219,6 +219,10 @@ if(BUILD_TESTING)
                     ${_pair}@2560:640 ${_pair}@2304:1152)
     set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
   endforeach()
+  # The 72-call down projections with sixteen output rows per block.
+  basalt_gpu_test(NAME native_expert_parity_iq_sub8 COMMAND native_expert_parity --synthetic
+                  iq2_xxs/iq2_xxs@5120:2304 iq2_xs/iq2_xs@5120:2304 iq1_s/iq1_s@5120:2304 iq2_s/iq2_s@5120:2304)
+  set_tests_properties(native_expert_parity_iq_sub8 PROPERTIES TIMEOUT 300)
   # GLM-5.3-Flash's own expert geometry: IQ1_S gate/up and IQ3_XXS down at 4096x2048 with the SwiGLU clamp 10.
   # The tier sends a routed expert either to these device kernels or to the CPU pool's vec_dots, each over the
   # activation its own quantizer makes, so this pair's spread is how far the tier's choice can move a window.

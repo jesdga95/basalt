@@ -314,25 +314,29 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
 // dependent, the block's first group's rows are prefetched into L2 before the wait.  KC > 0: the row is KC calls,
 // unrolled (NVFP4: 72 at n_ff 1152, 32 at n_ff 512; Q8_0 / MXFP8: 144 at n_ff 1152).
 constexpr int kDownSub8Calls = 72;
-constexpr int kDownSub8Rows = 32;
-template<int TD, bool DEP = false, int KC = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0>
-__global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
+// IQ2_XXS, IQ2_XS, IQ1_S and IQ2_S enter here only with 72 calls per row (down_sub8).
+// Halving the block splits each group over twice as many blocks with the same eight lanes per row.
+template<int TD> inline constexpr bool kDownSub8IQ = TD == 16 || TD == 17 || TD == 19 || TD == 22;
+template<int TD> inline constexpr int kDownSub8Threads = kDownSub8IQ<TD> ? 128 : 256;
+template<int TD, bool DEP = false, int KC = (TD == 40 || kDownSub8IQ<TD>) ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0>
+__global__ void __launch_bounds__(kDownSub8Threads<TD>) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
                                                                const int32_t* __restrict__ ent_dst,
                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                                float* __restrict__ out) {
+    constexpr int rows = kDownSub8Threads<TD> / 8;
     const int ng = *n_groups;
     if (blockIdx.y >= ng) return;
     if constexpr (DEP) {
-        const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
+        const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
         const uint8_t* p = (const uint8_t*) grp_ptr[blockIdx.y] + L.down_off + (size_t) r0 * L.d_row;
-        for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
+        for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += kDownSub8Threads<TD> * 128)
             asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
         pdl_wait();
         pdl_launch_dependents();
     }
-    const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
+    const int r = blockIdx.x * rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
     if (r >= L.n_embd) return;   // whole 8-lane groups leave together: the shuffles stay within the group
     const int K = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk) * Fmt<TD>::ipb, hb = (int) (down_k(TD, L.n_ff) / 32);
     constexpr int kSub8Kc = KC;
