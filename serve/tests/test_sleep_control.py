@@ -10,7 +10,7 @@ from unittest import mock
 from serve.engine.errors import EngineDied, GpuBusy
 from serve.frontend import ChatTemplate
 from serve.handler import serve
-from serve.service import RamShort
+from serve.service_core import RamShort
 from serve.router import Router
 from serve.service import Service
 from serve.tests.test_sleep import SleepyEngine
@@ -112,7 +112,7 @@ class SleepControl(unittest.TestCase):
     def test_no_ram_refusal_carries_the_numbers(self):
         self.ram.stop()                                  # the real RAM check, not setUp's stand-in
         with mock.patch.object(self.svc, "used_vram_mib", return_value=13724), \
-                mock.patch("serve.service.available_ram_mib", return_value=9551):
+                mock.patch("serve.service_sleep.available_ram_mib", return_value=9551):
             code, body = self.post("/sleep")
         self.assertEqual(code, 503)
         self.assertEqual(body["status"], "no ram")
@@ -131,14 +131,14 @@ class SleepControl(unittest.TestCase):
         self.post("/sleep")
         self.engine.parked = {0: 30000}
         self.svc.WAKE_VRAM_WAIT_S = 0
-        with mock.patch("serve.service.vram.free_mib", return_value=100), \
-                mock.patch("serve.service.vram.holders", return_value="another process"):
+        with mock.patch("serve.service_load.vram.free_mib", return_value=100), \
+                mock.patch("serve.service_load.vram.holders", return_value="another process"):
             self.assertEqual(self.post("/wake")[0], 503)
         self.assertTrue(self.engine.asleep)
         self.assertTrue(self.svc.external_sleep)
         self.assertEqual(self.post("/load")[0], 503)
         self.assertEqual(self.engine.wakes, 0)
-        with mock.patch("serve.service.vram.free_mib", return_value=40000):
+        with mock.patch("serve.service_load.vram.free_mib", return_value=40000):
             self.assertEqual(self.post("/wake")[0], 200)
 
     def test_failed_sleep_does_not_report_release(self):
@@ -174,7 +174,8 @@ class SleepControl(unittest.TestCase):
             self.assertEqual(self.post(path, **{"Content-Type": "text/plain"})[0], 415)
             self.assertEqual(self.post(path, b"[]")[0], 400)
             self.assertEqual(self.post(path, b"{bad")[0], 400)
-            self.assertEqual(self.post(path, b'{"model":"other"}')[0], 400)
+            self.assertEqual(self.post(path, b'{"model":"other","x":1}')[0], 400)
+            self.assertEqual(self.post(path, b'{"model":"other"}')[0], 404)    # one model, by name
             self.assertEqual(self.post(path, b" " * (65536 + 1))[0], 413)
         self.svc.api_key = "test-key"
         for path in ("/sleep", "/wake"):

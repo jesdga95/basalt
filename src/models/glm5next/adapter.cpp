@@ -18,6 +18,8 @@
 #include "models/glm5next/adapter.hpp"
 
 #include "basalt/core/diag.hpp"
+#include "basalt/core/kv_floor.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
@@ -27,15 +29,14 @@
 
 #include <cstdlib>
 #include <memory>
+#include <optional>
 
 namespace basalt::models::glm5next {
 namespace {
 
 class Adapter final : public model::ModelAdapter {
 public:
-    explicit Adapter(const char* name) : name_(name) {}
-
-    const char* arch() const override { return name_; }
+    const char* arch() const override { return kArch; }
 
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
 
@@ -50,13 +51,14 @@ public:
 
     // The window's rows are the start's call: --spec 0 or 1 decodes one row at a time, --spec 2 asks the pack's next-n
     // block for a draft beside the token the model already picked (the block holds one, so more than 2 is that).
-    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
-        if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
-        else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
-        else if (a == "--diag-teacher") o.diag_teacher = true;
-        else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
-        else return false;
-        return true;
+
+    // The caches of the whole --max-context are allocated at start and held (they never grow or shrink), so any --kv-pool floor
+    // is met already.
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (o.kv_floor != 0)
+            basalt::log::info("basalt glm5next", "--kv-pool %s: the KV of the whole --max-context is allocated at start and held, so the floor is held already",
+                              core::kv_floor_text(o.kv_floor).c_str());
+        return std::nullopt;
     }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "glm5next"}; }
@@ -66,7 +68,11 @@ public:
     // sm_89 (-DPEER_ADA=ON). There is no prompt stage and no layer split to deal.
     program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }
 
-    PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4}; }
+    PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4, true}; }
+
+    std::vector<PreTokenizer> pretokenizers() const override {
+        return {pretokenizer(), {"glm5", program::tokenizer::pretok_glm4, true}};
+    }
 
     model::TokenNames token_names() const override {
         return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", "", ""};
@@ -89,19 +95,15 @@ public:
         f.trigger = "<tool_call>";
         return f;
     }
-
-private:
-    const char* name_;
 };
 
 }  // namespace
 
 std::unique_ptr<model::ModelAdapter> make_adapter() {
     // A pack converted from the release's GGUF keeps that file's `general.architecture` (glm5-next) in its gguf_kv,
-    // which is what the registry looks an adapter up by; the same adapter answers to it. Packs this converter writes
-    // carry kArch and need no alias.
-    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(kGgufArch));
-    return std::make_unique<Adapter>(kArch);
+    // which is what the registry looks an adapter up by; the same adapter is found by it and still reports kArch.
+    if (model::find_adapter(kGgufArch) == nullptr) model::register_adapter(std::make_unique<Adapter>(), kGgufArch);
+    return std::make_unique<Adapter>();
 }
 
 }  // namespace basalt::models::glm5next

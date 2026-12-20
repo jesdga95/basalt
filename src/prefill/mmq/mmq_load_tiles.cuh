@@ -151,14 +151,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq1_s * bxi = (const block_iq1_s *) x + kbx0 + i*stride;
 
-        const int       qs_packed = get_int_b2(bxi->qs, kqsx);
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
-
+        const int qs_packed = get_int_b2(bxi->qs, kqsx);
         const int qh = bxi->qh[kqsx];
 
 #pragma unroll
         for (int l = 0; l < QR1_S/2; ++l) {
-            const int grid = iq1s_grid_gpu[qs[l] | (((qh >> (3*l)) & 0x07) << 8)];
+            const int grid = iq1s_grid_gpu[packed_byte(qs_packed, l) | (((qh >> (3*l)) & 0x07) << 8)];
 
             const int grid0 = (grid >> 0) & 0x0F0F0F0F;
             const int grid1 = (grid >> 4) & 0x0F0F0F0F;
@@ -200,13 +198,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
         const block_iq1_m * bxi = (const block_iq1_m *) x + kbx0 + i*stride;
 
-        const int       qs_packed = get_int_b4(bxi->qs, kqsx);
-        const uint8_t * qs        = (const uint8_t *) &qs_packed;
+        const int qs_packed = get_int_b4(bxi->qs, kqsx);
 
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const int qhl  = bxi->qh[2*kqsx + l/2] >> (4*(l%2));
-            const int grid = iq1s_grid_gpu[qs[l] | ((qhl & 0x07) << 8)];
+            const int grid = iq1s_grid_gpu[packed_byte(qs_packed, l) | ((qhl & 0x07) << 8)];
             const int sub  = (qhl & 0x08) ? 0xF7F7F7F7 : 0xF9F9F9F9;   // -9 or -7 in every byte
 
             x_qs[i*sram_stride + 8*kqsx + (2*l+0)] = __vadd4(((grid >> 0) & 0x0F0F0F0F) << 3, sub);
@@ -297,12 +294,12 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const block_iq2_xs * bxi = (const block_iq2_xs *) x + kbx0 + i*stride;
 
         const int2 q2_packed = make_int2(get_int_b2(bxi->qs, 2*kqsx+0), get_int_b2(bxi->qs, 2*kqsx+1));
-        const uint16_t * q2 = (const uint16_t *) &q2_packed;
 
     #pragma unroll
         for (int l = 0; l < QR2_XS; ++l) {
-            const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l] & 0x1FF];
-            const uint32_t signs = unpack_ksigns(q2[l] >> 9);
+            const uint32_t q2l = packed_u16(q2_packed, l);
+            const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2l & 0x1FF];
+            const uint32_t signs = unpack_ksigns(q2l >> 9);
 
             const int signs0 = __vcmpne4(signs & 0x08040201, 0);
             const int grid_l = __vsub4(grid_pos.x ^ signs0, signs0);
@@ -916,13 +913,11 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
         const int sc_high = ((get_int_b2(bxi->scales, ksc_high) >> shift_high) << 4) & 0x30303030;
 
         const int sc = __vsubss4(sc_low | sc_high, 0x20202020);
-
-        const int8_t * sc8 = (const int8_t *) &sc;
         const float d = bxi->d;
 
 #pragma unroll
         for (int l = 0; l < int(sizeof(int)); ++l) {
-            x_df[i*sram_stride + sizeof(int)*ksc + l] = d*sc8[l];
+            x_df[i*sram_stride + sizeof(int)*ksc + l] = d*packed_s8(sc, l);
         }
     }
 }

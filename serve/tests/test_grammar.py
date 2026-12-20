@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import socket
 import sys
 import tempfile
 import types
@@ -11,7 +10,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.api.grammar import engine_key  # noqa: E402
+from serve.api.grammar import engine_key, grammar_spec  # noqa: E402
 from serve.config import GRAMMAR_DEFAULT, build_parser, grammar_words  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
@@ -363,12 +362,6 @@ class Wire(unittest.TestCase):
                 self.assertEqual(model_settings(build_parser(), ["--config", str(p)] + cli)[0][0].grammar, want)
 
 
-def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 ONE_CARD = {"devices": "0", "cards": [{"smi": 0}], "notes": [], "warning": "", "error": ""}
 
 
@@ -392,7 +385,7 @@ class EngineStart(unittest.TestCase):
             conf = Path(d) / "c.json"
             conf.write_text(json.dumps({"models": [{"model": "m.basalt", **server_block}]}))
             (Path(d) / "m.basalt").write_bytes(b"")              # the launch check wants the file to exist
-            argv = ["x", "--config", str(conf), "--engine-bin", str(eng), "--port", str(free_port()), *cli]
+            argv = ["x", "--config", str(conf), "--engine-bin", str(eng), "--port", "0", *cli]
             tokdir = Path(d) / "tok"
             tokdir.mkdir()
             (tokdir / "vocab.json").write_text("{}")
@@ -400,6 +393,7 @@ class EngineStart(unittest.TestCase):
             (tokdir / "token_type.json").write_text("[]")
             cfg = {"engine_bin": str(eng), "args": ["--serve"], "log": None, "tokenizer": {n: (tokdir / n).read_bytes() for n in ("vocab.json", "merges.txt", "token_type.json")}}
             with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(server, "signal"), mock.patch.object(server, "serve"), \
                     mock.patch("serve.engine.modelfile.model_config", return_value=cfg), \
                     mock.patch.dict(sys.modules, {"tokenizer": types.SimpleNamespace(Tokenizer=lambda *a, **k: ByteTokenizer())}), \
                     mock.patch.object(server, "ProcessEngine", fake), \
@@ -434,6 +428,147 @@ class EngineStart(unittest.TestCase):
 
     def test_engine_without_the_flag(self):
         self.assertEqual(self.engine_args({"grammar": True}, flags=("--kv",)), ["--serve", "--gpu", "0"])
+
+
+class GrammarSpec(unittest.TestCase):
+    """Direct unit checks on grammar_spec: non-mutation, validation order, and exact JSON output."""
+
+    @staticmethod
+    def _nested_tools():
+        shared_params = {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "filters": {
+                    "type": "object",
+                    "properties": {
+                        "tags": {"type": "array", "items": {"type": "string"}},
+                        "range": {"type": "object", "properties": {"lo": {"type": "integer"}, "hi": {"type": "integer"}}},
+                    },
+                },
+            },
+            "required": ["query"],
+        }
+        return [
+            {"type": "function", "extra": "keep", "function": {"name": "wrapped_open", "parameters": shared_params}},
+            {"type": "function", "function": {"name": "wrapped_strict", "strict": True, "parameters": shared_params}},
+            {"name": "flat_open", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}}},
+            {"name": "flat_closed", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}, "additionalProperties": False}},
+            {"name": "flat_already_open", "parameters": {"type": "object", "properties": {"x": {"type": "integer"}}, "additionalProperties": True}},
+            {"name": "flat_no_params"},
+            {"name": "flat_strict_no_params", "strict": True},
+            {"name": "flat_null_params", "parameters": None},
+        ]
+
+    def test_parallel_false_is_in_the_spec_only_when_asked(self):
+        tools = self._nested_tools()
+        self.assertNotIn("parallel", grammar_spec(True, tools, "auto", tools, None))
+        self.assertNotIn("parallel", grammar_spec(True, tools, "auto", tools, None, True))
+        for tc in ("auto", "required", {"type": "function", "function": {"name": "flat_open"}}):
+            self.assertIs(grammar_spec(True, tools, tc, tools, None, False)["parallel"], False)
+        fmt = {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+        self.assertIs(grammar_spec(True, tools, "auto", tools, fmt, False)["parallel"], False)
+
+    def test_input_tools_are_never_mutated(self):
+        tools = self._nested_tools()
+        before = json.dumps(tools, sort_keys=True)
+        nested_tags = tools[0]["function"]["parameters"]["properties"]["filters"]["properties"]["tags"]
+        for enabled in (False, True):
+            for tc in (None, "auto", "required", {"type": "function", "function": {"name": "flat_open"}}, "none"):
+                spec = grammar_spec(enabled, tools, tc, tools, None)
+                self.assertEqual(json.dumps(tools, sort_keys=True), before)
+                self.assertNotIn("additionalProperties", tools[0]["function"]["parameters"])
+                self.assertNotIn("additionalProperties", tools[2]["parameters"])
+                self.assertNotIn("parameters", tools[5])
+                self.assertIsNotNone(spec)
+                self.assertEqual(list(spec["tools"][0].keys()), ["type", "extra", "function"])
+                self.assertEqual(spec["tools"][0]["extra"], "keep")
+                self.assertIs(
+                    spec["tools"][0]["function"]["parameters"]["properties"]["filters"]["properties"]["tags"],
+                    nested_tags,
+                )
+        non_strict = [t for t in self._nested_tools() if not (t.get("strict") or (t.get("function") or {}).get("strict"))]
+        non_strict_before = json.dumps(non_strict, sort_keys=True)
+        self.assertIsNone(grammar_spec(False, non_strict, "auto", non_strict, None))
+        self.assertEqual(json.dumps(non_strict, sort_keys=True), non_strict_before)
+
+    def test_exact_json_output_matrix(self):
+        base_params = {"type": "object", "properties": {"city": {"type": "string"}, "meta": {"type": "object", "properties": {"k": {"type": "string"}}}}}
+        variants = [
+            ("omitted_ap", {"name": "t", "parameters": dict(base_params)},
+             {"type": "function", "function": {"name": "t", "parameters": {**base_params, "additionalProperties": True}}},
+             {"type": "function", "function": {"name": "t", "parameters": dict(base_params), "strict": True}}),
+            ("ap_false", {"name": "t", "parameters": {**base_params, "additionalProperties": False}},
+             {"type": "function", "function": {"name": "t", "parameters": {**base_params, "additionalProperties": False}}},
+             {"type": "function", "function": {"name": "t", "parameters": {**base_params, "additionalProperties": False}, "strict": True}}),
+            ("ap_true", {"name": "t", "parameters": {**base_params, "additionalProperties": True}},
+             {"type": "function", "function": {"name": "t", "parameters": {**base_params, "additionalProperties": True}}},
+             {"type": "function", "function": {"name": "t", "parameters": {**base_params, "additionalProperties": True}, "strict": True}}),
+            ("missing_params", {"name": "t"},
+             {"type": "function", "function": {"name": "t", "parameters": {"additionalProperties": True}}},
+             {"type": "function", "function": {"name": "t", "strict": True}}),
+            ("null_params", {"name": "t", "parameters": None},
+             {"type": "function", "function": {"name": "t", "parameters": None}},
+             {"type": "function", "function": {"name": "t", "parameters": None, "strict": True}}),
+        ]
+        choices = [
+            (None, "auto"),
+            ("auto", "auto"),
+            ("required", "required"),
+            ({"type": "function", "function": {"name": "t"}}, {"type": "function", "function": {"name": "t"}}),
+            ({"type": "function", "namespace": "crm", "name": "t"}, {"type": "function", "function": {"name": "crm.t"}}),
+            ("none", "none"),
+        ]
+        for label, raw_fn, want_non_strict, want_strict in variants:
+            for strict in (False, True):
+                fn = {**raw_fn, "strict": True} if strict else dict(raw_fn)
+                wrapped = {"type": "function", "function": dict(fn)}
+                want_call = want_strict if strict else want_non_strict
+                for shape, tools in (("flat", [fn]), ("wrapped", [wrapped])):
+                    for enabled in (False, True):
+                        for tc, want_tc in choices:
+                            with self.subTest(label=label, strict=strict, shape=shape, enabled=enabled, tc=tc):
+                                snapshot = json.dumps(tools, sort_keys=True)
+                                got = grammar_spec(enabled, tools, tc, tools, None)
+                                self.assertEqual(json.dumps(tools, sort_keys=True), snapshot)
+                                if enabled or strict:
+                                    want = {"kind": "tools", "tools": [want_call], "tool_choice": want_tc}
+                                    self.assertEqual(json.dumps(got), json.dumps(want))
+                                    self.assertEqual(engine_key(got), engine_key(want))
+                                else:
+                                    self.assertIsNone(got)
+
+    def test_response_format_and_namespace_strict(self):
+        strict_fmt = {"type": "json_schema", "json_schema": {"name": "s", "schema": SCHEMA, "strict": True}}
+        plain_fmt = {"type": "json_schema", "json_schema": {"name": "s", "schema": SCHEMA}}
+        tools = [dict(FN)]
+        # enabled=False + strict schema + tool_choice=auto merges tools; forced choice without strict tools yields None
+        self.assertEqual(
+            grammar_spec(False, tools, "auto", tools, strict_fmt),
+            {"kind": "json_schema", "schema": SCHEMA, "tools": [TOOL_ADDITIONAL]},
+        )
+        self.assertIsNone(grammar_spec(False, tools, "required", tools, strict_fmt))
+        self.assertIsNone(grammar_spec(False, tools, "auto", tools, plain_fmt))
+        # strict inside a Responses namespace activates grammar even with enabled=False
+        ns_raw = [{"type": "namespace", "name": "crm", "tools": [{"type": "function", "name": "get_weather", "strict": True}]}]
+        got = grammar_spec(False, tools, "required", ns_raw, strict_fmt)
+        self.assertEqual(got, {"kind": "tools", "tools": [TOOL_ADDITIONAL], "tool_choice": "required"})
+
+    def test_validation_order(self):
+        # invalid tool_choice still raises even when grammar would otherwise short-circuit to None
+        for bad in ("sometimes", 7, {"type": "banana"}, {"type": "function"}):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "tool_choice"):
+                grammar_spec(False, [TOOL], bad, [TOOL], None)
+        # empty tools returns answer without validating tool_choice
+        self.assertIsNone(grammar_spec(False, None, "sometimes", None, None))
+        self.assertIsNone(grammar_spec(False, [], "sometimes", [], None))
+        self.assertEqual(
+            grammar_spec(True, None, "sometimes", None, {"type": "json_object"}),
+            {"kind": "json_object"},
+        )
+        # missing schema on active json_schema raises KeyError before tool_choice validation
+        with self.assertRaises(KeyError):
+            grammar_spec(True, [TOOL], "sometimes", [TOOL], {"type": "json_schema", "json_schema": {"name": "s"}})
 
 
 if __name__ == "__main__":

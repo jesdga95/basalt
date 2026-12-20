@@ -34,9 +34,11 @@ int dispatch(Context& context) {
     auto& vis_enc = *context.vis_enc;
     auto& stages = *context.stages;
     auto& last_st = *context.last_st;
+    auto& tp = *context.tp;
     auto& stage_of = context.stage_of;
     auto& profile_all = *context.profile_all;
     auto& kv_floor = *context.kv_floor;
+    auto& kv_pools = context.kv_pools;
     auto& bslot_ss = *context.bslot_ss;
     auto& slot_cap = *context.slot_cap;
     auto& slot0_is_solo = *context.slot0_is_solo;
@@ -93,6 +95,7 @@ int dispatch(Context& context) {
                 const size_t i = (size_t) (l * g.n_expert + e);
                 bool on_gpu = (i < host_res.size() && host_res[i] >= 0);
                 for (const auto& st : stages) on_gpu = on_gpu || st->cache.slot_of(l, e) >= 0;
+                if (tp.active) on_gpu = on_gpu || tp.cache.slot_of(l, e) >= 0;
                 bool on_peer = peer.valid() && peer.has(l, e);
                 for (const auto& xpe : xpeers) on_peer = on_peer || (xpe->valid() && xpe->has(l, e));
                 if (on_gpu) b_vram += blob;
@@ -140,6 +143,9 @@ int dispatch(Context& context) {
             };
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.split->split_report(c);
             context.split->part = nullptr;   // (its captures end with this block)
+        } else if (o.gpus.mode == basalt::program::GpuMode::Tensor) {
+            parts[0] = "TP=2 rank 0, " + experts(xcache.slots(), xcache.gib());
+            if (parts.size() > 1) parts[1] = "TP=2 rank 1, " + experts(tp.cache.slots(), tp.cache.gib());
         } else {
             for (size_t c = 0; c < parts.size(); ++c) parts[c] = context.peers->peer_report(c);
         }
@@ -180,9 +186,11 @@ int dispatch(Context& context) {
             .vis_enc = vis_enc,
             .stages = stages,
             .last_st = last_st,
+            .tp = tp,
             .stage_of = stage_of,
             .profile_all = profile_all,
             .kv_floor = kv_floor,
+            .kv_pools = kv_pools,
             .bslot_ss = bslot_ss,
             .slot_cap = slot_cap,
             .slot0_is_solo = slot0_is_solo,

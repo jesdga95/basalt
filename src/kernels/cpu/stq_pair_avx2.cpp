@@ -180,6 +180,29 @@ STQ_FORCEINLINE __m256i stq_dpwssd(__m256i acc, __m256i w, __m256i q) {
 #endif
 }
 
+// NT >= 5: one decoded 2-tile quarter's weights, accumulated in two spill-free token groups (0..3 and 4..NT-1). The
+// 16 YMM registers cannot hold acc[NT] beside decode8_int_i16's temporaries, so each group keeps at most 4 accumulators.
+template<int NT>
+STQ_FORCEINLINE void accum_quarter(const __m256i (&w_pair)[2][2], const __m256i (&qa)[8][NT], const __m256i (&qb)[8][NT],
+                                   int kh, __m256 (&bsum)[NT]) {
+    __m256i acc0[4];
+    for (int t = 0; t < 4; ++t) acc0[t] = _mm256_setzero_si256();
+    for (int dk = 0; dk < 2; ++dk) {
+        const int k = 2 * kh + dk;
+        for (int t = 0; t < 4; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][0], qa[k][t]);
+        for (int t = 0; t < 4; ++t) acc0[t] = stq_dpwssd(acc0[t], w_pair[dk][1], qb[k][t]);
+    }
+    for (int t = 0; t < 4; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc0[t]));
+    __m256i acc1[NT - 4];
+    for (int t = 0; t < NT - 4; ++t) acc1[t] = _mm256_setzero_si256();
+    for (int dk = 0; dk < 2; ++dk) {
+        const int k = 2 * kh + dk;
+        for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][0], qa[k][t]);
+        for (int t = 4; t < NT; ++t) acc1[t - 4] = stq_dpwssd(acc1[t - 4], w_pair[dk][1], qb[k][t]);
+    }
+    for (int t = 4; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc1[t - 4]));
+}
+
 template<int NT, int SH>
 STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, const uint8_t* blk_base, size_t tile,
                                       size_t tile_stride, const __m256i (&qa)[8][NT], const __m256i (&qb)[8][NT],
@@ -204,50 +227,90 @@ STQ_FORCEINLINE void accum_band_block(const OddTables& tb, const StqPair& p, con
         __m256 bsum[NT];
         for (int t = 0; t < NT; ++t) bsum[t] = _mm256_setzero_ps();
         // Split k = 0..7 into four 2-tile quarters (8 products/lane each): 8 * 15464 * 16384 = 2.027e9 < INT32_MAX.
-        if (!wrap) {
+        if constexpr (NT <= 4) {
+            if (!wrap) {
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
 #endif
-            for (int kh = 0; kh < 4; ++kh) {
-                __m256i acc[NT];
-                for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_si256();
+                for (int kh = 0; kh < 4; ++kh) {
+                    __m256i acc[NT];
+                    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_si256();
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
 #endif
-                for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
-                    const uint8_t* tp = blk_base + (size_t) k * tile_stride;
-                    const __m256i v0 = bcast16(tp + off0);
-                    const __m256i v1 = (SH == 2) ? v0 : bcast16(tp + off1);
-                    const __m256i w0 = decode8_int_i16(extract8(v0, bctl0, bshr0), v_mult, v_m0, v_m1);
-                    for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w0, qa[k][t]);
-                    const __m256i w1 = decode8_int_i16(extract8(v1, bctl1, bshr1), v_mult, v_m0, v_m1);
-                    for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w1, qb[k][t]);
+                    for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
+                        const uint8_t* tp = blk_base + (size_t) k * tile_stride;
+                        const __m256i v0 = bcast16(tp + off0);
+                        const __m256i v1 = (SH == 2) ? v0 : bcast16(tp + off1);
+                        const __m256i w0 = decode8_int_i16(extract8(v0, bctl0, bshr0), v_mult, v_m0, v_m1);
+                        for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w0, qa[k][t]);
+                        const __m256i w1 = decode8_int_i16(extract8(v1, bctl1, bshr1), v_mult, v_m0, v_m1);
+                        for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w1, qb[k][t]);
+                    }
+                    for (int t = 0; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc[t]));
                 }
-                for (int t = 0; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc[t]));
+            } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+                for (int kh = 0; kh < 4; ++kh) {
+                    __m256i acc[NT];
+                    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_si256();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+                    for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
+                        const uint8_t* tp = blk_base + (size_t) k * tile_stride;
+                        const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
+                        const __m256i first = _mm256_broadcastsi128_si256(
+                            _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12));
+                        const __m256i v0 = off0 < 0 ? first : bcast16(tp + off0);
+                        const __m256i v1 = (SH == 2) ? v0 : (off1 < 0 ? first : bcast16(tp + off1));
+                        const __m256i w0 = decode8_int_i16(extract8(v0, bctl0, bshr0), v_mult, v_m0, v_m1);
+                        for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w0, qa[k][t]);
+                        const __m256i w1 = decode8_int_i16(extract8(v1, bctl1, bshr1), v_mult, v_m0, v_m1);
+                        for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w1, qb[k][t]);
+                    }
+                    for (int t = 0; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc[t]));
+                }
             }
         } else {
+            // NT >= 5: decode each quarter once into w_pair (no accumulators live, so decode8_int_i16 spills nothing),
+            // then accumulate it in two groups of at most 4 tokens each.
+            alignas(32) __m256i w_pair[2][2];
+            if (!wrap) {
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC unroll 1
 #endif
-            for (int kh = 0; kh < 4; ++kh) {
-                __m256i acc[NT];
-                for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_si256();
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC unroll 1
-#endif
-                for (int k = 2 * kh; k < 2 * kh + 2; ++k) {
-                    const uint8_t* tp = blk_base + (size_t) k * tile_stride;
-                    const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
-                    const __m256i first = _mm256_broadcastsi128_si256(
-                        _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12));
-                    const __m256i v0 = off0 < 0 ? first : bcast16(tp + off0);
-                    const __m256i v1 = (SH == 2) ? v0 : (off1 < 0 ? first : bcast16(tp + off1));
-                    const __m256i w0 = decode8_int_i16(extract8(v0, bctl0, bshr0), v_mult, v_m0, v_m1);
-                    for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w0, qa[k][t]);
-                    const __m256i w1 = decode8_int_i16(extract8(v1, bctl1, bshr1), v_mult, v_m0, v_m1);
-                    for (int t = 0; t < NT; ++t) acc[t] = stq_dpwssd(acc[t], w1, qb[k][t]);
+                for (int kh = 0; kh < 4; ++kh) {
+                    for (int dk = 0; dk < 2; ++dk) {
+                        const int k = 2 * kh + dk;
+                        const uint8_t* tp = blk_base + (size_t) k * tile_stride;
+                        const __m256i v0 = bcast16(tp + off0);
+                        const __m256i v1 = (SH == 2) ? v0 : bcast16(tp + off1);
+                        w_pair[dk][0] = decode8_int_i16(extract8(v0, bctl0, bshr0), v_mult, v_m0, v_m1);
+                        w_pair[dk][1] = decode8_int_i16(extract8(v1, bctl1, bshr1), v_mult, v_m0, v_m1);
+                    }
+                    accum_quarter<NT>(w_pair, qa, qb, kh, bsum);
                 }
-                for (int t = 0; t < NT; ++t) bsum[t] = _mm256_add_ps(bsum[t], _mm256_cvtepi32_ps(acc[t]));
+            } else {
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+                for (int kh = 0; kh < 4; ++kh) {
+                    for (int dk = 0; dk < 2; ++dk) {
+                        const int k = 2 * kh + dk;
+                        const uint8_t* tp = blk_base + (size_t) k * tile_stride;
+                        const __m128i last = _mm_loadu_si128((const __m128i*) (tp + tile - 16));
+                        const __m256i first = _mm256_broadcastsi128_si256(
+                            _mm_alignr_epi8(_mm_loadu_si128((const __m128i*) tp), last, 12));
+                        const __m256i v0 = off0 < 0 ? first : bcast16(tp + off0);
+                        const __m256i v1 = (SH == 2) ? v0 : (off1 < 0 ? first : bcast16(tp + off1));
+                        w_pair[dk][0] = decode8_int_i16(extract8(v0, bctl0, bshr0), v_mult, v_m0, v_m1);
+                        w_pair[dk][1] = decode8_int_i16(extract8(v1, bctl1, bshr1), v_mult, v_m0, v_m1);
+                    }
+                    accum_quarter<NT>(w_pair, qa, qb, kh, bsum);
+                }
             }
         }
         for (int t = 0; t < NT; ++t) blk[t][g] = bsum[t];

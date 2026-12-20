@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/kv_q4.cu - see include/basalt/models/qwen4exp/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
+// src/models/qwen4exp/kernels/kv_q4.cu - see include/basalt/models/qwen4exp/kernels/kv_q4.hpp. Q4_0 blocks for K8V4 V and the shared NVFP4 layout
 // (with KV-streaming integration and a deterministic group maximum).
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/kernels/f16_bits.hpp"
@@ -130,6 +130,47 @@ __global__ void kv_append_q4_batch_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 
+// Fused BF16 -> FWHT-256 -> NVFP4 pack for both K and V in one launch (4 warps/block, one warp per 256-dim row).
+__global__ void kv_append_fp4_bf16_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                                          const int32_t* __restrict__ table, int64_t pos0,
+                                          const uint16_t* __restrict__ K_bf16, const uint16_t* __restrict__ V_bf16,
+                                          int kv_heads, int head_dim, int page_size, int64_t total_rows,
+                                          KvHostPools host, KvHostPools stage) {
+    const int64_t row_idx = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
+    if (row_idx >= total_rows) return;
+    const bool is_v = (row_idx & 1) != 0;
+    const int64_t th = row_idx >> 1;
+    const int64_t t = th / kv_heads;
+    const int h = (int) (th % kv_heads);
+    const int64_t pos = pos0 + t;
+    const int lane = threadIdx.x;
+
+    const uint16_t* src = (is_v ? V_bf16 : K_bf16) + t * (int64_t) (kv_heads * head_dim) + h * head_dim;
+    float reg[8];
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        reg[b] = __uint_as_float((uint32_t) src[b * 32 + lane] << 16);
+    }
+    fwht256_regs(reg, lane, 1.0f / 16.0f);
+
+    const long long page = (long long) table[pos / page_size];
+    const long long vram_row = (page * kv_heads + h) * page_size + (pos % page_size);
+    const long long id_row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+
+    uint8_t* const vram_pool = is_v ? v_q4 : k_q4;
+    uint8_t* const host_pool = is_v ? host.v_q4 : host.k_q4;
+    uint8_t* const stage_pool = is_v ? stage.v_q4 : stage.k_q4;
+
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        uint8_t byte;
+        const uint16_t d = fp4_group(reg[b], lane, byte);
+        if (page >= 0) q4_store(vram_pool, vram_row, b, lane, d, byte);
+        if (host_pool != nullptr) q4_store(host_pool, id_row, b, lane, d, byte);
+        if (stage_pool != nullptr) q4_store(stage_pool, id_row, b, lane, d, byte);
+    }
+}
+
 // Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
 template <bool FP4>
 __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
@@ -232,6 +273,20 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
                                                                   (int) s.head_dim, (int) s.page_size, is_v, h, st);
     }
     check("kv_append_q4 batch launch");
+}
+
+void kv_append_fp4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
+                        const uint16_t* K_bf16, const uint16_t* V_bf16, const QsaShapes& s, void* stream,
+                        const KvHostPools* host, const KvHostPools* stage) {
+    if (T <= 0) return;
+    need_256(s, "kv_append_fp4_bf16");
+    const int64_t total_rows = T * s.n_head_kv * 2;
+    const int64_t num_blocks = (total_rows + 3) / 4;
+    const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
+    kv_append_fp4_bf16_kernel<<<dim3((unsigned) num_blocks), dim3(32, 4), 0, (cudaStream_t) stream>>>(
+        k_q4, v_q4, page_table, pos0, K_bf16, V_bf16, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+        total_rows, h, st);
+    check("kv_append_fp4_bf16 launch");
 }
 
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,

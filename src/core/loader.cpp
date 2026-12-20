@@ -381,12 +381,27 @@ struct Loader::Impl {
         return true;
     }
 
+    void free_out_staging() {
+        for (auto& w : workers)
+            for (Slot& s : w->slot) {
+                release(s.out_alloc);
+                s.out_alloc = nullptr;
+                s.out = nullptr;
+            }
+        out_cap = 0;
+    }
+
     // `n` workers' slots for pieces of up to `piece` bytes: sized to the plan, so a small phase takes small buffers
     bool staging(int n, uint64_t piece, uint64_t out_piece, bool want_pinned, std::string& err) {
         if (n <= 0) return true;
         const bool try_pinned = (want_pinned && !pinned_unavailable) || pinned;   // pinned memory serves host reads too
         if ((int) workers.size() >= n && pinned == try_pinned && piece <= cap && out_piece <= out_cap) return true;
-        if (pinned != try_pinned || piece > cap || out_piece > out_cap) free_staging();
+        if (pinned != try_pinned || piece > cap) {
+            free_staging();
+        } else if (out_piece > out_cap) {
+            // Keep already-allocated raw staging intact and only grow conversion buffers.
+            free_out_staging();
+        }
         const uint64_t want_cap = std::max(cap, piece);
         const uint64_t want_out = std::max(out_cap, out_piece);
         const size_t want_workers = std::max(workers.size(), (size_t) n);
@@ -463,6 +478,9 @@ bool Loader::prepare(const std::vector<int>& devices, std::string& err) {
             }
     (void) cudaSetDevice(prev);
     return true;
+}
+bool Loader::preallocate_staging(std::string& err) {
+    return impl_->staging(impl_->threads, kChunk, 0, /*want_pinned=*/true, err);
 }
 Loader::~Loader() = default;
 void Loader::release_staging() {
@@ -579,12 +597,16 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     if (any_dev) {
         if (cudaGetDevice(&prev_device) != cudaSuccess) prev_device = 0;
         // fills made on the legacy stream (zeroed arenas) are ordered before the copies below
-        for (int d : devices)
-            if (cudaSetDevice(d) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-                err = "cannot select device " + std::to_string(d) + " for the load";
+        for (int d : devices) {
+            const auto fail = [&](const char* call, cudaError_t e) {
+                err = std::string(call) + ": " + cudaGetErrorString(e) + " (code " + std::to_string((int) e) +
+                      "), device " + std::to_string(d) + " for the load";
                 (void) cudaSetDevice(prev_device);
                 return false;
-            }
+            };
+            if (const cudaError_t e = cudaSetDevice(d); e != cudaSuccess) return fail("cudaSetDevice", e);
+            if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) return fail("cudaDeviceSynchronize", e);
+        }
     }
 
     // the last device read queued: the bar reads RAM, and the log says when the cards had their share

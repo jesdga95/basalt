@@ -1,4 +1,4 @@
-// tests/models/qwen4exp/kernels/kv_q4_parity.cpp - Parity test for Q4_0 KV cache with orthonormal Walsh-Hadamard rotation.
+// tests/models/qwen4exp/kernels/kv_q4_parity.cpp - Parity test for the Q4_0 block helper used by K8V4 V.
 // Validates:
 // 1. FWHT 256 CUDA kernel vs exact mathematical orthonormal Walsh-Hadamard transform.
 //    (H * H * x == x, H is symmetric and orthonormal with scale 1/sqrt(256) = 1/16).
@@ -8,6 +8,7 @@
 
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include <cuda_runtime.h>
@@ -181,7 +182,7 @@ int main() {
     // -------------------------------------------------------------
     // Test 3: Q4_0 Paged KV Append & Gather against Host Reference
     // -------------------------------------------------------------
-    std::printf("[3/4] Verifying Q4_0 KV append and gather against host reference...\n");
+    std::printf("[3/4] Verifying Q4_0 block append and gather against host reference...\n");
     k::QsaShapes s = k::qsa_real_shapes();
     s.page_size = 64;
     const int H = (int) s.n_head_kv; // 2
@@ -323,6 +324,102 @@ int main() {
         }
     }
     std::printf("  -> Max reconstruction error after 4-bit quant + dequant: %.4f (OK)\n", worst_quant_err);
+
+    // -------------------------------------------------------------
+    // Test 5: Fused BF16 NVFP4 append vs fwht256 + kv_append_q4 (VRAM, host, staging)
+    // -------------------------------------------------------------
+    std::printf("[5/5] Verifying kv_append_fp4_bf16 vs fwht256 + kv_append_q4 (VRAM, host, staging)...\n");
+    {
+        const int64_t pos0 = 13, T = 137;
+        std::vector<uint16_t> h_kb((size_t) (T * H * D)), h_vb((size_t) (T * H * D));
+        std::vector<float> h_kf((size_t) (T * H * D)), h_vf((size_t) (T * H * D));
+        for (size_t i = 0; i < h_kb.size(); ++i) {
+            const float x = nd(rng) * 2.0f;
+            uint32_t u;
+            std::memcpy(&u, &x, 4);
+            const uint16_t bf = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+            h_kb[i] = bf;
+            const uint32_t u2 = (uint32_t) bf << 16;
+            std::memcpy(&h_kf[i], &u2, 4);
+        }
+        for (size_t i = 0; i < h_vb.size(); ++i) {
+            const float x = nd(rng) * 2.0f;
+            uint32_t u;
+            std::memcpy(&u, &x, 4);
+            const uint16_t bf = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+            h_vb[i] = bf;
+            const uint32_t u2 = (uint32_t) bf << 16;
+            std::memcpy(&h_vf[i], &u2, 4);
+        }
+        uint16_t* d_kb = dalloc<uint16_t>(h_kb.size());
+        uint16_t* d_vb = dalloc<uint16_t>(h_vb.size());
+        float* d_kf = dalloc<float>(h_kf.size());
+        float* d_vf = dalloc<float>(h_vf.size());
+        ck(cudaMemcpy(d_kb, h_kb.data(), h_kb.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "memcpy kb");
+        ck(cudaMemcpy(d_vb, h_vb.data(), h_vb.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "memcpy vb");
+        ck(cudaMemcpy(d_kf, h_kf.data(), h_kf.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy kf");
+        ck(cudaMemcpy(d_vf, h_vf.data(), h_vf.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy vf");
+
+        uint8_t* d_k_ref = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_v_ref = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_k_new = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_v_new = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_ks_ref = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_vs_ref = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_ks_new = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_vs_new = dalloc<uint8_t>(pool_bytes);
+        // The host copies are device buffers, as in kv_nvfp4_parity: the kernels write them through a device pointer
+        // (the engine gives them mapped pinned memory), and a pageable vector is reachable from the GPU only under HMM.
+        uint8_t* d_kh_ref = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_vh_ref = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_kh_new = dalloc<uint8_t>(pool_bytes);
+        uint8_t* d_vh_new = dalloc<uint8_t>(pool_bytes);
+        std::vector<uint8_t> h_kh_ref(pool_bytes), h_vh_ref(pool_bytes);
+        std::vector<uint8_t> h_kh_new(pool_bytes), h_vh_new(pool_bytes);
+        k::KvHostPools host_ref{}, host_new{}, stage_ref{}, stage_new{};
+        host_ref.k_q4 = d_kh_ref; host_ref.v_q4 = d_vh_ref;
+        host_new.k_q4 = d_kh_new; host_new.v_q4 = d_vh_new;
+        stage_ref.k_q4 = d_ks_ref; stage_ref.v_q4 = d_vs_ref;
+        stage_new.k_q4 = d_ks_new; stage_new.v_q4 = d_vs_new;
+
+        k::fwht256_inplace_cuda(d_kf, T * H, nullptr);
+        k::fwht256_inplace_cuda(d_vf, T * H, nullptr);
+        k::kv_append_q4(d_k_ref, d_v_ref, d_table, pos0, T, d_kf, d_vf, s, nullptr, &host_ref, &stage_ref, true);
+        k::kv_append_fp4_bf16(d_k_new, d_v_new, d_table, pos0, T, d_kb, d_vb, s, nullptr, &host_new, &stage_new);
+        ck(cudaDeviceSynchronize(), "kv_append_fp4_bf16");
+
+        std::vector<uint8_t> vram_k_ref(pool_bytes), vram_v_ref(pool_bytes);
+        std::vector<uint8_t> vram_k_new(pool_bytes), vram_v_new(pool_bytes);
+        std::vector<uint8_t> stg_k_ref(pool_bytes), stg_v_ref(pool_bytes);
+        std::vector<uint8_t> stg_k_new(pool_bytes), stg_v_new(pool_bytes);
+        ck(cudaMemcpy(vram_k_ref.data(), d_k_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(vram_v_ref.data(), d_v_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(vram_k_new.data(), d_k_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(vram_v_new.data(), d_v_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(stg_k_ref.data(), d_ks_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(stg_v_ref.data(), d_vs_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(stg_k_new.data(), d_ks_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(stg_v_new.data(), d_vs_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_kh_ref.data(), d_kh_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_vh_ref.data(), d_vh_ref, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_kh_new.data(), d_kh_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+        ck(cudaMemcpy(h_vh_new.data(), d_vh_new, pool_bytes, cudaMemcpyDeviceToHost), "d2h");
+
+        const bool eq_vram = vram_k_ref == vram_k_new && vram_v_ref == vram_v_new;
+        const bool eq_host = h_kh_ref == h_kh_new && h_vh_ref == h_vh_new;
+        const bool eq_stg = stg_k_ref == stg_k_new && stg_v_ref == stg_v_new;
+        if (!eq_vram || !eq_host || !eq_stg) {
+            std::fprintf(stderr, "FAIL: kv_append_fp4_bf16 differs from fwht256 + kv_append_q4 (vram=%d host=%d stage=%d)\n",
+                         (int) eq_vram, (int) eq_host, (int) eq_stg);
+            ++g_fail;
+        } else {
+            std::printf("  -> kv_append_fp4_bf16 bitwise equal across VRAM, host, and staging (OK)\n");
+        }
+        for (void* p : {(void*) d_kb, (void*) d_vb, (void*) d_kf, (void*) d_vf, (void*) d_k_ref, (void*) d_v_ref,
+                        (void*) d_k_new, (void*) d_v_new, (void*) d_ks_ref, (void*) d_vs_ref, (void*) d_ks_new,
+                        (void*) d_vs_new, (void*) d_kh_ref, (void*) d_vh_ref, (void*) d_kh_new, (void*) d_vh_new})
+            cudaFree(p);
+    }
 
     cudaFree(d_src);
     cudaFree(d_dst);

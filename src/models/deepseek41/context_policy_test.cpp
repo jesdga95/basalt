@@ -23,7 +23,7 @@ Plan plan_context_f(int64_t requested, int64_t native, uint64_t free_bytes, cons
     return plan_context(requested, native, free_bytes, ratios, basalt::models::deepseek41::CacheFormat::Fp8);
 }
 
-// ops_kernels.cpp's layer role: the kv source whose compressed rows a layer reads.
+// ops_kernels_internal.hpp's layer role: the kv source whose compressed rows a layer reads.
 int kv_source(int il) {
     if (il < 2) return -1;
     if (il < 8) return 2;
@@ -41,6 +41,10 @@ bool cut_reads_own_caches(int cut, int n_layers) {
 }  // namespace
 
 int main() {
+    CHECK(pool_refusal(0, 4096, 1).find("CUDA1") != std::string::npos);
+    CHECK(!pool_refusal(4095, 4096, 0).empty());
+    CHECK(pool_refusal(4096, 4096, 0).empty());
+    CHECK(pool_refusal(0, 0, 0).empty());
     const std::vector<int> ratios = {2, 2, 2, 1};   // the kv-source layers 2, 8, 14 and 20
     constexpr int64_t kNative = 1048576;
     constexpr uint64_t GiB = 1ull << 30;

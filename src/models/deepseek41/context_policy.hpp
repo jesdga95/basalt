@@ -12,6 +12,14 @@
 
 namespace basalt::models::deepseek41::ctxp {
 
+// Returning borrowed expert slots frees physical pages but cannot enlarge the logical pool.
+inline std::string pool_refusal(uint64_t budget, uint64_t first, int device) {
+    if (budget >= first) return {};
+    return "deepseek41: CUDA" + std::to_string(device) + " KV pool cannot back the first position (" +
+           std::to_string(budget) + " bytes available, " + std::to_string(first) +
+           " needed). Check --vram-reserve-mib and --max-running or free VRAM";
+}
+
 /// --kv's values: fp8 (the default) the packed rows, fp16 plain rows (attn_index.hpp's CacheFormat). An empty or other
 /// name gives false.
 inline bool cache_format(const std::string& name, CacheFormat& f) {
@@ -29,7 +37,7 @@ constexpr int kDecodeTokens = 8;                // tokens one decode call scores
 constexpr int64_t kLegacyContext = 8192;        // the maximum of a pack that names no context length
 constexpr int64_t kMinContext = 1024;
 
-/// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels.cpp's kv_source).
+/// Single source of truth for the kv-source layers (shared by owns_cache, split_cuts, and ops_kernels_internal.hpp's kv_source).
 inline constexpr int kSplitCuts[] = {2, 8, 14, 20};
 
 /// The kv-source layers: the ones that own compressed caches (ratio != 0 and one of the source layer indices).

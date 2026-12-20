@@ -11,7 +11,6 @@ int layer_plan(Context& context) {
     auto& split_devs = *context.split_devs;
     auto& multi_gpu = *context.multi_gpu;
     auto& pipe_batch_want = *context.pipe_batch_want;
-    auto& kPairMibLater = *context.kPairMibLater;
     auto& err = *context.err;
     auto& g = *context.g;
     auto& K = *context.K;
@@ -24,7 +23,8 @@ int layer_plan(Context& context) {
     // no VRAM of its own and this reserve is zero.  Only without a profile to fill a cache from do the buffers take a reserve, and then this estimate stands in for buffers that cannot be
     // priced exactly yet because the sessions do not exist.  `plan_lend` uses the exact `Prefill::bytes_needed` as
     // soon as it can.
-    const bool pf_borrow = !o.expert_profile.empty();   // (a dense model has no profile and no cache to borrow from)
+    const bool tp_on = context.tp != nullptr && context.tp->active;
+    const bool pf_borrow = !o.expert_profile.empty() && !tp_on;   // (a dense model or TP=2 does not borrow cache slots)
     // From 1024-token chunks the prompt path also holds a ring of whole expert blobs, which a split without borrowing
     // books here (without it the cards would fill and the draft head no longer fit).
     const int64_t split_ring_mib =
@@ -36,16 +36,13 @@ int layer_plan(Context& context) {
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
     // Initial free-VRAM estimate per card used only to choose the layer-split cut before weights and sessions exist.
     // Once sessions and heads are allocated, cache_fill prices each stage's post-cache buffers from their exact shapes.
-    const int64_t kWindowMib = 96;       // initial cut estimate for verify windows
-    const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
-    const int64_t kHeadMib = 600;        // the head, on the last stage
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {
         const basalt::core::OnDevice on(dev);
         size_t fb = 0, tb = 0;
         if (const cudaError_t e = basalt::core::gpu_mem_info(&fb, &tb); e != cudaSuccess)
             basalt::log::warn("basalt generate", "layer split: CUDA%d free memory: %s", dev < 0 ? 0 : dev,
                          cudaGetErrorString(e));
-        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? kWindowMib + (pipe_batch_want ? kPairMibLater : 0) : 0) +
+        const int64_t reserve = ((int64_t) o.vram_reserve_mib + split_pf_mib + (later ? engine_local::kSplitWindowMib + (pipe_batch_want ? engine_local::kSplitPairLaterMib : 0) : 0) +
                                  extra_mib) << 20;
         return std::max<int64_t>((int64_t) fb - reserve, 0);
     };
@@ -65,7 +62,7 @@ int layer_plan(Context& context) {
         const int64_t kv_cells = elastic_kv_floor(context);
         in.max_context = kv_cells > 0 ? kv_cells : o.max_context;
         in.room = [&, ns](size_t i) -> uint64_t {
-            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? kDrafterMib : i + 1 == ns ? kHeadMib : 0);
+            return (uint64_t) stage_room(i == 0 ? -1 : o.gpus.cards[i].device, i > 0, i == 0 ? engine_local::kSplitDrafterMib : i + 1 == ns ? engine_local::kSplitHeadMib : 0);
         };
         in.split_at = &split_at;
         in.split_devs = &split_devs;

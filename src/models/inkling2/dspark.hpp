@@ -344,8 +344,6 @@ private:
     bool synced_ = true;
 };
 
-/// The flags an Inkling 2 start takes for speculative decoding: --spec N, --draft-log FILE. False when `a` is neither.
-bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o);
 /// With a drafter in the pack (o.model's) --spec defaults to the whole block (8), else 0; a --spec of 2 or more without one
 /// is dropped with a warning.
 void dspark_finish_flags(program::CommonOptions& o);

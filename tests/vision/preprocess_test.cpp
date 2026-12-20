@@ -3,6 +3,10 @@
 // Image.resize(BICUBIC) of the same source, straight to the canvas with no padding.
 #include "basalt/vision/preprocess.hpp"
 
+#include "basalt/platform/compiler.hpp"
+#include "preprocess_internal.hpp"
+
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -142,6 +146,134 @@ int main() {
             value(12, 1, 0) != ref(-1.0f, 0) || value(3, 6, 1) != ref(-1.0f, 1) || value(15, 7, 2) != ref(-1.0f, 2) ||
             !near) {
             std::fprintf(stderr, "FAIL patchify_padded 11x5 on 16x8: the canvas, a pixel or the padding\n");
+            ++failures;
+        }
+    }
+
+    // Direct scalar vs AVX2 bit-exactness (0 byte diffs) across upscale, downscale, odd dimensions,
+    // horizontal-only, vertical-only, L1/ring tile boundaries, extreme >512-tap shrink, and 0/255 checkerboards
+    // that trigger bicubic overshoot (>255) and undershoot (<0) clamping.
+    {
+        auto make_pattern = [](int w, int h, int mode) {
+            Image img{w, h, std::vector<uint8_t>((size_t) w * h * 3)};
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const size_t idx = ((size_t) y * w + x) * 3;
+                    if (mode == 0) {
+                        // Extreme 0/255 1px & 2px checkerboards + sharp stripes for maximum cubic ringing.
+                        const bool c1 = ((x ^ y) & 1) != 0;
+                        const bool c2 = (((x >> 1) ^ (y >> 1)) & 1) != 0;
+                        img.rgb[idx] = c1 ? 255 : 0;
+                        img.rgb[idx + 1] = c2 ? 0 : 255;
+                        img.rgb[idx + 2] = (((x / 3) + (y / 3)) & 1) ? 255 : 0;
+                    } else {
+                        // Rich non-separable pattern spanning all 0..255 values.
+                        const uint32_t h32 = (uint32_t) (x * 73856093u ^ y * 19349663u ^ 0x9e3779b9u);
+                        img.rgb[idx] = (uint8_t) ((x * 7 + y * 13 + (h32 & 63)) & 255);
+                        img.rgb[idx + 1] = (uint8_t) ((x * 11 + y * 5 + ((h32 >> 8) & 127)) & 255);
+                        img.rgb[idx + 2] = (uint8_t) ((x * 19 + y * 17 + ((h32 >> 16) & 255)) & 255);
+                    }
+                }
+            }
+            return img;
+        };
+
+        auto ref_resize_2pass_scalar = [](const Image& s, int ow, int oh) {
+            std::vector<uint8_t> out;
+            const bool hx = ow != s.w, hy = oh != s.h;
+            if (hx && hy) {
+                std::vector<uint8_t> mid((size_t) ow * s.h * 3);
+                detail::resample_x_scalar(s.rgb.data(), mid.data(), s.w, s.h, ow, detail::make_taps(s.w, ow));
+                out.resize((size_t) ow * oh * 3);
+                detail::resample_y_scalar(mid.data(), out.data(), ow, oh, detail::make_taps(s.h, oh));
+            } else if (hx) {
+                out.resize((size_t) ow * s.h * 3);
+                detail::resample_x_scalar(s.rgb.data(), out.data(), s.w, s.h, ow, detail::make_taps(s.w, ow));
+            } else if (hy) {
+                out.resize((size_t) s.w * oh * 3);
+                detail::resample_y_scalar(s.rgb.data(), out.data(), s.w, oh, detail::make_taps(s.h, oh));
+            } else {
+                out = s.rgb;
+            }
+            return out;
+        };
+
+        struct ResizeCase { int iw, ih, ow, oh; const char* tag; };
+        const ResizeCase rcases[] = {
+            {1, 1, 1, 1, "id_1x1"},
+            {1, 1, 5, 7, "up_1x1"},
+            {5, 5, 1, 1, "down_to_1x1"},
+            {2, 3, 7, 11, "up_tiny"},
+            {5, 7, 3, 4, "down_tiny"},
+            {17, 1, 9, 1, "horiz_1row"},
+            {1, 17, 1, 9, "vert_1col"},
+            {11, 17, 11, 7, "vert_row33"},
+            {19, 17, 19, 9, "vert_row57"},
+            {23, 17, 23, 9, "vert_row69"},
+            {31, 17, 31, 9, "vert_row93"},
+            {37, 17, 37, 9, "vert_row111"},
+            {37, 29, 113, 89, "up_odd_2d"},
+            {64, 64, 128, 128, "up_2x"},
+            {53, 41, 159, 41, "horiz_up_3x"},
+            {41, 53, 41, 159, "vert_up_3x"},
+            {600, 120, 300, 60, "down_2x_tiles"},
+            {700, 140, 137, 53, "down_heavy_odd"},
+            {601, 25, 283, 25, "horiz_down_tiles"},
+            {97, 211, 289, 83, "upx_downy"},
+            {613, 43, 197, 91, "downx_upy"},
+            {1200, 17, 2, 17, "horiz_heap_tile"},
+        };
+
+        bool saw_clamped_zero = false, saw_clamped_255 = false;
+        for (const ResizeCase& rc : rcases) {
+            for (int mode = 0; mode < 2; ++mode) {
+                const Image in = make_pattern(rc.iw, rc.ih, mode);
+                const std::vector<uint8_t> ref = ref_resize_2pass_scalar(in, rc.ow, rc.oh);
+                const Image got_api = resize_bicubic_to(in, rc.ow, rc.oh);
+                if (got_api.w != rc.ow || got_api.h != rc.oh || got_api.rgb != ref) {
+                    size_t diffs = 0;
+                    for (size_t i = 0; i < std::min(ref.size(), got_api.rgb.size()); ++i)
+                        if (ref[i] != got_api.rgb[i]) ++diffs;
+                    std::fprintf(stderr, "FAIL resize_bicubic_to %s (mode %d) %dx%d->%dx%d: %zu byte diffs\n",
+                                 rc.tag, mode, rc.iw, rc.ih, rc.ow, rc.oh, diffs);
+                    ++failures;
+                }
+                if (mode == 0) {
+                    for (uint8_t b : got_api.rgb) {
+                        if (b == 0) saw_clamped_zero = true;
+                        if (b == 255) saw_clamped_255 = true;
+                    }
+                }
+#if defined(BASALT_ARCH_X86)
+                if (basalt::platform::cpu_has_avx2()) {
+                    if (rc.ow != rc.iw) {
+                        const auto tx = detail::make_taps(rc.iw, rc.ow);
+                        std::vector<uint8_t> sx((size_t) rc.ow * rc.ih * 3), ax((size_t) rc.ow * rc.ih * 3);
+                        detail::resample_x_scalar(in.rgb.data(), sx.data(), rc.iw, rc.ih, rc.ow, tx);
+                        detail::resample_x_avx2(in.rgb.data(), ax.data(), rc.iw, rc.ih, rc.ow, tx);
+                        if (sx != ax) {
+                            std::fprintf(stderr, "FAIL resample_x scalar vs avx2 %s (mode %d) %dx%d->%d\n",
+                                         rc.tag, mode, rc.iw, rc.ih, rc.ow);
+                            ++failures;
+                        }
+                    }
+                    if (rc.oh != rc.ih) {
+                        const auto ty = detail::make_taps(rc.ih, rc.oh);
+                        std::vector<uint8_t> sy((size_t) rc.iw * rc.oh * 3), ay((size_t) rc.iw * rc.oh * 3);
+                        detail::resample_y_scalar(in.rgb.data(), sy.data(), rc.iw, rc.oh, ty);
+                        detail::resample_y_avx2(in.rgb.data(), ay.data(), rc.iw, rc.oh, ty);
+                        if (sy != ay) {
+                            std::fprintf(stderr, "FAIL resample_y scalar vs avx2 %s (mode %d) %dx%d->%d\n",
+                                         rc.tag, mode, rc.iw, rc.ih, rc.oh);
+                            ++failures;
+                        }
+                    }
+                }
+#endif
+            }
+        }
+        if (!saw_clamped_zero || !saw_clamped_255) {
+            std::fprintf(stderr, "FAIL checkerboard test did not exercise both 0 and 255 clamping\n");
             ++failures;
         }
     }

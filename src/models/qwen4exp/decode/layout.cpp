@@ -63,9 +63,9 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
         {"ffn_down.weight", g.n_ff, g.n_embd, false, false},
         // MoE, EVERY layer
         {"ffn_gate_inp.weight", g.n_embd, g.n_expert, false, false},
-        {"ffn_gate_shexp.weight", g.n_embd, g.n_ff, false, false},
-        {"ffn_up_shexp.weight", g.n_embd, g.n_ff, false, false},
-        {"ffn_down_shexp.weight", g.n_ff, g.n_embd, false, false},
+        {"ffn_gate_shexp.weight", g.n_embd, g.ffn_width(), false, false},
+        {"ffn_up_shexp.weight", g.n_embd, g.ffn_width(), false, false},
+        {"ffn_down_shexp.weight", g.ffn_width(), g.n_embd, false, false},
         // GDN only
         {"attn_qkv.weight", g.n_embd, g.ssm_conv_channels, false, true},
         {"attn_gate.weight", g.n_embd, g.ssm_value_dim, false, true},
@@ -147,14 +147,6 @@ bool check_one(const WeightTable& t, const ModelGeometry& g, int64_t layer, std:
 
 std::string LayerView::name(const char* suffix) const {
     return "blk." + std::to_string(layer_) + "." + suffix;
-}
-
-bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err) {
-    if (layer < 0 || layer >= g.n_layers) {
-        err = "layer " + std::to_string(layer) + " is outside 0.." + std::to_string(g.n_layers - 1);
-        return false;
-    }
-    return check_one(table, g, layer, err);
 }
 
 bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err) {

@@ -16,7 +16,6 @@ from typing import NamedTuple
 
 from serve.engine import lifeline
 from serve.engine.image_source import VIDEO, ImageSources, load_image
-from serve.engine.process import frame_pipes
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -45,6 +44,18 @@ def _unlink_quietly(path: Path) -> None:
         pass
 
 
+def _enc_path(path) -> str:
+    """Quote a path the sidecar's ENC or ENCV line would otherwise split: the sidecar reads \\ and \" escapes."""
+    text = os.fspath(path)
+    if not isinstance(text, str):
+        raise TypeError("encoder paths must be text")
+    if "\r" in text or "\n" in text or "\0" in text:
+        raise ValueError("encoder paths cannot contain CR, LF or NUL")
+    if not any(ch.isspace() or ch == '"' for ch in text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
 def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, share=None) -> dict:
     """The engine's choice for the gpu, gpu-mode and gpu-share settings (`basalt --gpu-plan`) for a model with its flags: the
     cards, main first, as "devices" (their CUDA_VISIBLE_DEVICES spelling) and "cards", the "mode" and the "shares", plus the
@@ -70,9 +81,10 @@ def model_plan(engine_bin: str, path: str, value, words: list[str], mode=None, s
 
 
 def flag_refused(engine_bin: str, path: str, group: list[str]) -> bool:
-    """Whether the model in the file `path` has no such flag; `group` is the flag and its values."""
+    """Whether the model refuses the flag. Trailing help exits after parsing the group, before GPU planning."""
+    # Keep dry-run mode even if an incomplete group consumes the help argument as its value.
     try:
-        run = subprocess.run([engine_bin, "--model", path, *group, "--gpu-plan"], capture_output=True, text=True,
+        run = subprocess.run([engine_bin, "--model", path, "--gpu-plan", *group, "--help"], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -284,6 +296,8 @@ class Vision:
             self.proc = None
 
     def _start(self):
+        from serve.engine.process import frame_pipes  # keep the server dependencies out of config parsing
+
         args, log, env = self.spawn
         t0 = time.time()
         proc = lifeline.popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log or subprocess.DEVNULL,
@@ -415,7 +429,7 @@ class Vision:
             import io
             from PIL import Image, UnidentifiedImageError
         except ImportError:
-            raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
+            raise ValueError("this image format needs Pillow (`uv sync` in the Basalt folder); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             Image.init()                                 # plugin sets differ between builds
@@ -544,7 +558,7 @@ class Vision:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENCV {video} {out} {words}\n".rstrip() + "\n")
+            self.proc.stdin.write(f"ENCV {_enc_path(video)} {_enc_path(out)} {words}".rstrip() + "\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -613,7 +627,7 @@ class Vision:
             self.stopped = True
             return ""
         try:
-            self.proc.stdin.write(f"ENC {img} {out}\n")
+            self.proc.stdin.write(f"ENC {_enc_path(img)} {_enc_path(out)}\n")
             self.proc.stdin.flush()
         except (OSError, ValueError):                   # pipe broken: the sidecar stopped
             self.stopped = True
@@ -691,18 +705,19 @@ class Vision:
             self.videos.pop(k, None)
 
     def _quit(self):
-        proc = self.proc
-        if proc is None:
-            return
-        try:
-            if proc.poll() is None:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
-                proc.stdin.close()
-                proc.wait(timeout=10)
-        except Exception:
-            pass
-        self._cleanup_proc(proc)
+        with self.lock:                                   # the encodes write under it: QUIT must not split one
+            proc = self.proc
+            if proc is None:
+                return
+            try:
+                if proc.poll() is None:
+                    proc.stdin.write("QUIT\n")
+                    proc.stdin.flush()
+                    proc.stdin.close()
+                    proc.wait(timeout=10)
+            except Exception:
+                pass
+            self._cleanup_proc(proc)
 
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""
@@ -765,22 +780,31 @@ class EngineVision(Vision):
 
     def _encode_pinned(self, images: list[bytes], pins: list[str]) -> list[tuple[bytes, int]]:
         """Every image not cached yet goes to the engine in one ENC, so it borrows its slots once."""
-        keys, datas = [], {}
+        keys, datas = [], {}                              # each key is pinned where it is known; datas[k] hashes to k
+        results = {}                                      # key -> (verified bytes, tokens): the read the model gets
         raw_keys = getattr(self, "raw_keys", {})
         rkeys = [hashlib.sha256(data).hexdigest()[:32] for data in images]
         need_norm = []
         with self.lock:
             for i, (data, rkey) in enumerate(zip(images, rkeys)):
                 nkey = raw_keys.get(rkey)
-                if nkey is not None and nkey in self.cache:
-                    keys.append(nkey)
-                    datas[nkey] = data
-                elif nkey is not None:
-                    keys.append(None)
-                    need_norm.append((i, data, rkey))
-                else:
+                if nkey is None:
                     keys.append(rkey)
                     datas[rkey] = data
+                    self._pin(rkey, pins)
+                    continue
+                # read() left these bytes as they came, so only the cached answer can stand for them: it is read
+                # here, as on the sidecar path. Without it the image is normalized again, never encoded as it came.
+                if nkey not in results:
+                    blob = self._read_verified(nkey)
+                    if blob is not None:
+                        results[nkey] = (blob, self.cache[nkey][1])
+                if nkey in results:
+                    keys.append(nkey)
+                    self._pin(nkey, pins)
+                else:
+                    keys.append(None)
+                    need_norm.append((i, data, rkey))
         normalized = [(i, rkey, self.normalize(data)) for i, data, rkey in need_norm]
         with self.lock:
             for i, rkey, data in normalized:
@@ -788,11 +812,11 @@ class EngineVision(Vision):
                 raw_keys[rkey] = key
                 keys[i] = key
                 datas[key] = data
-            for k in keys:
-                self._pin(k, pins)
-            results = {}                                  # key -> (verified bytes, tokens): the same read the model gets
+                self._pin(key, pins)
             todo = []
             for k in dict.fromkeys(keys):
+                if k in results:
+                    continue
                 blob = self._read_verified(k)
                 if blob is None:
                     todo.append(k)
@@ -899,6 +923,8 @@ def child_env(cfg: dict) -> dict:
     if gpu_list(cfg):                              # number cards as nvidia-smi does
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # CUDA's default order differs
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
+    if cfg.get("ram_table_share"):
+        env["BASALT_RAM_TABLE_SHARE"] = str(cfg["ram_table_share"])
     return env
 
 

@@ -1,11 +1,21 @@
 # `.basalt` file format changelog
 
-The version is the `u32` after the magic in the file's header. The engine reads one version; the
+The version is the `u32` after the magic in the file's header. The engine reads versions 2 and 3; the
 [model file](model-file.md) page describes the current one.
+
+## Version 3
+
+The current version, written for every pack, in one file or in parts. Its sections are version 2's.
+
+- **Parts:** a pack may come in files `NAME-01.basalt`, `NAME-02.basalt`, ...; the header's reserved bytes hold the file's
+  part number, the number of later parts and the pack id, a section entry names the part that holds it, and part 1's index
+  lists the later parts' sizes. Zero in those fields is a one-file pack. Version 2 packs are always one file; parts under
+  version 2 are refused. An engine that reads version 2 only refuses any version 3 pack as a newer format. See
+  [packs in parts](model-file.md#packs-in-parts).
 
 ## Version 2
 
-The current version. The engine refuses version 1 files and names
+Still read (a pack of one file). The engine refuses version 1 files and names
 [tools/migrations/basalt_v1_to_v2.py](../tools/migrations/README.md), which writes a version 2 file from a version 1 file without a
 download or any re-quantizing.
 
@@ -28,6 +38,10 @@ download or any re-quantizing.
   for even `n` in `24..64`, `1.50` to `4.00` bpw in `0.125`-bpw steps) over the same Hadamard-128 rotated 16 x 16 tile
   layout as EXL3, with a LUT-free bit-arithmetic codebook (`tools/convert/stq_pack.py`). An engine from before v8 / PAIR1
   refuses such a pack.
+- **Dense STQ `PAIR1` (`stq` section and `stq.layout`), no version change:** dense models (Muse Glimmer 1.5) store
+  per-projection `STQ_PAIR1` blobs in the `stq` section under type ids `192..212` (`rate_n = 24..64`, 1.50 to 4.00 bpw)
+  with `meta.stq` / `stq.layout` metadata ([Muse Glimmer 1.5 pack](model-file/museglimmer.md#stq-packs)). An engine from
+  before dense STQ support refuses such a pack.
 - **EXL3 n-gram row types, no version change:** `per_layer_token_embd.weight` of type `180 + K` (K = 1 to 8, `2 + 20K`
   bytes per 160-value row) with `per_layer_token_embd.head_bias` (F16, 160 x 16) beside it
   ([model file](model-file/qwen38-flash-next.md#flash-next-exl3-pack)). An engine from before them refuses the table by type.

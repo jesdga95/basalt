@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.util.logbuf import CAPACITY, MAX_LINE, ColorStream, LogBuffer, TeeStream, tail_file
+from serve.tests.support import Tty
 from serve.util.loglevel import LevelReader, engine_line
 
 
@@ -251,18 +252,13 @@ class Tail(unittest.TestCase):
             self.assertEqual([x["msg"] for x in b.since(0)[0]], ["basalt: system: Linux"])
 
 
-class Tty(io.StringIO):
-    def isatty(self):
-        return True
-
-
 LINES = ("[server] warning: model 76.9 GiB\nbasalt generate: error: boom\n[server] error: refused Host 'x'\n"
          "[server] listening\nbasalt serve: warning: low\nbasalt serve: no error here\n")
 
 
 class Color(unittest.TestCase):
     def wrapped(self, stream, env=None):
-        with mock.patch.dict(os.environ, env or {}, clear=False):
+        with mock.patch.dict(os.environ, {"TERM": "xterm", "COLORTERM": "", **(env or {})}, clear=False):
             if env is None:
                 os.environ.pop("NO_COLOR", None)
             return ColorStream.wrap(stream)
@@ -280,10 +276,20 @@ class Color(unittest.TestCase):
         for ch in LINES:                                 # print() style: pieces, newline apart
             w.write(ch)
         w.flush()
-        y, r, z = "\x1b[33m", "\x1b[31m", "\x1b[0m"
+        y, r, g, z = "\x1b[1;93m", "\x1b[1;91m", "\x1b[90m", "\x1b[0m"
         self.assertEqual(out.getvalue(), f"{y}[server] warning: model 76.9 GiB{z}\n{r}basalt generate: error: boom{z}\n"
-                         f"{r}[server] error: refused Host 'x'{z}\n[server] listening\n{y}basalt serve: warning: low{z}\n"
-                         f"basalt serve: no error here\n")
+                         f"{r}[server] error: refused Host 'x'{z}\n{g}[server]{z} listening\n"
+                         f"{y}basalt serve: warning: low{z}\nbasalt serve: no error here\n")
+
+    def test_the_repeated_prefix_is_dimmed_and_a_painted_line_is_left_alone(self):
+        out = Tty()
+        w = self.wrapped(out)
+        w.write("[server] engine log: /tmp/e.log\n")
+        w.write("\x1b[31mbasalt serve: error: stall\x1b[0m\n")
+        w.write("\x1b[32m[server] s1 done  tg=20\x1b[0m\n")     # the writer's color: green, not dimmed
+        self.assertEqual(out.getvalue(), "\x1b[90m[server]\x1b[0m \x1b[1mengine log:\x1b[0m /tmp/e.log\n"
+                         "\x1b[31mbasalt serve: error: stall\x1b[0m\n"
+                         "\x1b[32m[server] s1 done  tg=20\x1b[0m\n")
 
     def test_no_color_disables(self):
         out = Tty()

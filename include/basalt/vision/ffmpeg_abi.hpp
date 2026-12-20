@@ -48,6 +48,7 @@ constexpr int kRangeJpeg = 2;               // AVCOL_RANGE_JPEG (full)
 constexpr int kNumDataPointers = 8;         // AV_NUM_DATA_POINTERS
 constexpr int kErrorEagain = -11;           // AVERROR(EAGAIN) on Linux and Windows alike
 constexpr int kErrorEof = -541478725;       // AVERROR_EOF: FFERRTAG('E','O','F',' ')
+constexpr int kErrorInval = -22;            // AVERROR(EINVAL) on Linux and Windows alike
 constexpr int64_t kNoPts = INT64_MIN;       // AV_NOPTS_VALUE
 constexpr int kTimeBase = 1000000;          // AV_TIME_BASE
 
@@ -129,6 +130,7 @@ constexpr size_t kFrameLinesize = 64;        // AVFrame.linesize[8]
 constexpr size_t kFrameWidth = 104;          // AVFrame.width
 constexpr size_t kFrameHeight = 108;         // AVFrame.height
 constexpr size_t kFrameFormat = 116;         // AVFrame.format
+constexpr size_t kPacketPts = 8;              // AVPacket.pts, after its buffer reference
 constexpr size_t kPacketStreamIndex = 36;    // AVPacket.stream_index
 constexpr size_t kBufferData = 8;            // AVBufferRef.data
 

@@ -57,12 +57,13 @@ struct ModelGeometry {
     // MoE, on every layer
     int64_t n_expert = 512;   ///< 0: a dense model
     int64_t n_ff = 640;
+    int64_t shared_ff = 0;    ///< >0: shared expert width when sharded independently of routed n_ff (TP=2)
     int64_t n_expert_used = 10;   ///< experts the router picks per token (`expert_used_count`; a dense model keeps the default, unused)
     /// A dense model has no routed experts (`qwen4exp.expert_count` absent or 0): each layer's feed-forward is a gated MLP, `ffn_gate`,
     /// `ffn_up` and `ffn_down`, of width `n_ff` (`qwen4exp.feed_forward_length`).  A MoE model's `n_ff` is its experts' (and the shared
     /// expert's) width.  Nothing of the expert machinery (tiers, cache, pool, peers, profile, the experts section) exists for a dense one.
     bool dense() const { return n_expert == 0; }
-    int64_t ffn_width() const { return n_ff; }   ///< the width of the gated MLP a layer runs besides its routed experts
+    int64_t ffn_width() const { return shared_ff > 0 ? shared_ff : n_ff; }   ///< the width of the gated MLP a layer runs besides its routed experts
     bool norm_topk = true;         ///< the router's ten weights are renormalised to sum to one (`expert_weights_norm`)
 
     bool gdn_gate_silu = false;    ///< the GDN output gate is silu(z); false: sigmoid(z) (`ssm.output_gate_activation`)
@@ -102,15 +103,7 @@ private:
     int64_t layer_;
 };
 
-/// Every shape the kernels depend on, asserted for ONE layer.  Returns false and fills `err` with the first
-/// mismatch, naming the tensor, what it has and what is required.
-///
-/// This is deliberately a separate function from `LayerView`: a caller that only wants the pointers should
-/// not pay for the checks, and a caller that wants the checks should get ALL of them rather than the ones
-/// its own call site happens to touch.
-bool check_layer(const WeightTable& table, const ModelGeometry& g, int64_t layer, std::string& err);
-
-/// `check_layer` over every layer, plus the cross-layer properties: exactly 12 QSA layers at the right
+/// The shape checks over every layer, plus the cross-layer properties: exactly 12 QSA layers at the right
 /// indices, every GDN layer having the GDN set and no QSA tensor, and vice versa.  Returns the first failure.
 bool check_all(const WeightTable& table, const ModelGeometry& g, std::string& err);
 

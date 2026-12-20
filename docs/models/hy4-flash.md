@@ -76,7 +76,8 @@ The `hy4flash` architecture (code in `src/models/hy4flash`): 42 layers over four
 - **Context:** `--max-context` from 1,024 up to 1,048,576, default 8,192. The 12 sparse layers keep a row of every position;
   the window layers' rings do not grow.
 - **Cache precision:** `--kv fp16` (default) keeps the rows in fp16; `--kv fp8` stores vLLM's 656-byte FP8 row
-  ([precision](../precision/hy4-flash.md#attention-caches)). With the pooled indexer keys, a position takes:
+  ([precision](../precision/hy4-flash.md#attention-caches)); `--kv f32` keeps the sparse layers' rows in fp32, twice `fp16`'s.
+  With the pooled indexer keys, a position takes:
 
   | | Per position | 128K | 256K | 1M |
   | --- | ---: | ---: | ---: | ---: |
@@ -97,7 +98,7 @@ refused with the modes it runs.
 
 - **Peer:** the shared expert tier as DeepSeek's: each peer holds the experts of one block of layers, sized to its free memory (or by
   `gpu-share`), computes them in every decode window and takes its share of each prompt chunk. A peer that would hold nothing is
-  refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
+  refused. An sm_89 peer is taken in a `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for
   asymmetric pairs (such as a 32 GB main card paired with a 16 GB peer) or three to four cards.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..41`
   with the output head, sampling, and the DFly2 drafter; each card runs its own expert tier over one shared CPU expert pool and

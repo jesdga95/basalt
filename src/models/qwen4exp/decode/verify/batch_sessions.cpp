@@ -45,8 +45,8 @@ struct SlotsArena {
 
 }  // namespace
 
-uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, const SessionState& ss, int slots, int max_t) {
-    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, ss, max_t)).bytes : 0;
+uint64_t Verifier::slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t) {
+    return slots > 0 ? SlotsArena(g, slots, plan_rows(g, k, max_t)).bytes : 0;
 }
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
@@ -87,7 +87,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         return false;
     }
     std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + kVerifyMaxT, QsaSeg{});
-    // the QSA chain's segment kernels need INT8, K8V5 or Q4_0/NVFP4 K/V (resident or streamed; the 4-bit formats are rotated, modes 5/6)
+    // the QSA chain's segment kernels need INT8, K8V5 or NVFP4 K/V (resident or streamed; NVFP4 is rotated, mode 6)
     // in every slot; a batch's slots must all share one of these formats
     if (!(qsa_dec_fused_supported(s))) {
         err = "verify: batch windows need the native QSA kernels";
@@ -103,7 +103,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             const QsaState& st = x->qsa_states[qi];
             const bool packed4 = st.kv_q4 && st.kv_rot && st.kv_mode <= 1 && !st.kv_hybrid && !st.kv_k8v5;
             if ((st.kv_mode > 1 || (st.kv_rot && !st.kv_k8v5) || st.kv_hybrid || st.kv_q4) && !packed4) {
-                err = "verify: batch windows need INT8, K8V5, Q4_0, NVFP4 or resident FP16 K/V";
+                err = "verify: batch windows need INT8, K8V5, NVFP4 or resident FP16 K/V";
                 return false;
             }
             const int mode = qsa_kv_mode_code(st);
@@ -176,6 +176,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
+    const OnDevice on_device(device_);
     if (s == nullptr || ss_ == nullptr) { err = "verify: bind_session without a session"; return false; }
     if (s == ss_) return true;
     if (!wait_commit(err)) return false;   // the last commit still works on the old session's state
@@ -221,6 +222,7 @@ int Verifier::solo_set_count() const {
 }
 
 bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
+    const OnDevice on_device(device_);
     SessionState* home = ss_;
     if (!bind_session(s, err, fresh)) return false;
     bool ok = refresh_ar(err) && capture_commit(err);
@@ -231,9 +233,13 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
 }
 
 bool Verifier::warm_graphs(std::string& err) {
-    if (!refresh_ar(err)) return false;
-    for (int T = 1; T <= solo_max_t(); ++T)
-        if (!capture(T, err)) return false;
+    {
+        const OnDevice on_device(device_);
+        if (!refresh_ar(err)) return false;
+        for (int T = 1; T <= solo_max_t(); ++T)
+            if (!capture(T, err)) return false;
+    }
+    if (tp_peer_ != nullptr && !tp_peer_->warm_graphs(err)) return false;
     // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made
     // from the expert cache then, so a start holds none of them
     return true;

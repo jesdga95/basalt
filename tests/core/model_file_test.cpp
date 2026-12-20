@@ -4,6 +4,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -79,6 +80,52 @@ std::string hc8_section(const Hc8Copy& c) {
     std::memcpy(out.data() + sizeof h, &e, sizeof e);
     out.append(c.data.begin(), c.data.end());
     return out;
+}
+struct PartSec { std::string name; std::string data; uint8_t part; };
+
+/// Writes the files of a pack of `n_parts` parts, NAME-01.basalt ... (`first` names the first): each section goes to its
+/// `part`; part 1 holds the whole table and the part table, a later part its own sections.  `id` is the pack id every
+/// header carries.
+void write_parts(const fs::path& first, const std::vector<PartSec>& secs, unsigned n_parts, uint8_t id) {
+    const std::string stem = first.string().substr(0, first.string().size() - 10);
+    std::vector<std::vector<char>> files(n_parts, std::vector<char>((size_t) kHeaderBytes, 0));
+    std::vector<SectionEntry> entries;
+    for (const PartSec& ps : secs) {
+        std::vector<char>& f = files[ps.part];
+        const uint64_t off = (f.size() + kSectionAlign - 1) / kSectionAlign * kSectionAlign;
+        f.resize((size_t) off, 0);
+        f.insert(f.end(), ps.data.begin(), ps.data.end());
+        SectionEntry e{};
+        std::memcpy(e.name, ps.name.data(), ps.name.size());
+        e.offset = off;
+        e.bytes = ps.data.size();
+        e.part = ps.part;
+        entries.push_back(e);
+    }
+    for (unsigned k = 0; k < n_parts; ++k) {
+        FileHeader h{};
+        std::memcpy(h.magic, kModelMagic, 8);
+        h.version = kModelVersion;
+        h.part = (uint8_t) k;
+        h.extra_parts = (uint8_t) (n_parts - 1);
+        std::memset(h.pack_id, id, sizeof h.pack_id);
+        h.file_bytes = files[k].size();
+        std::vector<SectionEntry> own;
+        for (const SectionEntry& e : entries)
+            if (k == 0 || e.part == k) own.push_back(e);
+        h.n_sections = (uint32_t) own.size();
+        std::memcpy(files[k].data(), &h, sizeof h);
+        for (size_t i = 0; i < own.size(); ++i) std::memcpy(files[k].data() + sizeof h + i * sizeof(SectionEntry), &own[i], sizeof(SectionEntry));
+        if (k == 0)
+            for (unsigned j = 1; j < n_parts; ++j) {
+                PartEntry pe{};
+                pe.bytes = files[j].size();
+                std::memset(pe.pack_id, id, sizeof pe.pack_id);
+                std::memcpy(files[0].data() + sizeof h + own.size() * sizeof(SectionEntry) + (j - 1) * sizeof pe, &pe, sizeof pe);
+            }
+        const std::string path = k == 0 ? first.string() : stem + (k < 9 ? "-0" : "-") + std::to_string(k + 1) + ".basalt";
+        std::ofstream(path, std::ios::binary).write(files[k].data(), (std::streamsize) files[k].size());
+    }
 }
 }  // namespace
 
@@ -270,6 +317,110 @@ int main() {
         }
         check(hc_fp8_find("w", 4, 8) == nullptr, "failed hc_fp8_read clears previous table entries");
     }
+
+    std::printf("9. a pack in parts\n");
+    {
+        const fs::path pd = d.path / "parts";
+        fs::create_directories(pd);
+        const std::string exp(3 * 4096 + 7, 'q');
+        const std::vector<PartSec> secs = {{"meta", meta, 0}, {"gguf", gg, 0}, {"experts", exp, 1}};
+        const std::string first = (pd / "T-01.basalt").string(), second = (pd / "T-02.basalt").string();
+        write_parts(first, secs, 2, 7);
+        ModelFile pm;
+        std::string e2;
+        const bool opened = pm.open(first, e2, true);
+        check(opened, "two parts open: " + e2);
+        check(pm.part_paths().size() == 2 && pm.part_paths()[1] == second, "the second part is NAME-02.basalt beside the first");
+        check(pm.range("experts").path == second && pm.range("gguf").path == first, "each section's range names its own file");
+        check(pm.sections().size() == 3 && pm.range("experts").bytes == exp.size(), "the table lists every section once");
+        uint64_t sz0 = 0, sz1 = 0;
+        (void) basalt::platform::file_size(first, sz0);
+        (void) basalt::platform::file_size(second, sz1);
+        check(pm.pack_bytes() == sz0 + sz1 && pm.file_bytes() == sz0, "the pack's size is every part's together");
+        std::vector<uint8_t> got;
+        check(pm.read("experts", got, e2) && got.size() == exp.size() && got[0] == 'q', "a section is read from its own part");
+        const bool viewed = pm.load_meta(e2) && pm.register_gguf_view(e2);
+        check(viewed, "the GGUF view of a pack in parts: " + e2);
+        ModelSources src;
+        model_sources(pm, src);
+        check(src.model_path == first && src.experts.path == second, "the sources name each section's file");
+        // opens `path` as a loader does and gives the error
+        auto refusal = [](const std::string& path, bool allow) {
+            ModelFile f;
+            std::string e;
+            return f.open(path, e, allow) ? std::string() : e;
+        };
+        check(refusal(first, false) == "T-01.basalt: this model reads one file, not parts", "a loader that reads one file refuses parts");
+        check(refusal(second, true) == "T-02.basalt: not part 1", "a later part is not part 1");
+        check(refusal(second, false) == "T-02.basalt: not part 1", "a later part is not part 1, whatever the loader");
+        const fs::path moved = pd / "moved.basalt";
+        fs::rename(second, moved);
+        check(refusal(first, true) == "T-02.basalt: missing", "a missing part is named");
+        fs::rename(moved, second);
+        write_parts(first, secs, 2, 8);
+        fs::rename(second, pd / "other-02.basalt");
+        write_parts(first, secs, 2, 7);
+        fs::rename(pd / "other-02.basalt", second);
+        check(refusal(first, true) == "T-02.basalt: not this pack", "a part of another pack is refused");
+        write_parts(first, secs, 2, 7);
+        fs::resize_file(second, sz1 - 1);
+        check(refusal(first, true) == "T-02.basalt: truncated", "a short part is refused");
+        // the gguf section in a later part: the GGUF view of the first part's path reads that part's bytes
+        {
+            const std::vector<PartSec> far = {{"meta", meta, 0}, {"experts", exp, 0}, {"gguf", gg, 1}};
+            write_parts(first, far, 2, 9);
+            ModelFile fm;
+            const bool far_ok = fm.open(first, e2, true) && fm.load_meta(e2) && fm.register_gguf_view(e2);
+            check(far_ok, "the GGUF view with the gguf section in part 2: " + e2);
+            if (far_ok) {
+                ModelSources fs_;
+                model_sources(fm, fs_);
+                check(fs_.model_path == first, "the GGUF view is of --model's path");
+                const basalt::GgufFile g(first);
+                const basalt::TensorInfo* t = g.find("b.weight");
+                check(t != nullptr && g.is_virtual() && g.tensor_data(*t)[0] == (uint8_t) 200 && g.tensor_data(*t)[39] == (uint8_t) 239,
+                      "its tensors are read from the part that holds the gguf section");
+            }
+        }
+        // versions: every pack written now is version 3 (one file or parts); a version 2 pack of one file still reads
+        {
+            write_parts(first, secs, 2, 7);
+            auto version_of = [](const std::string& path) {
+                FileHeader h;
+                std::ifstream(path, std::ios::binary).read((char*) &h, sizeof h);
+                return h.version;
+            };
+            check(version_of(first) == 3 && version_of(second) == 3, "a pack in parts carries version 3 in every file");
+            check(version_of(write_model(pd / "v3.basalt", {{"meta", meta}})) == 3, "a one-file pack written now is version 3");
+            ModelFile v2m;
+            std::string v2e;
+            const std::string v2 = write_model(pd / "v2.basalt", {{"meta", meta}}, false, kModelVersionV2);
+            check(version_of(v2) == 2 && v2m.open(v2, v2e), "a version 2 one-file pack still reads: " + v2e);
+            // parts under version 2 are refused
+            std::vector<char> raw(kHeaderBytes);
+            std::ifstream(first, std::ios::binary).read(raw.data(), (std::streamsize) raw.size());
+            FileHeader h;
+            std::memcpy(&h, raw.data(), sizeof h);
+            h.version = 2;
+            std::memcpy(raw.data(), &h, sizeof h);
+            std::string full;
+            {
+                std::ifstream in(first, std::ios::binary);
+                full.assign(std::istreambuf_iterator<char>(in), {});
+            }
+            std::memcpy(full.data(), raw.data(), raw.size());
+            const std::string bad = (pd / "bad-01.basalt").string();
+            std::ofstream(bad, std::ios::binary).write(full.data(), (std::streamsize) full.size());
+            check(!refusal(bad, true).empty(), "parts under version 2 are refused");
+        }
+        // a one-file pack (all zero in the part fields) is a one-part pack
+        const std::string solo = write_model(pd / "solo.basalt", {{"meta", meta}, {"gguf", gg}});
+        ModelFile sm;
+        const bool solo_ok = sm.open(solo, e2);
+        check(solo_ok && sm.part_paths().size() == 1 && sm.range("gguf").path == solo && sm.pack_bytes() == sm.file_bytes(),
+              "a one-file pack is a one-part pack: " + e2);
+    }
+
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");
     return g_fail ? 1 : 0;
 }

@@ -96,11 +96,4 @@ private:
     int64_t first_image_ = -1;
 };
 
-/// The tokens of the pack's vocabulary the layout uses (the pack's meta.hf_config).
-struct VisionTokens {
-    int32_t image_start = -1, image_pad = -1, image_end = -1, image_newline = -1;
-};
-/// Reads them from the pack's `meta`; false with `err` when it names none (a pack made without the HF config).
-bool read_vision_tokens(const core::Json& meta, VisionTokens& t, std::string& err);
-
 }  // namespace basalt::models::hy4flash

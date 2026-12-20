@@ -1,0 +1,39 @@
+{
+  "submitter": "sky",
+  "date": "2026-12-19",
+  "commit": "8a4f7df6c1",
+  "engine_version": "0.9.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 50.9,
+      "sm_mhz": 2940,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 189,
+  "cpu": "AMD Ryzen 9 9950X3D, 16 cores",
+  "ram_gbps": 41.8,
+  "os": "Windows",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 14068.2,
+  "prefill_64k_tps": 15070.1,
+  "decode_tps": 322.2,
+  "decode_conv_tps": 196.0,
+  "decode_struct_tps": 410.7,
+  "decode_prose_tps": 196.0,
+  "accept_conv_pct": 51.6,
+  "accept_struct_pct": 89.5,
+  "accept_prose_pct": 47.6,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 2.9,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "OpenUncensored MXFP4 pack (dense abliteration; tokenizer and experts layout bit-identical to the official pack); Windows 11; CUDA 13.4 build; int8 KV"
+}

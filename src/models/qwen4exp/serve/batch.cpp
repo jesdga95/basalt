@@ -78,6 +78,7 @@ bool Engine::round_begin(int running, std::string& e) {
         std::string ge;
         if (!pipe_give_back(ge) && !ge.empty()) basalt::log::warn("basalt serve", "pipe batch: chain B keeps its VRAM (%s)", ge.c_str());
     }
+    trims_due_apply();
     room_take();
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(-1);
@@ -204,6 +205,14 @@ bool Engine::slot_windows(Session* const* ss, const basalt::model::DecodeRequest
 
 bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequest* reqs, int n, int c, WinArgs& w, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
+    struct SlotDrawn { bool valid; int64_t pos; int32_t anchor; int n; int bank; } drawn[MR];
+    for (int i = 0; i < n; ++i) {
+        Session& s = *ss[i];
+        if (i < MR) drawn[i] = {s.drawn_valid_, s.drawn_pos_, s.drawn_anchor_, s.drawn_n_, s.drawn_bank_};
+        s.clear_drawn();
+    }
+    if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+    tp_recover(false);
     solo_leave(e);
     // both chains settle: the other chain's open commit must land before this window reads the slot state
     if (!commit_settle(e)) return false;
@@ -214,7 +223,6 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
     int64_t* const pos = w.pos;
     int32_t* const tok = w.tok;
     int R = 0, pen_h = 0;
-    if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
     for (int i = 0; i < n; ++i)
         if (!df_rings(ss[i]->b_, e)) return false;
     for (int i = 0; i < n; ++i) {
@@ -224,29 +232,25 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         s.chain_ = c & 1;
         slots[i] = s.b_;
         {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
-            basalt::kernels::SamplerParams sp;
-            sp.greedy = true;
-            if (r.sampling != nullptr) sp = *r.sampling;
+            basalt::kernels::SamplerParams sp = s.sampling(r);
             s.last_sp_ = sp;
             sp.n_drawn = 0;
             sp.drafts = nullptr;
             sp.q_ids = nullptr;
             sp.q_p = nullptr;
             sp.q_n = 0;
-            const int drawn_idx = s.drawn_idx_;
-            s.drawn_idx_ = -1;   // single-use: never pair an older proposal with a later window
             const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
             if (df_on && draw_scale > 0.0f && sp.draw_drafts && !sp.greedy && sp.temperature > 0.0f && r.drawn_drafts &&
-                r.n_tokens > 1 && drawn_idx >= 0 && s.drawn_pos_ == r.pos && s.drawn_anchor_ == r.tokens[0] &&
-                r.n_tokens - 1 <= s.n_dr_) {
+                r.n_tokens > 1 && drawn[i].valid && (!pipe_batch_on || drawn[i].bank == (c & 1)) &&
+                drawn[i].pos == r.pos && drawn[i].anchor == r.tokens[0] &&
+                r.n_tokens - 1 <= drawn[i].n && r.n_tokens - 1 <= s.n_dr_) {
                 bool match = true;
                 for (int j = 0; j < r.n_tokens - 1; ++j)
                     if (r.tokens[j + 1] != s.dr_[j]) { match = false; break; }
                 if (match) {
                     sp.n_drawn = r.n_tokens - 1;
-                    sp.drafts = dflash2.batch_ids_dev(drawn_idx);
-                    sp.q_ids = dflash2.batch_q_ids_dev(drawn_idx);
-                    sp.q_p = dflash2.batch_q_p_dev(drawn_idx);
+                    sp.q_ids = dflash2.slot_q_ids_dev(s.b_, drawn[i].bank);
+                    sp.q_p = dflash2.slot_q_p_dev(s.b_, drawn[i].bank);
                     sp.q_n = dflash2.config().top_k;
                 }
             }
@@ -358,6 +362,7 @@ bool Engine::commit_settle(int c, std::string& e) {
     ch.commit_open = false;
     const Clock::time_point c0 = Clock::now();
     const bool ok = ch.v0->commit_slots_end(e);
+    if (!ok && df_on) df_settle_failed_gen_ = dflash2.launch_gen();
     bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     return ok;
 }

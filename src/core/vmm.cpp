@@ -26,31 +26,16 @@ struct Fns {
     bool ok = false;
 };
 
-template <class F> bool entry(const char* name, F& f) {
-    void* p = nullptr;
-    cudaDriverEntryPointQueryResult q{};
-#if CUDART_VERSION >= 12050
-    const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else
-    const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
-#endif
-    if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    f = reinterpret_cast<F>(p);
-    return true;
-}
-
 const Fns& fns() {
     static const Fns v = [] {
         Fns x;
-        x.ok = entry("cuDeviceGet", x.device_get) && entry("cuDeviceGetAttribute", x.attribute) &&
-               entry("cuMemGetAllocationGranularity", x.granularity) && entry("cuMemAddressReserve", x.reserve) &&
-               entry("cuMemAddressFree", x.address_free) && entry("cuMemCreate", x.create) &&
-               entry("cuMemRelease", x.release) && entry("cuMemMap", x.map) && entry("cuMemUnmap", x.unmap) &&
-               entry("cuMemSetAccess", x.set_access);
-        (void) entry("cuGetErrorName", x.error_name);
+        x.ok = driver_entry("cuDeviceGet", x.device_get) && driver_entry("cuDeviceGetAttribute", x.attribute) &&
+               driver_entry("cuMemGetAllocationGranularity", x.granularity) &&
+               driver_entry("cuMemAddressReserve", x.reserve) && driver_entry("cuMemAddressFree", x.address_free) &&
+               driver_entry("cuMemCreate", x.create) && driver_entry("cuMemRelease", x.release) &&
+               driver_entry("cuMemMap", x.map) && driver_entry("cuMemUnmap", x.unmap) &&
+               driver_entry("cuMemSetAccess", x.set_access);
+        (void) driver_entry("cuGetErrorName", x.error_name);
         return x;
     }();
     return v;
@@ -133,9 +118,10 @@ namespace {
 // memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
 // stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
 // card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
-std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
+std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    if (!all_devices) return a;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return a; }
     for (int d = 0; d < count; ++d)
@@ -145,7 +131,7 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
 }
 }  // namespace
 
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     mapped = 0;
     const Fns& v = fns();
     CUmemAllocationProp prop{};
@@ -161,7 +147,7 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
     };
     CUresult error = v.reserve(&p, n, 0, 0, 0);
     if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
-    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev);
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices);
     uint64_t off = 0;
     for (; off < n;) {
         const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
@@ -197,10 +183,10 @@ void free_host(uint8_t* ptr, uint64_t mapped) {
     fns().address_free(p, mapped);
 }
 
-uint8_t* reserve(uint64_t bytes) {
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
     const Fns& v = fns();
     CUdeviceptr va = 0;
-    if (!v.ok || v.reserve(&va, (size_t) bytes, 0, 0, 0) != CUDA_SUCCESS) return nullptr;
+    if (!v.ok || v.reserve(&va, (size_t) bytes, (size_t) align, 0, 0) != CUDA_SUCCESS) return nullptr;
     return reinterpret_cast<uint8_t*>(va);
 }
 
@@ -266,12 +252,15 @@ bool unmap(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     return true;
 }
 
-unsigned long long create(uint64_t bytes) {
+unsigned long long create(uint64_t bytes, bool* out_of_memory) {
+    if (out_of_memory) *out_of_memory = false;
     const Fns& v = fns();
     if (!v.ok) return 0;
     const CUmemAllocationProp prop = device_prop(current_device());
     CUmemGenericAllocationHandle h = 0;
-    return v.create(&h, (size_t) bytes, &prop, 0) == CUDA_SUCCESS ? (unsigned long long) h : 0;
+    const CUresult r = v.create(&h, (size_t) bytes, &prop, 0);
+    if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
+    return r == CUDA_SUCCESS ? (unsigned long long) h : 0;
 }
 
 bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
