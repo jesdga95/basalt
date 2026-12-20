@@ -215,7 +215,7 @@ __global__ void __launch_bounds__(512, 2)
 }
 
 // Read-only loads can move before a grid dependency wait. Use coherent reads
-// of the activations when an independent weight prefetch precedes the wait.
+// of activations in fixed-width specializations where the compiler can hoist them.
 template <bool COHERENT, class T>
 __device__ __forceinline__ T mx_input(const T* p) {
     if constexpr (COHERENT) return *p;
@@ -463,7 +463,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
     if constexpr (Width) n_in = Width;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
     constexpr bool verify = TY == 46 && CT == 1 && RPB == 16;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, verify, PAIRS, Width == 1536>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, verify, PAIRS, Width != 0>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
                                              (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT, (int) threadIdx.x,
                                              s_part);
 }
