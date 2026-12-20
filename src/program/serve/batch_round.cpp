@@ -48,6 +48,8 @@ struct SplitPipeJob {
 
 void rebind_win_ptrs(SlotWin& w) {
     w.d.tokens = w.win.data();
+    if (w.d.tree_accepted) w.d.tree_accepted = &w.tree_acc;
+    if (w.d.proposal_rows) w.d.proposal_rows = &w.T;
     if (w.reading) {
         w.d.row_tokens = nullptr;
         w.d.next_token = &w.out[(size_t) w.T - 1];
