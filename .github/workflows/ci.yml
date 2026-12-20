@@ -122,6 +122,14 @@ jobs:
         run: python tools/flags/gen.py --check
       - name: Python tests
         run: python -m pytest -n auto --dist worksteal -q
+      # each xdist worker writes its threads' stacks to a file when it has run for 10 minutes (conftest.py)
+      - name: Stuck worker stacks
+        if: failure() || cancelled()
+        run: |
+          for f in "${TMPDIR:-/tmp}"/basalt-pytest-stacks/*.stacks; do
+            [ -s "$f" ] && { echo "== $f"; cat "$f"; }
+          done
+          true
       - name: Web UI tests
         run: |
           node serve/tests/test_web_logs.cjs
