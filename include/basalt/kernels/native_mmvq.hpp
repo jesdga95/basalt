@@ -170,6 +170,10 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 /// times d_x d_w into fp32, in one fixed order (src/kernels/cuda/native_mmvq_mx.cu). n_out a multiple of 16, any ncols;
 /// every column bitwise equal to a single-column call.
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+
+/// An unpaired 3072-input MXFP8 up projection followed by clamped squared ReLU and Q8_1.
+/// Input and output codes must be disjoint. Returns false without launching on unsupported shapes.
+bool native_mxfp8_relu_q8_1(const uint8_t* w, const void* xq, void* yq, int rows, int cols, float cap, void* stream);
 /// Temporarily use idle device scratch to rearrange a private 3072 x (4096 or 12288)
 /// resident matrix. Leaves the original untouched when packed is false on success.
 bool native_mxfp8_pairs(uint8_t* weights, int n_in, void* scratch, size_t bytes, bool& packed);

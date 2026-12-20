@@ -201,6 +201,10 @@ void PromptPath::free_all() {
     retained_.reset();
     if (staging_) cudaFree(staging_);
     staging_ = nullptr;
+    if (draft_stage_) cudaFree(draft_stage_);
+    draft_stage_ = nullptr;
+    refill_.count = 0;
+    refill_last_ = refill_done_ = false;
     host_.reset();
     assisted_ = false;
     stage_n_ = 0;
@@ -270,12 +274,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     uint64_t own = work_bytes(rows_) + kMargin;
     // Choose chunk width against the original budget. Spend the freed space
     // on extra streams, keeping every established chunk boundary.
-    const auto ordinary = [&] {
-        return joined_ && rows_ > kStagedRows ? buffer_bytes(g, m_.context(), rows_) + kMargin : own;
-    };
+    const auto ordinary = [&] { return joined_ && rows_ > kStagedRows ? buffer_bytes(g, m_.context(), rows_) + kMargin : own; };
     uint64_t normal = ordinary();
     int most = most_off();
-    bool tried_copies = false;
+    bool shrunk = false;
+    uint64_t spare_stage = 0;
     // the streams of the chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them)
     uint64_t extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (rows + rows_ - 1) / rows_) - 1) * rows_ * pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
@@ -299,24 +302,22 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             --round;
             continue;
         }
-        if (avail >= need) break;
+        if (avail >= need) {
+            spare_stage = avail - own - 2 * (uint64_t) most * slot;
+            break;
+        }
+        // without partial_lend (homes on the card, or non-VMM copies), drop grown ext slots before narrowing the chunk
+        if (!shrunk && !tier->partial_lend()) {
+            shrunk = true;
+            tier->shrink();
+            tier->settle();
+            most = most_off();
+            round = -1;
+            continue;
+        }
         // lending takes the deepest slots first, so the staging grows only once the layers with the fewest copies give
         // some up: each round asks for what the experts off the card need by then
         const uint64_t short_b = need - avail;
-        // Keep RAM-backed copies hot when a 4K pass fits. Otherwise release only the
-        // extra copies, never the permanent homes, and recalculate staging from the new table.
-        if (!extra && rows_ <= kStagedRows && !tried_copies && !tier->frozen() && tier->main_card_homes() > 0) {
-            tried_copies = true;
-            const int64_t before = tier->slots();
-            tier->shrink();
-            tier->settle();
-            if (tier->slots() < before) {
-                most = most_off();
-                basalt::log::info("basalt mistral5", "prompt path: borrowing %lld expert copies for staging",
-                                  (long long) (before - tier->slots()));
-                continue;
-            }
-        }
         const bool lent = round < 8 && tier->partial_lend() && tier->lend(need);
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
             extra = 0;
@@ -356,8 +357,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                           (rows + rows_ - 1) / rows_;
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
                                         (uint64_t) asked});
-        // A fifth stream by itself cannot accommodate the last pair.
-        if (m_.slots() == 1 && asked == 6 && rows_ * 2 == kMaxChunk && pass == 5) pass = 4;
+        // Do not allocate spare streams unless the whole group can use them.
+        if (m_.slots() == 1 && asked >= 6 && rows_ * 2 == kMaxChunk && pass < asked)
+            pass = std::min(pass, 4);
         // A partial second piece cannot participate. Keep the spare bytes free in that case.
         if (m_.slots() == 1 && rows_ * 4 == kMaxChunk && pass > 4 && pass < 8) pass = 4;
     }
@@ -365,9 +367,27 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     cudaError_t status = alloc_all();
     stage_n_ = most;
     if (status == cudaSuccess && most > 0) {
-        const size_t bytes = 2 * (size_t) most * slot + 4096;   // zeroed past the last blob: the products read past it
-        status = cudaMalloc((void**) &staging_, bytes);
-        if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes, copy_);
+        constexpr size_t pad = core::ExpertCache::kReadPast;
+        const size_t bytes = 2 * (size_t) most * slot + pad;
+        // Split only if both read pads and allocation rounding fit beside the selected pass.
+        const uint64_t streams = (uint64_t) (pass - 1) * rows_ * pass_row_bytes(g);
+        if (text && rows >= 8192 && m_.slots() == 1 && slot == PromptRefill::bytes &&
+            spare_stage >= streams + 8 * kMiB && m_.experts()->plan_refill(refill_, most)) {
+            const size_t split = refill_.count * slot;
+            status = cudaMalloc((void**) &draft_stage_, split + pad);
+            if (status == cudaSuccess) status = cudaMalloc((void**) &staging_, bytes - split);
+            if (status == cudaErrorMemoryAllocation) {
+                cudaGetLastError();
+                if (draft_stage_) status = cudaFree(draft_stage_);
+                else status = cudaSuccess;
+                draft_stage_ = staging_ = nullptr;
+                refill_.count = 0;
+            } else if (status == cudaSuccess) {
+                status = cudaMemsetAsync(draft_stage_, 0, split + pad, copy_);
+            }
+        }
+        if (status == cudaSuccess && !staging_) status = cudaMalloc((void**) &staging_, bytes);
+        if (status == cudaSuccess) status = cudaMemsetAsync(staging_, 0, bytes - refill_.count * slot, copy_);
     }
     if (status != cudaSuccess) {
         cudaGetLastError();
@@ -419,7 +439,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 if (dev) ++reused;
             }
             if (!dev) {
-                dev = staging_ + ((size_t) (l & 1) * stage_n_ + k) * slot;
+                dev = stage_ptr(l & 1, k);
                 Staged x{k++, e, tier->host_blob(l, e), m_.pack().experts[(size_t) l].blob_bytes};
                 x.batch = x.host && tier->pinned_blob(l, e) != nullptr;
                 if (!x.host) {   // a second card's home
@@ -459,6 +479,8 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     const auto on_model = cudaStreamSynchronize(st);
     const auto on_copy = cudaStreamSynchronize(copy_);
     auto kept = std::move(retained_);
+    if (refill_done_ && on_model == cudaSuccess && on_copy == cudaSuccess)
+        m_.experts()->accept_refill(draft_stage_, refill_);
     free_all();
     if (on_model != cudaSuccess || on_copy != cudaSuccess) {
         err = "cannot finish the prompt streams";
@@ -471,7 +493,8 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
 
 uint64_t PromptPath::held_bytes() const {
     if (!began_) return 0;
-    return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + 4096 : 0);
+    const auto pad = (1 + (draft_stage_ != nullptr)) * core::ExpertCache::kReadPast;
+    return work_bytes(rows_) + (staging_ ? 2 * (uint64_t) stage_n_ * m_.stage_slot() + pad : 0);
 }
 
 bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
@@ -504,7 +527,6 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 
 void PromptPath::issue(int l) {
     const int b = l & 1;
-    const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
     // a layer's second-card homes are all on one card; where it reaches the main card they go card to card (below)
     int card = -1;
@@ -531,7 +553,7 @@ void PromptPath::issue(int l) {
     // the RAM homes: the page-locked ones in one call, any other (a file's memory) a call each
     for (const Staged& x : ram_[(size_t) l]) {
         if (!x.host) continue;
-        uint8_t* to = staging_ + ((size_t) b * stage_n_ + x.k) * slot;
+        uint8_t* to = stage_ptr(b, x.k);
         if (x.batch) {
             batch_dst_.push_back(to);
             batch_src_.push_back(x.host);
@@ -544,7 +566,7 @@ void PromptPath::issue(int l) {
     if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;
-            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+            batch_dst_.push_back(stage_ptr(b, x.k));
             batch_src_.push_back(x.peer);
             batch_len_.push_back(x.bytes);
         }
@@ -553,7 +575,7 @@ void PromptPath::issue(int l) {
         cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0);
         for (const Staged& x : ram_[(size_t) l]) {
             if (x.host) continue;
-            batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * slot);
+            batch_dst_.push_back(stage_ptr(b, x.k));
             batch_src_.push_back(bounce_slot(b, x.bk));
             batch_len_.push_back(x.bytes);
         }
@@ -572,7 +594,7 @@ void PromptPath::flush_copies(cudaMemcpyKind kind, cudaStream_t st) {
         ok = false;
         for (size_t i = 0; i < batch_dst_.size(); ++i) {
             const auto rc = cudaMemcpyAsync(batch_dst_[i], batch_src_[i], batch_len_[i], kind, st);
-            if (rc != cudaSuccess && selective_rows_) {
+            if (rc != cudaSuccess && (selective_rows_ || refill_last_)) {
                 batch_dst_.clear();
                 batch_src_.clear();
                 batch_len_.clear();
@@ -600,7 +622,7 @@ void PromptPath::stage_selected(int l, const int32_t* bounds, bool retry) {
         const Staged& x = slots[i];
         if (bounds && bounds[x.expert] == bounds[x.expert + 1]) continue;
         if (bounds && assisted_ && (retry ? !host_->rejected[x.expert] : host_->selected[x.expert])) continue;
-        batch_dst_.push_back(staging_ + ((size_t) b * stage_n_ + x.k) * m_.stage_slot());
+        batch_dst_.push_back(stage_ptr(b, x.k));
         batch_src_.push_back(x.host);
         batch_len_.push_back(x.bytes);
     }
@@ -671,7 +693,24 @@ int PromptPath::stage_active(int l, int rows, cudaStream_t st) {
     return ready[g.n_expert];
 }
 
-void PromptPath::start(cudaStream_t st, int solo_rows) {
+// The odd bank already has the last target layer queued on copy_. The
+// preceding even bank has no further readers once its last chunk finishes.
+void PromptPath::refill_draft() {
+    require_stage(cudaStreamWaitEvent(copy_, done_[0], 0));
+    int i = 0;
+    for (const uint8_t* src : refill_.host) {
+        if (!src) continue;
+        batch_dst_.push_back(draft_stage_ + i++ * PromptRefill::bytes);
+        batch_src_.push_back(src);
+        batch_len_.push_back(PromptRefill::bytes);
+    }
+    flush_copies(cudaMemcpyHostToDevice, copy_);
+    refill_done_ = true;
+}
+
+void PromptPath::start(cudaStream_t st, int solo_rows, bool last) {
+    refill_done_ = false;
+    refill_last_ = last && draft_stage_;
     assisted_ = false;
     selective_rows_ = 0;
     pending_ = -1;
@@ -863,6 +902,23 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
+float* PromptPath::scan_destination(int rows) const {
+    // After the routing and GDP projections, the router plane can hold the gate. The scan
+    // still owns conv, so a joined chunk cannot send the expert outputs to ex_rows there.
+    if (rows < 2048 || rows > rows_ || selective_rows_ || !staging_ || m_.slots() != 1 ||
+        !m_.tier()->peers().empty() || m_.tier()->spill().experts) return nullptr;
+    const Geometry& g = m_.geo();
+    if (g.n_embd != 3072 || g.n_used != 10 || g.n_latent != 768 || g.n_ff_exp != 4096 ||
+        g.n_expert != 512 || g.n_moe != 28 || g.gdp.heads != 24 || g.gdp.n != 3 || g.gdp.conv != 4 ||
+        eb_.xq_h != w_->proj) return nullptr;
+    if (!w_->combine_early) return w_->ex_rows;
+    // Both areas fit in the old projection. Round up before the stores of the down product.
+    const size_t offset = (ExpertBufs::hidden_bytes(g, rows) + 255) & ~size_t(255);
+    const size_t bytes = (size_t) rows * g.n_used * g.n_latent * sizeof(float);
+    const size_t room = (size_t) rows * (g.gdp.conv_cols() + g.gdp.out_cols()) * sizeof(float);
+    return offset + bytes <= room ? w_->proj + offset / sizeof(float) : nullptr;
+}
+
 void PromptPath::latent(const float* lat, int rows, cudaStream_t st) {
     const int LT = m_.geo().n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, xq_lat_, st);
@@ -884,8 +940,10 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st, -1, m_.tier()->fmt(l).down_sectors);
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
-        cudaEventRecord(done_[l & 1], st);
+        const auto rc = cudaEventRecord(done_[l & 1], st);
+        if (refill_last_) require_stage(rc);
         if (l + 2 < g.n_moe) issue(l + 2);
+        else if (refill_last_ && l + 2 == g.n_moe) refill_draft();
     }
 }
 

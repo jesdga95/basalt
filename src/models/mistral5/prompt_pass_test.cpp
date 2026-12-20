@@ -2,6 +2,8 @@
 #include "models/mistral5/prompt_pass.hpp"
 #include "models/mistral5/prompt_cpu_plan.hpp"
 
+#include "models/mistral5/prompt_refill.hpp"
+
 #include <cstdio>
 
 using namespace basalt::models::mistral5;
@@ -65,6 +67,34 @@ static_assert(plan(5 * half + 81, 6).rows == 5 * half + 81);
 static_assert(plan(3 * piece, 6).rows == 3 * piece);
 static_assert(plan(3 * piece + 1, 6).rows == 2 * piece);
 
+static_assert(joined_pass(4 * piece, piece, half, 8).rows == 4 * piece);
+static_assert(joined_pass(4 * piece, piece, half, 7).rows < 4 * piece);
+static_assert(joined_pass(3 * piece + 321, piece, half, 7).rows == 3 * piece + 321);
+static_assert(joined_pass(3 * piece + 320, piece, half, 7).rows <= 3 * piece);
+
+bool refill_check() {
+    struct Tier {
+        struct Location { const void* dev; };
+        uint8_t blob[4]{};
+        bool pinned = true;
+        bool closed_wanted(int) const { return false; }
+        Location locate(int, int e) const { return {e < 4 ? nullptr : blob}; }
+        const uint8_t* pinned_blob(int, int e) const { return pinned ? blob + e : nullptr; }
+    } tier;
+    PromptRefill r;
+    if (r.plan(tier, 3) || r.count || !r.plan(tier, 5) || r.count != 4) return false;
+    uint8_t first[4]{}, rest[6]{};
+    for (int n = 0; n < 10; ++n) {
+        auto* p = r.ptr(first, rest, 5, n / 5, n % 5, 1);
+        if (p != (n < 4 ? first + n : rest + (n - 4))) return false;
+    }
+    tier.pinned = false;
+    if (r.plan(tier, 5) || r.count) return false;
+    return r.final_pass(half, half, half, half + 16, true, 0, 0, 16) &&
+           !r.final_pass(half, half, half, half + 17, true, 0, 0, 16) &&
+           !r.final_pass(half, half, half, half, false, 1, 0, 16);
+}
+
 // A three-buffer pass may regroup whole chunks. Keep all short tails unchanged.
 bool check(int remaining, int width, int capacity, bool alone) {
     const PromptPass p = plan(remaining, capacity, width, alone);
@@ -88,6 +118,7 @@ bool check(int remaining, int width, int capacity, bool alone) {
 }  // namespace
 
 int main() {
+    if (!refill_check()) return 1;
     int32_t bounds[513];
     PromptSet late;
     late.set();

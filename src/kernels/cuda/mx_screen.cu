@@ -79,7 +79,8 @@ template <bool MAPPED>
 __global__ void __launch_bounds__(32) mx_screen_pick_kernel(int n_tiles, const float2* __restrict__ part,
                                                             const int32_t* __restrict__ map, Picked* __restrict__ in,
                                                             int32_t* __restrict__ out_id, float* __restrict__ out_prob,
-                                                            float* __restrict__ out_logprob) {
+                                                            float* __restrict__ out_logprob,
+                                                            MxScreenRows* __restrict__ rows) {
     __shared__ px::Final f;
     pdl_launch_dependents();
     pdl_wait();
@@ -94,6 +95,14 @@ __global__ void __launch_bounds__(32) mx_screen_pick_kernel(int n_tiles, const f
     __syncwarp();
     if (lane == 0 && out_prob) *out_prob = in->prob;
     if (lane == 0 && out_logprob) *out_logprob = logf(in->prob);
+    static_assert(kCap == MxScreenRows::capacity);
+    if (rows) {
+        if (lane == 0) rows->n = n;
+        for (int c = lane; c < n; c += 32) {
+            rows->id[c] = MAPPED ? map[f.list[c]] : f.list[c];
+            rows->logit[c] = f.ex[c];
+        }
+    }
 }
 
 void check_width(int n_in, const char* what) {
@@ -152,19 +161,20 @@ namespace {
 template <int N_IN, bool MAPPED>
 void launch_top1(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in, int64_t n_rows,
                  const int32_t* map, float2* cand, float2* part, Picked* pk, int32_t* out_id, float* out_prob,
-                 float* out_logprob, cudaStream_t s) {
+                 float* out_logprob, cudaStream_t s, MxScreenRows* rows) {
     const int tiles = (int) px::tiles(n_rows);
     launch_pdl(mx_screen_score_kernel<N_IN, MAPPED>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, (const px::X81*) x_q8_1,
                (int) n_rows, map, cand, part);
     launch_pdl(mx_screen_collect_kernel<MAPPED>, dim3(1), dim3(512), 0, s, tiles, (const float2*) cand, map, pk, out_id);
     native_mxfp8_mmvq_rows(head, x_q8_1, n_in, pk->list, &pk->count, kCap, 1, pk->ex, s);
     launch_pdl(mx_screen_pick_kernel<MAPPED>, dim3(1), dim3(32), 0, s, tiles, (const float2*) part, map, pk, out_id, out_prob,
-               out_logprob);
+               out_logprob, rows);
 }
 }  // namespace
 
 void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
-                    const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob, void* stream) {
+                    const int32_t* map, void* scratch, int32_t* out_id, float* out_prob, float* out_logprob, void* stream,
+                    MxScreenRows* rows) {
     check_width(n_in, "mx_screen_top1");
     const cudaStream_t s = (cudaStream_t) stream;
     float2* cand = (float2*) scratch;
@@ -172,7 +182,7 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
     Picked* pk = (Picked*) ((char*) scratch + picked_at(n_rows));
     const uint4* wq = (const uint4*) screen;
     const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
-#define MX_TOP1(N, M) launch_top1<N, M>(wq, sc, head_mxfp8, x_q8_1, n_in, n_rows, map, cand, part, pk, out_id, out_prob, out_logprob, s)
+#define MX_TOP1(N, M) launch_top1<N, M>(wq, sc, head_mxfp8, x_q8_1, n_in, n_rows, map, cand, part, pk, out_id, out_prob, out_logprob, s, rows)
     if (map) {
         if (n_in == 2048) MX_TOP1(2048, true);
         else if (n_in == 3072) MX_TOP1(3072, true);

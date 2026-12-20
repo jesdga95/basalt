@@ -96,7 +96,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         const bool suffix = request && request->resumed_text && pos0 == request->pos && rows == request->n_tokens &&
                             selective_suffix(pos0, rows, request->total_tokens);
         const bool single_text = S == 1 && tokens && !embeds && (pos0 + rows <= PromptPath::kMaxChunk || suffix);
-        prompt_->start(stream_, single_text ? rows : 0);
+        const bool last = request && tokens && !embeds &&
+            PromptRefill::final_pass(rows, pos0 + rows - request->pos, request->n_tokens, request->total_tokens,
+                                     request->more, request->rows_after, request->next_n, chunk_from());
+        prompt_->start(stream_, single_text ? rows : 0, last);
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false, -1, pos0 + rows, cuts(0));
         bool stopped = false;
         for (int bi = 0; S > 1 && bi < (int) m_.blocks().size(); ++bi) {
@@ -155,6 +158,8 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         }
         prompt_->use(0);
     } catch (const std::exception& e) {
+        // A failed launch can unwind before the side stream records or joins its event.
+        (void) cudaStreamSynchronize(side_);
         prompt_->drain_host();
         prompt_->hold(false);
         err = e.what();
@@ -217,7 +222,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     stop_ = r.stop ? &r.stop : nullptr;
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    if (!m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_))
+        return {model::Status::Error, "mistral5: the draft vocabulary update failed"};
     int done = 0;
     const bool alone = m_.slots() == 1 && !r.yield && !r.chunk_rows && !r.beside && !r.between && !r.others && !r.n_images;
     bool windows = prompt_windows(r.n_tokens, r.pos, alone, m_.experts()->has_draft_copies(),
@@ -301,30 +307,42 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
-    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends for the encode
-    // and maps again after it (idea from #3055 by fortun8te)
+    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
+    // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
     std::string err;
     core::ExpertTier* tier = m_.tier();
     const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-    const bool lend = tier && free_b < tier->free_floor() + room;
-    if (lend) {
+    const bool borrow = tier && free_b < tier->free_floor() + room;
+    if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
-        if (!tier->lend(room))
+        if (tier->partial_lend()) {
+            if (!tier->lend(room))
+                return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
+                                                  " MiB)"};
+        } else if (tier->main_card_homes() > 0) {
+            tier->shrink();
+        } else {
+            tier->lend_all();
+        }
+        tier->settle();
+        const auto status = core::gpu_mem_info(&free_b, &total_b);
+        if (status != cudaSuccess || free_b < tier->free_floor() + room) {
+            if (status != cudaSuccess) (void) cudaGetLastError();
+            if (!prompt_->restore_tier(stream_, err)) return {model::Status::Error, "mistral5: " + err};
+            if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
             return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                              " MiB)"};
+                                              " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
+        }
     }
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
-    if (lend) {
+    if (borrow) {
         std::string rerr;
-        if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
-        tier->grow();
-        if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: " + rerr};
+        if (!prompt_->restore_tier(stream_, rerr)) return {model::Status::Error, "mistral5: " + rerr};
     }
     if (!encoded) return {model::Status::Error, "mistral5: " + err};
     grid = {};

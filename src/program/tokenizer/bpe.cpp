@@ -570,6 +570,33 @@ void Tokenizer::merge_scan(int32_t* sym, size_t count, std::vector<int32_t>& out
     out.insert(out.end(), sym, sym + count);
 }
 
+// Short, plain pieces for a candidate continuation. The reader thread owns
+// encode()'s memo and scratch, so use only immutable tables and local storage.
+bool Tokenizer::encode_proposal(std::string_view text, std::vector<int32_t>& out) const {
+    out.clear();
+    if (spm_ || !ignore_merges_ || !pretokenize_ || !loaded() || text.empty() || text.size() > 512) return false;
+    std::vector<size_t> ends;
+    pretokenize_(text.data(), text.size(), ends);
+    size_t start = 0;
+    for (size_t end : ends) {
+        if (end <= start || end > text.size()) return false;
+        const std::string_view piece = text.substr(start, end - start);
+        start = end;
+        if (const int32_t id = whole_id(piece); id >= 0) {
+            out.push_back(id);
+            continue;
+        }
+        if (piece.size() > kScanMaxSymbols) return false;
+        int32_t sym[kScanMaxSymbols];
+        for (size_t i = 0; i < piece.size(); ++i) {
+            sym[i] = byte_id_[(uint8_t)piece[i]];
+            if (sym[i] < 0) return false;
+        }
+        merge_scan(sym, piece.size(), out);
+    }
+    return start == text.size();
+}
+
 bool Tokenizer::merge_piece(const uint8_t* p, size_t n, std::vector<int32_t>& out, std::string& err) {
     if (!whole_.empty()) {   // ignore_merges: a piece that is an entry is that token
         const int32_t id = whole_.find(std::string_view((const char*) p, n), raw_);

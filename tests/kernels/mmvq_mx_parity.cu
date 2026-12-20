@@ -164,6 +164,53 @@ double cold_us(F&& call, cudaStream_t s, int reps = 15) {
     return t[t.size() / 2];
 }
 
+__global__ void reference_relu(float* y) {
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    const float u = fmaxf(16.f * tanhf(y[i] / 16.f), 0.f);
+    y[i] = u * u;
+}
+
+// The full output code, including its half-precision sum and scale, must match the separate operations.
+void activation_case(int rows) {
+    using namespace basalt::kernels;
+    constexpr int k = 3072;
+    std::mt19937 rng(46 + rows);
+    std::vector<float> x(k * 4);
+    for (int i = 0; i < k * 3; ++i) x[i] = float(int(rng() % 4097) - 2048) / (i < k ? 32.f : 1024.f);
+    auto* w = dev(make_matrix(46, rows, k, 28).bytes);
+    float* input = dev(x);
+    uint8_t *q, *actual, *ref;
+    float* y;
+    const size_t size = native_q8_1_bytes(rows, 4) + 128;
+    ck(cudaMalloc(&q, native_q8_1_bytes(k, 4)), "input code");
+    ck(cudaMalloc(&actual, size), "activation code");
+    ck(cudaMalloc(&ref, size), "reference code");
+    ck(cudaMalloc(&y, sizeof(float) * rows * 4), "activation");
+    cudaStream_t s;
+    ck(cudaStreamCreate(&s), "stream");
+    native_quantize_q8_1(input, q, k, 4, s);
+    check(!native_mxfp8_relu_q8_1(w, q, q, rows, 2, 16.f, s) &&
+          !native_mxfp8_relu_q8_1(w, q, actual, rows, 5, 16.f, s), "activation fallback and alias guards");
+    for (int cols = 1; cols <= 4; ++cols) {
+        ck(cudaMemsetAsync(actual, 0x9a, size, s), "activation guard");
+        ck(cudaMemsetAsync(ref, 0x9a, size, s), "reference guard");
+        native_mxfp8_mmvq(w, q, y, k, rows, cols, s);
+        reference_relu<<<rows * cols / 256, 256, 0, s>>>(y);
+        native_quantize_q8_1(y, ref, rows, cols, s);
+        const bool launched = native_mxfp8_relu_q8_1(w, q, actual, rows, cols, 16.f, s);
+        ck(cudaStreamSynchronize(s), "activation code");
+        check(launched && host(actual, size) == host(ref, size),
+              "MXFP8 clamped squared ReLU Q8_1 " + std::to_string(rows) + "x" + std::to_string(cols));
+    }
+    cudaStreamDestroy(s);
+    cudaFree(y);
+    cudaFree(ref);
+    cudaFree(actual);
+    cudaFree(q);
+    cudaFree(input);
+    cudaFree(w);
+}
+
 // Reuse the frozen single-column results, placing the same columns at different offsets of a full window.
 void verify32_case(const Matrix& m, uint8_t* weights, const float* tokens, const std::vector<uint8_t>& q, size_t stride,
                    const std::vector<std::vector<float>>& single, cudaStream_t stream) {
@@ -876,6 +923,9 @@ int main(int argc, char** argv) {
     }
     std::printf("native_mmvq MXFP8 / BF16 (tensor cores, Q8_1 activations)\n");
     capture_case();
+    activation_case(4096);
+    activation_case(12288);
+    native_case(make_matrix(46, 512, 3072, 27), 9, bench);
     // DeepSeek-V4.1's projections: q_a [1280 x 5120], kv [512 x 5120], sh_down [5120 x 2304], q_b [32768 x 1280],
     // o_b [5120 x 8192], and multi-wave long-K [6144 x 5120] covering 8/16/32-warp and 8/16-row dispatches.
     edge_scale_case();

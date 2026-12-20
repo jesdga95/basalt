@@ -9,6 +9,8 @@
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <utility>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -19,13 +21,19 @@ void Session::end_prompt() {
     if (m_.slots() == 1) m_.experts()->new_request();
 }
 
-model::Result Session::decode_window(const model::DecodeRequest& r) {
+model::Result Session::decode_window(const model::DecodeRequest& original) {
+    auto r = original;
     // A single attempt may use the previous chain, and only at the same
     // settled state. An intervening settle, trim or restore invalidates it.
     const bool cached = ds_.cached_anchor.matches(r.pos, r.tokens, r.n_tokens) &&
                         win_rows_ == 0 && win_pos_ == r.pos && mtp_next_ == r.pos - 1;
     ds_.cached_anchor.clear();
     ds_.probe = r.probe_first_draft;   // every window, including reads, replaces a skipped launch's permission
+    const int offered = std::exchange(ds_.offered, 0);
+    ds_.collect = ds_.probe && r.sampling && proposal::eligible(*r.sampling) && !r.history && !r.history_len &&
+                  !draws_.bias_on() && m_.slots() == 1 && !m_.batch_rows() && m_.mtp() && m_.draft_map() &&
+                  !m_.experts()->peer() && g_.n_embd == 3072 && g_.n_vocab == 262144 && g_.n_latent == 768 &&
+                  g_.n_used == 10 && g_.n_expert == 512 && g_.n_moe == 28;
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
     if (stale_ && r.pos > 0) return stale();
     if (r.pos + r.n_tokens > m_.context()) return {model::Status::Refused, "mistral5: the window runs past the context"};
@@ -35,6 +43,35 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
+    // Only the just-completed solo draft may supply scores. Validate its entire requested prefix first.
+    // All lists are consumed on the host before reusing that pinned tail for the tiny proposal upload.
+    int32_t tokens[1 + proposal::kDepth];
+    bk::SamplerParams corrected;
+    if (cached && ds_.collect && r.proposal_rows && r.tree_accepted && r.drawn_drafts && r.row_tokens &&
+        !r.next_token && !r.logits && r.n_tokens > 1 && r.n_tokens <= w_.R && r.n_tokens - 1 <= offered &&
+        std::equal(r.tokens + 1, r.tokens + r.n_tokens, ds_.io_h + Drafts::kPicks)) {
+        const auto* lists = reinterpret_cast<const bk::MxScreenRows*>(ds_.io_h + Drafts::kLists);
+        proposal::Table q{};
+        const int depth = proposal::plan(lists, r.tokens + 1, r.n_tokens - 1, *r.sampling, q);
+        if (depth) {
+            auto* host = ds_.io_h + Drafts::kLists;
+            auto* device = reinterpret_cast<proposal::Table*>(ds_.io + Drafts::kLists);
+            std::memcpy(host, &q, sizeof(q));
+            if (cudaMemcpyAsync(device, host, sizeof(q), cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: staging the proposal failed"};
+            corrected = *r.sampling;
+            corrected.drafts = device->draft;
+            corrected.q_ids = device->ids[0];
+            corrected.q_p = device->prob[0];
+            corrected.q_n = proposal::kChoices;
+            corrected.n_drawn = depth;
+            tokens[0] = r.tokens[0];
+            std::copy_n(q.draft, depth, tokens + 1);
+            r.sampling = &corrected;
+            r.tokens = tokens;
+            r.n_tokens = depth + 1;
+        }
+    }
     for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
         const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
@@ -63,6 +100,13 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             return {model::Status::Error, "mistral5: copying the logits failed"};
     }
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the window failed"};
+    if (r.sampling == &corrected) {
+        int accepted = 0;
+        while (accepted + 1 < r.n_tokens && r.row_tokens[accepted] == tokens[accepted + 1]) ++accepted;
+        *r.tree_accepted = accepted;
+        *r.proposal_rows = r.n_tokens;
+        sampling_ = *original.sampling;
+    }
     // Settle will still commit the target state and write every other row.
     if (cached) mtp_next_ = r.pos;
     stale_ = false;
@@ -90,7 +134,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
 }

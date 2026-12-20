@@ -154,12 +154,12 @@ if(MSVC)
   set(_isa_avx1_flags "/arch:AVX")
 else()
   set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
-  set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
-  set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
-  # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
-  # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
+  # A per-feature -mavx2 does not disable AVX-512 inherited from a global -march=native. Keep every lower-ISA
+  # file below EVEX: the compiler may otherwise use AVX-512 forms anywhere in the file, including its fallback code.
+  set(_isa_avx2_flags "-mavx2;-mfma;-mf16c;-mno-avx512f")
+  set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2;-mno-avx512f")
   set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
-  set(_isa_avx1_flags "-mavx")
+  set(_isa_avx1_flags "-mavx;-mno-avx512f")
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)

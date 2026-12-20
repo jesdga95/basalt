@@ -687,13 +687,30 @@ private:
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
     /// Every K/V range of an image, segment by segment: the buffers a restore copies back into the device.
     template <class Fn>
-    static void each_kv_range(const SavedConversation& e, Fn fn) {
-        auto layers = [&fn](const std::vector<ConversationKv>& kv) {
+    void each_kv_range(const SavedConversation& e, bool on, Fn fn) {
+        auto layers = [&](const std::vector<ConversationKv>& kv) {
             auto one = [&fn](const ConversationBuffer& b) {
                 if (b.empty()) return;
                 b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
             };
-            for (const auto& l : kv) { one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled); }
+            for (const auto& l : kv) {
+                // Each image is budgeted in full. Lock the common storage
+                // once while any parked image still references it, including
+                // partial and refused locks.
+                if (l.prefix) {
+                    const auto* p = l.prefix.get();
+                    if (on) {
+                        if (++prefix_users_[p] == 1) one(p->storage);
+                    } else {
+                        auto it = prefix_users_.find(p);
+                        if (it != prefix_users_.end() && --it->second == 0) {
+                            one(p->storage);
+                            prefix_users_.erase(it);
+                        }
+                    }
+                }
+                one(l.k); one(l.v); one(l.k_scale); one(l.v_scale); one(l.pooled);
+            }
         };
         layers(e.kv);
         for (const auto& stage : e.stage_images) layers(stage.kv);
@@ -708,7 +725,7 @@ private:
         if (on) {
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
             bool refused = false;
-            each_kv_range(e, [&](const void* p, size_t n) {
+            each_kv_range(e, true, [&](const void* p, size_t n) {
                 if (refused || locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t bytes = range_lock_->lock(p, ask);
@@ -726,7 +743,7 @@ private:
             });
             return img;
         }
-        each_kv_range(e, [&](const void* p, size_t) {
+        each_kv_range(e, false, [&](const void* p, size_t) {
             const auto it = locked_ranges_.find(p);
             if (it == locked_ranges_.end()) return;
             range_lock_->unlock(p, it->second);
@@ -788,6 +805,7 @@ private:
     size_t locked_ = 0;
     size_t skipped_ = 0;
     std::map<const void*, size_t> locked_ranges_;   // what is locked now, by range start: what to hand back
+    std::map<const ConversationPrefix*, size_t> prefix_users_;
     bool value_eviction_ = false;
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;

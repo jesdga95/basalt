@@ -10,6 +10,7 @@
 #pragma once
 
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/prompt_refill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -87,6 +88,8 @@ public:
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
+    /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
+    bool restore_tier(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
@@ -95,7 +98,7 @@ public:
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     /// Prepare the staging banks. A positive solo_rows denotes one independent text chunk.
-    void start(cudaStream_t st, int solo_rows);
+    void start(cudaStream_t st, int solo_rows, bool last);
     /// y [rows][m.rows] = x [rows][m.K] . m^T on the FP8 tensor cores.
     void mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st);
     /// y [rows][down.rows] = relu2(x . up^T) . down^T (the squared ReLU with the model's soft clamp): H goes from the up
@@ -116,6 +119,8 @@ public:
     /// With packed input, x already holds high and low BF16 planes in that order.
     void route(const float* x, int rows, const uint16_t* router, const float* bias, const basalt::kernels::RouterArgs& ra,
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st, bool packed);
+    /// A disjoint destination for routed products during a prompt scan, or null for the serial path.
+    float* scan_destination(int rows) const;
     /// A MoE layer's latent rows `lat` [rows][n_latent] rounded to its experts' MXFP8 input planes (lat_planes()).
     void latent(const float* lat, int rows, cudaStream_t st);
     void* input_planes() const { return xq_; }
@@ -137,7 +142,6 @@ private:
     int stage_active(int l, int rows, cudaStream_t st);
     void run_group(int l, int rows, float* out, int32_t* plan, int blocks, cudaStream_t st);
     cudaError_t alloc_all();
-    bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
 
@@ -168,6 +172,13 @@ private:
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
     int stage_n_ = 0;
+    PromptRefill refill_;
+    uint8_t* draft_stage_ = nullptr;
+    bool refill_last_ = false, refill_done_ = false;
+    uint8_t* stage_ptr(int b, int k) const {
+        return refill_.ptr(draft_stage_, staging_, stage_n_, b, k, m_.stage_slot());
+    }
+    void refill_draft();
     int selective_rows_ = 0;   // zero for the ordinary two-layer pipeline
     int pending_ = -1, late_blocks_ = 0;
     struct Staged {

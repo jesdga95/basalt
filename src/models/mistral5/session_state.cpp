@@ -19,6 +19,7 @@
 namespace basalt::models::mistral5 {
 
 namespace {
+constexpr int kHostBranch = 0x4d3548;   // complete RAM snapshot with a shared immutable prefix
 constexpr int kBranchFormat = 0x4d3542;  // transient, single-session branch
 constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's cells: the range's bytes as they lie
 
@@ -72,7 +73,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     // the card short of room: the tier's grown slots close, then it lends part of its copies, then all of them; what the
     // cells leave it takes back (a prompt's lend stays until the prompt ends)
     core::ExpertTier* const tier = m_.tier();
-    bool lent = false;
+    bool lent = false, shrunk = false;
     for (int attempt = 0;; ++attempt) {
         bool short_pool = false;
         std::string e;
@@ -84,6 +85,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
+            if ((lent || shrunk) && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
@@ -93,8 +95,9 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             --attempt;
             continue;
         }
-        if (tier->frozen() || attempt == 3) {
-            if (lent && !take_back(err)) return false;
+        const bool homes_exhausted = shrunk && tier->main_card_homes() > 0;
+        if (tier->frozen() || attempt == 3 || homes_exhausted) {
+            if ((lent || shrunk) && !prompt_->restore_tier(stream_, err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
@@ -106,6 +109,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
         if (attempt == 0) {
             tier->shrink();
+            shrunk = true;
         } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) {
             lent = true;
         } else {
@@ -119,17 +123,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return !lent || take_back(err);
-}
-
-// The tier's copies back where the card has room for them (they refill), its tables rebuilt.
-bool Session::take_back(std::string& err) {
-    core::ExpertTier* const tier = m_.tier();
-    std::string r;
-    if (!tier->reclaim(r, true))
-        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
-    tier->grow();
-    return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    return (!lent && !shrunk) || prompt_->restore_tier(stream_, err);
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -199,7 +193,7 @@ void Session::kv_room_take() {
     const core::OnDevice on(m_.device());
     cudaDeviceSynchronize();
     std::string e;
-    if (!take_back(e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
 }
 
 std::string Session::kv_pool_line() const {
@@ -297,7 +291,7 @@ model::Result Session::save_branch_cells(std::vector<core::ConversationKv>& kv, 
     // If a complete shared prefix still belongs to this session, both
     // sides of an exchange contain the very same bytes. The incoming image
     // owns the backing until the outgoing image takes its own reference.
-    if (exchanging && !kept && m_.slots() == 1) {
+    if (pool && exchanging && !kept && m_.slots() == 1) {
         auto p = branch_.lock();
         if (p && p->valid && p->shared && p->shared == p->storage.size() &&
             p->shared < cells_bytes(positions) && p->shared <= cells_bytes(backed_))
@@ -305,7 +299,24 @@ model::Result Session::save_branch_cells(std::vector<core::ConversationKv>& kv, 
     }
     const size_t fresh = pool && kept && m_.slots() == 1 && branch_.expired()
         ? park::lendable(positions, kept, cs_, before) : 0;
-    const size_t shared = k.prefix ? k.prefix->shared : fresh;
+    // For RAM-only snapshots, every segment is materialized. A matching
+    // pointer plus the first-dirty boundary proves that the entire prefix
+    // still contains the session's bytes. Grow it on a longer continuation.
+    auto* workers = m_.slots() == 1 && m_.tier() ? m_.tier()->pool() : nullptr;
+    if (!pool && (kept || exchanging) && m_.slots() == 1 && !k.prefix) {
+        auto p = branch_.lock();
+        const size_t want = park::lendable(positions, kept, cs_, SIZE_MAX);
+        if (p && p->valid && !p->shared && p->storage.size() >= want &&
+            p->storage.size() <= cells_bytes(shared_end_) && p->storage.size() < cells_bytes(positions)) {
+            k.prefix = std::move(p);
+        } else if (want && (!p || !p->shared)) {
+            k.prefix = std::make_shared<core::ConversationPrefix>();
+            k.prefix->storage.resize_for_overwrite(want);
+            if (!park::read(k.prefix->storage, cells_, stream_, workers, running_bytes()))
+                return {model::Status::Error, "mistral5: reading the branch prefix failed"};
+        }
+    }
+    const size_t shared = k.prefix ? k.prefix->storage.size() : fresh;
     if (fresh) {
         k.prefix = std::make_shared<core::ConversationPrefix>();
         k.prefix->storage.resize_for_overwrite(shared, pool);
@@ -313,18 +324,15 @@ model::Result Session::save_branch_cells(std::vector<core::ConversationKv>& kv, 
             return {model::Status::Error, "mistral5: the branch reserve does not hold full segments"};
         k.prefix->shared = shared;
     }
-    if (shared) k.format = kBranchFormat;
+    if (shared) k.format = k.prefix->shared ? kBranchFormat : kHostBranch;
     k.k.resize_for_overwrite(cells_bytes(positions) - shared, pool);
     const size_t warm = pool ? before - pool->bytes() - fresh : 0;
-    auto* workers = m_.slots() == 1 && m_.tier() ? m_.tier()->pool() : nullptr;
     if (!park::read(k.k, cells_ + shared, stream_, workers, running_bytes(), warm))
         return {model::Status::Error, "mistral5: reading the cells back failed"};
     kv.push_back(std::move(k));
     if (shared) {
         branch_ = kv.front().prefix;
         shared_end_ = (int64_t) ((shared + cs_ - 1) / cs_);
-        basalt::log::info("basalt mistral5", "park branch: shared=%zu copied=%zu kept=%lld exchange=%d",
-                          shared, kv.front().k.size(), (long long) kept, int(exchanging));
     }
     return {};
 }
@@ -332,20 +340,29 @@ model::Result Session::save_branch_cells(std::vector<core::ConversationKv>& kv, 
 model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
     if (positions < 0 || positions > m_.context()) return {model::Status::Error, "mistral5: positions past the context"};
     const size_t bytes = cells_bytes(positions);
-    const bool partial = kv.size() == 1 && kv[0].format == kBranchFormat;
+    const bool host = kv.size() == 1 && kv[0].format == kHostBranch;
+    const bool partial = host || (kv.size() == 1 && kv[0].format == kBranchFormat);
+    if (host && (!kv[0].prefix || kv[0].prefix->shared))
+        return {model::Status::Error, "mistral5: a host branch is incomplete"};
     if (kv.size() != 1 || kv[0].cells != positions || kv[0].head_dim != cs_ ||
         (partial ? !park::usable(kv[0], bytes, cells_bytes(backed_), branch_)
                  : kv[0].format != kCellFormat || kv[0].prefix || kv[0].k.size() < bytes))
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
-    if (shared_end_ && (!partial || branch_.lock() != kv[0].prefix) && !release_cells(0))
+    if (shared_end_ && (host || !partial || branch_.lock() != kv[0].prefix) && !release_cells(0))
         return {model::Status::Error, "mistral5: preserving a branch before restore failed"};
     const auto copy = [&](const uint8_t* p, size_t n, size_t at) {
         return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
     };
     if (!(partial ? park::restore(kv[0], copy) : kv[0].k.visit(0, bytes, copy)))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
+    // A complete restore established identity even after a conversation
+    // switch. Re-arm the same first-write and unmap checks used after save.
+    if (host && m_.slots() == 1) {
+        branch_ = kv[0].prefix;
+        shared_end_ = (int64_t) ((kv[0].prefix->storage.size() + cs_ - 1) / cs_);
+    }
     return {};
 }
 

@@ -1,6 +1,8 @@
 // src/program/serve/wide_verify.hpp - per-request limits on long history proposals.
 #pragma once
 
+#include "basalt/model/adapter.hpp"
+
 #include <algorithm>
 #include <cstdint>
 
@@ -29,5 +31,26 @@ private:
     double usual_ms_ = 0;
     int64_t retry_at_ = 0;
 };
+
+// The slot has backing for the normal neural window. A history extension
+// may cross the next page. If only that page is refused, rebuild the entire
+// request at the original width, including sampler history and row pointers.
+template<class Session, class Window, class Begin>
+model::Result back_window(Session& session, Window& w, Begin begin) {
+    if (w.reading || w.T <= session.max_window()) return {};
+    const auto r = session.kv_back(w.d.pos + w.T);
+    if (r.status != model::Status::Refused) return r;
+    const auto start = w.round0;
+    w = Window{};
+    w.round0 = start;
+    begin(session.max_window());
+    return {};
+}
+
+// Only an unseeded, all-neural chain can be shortened by the sampler.
+inline bool sample_proposals(const model::DecodeRequest& d, int neural) {
+    return d.probe_first_draft && d.sampling && d.sampling->draw_drafts && d.tree_accepted && d.drawn_drafts &&
+           d.n_tokens > 1 && d.n_tokens <= 4 && neural == d.n_tokens - 1 && !d.history && !d.history_len;
+}
 
 }  // namespace basalt::program::serve

@@ -37,6 +37,44 @@ static int compact_parity() {
         check(cudaMemcpy(got.data(), d.o, rows * sizeof(int), cudaMemcpyDeviceToHost), "compact picks");
         for (int t = 0; t < rows; ++t) bad += got[t] < 0 || got[t] != want[t];
     }
+    // Sparse proposals with a guaranteed accept, an absent draft and a partial overlap.
+    // The last row is an ordinary draw even in this window.
+    {
+        constexpr int n = rows - 1;
+        int ids[n][4], draft[n];
+        float prob[n][4];
+        for (int t = 0; t < n; ++t) {
+            ids[t][0] = t;
+            ids[t][1] = 4099 + t;
+            ids[t][2] = 8198 + t;
+            ids[t][3] = nv - 1;
+            prob[t][0] = 1.f / 4096.f;
+            prob[t][1] = prob[t][2] = 0.25f;
+            prob[t][3] = 0.5f - prob[t][0];
+            draft[t] = ids[t][t % 3 == 0 ? 0 : t % 3 == 1 ? 3 : 1];
+        }
+        int *di, *dd;
+        float* dp;
+        check(cudaMalloc(&di, sizeof(ids)), "compact proposal IDs");
+        check(cudaMalloc(&dd, sizeof(draft)), "compact drafts");
+        check(cudaMalloc(&dp, sizeof(prob)), "compact probabilities");
+        check(cudaMemcpy(di, ids, sizeof(ids), cudaMemcpyHostToDevice), "proposal IDs");
+        check(cudaMemcpy(dd, draft, sizeof(draft), cudaMemcpyHostToDevice), "proposal drafts");
+        check(cudaMemcpy(dp, prob, sizeof(prob), cudaMemcpyHostToDevice), "proposal probabilities");
+        const auto plain = p;
+        p.draw_drafts = true;
+        p.n_drawn = n, p.q_n = 4, p.q_ids = di, p.q_p = dp, p.drafts = dd;
+        const auto want = d.sample(p, nullptr);
+        check(cudaMemset(d.o, 0xfe, rows * sizeof(int)), "clear compact drafts");
+        if (!draw(rows, bytes)) ++bad;
+        int got[rows];
+        check(cudaMemcpy(got, d.o, sizeof(got), cudaMemcpyDeviceToHost), "compact drafts");
+        for (int t = 0; t < rows; ++t) bad += got[t] < 0 || got[t] != want[t];
+        p = plain;
+        cudaFree(di);
+        cudaFree(dd);
+        cudaFree(dp);
+    }
     // Both candidate overflow and an all-masked row must request a retry.
     std::fill_n(logits.begin(), nv, 0.f);
     std::fill_n(logits.begin() + nv, nv, -INFINITY);

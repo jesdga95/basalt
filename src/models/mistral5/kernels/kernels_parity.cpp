@@ -746,6 +746,11 @@ void test_head_screen() {
     int* d_list = zeros<int>(64);
     int* d_cnt = zeros<int>(1);
     float* d_ex = zeros<float>(64);
+    using basalt::kernels::MxScreenRows;
+    auto* d_rows = zeros<MxScreenRows>(1);
+    std::vector<int32_t> map(N);
+    for (int i = 0; i < N; ++i) map[i] = i % 3 ? N + i : -1;
+    auto* d_map = dev(map);
     int found = 0, trials = 0, rows_same = 1;
     double worst_lp = 0;
     for (int t = 0; t < 24; ++t) {
@@ -779,6 +784,18 @@ void test_head_screen() {
         found += id == best;
         if (id == best) worst_lp = std::max(worst_lp, std::fabs(lp - (-std::log(sum))));
         if (t % 4) expect(id == best, "mx_screen_top1: a confident pick is the head's argmax");
+        // A mapped proposal may expose only unmasked tokens, with the full projection's logits.
+        basalt::kernels::mx_screen_top1(d_screen, d_head, d_xq, K, N, d_map, d_scr, d_id, nullptr, nullptr, st, d_rows);
+        cudaStreamSynchronize(st);
+        const auto rows = host(d_rows, 1)[0];
+        const int pick = host(d_id, 1)[0];
+        bool ok = rows.n > 0 && rows.n <= rows.capacity, contains = false;
+        for (int j = 0; ok && j < rows.n; ++j) {
+            const int i = rows.id[j] - N;
+            ok = i >= 0 && i < N && map[i] == rows.id[j] && !std::memcmp(&rows.logit[j], &y[i], sizeof(float));
+            contains |= rows.id[j] == pick;
+        }
+        expect(ok && contains, "mx_screen_top1: exact mapped candidates and pick");
         cudaFree(d_x);
     }
     std::printf("head screen: %d/%d picks the full head's, log prob within %.2e; listed rows %s\n", found, trials, worst_lp,
@@ -802,7 +819,7 @@ void test_head_screen() {
         for (void* p : {(void*) d_h2, (void*) d_s2, (void*) d_s3}) cudaFree(p);
     }
     for (void* p : {(void*) d_head, (void*) d_screen, (void*) d_scr, (void*) d_y, (void*) d_xq, (void*) d_id, (void*) d_lp,
-                    (void*) d_list, (void*) d_cnt, (void*) d_ex})
+                    (void*) d_list, (void*) d_cnt, (void*) d_ex, (void*) d_map, (void*) d_rows})
         cudaFree(p);
     cudaStreamDestroy(st);
 }

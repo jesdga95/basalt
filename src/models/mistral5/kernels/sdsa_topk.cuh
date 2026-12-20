@@ -445,6 +445,102 @@ __device__ void top_select_cand_stage(TopRadixShared& sm, const uint64_t* __rest
     }
 }
 
+// Merge one source-ordered list of (float order key, position) pairs.
+// Each input word participates in all radix passes from registers.
+// Zero padding trails every real key, even keys with order value zero.
+template <int N, class Out>
+__device__ __forceinline__ void top_select_cached_stage(TopRadixShared& sm, const uint64_t* __restrict__ src, int n,
+                                                        uint32_t take, Out out) {
+    static_assert(N == 4 || N == 8 || N == 16);
+    static_assert(kTopThreads == 1024 && kTopHistBins == 2048);
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    uint32_t key[N];
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const int i = j * kTopThreads + tid;
+        key[j] = i < n ? uint32_t(src[i] >> 32) : 0;
+    }
+    sm.hist[tid] = sm.hist[tid + kTopThreads] = 0;
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < N; ++j) hist_add_warp(sm.hist, true, key[j] >> 21, lane);
+    // Some histogram updates are from other warps of this same CTA.
+    __syncthreads();
+    find_thr_bin_2048(sm, take);
+    uint32_t thr = sm.thr_bin << 21, mask = 0xffe00000u, want = sm.need;
+    if (want < sm.eq_total) {
+        sm.hist[tid] = sm.hist[tid + kTopThreads] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+            hist_add_warp(sm.hist, (key[j] & mask) == thr, (key[j] >> 10) & 2047u, lane);
+        __syncthreads();
+        find_thr_bin_2048(sm, want);
+        thr |= sm.thr_bin << 10;
+        mask |= 0x001ffc00u;
+        want = sm.need;
+    }
+    if (want < sm.eq_total) {
+        sm.hist[tid] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+            hist_add_warp(sm.hist, (key[j] & mask) == thr, key[j] & 1023u, lane);
+        __syncthreads();
+        find_thr_bin_1024(sm, want);
+        thr |= sm.thr_bin;
+        mask = 0xffffffffu;
+        want = sm.need;
+    }
+    // Reuse the histogram for two bitmaps. Transpose the register stripes
+    // into consecutive N-bit groups without moving any score or position.
+    constexpr int words = N * 32;
+#pragma unroll
+    for (int j = 0; j < N; ++j) {
+        const uint32_t k = key[j] & mask;
+        const uint32_t hi = __ballot_sync(0xffffffffu, k > thr);
+        const uint32_t eq = __ballot_sync(0xffffffffu, k == thr);
+        if (lane == 0) {
+            sm.hist[32 * j + warp] = hi;
+            sm.hist[32 * j + warp + words] = eq;
+        }
+    }
+    __syncthreads();
+    const int start = tid * N, i = start >> 5, shift = start & 31;
+    const uint32_t bits = (1u << N) - 1;
+    uint32_t keep = (sm.hist[i] >> shift) & bits;
+    uint32_t ties = (sm.hist[i + words] >> shift) & bits;
+    // The two fields are each bounded by 16384, so a single integer
+    // prefix scan gives exact counts of both higher and tied predecessors.
+    int total;
+    const int prefix = block_excl_scan(sm.wsum, __popc(keep) + (__popc(ties) << 16), total);
+    const int before = prefix >> 16;
+    int rank = (prefix & 65535) + min(before, int(want));
+    for (int left = int(want) - before; ties && left > 0; --left) {
+        keep |= ties & -ties;
+        ties &= ties - 1;
+    }
+    while (keep) {
+        const int index = start + __ffs(keep) - 1;
+        out(rank++, index, uint32_t(src[index] >> 32));
+        keep &= keep - 1;
+    }
+}
+
+template <bool Cached, class Out>
+__device__ __forceinline__ void top_select_list(TopRadixShared& sm, const uint64_t* src, int64_t n, uint32_t take, Out out) {
+    if constexpr (Cached) {
+        if (n <= 4096)
+            top_select_cached_stage<4>(sm, src, (int) n, take, out);
+        else if (n <= 8192)
+            top_select_cached_stage<8>(sm, src, (int) n, take, out);
+        else
+            top_select_cached_stage<16>(sm, src, (int) n, take, out);
+    } else {
+        top_select_cand_stage(sm, src, n, take, out);
+    }
+}
+
 // A monotone bucket of float order keys. Keep the original keys through all filtering.
 __device__ __forceinline__ uint32_t top_filter_bucket(uint32_t k) {
     if (k == 0x7fffffffu || k == 0x80000000u) return k >> 21;

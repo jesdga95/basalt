@@ -16,6 +16,7 @@
 namespace basalt::models::mistral5 {
 
 class Mistral5Model;
+struct PromptRefill;
 
 // Sole owner while the prompt borrows complete layers from a drained decode plan.
 // Both streams drain before return. Each bank ends in a separate read-ahead pad.
@@ -94,6 +95,8 @@ public:
     void new_request();
     bool has_draft_copies() const;
     bool has_saved_draft() const;
+    bool plan_refill(PromptRefill& plan, int bank) const;
+    void accept_refill(uint8_t*& device, const PromptRefill& plan);
     bool drop_saved_draft(std::string& err);
     bool priority_ready() const;
     bool prepare_copies(cudaStream_t stream, std::string& err, PromptLayers* held = nullptr);

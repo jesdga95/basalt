@@ -14,6 +14,7 @@
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "models/mistral5/proposal.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
@@ -39,6 +40,9 @@ constexpr int kGridRows = 16384;
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
     int R = 0;
+    bool prompt = false;
+    // Only a prompt chunk owns the prompt products. Wide verification always uses decode kernels.
+    bool prompt_rows(int rows) const { return prompt && rows > kRows; }
     bool combine_early = false;   // reduce routed rows before the mixer reuses their storage
     float *streams = nullptr;                                   // [R][kStreams][E]
     float *xa = nullptr, *xr = nullptr, *xf = nullptr;          // the mixer's, the routed experts' and the shared expert's input
@@ -78,9 +82,15 @@ struct Drafts {
     float* lp = nullptr;        // one probability or log probability per draft
     void* screen = nullptr;     // the head screen's scratch
     // The device and pinned layouts agree. Only the contiguous tail comes back.
+    static_assert(proposal::kDepth == kMaxDrafts);
     static constexpr int kPicks = kMaxDrafts + 1;
     static constexpr int kScores = kPicks + kMaxDrafts;
-    static constexpr size_t kBytes = (kScores + kMaxDrafts) * sizeof(int32_t);
+    static constexpr int kLists = kScores + kMaxDrafts;
+    static constexpr size_t kListBytes = kMaxDrafts * sizeof(kernels::MxScreenRows);
+    static constexpr size_t kBytes = kLists * sizeof(int32_t) + kListBytes;
+    static_assert(sizeof(proposal::Table) <= kListBytes && alignof(proposal::Table) <= alignof(int32_t));
+    bool collect = false;
+    int offered = 0;
     int32_t* io = nullptr;      // positions, anchor, picks, scores
     int32_t* io_h = nullptr;    // pinned
     float* lp_h = nullptr;      // pinned
@@ -101,13 +111,13 @@ struct Drafts {
     } cached_anchor;
 };
 
-/// What every session's work shares (they run on one stream, one call at a time): a session window's scratch (kSoloRows for a single session),
+/// What every session's work shares (they run on one stream, one call at a time): a session window's scratch,
 /// the drafter's chain scratch, the log probabilities' scratch; and the batch window's: the forward's rows, the head's logits
 /// of every row, the pinned staging of the rows' tokens and positions, the graphs by composition.
 struct BatchScratch {
     Work solo;
     Drafts draft;                 // its scratch only: each session keeps its io, its picks' log probabilities and its graphs
-    float* lp = nullptr;          // row_logprobs' scratch of solo.R rows
+    float* lp = nullptr;          // row_logprobs' scratch for a session window
     Work w;
     float* logits = nullptr;      // [rows][V]
     int32_t* io_h = nullptr;      // pinned [kStage][2][rows]
@@ -133,7 +143,7 @@ struct BatchScratch {
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err);
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err);
 
 class Session final : public model::BatchSession {
 public:
@@ -156,6 +166,13 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return w_.R; }
+    int max_lookup_window() const override {
+        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? w_.R : max_window();
+    }
+    int window_limit(int64_t pos) const override {
+        // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
+        return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
+    }
     bool window_cold() const override { return cold_window_; }
     bool copy_drafts() const override { return true; }
     int next_drafts(int fallback, int rows, int accepted) const override {
@@ -242,11 +259,6 @@ private:
     };
     const SdsaCache& seg_cache(const Seg& sg, int state) const;
     void stage_row_kv(int slot, bool mtp);
-    /// Whether `rows` rows run the prompt path's products: a prompt chunk's, never a window's (a batch window's rows run
-    /// the window kernels at any count, each row bitwise what it is alone).
-    // A long solo window now overlaps the short end of staged prompt sizes.
-    // Its scratch, unlike the prompt path, always uses the window products.
-    bool prompt_rows(const Work& w, int rows) const { return rows > kRows && &w != &w_ && segs_.empty(); }
     static model::Result stale() {
         return {model::Status::Error, "mistral5: a failed read left the conversation's state unknown: start it over"};
     }
@@ -257,7 +269,6 @@ private:
     /// pool or the card is short (nothing changed).
     bool ensure(int64_t positions, bool& refused, std::string& err);
     model::Result ensured(int64_t positions);
-    bool take_back(std::string& err);
     int64_t keys_of(int64_t last) const;
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
@@ -269,13 +280,14 @@ private:
     void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, int64_t prompt_end = 0,
               SnapshotRows cuts = {});
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
-    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, SnapshotRows cuts, bool packed);
+    void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, SnapshotRows cuts, bool packed, float* parallel);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
               float* out, bool xq = false, int state = -1, int64_t prompt_end = 0);
     void sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
-                   bool keys_only, bool xq = false, int state = -1, bool history = false);
+                   bool keys_only, bool xq = false, int state = -1, bool history = false, bool fragments = false);
     void moe(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, float* out);
-    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool packed = false);
+    void moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool packed = false, bool defer = false);
+    void prompt_products(Work& w, const MoeWeights& mw, int rows, float* dest, cudaStream_t st);
     void moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, float* out, const Mx8* warm = nullptr);
     const int32_t* moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool defer_send = false);
     void decode_send(Work& w, const MoeWeights& mw, int rows, bool ring, const int32_t* ids);
@@ -287,7 +299,7 @@ private:
     void state_view(core::RunningState& view, float* state, float* conv, float* last) const;
     bool prompt_end(std::string& err);
     void shared_expert(Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq = false);
-    void glu(Work& w, float* h, int64_t n);
+    void feed_window(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* y, bool xq);
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err, bool* compact = nullptr);
     // session_mtp.cpp
     bool mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, const float* h, std::string& err);
@@ -328,7 +340,7 @@ private:
     float* logits_ = nullptr;                // [w_.R][V]
     float* lp_ = nullptr;
     float* tap_ = nullptr;                   // [w_.R][E] the last window's rows' final normed states
-    float* h_last_ = nullptr;                // [E] the state of the row before mtp_next_
+    float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     bool cold_window_ = false;
     int win_rows_ = 0;

@@ -21,6 +21,9 @@ target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session 
   kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
+  add_executable(mistral5_proposal_test src/models/mistral5/proposal_test.cpp)
+  target_include_directories(mistral5_proposal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME mistral5_proposal_test COMMAND mistral5_proposal_test)
   add_executable(mistral5_prompt_pass_test src/models/mistral5/prompt_pass_test.cpp)
   target_include_directories(mistral5_prompt_pass_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_prompt_pass_test COMMAND mistral5_prompt_pass_test)

@@ -16,6 +16,7 @@
 //   6. a pool shared by every chain: sized by its bytes, never past what the chains can hold, and its victim the least
 //      recently used checkpoint across the chains, a chain's root only when nothing else is left.
 #include "basalt/program/conv_cache.hpp"
+#include "program/serve/park_checkpoints.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -36,6 +37,56 @@ void check(bool ok, const char* what) {
 
 int run_conv_cache_test() {
     std::printf("conv_cache_test\n");
+    {
+        using namespace basalt::core;
+        using basalt::program::serve::can_handoff_checkpoints;
+        using basalt::program::serve::put_ram_image;
+        std::vector<ConversationCheckpoint> checks(1);
+        checks[0].ids = {7, 8};
+        checks[0].state_a.resize(8);
+        checks[0].used = 42;
+        checks[0].anchor = true;
+        check(can_handoff_checkpoints(checks, 0) && !can_handoff_checkpoints(checks, 2),
+              "only a full switch may hand off the chain");
+        auto* state = checks[0].state_a.data();
+        ConversationCache cache(1 << 20, 2);
+        size_t bytes = 0;
+        check(!put_ram_image(cache, {}, 1 << 20, &checks, bytes) && checks.size() == 1 &&
+              checks[0].state_a.data() == state, "refusing the image restores the outgoing chain");
+        check(put_ram_image(cache, {}, 0, &checks, bytes) && checks.empty() && bytes == cache.bytes(),
+              "RAM park takes the entire chain and charges the saved image");
+        const auto image = cache.take(0);
+        check(image.checkpoints.size() == 1 && image.checkpoints[0].used == 42 &&
+              image.checkpoints[0].anchor && image.checkpoints[0].state_a.data() == state,
+              "handoff preserves the state allocation, anchor and stamp");
+    }
+    {
+        using namespace basalt::core;
+        static int locks = 0, unlocks = 0;
+        const HostRangeLock hook{
+            [](const void*, size_t n) { ++locks; return n / 2; },
+            [](const void*, size_t n) { if (n == 32) ++unlocks; }
+        };
+        ConversationCache cache(1 << 20, 2);
+        cache.set_lock(&hook, 1024);
+        auto prefix = std::make_shared<ConversationPrefix>();
+        prefix->storage.resize(64);
+        size_t cost = 0;
+        for (int id : {1, 2}) {
+            SavedConversation image;
+            image.live.ids = {42, id};
+            image.kv.resize(1);
+            image.kv[0].prefix = prefix;
+            cost += image.bytes();
+            check(cache.put(std::move(image)), "shared prefix park admitted");
+        }
+        check(cache.bytes() == cost && cache.locked_bytes() == 32 && cache.lock_skipped_bytes() == 32 && locks == 1,
+              "shared storage counts in both images but is locked only once");
+        (void) cache.take(0);
+        check(cache.locked_bytes() == 32 && !unlocks, "first image leaves the shared lock intact");
+        cache.clear();
+        check(cache.locked_bytes() == 0 && unlocks == 1, "last image releases the actual partial lock");
+    }
     {
         const std::vector<uint64_t> stamps = {1, 2, 3, 4, 5, 6, 7};   // chat A: root + six turns, one over
         check(eviction_victim(stamps.data(), stamps.size(), 6) == 1,

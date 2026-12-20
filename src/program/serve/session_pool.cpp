@@ -385,7 +385,7 @@ bool SessionRuntime::batch_running() const {
 }
 
 /// --draft-log FILE, opened once.
-FILE* SessionRuntime::draft_log() {
+FILE* Runtime::draft_log() {
     static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
     return f;
 }

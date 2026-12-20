@@ -131,6 +131,8 @@ public:
     }
     // the stdin reader thread and split-pipeline worker use this object's state: they end before the object does
     virtual ~Runtime();
+    // Use one buffered file for the initial draw and all slot windows.
+    static std::FILE* draft_log();
     int execute();
     Flow dispatch();
     int run_requests();
@@ -436,6 +438,12 @@ public:
         return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size() ||
                text_tokenizer.is_special(id)
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
+    }
+    int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
+                      const int32_t* drafts, int count, bool prompt_numbers = false) const {
+        const int k = index.propose_series(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
+                                           [this](std::string_view s) { return text_tokenizer.whole_id(s); }, prompt_numbers);
+        return k > 0 && count > 0 && out[0] != drafts[0] ? 0 : k;
     }
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence

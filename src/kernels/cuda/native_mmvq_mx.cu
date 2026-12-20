@@ -10,6 +10,7 @@
 // variants replay the exact same tree, so every output is bitwise identical across warp counts, row block sizes, load
 // widths, and column counts.
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/q8_1_warp.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
 
@@ -228,11 +229,11 @@ __device__ __forceinline__ T mx_input(const T* p) {
 /// BF16_U4 uses 16-byte cache-streaming loads for BF16. GATHER: the block's rows are w_base's rows gather[row0 + i]
 /// (written at row0 + i as before), each the bits it has in place.
 template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, bool VERIFY = false, bool PAIRS = false,
-          bool COHERENT_X = false>
+          bool COHERENT_X = false, bool CODES = false>
 __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* x_base,
                                               float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
                                               int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
-                                              const int* __restrict__ gather = nullptr) {
+                                              const int* __restrict__ gather = nullptr, float cap = 0.f) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(WPB == 8 || WPB == 16 || WPB == 32);
     static_assert(RPB == 8 || RPB == 16);
@@ -413,11 +414,18 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             else s_part[i * (WPB + 1) + wp_hi * 8 + wp_lo] = val;
         }
         __syncthreads();
-        for (int idx = tid; idx < 8 * RPB; idx += kThreads) {
+        // For activation codes each CTA holds two independent 16-row tiles. A full
+        // warp reads a whole 32-value block, retaining the same FP32 reduction.
+        static_assert(!CODES || (TY == 46 && CT == 1 && RPB == 16 && VERIFY && !GATHER && !PAIRS));
+        for (int emit = CODES ? int(threadIdx.x) : tid;
+             emit < (CODES ? ncols * 32 : 8 * RPB); emit += kThreads) {
+            const int idx = CODES ? ((emit >> 5) * 16 + (emit & 15)) : emit;
             const int row = idx & (RPB - 1), col = idx / RPB;
             if (col0 + 8 * ct + col >= ncols) continue;
             constexpr int stride = VERIFY ? 128 : 1;
-            const float* p = s_part + (VERIFY ? (idx ^ ((idx >> 2) & 24)) : idx * (WPB + 1));
+            // All emitting warps are in the first tile's subgroup, ncols <= 4.
+            const float* tile = CODES ? s_part + ((emit >> 4) & 1) * (128 * WPB) : s_part;
+            const float* p = tile + (VERIFY ? (idx ^ ((idx >> 2) & 24)) : idx * (WPB + 1));
             float wv[8];
 #pragma unroll
             for (int w = 0; w < 8; ++w) {
@@ -433,7 +441,14 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             }
             const float r0 = __fadd_rn(__fadd_rn(wv[0], wv[4]), __fadd_rn(wv[2], wv[6]));
             const float r1 = __fadd_rn(__fadd_rn(wv[1], wv[5]), __fadd_rn(wv[3], wv[7]));
-            y_base[(int64_t) (col0 + 8 * ct + col) * y_col_stride + row0 + row] = __fadd_rn(r0, r1);
+            const float total = __fadd_rn(r0, r1);
+            if constexpr (CODES) {
+                const float v = fmaxf(cap * tanhf(total / cap), 0.f);
+                half2* ds = reinterpret_cast<half2*>(y_base) + 9 * ((col * y_col_stride + row0) / 32);
+                q8_1_warp(v * v, ds, reinterpret_cast<int8_t*>(ds + 1), emit & 31);
+            } else {
+                y_base[(int64_t) (col0 + 8 * ct + col) * y_col_stride + row0 + row] = total;
+            }
         }
     }
 #else
@@ -466,6 +481,18 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
     mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, verify, PAIRS, Width != 0>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
                                              (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT, (int) threadIdx.x,
                                              s_part);
+}
+
+template <int WPB>
+__global__ void __launch_bounds__(64 * WPB) mx_up_codes_kernel(const uint8_t* __restrict__ w, const uint32_t* x,
+                                                               float* __restrict__ y, int rows, int cols, float cap) {
+    __shared__ float planes[2 * 128 * WPB];
+    const int part = int(threadIdx.x) / (32 * WPB);
+    const int tid = int(threadIdx.x) % (32 * WPB);
+    pdl_launch_dependents();
+    pdl_wait();
+    mx_mmvq_stage<46, 1, WPB, false, 16, false, true, false, true, true>(
+        w, x, y, 3072, cols, 864, rows, int(blockIdx.x) * 32 + part * 16, 0, tid, planes + part * 128 * WPB, nullptr, cap);
 }
 
 /// Two equal-shape matrices sharing one Q8_1 input: blockIdx.y selects matrix 0 or 1, blockIdx.z the column tile.
@@ -545,7 +572,10 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
         // - <= 2*sms blocks (nb>=48) or multi-wave rows of nb>=96: 16 warps/block fits 2 blocks/SM in one wave and
         //   widens contiguous per-row bursts without spilling into a partial 32-warp tail wave (a [18432 x 3072] at
         //   T=1: 41.0 -> 38.9 us; [3072 x 1536]: 8.2 -> 6.1 us; a [262144 x 3072] head: 537 -> 500 us).
-        const bool narrow_32w = ct == 1 && nb >= 128 && sms > 0 && blocks <= sms / 4;
+        // The 512-row index and key projections also underfill a wave.
+        // At K=3072 each of the 32 warps gets three complete steps.
+        const bool index = n_in == 3072 && n_out == 512 && ncols <= 4;
+        const bool narrow_32w = ct == 1 && (nb >= 128 || index) && sms > 0 && blocks <= sms / 4;
         const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
         const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
         if (ct == 1) {
@@ -880,6 +910,17 @@ bool native_mxfp8_full32(const uint8_t* w, const void* xq, float* y, int K, int 
 
 void native_mxfp8_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     launch<46>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool native_mxfp8_relu_q8_1(const uint8_t* w, const void* xq, void* yq, int rows, int cols, float cap, void* stream) {
+    const auto s = static_cast<cudaStream_t>(stream);
+    if ((rows != 4096 && rows != 12288) || cols < 1 || cols > 4 || !(cap > 0.f) || !w || !xq || !yq || xq == yq ||
+        (reinterpret_cast<uintptr_t>(w) & 7) || (reinterpret_cast<uintptr_t>(xq) & 3) || (reinterpret_cast<uintptr_t>(yq) & 3)) return false;
+    launch_pdl(mx_up_codes_kernel<16>, dim3(rows / 32), dim3(1024), 0, s, w, static_cast<const uint32_t*>(xq),
+               static_cast<float*>(yq), rows, cols, cap);
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("MXFP8 activation launch: ") + cudaGetErrorString(e));
+    return true;
 }
 
 void native_mxfp8_mmvq_pair(const void* weights0, const void* weights1, const void* x_q8_1, float* y0, float* y1,

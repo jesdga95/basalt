@@ -60,7 +60,11 @@ Pick host_pick(const float* logits, const float* bias, const RouterArgs& a) {
     std::vector<double> s(n), b(n);
     for (int e = 0; e < n; ++e) {
         s[e] = std::isnan(logits[e]) ? 0.0 : score(logits[e], a.gate);
-        b[e] = std::isnan(logits[e]) ? -INFINITY : s[e] + (bias ? bias[e] : 0.f);
+        // Softmax ranks the FP32 sum of logit and bias. Two sums can tie even when
+        // their FP64 values differ. Keep the unbiased weight calculation in FP64.
+        const float offset = bias ? bias[e] : 0.f;
+        const double rank = a.gate == RouterGate::Softmax ? logits[e] + offset : s[e] + offset;
+        b[e] = std::isnan(logits[e]) ? -INFINITY : rank;
     }
     std::vector<int> idx(n);
     std::iota(idx.begin(), idx.end(), 0);
@@ -249,6 +253,26 @@ int main() {
         return 77;
     }
     if (!test_select() || !bf16_logits()) return 1;
+    // A bias smaller than half an ulp leaves the eighth place tied. One ulp breaks the tie.
+    {
+        constexpr int NE = 384, K = 8;
+        RouterArgs a;
+        a.n_expert = NE, a.k = K, a.gate = RouterGate::Softmax;
+        std::vector<float> logits(NE), bias(NE);
+        std::fill_n(logits.data(), K - 1, 2.f);
+        logits[K - 1] = logits[NE - 1] = 1.f;
+        Dev<float> dl(logits), dw(K);
+        Dev<int32_t> di(K);
+        for (float offset : {0x1p-25f, 0x1p-23f}) {
+            bias[NE - 1] = offset;
+            Dev<float> db(bias);
+            router_select(dl.p, db.p, 1, a, di.p, dw.p, nullptr);
+            if (cudaGetLastError() != cudaSuccess) return 1;
+            const Pick want = host_pick(logits.data(), bias.data(), a);
+            if (want.ids.back() != (offset == 0x1p-25f ? K - 1 : NE - 1)) return 1;
+            compare("biased softmax", NE, K, (int) a.gate, true, 1, di.down(K), dw.down(K), {want}, false);
+        }
+    }
     // The largest selection spans exactly as many ranks as there are warp maxima.
     // First distribute tied winners across all warps, then put them all in the last warp.
     {

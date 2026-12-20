@@ -348,16 +348,34 @@ int64_t deep_document_point(const std::vector<int32_t>& ids, int64_t turn, int64
     return document_prefix(ids, turn, marker, bytes, true, kDeepDocumentLimit);
 }
 
-// A bounded extension can capture its last line during the same staged
-// pass. Leave a checkpoint for the turn end. A document hint never grants
-// permission to reuse a prefix on its own.
+// Only the final staged pass can save a prefix. Its normal running-state
+// check rejects an intermediate pass or a final tail read as windows.
+// For a long extension let the usual cache eviction policy rotate an
+// older leaf. Retain the spare slots rule on short reads.
+constexpr bool append_checkpoint(int64_t from, int64_t turn, size_t held, int capacity) {
+    if (from < 1024 || turn > kDeepDocumentLimit || turn <= from || turn - from <= 832 ||
+        capacity < 6 || held > (size_t) capacity) return false;
+    return turn - from > 4096 || held + 2 <= (size_t) capacity;
+}
+
+// With a spare slot retain part of the new section in case it gets
+// edited. A point before the final pass is automatically ignored.
+constexpr int64_t append_fallback(int64_t from, int64_t point) {
+    if (point <= from || from < 1024 || point > kDeepDocumentLimit) return -1;
+    const int64_t back = std::min<int64_t>((point - from) / 64, 256) * 32;
+    return back >= 64 ? point - back : -1;
+}
+
+// A document hint never grants permission to reuse a prefix on its own.
 template<class Bytes>
 int64_t appended_document_point(const std::vector<int32_t>& ids, int64_t from, int64_t turn, int64_t marker,
                                 const Bytes& bytes, size_t held, int capacity) {
-    if (from < 1024 || turn <= from || turn - from <= 832 || turn - from > 4096 ||
-        capacity < 6 || held > (size_t) capacity - 2) return -1;
+    if (!append_checkpoint(from, turn, held, capacity)) return -1;
     const int64_t at = document_prefix(ids, turn, marker, bytes, true, kDeepDocumentLimit);
-    return at >= from + 3 && at < turn ? at : -1;
+    if (at < from + 3 || at >= turn) return -1;
+    // Full prompt chunks start at multiples of 16 relative to the
+    // restored state. Leave a complete convolution history at the cut.
+    return turn - from <= 4096 ? at : from + (at - from) / 16 * 16;
 }
 
 /// The exact edge of the final projected media block, using the same pad run as prefill.

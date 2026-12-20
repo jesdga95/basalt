@@ -63,13 +63,20 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 
 }  // namespace
 
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, int slots, bool frozen) {
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req) {
     Sizing z;
-    z.slots = std::max(1, slots);
+    z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
+    if (z.slots == 1 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    z.pool = z.cells + (uint64_t) z.slots * slot_bytes(g, mtp, z.slots == 1 ? kSoloRows : kRows);
-    z.need = z.cells + core::policy::slot_state_room(slot_bytes(g, mtp, z.slots == 1 ? kSoloRows : kRows), z.slots, frozen) + batch_bytes(g, z.batch_rows, context) + kModuleRoom;
+    // Admission and the pool still count the whole context. A single card's automatic copies can use
+    // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
+    if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
+        !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+        z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
+    const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+    z.pool = z.cells + (uint64_t) z.slots * state;
+    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     return z;
 }
 
@@ -80,16 +87,15 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
 }
 
 core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot,
-                                        bool single_card, bool automatic) {
+                                        bool single_card) {
     core::ExpertTier::Reserve res;
-    res.homes = res.copies = sizing.need;
-    const bool solo = sizing.slots == 1 && single_card;
-    if (!solo || automatic) {
-        // In automatic mode, the long-context prompt may borrow the extension slots.
-        res.homes += PromptPath::reserve_bytes(g, context, solo) + (solo ? 128 * kMiB : 0);
-        res.per_off = 2 * slot;
-    }
-    res.beside_homes = (solo ? sizing.need : res.homes) - kModuleRoom;
+    res.copies = sizing.need - sizing.lendable;
+    // Leave room for a prompt chunk and two layers of off-card experts.
+    res.homes = sizing.need + PromptPath::reserve_bytes(g, context, sizing.slots == 1 && single_card);
+    res.per_off = 2 * slot;
+    // attach() still needs the full sum for plan_ext(). On reclaim the session is already
+    // backed, so a copies-only tier needs just the module allowance above its free floor.
+    res.beside_homes = res.homes - kModuleRoom;
     res.modules = kModuleRoom;
     return res;
 }
@@ -159,8 +165,8 @@ bool Mistral5Model::draft_vocab(std::string& err) {
                           note.empty() ? "" : (note + ")").c_str());
         return true;
     }
-    // spare rows after the list's: a request's tokens the list lacks (draft_ctx). Until given a token they repeat the
-    // list's last row and token, which ties lose to the row itself.
+    // The initial gather requires valid indices. The solo screen masks the spare rows after that gather:
+    // a repeated token loses an argmax tie but still contributes to the softmax and the shortlist.
     dbase_ = (int64_t) ids.size();
     dctx_.init(V, ids.data(), dbase_, kDraftCtxRows, kDraftCtxPromptRows);
     ids.resize((size_t) (dbase_ + kDraftCtxRows), ids.back());
@@ -183,23 +189,32 @@ bool Mistral5Model::draft_vocab(std::string& err) {
     return true;
 }
 
-void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream) {
-    if (!dctx_.on() || !head_screen_) return;
+bool Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream) {
+    if (!dctx_.on() || !head_screen_) return true;
     const std::lock_guard<std::mutex> lock(dctx_mu_);
-    if (prompt) dctx_.prompt(prompt, n);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (prompt) {
+        const int64_t prior = dctx_.rows();
+        dctx_.prompt(prompt, n);
+        // prompt() may release every occupied row, including when it queues nothing new.
+        // Invalidate those IDs before publishing the replacement rows on this same stream.
+        if (prior && !dctx_.rows() && slots_ == 1 && !batch_rows_ &&
+            cudaMemsetAsync(dmap_ + dbase_, 0xff, (size_t) prior * sizeof(*dmap_), s) != cudaSuccess)
+            return false;
+    }
     if (pick >= 0) dctx_.note(pick);
     const int64_t at = dbase_ + dctx_.rows();
     const std::vector<int32_t> ids = dctx_.take(prompt ? 1 : kDraftCtxMin, 1);
-    if (ids.empty()) return;
+    if (ids.empty()) return true;
     const int64_t k = (int64_t) ids.size(), rb = (int64_t) mx8_bytes(1, head_.K);
-    const cudaStream_t s = (cudaStream_t) stream;
     // the rows first, then the map: a draft read in between scores a token's row as its old token, some token's own row
     // staged in page-locked memory at the rows' own offset, so the copy never holds the host back
     std::copy(ids.begin(), ids.end(), dctx_host_ + (at - dbase_));
-    cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s);
+    if (cudaMemcpyAsync(dctx_ids_ + (at - dbase_), dctx_host_ + (at - dbase_), (size_t) k * 4, cudaMemcpyHostToDevice, s) != cudaSuccess)
+        return false;
     kernels::gather_rows(head_.w, rb, dctx_ids_ + (at - dbase_), k, const_cast<uint8_t*>(dhead_.w) + at * rb, s);
     basalt::kernels::mx_screen_pack_rows(dhead_.w, (int) head_.K, dhead_.rows, at, k, head_screen_, s);
-    cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s);
+    return cudaMemcpyAsync(dmap_ + at, dctx_ids_ + (at - dbase_), (size_t) k * 4, cudaMemcpyDeviceToDevice, s) == cudaSuccess;
 }
 
 void* Mistral5Model::device_buf(uint64_t bytes) {
@@ -450,15 +465,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
     // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
     // then every slot's state is left free at the start.
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req.sessions, req.diag_tier_frozen);
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
+    verify_rows_ = sz.verify_rows;
     kv_pool_.pool.set_budget(sz.pool);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_, slots_ == 1 ? kSoloRows : kRows) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0);
+                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
@@ -547,7 +563,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     }
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
-    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot, req.gpus.cards.size() <= 1, req.expert_cache <= 0);
+    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot, req.gpus.cards.size() <= 1);
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
@@ -567,9 +583,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
     // (every layer against two).
     const bool solo = slots_ == 1 && req.gpus.cards.size() <= 1;
-    prompt_reserve_bytes_ = prompt_loan_slot_ = 0;
-    // Match tier_reserve: solo fixed placement can fall back to reading windows.
-    if (tier_->main_card_homes() > 0 && (!solo || req.expert_cache <= 0)) {
+    prompt_reserve_bytes_ = 0;
+    if (tier_->main_card_homes() > 0) {
         int max_off = 0;
         const int layers = (int) pack_.experts.size();
         for (int l = 0; l < layers; ++l) {
@@ -578,13 +593,6 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 off += tier_->locate(l, e).dev == nullptr;
             max_off = std::max(max_off, off);
         }
-        if (solo && req.expert_cache <= 0 && !tier_->frozen()) {
-            // With the extensions closed, two more sets of off-card rows may need
-            // staging. Count them up front and credit only currently open copies.
-            max_off = std::max(max_off, pack_.geo.n_expert - tier_->main_card_homes());
-            prompt_loan_slot_ = stage_slot_;
-            for (const auto& l : pack_.experts) prompt_loan_slot_ = std::min<uint64_t>(prompt_loan_slot_, l.blob_bytes);
-        }
         prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_, solo) + 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
@@ -592,6 +600,9 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (dmap_) {   // the head's rows are on the card now
         kernels::gather_rows(head_.w, (int64_t) mx8_bytes(1, head_.K), dmap_, dhead_.rows, const_cast<uint8_t*>(dhead_.w), nullptr);
         if (cudaDeviceSynchronize() != cudaSuccess) return {model::Status::Error, "mistral5: the draft head's rows did not copy"};
+        if (head_screen_ && slots_ == 1 && !batch_rows_ &&
+            cudaMemset(dmap_ + dbase_, 0xff, (size_t) dctx_.cap() * sizeof(*dmap_)) != cudaSuccess)
+            return {model::Status::Error, "mistral5: the spare draft rows could not be masked"};
     }
     if (head_screen_) {   // the draft head is on the card now
         basalt::kernels::mx_screen_pack(draft_head().w, (int) pack_.geo.n_embd, draft_head().rows, head_screen_, nullptr);
@@ -630,11 +641,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
 }
 
 uint64_t Mistral5Model::prompt_room() const {
-    uint64_t held = prompt_->held_bytes();
-    if (prompt_loan_slot_) {
-        const int64_t permanent = (int64_t) pack_.experts.size() * tier_->main_card_homes();
-        held += (uint64_t) std::max<int64_t>(0, tier_->slots() - permanent) * prompt_loan_slot_;
-    }
+    const uint64_t held = prompt_->held_bytes();
     return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
 }
 

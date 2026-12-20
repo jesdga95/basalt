@@ -36,12 +36,23 @@
 namespace basalt::program::serve {
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
+constexpr int32_t kMediaMagic = 0x31495653;
+
+/// What a request's embeddings file has ahead of a picture's record or a video's `parts` records: its identity, which
+/// stands for the rows in the conversation's picture keys. With `rows` > 0 no records follow: each part is `rows` rows
+/// that a conversation held here has read (rows_needed names the media it does not).
+struct MediaHead {
+    int32_t magic = 0, parts = 0, rows = 0, zero = 0;
+    uint64_t id = 0;
+};
 
 class SessionRuntime;
 
-/// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid.
+/// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid. No rows: the request
+/// named the picture only (MediaHead); `item` is its place among the request's pictures and videos.
 struct Block {
     int64_t at = 0;
+    int item = 0;
     std::shared_ptr<const std::vector<float>> rows;
     uint64_t hash = 0;
     int n_rows = 0;
@@ -170,7 +181,6 @@ public:
     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
-    FILE* draft_log();
 private:
     bool model_reply(long long reserve, int64_t slots, std::string* reply);
     bool memory_reply(long long reserve, int64_t slots, std::string* reply);
@@ -208,6 +218,7 @@ public:
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return rt_.session().max_window(); }
+    int max_lookup_window() const { return rt_.session().max_lookup_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
     int64_t most_rows() const;
@@ -327,6 +338,8 @@ public:
 
 private:
     Flow prepare_image() override;
+    int64_t held_tokens();
+    std::string rows_needed(int64_t from) const;
     Flow admit_room() override;
     Flow decode() override;
     Flow complete_begin() override;

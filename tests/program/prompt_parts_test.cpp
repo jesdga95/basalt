@@ -40,6 +40,17 @@ int run_prompt_parts_test() {
         check(find(4096) == 4080, "whole line at token boundary");
         ids[4079] = 27;
         check(find(4096) == 3968, "a token spanning the line stays intact");
+        using basalt::program::serve::append_checkpoint;
+        using basalt::program::serve::append_fallback;
+        using basalt::program::serve::appended_document_point;
+        check(!append_checkpoint(1024, 1856, 0, 6) && append_checkpoint(1024, 1857, 4, 6) &&
+              !append_checkpoint(1024, 1857, 5, 6), "short append needs two spare slots and a fresh staged pass");
+        check(append_checkpoint(1024, 8192, 6, 6) && !append_checkpoint(1024, 8192, 6, 5),
+              "long append may replace an older leaf");
+        check(appended_document_point(ids, 1027, 8192, kTurn, bytes, 6, 6) == 8051,
+              "long append aligns relative to the restored cut");
+        check(append_fallback(1024, 9216) == 5120 && append_fallback(1024, 33792) == 25600 &&
+              append_fallback(1024, 1151) < 0, "append fallback stays near the final pass");
         using basalt::program::serve::short_document_point;
         using basalt::program::serve::interior_document_point;
         ids[639] = 28;

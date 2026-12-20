@@ -82,6 +82,44 @@ struct Part {
     }
 };
 
+// The destination belongs solely to this capture. First-touch one segment
+// ahead in the idle pool while the host downloads the preceding segment.
+// Every byte still comes from the device, even after a preempted batch.
+struct FirstTouch {
+    static constexpr size_t stripe = 2 * 1024 * 1024;
+    uint8_t* p;
+    size_t n;
+    static void run(void* ptr, int job, int, const std::atomic<bool>& stop) {
+        const auto& span = *static_cast<const FirstTouch*>(ptr);
+        const size_t lo = size_t(job) * stripe, end = std::min(lo + stripe, span.n);
+        for (size_t j = lo; j < end; j += 4096) {
+            if (stop.load(std::memory_order_relaxed)) return;
+            span.p[j] = 0;
+        }
+    }
+};
+
+inline bool direct_ahead(core::ConversationBuffer& to, const uint8_t* cells, Workers& workers) {
+    uint8_t* prev = nullptr;
+    size_t count = 0, offset = 0;
+    auto copy = [&] {
+        return !count || core::device_copy(prev, cells + offset, count, cudaMemcpyDeviceToHost) == cudaSuccess;
+    };
+    const bool ok = to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
+        FirstTouch span{p, n};
+        const bool start = n >= FirstTouch::stripe;
+        if (start)
+            workers.idle_start(FirstTouch::run, &span, int((n + FirstTouch::stripe - 1) / FirstTouch::stripe));
+        const bool copied = copy();
+        if (start) (void) workers.idle_finish(&span);  // drain on both success and failure
+        prev = p;
+        count = n;
+        offset = at;
+        return copied;
+    });
+    return ok && copy();
+}
+
 inline bool read(core::ConversationBuffer& to, const uint8_t* cells, cudaStream_t stream,
                  Workers* workers, size_t reservation, size_t warm = 0) {
     const size_t bytes = to.size();
@@ -92,6 +130,7 @@ inline bool read(core::ConversationBuffer& to, const uint8_t* cells, cudaStream_
     const bool eligible = workers && workers->active_workers() > 1 &&
                           bytes - warm >= 2 * kHalf && reservation >= 2 * kHalf;
     Scratch scratch(eligible ? Alloc::try_locked_block(reservation) : nullptr, GiveBack{reservation});
+    if (eligible && !scratch && !warm) return direct_ahead(to, cells, *workers);
     const size_t direct = scratch ? warm : bytes;
     if (direct && !to.visit(0, direct, [&](uint8_t* p, size_t n, size_t at) {
             return core::device_copy(p, cells + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;

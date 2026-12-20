@@ -165,6 +165,19 @@ void test_idx_scores_parity(cudaStream_t st) {
         }
     }
 
+    // One FP32 query row holds up to four E4M3 fragments. Include an unscored row and odd key counts.
+    float* fragments = zeros<float>(kH * kIdxDim);
+    for (int nr = 1; nr <= 4; ++nr) {
+        ck(cudaMemsetAsync(d_sc_dec, 0, (size_t) nr * n_keys * sizeof(float), st), "clear fragment scores");
+        idx_prepare(d_q, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_qpos, nr, kH, 0.04419417f, strided, fragments, d_qw,
+                    st, true);
+        idx_scores(fragments, d_qw, d_qpos, nr, kH, kTop, strided, n_keys, d_sc_dec, n_keys, st, true);
+        ck(cudaStreamSynchronize(st), "idx_scores fragments");
+        const auto got = host(d_sc_dec, (size_t) nr * n_keys);
+        expect(!std::memcmp(got.data(), h_wide.data(), got.size() * sizeof(float)), "index fragments match wide scores");
+    }
+    cudaFree(fragments);
+
     // Verify row 0 against FP64 CPU reference.
     const auto h_idx = host(cache.idx, (size_t) n_keys * kIdxRowBytes);
     const auto h_qf = host(d_qf, (size_t) kH * kIdxDim);

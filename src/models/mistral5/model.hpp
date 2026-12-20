@@ -112,7 +112,8 @@ public:
     /// (`pick`, -1 none) noted, the tokens the subset lacks given spare rows (their head rows, their 2-bit copy and their
     /// map entries rewritten on `stream`). Rows only ever hold a token's own row, so a slot's draft read alongside picks
     /// from rows that are some token's.
-    void draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
+    /// A single-slot screened head masks unused rows. Its batched picker requires ordinary IDs.
+    bool draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, void* stream);
     const float* readout() const { return readout_; }
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
@@ -133,7 +134,7 @@ public:
     /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
-    int window_rows() const { return batch_rows_ ? batch_rows_ : kSoloRows; }
+    int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.
     cudaStream_t stream() const { return stream_; }
@@ -148,7 +149,7 @@ public:
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
     /// Device bytes KV growth leaves free for a prompt chunk: a guaranteed chunk's buffers and the staging of the experts
-    /// off the card, less the open prompt workspace and releasable copies; 0 when the card holds only copies, which a prompt
+    /// off the card, less the open prompt workspace; 0 when the card holds only copies, which a prompt
     /// borrows instead.
     uint64_t prompt_room() const;
 
@@ -189,14 +190,13 @@ private:
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
     uint64_t prompt_reserve_bytes_ = 0;
-    uint64_t prompt_loan_slot_ = 0;   // conservative bytes per releasable extension slot
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
-    int slots_ = 1, batch_rows_ = 0;
+    int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows;
     cudaStream_t stream_ = nullptr, side_ = nullptr;
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::unique_ptr<PromptPath> prompt_;
@@ -212,24 +212,24 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
-uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
+uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context);
 
 /// The device bytes batch_init takes (the sessions' shared scratch) for `rows` batch rows.
-uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp);
+uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp);
 
 /// What the start sizes beside the experts' tier for a context: the slots, the rows of a batch window, the KV pool's cells
 /// and budget, and `need`, the bytes the tier keeps free beside its copies (cells, the slots' state room, the shared scratch
 /// and the kernel modules' room). One function sizes the start and its dry run.
 struct Sizing {
-    int slots = 1, batch_rows = 0;
-    uint64_t cells = 0, pool = 0, need = 0;
+    int slots = 1, batch_rows = 0, verify_rows = kRows;
+    uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
 };
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, int slots, bool frozen);
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.
 core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot,
-                                        bool single_card, bool automatic);
+                                        bool single_card);
 /// The MTP head's draft-vocabulary token list (--draft-vocab FILE, else the shipped one; none or no list: empty, the whole
 /// head), cut to a multiple of 16, with the list's `path` and a `note` on a list skipped. A non-empty return is the error.
 std::string read_draft_ids(int n_vocab, std::vector<int32_t>& ids, std::string& path, std::string& note);

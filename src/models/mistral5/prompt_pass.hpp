@@ -118,8 +118,16 @@ constexpr PromptPass joined_pass(int offered, int piece, int width, int capacity
     if (width == piece && offered > piece + 320)
         return {2, capacity >= 2 ? std::min(offered, 2 * piece) : piece};
     const auto ordinary = prompt_pass(offered, piece, width, capacity);
-    if (width * 2 == piece && offered > 3 * piece && can_join(offered, piece))
+    if (width * 2 == piece && offered > 3 * piece && can_join(offered, piece)) {
+        // Join the final piece only when every chunk fits. Otherwise
+        // leave at least one full chunk beside the tail, so an earlier
+        // document checkpoint can still use the final pass's scratch.
+        if (offered <= 4 * piece) {
+            const int chunks = (offered + width - 1) / width;
+            return {chunks, capacity >= chunks ? offered : ordinary.rows};
+        }
         return {6, capacity >= 6 ? 3 * piece : ordinary.rows};
+    }
     return ordinary;
 }
 

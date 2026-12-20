@@ -533,20 +533,8 @@ bool Runtime::batch_round() {
             SlotWin w;   // each slot's own record: a window's marks (its emit, its reading) are not the next slot's
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
-            // A history extension can cross a KV page beyond the ordinary window backed at swap-in.
-            // If the extra page does not fit, keep decoding within the original reservation.
-            auto& session = slot_session(b);
-            if (!w.reading && w.T > session.max_window()) {
-                const auto extra = session.kv_back(w.d.pos + w.T);
-                if (extra.status == basalt::model::Status::Refused) {
-                    const auto start = w.round0;
-                    w = SlotWin{};
-                    w.round0 = start;
-                    slot_window_begin(b, w, session.max_window());
-                } else if (!extra.ok()) {
-                    return failed(extra.message);
-                }
-            }
+            if (const auto r = back_window(slot_session(b), w, [&](int limit) { slot_window_begin(b, w, limit); }); !r.ok())
+                return failed(r.message);
             stats_lookups_begin();
             basalt::core::WindowParts wp0{}, wp1{};
             w.have_parts = slot_session(b).window_parts(wp0);

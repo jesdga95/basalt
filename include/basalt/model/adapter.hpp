@@ -148,6 +148,9 @@ struct DecodeRequest {
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
     bool probe_first_draft = false;   ///< allow a sampled solo chain to stop after a weak first pick
+    /// Unconstrained solo requests only. With tree_accepted, allow the session to sample a prefix of its own
+    /// proposals. On success return the actual number of rows checked including the anchor, between 2 and n_tokens.
+    int* proposal_rows = nullptr;
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -341,8 +344,10 @@ public:
     /// (`(n_vocab + 31) / 32` words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the
     /// session's active logit bias for this draw; pass `nullptr` to keep it).
     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
-    /// The rows a decode window may hold; 1 when the session drafts nothing.
+    /// The rows of a neural draft window, including the anchor. One when drafting is off.
     virtual int max_window() const { return 1; }
+    /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
+    virtual int max_lookup_window() const { return max_window(); }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
@@ -435,8 +440,9 @@ public:
     virtual Result save_park_cells(std::vector<core::ConversationKv>& kv, int64_t positions, core::ConversationSegmentPool*) {
         return save_cells(kv, positions);
     }
-    /// Only for an untiered, single-slot branch. The session may share a
-    /// resident prefix if it saves the affected bytes before any overwrite.
+    /// For a single session with no disk spill. A funded segment pool
+    /// permits lending resident bytes until the first overwrite. A new
+    /// prefix made without a pool must own all its bytes on the host.
     virtual Result save_branch_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                      core::ConversationSegmentPool* pool, int64_t, bool) {
         return save_park_cells(kv, positions, pool);

@@ -1,5 +1,6 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/prompt_refill.hpp"
 #include "models/mistral5/decode_copies.hpp"
 
 #include "basalt/core/window_sync.hpp"
@@ -619,6 +620,28 @@ bool TierExperts::has_draft_copies() const { return impl_->extra != nullptr; }
 bool TierExperts::has_saved_draft() const { return impl_->saved != nullptr; }
 
 bool TierExperts::drop_saved_draft(std::string& err) { return impl_->drop_saved(err); }
+
+bool TierExperts::plan_refill(PromptRefill& plan, int bank) const {
+    const auto& p = *impl_;
+    return p.off && p.incremental && p.learn_layers == PromptRefill::layer && p.n_layers == p.learn_layers + 1 &&
+           p.n_expert == PromptRefill::experts && p.draft_bytes == PromptRefill::bytes &&
+           !p.saved && !p.extra && !p.tried && p.tier->peers().empty() && plan.plan(*p.tier, bank);
+}
+
+// Both prompt streams have drained. Defer publication to add_draft, which
+// also rechecks the live mapping, the VRAM floor and the KV growth guard.
+void TierExperts::accept_refill(uint8_t*& device, const PromptRefill& plan) {
+    auto& p = *impl_;
+    PromptRefill live;
+    if (!device || !plan.count || !plan_refill(live, plan.count) || live.host != plan.host) return;
+    p.draft_copy.assign((size_t) p.n_expert, nullptr);
+    int i = 0;
+    for (int e = 0; e < p.n_expert; ++e)
+        if (plan.host[e]) p.draft_copy[e] = device + i++ * p.draft_bytes;
+    p.saved = device;
+    device = nullptr;
+    basalt::log::info("basalt mistral5", "draft copies staged during prompt: %d experts", i);
+}
 
 bool TierExperts::priority_ready() const { return impl_->routed.priority_ready(); }
 

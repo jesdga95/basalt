@@ -1,4 +1,4 @@
-// src/kernels/cuda/sampler_compact.cuh - filter before sorting for solo windows.
+// src/kernels/cuda/sampler_compact.cuh - filter before sorting for Mistral5 solo windows.
 #pragma once
 #include "sampler_wide.cuh"
 #include "basalt/kernels/sampler_compact.hpp"
@@ -118,7 +118,7 @@ compact_collect(const float* __restrict__ logits, const SamplerParams p, Compact
     }
 }
 
-template <bool bounded>
+template <bool bounded, bool drawn = false>
 __global__ void __launch_bounds__(kCompactCap)
 compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __restrict__ out) {
     const int i = threadIdx.x, t = blockIdx.x;
@@ -227,12 +227,60 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
         }
         __syncthreads();
         const double prefix = (w > 0 ? warp_incl[w-1] : 0.) + (lane > 0 ? lane_excl : 0.);
-        const double thr = (double) philox_uniform(p.seed, row_counter(p, t)) * warp_incl[31];
-        const bool hit = i < n && thr < prefix + term;
+        const double u = (double) philox_uniform(p.seed, row_counter(p, t));
+        const double total = warp_incl[31];
+        bool hit = i < n && u * total < prefix + term;
+        if constexpr (drawn) {
+            // C=1 on the floor path. The same sparse overlaps and strict
+            // threshold as sampler_wide_out_kernel, one thread per sorted ID.
+            if (t < p.n_drawn) {
+                __shared__ int pos[4], accepted;
+                __shared__ double common[4];
+                if (i < 4) {
+                    pos[i] = n;
+                    common[i] = 0.;
+                }
+                if (i == 0) {
+                    accepted = -1;
+                    pi = n;
+                }
+                __syncthreads();
+                const int id = (int) item;
+                double q = 0.;
+                const double prob = term / total;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    if (i < n && p.q_ids[4*t+j] == id) {
+                        q = (double) p.q_p[4*t+j];
+                        pos[j] = i;
+                        common[j] = fmin(prob, q);
+                    }
+                }
+                if (i < n && id == p.drafts[t] && q > 0. &&
+                    (prob >= q || (double) philox_uniform(p.seed, row_counter(p, t), kPhiloxKeep) * q < prob))
+                    accepted = i;
+                __syncthreads();
+                if (accepted >= 0) {
+                    if (i == accepted) out[t] = id;
+                    return;
+                }
+                double before = 0., overlap = 0.;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    overlap += common[j];
+                    if (pos[j] < i) before += common[j];
+                }
+                const double mass = 1. - overlap;
+                hit = i < n && mass > 0. && prob > q && u * mass < (prefix / total - before) + (prob - q);
+            }
+        }
         const unsigned hits = __ballot_sync(kFullMask, hit);
         if (lane == 0 && hits) atomicMin(&pi, w*32 + __ffs(hits) - 1);
         __syncthreads();
-        if (i == pi) out[t] = (int) item;
+        if (i == pi && (!drawn || i < n)) out[t] = (int) item;
+        if constexpr (drawn) {
+            if (i == 0 && pi == n) out[t] = -1;
+        }
     }
 }
 
@@ -243,12 +291,14 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     const bool bounded = p.top_k > 32 && p.top_k <= kSamplerNarrowMax &&
                          p.top_p > 0.f && p.top_p <= 1.f && p.min_p >= 0.f && p.min_p <= 1.f;
     const bool floor = p.top_k <= 0 && p.top_p == 1.f && p.min_p > 0.f && p.min_p <= 1.f;
+    const bool drawn = floor && p.draw_drafts && p.n_drawn > 0 && p.n_drawn < rows && p.q_n == 4 &&
+                       p.drafts && p.q_ids && p.q_p;
     if ((!bounded && !floor) || vocab != kCompactVocab || rows < 1 || rows > 32 ||
         !logits || !out || !scratch || (uintptr_t) scratch % alignof(CompactRow) ||
         bytes < (size_t) rows * sizeof(CompactRow) || p.greedy ||
         !(p.temperature >= .25f && p.temperature <= 2.f) || p.think_temperature >= 0.f ||
         p.penalty_last_n != 0 || p.row_offsets || p.row_seeds || p.row_counters ||
-        p.allow_mask || p.top_ids || p.n_top || p.n_drawn || p.drafts || p.q_ids || p.q_p ||
+        p.allow_mask || p.top_ids || p.n_top || (!drawn && (p.n_drawn || p.drafts || p.q_ids || p.q_p)) ||
         p.xtc_prob > 0.f || p.tfs_z > 0.f || (p.typical_p > 0.f && p.typical_p < 1.f) ||
         p.top_a > 0.f || p.dyna_low != p.dyna_high || p.smooth_factor > 0.f) return false;
     const cudaStream_t s = (cudaStream_t) stream;
@@ -259,6 +309,7 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     else compact_limit<false><<<rows, kCompactGroups, 0, s>>>(r, p);
     compact_collect<<<grid, kCompactThreads, 0, s>>>(logits, p, r);
     if (bounded) compact_draw<true><<<rows, kCompactCap, 0, s>>>(r, p, out);
+    else if (drawn) compact_draw<false, true><<<rows, kCompactCap, 0, s>>>(r, p, out);
     else compact_draw<false><<<rows, kCompactCap, 0, s>>>(r, p, out);
     return true;
 }

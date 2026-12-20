@@ -87,7 +87,8 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         int k = n[i];
         if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
         if (k == 0) continue;
-        m_.draft_ctx(nullptr, 0, anchors[i], stream_);
+        if (!m_.draft_ctx(nullptr, 0, anchors[i], stream_))
+            return {model::Status::Error, "mistral5: the draft vocabulary update failed"};
         s->ds_.pending = k;
         on.push_back(s), at.push_back(i);
         most = std::max(most, k);
@@ -191,15 +192,18 @@ void Session::draft_chain(int n, int64_t keys, int first) {
         const Mx8& head = m_.draft_head();
         float* lp = ds_.lp + j;
         bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
+        auto* lists = reinterpret_cast<bk::MxScreenRows*>(ds_.io + Drafts::kLists);
         bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
-                           m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
+                           m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_, ds_.collect ? lists + j : nullptr);
     }
-    cudaMemcpyAsync(ds_.io_h + Drafts::kPicks, ds_.io + Drafts::kPicks, (size_t) (kMaxDrafts + n) * 4,
+    const size_t bytes = ds_.collect ? 2 * kMaxDrafts * 4 + n * sizeof(bk::MxScreenRows) : (kMaxDrafts + n) * 4;
+    cudaMemcpyAsync(ds_.io_h + Drafts::kPicks, ds_.io + Drafts::kPicks, bytes,
                     cudaMemcpyDeviceToHost, stream_);
 }
 
 model::Result Session::draft_ready(int64_t pos, int& n) {
     ds_.cached_anchor.clear();
+    ds_.offered = 0;
     ds_.pending = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     n = std::min({n, m_.drafts(), kMaxDrafts});
@@ -219,7 +223,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
-    m_.draft_ctx(nullptr, 0, anchor, stream_);
+    if (!m_.draft_ctx(nullptr, 0, anchor, stream_))
+        return {model::Status::Error, "mistral5: the draft vocabulary update failed"};
     if (!m_.experts()->begin_draft(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
     const bool split = probe && n >= 2 && n <= 3 && m_.slots() == 1 && m_.batch_rows() == 0 &&
@@ -237,7 +242,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_pass(int first, int n, int64_t keys) {
     std::string err;
     static_assert(kMaxDrafts < 16);
-    const uint64_t key = ((uint64_t) keys << 8) | ((uint64_t) first << 4) | (uint64_t) n;
+    const uint64_t key = ((uint64_t) keys << 9) | ((uint64_t) ds_.collect << 8) | ((uint64_t) first << 4) | (uint64_t) n;
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
@@ -290,6 +295,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
         const float v = ds_.lp_h[i];
         conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
     }
+    ds_.offered = ds_.collect ? n : 0;
     // In a solo chain the D2H tail starts after the pinned positions and
     // anchor. Publish only after every pass has synchronized successfully.
     if (n > 0 && m_.slots() == 1 && !m_.batch_rows() && !m_.experts()->peer() && g_.n_embd == 3072)

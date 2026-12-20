@@ -195,7 +195,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
 // early-stop bound, but keep lookup comparisons and reported timing estimates unbiased.
 double DraftPolicy::neural_rate(int t, double expected) const {
     const double rate = expected / cost_ms(t);
-    return wide_verify_ && timed_ && max_t_ == 4 && round_ >= 8 && seen_[t] == round_ ? rate * 1.015 : rate;
+    return wide_verify_ && timed_ && t <= 4 && round_ >= 8 && seen_[t] == round_ ? rate * 1.015 : rate;
 }
 
 int DraftPolicy::window(const float* chance, int n) const {
@@ -279,6 +279,7 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     t = std::clamp(t, 1, kMaxT);
     observe_cost(t, round_ms);
     if (lookup) {
+        if (!match) return;   // a series has no suffix match to train
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
         bad_[b] = kDecay * bad_[b] + (accepted < t - 1 ? 1.0 : 0.0);
