@@ -395,9 +395,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     c.weights = d.bytes;
 
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
-    const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, free_b);
     if (!p.why.empty()) {
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
@@ -414,7 +413,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
     c.kv_per_token = cell_bytes(g, kv, mtp);
-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
+    const core::ExpertTier::Reserve r = tier_reserve(sz);
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);

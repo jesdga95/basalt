@@ -337,6 +337,15 @@ int main() {
     {
         constexpr uint64_t one = 3000, per_off = 200, keep = 5000;
         constexpr int64_t n = 128;
+        CHECK(!staging_possible(n * per_off - 1, one, per_off, n));
+        CHECK(staging_possible(n * per_off, one, per_off, n));
+        CHECK(staging_possible(n * per_off, per_off, one, n));
+        CHECK(staging_possible(0, one, 0, n));
+        // With no room even for staging, the decode budget still holds ten homes per layer.
+        const auto h_decode = homes_beside(2199, 1200, 92, 0, 512);
+        CHECK(!staging_possible(2199, 92, 6, 512) && h_decode == 10);
+        CHECK(plan_homes(512, (int) h_decode, 0, 66, -1).file == 436);
+        CHECK(plan_homes(512, (int) h_decode, 0, 512, -1).main == 0);
         CHECK(homes_beside(100000, keep, one, 0, n) == slots_beside(100000, keep, one, n));
         CHECK(homes_beside(1000000, keep, one, one, n) == 0);
         CHECK(homes_beside(1000000, keep, one, per_off, 0) == 0);
