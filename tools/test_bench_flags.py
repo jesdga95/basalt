@@ -154,6 +154,15 @@ class BenchFlags(unittest.TestCase):
         self.assertNotIn("--resident-experts", cmd)
         self.assertNotIn("--grammar", cmd)
 
+    def test_empty_workload_selectors_are_rejected(self):
+        for flag, valid in (("-p", "16k"), ("-t", "prose")):
+            for args in ((flag, ","), (flag, valid, flag, "")):
+                with self.subTest(args=args):
+                    r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                                        "--print-command", *args, "--", "test"], capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 2)
+                    self.assertIn(f"{flag} needs at least one", r.stderr)
+
     def test_grammar_fixture_enables_grammar_and_stays_opt_in(self):
         self.assertNotIn("--grammar", self.command("-t", "conv,struct,prose"))
         cmd = self.command("-t", "grammar")
