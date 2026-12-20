@@ -64,6 +64,13 @@ int main() {
     void* r = alloc_region(bytes, backing, note2, "region_test_no_such_dir/arena", 0, b2, n2);
     check(r == nullptr && b2 == nullptr && n2 == 0 && !note2.empty(), "a shared arena without a hash is refused");
 
+    constexpr uint64_t GiB = 1ull << 30;
+    check(pin_reserve(0, PinMapping::SingleVmm) == GiB + GiB / 2 &&
+          pin_reserve(47 * GiB, PinMapping::SingleVmm) == GiB + GiB / 2 &&
+          pin_reserve(100 * GiB, PinMapping::SingleVmm) == 2 * GiB + GiB / 2,
+          "single-adapter host VMM keeps a 512 MiB cushion above the larger of 1 GiB and two percent");
+    check(pin_reserve(100 * GiB) == 5 * GiB && pin_reserve(100 * GiB, PinMapping::Shared) == 5 * GiB,
+          "portable registrations and shared mappings keep five percent");
     uint64_t limit = 0;
     std::string why;
     const bool budgeted = pin_budget(limit, why);
