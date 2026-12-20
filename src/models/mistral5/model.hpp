@@ -6,6 +6,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
 #include "basalt/model/adapter.hpp"
+#include "basalt/model/split_hooks.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
@@ -88,7 +89,7 @@ class TierExperts;
 class PromptPath;
 struct BatchScratch;
 
-class Mistral5Model final : public model::LoadedModel {
+class Mistral5Model final : public model::LoadedModel, private model::SplitHooks {
 public:
     Mistral5Model();
     ~Mistral5Model() override;
@@ -98,6 +99,7 @@ public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
     model::PeerHooks* peer() const override;
+    std::string gpu_report(int card) const override;
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
@@ -120,6 +122,27 @@ public:
     const float* output_norm() const { return output_norm_; }
     KvFmt kv_fmt() const { return kv_; }
     int device() const { return device_; }
+    /// The cards the run divides the blocks over: 1, or the split's cards with gpu-mode split.
+    int cards() const { return split_mode_ ? (int) devices_.size() : 1; }
+    bool split() const { return split_mode_; }
+    bool split_mode() const { return split_mode_; }
+    /// The card that runs `block` (0 with one card).
+    int card_of_block(size_t block) const;
+    /// Card `card`'s blocks [begin, end).
+    int block_begin(int card) const;
+    int block_end(int card) const;
+    /// The CUDA device card `card` runs on (the main device with one card, and with --diag-gpu-same for every card).
+    int card_device(int card) const { return card >= 0 && card < (int) devices_.size() ? devices_[(size_t) card] : device_; }
+    /// The first global MoE layer of card `card`'s tier.
+    int tier_lo(int card) const { return card >= 0 && card < (int) moe_lo_.size() ? moe_lo_[(size_t) card] : 0; }
+    /// The MoE layers of card `card`'s blocks (its tier's MTP layer follows on card 0).
+    int tier_block_layers(int card) const {
+        return card >= 0 && card < (int) tier_n_.size() ? tier_n_[(size_t) card] : pack_.geo.n_moe;
+    }
+    /// The tier layers on card `card`, including the MTP block's on card 0 when it runs.
+    int tier_layers(int card) const { return tier_block_layers(card) + (card == 0 && mtp_ ? 1 : 0); }
+    /// Global MoE layer `global_moe`'s local tier layer on its card.
+    int moe_local(int global_moe) const;
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier_.get(); }
@@ -156,6 +179,15 @@ public:
     uint64_t prompt_room() const;
 
 private:
+    // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
+    model::SplitSpec split_spec(const model::GpuCards& c) const override;
+    bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
+    std::string split_part(size_t card) const override;
+
+    struct DevBuf {
+        void* ptr = nullptr;
+        int device = 0;
+    };
     float* small(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err);
     bool mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m, std::string& err);
     bool bf16(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m, std::string& err);
@@ -173,7 +205,7 @@ private:
     MtpWeights mtp_w_;
     bool mtp_ = false;
     int drafts_ = 0;
-    std::vector<void*> dev_;
+    std::vector<DevBuf> dev_;
     uint16_t* embd_host_ = nullptr;
     uint16_t* embd_dev_ = nullptr;
     Mx8 head_;
@@ -204,6 +236,13 @@ private:
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<BatchScratch> batch_;
     mutable core::SharedKvPool kv_pool_;
+    // ---- gpu-mode split: the cut, the cards' devices and the per-card index maps
+    std::vector<int> cut_first_, devices_, moe_lo_, tier_n_, gdp_lo_, gdp_n_, sdsa_lo_, sdsa_n_;
+    std::vector<uint64_t> split_need_;
+    mutable std::vector<uint64_t> split_room_;
+    mutable model::SplitSpec split_spec_;
+    const model::LoadRequest* req_ = nullptr;
+    bool split_same_ = false, split_mode_ = false;
 };
 
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.

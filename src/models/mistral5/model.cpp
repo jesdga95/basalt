@@ -6,12 +6,14 @@
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/split_plan.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -112,12 +114,140 @@ Mistral5Model::~Mistral5Model() {
     tier_.reset();
     if (tier_rows_) cudaFreeHost(tier_rows_);
     if (dctx_host_) cudaFreeHost(dctx_host_);
-    for (void* p : dev_) cudaFree(p);
+    for (const DevBuf& d : dev_) {
+        const core::OnDevice on(d.device);
+        cudaFree(d.ptr);
+    }
     if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
 model::PeerHooks* Mistral5Model::peer() const { return tier_.get(); }
+
+std::string Mistral5Model::gpu_report(int card) const {
+    if (card < 0) return {};
+    if (split()) return split_report((size_t) card);
+    auto* p = peer();
+    return p ? p->peer_report((size_t) card) : std::string();
+}
+
+int Mistral5Model::card_of_block(size_t block) const {
+    if (!split()) return 0;
+    const int card = block_owner(cut_first_, (int) pack_.geo.blocks.size(), (int) block);
+    return card < 0 ? 0 : card;
+}
+
+int Mistral5Model::block_begin(int card) const {
+    if (!split()) return 0;
+    return card_block_range(cut_first_, (int) pack_.geo.blocks.size(), card).begin;
+}
+
+int Mistral5Model::block_end(int card) const {
+    if (!split()) return (int) pack_.geo.blocks.size();
+    return card_block_range(cut_first_, (int) pack_.geo.blocks.size(), card).end;
+}
+
+int Mistral5Model::moe_local(int global_moe) const {
+    if (!split()) return global_moe;
+    return basalt::models::mistral5::moe_local(pack_.geo, cut_first_, global_moe);
+}
+
+model::SplitSpec Mistral5Model::split_spec(const model::GpuCards& c) const {
+    if (!req_) return {};
+    const Geometry& g = pack_.geo;
+    const int64_t want = req_->max_context > 0 ? req_->max_context : kDefaultContext;
+    const bool with_mtp = g.mtp_layers > 0 && req_->spec >= 2;
+    std::vector<uint64_t> free_per_card;
+    free_per_card.reserve(c.cards.size());
+    for (const model::GpuCards::Card& card : c.cards) {
+        const core::OnDevice on(card.device);
+        size_t free_b = 0, total_b = 0;
+        const uint64_t r = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess ? free_b : 0;
+        free_per_card.push_back(r);
+    }
+    const SplitPlan plan = split_spec_of(pack_, g, *req_, kv_, want, slots_, batch_rows_, with_mtp, free_per_card, c.cards,
+                                         c.diag_same, reserve_mib_);
+    split_spec_ = plan.spec;
+    split_room_ = plan.room;
+    return plan.spec;
+}
+
+bool Mistral5Model::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) {
+    const Geometry& g = pack_.geo;
+    const int blocks = (int) g.blocks.size();
+    const int n = (int) devices.size();
+    if (n < 2) {
+        err = "gpu-mode split: fewer than two cards";
+        return false;
+    }
+    if (blocks < n) {
+        err = "gpu-mode split: " + std::to_string(blocks) + " layers over " + std::to_string(n) + " cards";
+        return false;
+    }
+    if ((int) cut.first.size() != n) {
+        err = "gpu-mode split: the cut does not match the cards";
+        return false;
+    }
+    if (cut.first[0] != 0) {
+        err = "gpu-mode split: the cut does not start at layer 0";
+        return false;
+    }
+    for (int c = 0; c < n; ++c) {
+        const int begin = cut.first[(size_t) c];
+        const int end = c + 1 < n ? cut.first[(size_t) c + 1] : blocks;
+        if (begin < 0 || begin > blocks || end > blocks || end <= begin) {
+            err = "gpu-mode split: the cut leaves a card no layers";
+            return false;
+        }
+    }
+    cut_first_ = cut.first;
+    devices_ = devices;
+    split_same_ = true;
+    for (int d : devices_) split_same_ = split_same_ && d == devices_[0];
+    if (split_spec_.fixed.size() >= (size_t) n && !split_spec_.layer.empty()) {
+        split_need_.assign((size_t) n, 0);
+        for (int c = 0; c < n; ++c) {
+            const BlockRange r = card_block_range(cut_first_, blocks, c);
+            uint64_t need = split_spec_.fixed[(size_t) c];
+            for (int b = r.begin; b < r.end && b < (int) split_spec_.layer.size(); ++b)
+                need += split_spec_.layer[(size_t) b];
+            split_need_[(size_t) c] = need;
+        }
+    } else {
+        split_need_ = cut.need;
+        split_need_.resize((size_t) n, 0);
+    }
+    moe_lo_.assign((size_t) n, 0);
+    tier_n_.assign((size_t) n, 0);
+    gdp_lo_.assign((size_t) n, 0);
+    gdp_n_.assign((size_t) n, 0);
+    sdsa_lo_.assign((size_t) n, 0);
+    sdsa_n_.assign((size_t) n, 0);
+    for (int c = 0; c < n; ++c) {
+        moe_lo_[(size_t) c] = moe_lo_of(g, cut_first_, c);
+        tier_n_[(size_t) c] = basalt::models::mistral5::tier_block_layers(g, cut_first_, c);
+        gdp_lo_[(size_t) c] = gdp_lo_of(g, cut_first_, c);
+        gdp_n_[(size_t) c] = gdp_n_of(g, cut_first_, c);
+        sdsa_lo_[(size_t) c] = sdsa_lo_of(g, cut_first_, c);
+        sdsa_n_[(size_t) c] = sdsa_n_of(g, cut_first_, c);
+    }
+    split_mode_ = true;
+    std::string line = "layer split:";
+    for (int c = 0; c < n; ++c) {
+        const BlockRange r = card_block_range(cut_first_, blocks, c);
+        line += " layers " + std::to_string(r.begin) + ".." + std::to_string(r.end - 1) + " on CUDA" +
+                std::to_string(devices_[(size_t) c]);
+        if (c + 1 < n) line += ",";
+    }
+    basalt::log::info("basalt mistral5", "%s", line.c_str());
+    return true;
+}
+
+std::string Mistral5Model::split_part(size_t card) const {
+    if (card >= split_need_.size()) return {};
+    return "with their experts and caches (" + model::gib(split_need_[card]) + ")" +
+           (card == 0 ? ", embedding, head, drafter, vision" : "");
+}
 
 bool Mistral5Model::experts_off() const { return experts_ && experts_->off_card(); }
 
@@ -207,12 +337,14 @@ void Mistral5Model::draft_ctx(const int32_t* prompt, int64_t n, int32_t pick, vo
 }
 
 void* Mistral5Model::device_buf(uint64_t bytes) {
+    int dev = device_;
+    cudaGetDevice(&dev);
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) {
         cudaGetLastError();
         return nullptr;
     }
-    dev_.push_back(p);
+    dev_.push_back({p, dev});
     return p;
 }
 
@@ -232,7 +364,9 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    int dev = device_;
+    cudaGetDevice(&dev);
+    it.device = dev;
     reads.add(it);
     return static_cast<float*>(p);
 }
@@ -254,7 +388,9 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    int dev = device_;
+    cudaGetDevice(&dev);
+    it.device = dev;
     reads.add(it);
     m = {static_cast<const uint8_t*>(p), rows, K};
     weight_bytes_ += t->bytes;
@@ -278,7 +414,9 @@ bool Mistral5Model::bf16(const std::string& name, int64_t rows, int64_t K, core:
     it.off = t->offset;
     it.bytes = t->bytes;
     it.dev = p;
-    it.device = device_;
+    int dev = device_;
+    cudaGetDevice(&dev);
+    it.device = dev;
     reads.add(it);
     m = {static_cast<const uint16_t*>(p), rows, K};
     weight_bytes_ += t->bytes;
@@ -332,8 +470,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     const Geometry& g = pack_.geo;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
-    if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer)
-        return fail("a second card runs in --gpu-mode peer only");
     desc_.arch = "mistral5";
     desc_.n_layers = (int64_t) g.blocks.size();
     desc_.n_embd = g.n_embd;
@@ -352,14 +488,36 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int file = reads.file_fd(fd_);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
+    // the context and the card layout are settled before any weights are placed: an invalid context is refused before the
+    // load reads a byte, and the split's cut tells every tensor its card
+    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    if (want < 1024 || (g.context_length > 0 && want > g.context_length))
+        return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
+    const program::VramReserve reserve =
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
+    reserve_mib_ = reserve.mib;
+    slots_ = std::max(1, req.sessions);
+    const bool with_mtp = g.mtp_layers > 0 && req.spec >= 2;
+    drafts_ = with_mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
+    batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() >= 2) {
+        if (req.expert_cache > 0)
+            return fail("gpu-mode split does not run --expert-cache (each card's tier would cap its copies)");
+        req_ = &req;
+        const bool opened = split_open(req.gpus, err);
+        req_ = nullptr;
+        if (!opened) return fail(err);
+    }
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
     {
+        const core::OnDevice on(device_);
         const TensorRef* t = pack_.find("token_embd");
         if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
         core::LoadItem it;
         it.file = file;
         it.off = t->offset;
         it.bytes = t->bytes;
+        it.device = device_;
         core::MappedTable embd;
         if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt mistral5", "the token embedding",
                                         [&](uint64_t b) { return device_buf(b); }, embd, err))
@@ -368,14 +526,18 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         embd_dev_ = static_cast<uint16_t*>(embd.dev);
         reads.add(it);
     }
-    if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
-        !(readout_ = small("readout", kStreams, reads, file, err)))
-        return fail(err);
+    {
+        const core::OnDevice on(device_);
+        if (!mx8("output", V, E, reads, file, head_, err) || !(output_norm_ = small("output_norm", (uint64_t) E, reads, file, err)) ||
+            !(readout_ = small("readout", kStreams, reads, file, err)))
+            return fail(err);
+    }
 
     const GdpShape& gs = g.gdp;
     int n_gdp = 0, n_sdsa = 0;
     blocks_.assign(g.blocks.size(), BlockWeights{});
     for (size_t i = 0; i < g.blocks.size(); ++i) {
+        const core::OnDevice on(card_device(card_of_block(i)));
         BlockWeights& w = blocks_[i];
         w.b = g.blocks[i];
         const std::string b = "blk." + std::to_string(w.b.layer) + ".";
@@ -402,22 +564,22 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         }
         if (w.b.moe >= 0) {
             if (!(w.ffn_norm = S("ffn_norm", (uint64_t) E)) || !ports(b, "ffn", reads, file, w.ffn, err) ||
-                !(w.moe.read = S("moe_read", kStreams)) || !moe(b, w.b.moe, reads, file, w.moe, err))
+                !(w.moe.read = S("moe_read", kStreams)) || !moe(b, moe_local(w.b.moe), reads, file, w.moe, err))
                 return fail(err);
         }
     }
     // the MTP block: drafts with --spec 2 or more
-    if (g.mtp_layers > 0 && req.spec >= 2) {
+    if (with_mtp) {
+        const core::OnDevice on(device_);
         MtpWeights& m = mtp_w_;
         const std::string b = "mtp.";
         auto S = [&](const std::string& n, uint64_t f) { return small(b + n, f, reads, file, err); };
         if (!(m.enorm = S("enorm", (uint64_t) E)) || !(m.hnorm = S("hnorm", (uint64_t) E)) || !(m.norm = S("norm", (uint64_t) E)) ||
             !(m.attn_norm = S("attn_norm", (uint64_t) E)) || !(m.ffn_norm = S("ffn_norm", (uint64_t) E)) ||
             !mx8(b + "eh_proj", E, 2 * E, reads, file, m.eh, err) || !sdsa(b, reads, file, m.sdsa, err) ||
-            !moe(b, g.n_moe, reads, file, m.moe, err))
+            !moe(b, split() ? mtp_tier_layer(g, cut_first_) : g.n_moe, reads, file, m.moe, err))
             return fail(err);
         mtp_ = true;
-        drafts_ = std::min({req.spec - 1, g.mtp_depth, kMaxDrafts});
         if (!draft_vocab(err)) return fail(err);
         // the drafts pick from the draft head through a 2-bit copy of its rows: the rows near the copy's best scored exactly
         const int64_t dv = dmap_ ? dhead_.rows : V;
@@ -433,20 +595,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
+        const core::OnDevice on(device_);
         if (!g.vision) return fail("--vision: the pack has no image encoder");
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
     }
+    if (split()) return fail("gpu-mode split: cut and placed the layers, but per-card tiers and sessions are not enabled yet");
 
     // the context: what the weights leave, less the card's spare
-    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    if (want < 1024 || (g.context_length > 0 && want > g.context_length))
-        return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
     if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
