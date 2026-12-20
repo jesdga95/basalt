@@ -255,7 +255,10 @@ __global__ void pin_fill_kernel(uint16_t* p, int64_t n, uint32_t seed, bool f16)
 __global__ void pin_differ_kernel(const float* a, const float* b, int64_t n, int64_t rows, int64_t ld, int* differ) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n * rows; i += (int64_t) gridDim.x * blockDim.x) {
         const int64_t r = i / n, c = i - r * n;
-        if (__float_as_uint(a[r * ld + c]) != __float_as_uint(b[r * ld + c])) *differ = 1;
+        if (__float_as_uint(a[r * ld + c]) != __float_as_uint(b[r * ld + c])) {
+            atomicExch(differ, 1);
+            return;
+        }
     }
 }
 
@@ -307,11 +310,11 @@ bool same_bits(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a, const cublasLt
 // The index of the first candidate that passes same_bits on random data, -1 when none does, -2 when the card has no
 // room for the test.
 int first_same_bits(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a,
-                    const std::vector<cublasLtMatmulHeuristicResult_t>& cands, cudaDataType_t dt, int64_t N, int64_t K,
+                    const cublasLtMatmulHeuristicResult_t* cands, int count, cudaDataType_t dt, int64_t N, int64_t K,
                     int64_t ldy) {
     auto up = [](size_t v) { return (v + 255) & ~(size_t) 255; };
     size_t ws = 0;
-    for (const auto& r : cands) ws = std::max(ws, r.workspaceSize);
+    for (int i = 0; i < count; ++i) ws = std::max(ws, cands[i].workspaceSize);
     const size_t wb = up((size_t) N * K * 2), xb = up((size_t) PIN_T * K * 2), yb = up((size_t) PIN_T * ldy * 4);
     uint8_t* mem = nullptr;
     cudaStream_t s = nullptr;
@@ -331,8 +334,8 @@ int first_same_bits(cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a,
         pin_fill_kernel<<<256, 256, 0, s>>>(W, N * K, 0x5EEDu, f16);
         pin_fill_kernel<<<256, 256, 0, s>>>(X, PIN_T * K, 0xC0FFEEu, f16);
         found = -1;
-        for (size_t i = 0; i < cands.size() && found == -1; i++)
-            if (same_bits(op, a, cands[i].algo, dt, N, K, ldy, W, X, Y0, Y1, wsp, ws, differ, s)) found = (int) i;
+        for (int i = 0; i < count && found == -1; i++)
+            if (same_bits(op, a, cands[i].algo, dt, N, K, ldy, W, X, Y0, Y1, wsp, ws, differ, s)) found = i;
         cudaStreamSynchronize(s);
         cudaStreamDestroy(s);
     }
@@ -367,7 +370,8 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     cublasLtMatmulHeuristicResult_t rs[16]{};
     int got = 0;
     if (ok) ok = cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, 16, rs, &got) == CUBLAS_STATUS_SUCCESS;
-    std::vector<cublasLtMatmulHeuristicResult_t> cands;   // K reduction in one pass, valid at every width; best first
+    // Compact valid candidates in heuristic order. NVCC 13.0 crashes compiling a vector of these results.
+    int count = 0;
     for (int i = 0; ok && i < got; i++) {
         int sp = 0;
         size_t ret = 0;
@@ -375,14 +379,14 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
             cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sp, sizeof sp, &ret) ==
                 CUBLAS_STATUS_SUCCESS &&
             sp == 1 && valid_at_probed_widths(p.op, p.a, rs[i].algo, dt, N, K, ldy))
-            cands.push_back(rs[i]);
+            rs[count++] = rs[i];
     }
     if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
     if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
     if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
-    ok = ok && !cands.empty();              // none: every width takes cublasGemmEx
+    ok = ok && count > 0;              // none: every width takes cublasGemmEx
     if (ok) {
-        const int same = first_same_bits(p.op, p.a, cands, dt, N, K, ldy);
+        const int same = first_same_bits(p.op, p.a, rs, count, dt, N, K, ldy);
         if (same == -1)
             basalt::log::warn("basalt", "prefill gemm: no algorithm gives a %lld x %lld product's rows the same bits at "
                                         "every window width: the heuristic's first runs",
@@ -391,7 +395,7 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
             basalt::log::warn("basalt", "prefill gemm: no room to test a %lld x %lld product's algorithms for the same bits "
                                         "at every window width: the heuristic's first runs",
                               (long long) N, (long long) K);
-        const cublasLtMatmulHeuristicResult_t& pick = cands[same > 0 ? same : 0];
+        const cublasLtMatmulHeuristicResult_t& pick = rs[same > 0 ? same : 0];
         p.algo = pick.algo;
         p.need_ws = pick.workspaceSize;
     }
