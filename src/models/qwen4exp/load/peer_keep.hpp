@@ -4,6 +4,7 @@
 // after its tier loads, so the tier's term is 0 there; the dry run (memory_plan) reads the card idle, so its tier term
 // carries the tier's own loads.  Both sides sum through this one sizing: the plan's room and the start's room leave the
 // same terms out.
+#include <algorithm>
 #include <cstdint>
 
 namespace basalt::models::qwen4exp::engine_local {
@@ -20,25 +21,33 @@ inline uint64_t peer_keep_bytes(const PeerKeep& k, bool first) {
     return (sum + ((uint64_t) 1 << 20) - 1) >> 20 << 20;   // whole MiB
 }
 
+// The automatic plan already includes backed prompt slots and swap places. A smaller explicit
+// budget packs experts first, with swap places beside them when physical RAM allows.
+inline uint64_t peer_arena_estimate(uint64_t planned, uint64_t budget, uint64_t experts, uint64_t lend, uint64_t spares) {
+    if (!budget) return planned;
+    if (budget < experts + spares) return (std::min)(budget, experts) + spares;
+    return (std::min)(budget, experts + spares + lend);
+}
+
 /// Inputs for estimating the page-table VRAM (`pin_mapping_bytes`) a peer card must reserve before its expert tier fills:
 ///   - Post-`resident_load` (`before_resident_load == false`): exact `pin_mapping_bytes(pin_pending_bytes)` (0 when host
-///     VMM mapped the complement on the main card only after 53e98419e, or when the complement is pageable).
+///     VMM mapped the complement on the main card only, or when the complement is pageable).
 ///   - Pre-`resident_load` (`before_resident_load == true`, e.g. `--peer-exclusive` where `pin_pending_bytes == 0`):
 ///     0 when single/peer host VMM will map on the main card only (`host_vmm_main_only`), or
-///     `pin_mapping_bytes(complement_est_bytes)` when portable registration will map the RAM complement across every card.
+///     `pin_mapping_bytes(arena_est_bytes)` when portable registration will map the RAM complement across every card.
 struct PeerPinMapAsk {
     uint64_t pin_pending_bytes = 0;
     bool before_resident_load = false;
     bool host_vmm_main_only = false;
     bool resident_pin = false;
-    uint64_t complement_est_bytes = 0;
+    uint64_t arena_est_bytes = 0;
 };
 
 inline uint64_t peer_pin_map_bytes(const PeerPinMapAsk& a, uint64_t (*map_bytes)(uint64_t)) {
     if (a.pin_pending_bytes > 0) return map_bytes(a.pin_pending_bytes);
     if (!a.before_resident_load) return 0;
     if (!a.resident_pin || a.host_vmm_main_only) return 0;
-    return map_bytes(a.complement_est_bytes);
+    return map_bytes(a.arena_est_bytes);
 }
 
 }  // namespace basalt::models::qwen4exp::engine_local

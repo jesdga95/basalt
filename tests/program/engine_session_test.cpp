@@ -71,7 +71,15 @@ std::string read_all(const std::string& path) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc >= 3 && std::strcmp(argv[1], "--serve") == 0) return stand_in(argv[2]);
+    if (argc >= 3 && std::strcmp(argv[1], "--serve") == 0) {
+        // Replay one request's draft log for the bench's per-width report.
+        if (argc >= 4 && std::strcmp(argv[2], "windows") == 0) {
+            for (int i = 4; i + 1 < argc; ++i)
+                if (std::strcmp(argv[i], "--draft-log") == 0) std::filesystem::copy_file(argv[3], argv[i + 1]);
+            return stand_in("continuous");
+        }
+        return stand_in(argv[2]);
+    }
     check(basalt::program::fixture_vocab_refusal(120831, 120832, "d").empty(), "fixtures inside the vocabulary run");
     check(basalt::program::fixture_vocab_refusal(248069, 0, "d").empty(), "an unknown vocabulary refuses nothing");
     check(basalt::program::fixture_vocab_refusal(248069, 120832, "d").find("token id 248069, past this model's vocabulary of 120832") != std::string::npos,

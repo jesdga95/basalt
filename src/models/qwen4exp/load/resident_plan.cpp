@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "context.hpp"
@@ -121,26 +122,19 @@ int resident_plan(Context& context) {
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
-    auto open_peer = [&](bool before_resident_load) -> int {
+    uint64_t peer_arena = 0;
+    auto open_peer = [&](uint64_t planned_arena) -> int {
         // the GDN mixer split loads the first peer's key heads after its tier is filled, beside its prompt buffers
         int d0 = 0;
         cudaGetDevice(&d0);
-        // After 53e98419e, single/peer host VMM maps the RAM complement only on the main card (0 bytes on peers);
-        // portable registration maps across every card. Distinguish both paths and the --peer-exclusive pending=0 order.
-        const uint64_t complement_full = expert_total_bytes - std::min(expert_total_bytes, cache_fill_bytes);
-        uint64_t complement_est = o.peer_exclusive
-            ? complement_full - std::min(complement_full, peer_expert_room())
-            : complement_full;
-        const uint64_t ram_cap = o.resident_budget > 0 ? o.resident_budget : auto_resident_bytes;
-        if (ram_cap > 0) complement_est = std::min(complement_est, ram_cap);
         const bool host_vmm_main_only = stages.empty() && basalt::platform::kPreferHostVmm &&
                                         basalt::core::vmm::host_granularity() > 0;
         const engine_local::PeerPinMapAsk pin_ask{
             context.src->pin_pending(),
-            before_resident_load,
+            planned_arena > 0,
             host_vmm_main_only,
             o.resident_cpu_experts && o.resident_pin,
-            complement_est,
+            basalt::core::ram_padded(planned_arena),
         };
         const uint64_t pin_map = engine_local::peer_pin_map_bytes(pin_ask, basalt::core::pin_mapping_bytes);
         // the keep each peer holds before its deal (peer_keep.hpp): the free figure is measured after the tier loads, so
@@ -199,6 +193,15 @@ int resident_plan(Context& context) {
             uint64_t bytes = 0;   // a checkpoint: every stage's part
             std::vector<uint64_t> parts;
             checkpoint_parts(g, ss, stages, bytes, parts);
+            if (context.tp != nullptr && context.tp->active) {
+                bytes += basalt::core::conversation_checkpoint_bytes(context.tp->ss, g);
+                basalt::core::ConversationStateSizes z;
+                std::string ze;
+                const bool known = basalt::core::conversation_session_sizes(g, context.tp->ss, z, ze);
+                parts.push_back(known && z.gdn >= basalt::core::CheckpointBytes::allocator_type::kMinBytes
+                                    ? (uint64_t) z.gdn
+                                    : 0);
+            }
             const CheckpointBlocks cb = checkpoint_blocks(bytes, parts, (uint64_t) o.checkpoint_pool_mib << 20,
                                                           o.prompt_cache, 0);
             if (cb.pool == 0)
@@ -213,9 +216,10 @@ int resident_plan(Context& context) {
         if (!ok) return fatal_start_error("out of host memory for the prompt path's and the checkpoints' buffers");
     }
     // the GPU cache's last slots are lent to the prompt path (and the elastic KV): their experts are kept in RAM too
+    const bool tp_on = context.tp != nullptr && context.tp->active;
     int64_t lend_from = -1;
     int64_t lend_chunk = o.prefill_chunk;
-    if (o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
+    if (!tp_on && o.prefill_chunk > 0 && d_res != nullptr && xcache.slots() > 0) {
         int64_t chunk = o.prefill_chunk;
         const int64_t k = serve_loans::plan_lend(chunk, xcache, g, ss, o.prefill_auto, auto_ceiling,
                                                 (int) auto_lend_pct);
@@ -304,6 +308,8 @@ int resident_plan(Context& context) {
         }
         const bp::AutoPlan plan = bp::choose_auto(in);
         auto_resident_bytes = plan.resident_bytes;
+        peer_arena = engine_local::peer_arena_estimate(auto_resident_bytes, o.resident_budget, in.complement_peer_excl,
+                                                       lent_bytes, spares_excl);
         if (plan.peer_exclusive_src == bp::AutoSource::Auto) o.peer_exclusive = plan.peer_exclusive;
         const cpu::PoolAffinity affinity = plan.pool_affinity == bp::AutoAffinity::All    ? cpu::PoolAffinity::All
                                            : plan.pool_affinity == bp::AutoAffinity::PCores ? cpu::PoolAffinity::PCores
@@ -332,7 +338,7 @@ int resident_plan(Context& context) {
     std::vector<std::pair<int32_t, int32_t>> peer_only;   // experts only the peer holds (--peer-exclusive)
     uint64_t peer_only_bytes = 0;
     if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
-        if (const int rc = open_peer(/*before_resident_load=*/true)) return rc;
+        if (const int rc = open_peer(peer_arena)) return rc;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)
                 if (peer.has(l, e)) {
@@ -346,7 +352,7 @@ int resident_plan(Context& context) {
     context.auto_lend_pct = &auto_lend_pct;
     context.kMaxAutoChunk = &kMaxAutoChunk;
     context.auto_ceiling = &auto_ceiling;
-    context.open_peer = [open_peer]() { return open_peer(/*before_resident_load=*/false); };
+    context.open_peer = [open_peer]() { return open_peer(/*planned_arena=*/0); };
     context.adapt_fast_on = &adapt_fast_on;
     context.file_cache = &file_cache;
     context.lend_from = &lend_from;

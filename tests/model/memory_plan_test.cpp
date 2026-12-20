@@ -512,7 +512,7 @@ int main() {
         CHECK(held_plan == held_start);
         CHECK(held_pre > held_start);
 
-        // Peer pin-map reservation after 53e98419e: main-only host VMM vs portable registration fallback,
+        // Peer pin-map reservation: main-only host VMM vs portable registration fallback,
         // including the --peer-exclusive pending=0 startup order (before resident_load).
         using basalt::models::qwen4exp::engine_local::peer_pin_map_bytes;
         using basalt::models::qwen4exp::engine_local::PeerPinMapAsk;
@@ -520,6 +520,15 @@ int main() {
         constexpr uint64_t kGiB = 1024ull * kMiB;
         constexpr uint64_t kTotalExperts = 180 * kGiB;       // e.g. large MoE total expert bytes
         constexpr uint64_t kComplementEst = 32 * kGiB;       // RAM complement after main + peer VRAM tiers
+        using basalt::models::qwen4exp::engine_local::peer_arena_estimate;
+        const auto arena = [&](uint64_t budget) {
+            return peer_arena_estimate(37 * kGiB, budget, kComplementEst, 4 * kGiB, kGiB);
+        };
+        CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, true, false, true, arena(0)}, map_fn) == 74 * kMiB);
+        CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, true, true, true, arena(0)}, map_fn) == 0);
+        CHECK(arena(40 * kGiB) == 37 * kGiB);
+        CHECK(arena(35 * kGiB) == 35 * kGiB);
+        CHECK(arena(16 * kGiB) == 17 * kGiB);
         // 1. Post-resident_load, main-only host VMM (pending=0): 0 bytes charged to peer
         CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, false, true, true, kComplementEst}, map_fn) == 0);
         // 2. Post-resident_load, portable registration fallback (pending>0): exact pending mapping
@@ -605,6 +614,26 @@ int main() {
         MemoryPlan p;
         plan_tier_card(c, t, 10, "made-up: not enough device memory for the expert tier", p);
         CHECK(p.why == "made-up: not enough device memory for the expert tier" && p.cards.size() == 1 && p.cards[0].experts == 0);
+    }
+    // homes beside a prompt's staging of the experts they leave off the card (TierAsk::per_off, ExpertTier::Reserve::per_off):
+    // h x 40 MiB and 8 MiB for each of the other 64 - h, beside the homes' 1000 MiB: room for 15 homes in 2000 MiB
+    {
+        TierAsk t;
+        t.blob.assign(10, 4 * kMiB);
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 1000 * kMiB;
+        t.beside_homes = 500 * kMiB;
+        t.modules = 100 * kMiB;
+        t.per_off = 8 * kMiB;
+        t.ram_reserve = 4096 * kMiB;
+        t.host_total = 1ull << 40;
+        t.host_available = 1ull << 40;
+        t.free = 2000 * kMiB;
+        CHECK(plan_tier(t).room == 15);   // the homes the card has room for (RAM holding every expert leaves it copies)
+        t.per_off = 0;   // none: the homes alone beside their reserve
+        CHECK(plan_tier(t).room == 25);
     }
     // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
     // homes the same on every second card, and the main card's tier leaves them to the second cards
