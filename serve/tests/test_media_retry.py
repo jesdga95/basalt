@@ -2,6 +2,7 @@ import threading
 import unittest
 from unittest import mock
 
+from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.engine.errors import EngineError
 from serve.engine.media_file import MediaFile
 from serve.engine.process import ProcessEngine
@@ -104,9 +105,24 @@ class NamedMedia(unittest.TestCase):
         self.assertEqual(list(out), [42])
         self.media.read.assert_called_once_with()
 
+    def test_a_reply_that_lost_its_slot_goes_on_after_its_tokens(self):
+        self.media.supply.return_value = True
+        self.run_with()
+        sent = []
+
+        def generate(ids, limit, sampling, cancel, embeddings, *rest):
+            sent.append((list(ids), limit, dict(sampling)))
+            yield from [41, 42] if len(sent) == 1 else [43]
+            if len(sent) == 1:
+                raise EngineError("media rows needed 0")
+        self.engine._generate_once = generate
+        out = list(self.engine.generate([1, 2], 5, {GRAMMAR_KEY: "g"}, threading.Event(), embeddings=self.media))
+        self.assertEqual(out, [41, 42, 43])
+        self.assertEqual(sent, [([1, 2], 5, {GRAMMAR_KEY: "g"}), ([1, 2, 41, 42], 3, {GRAMMAR_KEY: "g", GPROMPT_KEY: 2})])
+        self.media.read.assert_called_once_with()
+
     def test_a_request_that_cannot_be_helped_fails(self):
-        for passes, supplied in (([EngineError("media rows needed 0")], False), ([EngineError("another refusal")], True),
-                                 ([41, EngineError("media rows needed 0")], True)):
+        for passes, supplied in (([EngineError("media rows needed 0")], False), ([EngineError("another refusal")], True)):
             with self.subTest(passes=passes):
                 self.media.supply.return_value = supplied
                 with self.assertRaises(EngineError):
