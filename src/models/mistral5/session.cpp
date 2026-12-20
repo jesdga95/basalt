@@ -358,25 +358,36 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
 
 // The sessions' one stream, the prompt path and the batch window's scratch.
 bool Mistral5Model::shared_init(std::string& err) {
-    int prio_least = 0, prio_greatest = 0;
-    cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
-    // On one card let the mixer's short kernels run between waves of the routed products.
-    // A peer tier keeps the side stream at high priority for its handoffs.
-    const bool peer = experts_->peer();
-    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
-        err = "cannot create a stream";
-        return false;
+    {
+        const core::OnDevice on(card_device(0));
+        int prio_least = 0, prio_greatest = 0;
+        cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
+        // On one card let the mixer's short kernels run between waves of the routed products.
+        // A peer tier (and a split) keeps the side stream at high priority for its handoffs.
+        const bool peer = split() || (experts(0) && experts(0)->peer());
+        if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
+            err = "cannot create a stream";
+            return false;
+        }
+        if (cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "cannot create an event";
+            return false;
+        }
     }
-    if (cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess) {
-        err = "cannot create an event";
-        return false;
+    const int ncards = split() ? cards() : 1;
+    prompts_.resize((size_t) ncards);
+    for (int c = 0; c < ncards; ++c) {
+        const core::OnDevice on(card_device(c));
+        prompts_[(size_t) c] = std::make_unique<PromptPath>(*this, c);
+        if (!prompts_[(size_t) c]->init(err)) return false;
     }
-    prompt_ = std::make_unique<PromptPath>(*this);
-    if (!prompt_->init(err)) return false;
-    batch_ = std::make_unique<BatchScratch>();
-    if (!batch_init(*batch_, geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err)) return false;
+    {
+        const core::OnDevice on(card_device(0));
+        batch_ = std::make_unique<BatchScratch>();
+        if (!batch_init(*batch_, geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err)) return false;
+    }
     if (split()) {
         split_shared_ = std::make_unique<SplitShared>();
         if (!split_shared_->init(*this, stream_, err)) {

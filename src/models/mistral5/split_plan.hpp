@@ -41,6 +41,8 @@ int tier_layer_of_block(const Geometry& g, const std::vector<int>& first, int bl
 /// The tier layer of global MoE layer `moe` on the card that runs it, -1 when no block has it. The MTP layer's local
 /// index is tier_block_layers of card 0.
 int moe_local(const Geometry& g, const std::vector<int>& first, int moe);
+/// The pack expert layer (Block::moe, or g.n_moe for the MTP layer) of local tier layer `local` on `card`; -1 outside.
+int tier_moe_layer(const Geometry& g, const std::vector<int>& first, int card, int local, bool mtp);
 /// The MTP block's tier layer on card 0: after card 0's block MoE layers.
 int mtp_tier_layer(const Geometry& g, const std::vector<int>& first);
 

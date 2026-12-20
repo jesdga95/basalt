@@ -477,6 +477,17 @@ void test_tier_slice_and_slot_bytes() {
     check(s0.layers == std::vector<int>{0, 3} && s0_no_mtp.layers == std::vector<int>{0} &&
               s1.layers == std::vector<int>{1} && s2.layers == std::vector<int>{2},
           "split_tier_slice gives each card its block MoE layers and card 0 the MTP layer last");
+    bool local_map_ok = true;
+    for (int l = 0; l < (int) s0.layers.size(); ++l)
+        local_map_ok = local_map_ok && tier_moe_layer(g, first, 0, l, true) == s0.layers[(size_t) l];
+    for (int l = 0; l < (int) s1.layers.size(); ++l)
+        local_map_ok = local_map_ok && tier_moe_layer(g, first, 1, l, true) == s1.layers[(size_t) l];
+    for (int l = 0; l < (int) s2.layers.size(); ++l)
+        local_map_ok = local_map_ok && tier_moe_layer(g, first, 2, l, true) == s2.layers[(size_t) l];
+    check(local_map_ok && tier_moe_layer(g, first, 0, 1, true) == g.n_moe &&
+              tier_moe_layer(g, first, 0, 1, false) == -1 && tier_moe_layer(g, first, 1, 1, true) == -1 &&
+              tier_moe_layer(g, first, -1, 0, true) == -1,
+          "tier_moe_layer maps each local tier layer to its pack expert layer and the MTP layer last on card 0");
     check((int) s0.layers.size() == tier_layers_of(g, first, 0, true) &&
               (int) s0_no_mtp.layers.size() == tier_layers_of(g, first, 0, false) &&
               (int) s1.layers.size() == tier_layers_of(g, first, 1, true) &&
@@ -680,6 +691,19 @@ void test_split_run_layout_and_order() {
           "the launch order handles one and no cards");
 }
 
+void test_split_prompt_helpers() {
+    check(split_prompt_chunk_rows(1000, {4096, 2048}) == 1000 && split_prompt_chunk_rows(5000, {4096, 2048}) == 2048 &&
+              split_prompt_chunk_rows(1024, {}) == 0 && split_prompt_chunk_rows(0, {512}) == 0 &&
+              split_prompt_chunk_rows(512, {512, 0}) == 0,
+          "split_prompt_chunk_rows takes the requested rows capped by every card's chunk");
+    check(split_prompt_card_order(4) == std::vector<int>{0, 1, 2, 3} &&
+              split_prompt_card_order(1) == std::vector<int>{0} && split_prompt_card_order(0).empty(),
+          "split_prompt_card_order runs card 0 first, then each later card in order");
+    check(split_prompt_peer_copy(0, 1, false) && !split_prompt_peer_copy(0, 0, false) &&
+              !split_prompt_peer_copy(0, 1, true),
+          "split_prompt_peer_copy selects a peer copy only between different devices of a non-same split");
+}
+
 }  // namespace
 
 int main() {
@@ -692,5 +716,6 @@ int main() {
     test_tier_slice_and_slot_bytes();
     test_card_cells_and_fixed_layout();
     test_split_run_layout_and_order();
+    test_split_prompt_helpers();
     return fail ? 1 : 0;
 }

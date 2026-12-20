@@ -159,6 +159,8 @@ public:
     core::ExpertTierSpec tier_spec(int card = 0) const;
     /// Global MoE layer `global_moe`'s local tier layer on its card.
     int moe_local(int global_moe) const;
+    /// The pack expert layer (its Block::moe, or the MTP layer n_moe) of local tier layer `local` on `card`.
+    int tier_expert_layer(int card, int local) const;
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
     core::ExpertTier* tier() const { return tier(0); }
@@ -189,7 +191,10 @@ public:
     cudaStream_t side() const { return side_; }
     cudaEvent_t fork_ev() const { return fork_ev_; }
     cudaEvent_t join_ev() const { return join_ev_; }
-    PromptPath& prompt() const { return *prompt_; }
+    PromptPath& prompt() const { return prompt(0); }
+    PromptPath& prompt(int card) const { return *prompts_[(size_t) card]; }
+    int prompt_count() const { return (int) prompts_.size(); }
+    const std::vector<std::unique_ptr<PromptPath>>& prompts() const { return prompts_; }
     BatchScratch& batch() const { return *batch_; }
     /// The split's per-card state and hand-off (null with one card or a peer run).
     SplitShared* split_shared() const { return split_shared_.get(); }
@@ -268,7 +273,7 @@ private:
     int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows;
     cudaStream_t stream_ = nullptr, side_ = nullptr;
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
-    std::unique_ptr<PromptPath> prompt_;
+    std::vector<std::unique_ptr<PromptPath>> prompts_;
     std::unique_ptr<BatchScratch> batch_;
     mutable std::vector<std::unique_ptr<core::SharedKvPool>> kv_pools_;
     std::unique_ptr<SplitShared> split_shared_;

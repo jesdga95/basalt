@@ -7,6 +7,7 @@
 #include "basalt/core/on_device.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/split_run.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -15,12 +16,19 @@ namespace basalt::models::mistral5 {
 
 namespace {
 constexpr int kStopEvery = 4;   // blocks between looks for a stop inside a pass
+
+struct RestorePrompt {
+    PromptPath*& slot;
+    PromptPath* at;
+    ~RestorePrompt() { slot = at; }
+};
 }
 
 // Up to `rows` rows at pos0 through the prompt path (tokens, or picture rows `embeds` on the host), as many as a pass of
 // its buffers holds, `rows` set to those: the DeltaProduct states kept as they go, the MTP block's caches of the rows whose
 // next token is known, the conversation at pos0 + rows.
 bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows, std::string& err) {
+    if (m_.split()) return prefill_step_split(tokens, embeds, rows, pos0, windows, err);
     const int E = g_.n_embd;
     const bool tail = rows <= chunk_from();
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
@@ -110,21 +118,204 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     return check(err);
 }
 
+// A split prompt chunk: every card opens its path for rows the smallest fits, runs its block range on its own stream and
+// hands the residual streams to the next card by event and device-to-device copy; card 0 finishes the norm and MTP history.
+// One chunk a pass: a pass's multi-chunk hand-off buffers are left for later.
+bool Session::prefill_step_split(const int32_t* tokens, const float* embeds, int& rows, int64_t pos0, bool& windows,
+                                 std::string& err) {
+    const int E = g_.n_embd;
+    const int ncards = m_.cards();
+    const bool tail = rows <= chunk_from();
+    const auto end_all = [&](std::string* first_err) -> bool {
+        std::string e;
+        const bool ok = prompt_end(e);
+        if (!ok && first_err) *first_err = e;
+        return ok;
+    };
+    if (!windows && !tail) {
+        for (int c = 0; c < ncards; ++c) {
+            const core::OnDevice on(m_.card_device(c));
+            if (!m_.prompt(c).begin(stream_of(c), rows, windows, err)) {
+                if (err.empty()) err = "the prompt path could not open on card " + std::to_string(c);
+                std::string ignored;
+                end_all(&ignored);
+                return false;
+            }
+            if (windows) break;
+        }
+        if (windows) {
+            std::string e;
+            if (!end_all(&e)) {
+                if (err.empty()) err = e;
+                return false;
+            }
+        }
+    }
+    if (windows || tail) {
+        if (any_prompt_began()) {
+            std::string e;
+            if (!end_all(&e)) {
+                if (err.empty()) err = e;
+                return false;
+            }
+        }
+        rows = std::min(kRows, rows);
+        const core::OnDevice on0(m_.card_device(0));
+        if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+            err = "cannot copy the picture's rows";
+            return false;
+        }
+        return forward(tokens, rows, pos0, 0, embeds ? w_.hn : nullptr, err);
+    }
+    std::vector<int> fits;
+    fits.reserve((size_t) ncards);
+    for (int c = 0; c < ncards; ++c) fits.push_back(m_.prompt(c).chunk_rows());
+    const int R = split_prompt_chunk_rows(rows, fits);
+    if (R <= 0) {
+        err = "the split prompt path has no room for a chunk";
+        std::string ignored;
+        end_all(&ignored);
+        return false;
+    }
+    rows = std::min(rows, R);
+    SplitShared* sp = m_.split_shared();
+    if (!sp) {
+        err = "mistral5: the split's shared state is missing";
+        std::string ignored;
+        end_all(&ignored);
+        return false;
+    }
+    RestorePrompt restore{prompt_, &m_.prompt(0)};
+    const auto fail = [&](const std::string& msg) {
+        err = msg;
+        std::string ignored;
+        end_all(&ignored);
+        return false;
+    };
+    try {
+        for (int c = 0; c < ncards; ++c) {
+            const core::OnDevice on(m_.card_device(c));
+            PromptPath& p = m_.prompt(c);
+            p.use(0);
+            p.hold(false);
+            p.stage(tokens, rows, pos0, stream_of(c));
+            if (c == 0) {
+                Work& w0 = p.work();
+                if (embeds) {
+                    if (cudaMemcpyAsync(w0.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_of(0)) != cudaSuccess)
+                        return fail("cannot copy the picture's rows");
+                    replicate_streams(w0.hn, rows, E, w0.streams, stream_of(0));
+                } else {
+                    embed_streams(m_.embedding(), w0.io, rows, E, w0.streams, stream_of(0));
+                }
+            }
+        }
+        for (int c = 0; c < ncards; ++c) {
+            const core::OnDevice on(m_.card_device(c));
+            m_.prompt(c).start(stream_of(c));
+        }
+        const int64_t keys = keys_of(pos0 + rows - 1);
+        const size_t handoff = (size_t) rows * kStreams * (size_t) E * sizeof(float);
+        const auto copy_streams = [&](int dst_card, int src_card, cudaStream_t st) -> bool {
+            const int src_dev = m_.card_device(src_card), dst_dev = m_.card_device(dst_card);
+            const float* src = m_.prompt(src_card).work().streams;
+            float* dst = m_.prompt(dst_card).work().streams;
+            if (split_prompt_peer_copy(src_dev, dst_dev, m_.split_same()))
+                return cudaMemcpyPeerAsync(dst, dst_dev, src, src_dev, handoff, st) == cudaSuccess;
+            return cudaMemcpyAsync(dst, src, handoff, cudaMemcpyDeviceToDevice, st) == cudaSuccess;
+        };
+        for (const int c : split_prompt_card_order(ncards)) {
+            const core::OnDevice on(m_.card_device(c));
+            PromptPath& p = m_.prompt(c);
+            const cudaStream_t st = stream_of(c);
+            if (c > 0) {
+                if (cudaStreamWaitEvent(st, sp->card(c - 1).done, 0) != cudaSuccess)
+                    return fail("the split prompt's card hand-off wait failed");
+                if (!copy_streams(c, c - 1, st)) return fail("the split prompt's stream hand-off failed");
+            }
+            prompt_ = &p;
+            body_range(p.work(), rows, 0, keys, false, m_.block_begin(c), m_.block_end(c), c, false);
+            if (cudaEventRecord(sp->card(c).done, st) != cudaSuccess)
+                return fail("the split prompt's card hand-off event failed");
+        }
+        {
+            const core::OnDevice on0(m_.card_device(0));
+            const cudaStream_t st0 = stream_of(0);
+            const int last = ncards - 1;
+            if (cudaStreamWaitEvent(st0, sp->card(last).done, 0) != cudaSuccess)
+                return fail("the split prompt's return wait failed");
+            if (!copy_streams(0, last, st0)) return fail("the split prompt's stream return failed");
+            prompt_ = &m_.prompt(0);
+            Work& w0 = prompt_->work();
+            body_range(w0, rows, 0, keys, false, m_.block_end(0), m_.block_end(0), 0, true);
+        }
+        {
+            const core::OnDevice on0(m_.card_device(0));
+            prompt_ = &m_.prompt(0);
+            Work& w = prompt_->work();
+            if (m_.mtp()) {
+                const int n = rows;
+                const int64_t p0 = pos0;
+                const int32_t* tk = tokens;
+                std::vector<int32_t> next((size_t) n);
+                for (int i = 0; i < n; ++i) next[(size_t) i] = tk ? tk[i] : g_.img_token;
+                if (p0 > 0 && mtp_next_ == p0 - 1) {
+                    cudaMemcpyAsync(ds_.w.hn, h_last_, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                    if (!mtp_history(w_, p0 - 1, 1, next.data(), ds_.w.hn, err))
+                        return fail(err.empty() ? "the MTP history failed" : err);
+                }
+                if (n > 1 && !mtp_history(w, p0, n - 1, next.data() + 1, w.hn, err))
+                    return fail(err.empty() ? "the MTP history failed" : err);
+                cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                mtp_next_ = p0 + n - 1;
+            }
+        }
+    } catch (const std::exception& e) {
+        err = e.what();
+        std::string ignored;
+        end_all(&ignored);
+        return false;
+    }
+    prompt_ = &m_.prompt(0);
+    win_pos_ = pos0 + rows;
+    win_rows_ = 0;
+    return check(err);
+}
+
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) {
+    bool ok = true;
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        std::string e;
+        if (!m_.prompt(c).end(stream_of(c), e)) {
+            if (ok) err = e;
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool Session::any_prompt_began() const {
+    for (int c = 0; c < m_.cards(); ++c)
+        if (m_.prompt(c).began()) return true;
+    return false;
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+    for (int c = 0; c < m_.cards(); ++c)
+        if (TierExperts* e = m_.experts(c); e && e->off_card()) return kCopiedFrom;
+    return 2 * kRows;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
-    if (tokens <= chunk_from() || prompt_->began()) return 0;
+    if (tokens <= chunk_from() || any_prompt_began()) return 0;
     uint64_t want = 0;
     for (int c = 0; c < m_.cards(); ++c) {
         const core::OnDevice on(m_.card_device(c));
@@ -168,7 +359,8 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int tail = left % PromptPath::kMaxChunk;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
         const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
-        const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
+        const int pass_limit = m_.prompt().pass_limit();
+        const int passes_left = (chunks + pass_limit - 1) / pass_limit;
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
@@ -190,9 +382,14 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 // ---- [vision] a picture's block of rows (vision.hpp): its [IMG] rows the encoder's, its breaks and end the tokens' own.
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                     model::ImageGrid& grid) {
+    const core::OnDevice on(m_.card_device(0));
     ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "mistral5: started without --vision"};
     if (std::string e; !prompt_end(e)) return {model::Status::Error, "mistral5: " + e};
+    if (m_.split()) {
+        if (const SplitShared* sp = m_.split_shared(); sp && !sp->sync())
+            return {model::Status::Error, "mistral5: the split's card streams failed"};
+    }
     const int E = g_.n_embd;
     std::vector<float> brk((size_t) E), end((size_t) E);
     std::vector<uint16_t> raw((size_t) E);
@@ -213,13 +410,13 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
     // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
     std::string err;
-    core::ExpertTier* tier = m_.tier();
+    core::ExpertTier* tier = m_.tier(0);
     const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
     const bool borrow = tier && free_b < tier->free_floor() + room;
     if (borrow) {
-        if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
+        if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts(0)->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();

@@ -104,14 +104,24 @@ core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, 
 Mistral5Model::Mistral5Model() = default;
 
 Mistral5Model::~Mistral5Model() {
-    if (stream_) cudaStreamSynchronize(stream_);
+    if (stream_) {
+        const core::OnDevice on(card_device(0));
+        cudaStreamSynchronize(stream_);
+    }
     split_shared_.reset();
-    batch_.reset();
-    prompt_.reset();
-    for (cudaEvent_t e : {fork_ev_, join_ev_})
-        if (e) cudaEventDestroy(e);
-    if (side_) cudaStreamDestroy(side_);
-    if (stream_) cudaStreamDestroy(stream_);
+    for (int c = (int) prompts_.size() - 1; c >= 0; --c) {
+        const core::OnDevice on(card_device(c));
+        prompts_[(size_t) c].reset();
+    }
+    prompts_.clear();
+    {
+        const core::OnDevice on(card_device(0));
+        batch_.reset();
+        for (cudaEvent_t e : {fork_ev_, join_ev_})
+            if (e) cudaEventDestroy(e);
+        if (side_) cudaStreamDestroy(side_);
+        if (stream_) cudaStreamDestroy(stream_);
+    }
     for (int c = (int) std::max(experts_.size(), tiers_.size()) - 1; c >= 0; --c) {
         const core::OnDevice on(card_device(c));
         if (c < (int) experts_.size()) experts_[(size_t) c].reset();   // its thread first, then the tier it reads
@@ -158,6 +168,11 @@ int Mistral5Model::block_end(int card) const {
 int Mistral5Model::moe_local(int global_moe) const {
     if (!split()) return global_moe;
     return basalt::models::mistral5::moe_local(pack_.geo, cut_first_, global_moe);
+}
+
+int Mistral5Model::tier_expert_layer(int card, int local) const {
+    if (!split()) return local;
+    return basalt::models::mistral5::tier_moe_layer(pack_.geo, cut_first_, card, local, mtp_);
 }
 
 model::SplitSpec Mistral5Model::split_spec(const model::GpuCards& c) const {
@@ -908,7 +923,9 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
 uint64_t Mistral5Model::prompt_room() const { return prompt_room(0); }
 
 uint64_t Mistral5Model::prompt_room(int card) const {
-    const uint64_t held = card == 0 && prompt_ ? prompt_->held_bytes() : 0;
+    const uint64_t held = card >= 0 && card < (int) prompts_.size() && prompts_[(size_t) card]
+                              ? prompts_[(size_t) card]->held_bytes()
+                              : 0;
     const uint64_t reserve = prompt_reserve_bytes(card);
     return reserve > held ? reserve - held : 0;
 }

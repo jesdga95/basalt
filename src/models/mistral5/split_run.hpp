@@ -30,7 +30,12 @@ uint64_t split_handoff_bytes(int cards, int rows, int n_embd, bool same);
 /// The order the cards' launches are enqueued: later cards first for a split hand-off, card 0..cards-1 in turn for
 /// --diag-gpu-same.
 std::vector<int> split_launch_order(int cards, bool same);
-
+/// The rows a split prompt chunk takes: `requested` capped by every card's chunk rows; 0 when a card can take none.
+int split_prompt_chunk_rows(int requested, const std::vector<int>& card_chunk_rows);
+/// The order a split prompt runs its cards: card 0 (embeddings) first, each later card after the stream hand-off.
+std::vector<int> split_prompt_card_order(int cards);
+/// Whether a split prompt's stream hand-off copies between devices with a peer copy rather than same-device D2D.
+bool split_prompt_peer_copy(int src_dev, int dst_dev, bool same);
 struct SplitShared {
     struct Card {
         int dev = 0;

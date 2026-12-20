@@ -45,6 +45,26 @@ std::vector<int> split_launch_order(int cards, bool same) {
     return order;
 }
 
+int split_prompt_chunk_rows(int requested, const std::vector<int>& card_chunk_rows) {
+    if (requested <= 0 || card_chunk_rows.empty()) return 0;
+    int rows = requested;
+    for (const int n : card_chunk_rows) {
+        if (n <= 0) return 0;
+        rows = std::min(rows, n);
+    }
+    return rows;
+}
+
+std::vector<int> split_prompt_card_order(int cards) {
+    std::vector<int> order;
+    if (cards <= 0) return order;
+    order.reserve((size_t) cards);
+    for (int c = 0; c < cards; ++c) order.push_back(c);
+    return order;
+}
+
+bool split_prompt_peer_copy(int src_dev, int dst_dev, bool same) { return !same && src_dev != dst_dev; }
+
 uint32_t SplitShared::next_generation() {
     ++gen;
     if (gen == 0) ++gen;

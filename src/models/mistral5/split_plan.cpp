@@ -283,6 +283,14 @@ int mtp_tier_layer(const Geometry& g, const std::vector<int>& first) {
     return tier_block_layers(g, first, 0);
 }
 
+int tier_moe_layer(const Geometry& g, const std::vector<int>& first, int card, int local, bool mtp) {
+    if (local < 0) return -1;
+    const int blocks = tier_block_layers(g, first, card);
+    if (local < blocks) return moe_lo_of(g, first, card) + local;
+    if (card == 0 && mtp && local == blocks) return g.n_moe;
+    return -1;
+}
+
 int gdp_lo_of(const Geometry& g, const std::vector<int>& first, int card) {
     const BlockRange r = card_block_range(first, (int) g.blocks.size(), card);
     return count_kind(g, 0, r.begin, Kind::Gdp);
