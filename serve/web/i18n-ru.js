@@ -419,6 +419,7 @@ window.BASALT_LOCALES.ru = {
   "requests.thDraft": "Черновик",
   "requests.thExperts": "Эксперты",
   "requests.thEnergy": "Энергия Вт·ч",
+  "requests.energyGpuOnlyTitle": "Только энергия GPU. CPU, ОЗУ, накопители и блок питания считаются постоянными накладными расходами и запросам не приписываются; их учёт — будущая работа.",
   "requests.thPrefill": "Префилл",
   "requests.thPrompt": "Промпт",
   "requests.thTtft": "TTFT",

@@ -422,6 +422,7 @@ window.BASALT_LOCALES.en = {
   "requests.thDraft": "Draft",
   "requests.thExperts": "Experts",
   "requests.thEnergy": "Energy Wh",
+  "requests.energyGpuOnlyTitle": "GPU energy only. The CPU, RAM, drives and PSU are treated as a constant overhead and are not attributed to requests; accounting for them is future work.",
   "requests.thPrefill": "Prefill",
   "requests.thPrompt": "Prompt",
   "requests.thTtft": "TTFT",

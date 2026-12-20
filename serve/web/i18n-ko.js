@@ -422,6 +422,7 @@ window.BASALT_LOCALES.ko = {
   "requests.thDraft": "초안",
   "requests.thExperts": "전문가",
   "requests.thEnergy": "에너지 Wh",
+  "requests.energyGpuOnlyTitle": "GPU 에너지만 계산합니다. CPU·RAM·저장장치·전원 공급 장치는 일정한 오버헤드로 간주하여 요청에 배분하지 않으며, 이를 반영하는 것은 향후 작업입니다.",
   "requests.thPrefill": "프리필",
   "requests.thPrompt": "프롬프트",
   "requests.thTtft": "TTFT",

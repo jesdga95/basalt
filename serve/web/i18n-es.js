@@ -422,6 +422,7 @@ window.BASALT_LOCALES.es = {
   "requests.thDraft": "Borrador",
   "requests.thExperts": "Expertos",
   "requests.thEnergy": "Energía Wh",
+  "requests.energyGpuOnlyTitle": "Solo energía de la GPU. La CPU, la RAM, las unidades y la fuente se consideran una sobrecarga constante y no se atribuyen a las solicitudes; contabilizarlas es trabajo futuro.",
   "requests.thPrefill": "Prefill",
   "requests.thPrompt": "Prompt",
   "requests.thTtft": "TTFT",

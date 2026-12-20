@@ -422,6 +422,7 @@ window.BASALT_LOCALES.tr = {
   "requests.thDraft": "Taslak",
   "requests.thExperts": "Uzmanlar",
   "requests.thEnergy": "Enerji Wh",
+  "requests.energyGpuOnlyTitle": "Yalnızca GPU enerjisi. CPU, RAM, sürücüler ve güç kaynağı sabit bir ek yük olarak ele alınır ve isteklere yüklenmez; bunları hesaba katmak gelecek çalışmadır.",
   "requests.thPrefill": "Prefill",
   "requests.thPrompt": "Prompt",
   "requests.thTtft": "TTFT",

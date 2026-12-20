@@ -422,6 +422,7 @@ window.BASALT_LOCALES.zh = {
   "requests.thDraft": "草稿",
   "requests.thExperts": "专家",
   "requests.thEnergy": "能耗 Wh",
+  "requests.energyGpuOnlyTitle": "仅计 GPU 能耗。CPU、内存、硬盘与电源视为恒定开销，未计入请求；相关统计有待后续工作。",
   "requests.thPrefill": "预填充",
   "requests.thPrompt": "提示词",
   "requests.thTtft": "TTFT",
