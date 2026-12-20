@@ -62,6 +62,7 @@ struct Shared {
     void* act = nullptr;                                                 // wgemm activations
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
     wg::Workspace ws;                                                    // the products' split-K sums
+    StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // the head's rows [R][vocab rows]
     float* blog = nullptr;                                               // a batch's logits [R][V]

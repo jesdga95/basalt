@@ -11,6 +11,16 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
+### STQ packs
+
+Dense STQ-Trellis (`PAIR1`) packs quantize the 52 layers' attention and MLP projections per matrix between 1.50 and 4.00
+bpw (type IDs 192..212 in the `stq` section) while keeping the token embedding, output head, norms, vision tower and
+DFlash 2 drafter in their original formats ([model file](../model-file/museglimmer.md#stq-packs),
+[precision](../precision/museglimmer.md#stq-packs)). They run on a single card or across cards with `--gpu-mode split`,
+including `--spec 16`, `--max-running` continuous batching, and `--vision dynamic`.
+
+Pack variants and rate maps: `t.d.`
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.
@@ -45,6 +55,10 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   | A16 (the release's recipe) | 0.0534 / 0.618 / 92.77% | 0.0354 / 0.383 / 94.37% |
 
   Decode is A16 either way.
+- **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
+  overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
+  window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
+  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
 
 ## Memory
 
