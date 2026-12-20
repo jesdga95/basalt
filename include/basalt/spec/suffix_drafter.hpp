@@ -27,6 +27,13 @@ public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
 
+    /// An exact copy can outgrow the neural chain only on an unconstrained request. Keep the regular
+    /// window for a short tail, and never add rows beyond the available room.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool constrained) {
+        if (constrained || room <= neural) return neural;
+        return room < lookup ? (int) room : lookup;
+    }
+
     /// The proposals that let a lookup window replace a drafter's launch: as many as the window carries (window - 1
     /// tokens), and no more than LONG_ORDER when the window is wider. A proposal never holds more than window - 1, so a
     /// test against LONG_ORDER cannot pass in a window of 8 or narrower: the narrowest window that can is 9.

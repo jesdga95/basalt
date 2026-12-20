@@ -165,7 +165,9 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded.
+  and not loaded. With a single slot and the full three drafts, prompt lookup can copy up to 15 tokens from a matching
+  suffix into a 16-row window when the cache already has room. The model verifies every token and keeps only the
+  matching prefix. A grammar keeps the normal window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 
 ## Speed

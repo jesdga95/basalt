@@ -206,6 +206,7 @@ public:
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return rt_.session().max_window(); }
+    int max_lookup_window() const { return rt_.session().max_lookup_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
     int64_t most_rows() const;

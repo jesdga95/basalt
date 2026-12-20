@@ -147,6 +147,13 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     int max_window() const override { return m_.drafts() > 0 ? m_.drafts() + 1 : 1; }
     int max_verify_window() const override { return kRows; }
+    int max_lookup_window() const override {
+        return m_.slots() == 1 && m_.drafts() == kMaxDrafts ? kRows : max_window();
+    }
+    int window_limit(int64_t pos) const override {
+        // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
+        return max_lookup_window() > max_window() && pk_.growth(pos + kRows) != 0 ? max_window() : 0;
+    }
     bool copy_drafts() const override { return true; }
     std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
