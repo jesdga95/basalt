@@ -69,25 +69,16 @@ bool work_layout(Work& w, const Geometry& g, int R, int64_t context, PromptBuffe
 /// The MTP block's chain: its scratch (one row), its inputs and its graphs by draft count.
 struct Drafts {
     Work w;
+    float* hin = nullptr;       // [E] the hidden state the first step reads
     float* cat = nullptr;       // [2E]
     float* x = nullptr;         // [E] the block's input after the projection
     float* res = nullptr;       // [E]
-    void* screen = nullptr;
-    // Only the picks and their scalar confidence scores come back from the chain.
-    struct Input {
-        int32_t pos[kMaxDrafts];
-        int32_t anchor;
-    };
-    struct Output {
-        int32_t pick[kMaxDrafts];
-        float score[kMaxDrafts];
-    };
-    struct Staging {
-        Input in;
-        Output out;
-    };
-    Staging* device = nullptr;
-    Staging* host = nullptr;    // pinned for the lifetime of the graphs
+    float* logits = nullptr;    // [V]
+    float *lp = nullptr, *lp_scr = nullptr;
+    void* screen = nullptr;     // the head screen's scratch
+    int32_t* io = nullptr;      // [0] the first step's position, [1] its token, [2..] each draft
+    int32_t* io_h = nullptr;    // pinned
+    float* lp_h = nullptr;      // pinned
     std::map<uint64_t, core::CapturedGraph> graphs;
     std::set<uint64_t> direct;
     int pending = 0;

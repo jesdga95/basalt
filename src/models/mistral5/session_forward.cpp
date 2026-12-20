@@ -172,17 +172,9 @@ const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
 void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                         bool keys_only, bool xq, int state) {
     const int E = g_.n_embd;
-    // MTP history consumes only K and V. A decode projection can start at their first row.
-    // Chunked prefill uses the full matrix's prepared planes.
-    Mx8 projection = s.qkv;
-    if (keys_only && !prompt_rows(rows)) {
-        const int64_t skip = (int64_t) g_.n_head * g_.head_dim;
-        projection.w += mx8_bytes(skip, projection.K);
-        projection.rows -= skip;
-    }
-    const int64_t ld = projection.rows, qd = ld - 2 * g_.head_dim, kwr = s.idx_kw.rows;
+    const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows, kwr = s.idx_kw.rows;
     const int H = keys_only ? 0 : g_.idx_heads;
-    mx8(w, projection, xq ? nullptr : x, rows, w.proj);
+    mx8(w, s.qkv, xq ? nullptr : x, rows, w.proj);
     bf16(s.idx_kw.w, kwr, E, x, rows, w.kw, kwr);
     if (!keys_only) {
         bk::layernorm_rows(x, s.q_norm, s.q_norm_b, rows, E, g_.idx_eps, w.xln, stream_);
@@ -274,7 +266,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     if (!prompt_rows(rows) && ring && m_.experts()->off_card())
         m_.experts()->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
-                            warm ? mx8_bytes(warm->rows, warm->K) : 0);
+                            warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!prompt_rows(rows) && m_.experts()->off_card() && m_.experts()->peer())
         m_.experts()->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);

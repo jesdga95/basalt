@@ -135,31 +135,28 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     segs_.clear();
     for (int r = 0; r < rows; ++r) {   // each slot's picks and their log probabilities, read by its draft_end
         Drafts& d = on[(size_t) r]->ds_;
-        cudaMemcpy2DAsync(d.host->out.pick, 4, b.dr.io + (size_t) (kMaxDrafts + 1) * S + r, (size_t) S * 4, 4,
+        cudaMemcpy2DAsync(d.io_h + kMaxDrafts + 1, 4, b.dr.io + (size_t) (kMaxDrafts + 1) * S + r, (size_t) S * 4, 4,
                           (size_t) d.pending, cudaMemcpyDeviceToHost, stream_);
-        cudaMemcpy2DAsync(d.host->out.score, 4, b.dr.lp + (size_t) r * (m_.draft_map() ? 1 : bk::kLogprobStride),
-                          (size_t) S * bk::kLogprobStride * 4, 4, (size_t) d.pending, cudaMemcpyDeviceToHost,
+        cudaMemcpy2DAsync(d.lp_h, bk::kLogprobStride * 4, b.dr.lp + (size_t) r * (m_.draft_map() ? 1 : bk::kLogprobStride),
+                          (size_t) S * bk::kLogprobStride * 4, bk::kLogprobStride * 4, (size_t) d.pending, cudaMemcpyDeviceToHost,
                           stream_);
     }
     return {};
 }
 
-// `n` drafts in a chain (launches only): each step embeds the previous pick beside the state (the
+// `n` drafts in a chain (launches only): step j at position io[j] embeds token io[kMaxDrafts + j] beside the state (the
 // model's at the anchor's row before for the first step, the block's own after), runs the block and draws its pick
 // greedily with its log probability.
 void Session::draft_chain(int n, int64_t keys) {
-    // Both ends of the copies belong to the session, so replay can include the transfers.
-    cudaMemcpyAsync(&ds_.device->in, &ds_.host->in, sizeof(Drafts::Input), cudaMemcpyHostToDevice, stream_);
-    auto& out = ds_.device->out;
     const MtpWeights& mt = *m_.mtp();
     Work& w = ds_.w;
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     for (int j = 0; j < n; ++j) {
-        const int32_t* pos = ds_.device->in.pos + j;
-        const int32_t* tok = j == 0 ? &ds_.device->in.anchor : &out.pick[j - 1];
+        const int32_t* pos = ds_.io + j;
+        const int32_t* tok = ds_.io + kMaxDrafts + j;
         embed_rows(m_.embedding(), tok, 1, E, w.xa, stream_);
-        mtp_concat(w.xa, j == 0 ? h_last_ : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
+        mtp_concat(w.xa, j == 0 ? ds_.hin : w.hn, mt.enorm, mt.hnorm, eps, 1, E, ds_.cat, stream_);
         mx8(w, mt.eh, ds_.cat, 1, ds_.x);
         bk::rms_norm_rows(ds_.x, mt.moe.norm, 1, E, eps, w.xr, stream_);
         // the routed experts read the block's input before its mixer: they run on the side stream beside the attention and
@@ -180,12 +177,11 @@ void Session::draft_chain(int n, int64_t keys) {
         // the draft head through its 2-bit copy: the pick (its token through the draft map), its probability with the
         // map (as sample_greedy_top_prob leaves it), else its log probability (as row_logprobs)
         const Mx8& head = m_.draft_head();
-        float* lp = out.score + j;
+        float* lp = ds_.lp + (size_t) j * bk::kLogprobStride;
         bk::native_quantize_q8_1(w.hn, w.xq, E, 1, stream_);
-        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, out.pick + j,
+        bk::mx_screen_top1(m_.head_screen(), head.w, w.xq, E, head.rows, m_.draft_map(), ds_.screen, ds_.io + kMaxDrafts + 1 + j,
                            m_.draft_map() ? lp : nullptr, m_.draft_map() ? nullptr : lp, stream_);
     }
-    cudaMemcpyAsync(&ds_.host->out, &out, sizeof(out), cudaMemcpyDeviceToHost, stream_);
 }
 
 model::Result Session::draft_ready(int64_t pos, int& n) {
@@ -205,9 +201,11 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
-    for (int j = 0; j < kMaxDrafts; ++j) ds_.host->in.pos[j] = (int32_t) (pos - 1 + j);
-    ds_.host->in.anchor = anchor;
+    for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
+    ds_.io_h[kMaxDrafts] = anchor;
     m_.draft_ctx(nullptr, 0, anchor, stream_);
+    cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
@@ -228,6 +226,8 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("mistral5: the drafter: ") + e.what()};
     }
+    cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
     ds_.pending = n;
     return {};
 }
@@ -241,8 +241,8 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     if (m_.experts()->failed(err)) return {model::Status::Error, "mistral5: the drafter: " + err};
     n = std::min(ds_.pending, max_n);
     for (int i = 0; i < n; ++i) {
-        ids[i] = ds_.host->out.pick[i];
-        const float v = ds_.host->out.score[i];
+        ids[i] = ds_.io_h[kMaxDrafts + 1 + i];
+        const float v = ds_.lp_h[(size_t) i * bk::kLogprobStride];
         conf[i] = m_.draft_map() ? v : std::exp(v);   // a subset's probability, else a log probability
     }
     ds_.pending = 0;
