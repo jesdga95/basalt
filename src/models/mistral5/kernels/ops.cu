@@ -97,12 +97,6 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     }
 }
 
-__global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ y, int64_t n) {
-    bk::pdl_wait();
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        y[i] = a[i] + b[i];
-}
-
 __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float hi = __uint_as_float((uint32_t) hl[i] << 16);
@@ -799,12 +793,6 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
     if (n <= 0) return;
     bf16_lo_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, hi_lo, n);
     check("bf16_lo");
-}
-
-void add(const float* a, const float* b, float* y, int64_t n, void* stream) {
-    if (n <= 0) return;
-    bk::launch_pdl(add_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, a, b, y, n);
-    check("add");
 }
 
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,

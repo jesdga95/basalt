@@ -9,6 +9,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/row_norm.hpp"
 #include "bench_mma_peak.hpp"
 #include "conv_prompt_parity.hpp"
 #include "decode_bench.hpp"
@@ -141,6 +142,24 @@ void test_residual() {
                         (void*) ob2, (void*) qa, (void*) qb2})
             cudaFree(p);
     }
+
+    // Draft residuals use two or three inputs. Preserve the additions and the norm of the materialised sum.
+    const auto z = seeded_uniform(R * W, -1, 1, 54);
+    float* dz = dev(z);
+    for (bool third : {false, true}) {
+        auto sum = up;
+        for (size_t i = 0; i < sum.size(); ++i) {
+            sum[i] += up2[i];
+            if (third) sum[i] += z[i];
+        }
+        float* ds = dev(sum);
+        basalt::kernels::rms_norm_rows(ds, d_w, R, W, eps, d_st, nullptr);
+        basalt::kernels::add_rms_norm(d_up, d_up2, third ? dz : nullptr, d_w, R, W, eps, third ? nullptr : d_out, d_out2, nullptr);
+        if (!third) expect(host(d_out, sum.size()) == sum, "draft residual: saved sum");
+        expect(host(d_out2, sum.size()) == host(d_st, sum.size()), "draft residual: normalised sum");
+        cudaFree(ds);
+    }
+    cudaFree(dz);
 
     // relu2
     auto x = rnd(4096, -30, 30, 7);
