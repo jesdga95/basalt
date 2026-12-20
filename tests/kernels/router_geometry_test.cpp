@@ -215,6 +215,24 @@ int main() {
         return 77;
     }
     if (!test_select() || !bf16_logits()) return 1;
+    // The largest selection spans exactly as many ranks as there are warp maxima.
+    // First distribute tied winners across all warps, then put them all in the last warp.
+    {
+        constexpr int NE = 512, K = 16, T = 2;
+        RouterArgs a;
+        a.n_expert = NE, a.k = K, a.gate = RouterGate::Sigmoid, a.weight_scale = 1.25f;
+        std::vector<float> logits(T * NE, -2.f);
+        for (int j = 0; j < K; ++j) {
+            logits[32 * j + 31 - j] = 1.f;
+            logits[2 * NE - 1 - j] = 0.125f * j;
+        }
+        Dev<float> dl(logits), dw(T * K);
+        Dev<int32_t> di(T * K);
+        router_select(dl.p, nullptr, T, a, di.p, dw.p, nullptr);
+        if (cudaGetLastError() != cudaSuccess) return 1;
+        const std::vector<Pick> want = {host_pick(logits.data(), nullptr, a), host_pick(logits.data() + NE, nullptr, a)};
+        compare("select", NE, K, (int) a.gate, false, T, di.down(T * K), dw.down(T * K), want, false);
+    }
     std::mt19937 rng(20261219);
     std::normal_distribution<float> nrm(0.f, 1.f);
     const int counts[] = {16, 24, 40, 96, 100, 112, 120, 128, 160, 200, 256, 384, 480, 512};
