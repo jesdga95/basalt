@@ -6,6 +6,7 @@
 
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -147,6 +148,8 @@ public:
     /// The experts a prompt stages a layer (0: every expert is on the card) and the bytes of each slot.
     int stage_experts() const { return stage_experts_; }
     uint64_t stage_slot() const { return stage_slot_; }
+    const kernels::NativeExpertLayout& expert_layout(int l) const { return layouts_[(size_t) l]; }
+    bool any_exl3_moe() const;
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
@@ -295,6 +298,7 @@ private:
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     std::unique_ptr<TpExpertStore> tp_experts_;
+    std::vector<kernels::NativeExpertLayout> layouts_;
     float* tier_rows_ = nullptr;
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
@@ -336,7 +340,7 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
-    uint64_t slot = 0, prompt_room = 0;
+    uint64_t slot = 0, tier_slot = 0, prompt_room = 0;
 };
 int verify_window_rows(const model::LoadRequest& req, int drafts);
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,

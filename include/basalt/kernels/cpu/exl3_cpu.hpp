@@ -207,6 +207,13 @@ void exl3_down_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob
                             float* const* out, int r0, int r1);
 void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt,
                            float* const* g_buf, float* const* u_buf, float* const* ff);
+// A gateless expert (NativeFmt::relu2_cap > 0, no gate matrix): the blob is [up | down | six vectors] with the up's suh and
+// svh in the gate's place (the up's place holds zeros), and h = relu(cap tanh(u / cap))^2.
+/// ff[t][r] = h over the 128-row blocks that start in [r0, r1); x[t] is the token's n_embd floats.
+void exl3_u_rows_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                       float* const* ff, int r0, int r1);
+/// In place over all n_ff rows: the up's raw rows (exl3_rows on the prepped gate-slot activation) finished and squared.
+void exl3_u_finish_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* ff);
 /// out[t][r] = (down h[t])_r over the 128-row blocks that start in [r0, r1); h[t] is the token's n_ff floats.
 void exl3_down_rows(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* h, int nt,
                     float* const* out, int r0, int r1);

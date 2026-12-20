@@ -132,6 +132,12 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     } else if ((g.gdp.heads % 2) != 0 || (g.n_head % 2) != 0 || (g.n_ff % 256) != 0 || (V % 256) != 0 ||
                (g.gdp.out_cols() % 256) != 0 || ((g.n_head * g.head_dim) % 256) != 0 || (g.n_latent % 4) != 0) {
         p.why = "mistral5: pack geometry is not divisible for --gpu-mode tensor";
+    } else {
+        for (const ExpertLayer& e : experts)
+            if (e.gu_type != 39 || e.d_type != 39) {
+                p.why = "mistral5: --gpu-mode tensor supports MXFP4 routed experts only";
+                break;
+            }
     }
     Geometry lg = g;   // each card's half of the heads and the MLP rows
     lg.gdp.heads = g.gdp.heads / 2;

@@ -5,6 +5,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/device_take.hpp"
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -109,7 +110,8 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     {
         bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
         bk::native_expert_gateless(L, g.clamp);
-        w.ex_scr = a(bk::native_expert_scratch_bytes(L, RW * g.n_used));   // a window's
+        w.ex_scr = a(std::max(bk::native_expert_scratch_bytes(L, RW * g.n_used),   // a window's, either kernel's
+                              bk::exl3_expert_scratch_bytes(RW * g.n_used, g.n_latent, g.n_ff_exp)));
     }
     w.ex_rows = share ? scratch : f(pairs);
     // a window's passes are its rows; a prompt slice's as many rows as 64 MiB of scores hold (up to 1,024)

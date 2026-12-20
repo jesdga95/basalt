@@ -191,6 +191,27 @@ __global__ void __launch_bounds__(kHad) exl3_mid_v8_dev_kernel(const unsigned lo
                    0, nullptr, n_embd, n_ff, cap, swiglu_limit, descs, ent_expert_ids, ent_dst);
 }
 
+// A gateless expert (no gate matrix): h[e] = H (suh_d * relu(c tanh(u / c))^2), split, u = H (up inner) * svh, the up's
+// vectors in the gate's place of the blob (its inner products in gu[e]).  Grid (n_ff / 128, cap).
+__global__ void __launch_bounds__(kHad) exl3_mid_relu2_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                              const int32_t* __restrict__ grp_start,
+                                                              const int32_t* __restrict__ n_groups,
+                                                              const float* __restrict__ gu, ActRef ha, size_t vec_off,
+                                                              int n_embd, int n_ff, float cap) {
+    __shared__ float sm[kHad];
+    __shared__ float smax[4];
+    pdl_launch_dependents();
+    pdl_wait();
+    const unsigned bx = blockIdx.x, tx = threadIdx.x;
+    const int e = blockIdx.y, g = group_of(grp_start, *n_groups, e);
+    if (g < 0) return;
+    const int i = bx * kHad + tx;
+    const __half* vec = (const __half*) (grp_ptr[g] + vec_off);
+    const float u = fwht128(gu[(size_t) e * n_ff + i], sm, tx) * __half2float(vec[n_embd + i]);
+    const float v = fmaxf(cap * tanhf(u / cap), 0.f);
+    split128(fwht128(v * v * __half2float(vec[2 * (n_embd + n_ff) + i]), sm, tx), smax, ha, (size_t) e, n_ff, bx, tx);
+}
+
 // out[dst[e]] = H (down inner) * svh_d.  Grid (n_embd / 128, cap).
 __device__ __forceinline__ void exl3_out_stage(unsigned bx, unsigned by, unsigned tx, float* sm,
                                                const unsigned long long* __restrict__ grp_ptr,

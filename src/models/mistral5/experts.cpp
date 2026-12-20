@@ -77,12 +77,13 @@ struct TierExperts::Impl {
     int32_t* ids_dev = nullptr;
     float* out_m = nullptr;
     float* out_dev = nullptr;
-    uint8_t* acts = nullptr;             // [rows_cap][kNativeActBytes]
+    uint8_t* acts = nullptr;             // [rows_cap][act_stride]
+    size_t act_stride = 0;
     std::vector<uint8_t> quant;          // [rows_cap] a row with a pair off the card
     std::vector<int32_t> uniq;           // [pairs] a layer's distinct choices
     std::vector<cpu::ExpertJobMulti> jobs;
     std::vector<int> job_of;
-    kernels::NativeExpertLayout layout{};   // the card's experts' kernels, which a second card runs too (same bits)
+    std::vector<kernels::NativeExpertLayout> layouts;   // per-layer expert layout (card & peer run the same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
     std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
     std::thread server;
@@ -142,7 +143,7 @@ struct TierExperts::Impl {
             }
             if (!any) continue;
             std::string err;
-            if (!ps[c]->launch_layout(layer, layout, x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (!ps[c]->launch_layout(layer, layouts[(size_t) layer], x_m, ids_m, rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
@@ -162,13 +163,13 @@ struct TierExperts::Impl {
                 jobs[(size_t) j].blob = blob[base + e];
             }
             cpu::ExpertJobMulti& job = jobs[(size_t) j];
-            job.nact[job.nt] = acts + (size_t) r * cpu::kNativeActBytes;
+            job.nact[job.nt] = acts + (size_t) r * act_stride;
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
         }
         const cpu::NativeFmt& f = tier->fmt(layer);
         for (int r = 0; r < rows; ++r)
-            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * cpu::kNativeActBytes);
+            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * act_stride);
         if (nj > 0) {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
@@ -409,12 +410,13 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.on_peer.assign(tab_n, 0);
     p.peer_card.assign(tab_n, -1);
     p.peer_ran.assign(tier.peers().size(), 0);
-    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-    kernels::native_expert_gateless(p.layout, g.clamp);
+    p.layouts.reserve((size_t) p.n_layers);
+    for (int l = 0; l < p.n_layers; ++l) p.layouts.push_back(m.expert_layout(l));
+    p.act_stride = std::max(cpu::kNativeActBytes, ((size_t) g.n_latent * sizeof(float) + 63) & ~size_t(63));
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
     p.job_of.assign((size_t) g.n_expert, -1);
-    p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * cpu::kNativeActBytes, 64);
+    p.acts = (uint8_t*) platform::alloc_aligned((size_t) rows_cap * p.act_stride, 64);
     const unsigned mapped = cudaHostAllocMapped | cudaHostAllocPortable;
     if (!p.acts || cudaMalloc(&p.d_tab, 2 * tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, 2 * tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||

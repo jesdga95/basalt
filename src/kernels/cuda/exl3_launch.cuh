@@ -200,5 +200,44 @@ void dequant_matrices(int type, DqArgs& a, int nm, cudaStream_t s) {
     check("exl3 dequantizer");
 }
 
+// Device-driven batch dequantization directly to block_mxfp8 (grid dim3(n_mats * tiles_per_mat, chunk <= 65535)).
+void dequant_matrices_mxfp8(int type, const DqMxfp8Args& a, int n, cudaStream_t s) {
+    if (n <= 0 || a.tiles_per_mat <= 0 || a.n_mats <= 0) return;
+    const unsigned gx = (unsigned) (a.n_mats * a.tiles_per_mat);
+    for (int off = 0; off < n; off += 65535) {
+        const int chunk = n - off > 65535 ? 65535 : n - off;
+        DqMxfp8Args ca = a;
+        ca.blobs = a.blobs + off;
+        ca.bounds = a.bounds ? a.bounds + off : nullptr;
+        ca.dst = a.dst + (size_t) off * a.mat_stride;
+        const dim3 grid(gx, (unsigned) chunk);
+        if (cpu::stq_pair_supported(type)) {
+            switch (cpu::stq_pair_n(type)) {
+#define X(N)                                                                                        \
+    case N:                                                                                         \
+        set_smem_mxfp8<0, N>();                                                                     \
+        exl3_dequant_mxfp8_kernel<0, N><<<grid, kDqT, kDqSmem, s>>>(ca);                            \
+        break;
+                STQ_PAIR_RATES(X)
+#undef X
+                default: basalt::log::error("basalt", "exl3 dequantizer mxfp8: PAIR1 type %d", type); std::exit(1);
+            }
+            check("exl3 dequantizer mxfp8");
+            continue;
+        }
+        switch (cpu::exl3_k2(type)) {
+#define X(K2)                                                                                       \
+    case K2:                                                                                        \
+        set_smem_mxfp8<K2, 0>();                                                                    \
+        exl3_dequant_mxfp8_kernel<K2, 0><<<grid, kDqT, kDqSmem, s>>>(ca);                           \
+        break;
+            EXL3_RATES(X)
+#undef X
+            default: basalt::log::error("basalt", "exl3 dequantizer mxfp8: type %d", type); std::exit(1);
+        }
+        check("exl3 dequantizer mxfp8");
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels

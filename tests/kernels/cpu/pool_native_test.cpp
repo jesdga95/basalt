@@ -506,6 +506,112 @@ int main(int argc, char** argv) {
                         }
             }
         }
+        // Gateless squared-ReLU EXL3 (Mistral 5, 768 x 4096, cap = 16.0f, k2 = 6, 7) across 1, 2, 4 workers + split_by_groups.
+        {
+            constexpr int kGH = 768, kGF = 4096;
+            constexpr float kCap = 16.0f;
+            std::mt19937 grng(0x6a7e1e55u);
+            std::normal_distribution<float> gnd(0.f, 1.f);
+            std::uniform_real_distribution<float> vecd(0.5f, 1.5f);
+            constexpr int kNt = 4;
+            std::vector<std::vector<float>> gx(kNt, std::vector<float>(kGH));
+            for (int t = 0; t < kNt; ++t)
+                for (int i = 0; i < kGH; ++i) gx[(size_t) t][(size_t) i] = gnd(grng) * 2.5f;
+            for (const int k2 : {6, 7}) {
+                const int etype = cpu::kExl3TypeBase + k2;
+                cpu::NativeFmt gf;
+                if (!cpu::native_fmt(etype, etype, kGH, kGF, gf, ferr)) {
+                    std::printf("FAIL: gateless native_fmt(%d, %d): %s\n", etype, etype, ferr.c_str());
+                    ++bad;
+                    continue;
+                }
+                cpu::native_fmt_gateless(gf, kCap);
+                constexpr int kNE = 3;
+                std::vector<std::vector<uint8_t>> gblobs(kNE, std::vector<uint8_t>(gf.bytes, 0));
+                for (int e = 0; e < kNE; ++e) {
+                    for (size_t i = 0; i < gf.bytes - gf.tail; ++i) gblobs[(size_t) e][i] = (uint8_t) (grng() & 0xffu);
+                    uint8_t* tail = gblobs[(size_t) e].data() + gf.bytes - gf.tail;
+                    for (int i = 0; i < kGH + kGF; ++i) {
+                        const uint16_t h16 = basalt::kernels::f16_from_f32(vecd(grng) * (i < kGH ? 0.05f : 1.0f));
+                        std::memcpy(tail + 2 * i, &h16, 2);
+                    }
+                    uint8_t* vd = tail + 4 * (kGH + kGF);
+                    for (int i = 0; i < kGF + kGH; ++i) {
+                        const uint16_t h16 = basalt::kernels::f16_from_f32(vecd(grng) * (i < kGF ? 0.05f : 1.0f));
+                        std::memcpy(vd + 2 * i, &h16, 2);
+                    }
+                }
+                std::vector<std::vector<uint8_t>> gaq(kNt, std::vector<uint8_t>(gf.act_bytes));
+                for (int t = 0; t < kNt; ++t) cpu::native_quant_act(gf, gx[(size_t) t].data(), gaq[(size_t) t].data());
+                std::vector<std::vector<std::vector<float>>> ref_out(kNE, std::vector<std::vector<float>>(kNt, std::vector<float>(kGH)));
+                for (int e = 0; e < kNE; ++e) {
+                    const void* ap[kNt];
+                    std::vector<std::vector<float>> ff(kNt, std::vector<float>(kGF));
+                    float* ffp[kNt];
+                    std::vector<std::vector<uint8_t>> hq(kNt, std::vector<uint8_t>(gf.h_bytes));
+                    const void* hqp[kNt];
+                    float* op[kNt];
+                    for (int t = 0; t < kNt; ++t) {
+                        ap[t] = gaq[(size_t) t].data();
+                        ffp[t] = ff[(size_t) t].data();
+                        op[t] = ref_out[(size_t) e][(size_t) t].data();
+                    }
+                    cpu::native_gu_rows(gf, gblobs[(size_t) e].data(), ap, kNt, ffp, 0, kGF);
+                    for (int t = 0; t < kNt; ++t) {
+                        cpu::native_quant_h(gf, ff[(size_t) t].data(), hq[(size_t) t].data());
+                        hqp[t] = hq[(size_t) t].data();
+                    }
+                    cpu::native_down_rows(gf, gblobs[(size_t) e].data(), hqp, kNt, op, 0, kGH);
+                }
+                for (const int nw : {1, 2, 4}) {
+                    cpu::ExpertPool gpool(nw);
+                    std::vector<std::vector<std::vector<float>>> got(kNE, std::vector<std::vector<float>>(kNt, std::vector<float>(kGH, kSentinel)));
+                    std::vector<cpu::ExpertJobMulti> ej(kNE);
+                    for (int e = 0; e < kNE; ++e) {
+                        ej[(size_t) e].blob = gblobs[(size_t) e].data();
+                        ej[(size_t) e].nt = (e == 0) ? 1 : (e == 1) ? 3 : kNt;
+                        for (int t = 0; t < ej[(size_t) e].nt; ++t) {
+                            ej[(size_t) e].nact[t] = gaq[(size_t) t].data();
+                            ej[(size_t) e].out[t] = got[(size_t) e][(size_t) t].data();
+                        }
+                    }
+                    gpool.run_split_multi_native(gf, ej.data(), kNE);
+                    for (int e = 0; e < kNE; ++e)
+                        for (int t = 0; t < ej[(size_t) e].nt; ++t)
+                            if (std::memcmp(got[(size_t) e][(size_t) t].data(), ref_out[(size_t) e][(size_t) t].data(), kGH * sizeof(float)) != 0) {
+                                std::printf("FAIL: gateless EXL3 k2=%d nw=%d e=%d t=%d mismatch vs native_gu/down\n", k2, nw, e, t);
+                                ++bad;
+                            }
+                }
+                // split_by_groups check
+                {
+                    const int ncpu = std::max(1, (int) std::thread::hardware_concurrency());
+                    std::vector<std::vector<int>> groups;
+                    if (ncpu >= 4) groups = {{0, 1}, {2, 3}};
+                    else groups = {{0}};
+                    cpu::ExpertPool sp_pool(std::max(1, std::min(4, ncpu)));
+                    sp_pool.split_by_groups(groups);
+                    std::vector<std::vector<std::vector<float>>> got(kNE, std::vector<std::vector<float>>(kNt, std::vector<float>(kGH, kSentinel)));
+                    std::vector<cpu::ExpertJobMulti> ej(kNE);
+                    for (int e = 0; e < kNE; ++e) {
+                        ej[(size_t) e].blob = gblobs[(size_t) e].data();
+                        ej[(size_t) e].nt = kNt;
+                        for (int t = 0; t < kNt; ++t) {
+                            ej[(size_t) e].nact[t] = gaq[(size_t) t].data();
+                            ej[(size_t) e].out[t] = got[(size_t) e][(size_t) t].data();
+                        }
+                    }
+                    sp_pool.run_split_multi_native(gf, ej.data(), kNE);
+                    for (int e = 0; e < kNE; ++e)
+                        for (int t = 0; t < kNt; ++t)
+                            if (std::memcmp(got[(size_t) e][(size_t) t].data(), ref_out[(size_t) e][(size_t) t].data(), kGH * sizeof(float)) != 0) {
+                                std::printf("FAIL: gateless EXL3 k2=%d split_by_groups e=%d t=%d mismatch\n", k2, e, t);
+                                ++bad;
+                            }
+                }
+                std::printf("  gateless EXL3 k2=%d (768x4096 cap=%.1f): nw={1,2,4}+split_by_groups BIT-EXACT\n", k2, kCap);
+            }
+        }
         // Non-64B-aligned byte slices in warm_work and prefetch_until_ready (Q2_0 tails with bytes % 64 in 1..7).
         {
             cpu::ExpertPool tail_pool(std::max(3, std::min(7, W)));

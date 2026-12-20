@@ -7,7 +7,9 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/router.hpp"
@@ -30,7 +32,6 @@ namespace {
 
 constexpr uint64_t kBlasWorkspace = 32ull << 20;
 
-constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kStageRoom = 32 * kMiB;   // beside the staging's own bytes: its zeroed page and the allocation's granule
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
@@ -149,11 +150,18 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
-uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, bool exl3) {
+    return buffer_bytes(g, context, kHomeChunk) + (exl3 ? ex3_bytes(g.n_latent, g.n_ff_exp) : 0) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+uint64_t PromptPath::work_bytes(int rows) const {
+    uint64_t b = buffer_bytes(m_.geo(), m_.context(), rows);
+    if (exl3_layers()) {
+        const Geometry& g = m_.geo();
+        b += ex3_bytes(g.n_latent, g.n_ff_exp);
+    }
+    return b;
+}
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
@@ -200,6 +208,9 @@ cudaError_t PromptPath::alloc_all() {
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
+    x3_w_ = nullptr;
+    if (exl3_layers())
+        x3_w_ = (uint8_t*) a((size_t) ex3_bytes(g.n_latent, g.n_ff_exp));
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
         return status == cudaSuccess ? cudaErrorUnknown : status;
@@ -222,6 +233,7 @@ void PromptPath::free_all() {
     pass_streams_.clear();
     pass_io_.clear();
     tail_streams_ = nullptr, tail_io_ = nullptr, tail_rows_ = 0;   // (the buffers are in bufs_)
+    x3_w_ = nullptr;
     hold_ = false;
 }
 
@@ -418,8 +430,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
@@ -469,7 +479,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                 ram_[(size_t) l].push_back(x);
             }
             up[(size_t) l * NE + e] = dev;
-            dn[(size_t) l * NE + e] = dev + L.down_off;
+            dn[(size_t) l * NE + e] = dev + m_.expert_layout(l).down_off;
         }
     }
     if (ready) {
@@ -811,15 +821,70 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
+bool PromptPath::exl3_layer(int l) const { return bk::cpu::exl3_supported(m_.expert_layout(l).gu_type); }
+bool PromptPath::exl3_layers() const { return m_.any_exl3_moe(); }
+
+void PromptPath::experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
+    const int64_t max_pairs = (int64_t) rows * g.n_used;
+    const bk::NativeExpertLayout& L = m_.expert_layout(l);
+    bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+    const size_t up_stride = bk::exl3_mxfp8_matrix_bytes(F, LT);
+    const size_t dn_stride = bk::exl3_mxfp8_matrix_bytes(LT, F);
+    for (int e0 = 0; e0 < NE; e0 += kEx3Batch) {
+        const int nb = std::min(kEx3Batch, NE - e0);
+        mx::plan_blocks(eb_.bounds + e0, nb, eb_.blk, st);
+        const int64_t blocks = mx::max_blocks(max_pairs, nb);
+        bk::exl3_dequant_gu_mxfp8_batch(L, up_ptrs_ + (size_t) l * NE + e0, eb_.bounds + e0, x3_w_, nb, st);
+        mx::Product up;
+        up.base = x3_w_;
+        up.stride = up_stride;
+        up.w_rows = F;
+        up.w_cols = LT;
+        up.n = nb;
+        up.act = route_act_;
+        up.act_rows = rows;
+        up.bounds = eb_.bounds + e0;
+        up.blk_off = eb_.blk;
+        up.blocks = blocks;
+        up.ids = eb_.tok;
+        up.relu2_act = eb_.xq_h;
+        up.relu2_rows = max_pairs;
+        up.relu2_cap = g.clamp;
+        mx::run(up, st);
+        bk::exl3_dequant_down_mxfp8_batch(L, up_ptrs_ + (size_t) l * NE + e0, eb_.bounds + e0, x3_w_, nb, st);
+        mx::Product dn;
+        dn.base = x3_w_;
+        dn.stride = dn_stride;
+        dn.w_rows = LT;
+        dn.w_cols = F;
+        dn.n = nb;
+        dn.act = eb_.xq_h;
+        dn.act_rows = max_pairs;
+        dn.bounds = eb_.bounds + e0;
+        dn.blk_off = eb_.blk;
+        dn.blocks = blocks;
+        dn.dst_ids = eb_.dst;
+        dn.dst = out;
+        dn.ld_dst = LT;
+        mx::run(dn, st);
+    }
+}
+
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    if (exl3_layer(l)) {
+        experts_exl3(l, ids, rows, out, st);
+    } else {
+        const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+        expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                        (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+    }
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.

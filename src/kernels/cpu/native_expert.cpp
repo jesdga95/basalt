@@ -376,6 +376,10 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.relu2_cap > 0.f && exl3_supported(f.gu_type)) {   // gateless EXL3: the up's vectors in the gate's place
+        exl3_u_rows_relu2(exl3_isa(), f, blob, (const float* const*) act, nt, ff, r0, r1);
+        return;
+    }
     if (f.relu2_cap > 0.f) {   // gateless: the up rows as a down product over n_embd, then the squared ReLU in place
         NativeFmt u = f;
         u.relu2_cap = 0.f;

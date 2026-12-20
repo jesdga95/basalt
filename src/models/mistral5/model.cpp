@@ -15,7 +15,9 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -76,15 +78,21 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.pool = z.cells + (uint64_t) z.slots * state;
     z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     uint64_t one_each = 0;
-    for (const ExpertLayer& el : layers) {
-        const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
-        z.slot = std::max(z.slot, aligned);
+    const int trunk_moe = std::min<int>((int) layers.size(), g.n_moe);
+    bool has_exl3 = false;
+    for (int l = 0; l < (int) layers.size(); ++l) {
+        const uint64_t aligned = (layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+        z.tier_slot = std::max(z.tier_slot, aligned);
+        if (l < trunk_moe) {
+            z.slot = std::max(z.slot, aligned);
+            if (kernels::cpu::exl3_supported(layers[(size_t) l].gu_type)) has_exl3 = true;
+        }
         one_each += aligned;
     }
     // One text session budgets the full KV beside homes. The image encoder can borrow copies, never fixed homes.
     if (req.vision || z.slots > 1 || req.gpus.cards.size() > 1 ||
         core::policy::staging_possible(free_b, one_each, 2 * z.slot, g.n_expert))
-        z.prompt_room = PromptPath::reserve_bytes(g, context);
+        z.prompt_room = PromptPath::reserve_bytes(g, context, has_exl3);
     return z;
 }
 
@@ -104,13 +112,13 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
 uint64_t vhead_bytes(const Geometry& g, const std::vector<ExpertLayer>& experts, const Sizing& sizing,
                      int expert_cache, uint64_t free, uint64_t reserve) {
     if (experts.empty() || !basalt::kernels::mx_vhead_supported(g.n_embd, g.n_vocab, 1)) return 0;
-    const uint64_t slot = sizing.slot, layers = experts.size();
+    const uint64_t tier_slot = sizing.tier_slot, layers = experts.size();
     const uint64_t bytes = basalt::kernels::mx_vproxy_bytes(g.n_embd, g.n_vocab) + basalt::kernels::mx_vhead_scratch_bytes();
-    uint64_t room = sizing.need + (uint64_t) g.n_used * layers * slot;   // the fewest slots the tier opens with
+    uint64_t room = sizing.need + (uint64_t) g.n_used * layers * tier_slot;   // the fewest slots the tier opens with
     if (expert_cache > 0) {   // a given count, with what the tier keeps free beside homes (the larger of its reserves)
         const uint64_t n = std::min<uint64_t>((uint64_t) expert_cache / layers, (uint64_t) g.n_expert);
         const core::ExpertTier::Reserve res = tier_reserve(sizing);
-        room = std::max(room, res.homes + ((uint64_t) g.n_expert - n) * res.per_off + n * layers * slot);
+        room = std::max(room, res.homes + ((uint64_t) g.n_expert - n) * res.per_off + n * layers * tier_slot);
     }
     return free >= room + reserve + bytes ? bytes : 0;
 }
@@ -173,6 +181,13 @@ model::PeerHooks* Mistral5Model::peer() const { return tp2_ ? nullptr : tier_.ge
 
 bool Mistral5Model::experts_off() const {
     return tp2_ ? (tp_experts_ && tp_experts_->off_card()) : (experts_ && experts_->off_card());
+}
+
+bool Mistral5Model::any_exl3_moe() const {
+    const int trunk_moe = std::min<int>((int) pack_.experts.size(), pack_.geo.n_moe);
+    for (int l = 0; l < trunk_moe; ++l)
+        if (kernels::cpu::exl3_supported(pack_.experts[(size_t) l].gu_type)) return true;
+    return false;
 }
 
 std::string& draft_vocab_file() {
@@ -504,9 +519,17 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+    layouts_.clear();
+    layouts_.reserve(pack_.experts.size());
+    for (const ExpertLayer& el : pack_.experts) {
+        kernels::NativeExpertLayout L = kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        kernels::native_expert_gateless(L, g.clamp);
+        if (el.blob_bytes != L.bytes)
+            return fail("experts.layout: blob bytes " + std::to_string(el.blob_bytes) +
+                        " != layout bytes " + std::to_string(L.bytes) +
+                        " for types " + std::to_string(el.gu_type) + "/" + std::to_string(el.d_type));
+        layouts_.push_back(L);
+    }
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -558,9 +581,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+    bool has_exl3 = false, has_mxfp4 = false;
+    for (const ExpertLayer& el : pack_.experts) {
+        if (kernels::cpu::exl3_supported(el.gu_type)) has_exl3 = true;
+        else has_mxfp4 = true;
+    }
+    const char* exp_fmt = has_exl3 && has_mxfp4 ? "MXFP4+EXL3" : has_exl3 ? "EXL3" : "MXFP4";
+    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (%s) %.2f GiB on the cards (%lld of %d a layer), "
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
-                      (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
+                      (double) weight_bytes_ / (double) kGiB, exp_fmt, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
                       kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");

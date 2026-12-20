@@ -111,6 +111,25 @@ void exl3_expert_grouped(const NativeExpertLayout& L, const unsigned long long* 
     const unsigned gy = (unsigned) ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
     const unsigned ce = (unsigned) cap_entries;
 
+    if (L.relu2_cap > 0.f) {   // gateless (no gate matrix): the up alone, its vectors in the gate's place; the squared ReLU
+        if (cpu::stq_pair_supported(L.gu_type)) {
+            basalt::log::error("basalt", "exl3_expert_grouped: a gateless STQ expert");
+            std::exit(1);
+        }
+        exl3_in_kernel<<<dim3((unsigned) (ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
+                                                                       nullptr, ne, nf, (long long) cap_entries);
+        PdlScope pdl(true);
+        RowsArgs a{grp_ptr, grp_start, n_groups, xa, gu, L.up_off, (size_t) 0, (long long) cap_entries, 1, ne, nf};
+        launch_rows(cpu::exl3_k2(L.gu_type), dim3((unsigned) (nf / 16), gy), s, a);
+        launch_pdl(exl3_mid_relu2_kernel, dim3((unsigned) (nf / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups,
+                   (const float*) gu, ha, vec_off, ne, nf, L.relu2_cap);
+        RowsArgs d{grp_ptr, grp_start, n_groups, ha, dn, L.down_off, (size_t) 0, (long long) cap_entries, 1, nf, ne};
+        launch_rows(cpu::exl3_k2(L.d_type), dim3((unsigned) (ne / 16), gy), s, d);
+        launch_pdl(exl3_out_kernel, dim3((unsigned) (ne / kHad), ce), dim3(kHad), 0, s, grp_ptr, grp_start, n_groups, ent_dst,
+                   (const float*) dn, out, vec_off, (const uint32_t*) nullptr, ne, nf);
+        check("exl3_expert_grouped relu2");
+        return;
+    }
     exl3_in_kernel<<<dim3((unsigned) (2 * ne / kHad), ce), kHad, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, x, xa, vec_off,
                                                                        nullptr, ne, nf, (long long) cap_entries);
     PdlScope pdl(true);   // the four after the first start early (the plan and the weights predate the call)
@@ -294,6 +313,20 @@ void exl3_dequant_gu_f16_multi(const NativeExpertLayout& L, const void* const* b
     n = std::min(n, kDqBatch);
     const int ne = (int) L.n_embd, nf = (int) L.n_ff;
     DqArgs a{};
+    if (L.relu2_cap > 0.f) {   // gateless: the up alone, [n_ff][n_embd], its vectors in the gate's place
+        for (int i = 0; i < n; ++i) {
+            const uint8_t* b = (const uint8_t*) blobs[i];
+            const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
+            DqMat& M = a.m[i];
+            M.w = (const uint32_t*) (b + L.up_off);
+            M.suh = vec;
+            M.svh = vec + ne;
+            M.dst = dst[i];
+            M.n_in = ne; M.n_out = nf; M.row_mul = 1; M.row_add = 0;
+        }
+        dequant_matrices(L.gu_type, a, n, (cudaStream_t) stream);
+        return;
+    }
     for (int i = 0; i < n; ++i) {
         const uint8_t* b = (const uint8_t*) blobs[i];
         const __half* vec = (const __half*) (b + L.bytes - cpu::exl3_vec_bytes(ne, nf));
@@ -329,6 +362,61 @@ void exl3_dequant_down_f16_multi(const NativeExpertLayout& L, const void* const*
         M.n_in = nf; M.n_out = ne; M.row_mul = 1; M.row_add = 0;
     }
     dequant_matrices(L.d_type, a, n, (cudaStream_t) stream);
+}
+
+void exl3_dequant_gu_mxfp8_batch(const NativeExpertLayout& L, const void* const* blobs, const int32_t* bounds,
+                                 uint8_t* dst, int n, void* stream) {
+    if (n <= 0) return;
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const int nkb = ne / kHad, tiles_per_mat = nkb * (nf / kHad);
+    const size_t vec_base = L.bytes - cpu::exl3_vec_bytes(ne, nf);
+    const size_t single_mat_bytes = exl3_mxfp8_matrix_bytes(nf, ne);
+    DqMxfp8Args a{};
+    a.blobs = blobs;
+    a.bounds = bounds;
+    a.dst = dst;
+    a.single_mat_bytes = single_mat_bytes;
+    a.n_in = ne;
+    a.n_out = nf;
+    a.nkb = nkb;
+    a.tiles_per_mat = tiles_per_mat;
+    if (L.relu2_cap > 0.f) {   // gateless: the up alone, [n_ff][n_embd], its vectors in the gate's place
+        a.n_mats = 1;
+        a.mat_stride = single_mat_bytes;
+        a.w_off0 = L.up_off;
+        a.vec_off0 = vec_base;
+    } else {                   // gated: concatenated [gate | up] (matching Product::swiglu = true)
+        a.n_mats = 2;
+        a.mat_stride = 2 * single_mat_bytes;
+        a.w_off0 = 0;
+        a.w_off1 = L.up_off;
+        a.vec_off0 = vec_base;
+        a.vec_off1 = vec_base + 2u * (size_t) (ne + nf);
+    }
+    dequant_matrices_mxfp8(L.gu_type, a, n, (cudaStream_t) stream);
+}
+
+void exl3_dequant_down_mxfp8_batch(const NativeExpertLayout& L, const void* const* blobs, const int32_t* bounds,
+                                   uint8_t* dst, int n, void* stream) {
+    if (n <= 0) return;
+    const int ne = (int) L.n_embd, nf = (int) L.n_ff;
+    const int nkb = nf / kHad, tiles_per_mat = nkb * (ne / kHad);
+    const size_t vec_base = L.bytes - cpu::exl3_vec_bytes(ne, nf);
+    const size_t single_mat_bytes = exl3_mxfp8_matrix_bytes(ne, nf);
+    DqMxfp8Args a{};
+    a.blobs = blobs;
+    a.bounds = bounds;
+    a.dst = dst;
+    a.mat_stride = single_mat_bytes;
+    a.single_mat_bytes = single_mat_bytes;
+    a.w_off0 = L.down_off;
+    a.vec_off0 = vec_base + 4u * (size_t) (ne + nf);
+    a.n_in = nf;
+    a.n_out = ne;
+    a.nkb = nkb;
+    a.tiles_per_mat = tiles_per_mat;
+    a.n_mats = 1;
+    dequant_matrices_mxfp8(L.d_type, a, n, (cudaStream_t) stream);
 }
 
 }  // namespace basalt::kernels

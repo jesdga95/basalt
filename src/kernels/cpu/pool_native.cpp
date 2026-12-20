@@ -71,6 +71,7 @@ void ExpertPool::native_gu_range(int e, int r0, int r1, int which) {
             if (st.load(std::memory_order_acquire) != 0) return false;
             uint8_t expect = 0;
             if (!st.compare_exchange_strong(expect, 1, std::memory_order_acq_rel)) return false;
+            if (is_up && jfx.relu2_cap > 0.f) { st.store(2, std::memory_order_release); return true; }
             const int nex = (int) jfx.n_embd, nfx = (int) jfx.n_ff;
             const uint8_t* vecx = jx.blob + jfx.bytes - jfx.tail;
             const uint8_t* suh = is_up ? (vecx + 2 * (nex + nfx)) : vecx;
@@ -218,7 +219,8 @@ void ExpertPool::native_quantize(int e) {
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) { gp[t] = sb.ff[t]; up[t] = sb.exl3_u[t]; }
-        if (stq_pair_supported(jf.gu_type))
+        if (jf.relu2_cap > 0.f && exl3_supported(jf.gu_type)) exl3_u_finish_relu2(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp);
+        else if (stq_pair_supported(jf.gu_type))
             stq_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
         else exl3_gu_finish_swiglu(isa, jf, mjobs_[e].blob, mjobs_[e].nt, gp, up, gp);
         if (exl3_supported(jf.d_type) || stq_pair_supported(jf.d_type)) {

@@ -72,7 +72,7 @@ public:
     /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
     static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
-    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
+    static uint64_t reserve_bytes(const Geometry& g, int64_t context, bool exl3 = false);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
@@ -211,6 +211,17 @@ private:
     bool batch_ok_[3] = {true, true, true};          // [0 out to the bounce, 1 in to the staging, 2 card to card] the runtime took a batched copy
     std::vector<char> direct_;                       // [second card] its experts go card to card: each card reaches the other
     void flush_copies(cudaMemcpyKind kind, cudaStream_t st);
+    // EXL3: kEx3Batch experts' up and down decoded directly to block_mxfp8 for W8A8 prefill
+    bool exl3_layer(int l) const;
+    bool exl3_layers() const;
+    void experts_exl3(int l, const int32_t* ids, int rows, float* out, cudaStream_t st);
+    static constexpr int kEx3Batch = 32;
+    uint8_t* x3_w_ = nullptr;           // kEx3Batch * max(up_bytes, dn_bytes) + 256 B tail pad
+    static uint64_t ex3_bytes(int64_t LT, int64_t F) {
+        const uint64_t up_bytes = (uint64_t) F * (uint64_t) (LT / 128) * 132ull;
+        const uint64_t dn_bytes = (uint64_t) LT * (uint64_t) (F / 128) * 132ull;
+        return (uint64_t) kEx3Batch * std::max(up_bytes, dn_bytes) + 256ull;
+    }
 };
 
 }  // namespace basalt::models::mistral5

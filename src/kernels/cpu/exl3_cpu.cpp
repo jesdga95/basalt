@@ -373,8 +373,12 @@ void exl3_gu_rows_prepped(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, 
     const int ne = (int) f.n_embd;
     for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
         const int n = std::min(nt - t0, kExl3MaxTokens);
-        exl3_rows(isa, f.gu_type, blob, ne, g_act + t0, n, g_out + t0, r0, r1);
-        exl3_rows(isa, f.gu_type, blob + f.up_off, ne, u_act + t0, n, u_out + t0, r0, r1);
+        if (f.relu2_cap > 0.f) {
+            exl3_rows(isa, f.gu_type, blob + f.up_off, ne, g_act + t0, n, g_out + t0, r0, r1);
+        } else {
+            exl3_rows(isa, f.gu_type, blob, ne, g_act + t0, n, g_out + t0, r0, r1);
+            exl3_rows(isa, f.gu_type, blob + f.up_off, ne, u_act + t0, n, u_out + t0, r0, r1);
+        }
     }
 }
 
@@ -403,6 +407,46 @@ void exl3_gu_finish_swiglu(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob,
         exl3_finish(isa, g_buf[t], svh_g, 0, nf);
         exl3_finish(isa, u_buf[t], svh_u, 0, nf);
         for (int r = 0; r < nf; ++r) ff[t][r] = swiglu(glu, g_buf[t][r], u_buf[t][r]);
+    }
+}
+
+namespace {
+inline float relu2_capped(float u, float c) {
+    if (u <= 0.f) return 0.f;
+    const float v = c * std::tanh(u / c);
+    return v * v;
+}
+}  // namespace
+
+void exl3_u_rows_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, const float* const* x, int nt,
+                       float* const* ff, int r0, int r1) {
+    r0 = up128(r0);
+    r1 = up128(r1);
+    if (r0 >= r1) return;
+    const int ne = (int) f.n_embd;
+    const uint8_t* vec = blob + f.bytes - f.tail;   // suh_up, svh_up in the gate's place
+    Scratch& s = scratch();
+    for (int t0 = 0; t0 < nt; t0 += kExl3MaxTokens) {
+        const int n = std::min(nt - t0, kExl3MaxTokens);
+        const Exl3Act* ap[kExl3MaxTokens];
+        for (int t = 0; t < n; ++t) {
+            exl3_prep(isa, x[t0 + t], vec, ne, s.a[t]);
+            ap[t] = &s.a[t];
+        }
+        exl3_rows(isa, f.gu_type, blob + f.up_off, ne, ap, n, ff + t0, r0, r1);
+        for (int t = 0; t < n; ++t) {
+            exl3_finish(isa, ff[t0 + t], vec + 2 * ne, r0, r1);
+            for (int r = r0; r < r1; ++r) ff[t0 + t][r] = relu2_capped(ff[t0 + t][r], f.relu2_cap);
+        }
+    }
+}
+
+void exl3_u_finish_relu2(Exl3Isa isa, const NativeFmt& f, const uint8_t* blob, int nt, float* const* ff) {
+    const int ne = (int) f.n_embd, nf = (int) f.n_ff;
+    const uint8_t* svh = blob + f.bytes - f.tail + 2 * ne;
+    for (int t = 0; t < nt; ++t) {
+        exl3_finish(isa, ff[t], svh, 0, nf);
+        for (int r = 0; r < nf; ++r) ff[t][r] = relu2_capped(ff[t][r], f.relu2_cap);
     }
 }
 

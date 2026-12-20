@@ -336,7 +336,8 @@ void native_expert_gateless(NativeExpertLayout& L, float cap) {
     L.relu2_cap = cap;
     L.up_off = 0;
     L.down_off = (size_t) L.n_ff * L.up_row;
-    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + cpu::native_scale_bytes(L.gu_type, L.d_type);
+    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row +
+              (exl3_family(L.gu_type) ? cpu::exl3_vec_bytes(L.n_embd, L.n_ff) : cpu::native_scale_bytes(L.gu_type, L.d_type));
 }
 
 uint64_t native_expert_stride(int type, uint64_t blob) {
@@ -680,7 +681,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
-        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f) {
+        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || (L.relu2_cap > 0.0f && cpu::stq_pair_supported(L.gu_type))) {
             basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, softcap or gateless form",
                                L.gu_type);
             std::exit(1);

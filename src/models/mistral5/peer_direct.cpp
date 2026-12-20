@@ -344,6 +344,12 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
         why = "the geometry does not fit";
         return nullptr;
     }
+    for (int l = 0; l < g.n_moe; ++l) {
+        if (tier.fmt(l).gu_type != 39) {
+            why = "non-MXFP4 experts";
+            return nullptr;
+        }
+    }
     std::unique_ptr<PeerDirect> out(new PeerDirect());
     Impl& p = *out->impl_;
     p.n_moe = g.n_moe, p.E = g.n_expert, p.k = g.n_used, p.LT = g.n_latent;

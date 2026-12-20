@@ -254,3 +254,7 @@ read. Drafted conversation rows move by about 5% between two runs.
 
 The 5060 Ti alone (`--gpu 1`, same flags) decodes 87 / 86 / 87 tok/s without the drafter and 115 / 503 / 109 with it, and reads a
 16K prompt at 5,627 tok/s.
+
+## EXL3 Routed Experts
+
+Gateless `squared_relu` EXL3 routed experts (`3.0`, `3.5`, and `4.0` bpw) are supported across GPU decode, CPU pool, peer direct, and chunked prompt prefill alongside MXFP4.

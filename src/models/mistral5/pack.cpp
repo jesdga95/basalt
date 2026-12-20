@@ -1,6 +1,9 @@
 // src/models/mistral5/pack.cpp - reads the Mistral 5 pack's meta section.
 #include "models/mistral5/pack.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
+#include "basalt/kernels/exl3_kernels.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/model/pack_json.hpp"
 
 #include <sstream>
@@ -152,8 +155,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l]) {
+            err = "experts.layout: bad line '" + line + "'";
+            return false;
+        }
+        // MXFP4 as released, or EXL3 (an ExLlamaV3 mul1 checkpoint's, gateless)
+        const bool mxfp4_ok = gu == kTypeMxfp4 && dt == kTypeMxfp4;
+        const bool exl3_ok = kernels::cpu::exl3_supported((int) gu) && kernels::cpu::exl3_supported((int) dt) &&
+                             kernels::exl3_expert_supported((int) gu, (int) dt, g.n_latent, g.n_ff_exp);
+        if (!(mxfp4_ok || exl3_ok)) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }

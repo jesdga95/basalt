@@ -135,3 +135,7 @@ basalt-bench --model Mistral-5-Nano-Preview-MXFP4.basalt --quality ref_mistral5_
 
 The reference file and corpus are the `mistral5-nano-preview/` folder of
 [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) ([scoring a pack](quality-suite.md#score-a-basalt-pack)).
+
+## EXL3 routed experts
+
+Gateless `squared_relu` EXL3 packs preserve all dense/MTP/vision tensors as MXFP8/BF16 and replace routed experts with trellis-coded EXL3 matrices. Prompt chunks dequantize EXL3 experts directly to `block_mxfp8` for W8A8 block-scaled tensor-core prefill. On the 417-conversation suite (`--quality-max-context 34000 --quality-boot 2000`, 491,059 assistant rows, `--kv fp8`), a 3.60 bpw EXL3 pack scores KLD mean **0.01647 ± 0.00048** (median 0.00137, p99 0.189, max 3.28), top-1 agreement **95.63% ± 0.10%**, PPL ratio **1.0163 ± 0.0005**.

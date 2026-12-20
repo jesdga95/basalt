@@ -38,7 +38,7 @@ using namespace exl3_reference;
 namespace {
 constexpr double kRelTol = 1e-3;
 constexpr double kRowTol = 1e-2;   // per output row, against the mean magnitude of its token's output where smaller
-constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2, cpu::Exl3Isa::neon};
+constexpr cpu::Exl3Isa kIsas[] = {cpu::Exl3Isa::scalar, cpu::Exl3Isa::avx2, cpu::Exl3Isa::avx512, cpu::Exl3Isa::neon};
 constexpr int kNIsa = 4;  // Arrays below are indexed by Exl3Isa values.
 
 struct Err { double max_abs = 0, rel = 0, row = 0; };
@@ -575,6 +575,121 @@ void bench(int k2, cpu::Exl3Isa isa, int nt) {
 
 }  // namespace
 
+// Gateless squared-ReLU EXL3 (Mistral 5): 768 x 4096, cap = 16.0f, k2 in {6, 7, 8}, inputs scaled so u spans < 0 and > 16.0.
+// Checks FP64 accuracy, bit-exactness across scalar/avx2/avx512, row-range slicing, and nt = 1..11 (crossing kExl3MaxTokens).
+int gateless_relu2_checks() {
+    constexpr int kG = 768, kF = 4096;
+    constexpr float kCap = 16.0f;
+    int failures = 0;
+    std::mt19937 rng(0x51a700u);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_real_distribution<float> su(0.02f, 0.08f), sv(0.8f, 2.0f);
+    constexpr int kMaxNt = 11;
+    std::vector<float> x((size_t) kMaxNt * kG);
+    for (float& v : x) v = nd(rng) * 3.0f;
+    for (const int k2 : {6, 7, 8}) {
+        const int type = cpu::kExl3TypeBase + k2;
+        cpu::NativeFmt f;
+        std::string err;
+        if (!cpu::native_fmt(type, type, kG, kF, f, err)) {
+            std::printf("  gateless %s bpw: native_fmt failed: %s\n", bpw(k2).c_str(), err.c_str());
+            return 1;
+        }
+        cpu::native_fmt_gateless(f, kCap);
+        std::vector<uint8_t> blob(f.bytes, 0);
+        const size_t tr = f.bytes - f.tail;
+        for (size_t i = 0; i < tr; ++i) blob[i] = (uint8_t) rng();
+        uint8_t* vec = blob.data() + tr;
+        // Blob tail layout: [suh_up (kG) | svh_up (kF) | zeros (2*(kG+kF)) | suh_down (kF) | svh_down (kG)]
+        for (int i = 0; i < kG; ++i) put_f16(vec + 2 * i, ((rng() & 1) ? -1.f : 1.f) * su(rng));
+        for (int i = 0; i < kF; ++i) put_f16(vec + 2 * (kG + i), ((rng() & 1) ? -1.f : 1.f) * sv(rng));
+        uint8_t* vd = vec + 4 * (kG + kF);
+        for (int i = 0; i < kF; ++i) put_f16(vd + 2 * i, ((rng() & 1) ? -1.f : 1.f) * su(rng));
+        for (int i = 0; i < kG; ++i) put_f16(vd + 2 * (kF + i), ((rng() & 1) ? -1.f : 1.f) * sv(rng));
+
+        // Double reference over first 3 tokens (fast enough while verifying < 0 and > kCap coverage).
+        std::vector<float> u_in((size_t) kF * kG), d_in((size_t) kG * kF);
+        cpu::exl3_dequant_inner(type, blob.data() + f.up_off, kG, kF, u_in.data());
+        cpu::exl3_dequant_inner(type, blob.data() + f.down_off, kF, kG, d_in.data());
+        int n_neg = 0, n_sat = 0;
+        std::vector<double> ref_h(3 * (size_t) kF), ref_y(3 * (size_t) kG);
+        for (int t = 0; t < 3; ++t) {
+            std::vector<double> xd(x.begin() + (size_t) t * kG, x.begin() + (size_t) (t + 1) * kG), uu((size_t) kF);
+            matrix_d(u_in, vec, vec + 2 * kG, kG, kF, xd.data(), uu.data());
+            for (int r = 0; r < kF; ++r) {
+                if (uu[(size_t) r] < 0.0) ++n_neg;
+                if (uu[(size_t) r] > (double) kCap) ++n_sat;
+                const double v = std::max((double) kCap * std::tanh(uu[(size_t) r] / (double) kCap), 0.0);
+                ref_h[(size_t) t * kF + r] = v * v;
+            }
+            matrix_d(d_in, vd, vd + 2 * kF, kF, kG, ref_h.data() + (size_t) t * kF, ref_y.data() + (size_t) t * kG);
+        }
+        if (n_neg == 0 || n_sat == 0) {
+            std::printf("  gateless %s bpw: test input did not span < 0 and > %.1f (neg=%d sat=%d)\n",
+                        bpw(k2).c_str(), kCap, n_neg, n_sat);
+            ++failures;
+        }
+
+        // Scalar whole-range reference for nt = 1..11, plus sliced row ranges.
+        std::vector<std::vector<float>> sc_ff(kMaxNt, std::vector<float>(kF));
+        std::vector<std::vector<float>> sc_out(kMaxNt, std::vector<float>(kG));
+        const float* xp[kMaxNt];
+        float* ffp[kMaxNt];
+        const float* hp[kMaxNt];
+        float* op[kMaxNt];
+        for (int t = 0; t < kMaxNt; ++t) {
+            xp[t] = x.data() + (size_t) t * kG;
+            ffp[t] = sc_ff[(size_t) t].data();
+            hp[t] = sc_ff[(size_t) t].data();
+            op[t] = sc_out[(size_t) t].data();
+        }
+        cpu::exl3_u_rows_relu2(cpu::Exl3Isa::scalar, f, blob.data(), xp, kMaxNt, ffp, 0, kF);
+        cpu::exl3_down_rows(cpu::Exl3Isa::scalar, f, blob.data(), hp, kMaxNt, op, 0, kG);
+
+        // Compare first 3 tokens against FP64 reference.
+        std::vector<float> flat_y(3 * (size_t) kG);
+        for (int t = 0; t < 3; ++t) std::memcpy(flat_y.data() + (size_t) t * kG, sc_out[(size_t) t].data(), (size_t) kG * 4);
+        const Err e = err_of(flat_y, ref_y, kG);
+        if (e.rel > kRelTol || e.row > kRowTol) {
+            std::printf("  gateless %s bpw scalar vs double: rel %.3e row %.3e FAIL\n", bpw(k2).c_str(), e.rel, e.row);
+            ++failures;
+        }
+
+        // Bit-exact across all available ISAs, row slices, and nt = 1..11.
+        for (const cpu::Exl3Isa isa : kIsas) {
+            if (!cpu::exl3_isa_ok(isa)) continue;
+            for (const int nt : {1, 2, 5, 8, 9, 11}) {
+                std::vector<std::vector<float>> g_ff((size_t) nt, std::vector<float>(kF));
+                std::vector<std::vector<float>> g_out((size_t) nt, std::vector<float>(kG));
+                float* gfp[kMaxNt];
+                const float* ghp[kMaxNt];
+                float* gop[kMaxNt];
+                for (int t = 0; t < nt; ++t) {
+                    gfp[t] = g_ff[(size_t) t].data();
+                    ghp[t] = g_ff[(size_t) t].data();
+                    gop[t] = g_out[(size_t) t].data();
+                }
+                for (int p = 0; p < 4; ++p)
+                    cpu::exl3_u_rows_relu2(isa, f, blob.data(), xp, nt, gfp, kF * p / 4, kF * (p + 1) / 4);
+                for (int p = 0; p < 3; ++p)
+                    cpu::exl3_down_rows(isa, f, blob.data(), ghp, nt, gop, kG * p / 3, kG * (p + 1) / 3);
+                for (int t = 0; t < nt; ++t) {
+                    if (std::memcmp(g_ff[(size_t) t].data(), sc_ff[(size_t) t].data(), (size_t) kF * 4) != 0 ||
+                        std::memcmp(g_out[(size_t) t].data(), sc_out[(size_t) t].data(), (size_t) kG * 4) != 0) {
+                        std::printf("  gateless %s bpw %s nt=%d t=%d DIFFERS from scalar\n",
+                                    bpw(k2).c_str(), cpu::exl3_isa_name(isa), nt, t);
+                        ++failures;
+                        break;
+                    }
+                }
+            }
+        }
+        std::printf("gateless %s bpw (768x4096 cap=%.1f, neg=%d sat=%d): scalar vs double rel %.3e row %.3e %s\n",
+                    bpw(k2).c_str(), kCap, n_neg, n_sat, e.rel, e.row, failures ? "FAIL" : "ok");
+    }
+    return failures;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench") {
         for (const int k2 : {3, 6, 7, 8})
@@ -584,7 +699,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     int failures = decoder_checks() + row_bound_check() + extreme_checks() + avx2_backend_checks() + fmt_checks() +
-                   tiny_block_checks() + wide_group_checks();
+                   tiny_block_checks() + wide_group_checks() + gateless_relu2_checks();
     for (const int k2 : kRates) failures += parity(k2);
     std::printf("exl3_cpu_parity: %d failures\n", failures);
     return failures ? 1 : 0;
