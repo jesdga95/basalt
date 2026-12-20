@@ -184,7 +184,20 @@ cudaError_t PromptPath::alloc_all() {
     if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_);
     if (ok && deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
     const auto a = [&](size_t b) { return bufs_.take(b, ok); };
-    act_ = (uint16_t*) a(input_bytes(g, R, true));
+    // Keep the tier budget. Products run in order, so the router can borrow the routed
+    // output. Once the experts have been combined, the latent, indexer and key products
+    // can use the update if the normalized latent lives separately in xr. The products
+    // writing the update use xa beyond the scan output (attention has finished reading xa).
+    const int64_t width = std::max<int64_t>(g.n_embd, (int64_t) g.n_head * g.head_dim);
+    const size_t half = (size_t) R * g.n_embd * sizeof(uint16_t);
+    if (ok && w_->latn == w_->xr && 2 * g.gdp.out_cols() <= g.n_embd && mx::act_bytes(R, width) <= half &&
+        input_bytes(g, R, true) <= 2 * half) {
+        route_act_ = reinterpret_cast<uint16_t*>(w_->routed);
+        act_ = reinterpret_cast<uint16_t*>(w_->upd);
+        out_act_ = reinterpret_cast<uint16_t*>(w_->xa) + R * g.n_embd;
+    } else {
+        route_act_ = act_ = out_act_ = (uint16_t*) a(input_bytes(g, R, true));
+    }
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
@@ -596,8 +609,9 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    if (x) mx::quantize_tokens(x, rows, m.K, m.K, act_, st);
-    mx8_planes(m, act_, rows, y, st);
+    void* planes = y == w_->upd ? out_act_ : act_;
+    if (x) mx::quantize_tokens(x, rows, m.K, m.K, planes, st);
+    mx8_planes(m, planes, rows, y, st);
 }
 
 void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, float* proj, float* ab, int64_t ld,
@@ -617,7 +631,7 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
-    mx::Product u = one(up, act_, rows);
+    mx::Product u = one(up, input_planes(), rows);
     u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
     u.relu2_rows = rows;
     u.relu2_cap = m_.geo().clamp;
@@ -658,11 +672,11 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
         issue(0, rows);
         first_pending_ = false;
     }
-    bk::f32_to_bf16_bulk(x, act_, n, st);
-    gemm_xb(lat_down, g.n_latent, E, act_, rows, lat, g.n_latent, false, st);
-    gemm_xb(router, g.n_expert, E, act_, rows, rlog, g.n_expert, false, st);
-    bf16_lo(x, act_, n, st);
-    gemm_xb(router, g.n_expert, E, act_, rows, rlog, g.n_expert, true, st);
+    bk::f32_to_bf16_bulk(x, route_act_, n, st);
+    gemm_xb(lat_down, g.n_latent, E, route_act_, rows, lat, g.n_latent, false, st);
+    gemm_xb(router, g.n_expert, E, route_act_, rows, rlog, g.n_expert, false, st);
+    bf16_lo(x, route_act_, n, st);
+    gemm_xb(router, g.n_expert, E, route_act_, rows, rlog, g.n_expert, true, st);
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
@@ -709,10 +723,10 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, act_, st);
+    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), act_, rows, ids, rows,
+                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st);
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
