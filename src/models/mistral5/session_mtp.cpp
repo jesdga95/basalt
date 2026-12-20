@@ -125,7 +125,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     core::window_sync::host_sync(b.stage_ev[slot]);
     stage_row_kv(slot, true);
     cudaEventRecord(b.stage_ev[slot], stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return fail(err);
+    if (!m_.experts()->begin_window(stream_, err, true)) return fail(err);
     try {
         const bk::PdlScope pdl(true, true);
         draft_rows(rows, most, most_keys);
@@ -206,7 +206,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
-    if (!m_.experts()->begin_window(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
+    if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
     const uint64_t key = ((uint64_t) keys << 8) | (uint64_t) n;
     try {
