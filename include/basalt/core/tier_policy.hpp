@@ -202,11 +202,13 @@ constexpr double kPeerBwPenaltyScale = 400.0;   // LRU age handicap (lookups) pe
 constexpr double kPeerLoadBiasScale = 320.0;    // max LRU age shift (lookups) from per-layer load skew
 
 /// Whether a promotion into the second card is preferred over the main card, combining LRU victim age
-/// with memory-bandwidth ratio and per-layer EMA load balance.
+/// with memory-bandwidth ratio and per-layer EMA load balance for uniform-blob layers (falling back to
+/// the legacy age margin when per-expert blob sizes vary or bandwidth is unknown).
 inline bool prefer_peer_promotion(uint64_t peer_stamp, uint64_t main_stamp, bool has_main,
-                                  double main_gbps, double peer_gbps, float ema_main, float ema_peer) {
+                                  double main_gbps, double peer_gbps, float ema_main, float ema_peer,
+                                  bool uniform_blobs = true) {
     if (!has_main) return true;
-    if (main_gbps <= 0.0 || peer_gbps <= 0.0) return peer_stamp + kPeerMoveAge < main_stamp;
+    if (!uniform_blobs || main_gbps <= 0.0 || peer_gbps <= 0.0) return peer_stamp + kPeerMoveAge < main_stamp;
     const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
     const int64_t base_pen = ratio < 1.0 ? (int64_t) ((1.0 / ratio - 1.0) * kPeerBwPenaltyScale) : 0;
     const double lm = (double) ema_main + 1.0;
@@ -567,10 +569,14 @@ inline float update_bus_share(float share, bool bus_busy, uint32_t obs = kBusSha
 }
 
 /// The second card's share is queued before its plan, so its grouped kernels run this many groups side by side and stride
-/// over the rest: sized to cover balanced multi-card windows up to the decode group cap without unnecessary striding.
-inline int64_t peer_groups(int n_tok) {
+/// over the rest: `2 * n_tok + 1` for slower or banded peers (`peer_share <= 0`), scaling up to `min(24, 8 * n_tok)`
+/// when bandwidth-proportional striping routes a substantial share of each window to the peer.
+inline int64_t peer_groups(int n_tok, double peer_share = 0.0) {
     const int64_t t = n_tok > 1 ? (int64_t) n_tok : 1;
-    return std::min<int64_t>(24, 8 * t);
+    const int64_t legacy = 2 * (int64_t) n_tok + 1;
+    if (peer_share <= 0.0) return legacy;
+    const int64_t scaled = (int64_t) std::ceil((double) t * 16.0 * std::clamp(peer_share, 0.0, 1.0));
+    return std::min<int64_t>(24, std::max(legacy, scaled));
 }
 
 /// Copies of at most kPieceBytes needed for `bytes`.

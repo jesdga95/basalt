@@ -105,6 +105,10 @@ int main() {
     // Slow peer (4:1): requires large age advantage before promoting to peer.
     CHECK(!prefer_peer_promotion(500, 900, true, 1000.0, 250.0, 10.0f, 2.0f));
     CHECK(prefer_peer_promotion(100, 2000, true, 1000.0, 250.0, 10.0f, 2.0f));
+    // Non-uniform per-expert blob layers fall back to the legacy conservative age threshold even on symmetric cards.
+    CHECK(!prefer_peer_promotion(500, 500, true, 1000.0, 1000.0, 10.0f, 10.0f, /*uniform_blobs=*/false));
+    CHECK(!prefer_peer_promotion(100, 100 + kPeerMoveAge, true, 1000.0, 1000.0, 14.0f, 4.0f, /*uniform_blobs=*/false));
+    CHECK(prefer_peer_promotion(100, 100 + kPeerMoveAge + 1, true, 1000.0, 1000.0, 10.0f, 10.0f, /*uniform_blobs=*/false));
     // Extreme timestamp difference never overflows.
     CHECK(prefer_peer_promotion(0, std::numeric_limits<uint64_t>::max() - 10, true, 1000.0, 1000.0, 10.0f, 10.0f));
     CHECK(!prefer_peer_promotion(std::numeric_limits<uint64_t>::max() - 10, 0, true, 1000.0, 1000.0, 10.0f, 10.0f));
@@ -119,13 +123,22 @@ int main() {
     CHECK(peer_rebalance_dir(1000.0, 500.0, 10.0f, 8.0f) == -1);
     CHECK(peer_rebalance_dir(1000.0, 500.0, 14.0f, 4.0f) == 1);
 
-    // 5. peer_groups: scales to decode group cap without striding on balanced windows
-    CHECK(peer_groups(0) == 8);
-    CHECK(peer_groups(1) == 8);
-    CHECK(peer_groups(2) == 16);
-    CHECK(peer_groups(3) == 24);
-    CHECK(peer_groups(6) == 24);
-    CHECK(peer_groups(8) == 24);
+    // 5. peer_groups: preserves legacy 2*T+1 when peer_share <= 0 (banded/slow peers) and scales up to 24 when striped
+    CHECK(peer_groups(0) == 1);
+    CHECK(peer_groups(1) == 3);
+    CHECK(peer_groups(2) == 5);
+    CHECK(peer_groups(3) == 7);
+    CHECK(peer_groups(6) == 13);
+    CHECK(peer_groups(1, 0.0) == 3);
+    CHECK(peer_groups(3, 0.0) == 7);
+    CHECK(peer_groups(1, 0.5) == 8);
+    CHECK(peer_groups(2, 0.5) == 16);
+    CHECK(peer_groups(3, 0.5) == 24);
+    CHECK(peer_groups(6, 0.5) == 24);
+    CHECK(peer_groups(8, 0.5) == 24);
+    CHECK(peer_groups(1, 1.0 / 3.0) == 6);
+    CHECK(peer_groups(3, 1.0 / 3.0) == 16);
+    CHECK(peer_groups(6, 1.0 / 3.0) == 24);
 
     if (g_fail) {
         std::fprintf(stderr, "peer_balance_test: %d failure(s)\n", g_fail);
