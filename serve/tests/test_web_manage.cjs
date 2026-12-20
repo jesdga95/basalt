@@ -33,7 +33,7 @@ function makeEl(id = "") {
   return el;
 }
 
-function bootManage({ posts } = {}) {
+function bootManage({ posts, models } = {}) {
   const els = new Map();
   const getEl = sel => {
     if (!els.has(sel)) els.set(sel, makeEl(sel));
@@ -73,7 +73,7 @@ function bootManage({ posts } = {}) {
       return ok({ status: "ok" });
     },
     BTLock: { key: () => "k", show() {}, hide() {} },
-    BTBar: { snapshot: () => ({ models: [{ id: "m1", status: { value: "loaded" }, basalt: {}, context_length: 8192 }] }),
+    BTBar: { snapshot: () => ({ models: models || [{ id: "m1", status: { value: "loaded" }, basalt: {}, context_length: 8192 }] }),
              control() {} },
     BTI18N: {
       onChange() {}, apply() {},
@@ -206,6 +206,17 @@ async function main() {
     await t.settle();
     assert.ok(!t.getEl("#mgr-settings").innerHTML.includes('data-key="models[0].kv"'), "the removed key is off the entry");
     assert.ok(t.getEl("#mgr-settings").innerHTML.includes('data-key="models[0].alias"'), "the alias stays");
+  }
+
+  // ---- a failed model's own refusal is on its row, not behind a blanket word
+  {
+    const models = [{ id: "muse", status: { value: "failed", error: "gpu-mode peer: Muse-Glimmer-1.5-30B does not run it; it runs split" }, basalt: {}, context_length: 0 }];
+    const t = bootManage({ models });
+    t.view.start();
+    await t.settle();
+    const html = t.getEl("#mgr-installed").innerHTML;
+    assert.ok(html.includes("it runs split"), "the refusal names the mode it wanted");
+    assert.ok(html.includes("mgr-err"), "the refusal is marked as an error");
   }
 
   // ---- unregister: armed, then the entry-only post goes out

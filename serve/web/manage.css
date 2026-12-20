@@ -70,6 +70,7 @@ select option, select optgroup { background-color: var(--surface); color: var(--
 /* ---------- notes, empty states and the save's restart callout ---------- */
 .mgr-note { margin: 8px 0 14px; font: 400 var(--fs-meta)/1.5 var(--font-sans); color: var(--fg-3); overflow-wrap: anywhere; }
 .mgr-none { margin: 40px 0; font: 400 var(--fs-body)/1.5 var(--font-sans); color: var(--fg-3); }
+.mgr-err { margin: 2px 0 0; font: 400 var(--fs-meta)/1.4 var(--font-mono); color: var(--err); overflow-wrap: anywhere; }
 .mgr-callout { margin: 14px 0 0; padding: 14px 16px; border: 1px solid rgba(233, 195, 65, .35); border-radius: 10px; }
 .mgr-callout b { font: 500 var(--fs-body)/1.4 var(--font-sans); color: var(--warn); }
 .mgr-callout p { margin: 6px 0 0; font: 400 var(--fs-meta)/1.5 var(--font-sans); color: var(--fg-2); }

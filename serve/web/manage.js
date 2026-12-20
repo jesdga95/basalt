@@ -62,8 +62,10 @@ function drawInstalled() {
     const loaded = m.status.value === "loaded";
     const off = busy ? " disabled" : "";
     const e = entryOf(m.id), pack = e ? String(e.model || "").split("/").pop() : "";
+    const err = m.status.value === "failed" && (m.status.error || "") ? `<div class="mgr-err">${esc(m.status.error)}</div>` : "";
     return `<div class="mgr-row">
       <div class="mgr-name"><b>${esc(m.id)}</b><span class="state" data-s="${esc(m.status.value)}">${esc(word)}</span></div>
+      ${err}
       <div class="mgr-facts">${[m.context_length ? BTI18N.num(m.context_length) : "", c.kv ? `KV ${esc(c.kv)}` : "",
         c.gpus ? `${esc(c.gpus)} GPU` : ""].filter(Boolean).map(s => `<span>${esc(s)}</span>`).join("")}</div>
       <div class="mgr-acts">
@@ -138,6 +140,7 @@ function drawCatalog() {
     const name = `<div class="mgr-name"><b>${esc(packName(p))}</b>` +
       (p.max_context ? `<span>${esc(BTI18N.num(p.max_context))}</span>` : "") + "</div>";
     const facts = `<div class="mgr-facts"><span>${esc(size)}</span>` +
+      (p.max_gpus ? `<span>up to ${BTI18N.num(p.max_gpus)} GPUs</span>` : "") +
       (p.input || []).filter(x => x !== "text").map(x => `<span>${esc(x)}</span>`).join("") + "</div>";
     const prog = !jobFor ? "" : `<div class="mgr-prog">${bar(job.done / (job.total || 1))}<span>` +
       esc(BTI18N.t("manage.downloading", { percent: job.percent ?? 0 })) + " " + esc(speed(job.bytes_per_s)) + "</span></div>";

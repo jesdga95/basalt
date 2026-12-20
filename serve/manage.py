@@ -175,6 +175,7 @@ class Catalog:
                                      "bytes": pack["bytes"], "quant": quant_of(pack["files"][0]["name"]),
                                      "official": bool(m), "model": m.get("name") or "",
                                      "model_id": m.get("id") or "", "max_context": m.get("maxContext"),
+                                     "max_gpus": m.get("maxGpus"),
                                      "input": m.get("input") or [], "guide": m.get("guide") or ""})
         self._rows, self._owners, self._at = rows, owners, time.time()
 
