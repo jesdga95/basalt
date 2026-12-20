@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <chrono>
+#include <new>
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/cpu.hpp"
 
@@ -771,8 +772,11 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
 int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
     mjobs_ = jobs;
     nfmt_ = &f;
-    if (f.down_sectors && !sector_plans_ && cpu_avx512_ok())
-        sector_plans_.reset(new sectors::Plan[kMaxSplitMulti * MAXT]);
+    if (f.down_sectors && !sector_plans_tried_ && cpu_avx512_ok()) {
+        sector_plans_tried_ = true;
+        // If memory is tight, native_down_rows can still read the resident layout directly.
+        sector_plans_.reset(new (std::nothrow) sectors::Plan[kMaxSplitMulti * MAXT]);
+    }
     bool any_exl3 = exl3_supported(f.gu_type) || stq_pair_supported(f.gu_type) ||
                     exl3_supported(f.d_type) || stq_pair_supported(f.d_type);
     bool any_stq = stq_pair_supported(f.gu_type) || stq_pair_supported(f.d_type);
