@@ -164,17 +164,17 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
             const bk::PdlScope pdl(true, true);
             body_range(w, rows, any_head_ ? rows : 0, 0, true, m_.block_end(0), m_.block_end(0), 0, true);
         } else {
-            const uint32_t gen = sp->next_generation();
             const int64_t streams_n = (int64_t) rows * kStreams * E;
-            for (const int c : split_launch_order(n, false)) {
+            for (int c = 0; c < n; ++c) {
                 const core::OnDevice on(m_.card_device(c));
                 const SplitShared::Card& spc = sp->card(c);
                 Work& w = b.card(c).w;
                 const cudaStream_t st = spc.stream;
                 if (c > 0) {
-                    const SplitShared::Hand& in = sp->hand_into(c);
-                    bk::wait_flag_ge(in.flag_dev, gen, st);
-                    bk::copy_from_mapped(w.streams, in.streams_dev, streams_n, st);
+                    if (const cudaError_t e = cudaStreamWaitEvent(st, sp->card(c - 1).done, 0); e != cudaSuccess)
+                        throw std::runtime_error(std::string("mistral5: the split batch's wait for card ") +
+                                                 std::to_string(c - 1) + " failed: " + cudaGetErrorString(e));
+                    bk::copy_from_mapped(w.streams, sp->hand_into(c).streams_dev, streams_n, st);
                     const bk::PdlScope pdl(true, true);
                     body_range(w, rows, 0, 0, true, m_.block_begin(c), m_.block_end(c), c, false);
                 } else {
@@ -182,20 +182,19 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
                     embed_streams(m_.embedding(), w.io, rows, E, w.streams, st);
                     body_range(w, rows, 0, 0, true, m_.block_begin(c), m_.block_end(c), c, false);
                 }
-                if (c + 1 < n) {
-                    const SplitShared::Hand& out = sp->hand_into(c + 1);
-                    bk::copy_from_mapped(out.streams_dev, w.streams, streams_n, st);
-                    bk::signal_flag(out.flag_dev, gen, st);
-                } else {
-                    bk::copy_from_mapped(sp->ret.streams_dev, w.streams, streams_n, st);
-                    bk::signal_flag(sp->ret.flag_dev, gen, st);
-                }
+                const SplitShared::Hand& out = c + 1 < n ? sp->hand_into(c + 1) : sp->ret;
+                bk::copy_from_mapped(out.streams_dev, w.streams, streams_n, st);
+                if (const cudaError_t e = cudaEventRecord(spc.done, st); e != cudaSuccess)
+                    throw std::runtime_error(std::string("mistral5: the split batch's card ") + std::to_string(c) +
+                                             " event failed: " + cudaGetErrorString(e));
             }
             const core::OnDevice on0(m_.card_device(0));
             const SplitShared::Card& cd0 = sp->card(0);
             Work& w = b.card(0).w;
             const cudaStream_t st = cd0.stream;
-            bk::wait_flag_ge(sp->ret.flag_dev, gen, st);
+            if (const cudaError_t e = cudaStreamWaitEvent(st, sp->card(n - 1).done, 0); e != cudaSuccess)
+                throw std::runtime_error(std::string("mistral5: the split batch's return wait failed: ") +
+                                         cudaGetErrorString(e));
             bk::copy_from_mapped(w.streams, sp->ret.streams_dev, streams_n, st);
             const bk::PdlScope pdl(true, true);
             body_range(w, rows, any_head_ ? rows : 0, 0, true, m_.block_end(0), m_.block_end(0), 0, true);

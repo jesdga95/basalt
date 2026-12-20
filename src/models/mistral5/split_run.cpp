@@ -17,32 +17,12 @@ uint64_t split_handoff_streams_bytes(int rows, int n_embd) {
     return (uint64_t) rows * (uint64_t) kStreams * (uint64_t) n_embd * sizeof(float);
 }
 
-uint64_t split_handoff_flag_bytes(int cards) {
-    return cards > 0 ? kSplitFlagStride * (uint64_t) cards : 0;
-}
-
-uint64_t split_flag_offset_bytes(int index) {
-    return index >= 0 ? kSplitFlagStride * (uint64_t) index : 0;
-}
-
 uint64_t split_handoff_bytes(int cards, int rows, int n_embd, bool same) {
     if (same || cards < 2) return 0;
     const uint64_t stream = split_handoff_streams_bytes(rows, n_embd);
     if (stream == 0) return 0;
     // n - 1 inter-card buffers and one return buffer.
-    return split_handoff_flag_bytes(cards) + (uint64_t) cards * stream;
-}
-
-std::vector<int> split_launch_order(int cards, bool same) {
-    std::vector<int> order;
-    if (cards <= 0) return order;
-    order.reserve((size_t) cards);
-    if (same) {
-        for (int c = 0; c < cards; ++c) order.push_back(c);
-    } else {
-        for (int c = cards - 1; c >= 0; --c) order.push_back(c);
-    }
-    return order;
+    return (uint64_t) cards * stream;
 }
 
 int split_prompt_chunk_rows(int requested, const std::vector<int>& card_chunk_rows) {
@@ -64,12 +44,6 @@ std::vector<int> split_prompt_card_order(int cards) {
 }
 
 bool split_prompt_peer_copy(int src_dev, int dst_dev, bool same) { return !same && src_dev != dst_dev; }
-
-uint32_t SplitShared::next_generation() {
-    ++gen;
-    if (gen == 0) ++gen;
-    return gen;
-}
 
 SplitShared::~SplitShared() {
     if (!cards.empty()) sync();
@@ -178,17 +152,9 @@ bool SplitShared::init(const Mistral5Model& m, cudaStream_t main_stream, std::st
             }
             uint8_t* hb = static_cast<uint8_t*>(p);
             uint8_t* db = static_cast<uint8_t*>(d);
-            const uint64_t flags = split_handoff_flag_bytes(n);
-            ret.flag = reinterpret_cast<uint32_t*>(hb + split_flag_offset_bytes(0));
-            ret.flag_dev = reinterpret_cast<uint32_t*>(db + split_flag_offset_bytes(0));
-            for (int c = 1; c < n; ++c) {
-                Hand& h = into[(size_t) c];
-                h.flag = reinterpret_cast<uint32_t*>(hb + split_flag_offset_bytes(c));
-                h.flag_dev = reinterpret_cast<uint32_t*>(db + split_flag_offset_bytes(c));
-            }
             const uint64_t stream_bytes = split_handoff_streams_bytes(rows, E);
-            uint8_t* hs = hb + flags;
-            uint8_t* ds = db + flags;
+            uint8_t* hs = hb;
+            uint8_t* ds = db;
             for (int c = 1; c < n; ++c) {
                 Hand& h = into[(size_t) c];
                 h.streams = reinterpret_cast<float*>(hs);

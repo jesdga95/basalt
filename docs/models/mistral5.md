@@ -75,7 +75,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 
 The projections, the head and the caches sit on the main card. The embedding stays in RAM. With ample RAM, the card
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
-tier can give some experts a permanent home on the card.
+tier can give some experts a permanent home on the card. With a layer split, each card keeps its own KV pool (the cells
+and slot state of its layers) and its own expert tier.
 
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
@@ -155,10 +156,13 @@ rate that falls with the length.
 ## Two cards
 
 `--gpu-mode peer` puts the experts' blocks of layers on up to five peer cards beside the main one; the speed tables below
-use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
-A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
-both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
-peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
+use one peer. `--gpu-mode split` divides the blocks of layers between two and six cards: card 0 keeps the embedding, head,
+MTP drafter and vision tower, each card holds its layers' weights, KV and DeltaProduct state and its own expert tier, and
+decode windows, batch windows and prompt chunks cross between cards through mapped page-locked memory. Peer mode is
+unchanged; a start that asks for a seventh card is refused. A split's precision is unchanged, and no split performance
+measurements are published yet. A peer trades activations with the main card over PCIe on every token, so its link sets
+what it adds: the tables below have both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a
+[community run](../community.md) with the peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
 (`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable
