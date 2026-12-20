@@ -65,11 +65,11 @@ struct Cfg {
     }
 };
 
-// a kernel's raw stages: kFrag (a one-row block over an E4M3 or int8 cache) keeps raw rows alone, padded
+// a kernel's raw stages: kFrag (a one-row block over an E4M3, int8 or NVFP4 cache) keeps raw rows alone, padded
 template <int RG, int KF, int kKeys>
 struct RawLayout {
     using C = Cfg<RG, kKeys>;
-    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
+    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16;
     static constexpr int kRow = kFrag ? C::kRowF : HD;   // a raw row's bytes
     static constexpr int kCodes = kFrag ? C::kRawCodesF : C::kRawCodes, kStage = kFrag ? C::kRawF : C::kRaw;
     static constexpr int kOff = kFrag ? 0 : 2 * C::kTile;   // the raw stages' offset
@@ -270,6 +270,12 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // R::kFrag: raw row r's (keys, then values) codes at byte d and d + 1 as two fp16 values, as convert makes them; a
     // value row pair (r, r + 1) at byte d likewise
     const auto conv2 = [&](const uint8_t* raw, int r0, int d0, int r1, int d1) -> unsigned {
+        if constexpr (KF == (int) KvType::N4) {   // the codes' nibbles times their groups' scales, as kv4_decode8 makes them
+            const uint8_t *a0 = raw + r0 * R::kRow, *a1 = raw + r1 * R::kRow;
+            const __half2 v = __floats2half2_rn(kv4_value((a0[d0 / 2] >> (4 * (d0 & 1))) & 15u) * kv4_scale_value(a0[HD / 2 + d0 / 16]),
+                                                kv4_value((a1[d1 / 2] >> (4 * (d1 & 1))) & 15u) * kv4_scale_value(a1[HD / 2 + d1 / 16]));
+            return *reinterpret_cast<const unsigned*>(&v);
+        }
         const unsigned u0 = raw[r0 * R::kRow + d0], u1 = raw[r1 * R::kRow + d1];
         if constexpr (KF == (int) KvType::F8) {
             const __half2 h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u0 | (u1 << 8)), __NV_E4M3));
