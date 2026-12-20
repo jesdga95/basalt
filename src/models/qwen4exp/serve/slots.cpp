@@ -80,8 +80,8 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool Engine::zero_slot(int b, std::string& e) {
-    // any deferred or async later-stage commit lands before the slot is zeroed
-    if (!ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e))) return false;
+    // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
+    if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -391,8 +391,6 @@ bool Engine::slot_running_state(int b, int64_t pos, bool save, basalt::core::Run
     basalt::core::SessionState& u = slot_state(b);
     if (save && (!ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)) || !cards_idle("running state", e)))
         return false;   // every stream is idle
-    if (!save && (!ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e))))
-        return false;
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);

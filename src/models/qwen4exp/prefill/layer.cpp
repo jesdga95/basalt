@@ -122,10 +122,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
-        float* const df_dst = !owner.df_tap_slots_.empty()
-                                  ? owner.df_tap_slots_[(size_t) (owner.df_slot_ % (int) owner.df_tap_slots_.size())]
-                                  : owner.df_taps_;
-        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && df_dst != nullptr; ++k)
+        for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
             if (owner.df_layers_[k] + 1 == l) tap = (int) k;
         // the FP32 rows: the taps, and the BF16 path's FFN half; the int8 path's FFN half reads mixed_h (m.mixed32())
         float* mixed32 = tap < 0 ? nullptr : m.mixed;
@@ -145,13 +142,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                         mixed32, mixed_bf, m.mixed_h, T, m.cs);
         if (tap >= 0) {   // the chunk's last rows
             const int64_t nt = owner.dflash2_tap_rows(T);
-            if (owner.df_taps_host_)
-                cudaMemcpy2DAsync(df_dst + (size_t) tap * N, (size_t) owner.df_ld_ * sizeof(float),
-                                  m.mixed + (size_t) (T - nt) * N, (size_t) N * sizeof(float), (size_t) N * sizeof(float),
-                                  (size_t) nt, cudaMemcpyDeviceToHost, m.cs);
-            else
-                basalt::kernels::copy_2d_to_mapped(df_dst + (size_t) tap * N, owner.df_ld_,
-                                                   m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
+            basalt::kernels::copy_2d_to_mapped(owner.df_taps_ + (size_t) tap * N, owner.df_ld_,
+                                               m.mixed + (size_t) (T - nt) * N, N, nt, m.cs);
         }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
@@ -195,11 +187,8 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                        (half == 0 || (nl > 1 && nl != std::max<int64_t>(LB, 1)));
                 if (tail) {
                     const int next_half = half == 0 ? 1 : 0;
-                    float* const ddst = !owner.df_tap_slots_.empty()
-                                            ? owner.df_tap_slots_[(size_t) (owner.df_slot_ % (int) owner.df_tap_slots_.size())]
-                                            : owner.df_taps_;
                     bool tapped = false;
-                    for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && ddst != nullptr; ++k)
+                    for (size_t k = 0; next_half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
                         if (owner.df_layers_[k] + 1 == nl) tapped = true;
                     mixed32_n = tapped ? m.mixed : nullptr;
                     mixed_bf_n = next_half == 0 && core::is_qsa_layer(g, nl) && qsa_reads_fp16_only(vn) ? nullptr : m.mixed_bf;

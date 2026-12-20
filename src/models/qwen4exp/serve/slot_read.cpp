@@ -17,7 +17,8 @@ int Engine::mtp_store_for_slot(int b) const {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self) {
     solo_leave(e);
-    if (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e))) return 1;
+    // tensor mode: both ranks' open commits land before the read binds the slot on either card
+    if (tp.active && (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)))) return 1;
     // claim the slot before anything the read can touch: the serving round reclaims the kept regions only while no read
     // is open, and a failure on the way down rolls the claim back (the Guard leaves it to read_finish on success)
     const bool claimed = reading_claims.claim(b);

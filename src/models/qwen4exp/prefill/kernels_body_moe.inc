@@ -130,10 +130,7 @@ __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* 
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < KT; ++k) {
-        const int32_t sl = slot[t * KT + k];
-        if (sl >= 0) s = fmaf(w[t * KT + k], Dm[(int64_t) sl * N + d], s);
-    }
+    for (int k = 0; k < KT; ++k) s = fmaf(w[t * KT + k], Dm[(int64_t) slot[t * KT + k] * N + d], s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 // moe_combine_kernel for a pick count it is not built for
@@ -144,10 +141,7 @@ __global__ void moe_combine_dyn_kernel(const float* __restrict__ Dm, const int32
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
-    for (int j = 0; j < k; ++j) {
-        const int32_t sl = slot[t * k + j];
-        if (sl >= 0) s = fmaf(w[t * k + j], Dm[(int64_t) sl * N + d], s);
-    }
+    for (int j = 0; j < k; ++j) s = fmaf(w[t * k + j], Dm[(int64_t) slot[t * k + j] * N + d], s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 
@@ -161,10 +155,8 @@ __global__ void moe_combine16_kernel(const uint16_t* __restrict__ Dm, const int3
     const int64_t t = i / N, d = i % N;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < KT; ++k) {
-        const int32_t sl = slot[t * KT + k];
-        if (sl >= 0) s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) sl * N + d] << 16), s);
-    }
+    for (int k = 0; k < KT; ++k)
+        s = fmaf(w[t * KT + k], __uint_as_float((uint32_t) Dm[(int64_t) slot[t * KT + k] * N + d] << 16), s);
     bo[i] = bf(s + bfv(shared[i]) * sigm(sg[t]));
 }
 

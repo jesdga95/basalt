@@ -55,7 +55,7 @@ bool Verifier::WindowRecorder::head() {
                 h.T = T; h.R = Rt(0); h.R_out = Rt(0); h.apply = true; h.bo_prev = v_.bo_; h.inj_prev = v_.inj2_;
                 h.w_norm = (const float*) hn->data; h.w_down = (const uint16_t*) hd->data; h.w_up = (const uint16_t*) hu->data;
                 h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.mixed = v_.head_mixed_; h.xn = v_.xn_;
-                if (v_.head_ != nullptr && v_.head_->loaded() && v_.head_->i8p() == nullptr && hc_fused_q8_rows_ok()) {
+                if (v_.head_ != nullptr && v_.head_->loaded() && hc_fused_q8_rows_ok()) {
                     h.xq = v_.xq_;
                     head_q8 = true;
                 }
@@ -80,14 +80,9 @@ bool Verifier::WindowRecorder::head() {
         for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
             if (v_.df_layers_[k] + 1 == g.n_layers) {
                 taps_last = true;
-                if (v_.df_taps_host_)
-                    cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.head_mixed_,
-                                      (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) T,
-                                      cudaMemcpyDeviceToHost, cs);
-                else
-                    copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
+                copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.head_mixed_, N, T, cs);
             }
-        if (taps_last && v_.df_taps_event() != nullptr && cs == v_.cs_)
+        if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
         const bool tp_topk_on = T <= TpSync::kHeadMaxT && v_.head_keep_d_ != nullptr;
@@ -119,7 +114,7 @@ bool Verifier::WindowRecorder::head() {
         bool tp_sampled_here = false;
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
-                if (!head_q8 && v_.head_->i8p() == nullptr) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
                 // rows [0, n) of `w` into y (T rows of n); the same kernel and bits as the whole head
                 auto head_rows = [&](const void* w, float* y, int n, cudaStream_t s) {
                     const void* x = s == cs ? (const void*) v_.xq_ : v_.hs_xq_;

@@ -26,7 +26,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         auto drain = [&](cudaStream_t stream) {
             const cudaError_t st = cudaStreamSynchronize(stream);
             if (st != cudaSuccess) {
-                if (err.empty() || err == "cancelled") err = std::string("prefill: ") + cudaGetErrorString(st);
+                if (err.empty()) err = std::string("prefill: ") + cudaGetErrorString(st);
                 (void) cudaGetLastError();
             }
         };

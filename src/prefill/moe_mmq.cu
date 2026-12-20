@@ -6,7 +6,6 @@
 #include "mmq/mmq.cuh"
 #include "mmq/quantize.cuh"
 
-#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
@@ -290,20 +289,7 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
 Context::Context() {
     int dev = 0;
     cudaGetDevice(&dev);
-    auto* ctx = new ggml_backend_cuda_context(dev);
-    ctx_ = ctx;
-    // The stream-k fixup buffer at its largest (every SM, the widest tile any type launches), taken now while the card
-    // has room: the pool keeps it, so no launch allocates once serving has filled the card.
-    const size_t smpbo = ggml_cuda_info().devices[dev].smpbo;
-    size_t tile = 0;
-    for (int t = 0; t < (int) GGML_TYPE_COUNT; ++t)
-        for (const bool fallback : {false, true})
-            for (int J = 8; J <= 128; J += 8) {
-                const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback);
-                if (c.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(c) > smpbo) continue;
-                tile = std::max(tile, (size_t) c.I * (size_t) c.J);
-            }
-    if (tile > 0) ggml_cuda_pool_alloc<float> fixup(ctx->pool(dev), tile * (size_t) ggml_cuda_info().devices[dev].nsm);
+    ctx_ = new ggml_backend_cuda_context(dev);
     ck(cudaMalloc(&blk_off_, (size_t) (kMxfp8Experts + 1) * sizeof(int32_t)), "MXFP8 block plan");
 }
 Context::~Context() {
