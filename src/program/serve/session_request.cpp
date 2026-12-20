@@ -1,6 +1,7 @@
 // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
 // the commit, and the request flow's hooks.
 #include "session_runtime.hpp"
+#include "park_mount.hpp"
 
 namespace basalt::program::serve {
 
@@ -245,10 +246,12 @@ void SessionRequest::slot_init(BSlot& sl) {
 
 Flow SessionRequest::restore_image() {
     const int64_t positions = (int64_t) incoming->live.ids.size();
-    // a conversation stored by a build whose running state had another layout is read again, not mounted
-    bool sized = incoming->live.state_a.size() == rt_.running_bytes_at(positions);
+    // a conversation stored by a build whose running state had another layout is read again, not mounted.
+    // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
+    // the restore below reports the pool's own refusal.
+    bool sized = parked_state_sized(incoming->live.state_a.size(), rt_.running_bytes_at(positions));
     for (const ConvCheckpoint& c : incoming->checkpoints)
-        sized = sized && c.state_a.size() == rt_.running_bytes_at((int64_t) c.ids.size());
+        sized = sized && parked_state_sized(c.state_a.size(), rt_.running_bytes_at((int64_t) c.ids.size()));
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
@@ -257,7 +260,14 @@ Flow SessionRequest::restore_image() {
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
-        drop_incoming();
+        // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
+        // back to the cache for a later turn instead of being lost.
+        if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
+            if (incoming->from_slot) rt_.conversations->put_slot(std::move(*incoming), rt_.bs.size());
+            else (void) rt_.conversations->put(std::move(*incoming));
+        } else {
+            drop_incoming();
+        }
         runtime_.live.clear();
         runtime_.live_imgs.clear();
         runtime_.checks.clear();
