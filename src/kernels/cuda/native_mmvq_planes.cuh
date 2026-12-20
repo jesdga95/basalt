@@ -103,7 +103,8 @@ constexpr int kQcStride = 144;   // a column's or a row's 4 blocks a step (144 /
 template<int CT, int CG, int RW> constexpr int kQcStageBytes = (8 * CT * CG + 16 * RW) * kQcStride + 16 * RW * 8;
 // past the stages: the current step's scales as floats, the columns' [4][8 CT CG] then the rows' [16 RW][4] (converted once
 // a step, not once a fragment)
-template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> + 4 * (8 * CT * CG + 16 * RW) * 4;
+template<int CT, int CG, int RW> constexpr int kQcSmemBytes = kQcStages<CT, CG> * kQcStageBytes<CT, CG, RW> +
+    (CT * CG == 1 ? 0 : 4 * (8 * CT * CG + 16 * RW) * 4);
 
 template<int CT, int CG, int RW, int MT, class W>   // W: Q8Planes or Q8PlanesSegs
 __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W ws, SegArgs a, int n_in, int ncols, float softcap) {
@@ -158,7 +159,7 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
     const int rt = wp % (RW / MT), ch = wp / (RW / MT);   // row tiles MT rt .. MT rt + MT - 1
     float acc[4][MT][CT][4] = {};   // [chain]
     float* const dxf = reinterpret_cast<float*>(qc_smem + NS * SB);   // [kb][column]
-    float* const dwf = dxf + 4 * COLS;                                // [row][kb]
+    float* const dwf = CT * CG == 1 ? nullptr : dxf + 4 * COLS;                                // [row][kb]
     for (int st = 0; st < steps; ++st) {
         const uint8_t* sm = qc_smem + (st % NS) * SB;
         qc_wait<NS - 1>();
@@ -166,22 +167,36 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
         const uint8_t* xs = sm;
         const uint8_t* wsm = sm + COLS * kQcStride;
         const half* scs = reinterpret_cast<const half*>(sm + (COLS + ROWS) * kQcStride);
-        for (int i = tid; i < 4 * COLS; i += NT) {
-            const int c = i >> 2, kb = i & 3;
-            dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
-        }
-        if (w.row_scales != nullptr)
-            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = 1.0f;
-        else
-            for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
-        __syncthreads();
-        // the rows' 4 scales of the step in one 16-byte read each; the codes by ldmatrix (matrices: rows 0-7 and 8-15 of
-        // the tile, bytes 0-15 then 16-31 of the block: a0, a1, a2, a3)
         float4 sga[MT], sgb[MT];
+        if constexpr (CT == 1 && CG == 1) {
+            // One warp consumes a row tile. Expand its four consecutive half
+            // scales in registers instead of sharing a float scratch row.
+            static_assert(MT == 1);
+            const auto scales = [&](int row) {
+                if (w.row_scales != nullptr) return make_float4(1, 1, 1, 1);
+                const half2* h = reinterpret_cast<const half2*>(scs + 4 * row);
+                const float2 lo = __half22float2(h[0]), hi = __half22float2(h[1]);
+                return make_float4(lo.x, lo.y, hi.x, hi.y);
+            };
+            sga[0] = scales(16 * rt + g);
+            sgb[0] = scales(16 * rt + g + 8);
+        } else {
+            for (int i = tid; i < 4 * COLS; i += NT) {
+                const int c = i >> 2, kb = i & 3;
+                dxf[kb * COLS + c] = __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36));
+            }
+            if (w.row_scales != nullptr)
+                for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = 1.0f;
+            else
+                for (int i = tid; i < 4 * ROWS; i += NT) dwf[i] = __half2float(scs[i]);
+            __syncthreads();
+            // the rows' 4 scales of the step in one 16-byte read each; the codes by ldmatrix (matrices: rows 0-7 and 8-15 of
+            // the tile, bytes 0-15 then 16-31 of the block: a0, a1, a2, a3)
 #pragma unroll
-        for (int mi = 0; mi < MT; ++mi) {
-            sga[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g) * 4);
-            sgb[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g + 8) * 4);
+            for (int mi = 0; mi < MT; ++mi) {
+                sga[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g) * 4);
+                sgb[mi] = *reinterpret_cast<const float4*>(dwf + (16 * (MT * rt + mi) + g + 8) * 4);
+            }
         }
         const uint8_t* wl = wsm + (16 * MT * rt + (lane & 7) + ((lane >> 3) & 1) * 8) * kQcStride + (lane >> 4) * 16;
 #pragma unroll
@@ -199,7 +214,15 @@ __global__ void __launch_bounds__(32 * CG * RW / MT) native_q8p_chain_kernel(W w
                 const int cb = 8 * CT * ch + 8 * ct;
                 const uint8_t* xg = xs + (cb + g) * kQcStride + kb * 36 + 4 + 4 * t;   // a Q81Block: half2 ds, then 32 values
                 const uint32_t b0 = *reinterpret_cast<const uint32_t*>(xg), b1 = *reinterpret_cast<const uint32_t*>(xg + 16);
-                const float2 dx = *reinterpret_cast<const float2*>(dxf + kb * COLS + cb + 2 * t);
+                float2 dx;
+                if constexpr (CT == 1 && CG == 1) {
+                    const auto scale = [&](int c) {
+                        return c < nc ? __low2float(*reinterpret_cast<const half2*>(xs + c * kQcStride + kb * 36)) : 0.0f;
+                    };
+                    dx = make_float2(scale(2 * t), scale(2 * t + 1));
+                } else {
+                    dx = *reinterpret_cast<const float2*>(dxf + kb * COLS + cb + 2 * t);
+                }
                 const float dx0 = dx.x, dx1 = dx.y;
 #pragma unroll
                 for (int mi = 0; mi < MT; ++mi) {
@@ -427,10 +450,10 @@ int sm_count() {
     return n;
 }
 
-// The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 32 x 8 up to 8,
+// The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 16 or 32 x 8 up to 8,
 // 32 x 16 up to 16, else the widest of 128 x 64, 64 x 64 and 64 x 32 whose blocks fill the card, or 32 x 64 (a small
 // matrix: the shared expert's). The wider blocks read the columns' activations once for more rows (a warp 32 rows x 16
-// columns); every shape gives a value the same chain. `tiles`: 1 to 3 columns take the 32 x 8 blocks too. Segment i's
+// columns); every shape gives a value the same chain. `tiles`: 1 to 3 columns take the 8-column blocks too. Segment i's
 // rows are rows of w[i]; the four-row blocks take one matrix's segments. Past 8 columns a launch of one matrix takes the
 // kernel that reads it from its parameters (no per-block select); up to 8 every launch takes the per-segment one.
 void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
@@ -447,7 +470,14 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
-    const int rows = gemv ? 4 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+    // Spread the same 16-row warps over more SMs if 32-row blocks leave some idle.
+    bool single_warp = false;
+    if (!gemv && ncols <= 8) {
+        int blocks = 0;
+        for (int i = 0; i < n_seg; ++i) blocks += (n_out[i] + 31) / 32;
+        single_warp = blocks < sm_count();
+    }
+    const int rows = gemv ? 4 : single_warp ? 16 : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
     Q8PlanesSegs ws{};
     bool one = true;   // every segment's rows are rows of w[0]
@@ -471,6 +501,8 @@ void launch_q8p_chain(const Q8Planes* w, const int* row0, const int* n_out, cons
         case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w[0], a, n_in, softcap); break;
         }
+    } else if (single_warp) {
+        launch_q8p_chain_as<1, 1, 1, 1>(ws, a, end, n_in, ncols, s, softcap);
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(ws, a, end, n_in, ncols, s, softcap);
     } else if (one) {
