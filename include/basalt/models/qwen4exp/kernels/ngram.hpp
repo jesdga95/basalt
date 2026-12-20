@@ -65,13 +65,15 @@ inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
 inline constexpr int PLE_EXL3_TYPE_BASE = 180;
 inline constexpr int ple_exl3_row_bytes(int k, int hd = PLE_HEAD_DIM) { return 2 + hd * k / 8; }
 
-/// Bound a direct gather's temporary raw rows by the guard's spare RAM across concurrent readers.
-/// Even at the floor each worker can make progress with one token. A disabled guard leaves the batch intact.
+/// Share spare RAM across concurrent readers. Keep at least 256 tokens per read where possible
+/// to avoid a round trip per token at the floor (at most 1.25 MiB per worker for this minimum).
 inline int64_t ple_gather_tokens(int64_t tokens, int workers, uint64_t available, uint64_t floor) {
-    if (!floor || tokens <= 0 || workers <= 0) return tokens;
+    constexpr int64_t kMinBatch = 256;
+    if (!floor || tokens <= kMinBatch || workers <= 0) return tokens;
     const uint64_t room = available > floor ? available - floor : 0;
     const uint64_t fit = room / (uint64_t) workers / PLE_N_HEADS / PLE_ROW_BYTES_MAX;
-    return fit >= (uint64_t) tokens ? tokens : fit ? (int64_t) fit : 1;
+    if (fit < kMinBatch) return kMinBatch;
+    return fit >= (uint64_t) tokens ? tokens : (int64_t) fit;
 }
 
 /// The artifact's own hash constants, transcribed from the GGUF metadata:

@@ -362,8 +362,9 @@ Basalt refuses settings that would leave the machine without memory, and never s
   tiers also leave the OS file cache they are read through a floor: one prompt chunk's file reads and two layers' share of
   those experts, at least 4 GiB, and never more than the RAM the experts are short of. Programs left idle beside a small reserve may be swapped out.
 - With direct PLE reads, Qwen4 and Flash-Next split temporary host reads when the latest RAM sample leaves
-  little space above the reserve. This keeps the GPU prompt chunks unchanged. It does not bound the rest of
-  the working set or guarantee that a request will fit.
+  little space above the reserve. Each reader takes at least 256 tokens per read when that many remain.
+  This minimum takes up to 1.25 MiB per reader. Splitting reads leaves GPU prompt chunks unchanged.
+  It does not bound the rest of the working set or guarantee that a request will fit.
 - While serving, the RAM guard holds the reserve: below it, it parks conversations to disk or drops them. A request waits up to 30 s
   for RAM to return; when it stays low through a whole wait, the next requests start without waiting until it is back above
   the reserve. A running request stops with an error only when RAM is critical (under 1 GiB free, or half the reserve when smaller,

@@ -152,15 +152,19 @@ int main() {
     constexpr uint64_t floor = 3ull << 30;
     constexpr int workers = 8;
     constexpr int heads = k::PLE_N_HEADS;
-    const auto step = k::ple_gather_tokens(7, workers, floor + 3 * workers * heads * k::PLE_ROW_BYTES_MAX, floor);
-    if (step != 3 || k::ple_gather_tokens(7, workers, 0, 0) != 7 ||
-        k::ple_gather_tokens(7, workers, floor - 1, floor) != 1 ||
-        k::ple_gather_tokens(7, workers, floor * 2, floor) != 7) return 1;
-    std::vector<uint32_t> ids(7 * heads);
+    constexpr int64_t tokens = 513;
+    constexpr uint64_t per_token = workers * heads * k::PLE_ROW_BYTES_MAX;
+    const auto step = k::ple_gather_tokens(tokens, workers, floor, floor);
+    if (step != 256 || k::ple_gather_tokens(tokens, workers, 0, 0) != tokens ||
+        k::ple_gather_tokens(tokens, workers, floor - 1, floor) != 256 ||
+        k::ple_gather_tokens(7, workers, floor, floor) != 7 ||
+        k::ple_gather_tokens(tokens, workers, floor + 300 * per_token, floor) != 300 ||
+        k::ple_gather_tokens(tokens, workers, floor * 2, floor) != tokens) return 1;
+    std::vector<uint32_t> ids(tokens * heads);
     for (auto& row : ids) row = rng() % kRows;
     std::vector<float> result(ids.size() * k::PLE_HEAD_DIM);
-    for (int64_t t = 0; t < 7; t += step) {
-        if (!direct.gather_rows(ids.data() + t * heads, (size_t) (t + step > 7 ? 7 - t : step),
+    for (int64_t t = 0; t < tokens; t += step) {
+        if (!direct.gather_rows(ids.data() + t * heads, (size_t) (t + step > tokens ? tokens - t : step),
                                 result.data() + t * heads * k::PLE_HEAD_DIM, err)) return 1;
     }
     for (size_t r = 0; r < ids.size(); ++r)
