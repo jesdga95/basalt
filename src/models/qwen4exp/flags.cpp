@@ -127,6 +127,7 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
     case Flag::mmap_experts: o.mmap_experts = true; break;
+    case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
     case Flag::resident_experts:

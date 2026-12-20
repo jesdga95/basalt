@@ -44,7 +44,7 @@ bool in_tool_form(const ToolForm& tf, const std::string& key) {
     if (key.size() < 2) return false;
     for (const std::string* s : {&tf.call_open, &tf.call_close, &tf.fn_open, &tf.fn_mid, &tf.fn_close,
                                  &tf.fn_close_empty, &tf.param_open, &tf.param_mid_text, &tf.param_mid_value,
-                                 &tf.param_close, &tf.text_end, &tf.trigger}) {
+                                 &tf.param_close, &tf.text_end, &tf.trigger, &tf.call_join, &tf.call_join_end}) {
         if (!s->empty() && s->find(key) != std::string::npos) return true;
     }
     return false;

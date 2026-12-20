@@ -188,7 +188,7 @@ class RegistryRules(unittest.TestCase):
     def test_model_entry_names_the_effort_tiers_the_template_takes(self):
         svc = service("A")
         reasoning = svc.model_entry()["reasoning"]      # dialect_for(None) is the Qwen one
-        self.assertEqual(reasoning, {"supported_efforts": ["max", "medium", "low", "none"], "default_effort": "max"})
+        self.assertEqual(reasoning, {"supported_efforts": ["xhigh", "medium", "low", "none"], "default_effort": "xhigh"})
         svc.reasoning_effort = "low"
         self.assertEqual(svc.model_entry()["reasoning"]["default_effort"], "low")
         svc.reasoning_effort = "none"
@@ -318,18 +318,17 @@ class Probes(unittest.TestCase):
             conf.write_text(json.dumps({"version": 2, "engine": {"kv": "int8", "spec": 3}, "models": [
                 {"model": "a.basalt", "alias": "A"}, {"model": "a.basalt", "alias": "A2"}, {"model": "b.basalt", "alias": "B"}]}))
             calls, lock = [], threading.Lock()
+            pair = threading.Barrier(2, timeout=30)       # a probe waits for another one to be under way: one at a time cannot pass
 
             def refused(path, group):
                 with lock:
                     calls.append((Path(path).name, tuple(group)))
-                time.sleep(0.05)
+                pair.wait()
                 return group[0] == "--spec" and path.endswith("b.basalt")
-            started = time.monotonic()
-            out = config.model_settings(config.build_parser(), ["--config", str(conf)], refused)
-            elapsed = time.monotonic() - started
+            with mock.patch("os.cpu_count", return_value=4):
+                out = config.model_settings(config.build_parser(), ["--config", str(conf)], refused)
         self.assertEqual(sorted(calls), sorted({("a.basalt", ("--kv", "int8")), ("a.basalt", ("--spec", "3")),
                                                 ("b.basalt", ("--kv", "int8")), ("b.basalt", ("--spec", "3"))}))
-        self.assertLess(elapsed, 0.19)
         self.assertEqual([m[0].skipped for m in out], [[], [], ["--spec"]])
         self.assertEqual(out[2][2], ["--kv", "int8"])
         self.assertEqual(out[0][2], ["--kv", "int8", "--spec", "3"])
