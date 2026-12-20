@@ -28,6 +28,23 @@ void turn(std::vector<int64_t>& ids, int64_t role, int len) {
 
 int run_prompt_parts_test() {
     {
+        using basalt::program::serve::document_prefix;
+        std::vector<int32_t> ids(50000, kText);
+        const auto bytes = [](int32_t t) -> std::string_view { return t == 28 ? "data\n" : t == 27 ? "\nabc" : "x"; };
+        const auto find = [&](int64_t n) { return document_prefix(ids, n, kTurn, bytes); };
+        check(find(4100) < 0, "no user turn");
+        ids[255] = kTurn;
+        check(find(4095) < 0 && find(49153) < 0, "only inside the document length bounds");
+        check(find(4096) == 3968 && find(49152) == 49024, "joined line fallback");
+        ids[4079] = 28;
+        check(find(4096) == 4080, "whole line at token boundary");
+        ids[4079] = 27;
+        check(find(4096) == 3968, "a token spanning the line stays intact");
+        ids[4079] = 28;
+        ids[500] = kTurn;
+        check(find(4096) < 0, "keep multi-turn conversations out");
+    }
+    {
         using basalt::program::serve::fold_turn_prefix;
         using basalt::program::serve::folded_prompt_rows;
         std::vector<int64_t> ids;

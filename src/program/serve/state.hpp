@@ -9,6 +9,7 @@
 #include "idle_expiry.hpp"
 #include "park_route.hpp"
 #include "stay_awake_sync.hpp"
+#include "wide_verify.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_prefault.hpp"
@@ -337,7 +338,7 @@ public:
     /// Session `s`'s running state at `to` (the conversation `ids[0..to)`, its pictures `imgs`) into `c`: snapshotted on
     /// the device now, it moves to the host while the work goes on (ckd).
     bool capture_check(basalt::model::ModelSession& s, int64_t to, ConvCheckpoint::Source source, const int32_t* ids,
-                       std::vector<ImgKey> imgs, ConvCheckpoint& c);
+                       std::vector<ImgKey> imgs, ConvCheckpoint& c, const basalt::core::RunningState* ready = nullptr);
     /// The session's running state was refused (a model that keeps no checkpoint, or none at that position) by the last
     /// capture_check or conversation capture: the caller goes on without that checkpoint or parked copy instead of
     /// failing the request, and the conversation is read again when it returns.
@@ -530,6 +531,7 @@ public:
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
+        WideVerify wide_verify;
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
         // the request's part before the slot, for the summary line its end prints (as a solo request's): the prompt clause,
         // the decode time, drafts and expert lookups of its first window

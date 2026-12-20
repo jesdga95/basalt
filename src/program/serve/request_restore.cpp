@@ -221,6 +221,19 @@ Flow Request::restore() {
     slot_ck = from.at;
     slot_chain = from.chain;
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
+    // Parking the outgoing chat can evict the only other text document. Remember just the
+    // length of a possible split before it moves. Only ordinary checkpoint lookup can reuse K/V.
+    parked_document = -1;
+    const bool documents = document_cache_enabled() && runtime_.o.prompt_cache_root <= 256;
+    if (documents && n > 256 && std::max(resume, parked.tokens) + 256 < n) {
+        const int64_t floor = std::max<int64_t>(256, n - 160);
+        runtime_.conversations->each_live_ids(want_cvec, [&](const std::vector<int32_t>& held) {
+            if ((int64_t) held.size() <= floor || held[(size_t) floor - 1] != ids32[(size_t) floor - 1]) return;
+            const int64_t limit = std::min<int64_t>(n, held.size());
+            const int64_t same = std::mismatch(held.begin(), held.begin() + limit, ids32.begin()).first - held.begin();
+            if (same >= floor && same < limit) parked_document = std::max(parked_document, same);
+        });
+    }
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
@@ -390,7 +403,74 @@ Flow Request::restore() {
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
-    if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
+    // Three or four documents can cycle through one live and one parked slot
+    // without ever hitting. Defer eviction only on a clean miss with the same system prefix.
+    bool keep_document = false;
+    // Two short branches of the same large system document are already resident.
+    // Keep one parked across a bounded run of independent questions. Normal
+    // prefix matching and mount still decide every token of reuse.
+    if (untiered && !incoming && !from_live && !resumed_partial && !resumed_from0 && slot_source < 0 &&
+        documents && runtime_.live_ok && runtime_.cvec_cached == want_cvec && runtime_.o.prompt_cache >= 6 &&
+        runtime_.o.reply_role_token < 0 && resume >= 65536 && resume <= 262144 && n > resume && n - resume <= 1024 &&
+        parked.tokens == resume && !parked.live && ram_at_start == basalt::platform::RamLevel::Ok && !runtime_.halted() &&
+        runtime_.o.turn_token >= 0 && ids32[(size_t) resume] == runtime_.o.turn_token &&
+        root_boundary(ids, n - 1, runtime_.o.turn_token, -1, 256, runtime_.o.system_role_token) == resume) {
+        const auto branch = [&](const auto& seq) {
+            return (int64_t) seq.size() > resume && (int64_t) seq.size() <= resume + 1280 &&
+                   seq[(size_t) resume] == runtime_.o.turn_token &&
+                   std::equal(ids32.begin(), ids32.begin() + resume, seq.begin());
+        };
+        if (branch(runtime_.live)) {
+            // Once all three histories have only one user turn past the same
+            // system prompt, refresh every eighth question. Multi-turn traffic
+            // retains the shorter rotation so older replies can be recovered.
+            const auto solo = [&](const auto& seq) {
+                return std::find(seq.begin() + resume + 1, seq.end(), runtime_.o.turn_token) == seq.end();
+            };
+            const bool single = solo(ids32) && solo(runtime_.live);
+            keep_document = runtime_.conversations->defer_document_park([&](const auto& img) {
+                return img.cvec == want_cvec && img.live.imgs.empty() && branch(img.live.ids) &&
+                       (img.document_deferrals < 2 || solo(img.live.ids));
+            }, single ? 7 : 2);
+        }
+    }
+    if (!keep_document && untiered && !incoming && !from_live && !resumed_partial && !resumed_from0 && slot_source < 0 &&
+        documents && runtime_.live_ok && runtime_.cvec_cached == want_cvec && runtime_.o.prompt_cache >= 4 &&
+        runtime_.o.reply_role_token < 0 && (resume == 0 || resume >= 256) && parked.tokens == resume && !parked.live &&
+        ram_at_start == basalt::platform::RamLevel::Ok && !runtime_.halted() &&
+        document_question(ids32, n - 1, resume, runtime_.o.turn_token,
+                          [this](int32_t id) { return runtime_.token_bytes(id); }) > 0) {
+        // document_question found a unique first turn marker. For short systems the
+        // document split is itself the root, and no system checkpoint is available.
+        const auto first = std::find(ids32.begin(), ids32.end(), runtime_.o.turn_token) - ids32.begin();
+        const auto distinct = [&](const auto& a, const auto& b) {
+            return !std::equal(a.begin() + first, a.begin() + first + 256, b.begin() + first);
+        };
+        const auto document = [&](const auto& seq, const auto& checks) {
+            if ((!resume && first >= 256) || (int64_t) seq.size() < first + 384 || seq.size() > 8448 ||
+                checks.size() != (resume ? 3u : 2u) || seq[(size_t) first] != runtime_.o.turn_token ||
+                !std::equal(ids32.begin(), ids32.begin() + first, seq.begin()) || !distinct(seq, ids32)) return false;
+            int64_t root = 0, middle = 0, anchor = 0;
+            for (const auto& c : checks) {
+                if (c.source == ConvCheckpoint::kRoot) root = (int64_t) c.ids.size();
+                if (c.source == ConvCheckpoint::kTurnEnd) (c.anchor ? anchor : middle) = (int64_t) c.ids.size();
+            }
+            if (!resume) {
+                if (middle || !root) return false;
+                middle = root;
+            } else if (root != resume) return false;
+            if (middle < first + 384 || anchor < middle + 4 || anchor > middle + 64 ||
+                anchor >= (int64_t) seq.size() || (int64_t) seq.size() > anchor + 256) return false;
+            const auto last = runtime_.token_bytes(seq[(size_t) middle - 1]);
+            return !last.empty() && last.back() == '\n';
+        };
+        if (document(runtime_.live, runtime_.checks))
+            keep_document = runtime_.conversations->defer_document_park([&](const auto& img) {
+                return img.cvec == want_cvec && img.live.imgs.empty() && document(img.live.ids, img.checkpoints) &&
+                       distinct(img.live.ids, runtime_.live);
+            });
+    }
+    if (!keep_document && !skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;

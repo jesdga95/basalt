@@ -26,7 +26,7 @@ std::vector<SessionRuntime::CardFacts> SessionRuntime::card_facts() {
 /// The session's conversation as an image: its running state and its positional state by layer.
 bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
              const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-             basalt::core::ConversationSegmentPool* pool, bool reuse_restored) {
+             basalt::core::ConversationSegmentPool* pool, bool reuse_restored, int64_t branch, bool exchanging) {
     const int64_t positions = (int64_t) ids.size();
     const bool retained = reuse_restored && conversations->peek_reuse(&session()) != nullptr;
     // A retained capture admits its growth peak; warm credit only funds fresh captures.
@@ -50,7 +50,8 @@ bool SessionRuntime::capture(basalt::core::SavedConversation& image, const std::
         auto reuse = conversations->take_reuse(&session());
         if (!reuse_restored) reuse = {};
         size_t reused = 0;
-        r = pool ? session().save_park_cells(image.kv, positions, pool)
+        r = exchanging || (pool && branch > 0) ? session().save_branch_cells(image.kv, positions, pool, branch, exchanging)
+                 : pool ? session().save_park_cells(image.kv, positions, pool)
                  : reuse_restored ? session().save_reusing_cells(image.kv, positions, reuse, &reused)
                                   : session().save_cells(image.kv, positions);
         if (r.ok() && reused) {
@@ -229,7 +230,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();
-    if (!ram_on && !disk.enabled()) return park_untiered();
+    if (!ram_on && !disk.enabled()) return park_untiered(kept, held != 0);
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
@@ -384,7 +385,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
 // With neither tier on, a one-slot server keeps the outgoing conversation in RAM as pool_park keeps an idle slot's:
 // outside the RAM tier's budget, one at a time, while RAM stays above its floor. The turn after a request on another
 // prefix then resumes from it instead of reading it again.
-bool SessionRuntime::park_untiered() {
+bool SessionRuntime::park_untiered(int64_t kept, bool exchanging) {
     if (bs.size() != 1) return true;
     const auto t0 = Clock::now();
     size_t full_segments = 0;
@@ -395,17 +396,26 @@ bool SessionRuntime::park_untiered() {
     const uint64_t floor = untiered_park_floor();
     auto& pool = conversations->segment_pool();
     constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
+    const bool single = o.batch == 1 && session().document_checkpoints() && !o.reproducible && live_imgs.empty() && req_imgs.empty() &&
+                        !disk.enabled() && !conversations->enabled();
+    const bool share = single && kept >= 4096 && kept <= (int64_t) live.size();
     const size_t target = std::min(full_segments, est / segment);
     pool.trim(target, /*reclaim_heap=*/false);
+    // Do not grow the idle reserve. Only existing segments in the outgoing
+    // park can fund the synchronous replacement. Clear leftovers before return.
+    const size_t carried = share ? std::min(conversations->recyclable_slot_segments(),
+                                           session().replaceable_segments((int64_t) live.size())) : 0;
+    const size_t immediate = std::max(target, std::min(carried, cells / segment));
     const size_t before_pool = pool.bytes();
     const size_t before_slot = conversations->slot_bytes();
-    const bool dropped = conversations->drop_untiered_park(target * segment);
+    const bool dropped = conversations->drop_untiered_park(immediate * segment);
     const size_t recycled = pool.bytes() - std::min(pool.bytes(), before_pool);
     if (dropped && (!pool.bytes() || before_slot - std::min(before_slot, recycled) >= segment)) {
         (void) conversations->take_freed();
         basalt::platform::release_free_heap();
     }
     if ((!pool.bytes() || !capture_admit(est - pool.bytes(), floor)) && !capture_admit_shedding(est, floor)) {
+        pool.trim(target, /*reclaim_heap=*/false);   // even a telemetry failure releases surplus pages
         basalt::platform::release_free_heap();
         if (dropped) report_conversations();
         else report_park_pool();
@@ -415,7 +425,8 @@ bool SessionRuntime::park_untiered() {
     basalt::core::SavedConversation image;
     bool captured = false;
     try {
-        captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr);
+        captured = capture(image, live, live_imgs, checks, cvec_cached, err, warm_bytes ? &pool : nullptr,
+                           false, share ? kept : 0, single && exchanging && !kept);
     } catch (const std::bad_alloc&) {
         err = "out of memory";
     }
@@ -467,7 +478,8 @@ bool SessionRuntime::copy_to_slot(int b, const std::vector<int32_t>&, std::strin
 }
 
 /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
-bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt) {
+bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt,
+                                   const basalt::core::RunningState* ready) {
     // a session with no running state (running_bytes() == 0, adapter.hpp) has nothing to checkpoint;
     // skip it the way reserve_checkpoints() already does, instead of failing the request with the
     // adapter's "this model keeps no checkpoint"
@@ -476,7 +488,7 @@ bool SessionRuntime::checkpoint_at(int64_t to, ConvCheckpoint::Source source, co
     if (touch_check(to, source)) return true;
     const std::vector<int32_t> ids(prompt.begin(), prompt.begin() + to);
     ConvCheckpoint c;
-    if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c)) {
+    if (!capture_check(session(), to, source, ids.data(), imgs_below(req_imgs, to), c, ready)) {
         if (!state_refused) return false;
         note_state_refused("a prompt-cache checkpoint", err);
         err.clear();

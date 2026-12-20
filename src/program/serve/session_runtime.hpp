@@ -107,7 +107,8 @@ public:
     std::vector<CardFacts> card_facts() override;
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
-                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+                 basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false, int64_t branch = 0,
+                 bool exchanging = false);
     bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                             const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
@@ -125,7 +126,7 @@ public:
                         const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(size_t held, int64_t kept) override;
-    bool park_untiered();
+    bool park_untiered(int64_t kept, bool exchanging);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
@@ -136,7 +137,8 @@ public:
     }
     int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
-    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
+    bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt,
+                       const basalt::core::RunningState* ready = nullptr);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
     size_t running_bytes_at(int64_t pos);
     // session_pool.cpp
@@ -268,7 +270,8 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
+        const int usual = drafts_ahead(T, max_window());
+        const int n = grammar_window || rt_.o.reproducible ? usual : rt_.session().next_drafts(usual, T, a);
         bool hooked = false;
         const std::function<void()> hook = [&] { hooked = true; after_launch(); };
         rt_.session().set_draft_launch_hook(&hook);
@@ -333,6 +336,14 @@ private:
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;
+    void limit_parts() override {
+        if (prefix_at > 0 && prefix_at == root_at) {
+            if (rt_.session().prefill_checkpoint(prefix_at, turn_at)) root_at = -1;
+            // Keep the existing split. A staged document can still save
+            // the earlier point before reading the question separately.
+            else prefix_at = prior_document_point(root_at, turn_at);
+        }
+    }
     Flow read_windows(int64_t to, int fw);
     basalt::model::Result read_beside(basalt::model::PrefillRequest& pr, bool& failed);
     bool yield_admission();
