@@ -43,7 +43,7 @@ bool host_mappable(int dev);
 /// Returns the padded mapping size for free_host; no portable registration is involved.
 uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true);
 void free_host(uint8_t* ptr, uint64_t mapped);
-/// As `map`, backed by CUDA-pinned system memory with alloc_host's access; `va` and `bytes` are multiples of
+/// As `map`, backed by CUDA-pinned system memory the CPU and the current GPU can reach; `va` and `bytes` are multiples of
 /// host_granularity. `unmap` gives it back.
 unsigned long long map_host(uint8_t* va, uint64_t bytes);
 /// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's

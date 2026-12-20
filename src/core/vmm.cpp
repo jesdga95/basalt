@@ -189,7 +189,7 @@ unsigned long long map_host(uint8_t* va, uint64_t bytes) {
     size_t g = 0;
     if (va == nullptr || bytes == 0 || !host_prop(prop, g) || bytes % g != 0) return 0;
     const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
-    const std::vector<CUmemAccessDesc> access = host_access(prop.location, current_device(), true);
+    const std::vector<CUmemAccessDesc> access = host_access(prop.location, current_device(), false);   // the RAM pool runs on one card
     CUmemGenericAllocationHandle h = 0;
     const char* op = "create";
     CUresult r = v.create(&h, (size_t) bytes, &prop, 0);

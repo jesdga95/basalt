@@ -35,6 +35,15 @@ int main() {
     check("a budget under the least resident cells counts as those", false,
           [](q4::Options& o) { o.kv_resident = 8192, o.max_context = 16384; });
     check("k8v5 is refused", false, [](q4::Options& o) { o.kv = "k8v5"; });
+    {   // the K/V on disk instead of in RAM: the two never run together
+        q4::Options o;
+        o.kv = "int8", o.kv_resident = 20480, o.kv_disk = "/tmp/kv", o.kv_ram_pool_mib = 4096;
+        const bool ok = q4::cli::kv_disk_error(o, false) != nullptr;
+        o.kv_ram_pool_mib = 0;
+        const bool ok_alone = q4::cli::kv_disk_error(o, false) == nullptr;
+        std::printf("%s   --kv-disk refuses the pool, and runs without it\n", ok && ok_alone ? "ok" : "FAIL");
+        if (!ok || !ok_alone) ++failures;
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

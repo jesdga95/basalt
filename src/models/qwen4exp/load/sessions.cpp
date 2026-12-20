@@ -275,6 +275,10 @@ int sessions(Context& context) {
                                  (unsigned long long) (keep >> 20));
             return 1;
         }
+        if (!basalt::core::qsa_kv_disk_dir().empty()) {   // options.cpp refuses this; each replaces the K/V's RAM copy
+            basalt::log::error("basalt generate", "--kv-disk does not take --kv-ram-pool-mib");
+            return 2;
+        }
         basalt::platform::set_ram_claim(kv_ram_budget);
         basalt::core::qsa_set_kv_host_pool(true);
     }
