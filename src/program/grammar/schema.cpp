@@ -841,15 +841,17 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     const std::string call_rule =
         c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " ([ \\t\\n]* " + one + ")*" : one) + " " + literal(form.call_close));
     std::string root = opt.multiple_calls && !form.calls_share_block ? call_rule + " ([ \\t\\n]* " + call_rule + ")*" : call_rule;
-    if (opt.multiple_calls && !form.call_join.empty()) {
-        // Each later call is its own message, opened by the join and the header naming its tool, then that tool's call.
+    const bool with_head = opt.include_head && !form.call_head.empty();
+    const bool multi_msg = opt.multiple_calls && !form.call_join.empty();
+    if (with_head || multi_msg) {
+        // Each message-per-call tool names its recipient in the header; with_head enforces the first call's header too.
         std::vector<std::string> firsts, laters;
         for (size_t i = 0; i < fns.size(); ++i) {
             const std::string call_i = c.add_rule("call" + std::to_string(i), literal(form.call_open) + " " + fns[i] + " " + literal(form.call_close));
-            firsts.push_back(call_i);
-            laters.push_back(c.add_rule("next" + std::to_string(i), literal(form.call_join + fn_names[i] + form.call_join_end) + " " + call_i));
+            firsts.push_back(with_head ? c.add_rule("first" + std::to_string(i), literal(form.call_head + fn_names[i] + form.call_join_end) + " " + call_i) : call_i);
+            if (multi_msg) laters.push_back(c.add_rule("next" + std::to_string(i), literal(form.call_join + fn_names[i] + form.call_join_end) + " " + call_i));
         }
-        root = "(" + join(firsts, " | ") + ") (" + join(laters, " | ") + ")*";
+        root = "(" + join(firsts, " | ") + ")" + (multi_msg ? " (" + join(laters, " | ") + ")*" : "");
     }
     if (!opt.answer_schema.empty()) {
         c.set_excluded_string_tag("");   // answer JSON is not wrapped in a tool parameter closing tag
@@ -973,10 +975,13 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
         collect_names(list, out.call_names);
         ToolGrammarOptions opt;
         opt.multiple_calls = parallel_calls(req);
+        opt.include_head = out.must_call && !out.think && !tool_form().call_head.empty();
         gbnf = tool_call_gbnf(list.dump(), opt, err);
-        if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
-        else out.triggers.words = {tool_form().trigger};
-        out.triggers.once = !opt.multiple_calls;   // parallel_tool_calls: false: the call is the last thing before the end
+        if (!opt.include_head) {
+            if (!tool_form().trigger_pattern.empty()) out.triggers.patterns = {tool_form().trigger_pattern};
+            else out.triggers.words = {tool_form().trigger};
+            out.triggers.once = !opt.multiple_calls;   // parallel_tool_calls: false: the call is the last thing before the end
+        }
     } else {
         err = "grammar: unknown kind '" + kind->s + "'";
         return out;

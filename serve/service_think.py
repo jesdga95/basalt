@@ -90,7 +90,7 @@ class ServiceThink:
         return max_new, cap, budget, budget_ready
 
     def _continuation(self, *, ended_thinking, wrap, resumed, quoted, force, room_left, parser, tail, n, thought,
-                      thinking_n, looped, asked, reopened, loop_reason, run_n, marker):
+                      thinking_n, looped, asked, reopened, loop_reason, run_n, marker, seg_text=""):
         """The token ids a pass that stopped early goes on with: the thinking closed (the turn ended in it, the budget
         or a loop or answer now wrapped it up), nothing (the pass stopped at a split tag or character), a quoted
         marker, or the forced call's opening. The next prompt extends this one, so the engine keeps its prefix.
@@ -98,7 +98,7 @@ class ServiceThink:
         force, `stop` "stop" or "room" when the continuation leaves no room to answer, else None."""
         close_n = 0
         if ended_thinking:
-            if self.dialect.thinks_in_blocks and force:
+            if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
@@ -114,7 +114,7 @@ class ServiceThink:
                 (self.wrap_up_text() or self.dialect.reasoning_close)
 
             def closing(text):
-                if self.dialect.thinks_in_blocks and force:
+                if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                     ids = self.tok.encode(text, parse_special=True)
                     return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
                 return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
@@ -147,6 +147,11 @@ class ServiceThink:
             # before a call (or after closing an open block on a block-structured dialect)
             if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and parser.state == "content":
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
+                close_n = len(close_ids)
+                extra = close_ids + self.tok.encode(force, parse_special=True)
+            elif self.dialect.closes_message_for_call and parser.state == "header":
+                prefix = self.dialect.message_prefix(seg_text)
+                close_ids = self.tok.encode(prefix, parse_special=True) if prefix else []
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
             else:
