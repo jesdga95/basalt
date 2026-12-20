@@ -248,12 +248,12 @@ bool MuseGlimmerModel::mat(const std::string& name, int64_t rows, int64_t K, cor
     return m.scale != nullptr;
 }
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool wide_lookup);
 
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions) {
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool wide_lookup) {
     Pack p;
     p.geo = g;
-    return attach_bytes(p, context, kv, sessions) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, wide_lookup) + 256 * kMiB;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -375,7 +375,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
-    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+    const uint64_t one_conv = shared_bytes(g, want, kv_, (int) n_sess, wide_lookup()) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
@@ -531,8 +531,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess);
     const bool drafter = req.draft && g.draft.layers > 0;
+    const bool wide_lookup = drafter && req.spec >= 2;
+    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, wide_lookup);
     const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
@@ -557,7 +558,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.kv_full = std::max(c.kv_full, c.kv);
     }
     if (p.why.empty()) {
-        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess) + c.reserve;
+        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, wide_lookup) + c.reserve;
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
         const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
         p.why = core::kv_pool_context_refusal("", one, budget);

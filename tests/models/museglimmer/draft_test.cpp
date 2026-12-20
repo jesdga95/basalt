@@ -8,6 +8,7 @@
 // reference's first draft after this anchor).
 #include "models/museglimmer/adapter.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -114,6 +115,57 @@ int main(int argc, char** argv) {
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
     check(tn[0] > 0 && tids[0][0] == want_ids[0], "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
+    // wide 64-row lookup window: bitwise identical to 1-by-1 decode, plus 64-row row_logprobs and resample_row
+    check(ss[0]->max_lookup_window() == 64, "wide lookup window advertises 64 rows");
+    const int64_t nv = started.model->desc().n_vocab;
+    int32_t seq[64] = {};
+    for (int i = 0; i < 64; ++i) seq[i] = i == 0 ? next[0] : want_ids[(i - 1) % 15];
+    int32_t ref_picks[64] = {}, wide_picks[64] = {};
+    std::vector<float> ref_logits((size_t) nv), wide_logits((size_t) nv);
+    for (int i = 0; i < 64; ++i) {
+        model::DecodeRequest r;
+        r.tokens = &seq[i], r.n_tokens = 1, r.pos = 5 + i, r.next_token = &ref_picks[i];
+        if (i == 63) r.logits = ref_logits.data();
+        need(ss[1]->decode_window(r), "ref 1-by-1 decode");
+    }
+    {
+        model::DecodeRequest r;
+        r.tokens = seq, r.n_tokens = 64, r.pos = 5, r.row_tokens = wide_picks;
+        need(ss[0]->decode_window(r), "wide 64-row decode");
+    }
+    check(std::memcmp(ref_picks, wide_picks, sizeof ref_picks) == 0, "64-row wide decode matches 1-by-1 picks bit for bit");
+    need(ss[0]->copy_logits(63, wide_logits.data()), "copy_logits(63) on wide window");
+    check(std::memcmp(ref_logits.data(), wide_logits.data(), ref_logits.size() * sizeof(float)) == 0,
+          "64-row wide decode row-63 logits match 1-by-1 bit for bit");
+    std::vector<float> lp((size_t) 64 * basalt::kernels::kLogprobStride, 0.0f);
+    need(ss[0]->row_logprobs(0, 64, wide_picks, 0, lp.data()), "row_logprobs(0, 64) on wide window");
+    bool lp_ok = true;
+    for (int i = 0; i < 64; ++i) {
+        const float v = lp[(size_t) i * basalt::kernels::kLogprobStride];
+        lp_ok = lp_ok && std::isfinite(v) && v <= 0.0f;
+    }
+    check(lp_ok, "64-row row_logprobs returns 64 finite non-positive logprobs");
+    int32_t resampled = -1;
+    need(ss[0]->resample_row(63, nullptr, nullptr, resampled), "resample_row(63) on wide window");
+    check(resampled == wide_picks[63], "resample_row(63) reproduces row-63 greedy pick");
+    // multi-slot batch safety after wide lookup: normal 2-slot batch succeeds and >kRows row_tokens is rejected
+    {
+        model::ModelSession* peers[2] = {ss[0], ss[1]};
+        int32_t bt0[2] = {wide_picks[63], want_ids[0]}, bt1[2] = {ref_picks[63], want_ids[0]};
+        int32_t bo0[2] = {}, bo1[2] = {};
+        model::DecodeRequest br[2]{};
+        br[0].tokens = bt0, br[0].n_tokens = 2, br[0].pos = 69, br[0].row_tokens = bo0;
+        br[1].tokens = bt1, br[1].n_tokens = 2, br[1].pos = 69, br[1].row_tokens = bo1;
+        need(ss[0]->decode_batch(peers, br, 2), "2-slot decode_batch after wide decode");
+        check(bo0[0] == bo1[0] && bo0[1] == bo1[1], "2-slot decode_batch matches across identical sessions after wide decode");
+        check(!ss[0]->window_cold() && !ss[1]->window_cold(), "decode_batch clears window_cold on leader and non-leader sessions");
+        int32_t big_out[20] = {};
+        model::DecodeRequest bad[2]{};
+        bad[0].tokens = seq, bad[0].n_tokens = 20, bad[0].pos = 71, bad[0].row_tokens = big_out;
+        bad[1].tokens = seq, bad[1].n_tokens = 2, bad[1].pos = 71, bad[1].row_tokens = bo1;
+        const model::Result br_bad = ss[0]->decode_batch(peers, bad, 2);
+        check(!br_bad.ok(), "decode_batch rejects segment with row_tokens > kRows");
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

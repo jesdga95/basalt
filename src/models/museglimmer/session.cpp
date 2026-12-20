@@ -43,8 +43,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
 // the session's fixed region of the pool).
 template <class A>
 void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& a) {
-    pick = (int32_t*) a(4 * 32);
-    lp = (float*) a((bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4);
+    // [0..kBatchRows): sample_tokens, [kBatchRows..2*kBatchRows): row_logprobs picks, [2*kBatchRows..+8): resample_row
+    pick = (int32_t*) a(4 * (2 * kBatchRows + 8));
+    lp = (float*) a((bk::row_logprobs_scratch_floats(kBatchRows, g.n_vocab) + (size_t) kBatchRows * bk::kLogprobStride) * 4);
     const DraftGeometry& d = g.draft;
     if (!ds || d.layers == 0) return;
     ds->cells = draft_ring_cells(d);
@@ -57,7 +58,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
+uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool wide_lookup) {
     const Geometry& g = pack.geo;
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -65,9 +66,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions) {
         sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
         return mark;
     };
+    const int rows = wide_lookup ? kBatchRows : window_rows(sessions);
     {
         Shared s;
-        lay_shared(s, g, window_rows(sessions), sessions > 1, count);
+        lay_shared(s, g, rows, sessions > 1 || wide_lookup, count);
         if (sessions > 1) lay_shared(s, g, kRows, false, count);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g));
@@ -102,7 +104,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head);
+    lay_shared(*this, m.geo(), R, main && (m.sessions() > 1 || m.wide_lookup()), a, head);
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {
@@ -174,6 +176,7 @@ bool Session::init(std::string& err) {
         pooled.set_unmapped(kSessionGraphs);   // what a running slot takes from the pool at least, its window graphs counted in it
     }
     logits_ = (float*) fixed;
+    last_logits_ = logits_;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, [&](size_t bytes) { return alloc(bytes, ok); });
@@ -202,7 +205,7 @@ bool Session::init(std::string& err) {
         if (!took) cudaGetLastError();
         return p;
     });
-    if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
+    if (ok && cudaMallocHost((void**) &pick_h_, 4 * (kBatchRows + 16)) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);

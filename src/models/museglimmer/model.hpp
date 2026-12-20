@@ -84,7 +84,9 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
-    int window_rows() const { return museglimmer::window_rows(sessions()); }
+    /// Single-card with a drafter enabled: wide prompt-lookup windows verify up to kBatchRows rows in one pass.
+    bool wide_lookup() const { return !cut_.split() && has_drafter() && flags_.spec >= 2; }
+    int window_rows() const { return wide_lookup() ? kBatchRows : museglimmer::window_rows(sessions()); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
     const CardCut& cut() const { return cut_; }
     int card_of(int l) const { return cut_.card_of(l); }
@@ -164,7 +166,7 @@ constexpr uint64_t kSessionOwn = 16ull << 20;
 /// The device bytes a running slot's window graphs take, counted in the pool beside its pages.
 constexpr uint64_t kSessionGraphs = 48ull << 20;
 /// The device bytes every session shares once on the card: the forward's scratch and the prompt path's.
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions);
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool wide_lookup = false);
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
@@ -175,7 +177,7 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
                 int l0 = 0, int l1 = -1);
 /// The device bytes the start's attach allocates for `sessions` slots beside the pool: the forward's scratch and the
 /// prompt path's buffers the first session makes, and every session's own buffers.
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions);
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool wide_lookup = false);
 /// A session's fixed region of the pool, mapped while it holds a conversation: its logits and the head's padded rows, then
 /// with the drafter (`drafter`) its rings (pool_draft_rings).
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter);

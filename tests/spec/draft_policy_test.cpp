@@ -299,6 +299,39 @@ int run_draft_policy_test() {
             finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
         check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
     }
+    {
+        DraftPolicy p(64, 0.03, true, 0.0, 16);
+        // Dense resident cost shape: 16-row drafter baseline against 32- and 64-row wide lookup windows
+        for (int i = 0; i < 40; ++i) p.observe(false, 16, 4, 0, 12.5);
+        // Confident long match with 63 proposals probes 64 first (snapped to discrete wide size)
+        const DraftPolicy::Pick probe64 = p.choose(16, 63, 30);
+        check(probe64.lookup && probe64.t == 64, "wide_from=16: 63-token confident lookup probes 64");
+        // Confident 45-token proposal snaps to 32 (never 46)
+        const DraftPolicy::Pick probe32 = p.choose(16, 45, 30);
+        check(probe32.lookup && probe32.t == 32, "wide_from=16: 45-token confident lookup snaps to 32");
+        for (int i = 0; i < 6; ++i) {
+            p.observe(true, 32, 31, 30, 14.5);
+            p.observe(true, 64, 63, 30, 17.5);
+        }
+        const DraftPolicy::Pick pick64 = p.choose(16, 63, 30);
+        check(pick64.lookup && pick64.t == 64, "wide_from=16: measured 64-row copy beats 16-row drafter");
+        const DraftPolicy::Pick pick32 = p.choose(16, 45, 30);
+        check(pick32.lookup && pick32.t == 32, "wide_from=16: 45-token lookup picks 32 (no intermediate graph)");
+        // Models with wide_from=0 keep upstream cap (kMaxDraftT) and never override a winning lookup to unmeasured cap
+        DraftPolicy plain(64, 0.03, true, 1.0, 0);
+        for (int i = 0; i < 40; ++i) plain.observe(false, 8, 2, 0, 12.0);
+        for (int i = 0; i < 6; ++i) {
+            plain.observe(true, 8, 7, 30, 12.0);
+            plain.observe(true, 9, 8, 30, 16.0);
+        }
+        const DraftPolicy::Pick keep = plain.choose(8, 63, 30);
+        check(keep.lookup && keep.t < DraftPolicy::kMaxDraftT,
+              "wide_from=0: winning lookup is not overridden to unmeasured cap");
+        DraftPolicy capped(64, 0.03, true, 0.0, 0);
+        for (int i = 0; i < 40; ++i) capped.observe(false, 8, 2, 0, 12.0);
+        const DraftPolicy::Pick lim = capped.choose(8, 63, 30);
+        check(lim.t <= DraftPolicy::kMaxDraftT, "wide_from=0: max_t stays clamped at kMaxDraftT");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

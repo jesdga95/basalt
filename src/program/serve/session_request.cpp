@@ -9,9 +9,10 @@ void SessionRequest::decode_state_begin() {
     n_draft_ = 0;
     hybrid_drafts_ = false;
     drafter_before_ = drafter_after_ = false;
-    drafts_.assign((size_t) max_window(), 0);
-    conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_window(), 0);
+    const size_t cap = (size_t) std::max(max_window(), max_lookup_window());
+    drafts_.assign(cap, 0);
+    conf_.assign(cap, 0.0f);
+    sbuf_.assign(cap, 0);
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
@@ -46,7 +47,7 @@ int64_t SessionRequest::most_rows() const {
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
-    const int most = (int) std::min<int64_t>(max_window(), most_rows());
+    const int most = (int) std::min<int64_t>(max_lookup_window(), most_rows());
     if (most < 2) return;
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
@@ -97,7 +98,8 @@ int SessionRequest::before_window(int T, int64_t at) {
 }
 
 int32_t* SessionRequest::history_stage() {
-    history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
+    history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) max_lookup_window(),
+                                                (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
     return history_.data();
 }
 

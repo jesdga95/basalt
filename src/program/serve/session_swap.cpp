@@ -132,7 +132,7 @@ bool SessionRuntime::next_batch_window() {
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
-    int ready = 0, newest = -1;
+    int ready = 0, newest = -1, lone_b = -1;
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -164,6 +164,7 @@ bool SessionRuntime::next_batch_window() {
         const bool waited = (size_t) b < was.size() && !was[(size_t) b];
         if (r.ok()) {
             if (waited) basalt::log::info("basalt serve", "KV pool: slot %d goes on at %lld positions", b, (long long) sl.p);
+            lone_b = b;
             ++ready;
             continue;
         }
@@ -189,6 +190,21 @@ bool SessionRuntime::next_batch_window() {
         std::fflush(stdout);
         sched_note();
         return true;
+    }
+    wide_lookup_ready = false;
+    if (ready == 1 && lone_b >= 0) {
+        const basalt::model::ModelSession& ls = *sessions_[(size_t) lone_b];
+        const int lw = ls.max_lookup_window();
+        if (lw > ls.max_window()) {
+            const int64_t wide_want = std::min<int64_t>(bs[(size_t) lone_b].p + lw, o.max_context);
+            const basalt::model::Result wr = pool_back(lone_b, wide_want, true);
+            if (wr.ok()) {
+                wide_lookup_ready = true;
+            } else if (wr.status != basalt::model::Status::Refused) {
+                std::printf("ERR %s\n", wr.message.c_str());
+                return false;
+            }
+        }
     }
     const bool ok = batch_round();
     sched_note();

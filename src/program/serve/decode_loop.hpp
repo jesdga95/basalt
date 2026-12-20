@@ -27,7 +27,8 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? std::max<int64_t>(b.max_window(), b.max_verify_window()) : (int64_t) b.max_window();
+    const int64_t row_cap = std::max<int64_t>({(int64_t) b.max_window(), (int64_t) b.max_lookup_window(),
+                                               ppl != nullptr ? (int64_t) b.max_verify_window() : (int64_t) 1});
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
@@ -75,7 +76,8 @@ Flow Request::decode_loop(B& b) {
         if constexpr (kSpec) {
             if (gguard != nullptr && gguard->on() && !first_window && ppl == nullptr && !b.window_held() &&
                 !(b.is_tree_draft() && !from_sfx)) {
-                const int most = (int) std::min<int64_t>({(int64_t) b.max_window(), b.most_rows(), runtime_.o.max_context - p});
+                const int wcap = from_sfx ? b.max_lookup_window() : b.max_window();
+                const int most = (int) std::min<int64_t>({(int64_t) wcap, b.most_rows(), runtime_.o.max_context - p});
                 if (most >= 2) {
                     const int n_in = T - 1;
                     const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));

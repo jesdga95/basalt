@@ -320,6 +320,10 @@ public:
     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
     virtual int max_window() const { return 1; }
+    /// The rows a prompt-lookup (suffix) verify window may hold in a single forward call; defaults to max_window().
+    /// Models whose decode kernels already verify wider row-invariant windows (e.g. batch-width windows) may return
+    /// more without widening the neural drafter's own block.
+    virtual int max_lookup_window() const { return max_window(); }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }

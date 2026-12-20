@@ -38,13 +38,16 @@ namespace basalt::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 32;
+    static constexpr int kMaxDraftT = 32;
+    static constexpr int kMaxT = 64;
     static constexpr int kBuckets = 4;
 
     /// `timed` false: round times are not read, every round costs the prior shape of its size, so the picks follow the
     /// drafts' outcomes alone (the same tokens give the same windows on every run). `off_card_share` in [0, 1] blends the
-    /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1).
-    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0);
+    /// unmeasured prior from resident GPU Tensor Core scaling (0) to CPU-spilled MoE scaling (1). `wide_from`: when > 0,
+    /// lookup windows wider than `wide_from` snap to discrete power-of-two steps (32, 64) to bound CUDA graph shapes.
+    explicit DraftPolicy(int max_t, double margin = 0.03, bool timed = true, double off_card_share = 1.0,
+                         int wide_from = 0);
 
     struct Pick {
         bool lookup = false;
@@ -97,6 +100,7 @@ private:
     double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
 
     int max_t_;
+    int wide_from_ = 0;
     double margin_;
     bool timed_;
     std::array<double, kMaxT + 1> shape_{};

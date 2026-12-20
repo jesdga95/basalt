@@ -9,9 +9,12 @@ namespace {
 // The shape of a round's cost by window size, relative to one token, used only below the smallest measured size or
 // while a single size is measured (two measured sizes give the cost of a row; measured round times replace both).
 // `kShape` sits on the CPU-spilled MoE curve; `kResidentRow` is the flatter Tensor Core slope when all weights stay on card.
-constexpr double kShape[] = {0.0,  1.0,  1.35, 1.7,  2.05, 2.45, 2.85, 3.25, 3.6,  3.95, 4.3,
-                             4.65, 5.0,  5.35, 5.7,  6.05, 6.4,  6.75, 7.1,  7.45, 7.8,  8.15,
-                             8.5,  8.85, 9.2,  9.55, 9.9,  10.25, 10.6, 10.95, 11.3, 11.65, 12.0};
+constexpr double kShape[] = {0.0,   1.0,   1.35,  1.7,   2.05,  2.45,  2.85,  3.25,  3.6,   3.95,  4.3,
+                             4.65,  5.0,   5.35,  5.7,   6.05,  6.4,   6.75,  7.1,   7.45,  7.8,   8.15,
+                             8.5,   8.85,  9.2,   9.55,  9.9,   10.25, 10.6,  10.95, 11.3,  11.65, 12.0,
+                             12.35, 12.7,  13.05, 13.4,  13.75, 14.1,  14.45, 14.8,  15.15, 15.5,  15.85,
+                             16.2,  16.55, 16.9,  17.25, 17.6,  17.95, 18.3,  18.65, 19.0,  19.35, 19.7,
+                             20.05, 20.4,  20.75, 21.1,  21.45, 21.8,  22.15, 22.5,  22.85, 23.2};
 static_assert(sizeof(kShape) / sizeof(kShape[0]) == DraftPolicy::kMaxT + 1, "kShape must cover 0..kMaxT");
 constexpr double kResidentRow = 0.14;
 // A round's cost is scale x base(size): the scale follows every round fast (the context grows, the tiers move, a
@@ -50,8 +53,11 @@ constexpr double kPlainSure = 1.5;
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed) {
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, int wide_from)
+    : max_t_(std::clamp(max_t, 1, wide_from > 0 ? kMaxT : kMaxDraftT)),
+      wide_from_(std::clamp(wide_from, 0, max_t_)),
+      margin_(margin),
+      timed_(timed) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
@@ -166,23 +172,31 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     Pick p;
     p.t = t;
     const double q = lookup_rate(match);
+    const int k_cap = std::min(lookup_k, max_t_ - 1);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
-    for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
+    for (int k = 1; k <= k_cap; ++k) {
         qi *= q;
         e += qi;
-        const double r = e / cost_ms(k + 1);
-        if (r > best) { best = r; best_t = k + 1; }
+        const int cand = k + 1;
+        if (wide_from_ > 0 && cand > wide_from_ && cand != 32 && cand != 64) continue;
+        const double r = e / cost_ms(cand);
+        if (r > best) { best = r; best_t = cand; }
+    }
+    int t_full = k_cap + 1;
+    if (wide_from_ > 0 && t_full > wide_from_) {
+        t_full = (t_full >= 64 && max_t_ >= 64) ? 64 : (t_full >= 32 && max_t_ >= 32) ? 32 : wide_from_;
     }
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
-        p.t = best_t;
+        // When wide discrete lookup steps (> wide_from_) are enabled, probe an unmeasured wide size on strong matches
+        // instead of starving it behind a smaller winning window whose cost is already known.
+        p.t = (wide_from_ > 0 && t_full > wide_from_ && t_full > best_t && unmeasured(t_full) && q >= 0.90) ? t_full : best_t;
         return p;
     }
     // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
     // need a size not measured yet (or not for long), it is tried (verification keeps the output; only the one
     // round's speed is at stake)
-    const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
     if (t_full > p.t && unmeasured(t_full) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;

@@ -523,8 +523,8 @@ public:
         int lp_top = -1;   ///< the request's logprobs=K: a BP line ahead of the BT line for every kept pick (-1: off)
         // the drafter's side of the slot: the drafts its session left for the slot's next window and their chances, its
         // prompt-lookup history and last proposal
-        int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
-        float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
+        int32_t dr[basalt::spec::DraftPolicy::kMaxDraftT] = {};
+        float dprob[basalt::spec::DraftPolicy::kMaxDraftT] = {};
         int n_dr = 0;
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
@@ -557,6 +557,7 @@ public:
     std::vector<BSlot> bs{};
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
+    bool wide_lookup_ready = true;   ///< the lone slot's KV pool has room for max_lookup_window() this round
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;

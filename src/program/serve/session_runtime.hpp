@@ -206,6 +206,7 @@ public:
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return rt_.session().max_window(); }
+    int max_lookup_window() const { return std::max(rt_.session().max_window(), rt_.session().max_lookup_window()); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
     int64_t most_rows() const;
@@ -257,12 +258,13 @@ public:
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
         // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
         if (rt_.sfx && ppl == nullptr && a >= e0) {
+            const int lw = max_lookup_window();
             int pre_match = 0;
-            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, max_window(),
+            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), lw - 1, sbuf_.data(), &pre_match);
+            if (basalt::spec::SuffixDrafter::replaces_launch(pre_match, pre_k, lw,
                                                             rt_.policy->lookup_rate(pre_match) >= 0.90, grammar_window)) {
                 if (draft_log_ != nullptr) {   // --draft-log: one line per skipped drafter launch (the K counter)
-                    std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, max_window());
+                    std::fprintf(draft_log_, "K %d %d %d\n", pre_match, pre_k, lw);
                 }
                 after_launch();
                 return true;
@@ -288,9 +290,9 @@ public:
             runtime_.err = r.message;
             return false;
         }
-        // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
-        // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
+        // Hybrid drafter -> suffix continuation: when confident linear drafts re-enter verbatim prompt text after an edit,
+        // extend the window up to max_window() - 1 using the suffix index. Tree-ordered drafts are not a linear suffix.
+        if (rt_.sfx && ppl == nullptr && !is_tree_draft() && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
             double joint = 1.0;
             for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
             if (joint >= 0.60) {
