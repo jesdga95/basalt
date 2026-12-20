@@ -257,6 +257,10 @@ struct TierExperts::Impl {
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
+        if (tier->reads_open() && !tier->await_reads(err)) {
+            fail(err);
+            return false;
+        }
         tier->settle();
         return place(stream, err, window);
     }
