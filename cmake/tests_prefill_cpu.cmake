@@ -109,6 +109,11 @@ endif()
 if(BASALT_MODEL_QWEN4EXP)
 if(BUILD_TESTING)
   # the hc up product fused with the mix against cuBLAS + gr_mix_r (bitwise) and a double-precision reference
+  add_executable(prefill_native_bf16_test tests/models/qwen4exp/prefill/prefill_native_bf16_test.cpp)
+  target_link_libraries(prefill_native_bf16_test PRIVATE model_qwen4exp_prefill artifact ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_native_bf16_test COMMAND prefill_native_bf16_test)
+  set_tests_properties(prefill_native_bf16_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
   add_executable(prefill_hc_up_mix_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_test.cpp)
   target_link_libraries(prefill_hc_up_mix_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_hc_up_mix_test COMMAND prefill_hc_up_mix_test --no-bench)
