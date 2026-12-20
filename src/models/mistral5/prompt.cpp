@@ -684,33 +684,40 @@ void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStrea
         return;
     }
     plan_rows(rows, st);
-    mx::quantize_tokens(x, rows, m.K, m.K, act_, st);
+    if (x) mx::quantize_tokens(x, rows, m.K, m.K, act_, st);
     mx::Product p = one(m, act_, rows);
     p.dst = y;
     p.ld_dst = m.rows;
     mx::run(p, st);
 }
 
-void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
-    if (tile_) {
-        // Reuse only the hidden planes at the front of proj. Its tail may hold other live rows.
-        const auto& g = m_.geo();
-        const size_t stride = latent_q8_bytes(1, std::max(up.K, down.K));
-        const int batch = (int) std::min<size_t>({kProjectionRows, input_bytes(g, rows_, true) / stride,
-            ExpertBufs::hidden_bytes(g, rows_) / (sizeof(float) * up.rows)});
-        if (!batch) throw std::logic_error("no prompt MLP scratch");
-        auto* hidden = (float*) eb_.xq_h;
-        for (int r = 0; r < rows; r += batch) {
-            const int n = std::min(batch, rows - r);
-            bk::native_quantize_q8_1(x + r * up.K, act_, (int) up.K, n, st);
-            bk::native_mxfp8_mmvq(up.w, act_, hidden, (int) up.K, (int) up.rows, n, st);
-            relu2_q8_1(hidden, hidden, act_, n * up.rows, g.clamp, st);
-            bk::native_mxfp8_mmvq(down.w, act_, y + r * down.rows, (int) down.K, (int) down.rows, n, st);
-        }
-        return;
+void PromptPath::tiled_projection(const Mx8& m, const void* q, int rows, float* y, cudaStream_t st) {
+    const size_t stride = latent_q8_bytes(1, m.K);
+    for (int r = 0; r < rows; r += kProjectionRows) {
+        const int n = std::min(kProjectionRows, rows - r);
+        bk::native_mxfp8_mmvq(m.w, (const uint8_t*) q + stride * r, y + r * m.rows, (int) m.K, (int) m.rows, n, st);
     }
+}
+
+void PromptPath::tiled_mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
+    // Reuse only the hidden planes at the front of proj. Its tail may hold other live rows.
+    const auto& g = m_.geo();
+    const size_t stride = latent_q8_bytes(1, std::max(up.K, down.K));
+    const int batch = (int) std::min<size_t>({kProjectionRows, input_bytes(g, rows_, true) / stride,
+        ExpertBufs::hidden_bytes(g, rows_) / (sizeof(float) * up.rows)});
+    if (!batch) throw std::logic_error("no prompt MLP scratch");
+    auto* hidden = (float*) eb_.xq_h;
+    for (int r = 0; r < rows; r += batch) {
+        const int n = std::min(batch, rows - r);
+        bk::native_quantize_q8_1(x + r * up.K, act_, (int) up.K, n, st);
+        bk::native_mxfp8_mmvq(up.w, act_, hidden, (int) up.K, (int) up.rows, n, st);
+        relu2_q8_1(hidden, hidden, act_, n * up.rows, g.clamp, st);
+        bk::native_mxfp8_mmvq(down.w, act_, y + r * down.rows, (int) down.K, (int) down.rows, n, st);
+    }
+}
+
+void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
     plan_rows(rows, st);
-    mx::quantize_tokens(x, rows, up.K, up.K, act_, st);
     mx::Product u = one(up, act_, rows);
     u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
     u.relu2_rows = rows;
