@@ -17,6 +17,9 @@ struct KvEnsureState {
     int attempt = 0;
     bool keep_prompt = true;
     bool lent = false;
+    bool shrunk = false;
+
+    bool needs_restore() const { return lent || shrunk; }
 };
 
 /// Free-memory floor for the current KV backing attempt.

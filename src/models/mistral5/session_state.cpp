@@ -42,7 +42,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     }
     // the card short of room: the tier's grown slots close, then copies-only tiers lend part or all of their copies;
     // when expert homes keep nothing lendable, KV growth eats into the soft prompt reserve down to free_floor() rather
-    // than refusing the conversation (what the cells leave a copies-only tier takes back).
+    // than refusing the conversation (what the cells leave, the tier takes back via restore_tier).
     core::ExpertTier* const tier = m_.tier();
     const bool has_homes = tier->main_card_homes() > 0;
     KvEnsureState st;
@@ -58,6 +58,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
+            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
@@ -68,7 +69,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             continue;
         }
         if (step == KvEnsureStep::Refuse) {
-            if (st.lent && !take_back(err)) return false;
+            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
@@ -80,6 +81,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
         if (step == KvEnsureStep::Shrink) {
             tier->shrink();
+            st.shrunk = true;
             st.attempt = 1;
         } else if (step == KvEnsureStep::PartialLend && tier->lend(pk_.growth(positions) + (st.keep_prompt ? prompt_room : 0))) {
             st.lent = true;
@@ -95,17 +97,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return !st.lent || take_back(err);
-}
-
-// The tier's copies back where the card has room for them (they refill), its tables rebuilt.
-bool Session::take_back(std::string& err) {
-    core::ExpertTier* const tier = m_.tier();
-    std::string r;
-    if (!tier->reclaim(r, true))
-        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", r.c_str());
-    tier->grow();
-    return m_.experts()->prompt_begin(stream_, err) && cudaStreamSynchronize(stream_) == cudaSuccess;
+    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -150,7 +142,7 @@ void Session::kv_room_take() {
     const core::OnDevice on(m_.device());
     cudaDeviceSynchronize();
     std::string e;
-    if (!take_back(e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
 }
 
 std::string Session::kv_pool_line() const {
