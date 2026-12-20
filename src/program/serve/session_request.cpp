@@ -11,7 +11,7 @@ void SessionRequest::decode_state_begin() {
     drafter_before_ = drafter_after_ = false;
     drafts_.assign((size_t) max_window(), 0);
     conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_window(), 0);
+    sbuf_.assign((size_t) max_lookup_window(), 0);
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
@@ -46,7 +46,10 @@ int64_t SessionRequest::most_rows() const {
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
-    const int most = (int) std::min<int64_t>(max_window(), most_rows());
+    const int64_t room = most_rows();
+    const int neural = (int) std::min<int64_t>(max_window(), room);
+    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
+        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
     if (most < 2) return;
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
