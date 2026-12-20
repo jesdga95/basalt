@@ -114,16 +114,18 @@ void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64
 void f32_rows_dot(const float* x, const float* w, float* y, int64_t T, int64_t N, int64_t K, void* stream) {
     if (T <= 0) return;
     if (K % FD_K != 0) { basalt::log::error("basalt", "f32_rows_dot: K %lld", (long long) K); std::exit(1); }
-    if (K % 32 == 0 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
+    // The larger tiles use grid.y for the token axis, with at most 65,535 blocks.
+    if (K % 32 == 0 && T <= 128LL * 65535 && (((uintptr_t) x | (uintptr_t) w) & 15) == 0) {
         if (T < 1024) {
             f32_rows_dot_cpasync_kernel<16, 32, 32, 3, 8, 8, 6>
                 <<<dim3((unsigned) ((T + 15) / 16), (unsigned) ((N + 31) / 32)), 64, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         } else if (T < 3072) {
-            f32_rows_dot_cpasync_kernel<32, 64, 32, 3, 8, 16, 3>
-                <<<dim3((unsigned) ((T + 31) / 32), (unsigned) ((N + 63) / 64)), 128, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
+            // Adjacent blocks cover different outputs for the same activation rows.
+            f32_rows_dot_cpasync_kernel<64, 64, 16, 3, 16, 8, 3, true>
+                <<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64)), 128, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         } else {
-            f32_rows_dot_cpasync_kernel<48, 64, 16, 4, 8, 16, 3>
-                <<<dim3((unsigned) ((T + 47) / 48), (unsigned) ((N + 63) / 64)), 128, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
+            f32_rows_dot_cpasync_kernel<128, 64, 16, 3, 16, 16, 2, true>
+                <<<dim3((unsigned) ((N + 63) / 64), (unsigned) ((T + 127) / 128)), 256, 0, (cudaStream_t) stream>>>(x, w, y, T, N, K);
         }
     } else {
         f32_rows_dot_kernel<<<dim3((unsigned) ((T + FD_T - 1) / FD_T), (unsigned) ((N + FD_N - 1) / FD_N)), 128, 0,

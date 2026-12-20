@@ -215,12 +215,10 @@ __global__ void __launch_bounds__(32 * RT_W) bf16_rows_dot_tiles_kernel(const fl
     }
 }
 
-// y[t][n] = sum_k x[t][k] w[n][k] in fp32: a block of 128 threads per 32 rows x 64 outputs, K in steps of 16 through shared
-// memory (both tiles k-major), each thread 4 rows x 4 outputs. Every output sums its products in k order, so a row's result
-// does not depend on the rows beside it.
-// Bitwise-identical 3-stage cp.async f32_rows_dot: loads row-major K=32 stages directly via 16B cp.async.cg (1 barrier/stage),
-// reads strided rows (stride 36 floats == 4 banks mod 32 -> conflict-free LDS.128), and accumulates fmaf in exact k=0..K-1 order.
-template <int BT, int BN, int BK, int ST, int THR_T, int THR_N, int MIN_BLK>
+// Each block computes BT rows x BN outputs, staging BK values at a time with 16-byte cp.async copies.
+// The row stride pads each shared row by four floats. All tile shapes accumulate in k order so each
+// output stays bitwise independent of the length of the batch.
+template <int BT, int BN, int BK, int ST, int THR_T, int THR_N, int MIN_BLK, bool N_FIRST = false>
 __global__ void __launch_bounds__(THR_T * THR_N, MIN_BLK)
 f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y,
                             int64_t T, int64_t N, int64_t K) {
@@ -232,7 +230,8 @@ f32_rows_dot_cpasync_kernel(const float* __restrict__ x, const float* __restrict
 
     const int tid = threadIdx.x;
     const int tr = tid / THR_N, tc = tid % THR_N;
-    const int64_t t0 = (int64_t) blockIdx.x * BT, n0 = (int64_t) blockIdx.y * BN;
+    const int64_t t0 = (int64_t) (N_FIRST ? blockIdx.y : blockIdx.x) * BT;
+    const int64_t n0 = (int64_t) (N_FIRST ? blockIdx.x : blockIdx.y) * BN;
     const int n_stages = (int) (K / BK);
 
     const auto issue_stage = [&](int s, int stg) {
