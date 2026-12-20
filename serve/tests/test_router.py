@@ -381,6 +381,7 @@ class PoolRouting(Base):
         self.assertFalse(self.engines["A"].alive())
         self.engines["A replica"].fail = None
         self.assertEqual(self.chat("A")[0], 200)
+        self.wait_until(lambda: not self.router.busy[self.svcs["A"]])    # the reply is out before the request leaves
         self.assertEqual(self.post("/v1/unload", {"model": "A"})[0], 200)
         self.assertFalse(any(self.engines[name].alive() for name in ("A", "A replica")))
 

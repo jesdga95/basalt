@@ -44,6 +44,7 @@ exists. With a model file in the settings, its own folder is the one reported; `
 | `gpu` | a Blackwell card of this build's compute capability is visible | never |
 | `cublas` | the cuBLAS library loads | never |
 | `ram` | the RAM the process can get | less than 8 GiB available |
+| `wsl` | running under WSL2 | always on WSL2 (omitted elsewhere) |
 | `python` | the interpreter and the packages `uv.lock` pins | never |
 | `config`, `model`, `port` | the config file reads, the model files exist, the server's port is free or held by a running Basalt server | never |
 | `web_port` | the separate web listener is configured correctly and its port is free | never |

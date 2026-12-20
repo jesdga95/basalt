@@ -21,6 +21,7 @@ Needs numpy.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import multiprocessing
@@ -72,21 +73,22 @@ def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:
     if K % 128:
         raise S.ConvertError(f"an MXFP8 matrix has a multiple of 128 columns, not {K}")
     b = np.ascontiguousarray(x, dtype=np.float32).reshape(rows, K // 32, 32)
+    if not np.isfinite(b).all():
+        raise S.ConvertError("non-finite weight")
     if scales is None:
         amax = np.abs(b).max(axis=2)
         au = amax.view(np.uint32)
         exp = (au >> np.uint32(23)).astype(np.int32)
-        if (exp == 255).any():
-            raise S.ConvertError("non-finite weight")
         mant = au & np.uint32(0x7FFFFF)
         e = np.where(exp > 0, exp - 135 + (mant > np.uint32(0x600000)), -127)
         e = np.clip(e, -127, 127)
     else:
         s = np.ascontiguousarray(scales, dtype=np.float32).reshape(rows, K // 32)
         bits = s.view(np.uint32)
-        if ((bits & np.uint32(0x807FFFFF)) != 0).any():
+        exp = bits >> np.uint32(23)
+        if ((bits & np.uint32(0x807FFFFF)) != 0).any() or (exp == 0).any() or (exp == 255).any():
             raise S.ConvertError("an MXFP8 scale is not a positive power of two")
-        e = (bits >> np.uint32(23)).astype(np.int32) - 127
+        e = exp.astype(np.int32) - 127
     work = np.ldexp(b, -e[:, :, None]).astype(np.float32)
     np.clip(work, -448.0, 448.0, out=work)
     flat = work.reshape(-1)
@@ -371,6 +373,18 @@ class Plan:
                        r0, min(r, r0 + ROWS_PER_JOB), cols)
 
 
+@contextlib.contextmanager
+def drain_on_convert_error(pool):
+    with pool:
+        try:
+            yield pool
+        except S.ConvertError:
+            # A bad chunk can precede other results. Terminating a writer mid-send can lock the result queue.
+            pool.close()
+            pool.join()
+            raise
+
+
 def _job(args):
     kind = args[0]
     if kind == "experts":
@@ -594,7 +608,7 @@ def build(a, Job, fingerprint, die) -> None:
     job = Job(w)
     ok = False
     try:
-        with tempfile.TemporaryDirectory() as tmp, multiprocessing.Pool(a.workers) as pool:
+        with tempfile.TemporaryDirectory() as tmp, drain_on_convert_error(multiprocessing.Pool(a.workers)) as pool:
             tokenizer.extract_metadata(kv, pathlib.Path(tmp))
             print("writing sections:", flush=True)
             for p in sorted(q for q in (pathlib.Path(tmp) / "tokenizer").iterdir() if q.is_file()):
@@ -612,10 +626,10 @@ def build(a, Job, fingerprint, die) -> None:
             for name_, type_name, shape, fn, how in plan.items:
                 nbytes = Plan.type_bytes(type_name, shape)
                 if isinstance(fn, tuple):
-                    def mx_chunks(spec=fn):
+                    def mx_chunks(spec=fn, tname=name_):
                         for blob in S.bounded_imap(pool, _job, plan.mx_jobs(spec), 8):
                             if isinstance(blob, str):
-                                raise S.ConvertError(f"{name_}: {blob}")
+                                raise S.ConvertError(f"{tname}: {blob}")
                             yield blob
                     parts.append(Stream(nbytes, mx_chunks()))
                 else:
