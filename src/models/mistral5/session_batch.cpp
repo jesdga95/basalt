@@ -52,7 +52,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.split()) {
         if (!m_.experts()->begin_window(stream_, err)) return false;
         if (!m_.experts()->launch_peers(v.w.rows, err)) {
-            m_.experts()->end_window(v.w.rows, stream_);
+            m_.experts()->abort_window(stream_);
             (void) cudaGetLastError();
             return false;
         }
@@ -64,7 +64,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
                 for (int d = c - 1; d >= 0; --d) {   // the windows begun on the cards before close again
                     const core::OnDevice off(m_.card_device(d));
                     if (TierExperts* e = m_.experts(d)) {
-                        e->end_window(v.w.rows, stream_of(d));
+                        e->abort_window(stream_of(d));
                         (void) cudaGetLastError();   // best-effort close: keep its error out of the caller's own check
                     }
                 }

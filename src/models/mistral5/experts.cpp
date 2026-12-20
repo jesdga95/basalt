@@ -504,6 +504,16 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
         p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
 }
 
+void TierExperts::abort_window(cudaStream_t stream) {
+    Impl& p = *impl_;
+    if (!p.off) return;
+    if (p.direct_on) {
+        if (std::string e; !p.pd->settle(e)) p.fail(e);
+        p.pd->end(stream);
+        p.direct_on = false;
+    }
+}
+
 void TierExperts::settle_rows(int row0, int kept) {
     Impl& p = *impl_;
     if (!p.off || p.log_rows <= 0) return;

@@ -67,7 +67,7 @@ bool Session::split_forward(const int32_t* tokens, int rows, int64_t pos0, int h
         for (int c = begun - 1; c >= 0; --c) {
             const core::OnDevice on(m_.card_device(c));
             if (TierExperts* ex = m_.experts(c)) {
-                ex->end_window(rows, stream_c(c));
+                ex->abort_window(stream_c(c));
                 (void) cudaGetLastError();   // best-effort close: keep its error out of the caller's own check
             }
         }
@@ -182,7 +182,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err)) return false;
     if (!ex->launch_peers(rows, err)) {
-        ex->end_window(rows, stream_);
+        ex->abort_window(stream_);
         (void) cudaGetLastError();
         return false;
     }

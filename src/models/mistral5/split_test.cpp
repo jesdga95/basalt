@@ -854,18 +854,107 @@ void test_dry_run_split() {
     }
     model::MemoryPlan p;
     plan_memory_from_pack(ask, pack, p);
-    check(p.why.empty() && p.cards.size() == 2, "the split dry run plans two cards");
+    check(p.why.empty() && p.cards.size() == 2 && p.cards[0].role == "main" && p.cards[1].role == "split",
+          "the split dry run plans two cards");
     const uint64_t blk_weights = p.cards[0].weights;
     add_tensor(pack, "token_embd", 32 * kMiB);
     model::MemoryPlan pinned;
     plan_memory_from_pack(ask, pack, pinned);
-    check(pinned.why.empty() && pinned.cards[0].weights == blk_weights && pinned.cards[1].weights == p.cards[1].weights,
+    check(pinned.why.empty() && pinned.cards[0].weights == blk_weights && pinned.cards[1].weights == p.cards[1].weights &&
+              pinned.host.pinned == 32 * kMiB,
           "the pinned token embedding adds nothing to any split card's weights in the dry run");
     add_tensor(pack, "output", 16 * kMiB + 8 * kMiB);
     model::MemoryPlan bigger;
     plan_memory_from_pack(ask, pack, bigger);
     check(bigger.why.empty() && bigger.cards[0].weights == blk_weights + 8 * kMiB,
           "the head's bytes add to card 0's weights in the dry run");
+}
+
+// The dry run's validation at its own entry, the one-card and peer plans, and its refusals.
+void test_dry_run_one_peer_and_refusals() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, true);
+    Pack pack = make_pack(g, kBlockBytes);
+    pack.experts.resize((size_t) g.n_moe);
+    for (ExpertLayer& e : pack.experts) e.blob_bytes = 8 * kMiB;
+    const uint64_t head_bytes = 16 * kMiB;
+    add_tensor(pack, "output", head_bytes);
+    Pack pinned_pack = pack;
+    add_tensor(pinned_pack, "token_embd", 32 * kMiB);
+    const auto ask_for = [&](program::GpuMode mode, int ncards) {
+        model::MemoryAsk ask;
+        ask.req.gpus.mode = mode;
+        ask.context = 2048;
+        for (int i = 0; i < ncards; ++i) ask.cards.push_back({i, i, 8 * kGiB, 16 * kGiB, 0});
+        return ask;
+    };
+    const auto plan_of = [&](const model::MemoryAsk& ask, const Pack* p = nullptr, bool settle = true) {
+        model::MemoryPlan out;
+        plan_memory_from_pack(ask, p ? *p : pack, out);
+        if (settle) model::settle(out);
+        return out;
+    };
+    const uint64_t blk_bytes = 2 * kBlockBytes;
+    const model::MemoryAsk one_ask = ask_for(program::GpuMode::One, 1);
+    const model::MemoryPlan one = plan_of(one_ask);
+    check(one.reason.empty() && one.why.empty() && one.verdict == "fits" && one.cards.size() == 1 &&
+              one.cards[0].role == "main" && one.cards[0].weights == blk_bytes + head_bytes && one.host.pinned == 0,
+          "the one-card dry run plans the main card, with no embedding counted in its weights");
+    const model::MemoryPlan one_pinned = plan_of(one_ask, &pinned_pack);
+    check(one_pinned.reason.empty() && one_pinned.why.empty() && one_pinned.verdict == "fits" &&
+              one_pinned.cards[0].weights == one.cards[0].weights && one_pinned.host.pinned == 32 * kMiB,
+          "the one-card dry run counts the pinned embedding in host memory only");
+    const model::MemoryPlan peer = plan_of(ask_for(program::GpuMode::Peer, 2), &pinned_pack);
+    check(peer.reason.empty() && peer.why.empty() && peer.verdict == "fits" && peer.cards.size() == 2 &&
+              peer.cards[0].role == "main" && peer.cards[1].role == "peer" &&
+              peer.cards[0].weights == blk_bytes + head_bytes && peer.host.pinned == 32 * kMiB && peer.host.experts == 0,
+          "the peer dry run plans the main card and a peer, with the embedding only in host memory");
+
+    model::MemoryAsk bad_kv = one_ask;
+    bad_kv.kv = "bogus";
+    const model::MemoryPlan kv = plan_of(bad_kv, nullptr, false);
+    check(kv.reason.find("--kv") != std::string::npos && kv.why.empty() && kv.cards.empty(),
+          "the dry run refuses an invalid --kv");
+    model::MemoryAsk ctx = one_ask;
+    ctx.context = 512;
+    check(plan_of(ctx, nullptr, false).why.find("--max-context") != std::string::npos,
+          "the dry run refuses a context below 1,024");
+    ctx.context = 8192;
+    check(plan_of(ctx, nullptr, false).why.find("--max-context") != std::string::npos,
+          "the dry run refuses a context past the model's");
+    model::MemoryAsk vis = one_ask;
+    vis.req.vision = true;
+    check(plan_of(vis, nullptr, false).why.find("--vision") != std::string::npos,
+          "the dry run refuses --vision when the pack has no image encoder");
+    model::MemoryAsk split_cache = ask_for(program::GpuMode::Split, 2);
+    split_cache.req.expert_cache = 1024;
+    check(plan_of(split_cache, nullptr, false).why.find("--expert-cache") != std::string::npos,
+          "the dry run refuses --expert-cache with split");
+    model::MemoryAsk diag_same = ask_for(program::GpuMode::Split, 2);
+    diag_same.req.gpus.diag_cut = 1;
+    diag_same.req.gpus.diag_same = true;
+    const model::MemoryPlan same_plan = plan_of(diag_same, nullptr, false);
+    check(same_plan.reason.find("--diag-gpu-same") != std::string::npos && same_plan.why.empty() && same_plan.cards.empty(),
+          "the dry run refuses --diag-gpu-same with a reason");
+
+    const model::MemoryPlan empty_one = plan_of(ask_for(program::GpuMode::One, 0), nullptr, false);
+    const model::MemoryPlan empty_split = plan_of(ask_for(program::GpuMode::Split, 0), nullptr, false);
+    const model::MemoryPlan short_split = plan_of(ask_for(program::GpuMode::Split, 1), nullptr, false);
+    const model::MemoryPlan short_peer = plan_of(ask_for(program::GpuMode::Peer, 1), nullptr, false);
+    model::MemoryAsk same_one = one_ask;
+    same_one.req.gpus.diag_same = true;
+    const model::MemoryPlan bad_same = plan_of(same_one, nullptr, false);
+    check(empty_one.reason.find("no card") != std::string::npos && empty_one.cards.empty(),
+          "the dry run refuses an empty card list for one card");
+    check(empty_split.reason.find("no card") != std::string::npos && empty_split.cards.empty(),
+          "the dry run refuses an empty card list for split");
+    check(short_split.reason.find("two or more cards") != std::string::npos && short_split.cards.empty(),
+          "the dry run refuses a split with fewer than two cards");
+    check(short_peer.reason.find("two or more cards") != std::string::npos && short_peer.cards.empty(),
+          "the dry run refuses a peer with fewer than two cards");
+    check(bad_same.reason.find("--diag-gpu-same") != std::string::npos && bad_same.cards.empty(),
+          "the dry run refuses --diag-gpu-same outside split");
 }
 
 }  // namespace
@@ -884,5 +973,6 @@ int main() {
     test_split_part_and_main_card_bytes();
     test_split_batch_scratch();
     test_dry_run_split();
+    test_dry_run_one_peer_and_refusals();
     return fail ? 1 : 0;
 }

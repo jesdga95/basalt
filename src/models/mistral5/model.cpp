@@ -250,7 +250,7 @@ bool Mistral5Model::split_place(const model::SplitCut& cut, const std::vector<in
             const std::string label =
                 req_ && !req_->gpus.cards.empty() && !req_->gpus.cards[0].label.empty() ? req_->gpus.cards[0].label : "card 0";
             err = "gpu-mode split: the parts together need " + std::to_string(need >> 20) + " MiB on " + label + ", " +
-                  std::to_string(room >> 20) + " MiB free; lower --gpu-share, --max-context or --max-running";
+                  std::to_string(room >> 20) + " MiB free; lower --max-context or --max-running or change --diag-gpu-cut";
             return false;
         }
     } else {
@@ -745,15 +745,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             }
         }
         if (same) {
-            const uint64_t room = need_sum + (uint64_t) reserve.mib * kMiB;
-            basalt::log::info("basalt mistral5", "split parts together on card 0: %.0f MiB needed, %.0f MiB free",
-                              (double) need_sum / 1048576.0, (double) free_one / 1048576.0);
+            const uint64_t reserve_bytes = (uint64_t) reserve.mib * kMiB;
+            const uint64_t room = need_sum + reserve_bytes;
+            basalt::log::info("basalt mistral5", "split parts together on card 0: %.0f MiB needed, %.0f MiB reserve, %.0f MiB free",
+                              (double) need_sum / 1048576.0, (double) reserve_bytes / 1048576.0, (double) free_one / 1048576.0);
             if (room > free_one)
                 return {model::Status::Error,
                         core::refuse_settings("--max-context " + std::to_string(want) + " needs " +
-                                              std::to_string(need_sum >> 20) + " MiB for the split's parts together, " +
+                                              std::to_string(room >> 20) + " MiB (parts together plus reserve), " +
                                               std::to_string(free_one >> 20) +
-                                              " MiB available; lower --gpu-share, --max-context or --max-running, or use --kv int8")};
+                                              " MiB available; lower --max-context or --max-running or change --diag-gpu-cut")};
         }
         ctx_ = want;
         if (!open_tier(req, card_need, reads, err)) return fail(err);
@@ -893,6 +894,20 @@ bool Mistral5Model::open_tier_cards(const model::LoadRequest& req, const Sizing&
     experts_.clear();
     experts_.resize((size_t) ncards);
     tier_rows_.assign((size_t) ncards, nullptr);
+    // With every part on card 0 (--diag-gpu-same), each tier keeps its own part's need and every later part's free:
+    // a tier opened first must not take room the later parts' tiers and sessions still need.
+    std::vector<uint64_t> reserved;
+    if (split_same()) {
+        reserved.assign((size_t) ncards, 0);
+        const auto need_at = [&](int i) {
+            return (size_t) i < need.size() ? need[(size_t) i] : (need.empty() ? 0 : need.front());
+        };
+        uint64_t tail = 0;
+        for (int i = ncards - 1; i >= 0; --i) {
+            tail += need_at(i);
+            reserved[(size_t) i] = tail;
+        }
+    }
     for (int c = 0; c < ncards; ++c) {
         const core::OnDevice on(card_device(c));
         core::ExpertTierSpec s = tier_spec(c);
@@ -907,9 +922,11 @@ bool Mistral5Model::open_tier_cards(const model::LoadRequest& req, const Sizing&
         if (!split() || req.gpus.mode == program::GpuMode::Peer)
             core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
         auto tier = std::make_unique<core::ExpertTier>(std::move(s));
-        const uint64_t card_need = split() ? ((size_t) c < need.size() ? need[(size_t) c]
-                                                                       : (need.empty() ? 0 : need.front()))
-                                           : sizing.need;
+        const uint64_t card_need =
+            !reserved.empty()
+                ? reserved[(size_t) c]
+                : (split() ? ((size_t) c < need.size() ? need[(size_t) c] : (need.empty() ? 0 : need.front()))
+                           : sizing.need);
         Sizing szc = sizing;
         szc.need = card_need;
         const core::ExpertTier::Reserve res = tier_reserve(g, szc, ctx_, slot);
