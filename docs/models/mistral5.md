@@ -25,6 +25,16 @@ python3 tools/convert/convert.py \
 
 `--no-vision` leaves the image encoder out. The pack is 55.15 GiB with vision.
 
+A quantized GGUF release (main quantized file, `mmproj-*.gguf` and the `mtp-*.gguf` beside it) converts with `--gguf`:
+
+```sh
+python3 tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.gguf \
+  --mmproj mmproj-BF16.gguf --compat-bf16 --out NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.basalt
+```
+
+Routed experts keep their ggml type (for example IQ2_XXS / IQ2_XS / IQ1_S), each layer its own; decode and prompt run
+non-MXFP4 experts on the native grouped kernels.
+
 - Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
   one blob of its up rows and its down rows (no gate).
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
