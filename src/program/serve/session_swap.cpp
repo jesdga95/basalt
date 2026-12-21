@@ -63,7 +63,26 @@ bool SessionRuntime::swap_in(int b) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
-    if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
+    if (const basalt::model::Result backed = pool_back(b, want, true, /*force_yield=*/true); backed.status == basalt::model::Status::Refused) {
+        // the pool could not back it: say why (once a second a slot) so a stall can be told from a spin
+        const double now = busy_now();
+        double& said = bs[(size_t) b].resume_said;
+        if (now - said >= 1.0) {
+            said = now;
+            // who holds the pool at this moment: every active slot's state and backing
+            std::string owners;
+            for (int i = 0; i < (int) bs.size(); ++i) {
+                const BSlot& o2 = bs[(size_t) i];
+                const std::string line = sessions_[(size_t) i]->kv_pool_line();
+                if (!o2.active && line.find("backs 0 MiB") != std::string::npos) continue;
+                owners += " | slot " + std::to_string(i) + (o2.active ? "" : " idle") + (o2.swapped ? " swapped" : "") +
+                          (o2.cached ? " cached" : "") + " p=" + std::to_string(o2.p) + " " + line;
+            }
+            basalt::log::warn("basalt serve", "KV pool: slot %d cannot resume at %lld positions (%s)%s", b, (long long) sl.p,
+                              backed.message.c_str(), owners.c_str());
+        }
+        return false;
+    }
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
     if (r.ok()) r = s.running_state(sl.p, false, rs);
@@ -129,7 +148,7 @@ bool SessionRuntime::next_batch_window() {
             end_slot(b, "cancel");
             continue;
         }
-        if (!swap_in(b)) break;
+        if (!swap_in(b)) continue;   // a younger (smaller) one may still fit: do not wait behind it
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);

@@ -505,6 +505,7 @@ public:
     // ---- the slots: the slots of the batch windows
     struct BSlot {
         bool active = false, stop = false;
+        double resume_said = -1;       ///< the busy clock when a failed resume was last logged (once a second)
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;

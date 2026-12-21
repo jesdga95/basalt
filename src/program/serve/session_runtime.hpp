@@ -162,8 +162,8 @@ public:
         return b >= 0 ? bs[(size_t) b].park_noted == bs[(size_t) b].idle_busy : solo_park_noted == solo_idle_busy;
     }
     bool pool_park(int b, bool yield, bool* failed = nullptr);
-    basalt::model::Result pool_back(int b, int64_t positions, bool solo);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
+    basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
+    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, bool force_yield = false);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
