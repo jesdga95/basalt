@@ -368,7 +368,10 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
                            const float* __restrict__ ssm_a, float* __restrict__ gate, float* __restrict__ beta, int64_t T,
                            int64_t K) {
     namespace cg = cooperative_groups;
-    constexpr int GP_LD = 2 * GP_HV + 8, GP_NF = 2 * GP_HV / 8;
+    constexpr int GP_LD = 2 * GP_HV, GP_NF = 2 * GP_HV / 8;
+    // Four adjacent token rows rotate their eight-float groups within a 32-float stripe.
+    // This keeps the warp stores on separate banks without padding each row.
+    static_assert(GP_LD % 32 == 0);
     __shared__ __align__(16) float part[GP_TT * GP_LD];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int rank = blockIdx.z;
@@ -448,8 +451,8 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
     }
 #pragma unroll
     for (int j = 0; j < GP_NF; ++j) {
-        *reinterpret_cast<float2*>(part + (warp * 16 + g) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][0], acc[j][1]);
-        *reinterpret_cast<float2*>(part + (warp * 16 + g + 8) * GP_LD + 8 * j + 2 * c) = make_float2(acc[j][2], acc[j][3]);
+        *reinterpret_cast<float2*>(part + (warp * 16 + g) * GP_LD + ((8 * j) ^ ((g & 3) * 8)) + 2 * c) = make_float2(acc[j][0], acc[j][1]);
+        *reinterpret_cast<float2*>(part + (warp * 16 + g + 8) * GP_LD + ((8 * j) ^ ((g & 3) * 8)) + 2 * c) = make_float2(acc[j][2], acc[j][3]);
     }
     cg::cluster_group cluster = cg::this_cluster();
     cluster.sync();
@@ -460,7 +463,10 @@ __global__ void __cluster_dims__(1, 1, GP_S) __launch_bounds__(128)
         const int tl = rank * (GP_TT / GP_S) + idx / GP_HV, h = idx % GP_HV;
         float a = 0.f, b = 0.f;
 #pragma unroll
-        for (int q = 0; q < GP_S; ++q) { a += remote[q][tl * GP_LD + h]; b += remote[q][tl * GP_LD + GP_HV + h]; }
+        for (int q = 0; q < GP_S; ++q) {
+            a += remote[q][tl * GP_LD + (h ^ ((tl & 3) * 8))];
+            b += remote[q][tl * GP_LD + ((GP_HV + h) ^ ((tl & 3) * 8))];
+        }
         const int64_t t = tile0 + tl;
         if (t >= T) continue;
         const float v = a + dt[h];

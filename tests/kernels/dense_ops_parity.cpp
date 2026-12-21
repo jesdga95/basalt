@@ -179,8 +179,8 @@ int main() {
             }
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
     }
-    {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
-        const int HV = 48, N = 2 * HV;
+    for (int HV : {32, 48}) {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
+        const int N = 2 * HV;
         std::vector<uint16_t> w((size_t) N * H);
         for (auto& v : w) v = bf(0.02f * nd(rng));
         auto dt = randn(HV, 0.5f), sa = randn(HV, 0.3f);
@@ -198,7 +198,7 @@ int main() {
             cudaMalloc(&dab, (size_t) Tc * N * 4);
             basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
             basalt::kernels::bf16_rows_dot(dx, dw, dab, Tc, N, H, S);
-            basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S);
+            basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S, HV);
             auto g = down(dg, (size_t) Tc * HV), b = down(db, (size_t) Tc * HV), g0 = down(dg0, (size_t) Tc * HV),
                  b0 = down(db0, (size_t) Tc * HV);
             std::vector<float> gg, bb, gg0, bb0;
@@ -231,7 +231,7 @@ int main() {
                     for (int r = 0; r < R; ++r) {
                         if (pass == 0) {
                             basalt::kernels::bf16_rows_dot(dx, dw, dab, Tc, N, H, S);
-                            basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S);
+                            basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S, HV);
                         } else basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
                     }
                     cudaEventRecord(e1, S);
