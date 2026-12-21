@@ -264,6 +264,7 @@ def page_routes(router, shared):
                 if path == "/api/manage/catalog":
                     return self._json(200, m.catalog.rows())
                 if path == "/api/manage/pull/status":
+                    m.puller.resume_interrupted()              # a download a restart cut in half picks up here
                     return self._json(200, {"job": m.puller.snapshot()})
                 if path == "/api/manage/config":
                     return self._json(200, {**manage_config.view(m.config_path),

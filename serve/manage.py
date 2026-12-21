@@ -256,9 +256,10 @@ class Pull:
     """One download job: a pack's files, in part order, over one worker thread. Each file lands as a hidden .part
     beside its final name and moves into place once its sha256 matches; a successful job leaves the pack complete."""
 
-    def __init__(self, files: list[dict], dest: Path):
+    def __init__(self, files: list[dict], dest: Path, sidecar: Path | None = None):
         self.files = files                                 # [{repo, name, size, sha256}], the pack's part order
         self.dest = dest
+        self.sidecar = sidecar
         self.started = time.time()
         self.state = "downloading"                         # downloading, success, error, cancelled
         self.error = None
@@ -268,7 +269,22 @@ class Pull:
         self._cancel = threading.Event()
         self._lock = threading.Lock()
         self._beat = [time.monotonic(), 0]                 # when the speed window opened, bytes done then
+        self._write_sidecar()
         threading.Thread(target=self._run, daemon=True, name="manage-pull").start()
+
+    def _write_sidecar(self) -> None:
+        """The job on one line beside the parts: a restart rebuilds the same download from it instead of waiting
+        for the page to ask again. Removed when the job settles."""
+        if not self.sidecar:
+            return
+        try:
+            self.sidecar.write_text(json.dumps({"files": self.files}), encoding="utf-8")
+        except OSError:
+            self.sidecar = None
+
+    def _drop_sidecar(self) -> None:
+        if self.sidecar and self.sidecar.exists():
+            self.sidecar.unlink(missing_ok=True)
 
     def _run(self) -> None:
         total = sum(f["size"] for f in self.files)
@@ -285,16 +301,22 @@ class Pull:
             except Cancelled:
                 with self._lock:
                     self.state = "cancelled"
+                self._drop_sidecar()                        # a cancel stays cancelled, across restarts too
                 return
             except Exception as e:  # noqa: BLE001 - the job stops; the parts stay for the next try
                 self._fail(str(e) or e.__class__.__name__)
+                self._drop_sidecar()                        # sha mismatch removed the part: nothing to resume
                 return
         with self._lock:
             self.state = "success"
+        self._drop_sidecar()
 
     def _file(self, i: int, f: dict) -> None:
         name, final = f["name"], self.dest / f["name"]
         temp = self.dest / f".{name}.part"
+        if final.is_file() and final.stat().st_size == f["size"]:
+            self.progress[i].update(done=f["size"], state="done")   # finished in an earlier life of this job
+            return
         url = f.get("url") or f"{HF}/{f['repo']}/resolve/main/{urllib.parse.quote(name)}"
         done = temp.stat().st_size if temp.is_file() else 0
         if done > f["size"]:
@@ -387,6 +409,7 @@ class Puller:
         self.catalog = catalog
         self.models_dir = Path(models_dir)
         self.current: Pull | None = None
+        self.resumed = False
         self._lock = threading.Lock()
 
     def start(self, repo: str, names) -> dict:
@@ -425,7 +448,32 @@ class Puller:
             return True
         return False
 
-
+    def resume_interrupted(self) -> dict | None:
+        """Rebuild a download that a restart cut in half, from the sidecar the job left beside its parts. Called
+        once, on the hub's first use: the .part files and the sidecar are the whole record, so what resumes is
+        exactly what was running. A sidecar whose parts are already complete is cleaned up instead."""
+        if self.resumed:
+            return None
+        self.resumed = True
+        sidecars = sorted(self.models_dir.glob(".*.basalt.part.meta"))
+        if not sidecars:
+            return None
+        newest = max(sidecars, key=lambda s: s.stat().st_mtime)
+        for stale in sidecars:
+            if stale is not newest:
+                stale.unlink(missing_ok=True)
+        try:
+            job = json.loads(newest.read_text(encoding="utf-8"))
+            files = [f for f in job.get("files", []) if manage_config.FILE_RE.match(f.get("name", ""))]
+        except (OSError, ValueError):
+            newest.unlink(missing_ok=True)
+            return None
+        if not files:
+            newest.unlink(missing_ok=True)
+            return None
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        self.current = Pull(files, self.models_dir, sidecar=newest)
+        return self.current.snapshot()
 class Manage:
     """The Manage page's hub over one start: the catalog, the one download slot and the config writes, each reading
     this server's models folder, config file and engine binary. The handler reaches it through `shared.manage`.
@@ -438,7 +486,7 @@ class Manage:
         self.engine_bin = engine_bin
         self.restart_argv: list[str] | None = None
         self._options: dict | None = None
-        self._capabilities: dict = {}                  # the flag table's catalog, once the engine's list is read
+        self._capabilities: dict = {}                  # probed once per file: the engine's word on a pack
         self.catalog = Catalog(lambda: manage_config.configured_paths(config_path), models_dir)
         self.puller = Puller(self.catalog, models_dir)
 

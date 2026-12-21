@@ -77,6 +77,7 @@ class Range_server(ThreadingHTTPServer):
 
     def __init__(self, blobs):
         self.blobs = blobs                                 # {path: bytes}
+        self.ranges_seen = []                              # the resume offsets the stub has served
         super().__init__(("127.0.0.1", 0), Range_handler)
 
 
@@ -92,6 +93,8 @@ class Range_handler(BaseHTTPRequestHandler):
         rng = self.headers.get("Range")
         if rng and rng.startswith("bytes="):
             start = int(rng[6:].split("-")[0])
+        if start:
+            self.server.ranges_seen.append(start)
         part = blob[start:]
         self.send_response(206 if start else 200)
         self.send_header("Content-Length", str(len(part)))
@@ -163,6 +166,31 @@ class Pull_test(unittest.TestCase):
             self.assertEqual(job.state, "success", job.error)
             self.assertTrue((Path(d) / "big-01.basalt").read_bytes() == self.blob)
             self.assertTrue((Path(d) / "big-02.basalt").read_bytes() == other)
+
+    def test_an_interrupted_download_resumes_after_a_restart(self):
+        from serve.manage import Puller, Pull
+        import time as _t
+        with tempfile.TemporaryDirectory() as d:
+            part = Path(d) / ".pack.basalt.part"
+            part.write_bytes(self.blob[:1000])
+            sidecar = Path(d) / ".pack.basalt.part.meta"
+            sidecar.write_text(json.dumps({"files": [
+                {"repo": "o/r", "name": "pack.basalt",
+                 "size": len(self.blob), "sha256": hashlib.sha256(self.blob).hexdigest(),
+                 "url": f"{self.base}/pack.basalt"}]}))
+            c = manage.Catalog(lambda: {}, Path(d))
+            puller = manage.Puller(c, Path(d))
+            puller.resume_interrupted()
+            job = puller.current
+            assert job is not None
+            for _ in range(400):
+                if job.state in ("success", "error", "cancelled"):
+                    break
+                _t.sleep(0.02)
+            self.assertEqual(job.state, "success", job.error)
+            self.assertTrue((Path(d) / "pack.basalt").read_bytes() == self.blob)
+            self.assertTrue(self.httpd.ranges_seen, "the resume continued from the part through a Range request")
+            self.assertFalse(sidecar.exists())
 
     def test_no_space_starts_nowhere(self):
         with tempfile.TemporaryDirectory() as d:
