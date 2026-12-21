@@ -4,6 +4,7 @@
 #include "basalt/models/mistral5/kernels.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
 #include "q8_1_put.cuh"
 
@@ -620,7 +621,11 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
     const int h = blockIdx.x / (kGdpV / kScanBlkRows), v0 = blockIdx.x % (kGdpV / kScanBlkRows) * kScanBlkRows;
     const int qc = heads * kGdpK, kc = heads * N * kGdpK;
     if (threadIdx.x == 0) {
-        for (int i = 0; i < kScanStages; ++i) mbar_init(full + i, 1), mbar_init(empty + i, kScanBlkWarps);
+        // Each producer announces its own copy. Every consumer lane releases the slot after its last read.
+        for (int i = 0; i < kScanStages; ++i) {
+            mbar_init(full + i, N + 3);
+            mbar_init(empty + i, kScanBlkWarps * 32);
+        }
         asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
     __syncthreads();
@@ -641,12 +646,8 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
         const int64_t stride = lane == 2 ? ld_ab : ld;
         for (int r = 0; r < rows; ++r) {
             const int sl = r % kScanStages;
-            if (lane == 0) {
-                if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
-                mbar_expect(full + sl, RS * 4);
-            }
-            // All copies follow the wait for an empty slot and the announcement of its byte count.
-            __syncwarp((1u << (N + 3)) - 1);
+            if (r >= kScanStages) mbar_wait(empty + sl, ((r / kScanStages) - 1) & 1);
+            mbar_expect(full + sl, n * 4);
             bulk_copy(stage + (size_t) sl * RS + to, src + (size_t) r * stride, n * 4, full + sl);
         }
         return;
@@ -713,8 +714,7 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
             }
             s[4 * c] = a[0], s[4 * c + 1] = a[1], s[4 * c + 2] = a[2], s[4 * c + 3] = a[3];
         }
-        __syncwarp();
-        if (lane == 0) mbar_arrive(empty + sl);
+        mbar_arrive(empty + sl);
     }
 #pragma unroll
     for (int c = 0; c < 4; ++c)
@@ -722,9 +722,10 @@ __global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kern
 }
 
 // A warp per (row, head): kGdpV values, 2 a lane.
+template <bool MX>
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
-                                     Q81* __restrict__ yq) {
+                                     void* __restrict__ codes) {
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     float wn[2] = {0.f, 0.f};   // the norm's weights, read before the wait
@@ -743,12 +744,13 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
         ss += t[i] * t[i];
     }
     const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
-    float* yr = y + ((size_t) r * heads + h) * kGdpV;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const float v = t[i] * inv * wn[i];
-        yr[lane + 32 * i] = v;
-        if (yq) q8_1_put(v, yq, ((int64_t) r * heads + h) * kGdpV + lane + 32 * i);
+        const size_t col = ((size_t) r * heads + h) * kGdpV + lane + 32 * i;
+        if (y) y[col] = v;
+        if constexpr (MX) prefill::mxfp8::put_block(v, codes, col, gridDim.y, heads * kGdpV);
+        else q8_1_put(v, static_cast<Q81*>(codes), col);
     }
 }
 
@@ -970,10 +972,11 @@ void gdp_scan_prompt(const float* conv, int64_t ld, const float* ab, int64_t ld_
 }
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* yq, void* stream) {
+                   float* y, void* codes, GdpCodes format, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
-        (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
+    const auto kernel = format == GdpCodes::MXFP8 ? gdp_gate_norm_kernel<true> : gdp_gate_norm_kernel<false>;
+    bk::launch_pdl(kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
+                   (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, codes);
     check("gdp_gate_norm");
 }
 
