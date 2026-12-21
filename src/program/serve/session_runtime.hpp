@@ -149,7 +149,7 @@ public:
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
-    size_t running_bytes_at(int64_t pos);
+    bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
