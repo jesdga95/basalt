@@ -407,7 +407,10 @@ void pack(const float* x, int64_t ld_x, int64_t K, int T, void* act, void* strea
     const int64_t n = (int64_t) T * K;
     if (ld_x == K && (K & 3) == 0 && (((uintptr_t) x | (uintptr_t) act) & 15) == 0) {
         const int64_t n4 = n >> 2;
-        launch_pdl(pack_vec4_kernel, dim3((unsigned) ((n4 + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
+        // Spread small windows across more blocks. Long rows still use
+        // eight warps to keep the number of blocks down.
+        const unsigned threads = n4 <= 65536 ? 128 : 256;
+        launch_pdl(pack_vec4_kernel, dim3((unsigned) ((n4 + threads - 1) / threads)), dim3(threads), 0, (cudaStream_t) stream,
                    reinterpret_cast<const float4*>(x), n4, reinterpret_cast<uint2*>(act));
     } else {
         launch_pdl(pack_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, ld_x, K, n,

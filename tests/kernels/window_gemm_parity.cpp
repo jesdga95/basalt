@@ -258,6 +258,28 @@ void parity_multi() {
     cudaFree(d_x); cudaFree(act);
 }
 
+void parity_vector_pack() {
+    for (int K : {5120, 6656, 16384, 16388}) {
+        const auto x = make_x(K);
+        auto* dx = up(x);
+        uint16_t* act = nullptr;
+        cudaMalloc(&act, wg::act_bytes(K));
+        for (int t : {1, 8, 16}) {
+            wg::pack(dx, K, K, t, act, nullptr);
+            const auto got = down(act, (size_t) t * K);
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (got[i] != bf16_of(x[i])) {
+                    std::printf("pack width %d rows %d: mismatch at %zu\n", K, t, i);
+                    ++fails;
+                    break;
+                }
+            }
+        }
+        cudaFree(act);
+        cudaFree(dx);
+    }
+}
+
 // norm_pack against rms_norm_rows followed by pack, bit for bit
 void parity_packs() {
     const int64_t K = 5120;
@@ -868,6 +890,7 @@ int main(int argc, char** argv) {
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);
+    parity_vector_pack();
     parity_packs();
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
