@@ -297,7 +297,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
     const PipeBatchStart pipe_start{o.serve, multi_gpu, o.gpus.cards.size(), o.batch, !o.mtp.empty() || !o.dflash2.empty(), !o.dmtp.empty(),
-                                    o.reproducible, o.vision, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident)};
+                                    o.reproducible, o.vision_in_engine, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident)};
     bool pipe_batch_want = pipe_batch_wanted(pipe_start);
     if (const char* why = pipe_batch_off_reason(pipe_start)) basalt::log::info("basalt generate", "pipe batch: off: %s", why);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;

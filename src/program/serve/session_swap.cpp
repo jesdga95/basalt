@@ -1,5 +1,6 @@
 // src/program/serve/session_swap.cpp - the session server's batch rounds: a slot swapped out and in, preemption, the next
 // batch window, and the image encoder's commands.
+#include "preempt_policy.hpp"
 #include "session_runtime.hpp"
 
 #include <cctype>
@@ -33,21 +34,21 @@ bool SessionRuntime::swap_out(int b) {
     return true;
 }
 
-// A request longer than every running slot's conversation that the pool cannot back takes its room from the newest running
-// slots (preempted: they resume, oldest first, once the pool backs them); a shorter one waits for a slot's end.
-// `refused` is the pool's refusal of the request: returned as it is when no slot is preempted, so the request ends
-// with the pool's own reason.
+// A request that no single running slot's end can make room for (its pool's free room plus that slot's backing) takes
+// its room from the newest running slots (preempted: they resume, oldest first, once the pool backs them); a request
+// whose room a running slot's end will cover waits for that end. Models without a pool-fit check fall back to comparing
+// against the longest running conversation. `refused` is the pool's refusal of the request: returned as it is when no
+// slot is preempted, so the request ends with the pool's own reason.
 basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, basalt::model::Result refused) {
-    std::vector<int> order;
-    int64_t longest = 0;
+    std::vector<RunningSlotCandidate> running;
     for (int i = 0; i < (int) bs.size(); ++i)
         if (i != b && bs[(size_t) i].active && !bs[(size_t) i].swapped) {
-            order.push_back(i);
-            longest = std::max(longest, bs[(size_t) i].p);
+            running.push_back({i, bs[(size_t) i].p, (int64_t) bs[(size_t) i].t0.time_since_epoch().count(),
+                               sessions_[(size_t) b]->kv_fits_after(positions, *sessions_[(size_t) i])});
         }
     basalt::model::Result r = std::move(refused);
-    if (order.empty() || positions <= longest) return r;
-    std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return bs[(size_t) x].t0 > bs[(size_t) y].t0; });
+    const std::vector<int> order = preempt_order(positions, running);
+    if (order.empty()) return r;
     for (const int y : order) {
         if (!swap_out(y)) continue;
         r = pool_back(b, positions, b != 0);

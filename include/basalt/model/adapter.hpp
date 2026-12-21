@@ -318,8 +318,15 @@ public:
     /// (`(n_vocab + 31) / 32` words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the
     /// session's active logit bias for this draw; pass `nullptr` to keep it).
     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
-    /// The rows a decode window may hold; 1 when the session drafts nothing.
+    /// The rows of a neural draft window, including the anchor. One when drafting is off.
     virtual int max_window() const { return 1; }
+    /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
+    virtual int max_lookup_window() const { return max_window(); }
+    /// A solo slot may take drafts from the request that drew its first token in this session.
+    virtual bool draft_on_admission() const { return false; }
+    /// Whether a fully verified greedy series of this width can save the next neural draft pass.
+    /// The caller also checks that the next proposal fills another window within the session's limits.
+    virtual bool skip_draft_for_series(int rows) const { (void) rows; return false; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
@@ -485,6 +492,14 @@ public:
     virtual void kv_trim(int64_t positions) { (void) positions; }
     /// The pool's figures for the log, empty without a pool: its bytes, what is free and what this session backs.
     virtual std::string kv_pool_line() const { return {}; }
+    /// Whether this session could back `positions` positions from its shared KV pool once `freed` (another session of the
+    /// same model) gave its backing back via kv_trim(0). 1: yes (a pool-budget shortage that freeing `freed` resolves);
+    /// 0: no (still short even after freeing `freed`); -1: unknown or not pool-budget-limited.
+    virtual int kv_fits_after(int64_t positions, const ModelSession& freed) {
+        (void) positions;
+        (void) freed;
+        return -1;
+    }
     /// The device bytes the model's experts want beyond what the cards have free once this session's cells back
     /// `positions` positions: experts (an expert tier's slots, expert copies) that gave their room to caches, or that the
     /// grow would send back; 0 when none. While it is above 0, idle conversations leave VRAM before the session backs

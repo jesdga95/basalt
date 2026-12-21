@@ -50,10 +50,27 @@ int main(int argc, char** argv) {
         g.n_head = 32, g.n_kv = 2, g.hd = 256, g.window = 2048;
         g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
         g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
+        model::LoadRequest one;
+        one.sessions = 1, one.spec = mg::kRows, one.draft = true;
+        const int wide = mg::verify_rows(synthetic, one, false);
+        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "only a single card expands lookup");
+        check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
+                  (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
+        one.sessions = 2;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "batch slots keep the block width");
+        one.sessions = 1, one.spec = 8;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
+        one.spec = mg::kRows, synthetic.has_stq = true;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ keeps the block width");
+        synthetic.has_stq = false;
         const uint64_t pp_off = mg::PromptPath::bytes(g, false);
         const uint64_t pp_on = mg::PromptPath::bytes(g, true);
         const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
-        const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
+        const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true, wide);
+        const uint64_t att_short = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
+        std::printf("attach MiB, plain %.2f, short %.2f, full %.2f\n", att_off / 1048576., att_short / 1048576., att_on / 1048576.);
+        check(att_on > att_short && att_short - att_off > pp_on - pp_off && att_short > att_off,
+              "the drafter has scratch beyond its prompt buffers and wide lookup reserves more rows");
         const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
         check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
