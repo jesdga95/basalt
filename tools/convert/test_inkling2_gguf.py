@@ -62,11 +62,18 @@ def _random_blocks(rng: np.random.RandomState, type_name: str, n_values: int) ->
     for off in _FP16_FIELDS.get(type_name, ()):
         d = (rng.rand(b.shape[0]) * 2e-3 + 1e-4).astype(np.float16)
         b[:, off:off + 2] = d.view(np.uint8).reshape(-1, 2)
+    if type_name == "IQ1_M":      # d is the high nibbles of the four sub-scale words at bytes 48..55, low bits first
+        bits = (rng.rand(b.shape[0]) * 2e-3 + 1e-4).astype("<f2").view("<u2")
+        w = b[:, 48:56].copy().view("<u2")
+        for k in range(4):
+            w[:, k] = (w[:, k] & 0x0FFF) | (((bits >> (4 * k)) & 0xF) << 12)
+        b[:, 48:56] = w.view(np.uint8).reshape(-1, 8)
     return b.tobytes()
 
 
 def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head: str = "BF16",
-                                   exp_modes: list[str] | None = None, pre: str | None = None) -> None:
+                                   exp_modes: list[str] | None = None, pre: str | None = None,
+                                   ud_gate_up: str = "IQ2_XXS") -> None:
     """Create a tiny valid inkling2_loop GGUF (2 layers, 2 experts, hidden=64 (MIXED: 256), inter=64).
 
     `head` sets the embedding/head type (unsloth's UD GGUFs ship Q8_0), `exp_modes` gives a type per expert layer
@@ -184,7 +191,7 @@ def _write_synthetic_inkling2_gguf(path: pathlib.Path, mode: str = "BF16", head:
         add_mat(f"blk.{l}.exp_probs_b.bias", [n_expert], "F32")
         gu_fmt, dn_fmt = MIXED_EXPERTS[l] if mixed else (exp_fmt, exp_fmt)
         if mode == "UD":
-            gu_fmt, dn_fmt = "IQ2_XXS", "UD_NVFP4"
+            gu_fmt, dn_fmt = ud_gate_up, "UD_NVFP4"
         add_mat(f"blk.{l}.ffn_gate_up_exps.weight", [hidden, 2 * inter, n_expert], gu_fmt)
         add_mat(f"blk.{l}.ffn_down_exps.weight", [inter, hidden, n_expert], dn_fmt)
         if mode == "UD":
@@ -339,13 +346,29 @@ class Inkling2GgufTest(unittest.TestCase):
     def test_ud_scaled_experts(self):
         """Unsloth UD layer: the per-expert `.scale` is folded into each IQ2_XXS block's fp16 d (the codes are the
         GGUF's bytes), and the NVFP4 down, decoded times its scale, is rounded once to IQ4_NL."""
+        self._check_ud_scaled("IQ2_XXS")
+
+    def test_ud_scaled_experts_iq1_m(self):
+        """The same for IQ1_M gate/up, whose fp16 d is not at the block's start: it is the high nibbles of the four
+        sub-scale words at bytes 48..55. Only those 16 bits change; the dequantized weights are the GGUF's times
+        the scale (checked against tools/ggufq.py, the gguf-py dequantizer)."""
+        self._check_ud_scaled("IQ1_M")
+
+    def _check_ud_scaled(self, gt: str):
+        bb = IG.BLOCK_GEOMETRY[gt][1]
+        # bits of each block the fold may change: d's 2 bytes, or IQ1_M's 4 high nibbles
+        d_mask = np.zeros(bb, np.uint8)
+        if gt == "IQ1_M":
+            d_mask[49:56:2] = 0xF0
+        else:
+            d_mask[:2] = 0xFF
         with tempfile.TemporaryDirectory() as d:
             td = pathlib.Path(d)
             src, out = td / "tiny-ud.gguf", td / "tiny-ud.basalt"
-            _write_synthetic_inkling2_gguf(src, "UD")
+            _write_synthetic_inkling2_gguf(src, "UD", ud_gate_up=gt)
             r = self._run_convert(src, out)
             self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
-            self.assertIn("layer 0: scale folded (IQ2_XXS / NVFP4 -> IQ4_NL)", r.stdout)
+            self.assertIn(f"layer 0: scale folded ({gt} / NVFP4 -> IQ4_NL)", r.stdout)
 
             g = GGUFFile(src)
             by_name = {t.name: t for t in g.tensors}
@@ -363,9 +386,10 @@ class Inkling2GgufTest(unittest.TestCase):
             m = ModelFile(str(out))
             self.assertTrue(m.verify("experts"))
             hidden, inter, n_expert = 256, 64, 2
-            gu_eb = 2 * inter * IG._row_bytes("IQ2_XXS", hidden)
+            gu_eb = 2 * inter * IG._row_bytes(gt, hidden)
             dn_eb = hidden * IG._row_bytes("IQ4_NL", inter)
-            lines = [f"{l} 16 20 {l * n_expert * (gu_eb + dn_eb)} {gu_eb + dn_eb}" for l in range(2)]
+            gid = int(IG.ggufq.GGMLQuantizationType[gt])
+            lines = [f"{l} {gid} 20 {l * n_expert * (gu_eb + dn_eb)} {gu_eb + dn_eb}" for l in range(2)]
             self.assertEqual(m.read("experts.layout").decode().splitlines()[1:], lines)
 
             blob = m.read("experts")
@@ -378,13 +402,13 @@ class Inkling2GgufTest(unittest.TestCase):
                     got_gu, got_dn = blob[at:at + gu_eb], blob[at + gu_eb:at + gu_eb + dn_eb]
                     s_gu, s_dn = UD_SCALES["ffn_gate_up_exps"][e], UD_SCALES["ffn_down_exps"][e]
                     with self.subTest(layer=l, expert=e):
-                        # gate/up: the GGUF's codes bit for bit, each block's d times the scale rounded once to fp16
-                        want = np.frombuffer(gu[e * gu_eb:(e + 1) * gu_eb], np.uint8).reshape(-1, 66).copy()
-                        d = want[:, :2].copy().view("<f2").astype(np.float32).reshape(-1) * np.float32(s_gu)
-                        want[:, :2] = d.astype("<f2").view(np.uint8).reshape(-1, 2)
-                        self.assertEqual(got_gu, want.tobytes())
-                        ref = deq(gu[e * gu_eb:(e + 1) * gu_eb], "IQ2_XXS") * s_gu
-                        got = deq(got_gu, "IQ2_XXS")
+                        # gate/up: the GGUF's codes bit for bit outside d
+                        src_b = np.frombuffer(gu[e * gu_eb:(e + 1) * gu_eb], np.uint8).reshape(-1, bb)
+                        got_b = np.frombuffer(got_gu, np.uint8).reshape(-1, bb)
+                        self.assertTrue(np.array_equal(src_b & ~d_mask, got_b & ~d_mask))
+                        # and the weights are the GGUF's times the scale, d rounded once to fp16
+                        ref = deq(gu[e * gu_eb:(e + 1) * gu_eb], gt) * s_gu
+                        got = deq(got_gu, gt)
                         self.assertLessEqual(np.abs(got - ref).max(), np.abs(ref).max() * 2.0 ** -11)
                         # down: ggml's NVFP4 values times the scale, rounded once to IQ4_NL by the shared quantizer
                         ref = _nvfp4_reference(dn[e * src_dn_eb:(e + 1) * src_dn_eb], hidden, inter, s_dn)
