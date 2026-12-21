@@ -57,6 +57,13 @@ class ParseToolCall(unittest.TestCase):
                 "<parameter=one>\n42\n</parameter>\n</function>")
         self.assertEqual(parse_tool_call(body, TOOL).arguments, {"path": "notes/x.txt", "one": "42"})
 
+    def test_non_dict_properties_does_not_crash(self):
+        from serve.tool_calls import _tool_properties
+        for bad in (["a"], "foo", 1, True):
+            with self.subTest(properties=bad):
+                self.assertEqual(_tool_properties({"name": "f", "parameters": {"type": "object", "properties": bad}}),
+                                 {})
+
 
 class StreamedCall(unittest.TestCase):
     def run_parser(self, text, step):
@@ -87,6 +94,70 @@ class StreamedCall(unittest.TestCase):
         self.check("plain", "123", "123")
         self.check("n", "5", 5)
         self.check("count", "null", None)
+
+
+class LiteralParameterClosers(unittest.TestCase):
+    def test_grammar_accepted_parameter_values(self):
+        # The same value shapes as test_tools in grammar_schema_test.cpp, before or after the other required argument.
+        schema = {"name": "get_weather", "parameters": {"type": "object", "properties": {
+            "city": {"type": "string"}, "metric": {"type": "boolean"}}, "required": ["city", "metric"]}}
+        metric = "<parameter=metric>\ntrue\n</parameter>\n"
+        expected = {"metric": True}
+        for value, last in (("ab</parameter> x", False), ("a\n</parameter>\nb", False), ("a</parameter> \t\nb", False),
+                            ("ends with the tag\n</parameter>", True), ("<parameter=x>\n</parameter>\n</pre>", True),
+                            ("x\n</parameter>\nmore", True), ("x</parameter>\u00a0</function>y", True),
+                            ("x</parameter>\u3000<parameter=bogus>y", False),
+                            ("x</parameter> \u2028</function>y", True), ("x</parameter>\x1c<parameter=z>y", False)):
+            city = f"<parameter=city>\n{value}\n</parameter>\n"
+            body = "<function=get_weather>\n" + (metric + city if last else city + metric) + "</function>"
+            wanted = {**expected, "city": value}
+            self.assertEqual(parse_tool_call(body, schema).arguments, wanted)
+            text = "<tool_call>\n" + body + "\n</tool_call>"
+            for step in (1, 7, len(text)):
+                with self.subTest(value=value, step=step):
+                    p = OutputParser(thinking=False, tools=[schema], stream_tools=True)
+                    events = []
+                    for i in range(0, len(text), step):
+                        events += p.feed(text[i:i + step])
+                    events += p.finish()
+                    self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), wanted)
+                    self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [wanted])
+                    self.assertFalse([e for e in events if e.kind == "content" and e.text.strip()])
+
+
+BARE = {"name": "log_visit", "parameters": {"type": "object", "properties": {
+    "day": {"anyOf": [{"type": "number"}, {"type": "string"}]},
+    "listed": {"type": ["number", "string"]},
+    "nullable": {"anyOf": [{"type": "number"}, {"type": ["string", "null"]}]},
+    "constrained": {"anyOf": [{"type": "number"}, {"type": "string", "maxLength": 4}]},
+}}}
+
+
+class BareTypeUnion(unittest.TestCase):
+    """A union of bare types decodes identically to the type list it spells: text stays text where string is allowed."""
+    def check(self, name, value, want):
+        body = f"<function=log_visit>\n<parameter={name}>\n{value}\n</parameter>\n</function>"
+        self.assertEqual(parse_tool_call(body, BARE).arguments, {name: want}, (name, value))
+        text = "<tool_call>\n" + body + "\n</tool_call>"
+        for step in (1, 7, len(text)):
+            p = OutputParser(thinking=False, tools=[BARE], stream_tools=True)
+            events = []
+            for i in range(0, len(text), step):
+                events += p.feed(text[i:i + step])
+            events += p.finish()
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), {name: want}, (name, value, step))
+
+    def test_bare_union_matches_type_list(self):
+        for v in ("2026-12-10", "2026", "1.5", "null"):
+            self.check("day", v, v)
+            self.check("listed", v, v)
+        self.check("nullable", "2026", "2026")
+        self.check("nullable", "null", None)
+
+    def test_constrained_branch_stays_json(self):
+        self.check("constrained", "2026", 2026)
+        self.check("constrained", '"2026-12-10"', "2026-12-10")
 
 
 UNION = {"name": "automation", "parameters": {"type": "object", "properties": {},
@@ -123,6 +194,56 @@ class UnionParameters(unittest.TestCase):
             events += p.finish()
             streamed = "".join(e.text for e in events if e.kind == "tool_args")
             self.assertEqual(json.loads(streamed), {"name": "123", "every": 8}, step)
+
+
+class StringOrObjectUnion(unittest.TestCase):
+    SCHEMA = {"name": "Send", "parameters": {"type": "object", "properties": {"message": {"anyOf": [
+        {"type": "string"}, {"oneOf": [
+            {"type": "object", "properties": {"type": {"const": "stop"}}},
+            {"$ref": "#/$defs/approve"}]}]}},
+        "$defs": {"approve": {"type": "object", "properties": {"type": {"const": "approve"}}}}}}
+
+    def check(self, values, expected, schema=SCHEMA):
+        params = "".join(f"<parameter=message>\n{v}\n</parameter>\n" for v in values)
+        body = f"<function=Send>\n{params}</function>"
+        wanted = {"message": expected}
+        self.assertEqual(parse_tool_call(body, schema).arguments, wanted)
+        wire = "<tool_call>\n" + body + "\n</tool_call>"
+        for step in (1, 7, len(wire)):
+            parser = OutputParser(thinking=False, tools=[schema], stream_tools=True)
+            events = []
+            for i in range(0, len(wire), step):
+                events += parser.feed(wire[i:i + step])
+            events += parser.finish()
+            streamed = "".join(e.text for e in events if e.kind == "tool_args")
+            self.assertEqual(json.loads(streamed), wanted, step)
+            self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [wanted], step)
+
+    def test_raw_text_keeps_type(self):
+        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}",
+                      "{", "{ and } are\nbraces", "{draft} the README is out of date", "{{name}}", ""):
+            self.check([value], value)
+        self.check(['"{text}"'], "{text}")
+
+    def test_brace_leading_raw_text_keeps_reopened_tag(self):
+        self.check(["{draft}", "second"], "{draft}\n</parameter>\n<parameter=message>\nsecond")
+
+    def test_object_keeps_type(self):
+        self.check(['{"type": "stop"}'], {"type": "stop"})
+        self.check(['{"type": "approve"}'], {"type": "approve"})
+        # Repeated objects close separately, preserving the final object's type.
+        self.check(['{"type": "stop"}', '{"type": "approve"}'], {"type": "approve"})
+        self.check(['{ "type": "stop" }', '{ "type": "approve" }'], {"type": "approve"})
+
+    def test_escaped_ref_resolves_to_decoded_key(self):
+        for ref, name in (("a~1b", "a/b"), ("a~0b", "a~b"), ("a~01b", "a~1b")):
+            schema = {"name": "Send", "parameters": {
+                "type": "object",
+                "$defs": {ref: {"type": "integer"},
+                          name: {"type": "object", "properties": {"ok": {"type": "integer"}}}},
+                "properties": {"message": {"anyOf": [{"type": "string"}, {"$ref": "#/$defs/" + ref}]}}}}
+            self.check(["42"], "42", schema)
+            self.check(['{"ok": 1}'], {"ok": 1}, schema)
 
 
 class RepeatedNonStringParameters(unittest.TestCase):

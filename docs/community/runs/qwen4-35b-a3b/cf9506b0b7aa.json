@@ -1,0 +1,36 @@
+{
+  "submitter": "scotty",
+  "date": "2026-12-14",
+  "commit": "d32cac97a3",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5070 Ti",
+      "vram_gib": 16,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.8
+    }
+  ],
+  "ram_gib": 30,
+  "cpu": "AMD Ryzen 5 9600X, 6 cores",
+  "ram_gbps": 62.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15988.5,
+  "prefill_64k_tps": 17831.1,
+  "decode_tps": 572.3,
+  "decode_conv_tps": 356.4,
+  "decode_struct_tps": 758.7,
+  "decode_prose_tps": 280.6,
+  "accept_conv_pct": 59.5,
+  "accept_struct_pct": 92.9,
+  "accept_prose_pct": 50.4,
+  "draft_len_conv": 3.0,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

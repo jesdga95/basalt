@@ -23,6 +23,11 @@ block-scaled MXFP8 tensor cores, at level quality ([precision](../precision/inkl
 Build it from the release directory: `tools/convert/convert.py --checkpoint DIR` reads both safetensors files, the quant config,
 the tokenizer and the template, and writes the MX8 form.
 
+The released pack supplies a sampling temperature of `1.0`. Without an override, `top_p=1.0` and `top_k=0` leave both tail
+filters off. If a sampled reply loses coherence after adding a repetition penalty, repeat the same request and seed with
+`repetition_penalty=1.0`. To keep the penalty, try either `top_p=0.95` or `top_k=40`.
+See [sampling defaults](../configuration/sampling.md#the-model-files-defaults).
+
 ## Architecture
 
 The `inkling2` architecture (code in `src/models/inkling2`): 24 physical layers, 2,304 wide, no rotary positions anywhere in
@@ -40,6 +45,12 @@ the text model.
 - **Vision:** a 23-layer ViT reads a picture at its own size, padded to multiples of 40 pixels; one token per 40 x 40 cell.
 
 ## Memory
+
+All experts spilled from the main card need page-locked physical RAM at load.
+There is no file-backed fallback for that allocation. The GPU plan checks the
+spill against available RAM when known. CUDA may still refuse a smaller allocation
+because the driver limits pinned pages. Increasing a page file adds commit capacity
+but does not increase physical RAM. Freeing VRAM can reduce the spill.
 
 - **One card.** The main card holds the weights: 1.10 GiB dense, 14.71 GiB experts, the drafter 0.48 GiB. The token
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).

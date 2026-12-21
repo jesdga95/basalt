@@ -1,0 +1,35 @@
+{
+  "submitter": "nik978",
+  "date": "2026-12-15",
+  "commit": "fc721dec25",
+  "engine_version": "0.7.3",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 2000 Blackwell",
+      "vram_gib": 16,
+      "power_w": 70,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 62,
+  "cpu": "AMD Ryzen 9 9950X, 16 cores",
+  "ram_gbps": 65,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5928.2,
+  "prefill_64k_tps": 6378.5,
+  "decode_tps": 235.1,
+  "decode_conv_tps": 142.4,
+  "decode_struct_tps": 310.7,
+  "decode_prose_tps": 110.8,
+  "accept_conv_pct": 66,
+  "accept_struct_pct": 95.3,
+  "accept_prose_pct": 59.9,
+  "draft_len_conv": 2.7,
+  "draft_len_struct": 6.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

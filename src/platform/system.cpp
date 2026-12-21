@@ -171,7 +171,52 @@ bool keep_full_speed() {
     return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s) != 0;
 }
 
+bool leave_background_priority() {
+    HANDLE self = GetCurrentProcess();
+    bool raised = false;
+    const DWORD cls = GetPriorityClass(self);
+    if (cls == IDLE_PRIORITY_CLASS) return false;   // asked for (start /low): no task default gives it
+    if (cls == BELOW_NORMAL_PRIORITY_CLASS && SetPriorityClass(self, NORMAL_PRIORITY_CLASS)) raised = true;
+    MEMORY_PRIORITY_INFORMATION mp{};
+    if (GetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp) && mp.MemoryPriority < MEMORY_PRIORITY_NORMAL) {
+        mp.MemoryPriority = MEMORY_PRIORITY_NORMAL;
+        if (SetProcessInformation(self, ProcessMemoryPriority, &mp, sizeof mp)) raised = true;
+    }
+    return raised;
+}
+
 bool gpu_memory_pages() { return true; }
+
+bool StayAwake::supported() noexcept { return true; }
+
+StayAwake StayAwake::acquire(const char* reason) {
+    std::wstring wreason = to_wide(reason != nullptr && reason[0] != '\0' ? reason : "Basalt serving");
+    REASON_CONTEXT ctx{};
+    ctx.Version = POWER_REQUEST_CONTEXT_VERSION;
+    ctx.Flags = POWER_REQUEST_CONTEXT_SIMPLE_STRING;
+    ctx.Reason.SimpleReasonString = wreason.data();
+    const HANDLE h = PowerCreateRequest(&ctx);
+    if (h == nullptr || h == INVALID_HANDLE_VALUE) return StayAwake{};
+    if (!PowerSetRequest(h, PowerRequestSystemRequired)) {
+        CloseHandle(h);
+        return StayAwake{};
+    }
+    if (!PowerSetRequest(h, PowerRequestDisplayRequired)) {
+        (void) PowerClearRequest(h, PowerRequestSystemRequired);
+        CloseHandle(h);
+        return StayAwake{};
+    }
+    return StayAwake(static_cast<void*>(h));
+}
+
+void StayAwake::release() noexcept {
+    if (handle_ == nullptr) return;
+    const HANDLE h = static_cast<HANDLE>(handle_);
+    handle_ = nullptr;
+    (void) PowerClearRequest(h, PowerRequestDisplayRequired);
+    (void) PowerClearRequest(h, PowerRequestSystemRequired);
+    CloseHandle(h);
+}
 
 bool stderr_is_terminal() {
     if (!_isatty(_fileno(stderr))) return false;
@@ -202,7 +247,11 @@ ProcessMemory process_memory() {
         m.faults = pmc.PageFaultCount;
         m.rss_mib = pmc.WorkingSetSize >> 20;
         m.commit_mib = pmc.PrivateUsage > pmc.WorkingSetSize ? (pmc.PrivateUsage - pmc.WorkingSetSize) >> 20 : 0;
+        m.footprint_mib = pmc.PrivateUsage >> 20;
     }
+    PERFORMANCE_INFORMATION pi{};
+    pi.cb = sizeof pi;
+    if (K32GetPerformanceInfo(&pi, sizeof pi)) m.file_cache_mib = (unsigned long long) pi.SystemCache * pi.PageSize >> 20;
     return m;
 }
 
@@ -237,9 +286,16 @@ void prefer_oom_victim() {
 }
 
 bool keep_full_speed() { return true; }   // the scheduler does not slow a process for its window's state
+bool leave_background_priority() { return false; }   // a nice value is the user's to choose here
 
 // WSL2 reaches the GPU through the Windows driver, which pages
 bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
+
+bool StayAwake::supported() noexcept { return false; }
+
+StayAwake StayAwake::acquire(const char*) { return StayAwake{}; }
+
+void StayAwake::release() noexcept { handle_ = nullptr; }
 
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 
@@ -272,6 +328,7 @@ ProcessMemory process_memory() {
         return v;
     };
     m.rss_mib = kb("/proc/self/status", "VmRSS:") >> 10;
+    m.footprint_mib = m.rss_mib;
     m.commit_mib = kb("/proc/self/status", "VmSwap:") >> 10;
     m.avail_mib = kb("/proc/meminfo", "MemAvailable:") >> 10;
     return m;

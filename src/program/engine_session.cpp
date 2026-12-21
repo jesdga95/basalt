@@ -16,6 +16,7 @@
 #include <thread>
 #include <cmath>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -26,6 +27,12 @@ namespace basalt::program {
 namespace {
 using Clock = std::chrono::steady_clock;
 double secs(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
+
+void read_expert_counts(Done& d, const std::vector<std::string>& fields, size_t first) {
+    if (fields.size() <= first + 1) return;
+    d.hits = std::atoll(fields[first].c_str());
+    d.lookups = std::atoll(fields[first + 1].c_str());
+}
 
 // Follows the engine's log file while the start waits for READY and prints the load summary.
 class LogFollower {
@@ -163,7 +170,7 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
             d.accepted = std::atoll(f[6].c_str());
             d.offered = std::atoll(f[7].c_str());
             if (f.size() > 8) d.reused = std::atoll(f[8].c_str());
-            if (f.size() > 10) { d.hits = std::atoll(f[9].c_str()); d.lookups = std::atoll(f[10].c_str()); }
+            read_expert_counts(d, f, 9);
             if (f.size() > 14) d.read_n = std::atoll(f[14].c_str());
             d.ok = true;
             return true;
@@ -177,7 +184,7 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
 }
 
 // The request in slot 0 (BGEN): its prompt read and first token until BADM, then its windows until BDONE <slot> <n> <finish>
-// <ms> <accepted> <offered> <windows>, whose time is the decode's (from the admission on).
+// <ms> <accepted> <offered> <windows> [<hits> <lookups> <offloaded>], whose time is the decode's (from the admission on).
 bool Engine::slot_request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d) {
     std::string msg = "BGEN 0 " + std::to_string(max_new) + keys + " ";
     for (size_t i = 0; i < ids.size(); ++i) {
@@ -187,7 +194,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
     msg += '\n';
     const auto t0 = Clock::now();
     if (!write_all(msg)) { d.err = "the engine closed its input"; return false; }
-    std::string line;
+    std::string line, admission;
     d.prompt = (long long) ids.size();
     while (read_line(line)) {
         if (line.rfind("BT 0 ", 0) == 0 || line.rfind("T ", 0) == 0) {
@@ -197,12 +204,15 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             long long read = 0, total = 0;
             double ms = 0;
             if (is >> read >> total >> ms) d.prompt_ms = ms;
+        } else if (line.rfind("DONE ", 0) == 0) {
+            admission = line;   // only a request ending here takes its expert counts from DONE
         } else if (line.rfind("BADM 0 ", 0) == 0) {
             if (d.prompt_ms <= 0) d.prompt_ms = secs(t0, Clock::now()) * 1000.0;
             if (line == "BADM 0 0") {   // done at its first token
                 d.wall_s = secs(t0, Clock::now());
                 d.generated = 1;
                 d.finish = "length";
+                read_expert_counts(d, split(admission, ' '), 9);
                 d.ok = true;
                 return true;
             }
@@ -217,6 +227,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             d.decode_ms = std::atof(f[4].c_str());
             d.accepted = std::atoll(f[5].c_str());
             d.offered = std::atoll(f[6].c_str());
+            read_expert_counts(d, f, 8);
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {
@@ -264,6 +275,7 @@ bool Engine::read_line(std::string& line) {
         const size_t nl = buf_.find('\n', rpos_);
         if (nl != std::string::npos) {
             line.assign(buf_, rpos_, nl - rpos_);
+            while (!line.empty() && line.back() == '\r') line.pop_back();
             rpos_ = nl + 1;
             if (rpos_ > (1u << 20)) { buf_.erase(0, rpos_); rpos_ = 0; }
             return true;
@@ -300,6 +312,13 @@ std::string plan_field(const std::string& plan_answer, const std::string& name) 
     if (at == std::string::npos) return {};
     const size_t b = at + key.size(), e = plan_answer.find('"', b);
     return e == std::string::npos ? std::string() : plan_answer.substr(b, e - b);
+}
+
+bool plan_takes_kv(const std::string& plan_answer, const std::string& format) {
+    const size_t at = plan_answer.find("\"supported\":[");
+    if (at == std::string::npos) return false;
+    const size_t end = plan_answer.find(']', at);
+    return end != std::string::npos && plan_answer.find("\"" + format + "\"", at) < end;
 }
 
 std::string fixtures_for(const std::string& dir, const std::string& plan_answer) {
@@ -377,20 +396,19 @@ bool all_digits(const std::string& s) {
 }
 
 bool parse_depth(const std::string& s, long long& tokens) {
-    std::string d = s;
-    std::transform(d.begin(), d.end(), d.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-    if (d.empty()) return false;
-    char* e = nullptr;
-    if (d.back() == 'k') {
-        const double v = std::strtod(d.c_str(), &e);
-        if (e != d.c_str() + d.size() - 1 || v <= 0) return false;
-        tokens = (long long) (v * 1024);
+    if (s.empty()) return false;
+    if (s.back() == 'k' || s.back() == 'K') {
+        char* e = nullptr;
+        const double v = std::strtod(s.c_str(), &e);
+        const double scaled = v * 1024;
+        if (e != s.data() + s.size() - 1 || !(scaled >= 1 && scaled < 0x1p63)) return false;
+        tokens = (long long) scaled;
         // "262k" names the 262144 context: a number that rounds, in thousands, to a power of two is that power
         for (long long p = 32768; p <= (1ll << 30); p *= 2)
             if (std::llround((double) p / 1000.0) == std::llround(v)) tokens = p;
     } else {
-        if (!all_digits(d)) return false;
-        tokens = std::atoll(d.c_str());
+        const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), tokens);
+        if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
     }
     return tokens > 0;
 }

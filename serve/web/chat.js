@@ -95,6 +95,7 @@ function chatSnapshotInput(M, benchRaw, time, chat) {
     expertsMib: g.vram_parts ? mib(g.vram_parts.experts) : null, kvMib: g.vram_parts ? mib(g.vram_parts.kv) : null }));
   if (!v.gpus.length) v.gpus = names.filter(Boolean).map(name => ({ name }));
   v.cards = typeof eng.cards === "string" && eng.cards ? eng.cards.split(";").length : null;
+  v.pool = !!M.replicas?.length;
   v.ctx = chatPos(eng.max_context) ? eng.max_context : null;
   const sl = live.slots || {};
   v.slotsTotal = chatPos(sl.total) ? sl.total : null;
@@ -156,7 +157,7 @@ function chatSnapshot(v) {
   }).filter(Boolean);
   if (gp.length) L.push(`GPUs (${gp.length}): ${gp.join("; ")}`);
   const peer = v.tiers && chatPos(v.tiers.peer);
-  if (gp.length > 1) L.push(peer ? "More than one card: a peer card served expert lookups in the last request" : chatPos(v.cards) ? `More than one card visible, ${v.cards} in use by the engine` : "");
+  if (gp.length > 1 && !v.pool) L.push(peer ? "More than one card: a peer card served expert lookups in the last request" : chatPos(v.cards) ? `More than one card visible, ${v.cards} in use by the engine` : "");
   if (chatTxt(v.chat)) L.push(`The chat talks to: ${v.chat}`);
   // one line per configured model; with one loaded, the loaded one is described below and the others listed here
   const models = Array.isArray(v.models) ? v.models : [];
@@ -185,7 +186,7 @@ function chatSnapshot(v) {
   if (lp && chatPos(lp.tokens)) L.push(`Last prompt: ${lp.tokens} tokens${chatOk(lp.cachedPct) ? `, ${lp.cachedPct}% cached` : ""}`);
   const t = v.tiers;
   if (t) {
-    const p = [chatOk(t.vram) && `VRAM ${n(t.vram)}%`, chatOk(t.peer) && `peer card ${n(t.peer)}%`, chatOk(t.cpu) && `CPU/RAM ${n(t.cpu)}%`, chatPos(t.ssd) && `SSD ${n(t.ssd)}%`].filter(Boolean);
+    const p = [chatOk(t.vram) && `VRAM ${n(t.vram)}%`, chatOk(t.peer) && `${v.pool ? "over PCIe" : "peer card"} ${n(t.peer)}%`, chatOk(t.cpu) && `CPU/RAM ${n(t.cpu)}%`, chatPos(t.ssd) && `SSD ${n(t.ssd)}%`].filter(Boolean);
     if (p.length) L.push(`Expert lookups of the last request: ${p.join(", ")}`);
   }
   if (v.several && Array.isArray(v.recent) && v.recent.length) L.push("Recent requests of the loaded models, newest first:", ...v.recent.map(x => `- ${x}`));
@@ -203,6 +204,7 @@ const SALTY_PROMPT = [
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
   "Suggest config changes as a JSON snippet of the model entry, using only keys you saw in the docs or in the server's config file and command line, which live_state shows.",
   "If the tools do not show it, say you do not know.",
+  "For questions about yourself, the chat, the Benchmark or the Requests page, read console.md.",
   "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
   "Keep answers short."].join("\n\n");
 const SALTY_TOOLS = [
@@ -546,7 +548,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
         const cfg = await getJson("api/salty/config", signal).catch(e => { if (e.name === "AbortError") throw e; return { error: e.message }; });
         return chatLiveState(snapshot(), cfg);
       }
-      if (c.function.name === "search_docs") return chatSearchText(await getJson(`api/docs/search?q=${encodeURIComponent(String(a.query ?? ""))}`, signal));
+      if (c.function.name === "search_docs") {
+        const asked = [...S.msgs].reverse().find(m => m.role === "user");      // the model's query plus the user's latest message
+        const q = `${String(a.query ?? "")} ${asked ? String(asked.content ?? "") : ""}`.trim();
+        return chatSearchText(await getJson(`api/docs/search?q=${encodeURIComponent(q)}`, signal));
+      }
       if (c.function.name === "read_doc") return (await getJson(`api/docs/read?path=${encodeURIComponent(String(a.path ?? ""))}${a.section ? `&section=${encodeURIComponent(String(a.section))}` : ""}`, signal)).content;
       return `Error: unknown tool ${c.function.name}`;
     } catch (e) {

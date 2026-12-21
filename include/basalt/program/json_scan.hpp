@@ -2,8 +2,10 @@
 // Reads the flat shapes the pack's tokenizer files use (an object of string -> integer, an array of integers).
 #pragma once
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -28,17 +30,30 @@ inline uint32_t next_cp(std::string_view s, size_t& i) {
 struct Scan {
     std::string_view s;
     size_t i = 0;
-    void ws() { while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\t' || s[i] == '\r')) ++i; }
-    bool eat(char c) { ws(); if (i < s.size() && s[i] == c) { ++i; return true; } return false; }
-    bool str(std::string& out) {
-        ws();
-        if (i >= s.size() || s[i] != '"') return false;
-        ++i;
-        out.clear();
-        while (i < s.size() && s[i] != '"') {
-            if (s[i] != '\\') { out += s[i++]; continue; }
-            if (++i >= s.size()) return false;
-            const char e = s[i++];
+
+    static size_t scan_str_run(const char* data, size_t pos, size_t n) {
+        if constexpr (std::endian::native == std::endian::little) {
+            while (n - pos >= 8) {
+                uint64_t w = 0;
+                std::memcpy(&w, data + pos, 8);
+                const uint64_t q = w ^ 0x2222222222222222ull;
+                const uint64_t b = w ^ 0x5C5C5C5C5C5C5C5Cull;
+                const uint64_t m =
+                    (((q - 0x0101010101010101ull) & ~q) | ((b - 0x0101010101010101ull) & ~b)) & 0x8080808080808080ull;
+                if (m != 0) return pos + (size_t) (std::countr_zero(m) >> 3);
+                pos += 8;
+            }
+        }
+        while (pos < n && data[pos] != '"' && data[pos] != '\\') ++pos;
+        return pos;
+    }
+
+    bool finish_escaped_str(std::string& out) {
+        const char* const data = s.data();
+        const size_t n = s.size();
+        for (;;) {
+            if (++i >= n) return false;
+            const char e = data[i++];
             switch (e) {
                 case 'n': out += '\n'; break;
                 case 't': out += '\t'; break;
@@ -46,21 +61,21 @@ struct Scan {
                 case 'b': out += '\b'; break;
                 case 'f': out += '\f'; break;
                 case 'u': {
-                    auto hex4 = [&](uint32_t& v) {
-                        if (i + 4 > s.size()) return false;
-                        v = 0;
+                    auto hex4 = [&](uint32_t& hex_val) {
+                        if (n - i < 4) return false;
+                        hex_val = 0;
                         for (int k = 0; k < 4; ++k) {
-                            const char h = s[i + (size_t) k];
+                            const char h = data[i + (size_t) k];
                             const int d = h >= '0' && h <= '9' ? h - '0' : h >= 'a' && h <= 'f' ? h - 'a' + 10 : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1;
                             if (d < 0) return false;
-                            v = v * 16 + (uint32_t) d;
+                            hex_val = hex_val * 16 + (uint32_t) d;
                         }
                         i += 4;
                         return true;
                     };
                     uint32_t v = 0;
                     if (!hex4(v)) return false;
-                    if (v >= 0xD800 && v < 0xDC00 && i + 1 < s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                    if (v >= 0xD800 && v < 0xDC00 && n - i >= 2 && data[i] == '\\' && data[i + 1] == 'u') {
                         i += 2;
                         uint32_t lo = 0;
                         if (!hex4(lo)) return false;
@@ -71,16 +86,77 @@ struct Scan {
                 }
                 default: out += e; break;   // " \ /
             }
+            const size_t run_start = i;
+            i = scan_str_run(data, i, n);
+            if (i >= n) return false;
+            if (i > run_start) out.append(data + run_start, i - run_start);
+            if (data[i] == '"') {
+                ++i;
+                return true;
+            }
         }
-        if (i >= s.size()) return false;
+    }
+
+    void ws() {
+        const char* const data = s.data();
+        const size_t n = s.size();
+        while (i < n) {
+            const unsigned char c = (unsigned char) data[i];
+            if (c > ' ' || (c != ' ' && c != '\n' && c != '\t' && c != '\r')) break;
+            ++i;
+        }
+    }
+    bool eat(char c) {
+        if (i < s.size() && s[i] == c) { ++i; return true; }
+        ws();
+        if (i < s.size() && s[i] == c) { ++i; return true; }
+        return false;
+    }
+    bool str(std::string& out) {
+        const char* const data = s.data();
+        const size_t n = s.size();
+        if (i < n && data[i] != '"') ws();
+        if (i >= n || data[i] != '"') return false;
         ++i;
+        const size_t start = i;
+        i = scan_str_run(data, i, n);
+        if (i >= n) { out.clear(); return false; }
+        out.assign(data + start, i - start);
+        if (data[i] == '"') { ++i; return true; }
+        return finish_escaped_str(out);
+    }
+    bool str_view(std::string_view& out, std::string& scratch) {
+        const char* const data = s.data();
+        const size_t n = s.size();
+        if (i < n && data[i] != '"') ws();
+        if (i >= n || data[i] != '"') return false;
+        ++i;
+        const size_t start = i;
+        i = scan_str_run(data, i, n);
+        if (i >= n) return false;
+        if (data[i] == '"') {
+            out = std::string_view(data + start, i - start);
+            ++i;
+            return true;
+        }
+        scratch.assign(data + start, i - start);
+        if (!finish_escaped_str(scratch)) return false;
+        out = scratch;
         return true;
     }
     bool integer(int64_t& v) {
-        ws();
+        const char* const data = s.data();
+        const size_t n = s.size();
+        if (i < n && (unsigned) (unsigned char) data[i] - (unsigned) '0' > 9u) ws();
         const size_t b = i;
-        v = 0;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0');
+        uint64_t acc = 0;
+        while (i < n) {
+            const unsigned d = (unsigned) (unsigned char) data[i] - (unsigned) '0';
+            if (d > 9u) break;
+            acc = acc * 10u + d;
+            ++i;
+        }
+        v = (int64_t) acc;
         return i > b;
     }
 };

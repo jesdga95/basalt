@@ -6,32 +6,54 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
-from serve.engine.errors import split_err
+from serve.engine.errors import KvRoomRefused, split_err
 
 
 CTX_SLACK = 8               # the engine rejects prompt + max_new + 8 > context
 REPLY_KEY = "_reply"        # sampling key: the prompt's token count where the reply this request continues begins
+CLIP_KEY = "_clip"          # an id continuation keeps the text prompt's permission to clip to the remaining room
 
 
-def room_error(n: int, ctx: int) -> ValueError:
-    return ValueError("request exceeds the context window: "
+class ContextOverflow(ValueError):
+    """A context refusal with the counts needed by API-specific error messages."""
+
+    def __init__(self, text: str, *, prompt: int, context: int, max_new: int | None = None):
+        super().__init__(text)
+        self.prompt, self.context, self.max_new = prompt, context, max_new
+
+    def anthropic_text(self) -> str:
+        maximum = self.context - CTX_SLACK - 1
+        if self.max_new is None or self.prompt > maximum:
+            return f"prompt is too long: {self.prompt} tokens > {maximum} maximum; {self}"
+        return (f"input length and `max_tokens` exceed context limit: {self.prompt} + {self.max_new} "
+                f"> {self.context - CTX_SLACK}; {self}")
+
+
+def log_shortening(asked: int, cap: int, n: int, ctx: int) -> None:
+    print(f"[server] max_tokens {asked} shortened to {cap}: the prompt ({n} tokens) leaves that much of the "
+          f"context ({ctx})", flush=True)
+
+
+def room_error(n: int, ctx: int) -> ContextOverflow:
+    return ContextOverflow("request exceeds the context window: "
                       f"prompt ({n} tokens) leaves no room to answer in the context "
-                      f"({ctx}); requests are never truncated")
+                      f"({ctx}); requests are never truncated", prompt=n, context=ctx)
 
 
-def overflow_error(n: int, max_new: int, ctx: int) -> ValueError:
+def overflow_error(n: int, max_new: int, ctx: int) -> ContextOverflow:
     room = ctx - CTX_SLACK - n
-    return ValueError("request exceeds the context window: "
+    return ContextOverflow("request exceeds the context window: "
                       f"prompt ({n} tokens) + max tokens ({max_new}) exceeds the context "
                       f"({ctx}); requests are never truncated. Send a smaller "
                       f"max_tokens (at most {max(0, room)} here), or start the server with "
                       "--fit-max-tokens (or set \"fit-max-tokens\": true in the \"engine\" section or a "
-                      "model entry of the --config file) to shorten it to the room left")
+                      "model entry of the --config file) to shorten it to the room left",
+                      prompt=n, context=ctx, max_new=max_new)
 
 
-def kv_room_error(message: str) -> ValueError:
+def kv_room_error(message: str) -> KvRoomRefused:
     """`message` is the engine's: the prompt's tokens and the KV pool's reason."""
-    return ValueError(f"request exceeds the context window: {message}; requests are never truncated")
+    return KvRoomRefused(f"request exceeds the context window: {message}; requests are never truncated")
 
 
 class PromptText:
@@ -45,6 +67,7 @@ class PromptText:
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
         self.n: int | None = None   # prompt tokens, from the engine's PT line
         self.max_new: int | None = None   # the answer cap the engine settled on
+        self.asked_max_new: int | None = None   # an explicit cap eligible for fitting, for the shortening log
         self._ids: list[int] | None = None
 
     def ids(self) -> list[int]:
@@ -99,8 +122,13 @@ class PromptText:
         return ((" plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else "") +
                 (" cut=" + ",".join(map(str, cuts)) if cuts else ""))
 
-    def set_counted(self, n: int, max_new: int) -> None:
+    def set_counted(self, n: int, max_new: int, ctx: int | None = None) -> None:
         self.n, self.max_new = n, max_new
+        if self.asked_max_new is not None and ctx is not None:
+            room = ctx - CTX_SLACK - n
+            if 0 < max_new == room < self.asked_max_new:
+                log_shortening(self.asked_max_new, max_new, n, ctx)
+            self.asked_max_new = None
 
     def settle(self, n: int, max_new: int, ctx: int) -> int:
         """The answer cap for a prompt of `n` tokens counted by the engine, as the engine itself settles a text prompt:
@@ -112,7 +140,7 @@ class PromptText:
             max_new = min(max_new, room)
         elif max_new > room:
             raise overflow_error(n, max_new, ctx)
-        self.set_counted(n, max_new)
+        self.set_counted(n, max_new, ctx)
         return max_new
 
     def resolve(self, max_new: int, ctx: int) -> tuple[list[int], int]:

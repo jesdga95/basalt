@@ -16,6 +16,7 @@
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/memory_plan.hpp"
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/model/rope_flags.hpp"
@@ -35,6 +36,9 @@
 #include <optional>
 
 namespace basalt::models::qwen35 {
+
+/// The dry run of a start (memory_plan.hpp), from the pack's tensor table.
+void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p);
 
 class Loaded final : public model::LoadedModel, private model::PeerHooks, private model::SplitHooks {
 public:

@@ -15,6 +15,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdlib>
+#include <utility>
+#include <vector>
 
 namespace basalt::kernels::moe {
 namespace {
@@ -23,13 +25,14 @@ namespace xt = basalt::kernels::xt;
 
 constexpr int kHidden = 2048, kFf = 512;   // the widths the kernels are built for (Qwen3.6-35B-A3B)
 
-void check(const char* what) {
-    const cudaError_t e = cudaGetLastError();
+void check_err(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "%s: %s", what, cudaGetErrorString(e));
         std::abort();
     }
 }
+
+void check(const char* what) { check_err(cudaGetLastError(), what); }
 
 // a thread a pair of one 16-value group: values j and j + 8 as one f16 word at the group's word j
 __global__ void rows_kernel(const float* __restrict__ x, int words, uint32_t* __restrict__ xh) {
@@ -58,6 +61,7 @@ __global__ void rows_bf16_kernel(const float* __restrict__ x, int words, uint32_
 // entries over three (a wide window reads an expert's rows once) on the rows kernel's f16 rows. Down (its K is two stages): 64 rows by 8 entries, or 128 rows by 16 from
 // kWideDown pairs, where most experts have more than 8 entries.
 using GateUpSmall = xt::TmaCfg<kHidden, 4, 8, 4, true, 256, 4>;
+using GateUpSmallBulk = xt::TmaCfg<kHidden, 2, 8, 1, false, kHidden, 1>;
 using GateUp = xt::TmaCfg<kHidden, 8, 16, 3>;
 constexpr int kWideGateUp = 256;
 // From kWideGateUp to kMidGateUp pairs the stages carry 512 values of k (288-byte row pieces stream faster than 144-byte
@@ -65,8 +69,13 @@ constexpr int kWideGateUp = 256;
 using GateUpMid = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
 constexpr int kMidGateUp = 1024;
 using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
+using DownBulk = xt::TmaCfg<kFf, 2, 8, 2, false, kFf, 1>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
+using Down256 = xt::TmaCfg<256, 4, 8, 2, false, 256, 1>;
+using DownWide256 = xt::TmaCfg<256, 8, 16, 2>;
 constexpr int kWideDown = 1024;
+// Integrated GPUs up to this SM count stream full-K weight slices via persistent bulk CTA copies with evict-first L2 hint.
+constexpr int kCompactSmMax = 64;
 
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
 // over three stages (more items: a few experts' rows still fill the card), then 128 rows by 8, 128 rows by 16 over two
@@ -110,33 +119,68 @@ NativeExpertLayout layout_of(const Experts& e) {
     return L;
 }
 
-// the kernel's shared memory set, once per device (grids of the call's work items: blocks past its tiles return)
-template<class C>
-void set_smem(const void* kern) {
-    static thread_local int set_dev = -1;
+// Launches a tile kernel in the mode its waits assume: the PDL instantiation (which waits on the
+// programmatic dependency) only when launch_pdl will carry the attribute, the plain one otherwise
+// (a plain kernel's griddepcontrol.wait never returns).
+template<typename KT, typename KF, typename... Args>
+void launch_tile(KT kt, KF kf, dim3 grid, dim3 block, size_t smem, cudaStream_t s, Args... args) {
+    const bool pdl = pdl_will_launch((const void*) kt);
+    const void* kern = pdl ? (const void*) kt : (const void*) kf;
+    static thread_local std::vector<std::pair<const void*, int>> set_kerns;
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (set_dev != dev) {
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-        set_dev = dev;
+    check_err(cudaGetDevice(&dev), "moe tile device");
+    bool set_done = false;
+    for (const auto& kd : set_kerns) set_done = set_done || (kd.first == kern && kd.second == dev);
+    if (!set_done) {
+        if (smem > 48 * 1024)
+            check_err(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem), "moe tile smem");
+        set_kerns.emplace_back(kern, dev);
     }
+    if (pdl)
+        launch_pdl(kt, grid, block, smem, s, args...);
+    else {
+        (void) pdl_consume_plain();   // the plain launch takes one plain allowance, as launch_pdl's plain branch does
+        kf<<<grid, block, smem, s>>>(args...);
+    }
+}
+
+bool compact_sm() {
+    static thread_local int cached_dev = -1;
+    static thread_local bool cached = false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        cached_dev = -1;
+        cached = false;
+        return false;
+    }
+    if (cached_dev != dev) {
+        int integrated = 0, sms = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, dev) == cudaSuccess
+            && cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess) {
+            cached = integrated != 0 && sms > 0 && sms <= kCompactSmMax;
+            cached_dev = dev;
+        } else {
+            (void) cudaGetLastError();
+            cached_dev = -1;
+            cached = false;
+        }
+    }
+    return cached;
 }
 
 template<class C>
 void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uint16_t* h, cudaStream_t s) {
-    auto* kern = xt::gate_up_kernel<xt::kMxfp8, kHidden, C>;
-    set_smem<C>((const void*) kern);
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS);
+    launch_tile(xt::gate_up_kernel<xt::kMxfp8, kHidden, C, true>, xt::gate_up_kernel<xt::kMxfp8, kHidden, C, false>,
+                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
 }
 
-template<class C>
+template<int K, class C>
 void mx_down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_kernel<xt::kMxfp8, kFf, C, NoFinish>;
-    set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{},
-               false);
+    launch_tile(xt::down_kernel<xt::kMxfp8, K, C, NoFinish, true>, xt::down_kernel<xt::kMxfp8, K, C, NoFinish, false>,
+                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), h, y, NoFinish{}, false);
 }
 
 // the kernel's shared memory set and its persistent grid (resident blocks on every SM), once per device
@@ -144,12 +188,14 @@ template<class C>
 int grid_of(const void* kern, int items) {
     static thread_local int set_dev = -1, resident = 0;
     int dev = 0;
-    cudaGetDevice(&dev);
+    check_err(cudaGetDevice(&dev), "moe tile device");
     if (set_dev != dev) {
         int sms = 0, per = 0;
-        cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kern, C::NT, C::SMEM);
+        if (C::SMEM > 48 * 1024) {
+            check_err(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM), "moe tile smem");
+        }
+        check_err(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev), "moe tile sms");
+        check_err(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, kern, C::NT, C::SMEM), "moe tile occ");
         resident = sms * (per > 0 ? per : 1);
         set_dev = dev;
     }
@@ -157,19 +203,20 @@ int grid_of(const void* kern, int items) {
 }
 
 template<class C>
-int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS); }
+int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS); }
 
 template<class C>
 void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
-    auto* kern = xt::gate_up_tma<kHidden, C>;
-    launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
-               plan_of(p), layout_of(e), xh, h);
+    auto* kern = xt::gate_up_tma<kHidden, C, true>;
+    launch_tile(kern, xt::gate_up_tma<kHidden, C, false>,
+                dim3((unsigned) grid_of<C>((const void*) kern, gate_up_items<C>(e, p))), dim3(C::NT), (size_t) C::SMEM, s,
+                plan_of(p), layout_of(e), xh, h);
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
-    if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
+    if (e.hidden != kHidden || (e.ff != kFf && e.ff != 256) || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
         (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
-        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d, "
+        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d/256, "
                            "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
         std::abort();
     }
@@ -192,24 +239,27 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
         check("moe gate_up_tile");
         return;
     }
-    if (p.pairs < kWideGateUp) {
+    const bool small_bulk = p.pairs < kWideGateUp && compact_sm();
+    if (p.pairs < kWideGateUp && !small_bulk) {
         gate_up_one<GateUpSmall>(e, p, x, h, s);
     } else {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
-        if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
+        if (small_bulk) gate_up_one<GateUpSmallBulk>(e, p, xh, h, s);
+        else if (p.pairs <= kMidGateUp) gate_up_one<GateUpMid>(e, p, xh, h, s);
         else gate_up_one<GateUp>(e, p, xh, h, s);
     }
     check("moe gate_up_tile");
 }
 
 namespace {
-template<class C>
+template<int K, class C>
 void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_tma<kFf, C>;
+    auto* kern = xt::down_tma<K, C, true>;
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) grid_of<C>((const void*) kern, items)), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p),
-               layout_of(e), h, y);
+    launch_tile(kern, xt::down_tma<K, C, false>,
+                dim3((unsigned) grid_of<C>((const void*) kern, items)), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p),
+                layout_of(e), h, y);
 }
 }  // namespace
 
@@ -218,15 +268,32 @@ void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y,
     check_shape(e, p, "moe down_tile");
     if (e.type == xt::kMxfp8) {
         const cudaStream_t s = (cudaStream_t) stream;
-        if (p.pairs < kMxNarrow) mx_down_one<MxNarrow<kFf>>(e, p, h, y, s);
-        else if (p.pairs < kMxMid) mx_down_one<MxSmall<kFf>>(e, p, h, y, s);
-        else if (p.pairs < kMxWide) mx_down_one<MxMid<kFf>>(e, p, h, y, s);
-        else mx_down_one<MxWide<kFf>>(e, p, h, y, s);
+        if (e.ff == 256) {
+            if (p.pairs < kMxNarrow) mx_down_one<256, MxNarrow<256>>(e, p, h, y, s);
+            else if (p.pairs < kMxMid) mx_down_one<256, MxSmall<256>>(e, p, h, y, s);
+            else if (p.pairs < kMxWide) mx_down_one<256, MxMid<256>>(e, p, h, y, s);
+            else mx_down_one<256, MxWide<256>>(e, p, h, y, s);
+        } else {
+            if (p.pairs < kMxNarrow) mx_down_one<kFf, MxNarrow<kFf>>(e, p, h, y, s);
+            else if (p.pairs < kMxMid) mx_down_one<kFf, MxSmall<kFf>>(e, p, h, y, s);
+            else if (p.pairs < kMxWide) mx_down_one<kFf, MxMid<kFf>>(e, p, h, y, s);
+            else mx_down_one<kFf, MxWide<kFf>>(e, p, h, y, s);
+        }
         check("moe down_tile");
         return;
     }
-    if (p.pairs < kWideDown) down_one<Down>(e, p, h, y, (cudaStream_t) stream);
-    else down_one<DownWide>(e, p, h, y, (cudaStream_t) stream);
+    const cudaStream_t s = (cudaStream_t) stream;
+    if (e.ff == 256) {
+        if (p.pairs < kWideDown) down_one<256, Down256>(e, p, h, y, s);
+        else down_one<256, DownWide256>(e, p, h, y, s);
+    } else {
+        if (p.pairs < kWideDown) {
+            if (compact_sm()) down_one<kFf, DownBulk>(e, p, h, y, s);
+            else down_one<kFf, Down>(e, p, h, y, s);
+        } else {
+            down_one<kFf, DownWide>(e, p, h, y, s);
+        }
+    }
     check("moe down_tile");
 }
 
@@ -248,18 +315,16 @@ template<int TY, int K> using LWide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 
 template<int TY, int KH, int KF, class C>
 void layout_gate_up_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* xh, uint16_t* h,
                         cudaStream_t s) {
-    auto* kern = xt::gate_up_kernel<TY, KH, C>;
-    set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (2 * KF / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
+    launch_tile(xt::gate_up_kernel<TY, KH, C, true>, xt::gate_up_kernel<TY, KH, C, false>, dim3((unsigned) items),
+                dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, xh, h);
 }
 
 template<int TY, int KH, int KF, class C>
 void layout_down_one(const NativeExpertLayout& L, int n_expert, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kern = xt::down_kernel<TY, KF, C, NoFinish>;
-    set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, n_expert, C::TT) * (KH / C::ROWS);
-    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
+    launch_tile(xt::down_kernel<TY, KF, C, NoFinish, true>, xt::down_kernel<TY, KF, C, NoFinish, false>,
+                dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), L, h, y, NoFinish{}, false);
 }
 
 template<int TY, int KH, int KF>

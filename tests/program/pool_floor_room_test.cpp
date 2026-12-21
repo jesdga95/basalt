@@ -95,6 +95,20 @@ int main() {
         check(pool_floor_cut(t, 130 * kG + 1, 30 * kG) == 512 * kMiB, "past the tail a whole large segment goes");
         check(pool_floor_cut(t, t.mapped + 31 * kG, 30 * kG) == -1, "a lack past the cache has no cut");
     }
+    {   // a floor that takes the whole room is cut exactly at the lowest cut from the room it was counted against; the same
+        // lack against a byte less of free memory cuts a granule below it, under the cache's floor, so the cut comes from
+        // the reading the count came from
+        FakeCache c(4, 512 * kMiB, 300);
+        const CacheTail t = c.tail();
+        const int64_t cache_floor = c.slots_after(t.mapped) - 100, free_room = 700 * kMiB;
+        const int64_t low = lowest_cut(t, cache_floor);
+        const int64_t lack = (int64_t) pool_floor_room(0, free_room, t, low);
+        const int64_t cut = pool_floor_cut(t, lack, free_room);
+        check(cut == low && c.slots_after(cut) >= cache_floor, "the whole room's cut is the lowest cut");
+        const int64_t drifted = pool_floor_cut(t, lack, free_room - 1);
+        check(drifted == low - kG && c.slots_after(drifted) < cache_floor, "a byte less free cuts below the cache's floor");
+        check(c.shrink(cut) == t.mapped - low && free_room + (t.mapped - low) == lack, "the planned cut frees the lack exactly");
+    }
     // a floor's count against the room, as the engine sizes it: for free memory from short to ample and caches whose floor
     // falls in the tail or before it, the count the refusal names has a cut that leaves the floor's slots and frees its pages,
     // and one token more does not fit
@@ -119,6 +133,9 @@ int main() {
             check(basalt::core::kv_floor_refusal(n, card).empty() && !basalt::core::kv_floor_refusal(n + 1, card).empty(),
                   "the count starts, the next is refused");
         }
+    // the pool's headroom for the batch windows' graphs: only beside slots that run batch kernels
+    check(pool_graph_headroom(true, true) == kGraphHeadroom && pool_graph_headroom(false, true) == 0 && pool_graph_headroom(true, false) == 0,
+          "the graph headroom stands beside batch slots alone");
     if (fails == 0) std::printf("pool_floor_room_test: ok\n");
     return fails == 0 ? 0 : 1;
 }

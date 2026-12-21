@@ -440,6 +440,37 @@ static void test_token_refs() {
     GrammarState u(named);
     CHECK(!u.accept("a", 5) && u.accept("<think>", 77) && u.accept("a") && u.accepting());
     CHECK(!Grammar::parse("root ::= <nope> \"a\"", err, opt));
+    // explicit <[id]> targeting an end_id stays set in fill_bitmask_view even before accepting()
+    Vocab end_voc({"a", ""}, {1});
+    Vocab end_voc2({"a", "<end>"}, {1});
+    {
+        auto ge = parse("root ::= <[1]>");
+        GrammarState se(ge);
+        int32_t tok = -1;
+        CHECK(se.allows("", 1));
+        CHECK(se.forced_token(tok) && tok == 1);
+        std::vector<uint8_t> em;
+        unpack_mask(se, end_voc, em);
+        CHECK(em[1] == 1 && em[0] == 0);
+        CHECK(se.accept("", 1) && se.accepting());
+    }
+    {
+        auto ga = parse("root ::= \"a\" <[1]>");
+        GrammarState sa(ga);
+        CHECK(sa.accept("a"));
+        std::vector<uint8_t> em1, em2;
+        unpack_mask(sa, end_voc, em1);
+        unpack_mask(sa, end_voc2, em2);
+        CHECK(em1[1] == 1 && em1[0] == 0);
+        CHECK(em2[1] == 1 && em2[0] == 0);
+    }
+    {
+        auto gn = parse("root ::= !<[0]> \"a\"");
+        GrammarState sn(gn);
+        std::vector<uint8_t> em;
+        unpack_mask(sn, end_voc2, em);
+        CHECK(em[1] == 0);
+    }
 }
 
 // A regex trigger: the grammar starts at the first non-empty capture group (else the match), over tokens.
@@ -726,6 +757,7 @@ int run_grammar_test() {
     test_partial_utf8();
     test_utf8_walk_parity();
     test_lazy_word_bitmask_parity();
+    test_self_loop_subtree_parity();
     test_forced_prefix_and_longest_match();
     if (std::getenv("BASALT_GRAMMAR_BENCH")) bench();
     if (g_fail) { std::printf("grammar_test: %d failures\n", g_fail); return 1; }

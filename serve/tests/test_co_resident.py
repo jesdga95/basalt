@@ -33,6 +33,11 @@ class CoResident(Base):
     MAX = 2
     CACHE = 0
 
+    def wait_for_idle(self):
+        # The client can read the reply before the handler releases its turn.
+        with self.router.cv:
+            self.assertTrue(self.router.cv.wait_for(lambda: self.router.running == 0, timeout=5))
+
     def setUp(self):
         tok = ByteTokenizer()
         self.events = []
@@ -208,6 +213,7 @@ class Control(CoResident):
     def test_sleep_and_wake_cover_every_loaded_model(self):
         self.chat("A")
         self.chat("B")
+        self.wait_for_idle()
         self.assertEqual(self.control("/sleep"), (200, {"status": "asleep"}))
         self.assertTrue(self.engines["A"].asleep and self.engines["B"].asleep)
         self.assertEqual([s.model for s in self.router.slept], ["A", "B"])
@@ -257,6 +263,7 @@ class SleepOne(CoResident):
     def test_one_model_sleeps_and_its_next_request_wakes_it(self):
         self.chat("A")
         self.chat("B")
+        self.wait_for_idle()
         self.assertEqual(self.control("/sleep", {"model": "A"}), (200, {"status": "asleep"}))
         self.assertEqual((self.engines["A"].asleep, self.engines["B"].asleep), (True, False))
         self.assertEqual(self.router.slept, [])                 # no hold: the others serve, and A's request wakes it
@@ -272,6 +279,7 @@ class SleepOne(CoResident):
     def test_wake_names_one_model(self):
         self.chat("A")
         self.chat("B")
+        self.wait_for_idle()
         self.control("/sleep", {"model": "B"})
         self.assertEqual(self.control("/wake", {"model": "B"}), (200, {"status": "awake"}))
         self.assertFalse(self.engines["B"].asleep)
@@ -280,6 +288,7 @@ class SleepOne(CoResident):
 
     def test_a_model_serving_or_waiting_is_refused_and_the_others_are_not(self):
         self.chat("B")
+        self.wait_for_idle()
         self.engines["A"].release.clear()
         replies = {}
         running = self.chat_later("A", replies)
@@ -297,6 +306,7 @@ class SleepOne(CoResident):
         for t in (running, waiting):
             t.join(10)
         self.assertEqual((replies["A"][0], replies["C"][0]), (200, 200))
+        self.wait_for_idle()
         self.assertEqual(self.rows()["C"]["running"], 0)
 
     def test_unknown_unsupported_and_not_loaded(self):
@@ -372,6 +382,7 @@ class PoolSleep(CoResident):
     def test_a_pool_sleeps_and_wakes_every_replica(self):
         self.chat("A")
         self.chat("B")
+        self.wait_for_idle()
         self.assertEqual(self.control("/sleep", {"model": "A"}), (200, {"status": "asleep"}))
         self.assertEqual([self.engines[n].asleep for n in ("A", "A2", "B")], [True, True, False])
         self.assertEqual(self.control("/wake", {"model": "A"}), (200, {"status": "awake"}))
@@ -385,6 +396,7 @@ class SleepOneAtATime(CoResident):
 
     def test_the_loaded_model_sleeps_and_wakes_by_name(self):
         self.chat("A")
+        self.wait_for_idle()
         self.assertEqual(self.control("/sleep", {"model": "A"}), (200, {"status": "asleep"}))
         self.assertEqual(self.control("/sleep", {"model": "B"}), (503, {"status": "not loaded"}))
         self.assertEqual(self.chat("A")[0], 200)
@@ -401,6 +413,7 @@ class SleepTheOnlyModel(SleepOneAtATime):
     def test_the_loaded_model_sleeps_and_wakes_by_name(self):
         self.assertEqual(self.control("/wake", {"model": "A"}), (503, {"status": "not loaded"}))   # it does not load
         self.chat("A")
+        self.wait_for_idle()
         self.assertEqual(self.control("/sleep", {"model": "A"}), (200, {"status": "asleep"}))
         self.assertEqual(self.chat("A")[0], 200)
         self.assertEqual(self.order(("start", "end", "sleep", "wake")), [("start", "A"), ("sleep", "A"), ("wake", "A")])

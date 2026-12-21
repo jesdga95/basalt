@@ -8,6 +8,14 @@ from serve.service_core import (BEST_MAX_READ_TOK_S, BEST_MIN_OUT, BEST_MIN_READ
                                 REQUESTS_SHOWN, spill_of)
 
 
+def pool_kv(kvs: list[dict]) -> dict:
+    """A pool's KV cells: its replicas' summed (each its own engine and cards); a capacity only when every replica
+    states one."""
+    caps = [k["capacity_tokens"] for k in kvs]
+    return {"used_tokens": sum(k["used_tokens"] for k in kvs),
+            "capacity_tokens": sum(caps) if caps and None not in caps else None}
+
+
 class ServiceStatus:
     """Service's reports: token rates, the slot table, metrics, the best requests and the status body."""
 
@@ -114,10 +122,19 @@ class ServiceStatus:
             for r in self.history:
                 if r.get("slot") is not None and r.get("gpu") == self.pool_gpu:
                     last_start[r["slot"]] = r["time"]
+        snap = getattr(self.engine, "get_slot_drafts", None)
+        if callable(snap):
+            drafts = snap()                     # one snapshot per call: every row reads a single dict generation
+        else:
+            raw = getattr(self.engine, "slot_drafts", None)
+            try:
+                drafts = dict(raw or {})
+            except (TypeError, ValueError):     # a mock engine's slot_drafts need not be a mapping
+                drafts = {}
         rows = []
         for i in range(total):
             held = dict(last.get(i, {}))
-            bd = (getattr(self.engine, "slot_drafts", None) or {}).get(i)
+            bd = drafts.get(i)
             if bd and bd[2] >= held.get("at", 0):      # a batch slot's own counts, when newer than a solo request's
                 held.update(accepted=bd[0], offered=bd[1])
             cons = console.slot(i, by_slot[i][0].get("started") if i in by_slot else last_start.get(i)) \
@@ -154,6 +171,20 @@ class ServiceStatus:
                 row["state"] = "preempted"
             rows.append(row)
         return rows, queue
+
+    def kv_cells(self, rows: list[dict] | None = None, info: dict | None = None) -> dict:
+        """The KV cells in use: `used_tokens`, the context the running requests hold on the cards (prompt and answer
+        so far; a preempted request's cells are in RAM, an idle slot's conversation is a cache that gives way), and
+        `capacity_tokens`, the cells all sessions together can hold before a request is refused when the engine
+        states it (an elastic KV's ceiling), else None."""
+        if rows is None:
+            rows = self.slot_table()[0] if self.loaded() else []
+        if info is None:
+            info = getattr(self.engine, "info", {}) or {}
+        ceiling = info.get("elastic_kv_ceiling")
+        return {"used_tokens": sum(int(r["ctx_used"] or 0) for r in rows
+                                   if r["is_processing"] and r["state"] != "preempted"),
+                "capacity_tokens": ceiling if isinstance(ceiling, int) and ceiling >= 0 else None}
 
     def prompt_progress(self, n_prompt: int | None) -> dict | None:
         """llama.cpp's `prompt_progress` for the request this thread runs: {total, cache, processed, time_ms}, where
@@ -204,15 +235,18 @@ class ServiceStatus:
         account = self.accounting
         with self.status_lock:
             hist = list(self.history)
-            totals = {"since": int(account.started_at), "requests": account.requests_done, **account.totals}
+            totals = {"since": int(account.totals_since), "requests": account.requests_done, **account.totals}
             from serve.totals import totals_with_cost
             totals_with_cost(totals, account.cost_input_per_million, account.cost_output_per_million,
                              account.cost_cache_write_per_million, account.cost_cache_hit_per_million)
         run = self.run_state()
         slots = self.slot_stats()
         rows, queue = self.slot_table()
-        live = {**run, "load": self.load_progress(), "queued": slots["queue_depth"], "slots": slots, "queue": queue}
         info = dict(getattr(self.engine, "info", {}) or {})
+        live = {**run, "load": self.load_progress(), "queued": slots["queue_depth"], "slots": slots, "queue": queue,
+                "kv": self.kv_cells(rows, info),
+                # the batch scheduler's slots preempted now (its INFO running= line); None when it never said
+                "preempted": int(info["preempted"]) if isinstance(info.get("preempted"), int) else None}
         experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
         spill = spill_of(info)
         cards, l3 = engine_facts(info)
@@ -229,7 +263,8 @@ class ServiceStatus:
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
                 "gaps": console.gaps() if console is not None else None,
-                "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                "started": int(self.started_at), "totals": totals,
+                "conversation": dict(getattr(self.engine, "conversation", None) or {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -243,6 +278,10 @@ class ServiceStatus:
         ct = getattr(self.engine, "conversation_totals", None)
         if isinstance(ct, dict):
             snap["conversation_totals"] = dict(ct)
+        info = getattr(self.engine, "info", {}) or {}
+        clock = getattr(self.engine, "preempts", None)
+        if isinstance(info.get("preemptions"), int) and clock is not None:   # a batch scheduler that preempts
+            snap["preemptions"] = {"count": info["preemptions"], "seconds": clock.seconds()}
         return snap
 
     def _drop_stale_best(self) -> None:
@@ -282,16 +321,19 @@ class ServiceStatus:
         with self.status_lock:
             s = dict(self.status)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
-        tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
-        gpus, gpus_static = (tel.get("now") or {}).get("gpus") or [], (tel.get("static") or {}).get("gpus") or []
+        now, static = self.telemetry.current() if getattr(self, "telemetry", None) else ({}, {})
+        gpus, gpus_static = now.get("gpus") or [], static.get("gpus") or []
         hw, name = (gpus[0] if gpus else {}), (gpus_static[0].get("name") if gpus_static else None)
-        ram = tel.get("now") or {}
 
         def scaled(v, unit, digits=0):
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
 
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
+        info = getattr(self.engine, "info", {}) or {}
+        serving = max(1, int(getattr(self.engine, "batch", 0) or 0))
+        asked = int(info.get("batch_slots_asked") or 0)
+        requested = asked if asked > 0 else serving
         return {
             "service": "basalt", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
@@ -299,27 +341,25 @@ class ServiceStatus:
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
-            "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+            "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
             "context": {"native": ctx, "max_positions": ctx,
-                        "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
-            "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
-                            **self.scheduler()},
+                        "elastic_kv_ceiling": info.get("elastic_kv_ceiling")},
+            "concurrency": {"serving": serving, "requested": requested, **self.scheduler()},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
-            "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
-                         elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic")),
+            "vram": dict(info.get("vram") or {},
+                         elastic=bool(info.get("vram_elastic")),
                          **self.vram_state()),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": name, "used_mib": scaled(hw.get("mem_used"), 2 ** 20),
                         "total_mib": scaled(hw.get("mem_total"), 2 ** 20), "util_pct": hw.get("util"),
                         "temp_c": hw.get("temp"), "power_w": hw.get("power")} if name else None,
-                "ram": {"used_gib": scaled(ram.get("ram_used"), 2 ** 30, 1),
-                        "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
+                "ram": {"used_gib": scaled(now.get("ram_used"), 2 ** 30, 1),
+                        "total_gib": scaled(now.get("ram_total"), 2 ** 30, 1)} if now.get("ram_total") else None}}

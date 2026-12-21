@@ -12,6 +12,7 @@
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/meta.hpp"
 #include "models/inkling2/model.hpp"
+#include "models/inkling2/sizing.hpp"
 
 #include <cstdlib>
 
@@ -49,6 +50,12 @@ public:
         return f;
     }
     PreTokenizer pretokenizer() const override { return {"inkling2", pretok_inkling2, kIgnoreMerges}; }
+    // GGUF-converted packs from llama.cpp may name the o200k pre-tokenizer `gpt-4o` instead of `inkling2`.
+    std::vector<PreTokenizer> pretokenizers() const override {
+        PreTokenizer t = pretokenizer();
+        t.name = "gpt-4o";
+        return {pretokenizer(), t};
+    }
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window
     // an idle slot on the KV pool costs its counters alone
@@ -56,19 +63,19 @@ public:
     // on two cards (a gpu-mode) a prompt reads alone (Session::prefill_window_rows)
     bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     program::GpuModes gpu_modes() const override { return {2, 2, 0}; }
+    void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& out) const override { inkling2::plan_memory(ask, out); }
 
-    // --kv: attention caches as fp16 (default), fp8, scaled int8 or nvfp4; --spec, --draft-log: drafter windows
+    // --kv: the attention caches; --spec, --draft-log: drafter windows
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id != model::Flag::draft_vocab) return false;
         dflash2_vocab_file() = value.text;   // DSPARK HOOK
         return true;
     }
 
+    model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"int8"}, {"nvfp4"}}; }
+
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp16" && o.kv != "fp8" && o.kv != "int8" && o.kv != "nvfp4") {
-            basalt::log::error("basalt inkling2", "--kv %s: the attention caches are fp16 (the default), fp8, int8 or nvfp4", o.kv.c_str());
-            return 2;
-        }
+        if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt inkling2")) return code;
         dspark_finish_flags(o);   // DSPARK HOOK
         return std::nullopt;
     }

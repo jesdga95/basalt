@@ -1,18 +1,23 @@
 // src/models/qwen4exp/serve/tier_profile.cpp - tier profile operations.
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "engine.hpp"
-
-#include <functional>
+#include "session.hpp"
+#include "tier_profile.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
-// write the learned profile (between requests and at QUIT: a prompt's lent slots are back by then).  A swap
-// still in flight counts as done - its expert is resident once the copy lands.  `why`: for the log.
+void Session::between_requests() {
+    if (!profile_save_due(!e_.heat.empty(), e_.o.expert_profile_save_min, e_.profile_saved_at, Clock::now())) return;
+    e_.ba_join();   // the last adaptive round may still be updating the placement and routing counts
+    e_.save_profile("periodic");
+}
+
+// write the learned profile (between requests and at QUIT).  A swap or async loan return still in flight counts as
+// done - its expert is resident once the copy lands.  `why`: for the log.
 void Engine::save_profile(const char* why) {
     if (heat.empty()) return;
-    std::vector<uint8_t> resident(host_res.size(), 0);
-    for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-    for (const auto& p : pending) resident[(size_t) p.first] = 1;
+    const std::vector<uint8_t> resident =
+        profile_residency(g.n_expert, host_res, pending, xq_stage, xq, xq_copy_ok,
+                          loan_return_.state.entries, loan_return_.state.published);
     std::string e;
     const auto ranked = basalt::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                            profile_loaded);

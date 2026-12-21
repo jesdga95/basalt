@@ -131,7 +131,9 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
     }
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
                                                                     conversations->evictions(), parking_refusals.total(),
-                                                                    restored, restored_ms, disk_figures));
+                                                                    restored, restored_ms, disk_figures,
+                                                                    (long long) (conversations->locked_bytes() >> 20),
+                                                                    (long long) (conversations->lock_skipped_bytes() >> 20), &park_figures));
 }
 
 bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
@@ -146,20 +148,23 @@ bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admissi
 bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
-    if (!conversations) {
+    if (!conversations || why.check == basalt::core::AdmitCheck::NoTelemetry) {
         if (verdict) *verdict = why;
         return false;
     }
     (void) shed_park_pool();
-    // Not a shortage: no telemetry, or the RAM guard alone is below its floor and no parked conversation changes that.
-    const bool short_ram = why.check == basalt::core::AdmitCheck::Short || why.check == basalt::core::AdmitCheck::BelowGuard;
-    if (!short_ram) {
+    (void) conversations->take_freed();
+    basalt::platform::release_free_heap();
+    if (capture_admit(need, floor, &why)) return true;
+    // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
+    if (!why.may_admit_after_reclaim(conversations->evictable_bytes())) {
         if (verdict) *verdict = why;
         return false;
     }
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
+            (void) conversations->take_freed();
             basalt::platform::release_free_heap();
             return capture_admit(need, floor);
         },
@@ -190,6 +195,7 @@ size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
+    park_figures.note(why);
     if (parking_refusals.refused()) {
         const bool ram = conversations && conversations->enabled();
         basalt::log::warn("basalt serve", "conversation cache: %s refused for %zu tokens (snapshot %llu MiB): %s; %s closed "
@@ -245,7 +251,23 @@ int Runtime::next_line_within(std::string& out, int ms) {
 bool Runtime::halted() {
     if (stop_req.load() || stdin_lost.load()) return true;
     if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
-    ram_stop.store(true);
+    std::lock_guard<std::mutex> lock(ram_stop_mu);
+    if (!ram_stop_reason.empty()) return true;
+    uint64_t avail = 0, floor = 0;
+    basalt::platform::MemoryStalls stalls;
+    if (basalt::platform::ram_guard_level(&avail, &floor, &stalls) != basalt::platform::RamLevel::Critical) return false;
+    const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
+    const uint64_t footprint = (uint64_t) pm.footprint_mib << 20;
+    const uint64_t cache = (uint64_t) pm.file_cache_mib << 20;
+    const uint64_t rss = (uint64_t) pm.rss_mib << 20;
+    // Pages of the pack's mapped view grow the working set and its buffered reads grow the system file cache; neither
+    // shows in the private commit, so the larger of the two process growths plus the cache growth counts as ours.
+    const uint64_t priv_grew = ready_footprint > 0 && footprint > ready_footprint ? footprint - ready_footprint : 0;
+    const uint64_t rss_grew = ready_rss > 0 && rss > ready_rss ? rss - ready_rss : 0;
+    const uint64_t own = std::max(priv_grew, rss_grew) + (cache > ready_file_cache ? cache - ready_file_cache : 0);
+    const uint64_t drop = ready_avail > avail ? ready_avail - avail : 0;
+    ram_stop_reason = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
+                                                         stalls, drop > own ? drop - own : 0, own);
     return true;
 }
 
@@ -473,9 +495,10 @@ int Runtime::init_protocol() {
         in_cv.notify_one();
     });
 
-    // a request also stops when the RAM guard judges the RAM critical; `ram_stop` keeps that it did, so the request
-    // ends on an error instead of a cancel
-    ram_stop.store(false);
+    {
+        std::lock_guard<std::mutex> lock(ram_stop_mu);
+        ram_stop_reason.clear();
+    }
 
     after_input_start();
     return 0;

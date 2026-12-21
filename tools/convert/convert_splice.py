@@ -85,7 +85,7 @@ def splice_dense_i8(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -167,7 +167,7 @@ def _splice_head_i8(a, stack: contextlib.ExitStack) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     hd = None
     if a.head_i8:
@@ -253,7 +253,7 @@ def splice_ple(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -341,7 +341,7 @@ def splice_experts_mxfp8(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -412,7 +412,7 @@ def splice_mtp(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -497,7 +497,7 @@ def splice_one_copy(a) -> None:
         die(f"missing input: {src}")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    base = ModelFile(str(src))
+    base = ModelFile(str(src), one_file=True)
     meta = json.loads(base.read("meta"))
     if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
         die(f"{src} is no qwen4exp pack")
@@ -603,8 +603,8 @@ def splice_one_copy(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
-def dspark_record(path: Path) -> dict:
-    return {"section": "dspark/gguf", "bytes": path.stat().st_size, "architecture": "dflash"}
+def dspark_record(size: int) -> dict:
+    return {"section": "dspark/gguf", "bytes": size, "architecture": "dflash"}
 
 
 def add_dspark(a) -> None:
@@ -625,7 +625,7 @@ def add_dspark(a) -> None:
     meta = json.loads(m.read("meta"))
     if meta.get("arch") != "deepseek41":
         die(f"{pack} is no deepseek41 pack")
-    meta["dspark"] = dspark_record(dspark)
+    meta["dspark"] = dspark_record(dspark.stat().st_size)
     meta["sources"].append(source_record(dspark))
     try:
         append_section(str(pack), "dspark/gguf", str(dspark), json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), a.undo_dir)

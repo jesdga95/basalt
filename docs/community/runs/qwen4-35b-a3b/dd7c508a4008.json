@@ -1,0 +1,36 @@
+{
+  "submitter": "salqadri",
+  "date": "2026-12-16",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8"
+    }
+  ],
+  "ram_gib": 191,
+  "cpu": "AMD Ryzen 9 9950X, 16 cores",
+  "ram_gbps": 55.6,
+  "os": "Windows",
+  "quant": "MXFP8",
+  "kv": "int8",
+  "prefill_16k_tps": 14576.9,
+  "prefill_64k_tps": 21181.9,
+  "decode_tps": 639.9,
+  "decode_conv_tps": 381.1,
+  "decode_struct_tps": 853.2,
+  "decode_prose_tps": 350.3,
+  "accept_conv_pct": 56.9,
+  "accept_struct_pct": 92.1,
+  "accept_prose_pct": 52.1,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.4,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Stock 575W RTX 5090 MXFP8 on Windows 11, 192 GB DDR5-5200, display on iGPU"
+}

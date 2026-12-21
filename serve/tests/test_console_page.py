@@ -20,6 +20,12 @@ TEMPLATE = ROOT / "serve" / "chat_template.jinja"
 APP_JS = "\n".join((ROOT / "serve" / "web" / f).read_text(encoding="utf-8") for f in ("console-kit.js", "console-panes.js", "app.js"))
 APP_CSS = (ROOT / "serve" / "web" / "app.css").read_text(encoding="utf-8")
 
+# The console's three files are wrapped IIFEs; unwrap lifts the view's code to the top level, as the page contract reads it.
+# CRLF checkouts (Windows) keep a \r before every \n, which the \n-anchored wrapper lines would not strip, so unwrap normalizes first.
+UNWRAP_JS = r"""const unwrap = src => src.replace(/\r\n/g, "\n").replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
+const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
+"""
+
 
 class PageContract(unittest.TestCase):
     def setUp(self):
@@ -33,7 +39,7 @@ class PageContract(unittest.TestCase):
         return set(re.findall(rf"\b{var}\.([a-z_]+)", text))
 
     def test_the_top_level_fields(self):
-        top = self.reads("M") - {"slots", "models", "swap", "startup", "loaded_requests"}   # /slots, and the router's
+        top = self.reads("M") - {"slots", "models", "swap", "startup", "loaded_requests", "replicas"}   # /slots, and the router's
         self.assertTrue({"live", "engine", "history", "requests", "best", "hardware", "totals", "conversation"} <= top)
         self.assertEqual(top - set(self.m), set())
 
@@ -80,9 +86,7 @@ NODE = shutil.which("node")
 # app.js run in node over a stub DOM, returning what its pane builders draw for the inputs on stdin
 HARNESS = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
-const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
-const el = () => new Proxy(function () {}, {
+""" + UNWRAP_JS + r"""const el = () => new Proxy(function () {}, {
   get: (t, k) => k === "classList" ? { toggle() {}, add() {}, remove() {} } : ["style", "dataset"].includes(k) ? {}
     : k === "querySelectorAll" ? () => [] : k === "querySelector" ? () => null : typeof k === "symbol" ? undefined : el(),
   set: () => true, apply: () => el() });
@@ -302,9 +306,7 @@ class LoadControls(unittest.TestCase):
     def test_asleep_and_parked_models(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
-const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
-function makeEl(tag = "div") {
+""" + UNWRAP_JS + r"""function makeEl(tag = "div") {
   const classes = new Set(), attrs = {};
   const node = {
     tagName: tag.toUpperCase(), children: [], dataset: {}, style: {}, textContent: "", innerHTML: "", title: "", hidden: false, disabled: false,
@@ -525,9 +527,7 @@ class LogStreamAndLevels(unittest.TestCase):
     def test_empty_log_frames_and_err_level_handling(self):
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder, TextEncoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
-const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
-function makeEl(tag = "div") {
+""" + UNWRAP_JS + r"""function makeEl(tag = "div") {
   const classes = new Set();
   const node = {
     tagName: tag.toUpperCase(), children: [], dataset: {}, style: {}, textContent: "", innerHTML: "", title: "", hidden: false,
@@ -703,9 +703,7 @@ ctx.run().then(o => process.stdout.write(JSON.stringify(o)));
             self.skipTest("needs node")
         script = r"""
 const fs = require("fs"), vm = require("vm"), { TextDecoder } = require("util");
-const unwrap = src => src.replace(/^(?:\(globalThis\.BTViews|const BTConsole\w+ = )[^\n]*\n/m, "").replace(/\nreturn \{[^\n]*\n\}\)\(\);\s*$/, "\n").replace(/^const \{[^\n]*\} = BTConsole\w+;\n/gm, "");   // the view's code at the top level, as the page contract reads it
-const unwrapApp = app => ["console-kit.js", "console-panes.js", "app.js"].map(f => unwrap(fs.readFileSync(app.replace(/app\.js$/, f), "utf8"))).join("\n");   // the three files, as one scope
-const els = new Map();
+""" + UNWRAP_JS + r"""const els = new Map();
 const makeEl = () => {
   const n = {
     children: [], dataset: {}, style: {}, textContent: "", innerHTML: "", title: "", hidden: false, value: "k1",

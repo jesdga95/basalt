@@ -116,7 +116,7 @@ class ThinkingBudget(unittest.TestCase):
     def assert_one_reply(self):
         """Every pass after the first (the first stops at the thinking budget) extends the one before with exactly what
         it wrote: nothing inserted, so the reply is the one a single pass gives."""
-        from serve.service import REASONING_CLOSE
+        from serve.service_core import REASONING_CLOSE
         ps = self.engine.prompts
         for a, b in zip(ps, ps[1:]):
             said = self.tok.decode(b[len(a):])
@@ -147,7 +147,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(self.svc.history[-1]["prompt_ms"], TimedThinkingEngine.READ)
 
     def test_the_budget_wraps_up_the_thinking(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         code, b = self.openai(reasoning_budget_tokens=20)
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
@@ -179,7 +179,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_a_token_repeated_in_the_thinking_ends_it(self):
         """256 of one token in a row inside the thinking: the thinking is ended and the model answers."""
-        from serve.service import REASONING_CLOSE
+        from serve.service_core import REASONING_CLOSE
         self.engine.THOUGHT = "Let me see. " + "0" * 400
         code, b = self.openai(max_tokens=2000)
         self.assertEqual(code, 200, b)
@@ -248,7 +248,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["finish_reason"], "length")
 
     def test_a_turn_ended_while_thinking_is_closed_and_answered(self):
-        from serve.service import REASONING_CLOSE
+        from serve.service_core import REASONING_CLOSE
         self.engine.end_in_thought = True
         code, b = self.openai()
         self.assertEqual(code, 200, b)
@@ -269,7 +269,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_wraps_up_long_thinking_without_a_budget(self):
         """From max_tokens 1024 on, thinking with no budget keeps the answer a quarter of the cap: 1024 - 512."""
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4               # 736 reasoning tokens, more than the 512
         code, b = self.openai(max_tokens=1024)
         self.assertEqual(code, 200, b)
@@ -279,7 +279,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["finish_reason"], "stop")
 
     def test_answer_room_cuts_a_budget_at_or_near_max_tokens(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         code, b = self.openai(max_tokens=1024, reasoning_budget_tokens=1000)
         self.assertEqual(code, 200, b)
@@ -290,7 +290,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_the_answer_keeps_its_whole_reserve_after_the_wrap_up(self):
         """#1289: the wrap-up written at the answer room's limit is the thinking's. An answer that needs the whole
         reserve (512 of a 1024 cap, its end token included) is not cut by the wrap-up's tokens."""
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 8
         self.engine.ANSWER = "4" * 511
         code, b = self.openai(max_tokens=1024)
@@ -303,7 +303,7 @@ class ThinkingBudget(unittest.TestCase):
     def test_a_cap_too_small_for_the_wrap_up_closes_the_thinking_plainly(self):
         """A cap that cannot hold the wrap-up past the answer's reserve: the thinking keeps the rest of the cap and the
         bare close ends it."""
-        from serve.service import REASONING_CLOSE
+        from serve.service_core import REASONING_CLOSE
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         cap = 2 * self.svc.wrap_up_cost()                   # the reserve is half: no room for the wrap-up past it
         self.assertFalse(self.svc.wrap_up_fits(cap))
@@ -321,7 +321,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
 
     def test_answer_room_auto_halves_small_caps_without_a_budget(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         for cap in (200, 400, 700):
             with self.subTest(cap=cap):
@@ -350,7 +350,7 @@ class ThinkingBudget(unittest.TestCase):
                 self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
 
     def test_answer_room_keeps_smaller_budgets_and_clamps_server_defaults(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         for default, fields, expected in ((0, {"reasoning_budget_tokens": 100}, 100),
                                           (100, {}, 100), (1000, {}, 512 - self.svc.wrap_up_cost()),
@@ -366,7 +366,7 @@ class ThinkingBudget(unittest.TestCase):
 
     def test_answer_room_uses_the_engine_clipped_cap(self):
         from serve.prompt import PromptText
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         self.engine.takes_text = True
         self.svc.fit_max_tokens = True      # the engine cuts the cap of a prompt that asks it to (clip=1) and refuses others
@@ -414,6 +414,20 @@ class ThinkingBudget(unittest.TestCase):
             yield from original(ids, max_new, sampling, cancel, embeddings)
 
         self.engine.generate = pt
+
+    def test_answer_room_above_text_cap_bounds_the_first_window(self):
+        self._pt_engine()
+        self.svc.fit_max_tokens = True
+        self.svc.answer_room = 16384
+        self.engine.ANSWER = "**rowan-pine-yarrow**"
+        code, b = self.openai(max_tokens=1200)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.caps[0], 1)
+        self.assertEqual(b["choices"][0]["message"]["content"], self.engine.ANSWER)
+        self.engine.caps.clear()
+        code, b = self.openai(max_tokens=1200, reasoning_budget_tokens=0)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.caps[0], 1200)
 
     def test_thinking_budget_caps_the_thinking_not_the_reply_on_the_text_path(self):
         # the engine answers PT with the pass's cap (the budget); that must not become the total cap
@@ -467,7 +481,7 @@ class ThinkingBudget(unittest.TestCase):
                     self.assertGreater(b["usage"]["output_tokens"], 800)
 
     def test_answer_room_reserves_a_quarter_of_an_8192_token_cap(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         self.engine.max_context = 16384
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
         code, b = self.openai(max_tokens=8192)
@@ -509,7 +523,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
 
     def test_anthropic_stream(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         code, raw = self.post("/v1/messages", {"model": "basalt", "max_tokens": 400, "stream": True,
                                                "reasoning_budget_tokens": 30,
                                                "messages": [{"role": "user", "content": "2+2?"}]})
@@ -522,7 +536,7 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(evs[-2]["delta"]["stop_reason"], "end_turn")
 
     def test_thinking_budget_tokens_is_the_same_budget(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         wrap = REASONING_WRAP_UP.split("</think>")[0]
         code, b = self.openai(thinking_budget_tokens=20)
         self.assertEqual(code, 200, b)
@@ -556,7 +570,7 @@ class ThinkingBudget(unittest.TestCase):
         return "".join(e["delta"].get("thinking", "") for e in evs if e["type"] == "content_block_delta")
 
     def test_anthropics_budget_tokens_is_the_same_budget(self):
-        from serve.service import REASONING_WRAP_UP
+        from serve.service_core import REASONING_WRAP_UP
         wrap = REASONING_WRAP_UP.split("</think>")[0]
         body = {"model": "basalt", "max_tokens": 400, "stream": True,
                 "messages": [{"role": "user", "content": "2+2?"}]}

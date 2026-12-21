@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -119,7 +120,7 @@ class ConvertTest(unittest.TestCase):
         for k in m.names():
             self.assertTrue(m.verify(k), k)
         with open(m.path, "rb") as f:
-            self.assertEqual(f.read(12)[8:], struct.pack("<I", 2))
+            self.assertEqual(f.read(12)[8:], struct.pack("<I", 2))   # a one-file pack is version 2 (#2872)
         self.assertEqual(m.read("vision/mmproj"), self.mmproj)
         for k, v in self.tok.items():
             self.assertEqual(m.read("tokenizer/" + k), v)
@@ -255,7 +256,7 @@ class ConvertTest(unittest.TestCase):
     def test_vision_sections(self):
         src = self.t / "extra.bin"
         src.write_bytes(b"0123456789")
-        self.vision = lambda mm, nat: [("vision/a", b"inline", None, 0, 6), ("vision/b", None, str(src), 2, 5)]
+        self.vision = lambda mm, nat, **kw: [("vision/a", b"inline", None, 0, 6), ("vision/b", None, str(src), 2, 5)]
         convert.convert(self.args())
         m = self.model()
         self.assertEqual(m.read("vision/a"), b"inline")
@@ -286,6 +287,32 @@ class ConvertTest(unittest.TestCase):
     def test_unsupported_metadata_namespace_is_refused(self):
         self.writer.add("macaq.hadamard_block", 64, "u32")
         self.assert_unsupported_refused(self.writer.write(self.t / "macaq-00001-of-00001.gguf"), "unsupported GGUF metadata")
+
+    def test_foreign_architecture_metadata_namespace_is_refused(self):
+        self.writer.add("deepseek41.block_count", N_LAYERS, "u32")
+        self.assert_unsupported_refused(self.writer.write(self.t / "foreign-00001-of-00001.gguf"),
+                                        "unsupported GGUF metadata")
+
+    def test_unknown_metadata_namespace_is_warned_and_preserved(self):
+        base_path = self.t / "base.basalt"
+        convert.convert(self.args(out=str(base_path)))
+        base = ModelFile(str(base_path))
+        self.writer.add("wisp.base_head", "edited")
+        self.writer.add("wisp.lambda", 0.25, "f32")
+        self.writer.add("wisp.method", "weight-editor")
+        path = self.writer.write(self.t / "wisp-00001-of-00001.gguf")
+        output_path = self.t / "wisp.basalt"
+        with self.assertWarnsRegex(UserWarning, "wisp") as caught:
+            convert.convert(self.args(gguf=[str(path)], out=str(output_path)))
+        self.assertEqual(len(caught.warnings), 1, "the unknown metadata prefix should be warned once")
+        converted = ModelFile(str(output_path))
+        self.assertEqual(set(converted.names()), set(base.names()))
+        for section in set(base.names()) - {"gguf", "meta"}:
+            self.assertEqual(converted.read(section), base.read(section), section)
+        meta = json.loads(converted.read("meta"))
+        self.assertEqual(meta["gguf_kv"]["wisp.base_head"], "edited")
+        self.assertEqual(meta["gguf_kv"]["wisp.lambda"], 0.25)
+        self.assertEqual(meta["gguf_kv"]["wisp.method"], "weight-editor")
 
     def test_unsupported_expert_tensor_is_refused(self):
         self.writer.add_f32("blk.0.ffn_gate_exps.pre_scale", np.ones((N_EXPERT, 8), dtype=np.float32))
@@ -494,6 +521,35 @@ class ConvertTest(unittest.TestCase):
             w.add_bytes(n, data)
         w.close()
         self.assertFalse(verify_pack.verify(str(bad_v7), [str(s1), str(s2)], workers=1))
+        # The module is the command its name promises too (#2447: run on its own it wrote nothing and said
+        # nothing, and exited 0); a failing pack is a non-zero exit, and a missing --gguf is a usage error.
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7),
+                            "--gguf", str(s1), "--gguf", str(s2), "--workers", "1"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("verify: OK", r.stdout)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(bad_v7),
+                            "--gguf", str(s1), "--gguf", str(s2), "--workers", "1"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("--gguf", r.stderr)
+        # a broken source is the command's error, not a traceback (#2447's command answers its own faults)
+        lone = self.t / "lone-split.gguf"           # one shard claiming a split of two
+        gw = GGUFWriter()
+        gw.add("general.architecture", "qwen")
+        gw.add("qwen.block_count", 1, "u32")
+        gw.add("tokenizer.ggml.tokens", TOKENS)
+        gw.add("tokenizer.chat_template", "{{ x }}")
+        gw.add("split.count", 2, "u32")
+        gw.add_f32("token_embd.weight", self.embd)
+        gw.write(lone)
+        r = subprocess.run([sys.executable, str(Path(verify_pack.__file__)), str(out_v7), "--gguf", str(lone)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("verify_pack:", r.stderr)
 
     def test_verify_pack_checks_a_merged_weight_as_the_halves_the_pack_holds(self):
         import verify_pack
@@ -607,6 +663,29 @@ class DrafterTest(unittest.TestCase):
         scales_at = 2 * self.FF * 16 + self.H * (self.FF // 64) * 16
         self.assertEqual(blobs[1][scales_at:scales_at + 2], q_gate0[0, :2].tobytes())
         self.assertEqual(blobs[1][scales_at + 2:scales_at + 4], q_up0[0, :2].tobytes())
+
+    def test_geometry_from_manifest(self):
+        # Mtp reads (ne, ff, h) from gate_up_proj's shape without mutating module globals, and tolerates missing shape
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            ne, ff, h = 3, 64, 128
+            np.zeros((ne, 2 * ff, h), dtype="<u2").tofile(p / "gu.bin")
+            np.zeros((ne, h, ff), dtype="<u2").tofile(p / "dn.bin")
+            mf = [{"name": "mtp.layers.0.mlp.experts.gate_up_proj", "shape": [ne, 2 * ff, h],
+                   "file": "gu.bin", "sha256": "0" * 64},
+                  {"name": "mtp.layers.0.mlp.experts.down_proj", "shape": [ne, h, ff],
+                   "file": "dn.bin", "sha256": "0" * 64}]
+            (p / "mtp-manifest.json").write_text(json.dumps(mf))
+            before = (S.MTP_H, S.MTP_FF, S.MTP_NE)
+            m = S.Mtp(p)
+            self.assertEqual((m.h, m.ff, m.ne), (h, ff, ne))
+            self.assertEqual((S.MTP_H, S.MTP_FF, S.MTP_NE), before)
+            self.assertEqual(len(list(m.expert_chunks())), ne)
+            # missing shape falls back to module defaults without KeyError
+            del mf[0]["shape"]
+            (p / "mtp-manifest.json").write_text(json.dumps(mf))
+            m2 = S.Mtp(p)
+            self.assertEqual((m2.h, m2.ff, m2.ne), before)
 
     def test_q2_0_is_a_valid_quantization(self):
         x = np.random.default_rng(2).standard_normal(256).astype(np.float32)
@@ -754,6 +833,128 @@ class GgufStemTest(unittest.TestCase):
                          "Qwen3.8-Flash-Next-UD-Q4_K_XL")
         self.assertEqual(convert.A.gguf_stem("model.gguf"), "model")
         self.assertEqual(convert.A.gguf_stem("model"), "model")
+
+
+class DryRunCliGuardTest(unittest.TestCase):
+    """--dry-run is rejected before mutating files on every non-GGUF mode, --verify, and inkling2 GGUF."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.t = Path(self.tmp.name)
+        self.pack = self.t / "pack.basalt"
+        w = ModelWriter(str(self.pack))
+        w.add_bytes("gguf", b"dummy")
+        w.add_bytes("meta", json.dumps({"format": "basalt", "version": 2, "arch": "qwen4exp"}).encode())
+        w.close()
+        self.undo = self.t / "undo"
+        extra = self.t / "extra.bin"
+        extra.write_bytes(b"attached-payload")
+        new_meta = json.dumps({"format": "basalt", "version": 2, "arch": "qwen4exp", "dspark": {"bytes": 16}}).encode()
+        append_section(str(self.pack), "dspark/gguf", str(extra), new_meta, str(self.undo))
+        self.pack_bytes = self.pack.read_bytes()
+        self.undo_snap = {p.name: p.read_bytes() for p in self.undo.iterdir()}
+
+        self.out = self.t / "out.basalt"
+        self.out.write_bytes(b"existing-output")
+        self.ck = self.t / "ckpt"
+        self.ck.mkdir()
+        (self.ck / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}), encoding="utf-8")
+        self.side = self.t / "side.bin"
+        self.side.write_bytes(b"side-file")
+        self.inkling_gguf = self.t / "inkling2.gguf"
+        gw = GGUFWriter()
+        gw.add("general.architecture", "inkling2_loop")
+        gw.write(self.inkling_gguf)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_main(self, argv: list[str]) -> tuple[int, str]:
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", ["convert.py", *argv]), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                convert.main()
+        code = cm.exception.code if isinstance(cm.exception.code, int) else 1
+        return code, err.getvalue()
+
+    def _assert_untouched(self):
+        self.assertEqual(self.pack.read_bytes(), self.pack_bytes)
+        self.assertEqual(self.out.read_bytes(), b"existing-output")
+        self.assertEqual({p.name: p.read_bytes() for p in self.undo.iterdir()}, self.undo_snap)
+        self.assertEqual(list(self.t.glob("*.partial")), [])
+
+    def test_rejected_modes_leave_pack_output_and_undo_untouched(self):
+        p, o, c, u, s, ig = str(self.pack), str(self.out), str(self.ck), str(self.undo), str(self.side), str(self.inkling_gguf)
+        cases = [
+            ("splice-mtp", ["--splice", p, "--mtp", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-one-copy", ["--splice", p, "--one-copy", "--out", o, "--force", "--dry-run"]),
+            ("splice-experts-mxfp8", ["--splice", p, "--experts-mxfp8", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-ple", ["--splice", p, "--ple-q", "iq4_nl", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-head-i8", ["--splice", p, "--head-i8", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-hc-fp8", ["--splice", p, "--hc-fp8", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-drafter", ["--splice", p, "--drafter", c, "--out", o, "--force", "--dry-run"]),
+            ("splice-dense-i8", ["--splice", p, "--dense-i8", "only", "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("into-dense-i8", ["--into", p, "--dense-i8", "both", "--checkpoint", c, "--undo-dir", u, "--dry-run"]),
+            ("into-drafter", ["--into", p, "--drafter", c, "--undo-dir", u, "--dry-run"]),
+            ("into-dmtp", ["--into", p, "--dmtp", c, "--undo-dir", u, "--dry-run"]),
+            ("into-dfly", ["--into", p, "--dfly", s, "--undo-dir", u, "--dry-run"]),
+            ("into-dspark", ["--into", p, "--dspark", s, "--undo-dir", u, "--dry-run"]),
+            ("into-roll-back", ["--into", p, "--undo-dir", u, "--roll-back", "--dry-run"]),
+            ("verify", ["--verify", p, "--gguf", ig, "--dry-run"]),
+            ("requant-dense-q6k", ["--requant-dense-q6k", p, "--out", o, "--force", "--dry-run"]),
+            ("exl3", ["--exl3", c, "--sections-from", p, "--out", o, "--force", "--dry-run"]),
+            ("sections-from-checkpoint", ["--sections-from", p, "--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("checkpoint", ["--checkpoint", c, "--out", o, "--force", "--dry-run"]),
+            ("inkling2-gguf", ["--gguf", ig, "--out", o, "--force", "--dry-run"]),
+        ]
+        for label, argv in cases:
+            with self.subTest(case=label):
+                code, stderr = self._run_main(argv)
+                self.assertEqual(code, 2, stderr)
+                self.assertTrue("--dry-run" in stderr or "takes" in stderr, stderr)
+                self._assert_untouched()
+
+    def test_rollback_and_inkling2_cli_subprocesses_do_not_truncate_or_overwrite(self):
+        script = str(Path(convert.__file__))
+        for argv in (
+            ["--into", str(self.pack), "--undo-dir", str(self.undo), "--roll-back", "--dry-run"],
+            ["--gguf", str(self.inkling_gguf), "--out", str(self.out), "--force", "--dry-run"],
+        ):
+            r = subprocess.run([sys.executable, script, *argv], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("--dry-run", r.stderr)
+            self._assert_untouched()
+
+    def test_inkling2_build_direct_rejects_dry_run(self):
+        import inkling2_gguf as IG
+        args = type("A", (), {"dry_run": True, "out": str(self.out), "force": True, "gguf": [str(self.inkling_gguf)]})()
+        with self.assertRaisesRegex(SystemExit, "dry-run"):
+            IG.build(args, convert.Job, convert.source_paths, convert.export_tokenizer, convert.fingerprint, convert.die)
+        self._assert_untouched()
+
+    def test_valid_gguf_dry_run_reaches_planners(self):
+        qwen_gguf = self.t / "qwen.gguf"
+        gw = GGUFWriter()
+        gw.add("general.architecture", "qwen4exp")
+        gw.write(qwen_gguf)
+        hy4_gguf = self.t / "hy4.gguf"
+        hw = GGUFWriter()
+        hw.add("general.architecture", "hy_v4_flash")
+        hw.write(hy4_gguf)
+        out_new = self.t / "planned.basalt"
+
+        with mock.patch.object(convert, "convert") as mock_convert, \
+                mock.patch.object(sys, "argv", ["convert.py", "--gguf", str(qwen_gguf), "--no-vision", "--out", str(out_new), "--dry-run"]):
+            convert.main()
+        mock_convert.assert_called_once()
+        self.assertTrue(mock_convert.call_args[0][0].dry_run)
+
+        with mock.patch.object(convert, "convert_bf16") as mock_bf16, \
+                mock.patch.object(sys, "argv", ["convert.py", "--gguf", str(hy4_gguf), "--nvfp4", "--hf-dir", str(self.ck), "--no-vision", "--out", str(out_new), "--dry-run"]):
+            convert.main()
+        mock_bf16.assert_called_once()
+        self.assertTrue(mock_bf16.call_args[0][0].dry_run)
+        self.assertFalse(out_new.exists())
 
 
 if __name__ == "__main__":

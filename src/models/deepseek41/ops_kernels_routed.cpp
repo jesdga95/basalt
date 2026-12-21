@@ -272,6 +272,15 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         kernels::wait_word(d_join_, jw.value, stream);
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
+    bool overlap_ok = true;
+    if (overlap_fn_) {
+        auto fn = overlap_fn_;
+        void* ctx = overlap_ctx_;
+        overlap_fn_ = nullptr;
+        overlap_ctx_ = nullptr;
+        overlap_ok = fn(ctx);
+    }
     // the CPU's share ran while the GPU works; its rows land in their rows
     if (cpu) join.now();
     if (reading) {
@@ -287,7 +296,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
-    return true;
+    return overlap_ok;
 }
 
 // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
@@ -558,6 +567,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         kernels::wait_word(d_join_, jw.value, stream);
     }
     weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+    bool overlap_ok = true;
+    if (overlap_fn_) {
+        auto fn = overlap_fn_;
+        void* ctx = overlap_ctx_;
+        overlap_fn_ = nullptr;
+        overlap_ctx_ = nullptr;
+        overlap_ok = fn(ctx);
+    }
     // the CPU's share ran while the GPU works; its rows land in the router index's row
     if (cpu) join.now();
     if (reading) {
@@ -573,7 +590,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
-    return true;
+    return overlap_ok;
 }
 
 bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err) {
@@ -585,8 +602,12 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     }
     const int nf = g_.n_ff_exp * std::max(g_.n_shared, 1);
     kernels::native_quantize_q8_1(x, sh_q1_, kAttnEmbd, T, stream);
-    kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
-    kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+    if (gt->type == 46 && up->type == 46) {
+        kernels::native_mxfp8_mmvq_pair(gt->ptr, up->ptr, sh_q1_, sh_g_, sh_u_, kAttnEmbd, nf, T, stream);
+    } else {
+        kernels::native_mmvq(gt->type, gt->ptr, sh_q1_, sh_g_, kAttnEmbd, nf, T, stream);
+        kernels::native_mmvq(up->type, up->ptr, sh_q1_, sh_u_, kAttnEmbd, nf, T, stream);
+    }
     kernels::swiglu_clamped(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_h_, 1, nf * T, nf * T, stream);
     kernels::native_quantize_q8_1(sh_h_, sh_q2_, nf, T, stream);
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);

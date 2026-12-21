@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import sys
+from unittest import mock
 import tempfile
 import unittest
 import urllib.error
@@ -17,7 +18,8 @@ from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unma
 from serve import service as service_module  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import CTX_SLACK, Service  # noqa: E402
+from serve.prompt import CTX_SLACK  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer, control_literals  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -89,6 +91,67 @@ class MaxTokens(unittest.TestCase):
         s2, _, n_in, _ = self.call("anthropic", "how many tokens is this?", max_tokens=8)
         self.assertEqual(s2, 200)
         self.assertEqual(b["input_tokens"], n_in)
+
+    def test_count_tokens_includes_visual_rows_without_generating(self):
+        class CountedVision:
+            mode = "cpu"                                 # the per-request media log names the encoder's mode
+
+            def __init__(self, directory):
+                self.directory = Path(directory)
+                self.files = []
+
+            def read(self, sources, allowed=None):
+                return [s.encode() if isinstance(s, str) else s for s in sources]
+
+            def encode(self, sources):
+                path = self.directory / f"req-{len(self.files)}.sve"
+                path.write_bytes(b"synthetic vision rows")
+                self.files.append(path)
+                return path, [7, 19][:len(sources)]
+
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": "Compare these two synthetic images."},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "YQ=="}},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "Yg=="}},
+        ]}]
+        with tempfile.TemporaryDirectory() as directory:
+            vision = CountedVision(directory)
+            with mock.patch.object(self.svc, "vision", vision):
+                with mock.patch.object(self.engine, "generate", wraps=self.engine.generate) as generated:
+                    status, counted = self.post("/v1/messages/count_tokens", {
+                        "model": "basalt", "messages": messages,
+                    })
+                    self.assertEqual(status, 200, counted)
+                    generated.assert_not_called()
+                self.assertEqual(len(vision.files), 1)
+                self.assertFalse(vision.files[0].exists())
+                with mock.patch.object(self.engine, "max_context", 8):
+                    status, oversized = self.post("/v1/messages/count_tokens", {"model": "basalt", "messages": messages})
+                    self.assertEqual(status, 200, oversized)
+                    self.assertEqual(oversized, counted)
+                    self.assertFalse(vision.files[-1].exists())
+                status, answer = self.post("/v1/messages", {
+                    "model": "basalt", "messages": messages, "max_tokens": 8,
+                })
+                self.assertEqual(status, 200, answer)
+                self.assertEqual(counted["input_tokens"], answer["usage"]["input_tokens"])
+
+    def test_count_tokens_counts_a_forced_call_opening(self):
+        # A forced tool_choice ends the prompt with the call's opening when thinking is off, so the count counts
+        # it: a count is the prompt /v1/messages reads, with or without media in the messages
+        tools = [{"name": "get_weather", "description": "the weather",
+                  "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}}]
+        choice = {"type": "tool", "name": "get_weather"}
+        msgs = [{"role": "user", "content": "what is the weather?"}]
+        for thinking in ({"type": "disabled"}, {"type": "enabled", "budget_tokens": 128}):
+            body = {"model": "basalt", "messages": msgs, "tools": tools, "tool_choice": choice,
+                    "thinking": thinking}
+            s, counted = self.post("/v1/messages/count_tokens", body)
+            self.assertEqual(s, 200, counted)
+            s2, _, n_in, _ = self.call("anthropic", "what is the weather?", tools=tools, tool_choice=choice,
+                                       thinking=thinking, max_tokens=8)
+            self.assertEqual(s2, 200)
+            self.assertEqual(counted["input_tokens"], n_in)
 
     def test_unset_budget_is_the_rest_of_the_context(self):
         cases = {"openai": [{"max_tokens": -1}, {"max_tokens": 0}, {}, {"max_tokens": None},
@@ -183,14 +246,21 @@ class FitMaxTokens(unittest.TestCase):
     def test_overshoot_is_clamped_to_the_room(self):
         for api in ("openai", "anthropic"):
             with self.subTest(api=api):
-                s, b, pt, ct = self.call(api, max_tokens=CTX)
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    s, b, pt, ct = self.call(api, max_tokens=CTX)
                 self.assertEqual(s, 200, b)
                 self.assertEqual(self.engine.last_max_new, CTX - CTX_SLACK - pt)
+                self.assertEqual(out.getvalue().count("shortened to"), 1)
+                self.assertIn(f"max_tokens {CTX} shortened to {CTX - CTX_SLACK - pt}", out.getvalue())
 
     def test_a_budget_that_fits_is_unchanged(self):
-        s, b, _, ct = self.call("openai", max_tokens=50)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            s, b, _, ct = self.call("openai", max_tokens=50)
         self.assertEqual(s, 200, b)
         self.assertEqual(self.engine.last_max_new, 50)
+        self.assertNotIn("shortened to", out.getvalue())
 
     def test_no_room_is_still_a_400(self):
         _, _, pt0, _ = self.call("openai", max_tokens=1)
@@ -878,6 +948,15 @@ class UnfinishedToolCall(unittest.TestCase):
     def test_a_whole_call(self):
         whole = {"path": "notes.txt", "content": "all of it"}
         a = self.answers(self.WHOLE)
+        self.assertEqual((a["openai", False][0], [json.loads(x) for x in a["openai", False][1]]), ("tool_calls", [whole]))
+        self.assertEqual((a["openai", True][0], json.loads(a["openai", True][1])), ("tool_calls", whole))
+        self.assertEqual(a["anthropic", False], ("tool_use", [whole]))
+        self.assertEqual((a["anthropic", True][0], json.loads(a["anthropic", True][1])), ("tool_use", whole))
+
+    def test_literal_parameter_closers(self):
+        content = "a\n</parameter>\nb\n</parameter>"
+        whole = {"path": "notes.txt", "content": content}
+        a = self.answers(self.CALL + content + "\n</parameter>\n</function>\n</tool_call>")
         self.assertEqual((a["openai", False][0], [json.loads(x) for x in a["openai", False][1]]), ("tool_calls", [whole]))
         self.assertEqual((a["openai", True][0], json.loads(a["openai", True][1])), ("tool_calls", whole))
         self.assertEqual(a["anthropic", False], ("tool_use", [whole]))

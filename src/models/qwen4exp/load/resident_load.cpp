@@ -1,4 +1,6 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/kernels/cpu/expert_layout.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -36,7 +38,14 @@ int resident_load(Context& context) {
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
-    if (o.resident_cpu_experts) {
+    const bool tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
+    const bool skip_uma_resident = !tp_all_vram && basalt::core::current_device_integrated() && cache_fill_bytes >= expert_total_bytes &&
+                                   stages.empty() && !o.resident_budget_given;
+    if (o.resident_cpu_experts && skip_uma_resident) {
+        if (o.serve) basalt::platform::watch_resident_ram(false, 0);
+        basalt::log::info("basalt generate", "integrated GPU holds all %lld experts in VRAM; skipping duplicate resident RAM copy",
+                          (long long) xcache.resident());
+    } else if (o.resident_cpu_experts && !tp_all_vram) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
             return fatal_start_error(
@@ -100,9 +109,51 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
+        // Only split stages read FileExpertSource device aliases from another card; single/peer read from the main card.
+        src.set_complement_all_devices(!stages.empty());
         if (o.serve) basalt::platform::stop_memory_watchdog();
+        // Peer-exclusive victim quota (see #2339): per layer, reserve eligible eviction victims the prompt
+        // backing may not consume, so peer promotions keep a cold, unbacked victim available in each layer.
+        std::vector<int64_t> victim_quota;
+        const std::vector<int64_t>* victim_quota_ptr = nullptr;
+        int64_t prompt_lend_from = -1, prompt_lend_hi = -1;
+        if (o.peer_exclusive && adapt_fast_on && stages.empty() && o.prefill_auto_fit && lend_from >= 0) {
+            prompt_lend_from = lend_from;
+            // Live elastic-KV reclaim unmaps whole tail segments and can overshoot the planned tail;
+            // keep quota candidates a margin below the planned boundary.
+            constexpr int64_t kKvTailMarginSlots = 64;
+            prompt_lend_hi = kv_tail_slots > 0
+                                 ? std::max<int64_t>(lend_from, xcache.full_slots() - kv_tail_slots - kKvTailMarginSlots)
+                                 : xcache.full_slots();
+            victim_quota.assign((size_t) g.n_layers, 0);
+            std::vector<int64_t> peer_only_l((size_t) g.n_layers, 0), prompt_prim((size_t) g.n_layers, 0);
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            bool uniform_capacity = true;
+            for (int32_t layer = 0; layer < g.n_layers; ++layer)
+                uniform_capacity = uniform_capacity && !lay.has_per_expert(layer);
+            for (const auto& pr : peer_only)
+                if (pr.first >= 0 && pr.first < g.n_layers) ++peer_only_l[(size_t) pr.first];
+            for (int32_t layer = 0; layer < g.n_layers; ++layer)
+                for (int32_t e = 0; e < g.n_expert; ++e) {
+                    const int64_t slot = xcache.slot_of(layer, e);
+                    if (slot >= prompt_lend_from && slot < prompt_lend_hi) ++prompt_prim[(size_t) layer];
+                }
+            for (int32_t layer = 0; layer < g.n_layers; ++layer) {
+                // A saturated round attempts 4*adapt_swaps promotions in total; reserving adapt_swaps/4 per
+                // layer covers the demand concentrated in hot layers, bounded by the peer population and
+                // the prompt-region primaries the layer can supply.
+                victim_quota[(size_t) layer] =
+                    std::min({(int64_t) o.adapt_swaps / 4, peer_only_l[(size_t) layer],
+                              prompt_prim[(size_t) layer]});
+            }
+            // Variable-capacity (per-expert-sized) layers: a reserved slot may be too small for the
+            // incoming expert, so the reserve validity is unproven there; stay quota-free.
+            if (uniform_capacity) victim_quota_ptr = &victim_quota;
+        }
         bool resident_ok = src.plan_cache_complement(*context.reads, xcache, err, o.resident_pin, gpu_only, lend_from,
-                                                     resident_headroom, o.resident_budget, &rank);
+                                                     resident_headroom, o.resident_budget, &rank,
+                                                     false, o.gpus.mode != basalt::program::GpuMode::One,
+                                                     victim_quota_ptr, prompt_lend_from, prompt_lend_hi);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             whole_err = err;

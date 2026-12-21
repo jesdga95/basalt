@@ -46,11 +46,12 @@ class EngineSlots:
                 step = 0.2 if stop_ev is not None else 5.0
                 wait = min(step, end - time.monotonic())
                 if silence:
-                    wait = min(wait, heard + silence - time.monotonic())
+                    deadline = max(heard, getattr(self, "batch_progress", 0.0)) + silence
+                    wait = min(wait, deadline - time.monotonic())
                 try:
                     line = q.get(timeout=max(0.0, wait))
                 except queue.Empty:
-                    if silence and time.monotonic() >= heard + silence:
+                    if silence and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + silence:
                         self._batch_timeout(proc, f"the engine stopped answering BSTOP for slot {slot}")
                         return "gone", None
                     if stop_ev is not None and not self.alive():
@@ -95,20 +96,28 @@ class EngineSlots:
     def _note_bdone(self, slot: int, f: list[str]):
         """Keep a slot's draft counts from its BDONE line (optional trailing accepted, offered; None when absent)."""
         known = len(f) >= 7 and f[5].isdigit() and f[6].isdigit()
-        self.slot_drafts[slot] = (int(f[5]) if known else None, int(f[6]) if known else None, time.time())
+        counts = (int(f[5]) if known else None, int(f[6]) if known else None, time.time())
+        lock = getattr(self, "_slot_drafts_lock", None)
+        if lock is not None:
+            with lock:
+                self.slot_drafts[slot] = counts
+        else:
+            self.slot_drafts[slot] = counts
 
     def _bdone_last(self, f: list[str]):
         """This thread's `last` after a BDONE: finish, decode ms and the request's own draft counts and windows
         (optional trailing accepted, offered, windows; without them they are unknown, never an earlier run's)."""
         if len(f) < 5 or not isinstance(self.last, dict):
             return
-        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded")}
+        prev = {k: v for k, v in self.last.items() if k not in ("drafts_accepted", "drafts_offered", "windows", "hits", "lookups", "offloaded", "file_reads")}
         counts = {"drafts_accepted": int(f[5]), "drafts_offered": int(f[6])} \
             if len(f) >= 7 and f[5].isdigit() and f[6].isdigit() else {}
         if len(f) >= 8 and f[7].isdigit():
             counts["windows"] = int(f[7])
         if len(f) >= 11 and all(x.isdigit() for x in f[8:11]):   # the request's expert lookups (none counted: all zero)
             counts.update(hits=int(f[8]), lookups=int(f[9]), offloaded=int(f[10]))
+            if len(f) >= 12 and f[11].isdigit():                  # the lookups whose expert came off the SSD
+                counts.update(file_reads=int(f[11]))
         self.last = {**prev, **counts, "finish": f[3], "decode_ms": float(f[4]),
                      "generated": int(f[2]) if f[2].isdigit() else self.last.get("generated")}
 
@@ -163,6 +172,8 @@ class EngineSlots:
                 # the read count of the whole request belongs beside the read time of all its runs, else a later run
                 # that re-reads almost nothing reports a stamp-sized prompt_ms for the whole prompt
                 last["prompt_ms"] = self.read_ms
+            if self.net_read is not None:
+                last["read_ms"], last["read_n"] = self.net_read
             first.clear()
         self._carry_drafts(carry, final)
 
@@ -171,9 +182,15 @@ class EngineSlots:
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
-        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: let requests
-        already waiting go first."""
-        entry = [plen]
+        """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave
+        way. Requests under half its length pass it; longer ones wait for it, so long reads do not take turns."""
+        entry = [plen, int(after_epoch is not None)]
+
+        def shorter() -> bool:      # a much shorter request waits (slot_cv held)
+            return any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
+
+        def gave_way() -> bool:     # a read this request may not pass waits (slot_cv held)
+            return not entry[1] and any(e[1] and e[0] < plen * 2 for e in self.wait_lens)
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -185,15 +202,15 @@ class EngineSlots:
                     # engine gone and not restarting: end now rather than wait for lines nobody will answer
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
-                    turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
+                    turn = after_epoch is None or self.ctl_epoch > after_epoch or not shorter()
                 if turn and self.ctl.acquire(timeout=0.5):
                     # a much shorter waiting request goes first: a decoder asking again is not held behind long reads
                     with self.slot_cv:
-                        shorter = any(e is not entry and e[0] * 2 <= plen for e in self.wait_lens)
-                    if self.alive() and not shorter:
+                        behind = shorter() or gave_way()
+                    if self.alive() and not behind:
                         acquired = True
                         break
-                    self.ctl.release()                  # died or restarting while acquiring, or a shorter one goes first
+                    self.ctl.release()                  # died or restarting while acquiring, or another goes first
                     turn = False
                 if not turn:
                     with self.slot_cv:
@@ -297,9 +314,9 @@ class EngineSlots:
         except (IndexError, ValueError):
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
 
-    def _meet(self, handle: int, born: int) -> list[int]:
-        """Per slot, the tokens of the held prompt its idle conversation covers (the engine's matching); the caller
-        holds the control lines. The engine's counts of what each idle slot holds also correct ours."""
+    def _meet(self, handle: int, born: int) -> tuple[list[int], set[int]]:
+        """The tokens each slot covers and the slots whose latest turn this prompt keeps. The caller holds the
+        control lines. The engine's counts of what each idle slot holds also correct ours."""
         self._send(f"PMATCH {handle}")
         line = self._drain_control("PMATCH", born=born)
         if line is None:
@@ -307,22 +324,27 @@ class EngineSlots:
         if line.startswith("ERR"):
             raise request_err(line[4:].strip())
         meet = [0] * self.batch
+        turns = set()
         try:
             for b, w in enumerate(line.split()[2:self.batch + 2]):
+                if w.endswith(":turn"):
+                    turns.add(b)
+                    w = w.removesuffix(":turn")
                 match, held = (int(v) for v in w.split(":"))
                 meet[b] = match
                 if not self.slot_busy[b]:
                     self.slot_held[b] = held
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
-        return meet
+        return meet, turns
 
     def queue_depth(self) -> int:
         """Requests waiting for the engine or a free slot."""
         with self.slot_cv:
             return self.waiting + len(self.admission)
 
-    def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False) -> int | None:
+    def pick_slot(self, meet: list[int], size: int, session: str | None = None, pin_session: bool = False,
+                  turns=(), prefer: int | None = None) -> int | None:
         """A free slot for a prompt of `size` tokens (caller holds slot_cv; `meet`: the tokens of it each slot's idle
         conversation covers, as the engine matched them): one of this session's own slots whose conversation this
         prompt continues first (the longest held prefix - a conversation stays where its K/V sits), then an unowned
@@ -330,8 +352,11 @@ class EngineSlots:
         own slot, and only then another session's: that owner lost its conversation.  None when none is free.
         With `pin_session` (per-request `x-session-conversations: 1`), the session stays on its own slot: waits if
         that slot is busy and reuses it on a new conversation rather than taking an unowned slot.
-        A prompt continues a slot's conversation only when it covers everything that slot holds: one that shares a
-        head with a longer idle conversation saves a few tokens and would cost that conversation its K/V.
+        A session may also continue its own latest turn checkpoint when the client omits the reply's thinking.
+        A shared system prompt alone does not continue a conversation.
+        `prefer` (see `slot_hint`): the slot this request's last pass ended in. Where no free slot holds a start of the
+        prompt, it is taken instead of the least recently used one (that would wipe another conversation), when it covers
+        some of the prompt and is this session's or unowned.
         Read-only: `claim_slot` records the choice."""
         if pin_session and session is not None:
             if any(self.slot_busy[b] and self.slot_owner.get(b) == session for b in self.slot_order):
@@ -346,10 +371,9 @@ class EngineSlots:
             return bool(cancelled and b < len(cancelled) and cancelled[b])
 
         def held_prefix(b):
-            # all of what the slot holds, or nothing: a prompt that shares a head with a longer idle conversation would
-            # read a few tokens less and cost that conversation its K/V, so the slot holding nothing goes first
             m = meet[b]
-            return m if 0 < m < size and m >= self.slot_held[b] else 0
+            own_turn = b in turns and session is not None and self.slot_owner.get(b) == session
+            return m if 0 < m < size and (m >= self.slot_held[b] or own_turn) else 0
 
         def shared_head(b):
             # a start the prompt shares with a slot's idle conversation without continuing all of it (a system prompt
@@ -364,17 +388,69 @@ class EngineSlots:
             head = max(pool, key=lambda b: (shared_head(b), is_cancelled(b), -self.slot_used[b]))
             if shared_head(head) > 0:
                 return head
+            if prefer in pool and 0 < meet[prefer] and self.slot_owner.get(prefer) in (None, session):
+                return prefer
             return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
+        unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if mine:
             top = best(mine)
-            if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0:
+            # the hint only stands in for the least recently used slot: an unowned slot holding a start of the prompt
+            # ranks above it, as it ranks above that slot
+            hinted = top == prefer and meet[top] > 0 and not any(held_prefix(b) or shared_head(b) for b in unowned)
+            if pin_session or held_prefix(top) > 0 or (is_cancelled(top) and shared_head(top) > 0) or self.slot_held[top] == 0 \
+                    or hinted:
                 return top
-        unowned = [b for b in free if b not in self.slot_owner]   # slot_owner is keyed by slot
         if unowned:
             return best(unowned)
         return best(mine or free)
+
+    def stamp_slot(self, stamps, slot: int) -> None:
+        """A request's pass ended in `slot` (which `_hold` just updated): the next pass finds its conversation there.
+        `stamps` is the request's own dict, so no other request reads it."""
+        if stamps is not None:
+            stamps["last_slot"] = (slot, self.gen, self.slot_epoch[slot])
+
+    def slot_hint(self, stamps) -> int | None:
+        """The slot a request's last pass ended in, if nobody has used it since: same engine generation, the epoch the
+        pass left, not busy (caller holds slot_cv).  None otherwise."""
+        h = stamps.get("last_slot") if stamps is not None else None
+        if h is None or h[1] != self.gen:
+            return None
+        b = h[0]
+        if not 0 <= b < min(len(self.slot_epoch), len(self.slot_busy)) or self.slot_epoch[b] != h[2] or self.slot_busy[b]:
+            return None
+        return b
+
+    def slot_choice_note(self, slot: int, meet: list[int], size: int, session: str | None = None,
+                         turns=()) -> str | None:
+        """Why a prompt of `size` tokens went to `slot` while another slot of this session (or one no session owns) holds
+        a longer start of it (at least SHARED_HEAD_MIN tokens), else None. Moving off that slot reads the start again unless the engine can copy it
+        from there, so the server log says which rule moved it."""
+        if not meet:
+            return None
+        eligible = [b for b in range(len(meet)) if self.slot_owner.get(b) in (None, session)]
+        if not eligible:
+            return None
+        best = max(eligible, key=lambda b: meet[b])
+        m = meet[best]
+        if best == slot or m < SHARED_HEAD_MIN or m <= meet[slot]:
+            return None
+        held = self.slot_held[best]
+        if self.slot_busy[best]:
+            why = "it is busy"
+        elif m < held and best not in turns:
+            why = f"the prompt parts from it at token {m} of {held} and no turn checkpoint of it ends there"
+        else:
+            why = "a slot that holds less of it ranks first"
+        return (f"slot {slot} takes a prompt of {size} tokens (holds {meet[slot]} of it); slot {best} holds {m} of "
+                f"them ({held} held) but is not continued: {why}")
+
+    def note_slot_choice(self, slot: int, meet: list[int], size: int, session: str | None = None, turns=()) -> None:
+        line = self.slot_choice_note(slot, meet, size, session, turns)
+        if line is not None:
+            print(f"[server] {line}", flush=True)
 
     def claim_slot(self, slot: int, session: str | None) -> None:
         """Bind `slot` to `session` (caller holds slot_cv), dropping whoever held it: one slot, one owner.  A session
