@@ -434,9 +434,9 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         files = {n: (tdir / n).read_bytes() for n in modelfile.TOKENIZER_SECTIONS if (tdir / n).exists()}
     if not a.mock_engine:
         missing = [n for n in TOKENIZER_NEEDED if n not in files]
-        if missing:                                     # the tokenizer is built at the first request: a pack without
+        if missing:                                     # check the pack before deferring tokenizer construction
             raise ModelError(f"tokenizer missing: {', '.join(missing)}" if cfg.get("tokenizer") is not None
-                             else f"tokenizer missing: {a.tokenizer}/vocab.json")   # one fails here instead
+                             else f"tokenizer missing: {a.tokenizer}/vocab.json")
         try:
             import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
         except ModuleNotFoundError as e:
