@@ -335,11 +335,12 @@ public:
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
-    /// makes `main` wait for them.
+    /// makes `main` wait for them. A direct file fetch also marks cold CPU misses in `reading`: wait
+    /// with await_reads() and finish the CPU batch before the next lookup reuses the staging ring.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
-    void await_fetch(cudaStream_t main);
+    bool await_fetch(cudaStream_t main, std::string& err);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
@@ -695,7 +696,7 @@ private:
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
-    int64_t read_ = 0;                      ///< experts read into the RAM tier
+    int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
@@ -725,6 +726,36 @@ private:
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
+
+    // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a
+    // unified-memory GPU by reading misses via FileReads into a small shared device-accessible host ring and copying
+    // them inline on the caller's stream into permanent VRAM slots via copy_spans_sm.
+    struct DirectPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t vram_slot = -1;
+        int stage_slot = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr int kStageSlots = 16;
+    bool direct_vram_ssd_ = false;
+    uint8_t* stage_buf_ = nullptr;
+    const uint8_t* stage_dev_ = nullptr;
+    uint64_t stage_mapped_ = 0;             ///< > 0 when backed by vmm::alloc_host; 0 when cudaHostAllocMapped
+    uint64_t stage_stride_ = 0;             ///< 4096-byte aligned slot stride for unbuffered file reads
+    uint64_t stage_bytes_ = 0;              ///< total ring bytes
+    int stage_head_ = 0;
+    cudaEvent_t stage_ev_[kStageSlots] = {};
+    bool stage_in_flight_[kStageSlots] = {};
+    std::vector<DirectPending> direct_pending_;
+    bool open_direct_staging(uint64_t max_blob);
+    void close_direct_staging();
+    void wait_stage_all();
+    void drain_direct_pending();
+    void seed_direct_ext();
+    int fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const int* start);
+    bool await_direct_ssd(cudaStream_t main, std::string& err);
+
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)
