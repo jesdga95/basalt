@@ -164,6 +164,7 @@ public:
     void kv_trim(int64_t positions) override;
     void kv_room_take() override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t running_bytes() const override;

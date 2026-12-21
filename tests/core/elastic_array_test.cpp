@@ -168,6 +168,43 @@ int main() {
         pk.trim(0, shared);
         check(pk.backing() == 0 && shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "trim(0) gives everything back");
     }
+    {   // PooledKv::fits_after: two sessions over one pool (fixed state + unmapped reservation + cells)
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(10 * gran);
+        basalt::core::PooledKv a, b;
+        check(a.add(gran, 16, err) != nullptr && a.add_fixed(gran, err) != nullptr, "session a");
+        check(b.add(gran, 16, err) != nullptr && b.add_fixed(gran, err) != nullptr, "session b");
+        a.set_unmapped(gran);
+        b.set_unmapped(gran);
+        bool refused = false;
+        // a holds 4 cells + 1 fixed + 1 unmapped = 6 granules (4 free)
+        check(a.back(4, shared, nullptr, refused, err) && a.pool_held() == 6 * gran, "a backs 6 granules");
+        check(b.pool_held() == 0 && shared.pool.free() == 4 * gran, "b holds nothing, 4 granules free");
+        // b needs 2 cells + 1 fixed + 1 unmapped = 4 granules: fits now (-1, not pool-limited)
+        check(b.fits_after(2, shared, a) == -1, "b already fits in free room");
+        // b needs 5 cells + 1 fixed + 1 unmapped = 7 granules: refused beside a, fits once a leaves (4 + 6 = 10 >= 7)
+        check(!b.back(5, shared, nullptr, refused, err) && refused, "b refused beside a");
+        check(b.fits_after(5, shared, a) == 1, "b fits once a leaves");
+        // b needs 9 cells + 1 fixed + 1 unmapped = 11 granules: still short even once a leaves (10 < 11)
+        check(b.fits_after(9, shared, a) == 0, "b still short even after a leaves");
+        a.trim(0, shared);
+        check(a.pool_held() == 0 && shared.pool.free() == 10 * gran, "a leaves pool");
+        check(b.back(5, shared, nullptr, refused, err), "b backs after a leaves");
+        b.trim(0, shared);
+    }
+    {   // ElasticArray::reclaimable(keep) matches what trim(keep) actually releases
+        ElasticArray e;
+        check(e.open(gran * 8, err, 1) && e.ensure(gran * 2, 0, err) && e.ensure(gran * 5, 0, err) && e.backed() == 5 * gran,
+              "open two extents totaling 5 granules");
+        check(e.reclaimable(0) == 5 * gran, "reclaimable(0) is full backing");
+        check(e.reclaimable(2 * gran) == 3 * gran, "reclaimable(2 granules) leaves the first extent");
+        check(e.reclaimable(5 * gran) == 0, "reclaimable(backed) is 0");
+        const uint64_t before = e.backed();
+        e.trim(2 * gran);
+        check(before - e.backed() == 3 * gran && e.reclaimable(2 * gran) == 0, "trim(2 granules) matches reclaimable");
+        e.trim(0);
+        check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
+    }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;
