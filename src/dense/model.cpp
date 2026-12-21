@@ -178,6 +178,39 @@ size_t chunk_bytes(const Geometry& g, size_t T = kChunk) {
 
 }  // namespace
 
+bool attach_tier(Model& m, std::string& err) {
+    if (!m.o.tier) return true;
+    const Geometry& g = m.g;
+    const int tier_layers = g.n_layers + (m.w.mtp.present ? 1 : 0);
+    core::TierExpertsShape shape;
+    shape.name = m.o.arch;
+    shape.n_layers = tier_layers;
+    shape.n_expert = g.moe_experts;
+    shape.k = g.moe_used;
+    shape.width = g.n_embd;
+    shape.staged = m.o.stage_experts > 0;
+    if (!m.o.tier->attach(err) || !(m.tier_experts = core::TierExperts::make(shape, *m.o.tier, m.o.tier_rows, err))) {
+        err = m.o.arch + ": " + err;
+        return false;
+    }
+    // a prompt chunk stages the body's layers (the drafter's experts never run in a chunk)
+    const uint64_t blob = kernels::moe::blob_bytes(g.n_embd, g.moe_ff);
+    void* tabs = nullptr;
+    if (cudaMalloc(&tabs, (size_t) g.n_layers * g.moe_experts * sizeof(unsigned long long)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = m.o.arch + ": out of device memory for the prompt's expert tables";
+        return false;
+    }
+    m.owned.push_back(tabs);
+    m.stage_tabs = (unsigned long long*) tabs;
+    if (!m.staging.init(g.n_layers, g.moe_experts, m.o.stage_slot, std::vector<uint64_t>((size_t) g.n_layers, blob),
+                        m.o.stage_experts, err)) {
+        err = m.o.arch + ": " + err;
+        return false;
+    }
+    return true;
+}
+
 bool attach_drafter(Model& m, std::string& err) {
     if (m.drafter_steps.empty()) return true;
     void* tmp = nullptr;
@@ -507,6 +540,13 @@ uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDra
     return b;
 }
 
+uint64_t tier_scratch_bytes(const Geometry& g) {
+    // the routed experts' scratch (the tile path's, and a window's rows) and a prompt chunk's: what the tier's room counts
+    // beside the rest of the model, so the card keeps h of each layer's experts in what is left
+    if (g.moe_experts == 0) return chunk_bytes(g, kChunk);
+    return moe_scratch_bytes(g, kMoeTile, true) + moe_scratch_bytes(g, (size_t) kBatch, false) + chunk_bytes(g, kChunk);
+}
+
 uint64_t q8_planes_bytes(int type, int64_t rows, int64_t cols) {
     return type == 8 && cols % 256 == 0 && rows > 0 ? (uint64_t) rows * (uint64_t) cols / 32 * 34 : 0;
 }
@@ -523,7 +563,10 @@ uint64_t pool_position_bytes(const Model& m) { return position_bytes(m.g, m.o); 
 uint64_t pool_room(const Model& m, uint64_t reserve) {
     size_t free_b = 0, total_b = 0;
     core::gpu_mem_info(&free_b, &total_b);
-    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g));
+    // an expert tier's prompt stages up to stage_experts of a layer's experts in two buffers (core::ExpertStaging): that
+    // room must be free before the pool takes it
+    const uint64_t staging = m.o.tier ? 2 * (uint64_t) m.o.stage_experts * m.o.stage_slot + 4096 : 0;
+    const uint64_t spare = reserve + pool_spare_bytes(m.o) + (m.chunk_ready ? 0 : chunk_bytes(m.g)) + staging;
     return free_b > spare ? free_b - spare : 0;
 }
 }  // namespace

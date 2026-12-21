@@ -233,6 +233,10 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
               std::to_string(kernels::kWindowSegsMax) + ")";
         return false;
     }
+    if (m_.tier_experts && !m_.tier_experts->begin_window(v.stream, err)) {   // as forward_window's
+        err = m_.o.arch + ": " + err;
+        return false;
+    }
     for (int i = 0; i < v.n; ++i) {
         Session& se = *static_cast<Session*>(v.ss[i]);
         if (se.drafter_)
@@ -257,6 +261,10 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
+    if (m_.tier_experts && i == 0) {   // once a window, after its launch (as forward_window's)
+        m_.tier_experts->issue_copies();
+        m_.tier_experts->end_window(v.w.rows, v.stream);
+    }
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
     const WindowScratch& b = m_.ws;

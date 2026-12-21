@@ -23,6 +23,12 @@
 #include <string>
 #include <vector>
 
+namespace basalt {
+namespace core {
+class ExpertTier;   // basalt/core/expert_tier.hpp: held by pointer here, so the header stays free of it
+}  // namespace core
+}  // namespace basalt
+
 namespace basalt::dense {
 
 // the most rows a batch window (several sessions' windows) holds: two of the window products' groups (wgemm::kRows), so
@@ -68,6 +74,7 @@ struct Layer {
     const uint16_t* router = nullptr;
     const uint8_t* experts = nullptr;
     const unsigned long long* expert_blobs = nullptr;   ///< device [moe_experts]: each expert's blob address (moe_plan's)
+    int tier_layer = -1;   ///< the layer's place in the expert tier (Options::tier: its experts' tables and staging), -1: none
 };
 
 /// The drafter layer a pack may carry (multi-token prediction): fc(concat(norm_e(embed(next)), norm_h(hidden))),
@@ -162,10 +169,20 @@ struct Options {
     int layer_begin = 0, layer_end = 0;
     core::FileRange mmproj;             ///< the vision projector (vision/mmproj)
     std::string arch;                   ///< the architecture name, for messages
+    /// The routed experts where an expert tier keeps them (the adapter's, opened in the start's plan): the card holds some
+    /// (core/tier_experts.hpp) and a prompt chunk stages them on the card (core/expert_staging.hpp).  Null: every expert in
+    /// the model is on the card.
+    core::ExpertTier* tier = nullptr;
+    float* tier_rows = nullptr;         ///< mapped [kernels::kBellPairs][n_embd]: the CPU pool's rows of a window's pairs
+    int stage_experts = 0;              ///< the most experts a layer may have off the card in a prompt's staging
+    uint64_t stage_slot = 0;            ///< a staging place's bytes
 };
 
 class Model;
 void destroy(Model* m);
+/// With Options::tier, once the start's reads have run: the tier's placement into the decode windows' tables and the
+/// prompt chunk's staging of the experts the card does not hold.
+bool attach_tier(Model& m, std::string& err);
 struct ModelDeleter {
     void operator()(Model* m) const { destroy(m); }
 };
@@ -254,6 +271,9 @@ int64_t mtp_head_rows(int head_type, int64_t head_rows, int64_t n_vocab);
 /// Device bytes a one-card start of `o` holds beside its weights and its sessions: the decode windows' arena, the prompt
 /// workspaces of a full chunk, the routed experts' scratch, and the prompt copies of streamed or NVFP4 cells.
 uint64_t start_scratch_bytes(const Geometry& g, const Options& o, const BlockDrafter& bd);
+/// The routed experts' scratch (the tile path's, and a window's rows) and a prompt chunk's: what an expert tier's room
+/// counts beside the rest of the model, so the card keeps h of each layer's experts in what is left.
+uint64_t tier_scratch_bytes(const Geometry& g);
 /// What a two-card layer split divides for `o` (its sessions, context and drafter): per layer its weights (`layer_weights`)
 /// and every slot's cells and state there; per card what it holds whatever its layers: the main card `main_weights` (head,
 /// norms, drafter), the shared scratch, each slot's rest and the hand-off buffers, the second card its scratch and landing

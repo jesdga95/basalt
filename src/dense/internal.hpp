@@ -1,7 +1,10 @@
 // src/dense/internal.hpp - the dense stack's model, session state and forward passes (see basalt/dense/model.hpp).
 #pragma once
 
+#include "basalt/core/expert_staging.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/tier_experts.hpp"
+#include "basalt/kernels/expert_bell.hpp"
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
@@ -214,6 +217,11 @@ public:
     std::unique_ptr<vision::CudaEncoder> encoder;
     BlockDrafter bd_dec;                         // the block drafter as decode windows run it (its products in Q8 planes)
     Linear mtp_head;                             // the MTP drafter's head rows (mtp_vocab) as NVFP4 planes, when made (w null: none)
+    // an expert tier's experts: the card holds some and the rest live in RAM or the pack's file, with their tables
+    // (device [tier layers][moe_experts]) and the prompts' staging of them
+    std::unique_ptr<core::TierExperts> tier_experts;
+    core::ExpertStaging staging;
+    unsigned long long* stage_tabs = nullptr;
     std::vector<void*> owned;                    // device buffers the model allocated (Q8 plane copies, a wider workspace)
     std::vector<std::function<bool(void*)>> drafter_steps;   // bd_dec's forms, made once the weights have landed (attach_drafter)
     size_t drafter_tmp = 0;                      // the scratch they go through

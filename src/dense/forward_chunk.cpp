@@ -152,6 +152,26 @@ bool forward_chunk(Model& m, SessionState& st, const int32_t* tokens, const floa
                    const int32_t* pos3, std::string& err, bool paced) {
     if (m.split) return split_chunk(m, st, tokens, rows, T, pos, pos3, err);
     if (!m.ensure_chunk(err)) return false;
+    // an expert tier: the routed experts off the card staged on it for this chunk (the tier's queued copies land first),
+    // the staging freed once the chunk has run
+    struct Staged {
+        Model& m;
+        cudaStream_t s;
+        bool on = false;
+        ~Staged() {
+            if (!on) return;
+            cudaStreamSynchronize(s);
+            m.staging.end();
+        }
+    } staged{m, st.stream};
+    if (m.tier_experts) {
+        if (!m.tier_experts->prompt_begin(st.stream, err) || !m.staging.begin(*m.o.tier, m.stage_tabs, st.stream, err)) {
+            err = m.o.arch + ": " + err;
+            return false;
+        }
+        staged.on = true;
+        m.staging.prime();
+    }
     chunk_start(m, st, tokens, rows, T, pos3);
     const BlockDrafter* taps = m.o.drafter == Drafter::Block ? &m.w.dflash : nullptr;
     if (!paced) {

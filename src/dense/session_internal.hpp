@@ -95,7 +95,8 @@ protected:
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override;
 
 public:
-    int prefill_window_rows() const override { return m_.split || m_.prompt_split ? 0 : kChunk; }
+    // an expert tier's prompt stages its experts on the card and borrows the tier's room, so it reads alone, between windows
+    int prefill_window_rows() const override { return m_.split || m_.prompt_split || m_.o.tier ? 0 : kChunk; }
     // session_prompt.cpp
     Result prefill_chunk(const model::PrefillRequest& r) override;
 

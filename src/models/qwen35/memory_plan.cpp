@@ -111,7 +111,32 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
         const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
         const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
+        // The experts go to an expert tier when they do not fit the card beside the rest of the model (plan_experts makes
+        // the same call). A tiered pack's experts are not one allocation on the card: the tier keeps h of each layer's
+        // experts there and the rest in RAM or the pack's file, so only the homes and the staging's room are charged here.
+        const uint64_t expert_bytes = layer * layers;
+        const uint64_t beside = c.weights + dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
+                                (o.kv_pool ? dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident)
+                                           : (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident)) +
+                                dense::start_scratch_bytes(g, o, bd) + ((uint64_t) std::max(req.vram_reserve_mib, 0) << 20) +
+                                dense::pool_spare_bytes(o);
+        const bool tiered = req.diag_tier_vram >= 0 || expert_bytes + beside > c.free;
+        if (tiered) {
+            // the tier's homes: the experts it keeps on the card, and a prompt's staging room beside them
+            const uint64_t blob = layer / (uint64_t) g.moe_experts, slot = (blob + 255) / 256 * 256;
+            const uint64_t left = c.free > c.weights ? c.free - c.weights : 0;
+            int64_t h = 0;
+            if (req.diag_tier_vram >= 0)
+                h = std::min<int64_t>(req.diag_tier_vram, g.moe_experts);
+            else if (left > 2 * (uint64_t) g.moe_experts * slot && layers * slot > 2 * slot)
+                h = (int64_t) ((left - 2 * (uint64_t) g.moe_experts * slot) / (layers * slot - 2 * slot));
+            h = std::min<int64_t>(h, g.moe_experts);
+            const int stage = (int) (g.moe_experts - h);
+            c.weights += core::cuda_malloc_bytes((uint64_t) h * layers * slot);
+            c.reserve += core::cuda_malloc_bytes(2 * (uint64_t) stage * slot);
+        } else {
+            c.weights += core::cuda_malloc_bytes(expert_bytes);
+        }
         copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
         // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
         for (const TensorInfo& t : gg.tensors()) {
