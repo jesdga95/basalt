@@ -76,7 +76,9 @@ bool SessionRuntime::swap_in(int b) {
                 const std::string line = sessions_[(size_t) i]->kv_pool_line();
                 if (!o2.active && line.find("backs 0 MiB") != std::string::npos) continue;
                 owners += " | slot " + std::to_string(i) + (o2.active ? "" : " idle") + (o2.swapped ? " swapped" : "") +
-                          (o2.cached ? " cached" : "") + " p=" + std::to_string(o2.p) + " " + line;
+                          (o2.partial ? " partial" : "") + (o2.cached ? " cached" : "") +
+                          (park_refused(i) ? " park-refused" : "") + " idle=" + std::to_string((int)(busy_now() - o2.idle_busy)) +
+                          "s p=" + std::to_string(o2.p) + " " + line;
             }
             basalt::log::warn("basalt serve", "KV pool: slot %d cannot resume at %lld positions (%s)%s", b, (long long) sl.p,
                               backed.message.c_str(), owners.c_str());
