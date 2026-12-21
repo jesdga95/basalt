@@ -13,6 +13,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <cmath>
 #include <utility>
@@ -57,8 +58,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) keys << 17) | ((uint64_t) ex->all_on_card() << 16) |
-                                 ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 ok = it->second.launch(stream_, err);
