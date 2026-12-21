@@ -91,7 +91,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             !lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim) ||
             !lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim))
             return false;
-        norm_rope(m.Kc, 512, 256, m.Kc, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }

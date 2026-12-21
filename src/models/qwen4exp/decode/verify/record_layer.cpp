@@ -519,9 +519,10 @@ bool Verifier::WindowRecorder::pre(size_t k) {
                 const LoopSharedLora sl{loop_lora(v_.lp_, *cur, kLoopShGate), loop_lora(v_.lp_, *cur, kLoopShUp),
                                         loop_lora(v_.lp_, *cur, kLoopShDown), lora_tmp(kLoopShGate)};
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
-                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
+                                    v_.sh_up_, v_.sh_g_, v_.shared_, N, g.ffn_width(), sh_stream,
                                     sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr,
                                     sl.gate || sl.up || sl.down ? &sl : nullptr);
+            }
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;
