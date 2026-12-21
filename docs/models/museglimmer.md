@@ -117,7 +117,11 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token.
+so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
+`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
+within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
+another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
+grammars keep the regular window.
 
 ## Images and video
 
@@ -148,6 +152,12 @@ and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:inv
 other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+The server uses its local date on each render by default. To keep the same prompt prefix across midnight, send
+`"chat_template_kwargs": {"current_date": "2026-01-02"}` with the conversation's start date on each request to
+`/v1/chat/completions` or `/apply-template`. An omitted or null date uses the server clock. A supplied date must be
+a calendar date in `YYYY-MM-DD` form. The server stores no date between turns. If the conversation crosses midnight,
+include the new date in a later message when the answer depends on it.
 
 ## Quality
 

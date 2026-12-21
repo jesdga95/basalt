@@ -42,6 +42,20 @@ struct Lcg {
     }
 };
 
+bool load_tier(core::ExpertTier& tier, core::LoadPlan& plan, std::string& err) {
+    core::Loader loader;
+    return loader.run(plan, err) && tier.attach(err);
+}
+
+// Lending needs replaceable copies. UMA normally keeps permanent homes even when the RAM cap covers every expert.
+core::ExpertTier::Reserve copies_only() {
+    core::ExpertTier::Reserve reserve;
+    size_t free_b = 0, total_b = 0;
+    CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+    reserve.homes = total_b;
+    return reserve;
+}
+
 // a skewed draw: the low ids are hot
 int draw(Lcg& r) {
     const uint32_t a = r.next() % kExperts, b = r.next() % kExperts;
@@ -129,7 +143,7 @@ int main() {
         spec.path = path;
         spec.fd = fd;
         spec.range = core::FileRange(path, 0, data.size());
-        spec.diag_tier_ram = kExperts;   // every expert in RAM: the slots are copies the stream moves
+        spec.diag_tier_ram = kExperts;   // RAM can hold all experts. UMA keeps the first kSlots on device.
         spec.diag_tier_vram = kSlots;
         spec.admit_uses = k;
         core::ExpertTier tier(spec);
@@ -142,7 +156,7 @@ int main() {
         if (ok) {
             core::Loader loader;
             ok = loader.run(plan, err);
-            if (ok) CHECK(tier.host_blob(0, 0) && !tier.pinned_blob(0, 0));  // attach records CUDA pinning
+            if (ok) CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));  // attach records CUDA pinning
             if (ok) ok = tier.attach(err);
         }
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
@@ -204,7 +218,7 @@ int main() {
                 core::ExpertTier::Lookup lk;
                 CHECK(tier.lookup(l, ids, 12, lk, err));
                 tier.fetch(l, lk);
-                tier.await_fetch(nullptr);
+                CHECK(tier.await_fetch(nullptr, err));
                 tier.promote(l, lk);
                 tier.mark_gap(nullptr);
                 tier.pump(l, 3);
@@ -249,12 +263,9 @@ int main() {
         CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
         core::LoadPlan plan;
         std::string err;
-        core::ExpertTier::Reserve reserve;
+        const auto reserve = copies_only();
         bool ok = tier.open(reserve, h_rows, plan, err);
-        if (ok) {
-            core::Loader loader;
-            ok = loader.run(plan, err) && tier.attach(err);
-        }
+        if (ok) ok = load_tier(tier, plan, err);
         if (!ok) std::fprintf(stderr, "bounded lend: %s\n", err.c_str());
         CHECK(ok);
         CHECK(tier.partial_lend());
@@ -319,9 +330,9 @@ int main() {
             run(200);   // the kept slots keep working
             CHECK(bytes_right());
             CHECK(tier.slots() == kept);
-            // A retry can borrow another segment while preserving the newest experts in the smaller arena.
+            // Request half a segment so small changes in available UMA memory still round to one more segment.
             CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
-            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + spec.lend_segment));
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + spec.lend_segment / 2));
             CHECK(tier.slots() > 0 && tier.slots() < kept);
             for (int l = 0; l < kLayers; ++l) CHECK(tier.locate(l, last[l][3]).dev != nullptr);
             CHECK(bytes_right());
@@ -340,7 +351,8 @@ int main() {
             CHECK(!tier.lend(need));   // the same pages cannot be lent to an allocation and scratch together
             const uint64_t lent = tier.lent_bytes();
             CHECK(lent >= arena / 2 && tier.lent_data() != nullptr);
-            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + lent + spec.lend_segment, true, arena));
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + lent + spec.lend_segment / 2, true, arena));
             CHECK(tier.slots() > 0 && tier.slots() < kept && tier.lent_bytes() > lent);
             int first_layer = 0;
             std::vector<uint8_t> back(blob);
@@ -443,10 +455,7 @@ int main() {
         std::string err;
         core::ExpertTier::Reserve reserve;
         bool ok = tier.open(reserve, h_rows, plan, err);
-        if (ok) {
-            core::Loader loader;
-            ok = loader.run(plan, err) && tier.attach(err);
-        }
+        if (ok) ok = load_tier(tier, plan, err);
         if (!ok) std::fprintf(stderr, "two cards: %s\n", err.c_str());
         CHECK(ok);
         if (ok) {
@@ -465,7 +474,7 @@ int main() {
                     core::ExpertTier::Lookup lk;
                     CHECK(tier.lookup(l, ids, 6, lk, err));
                     tier.fetch(l, lk);
-                    tier.await_fetch(nullptr);
+                    CHECK(tier.await_fetch(nullptr, err));
                     tier.promote(l, lk);
                     tier.mark_gap(nullptr);
                     tier.pump(l, 3);
@@ -561,10 +570,7 @@ int main() {
             std::string err;
             core::ExpertTier::Reserve reserve;
             bool ok = tier.open(reserve, h_rows, plan, err);
-            if (ok) {
-                core::Loader loader;
-                ok = loader.run(plan, err) && tier.attach(err);
-            }
+            if (ok) ok = load_tier(tier, plan, err);
             if (!ok) std::fprintf(stderr, "v8 compact homes: %s\n", err.c_str());
             CHECK(ok);
             if (ok) {
@@ -579,7 +585,7 @@ int main() {
                         core::ExpertTier::Lookup lk;
                         CHECK(tier.lookup(l, ids, 4, lk, err));
                         if (tier.fetch(l, lk) > 0) {
-                            tier.await_fetch(nullptr);
+                            CHECK(tier.await_fetch(nullptr, err));
                             tier.release_fetch(nullptr);
                         }
                         tier.promote(l, lk);
@@ -632,12 +638,9 @@ int main() {
                 s2.lend_segment = 2ull << 20;
                 core::ExpertTier tier2(s2);
                 core::LoadPlan plan2;
-                core::ExpertTier::Reserve res2;
+                const auto res2 = copies_only();
                 bool ok2 = tier2.open(res2, h_rows, plan2, err);
-                if (ok2) {
-                    core::Loader loader2;
-                    ok2 = loader2.run(plan2, err) && tier2.attach(err);
-                }
+                if (ok2) ok2 = load_tier(tier2, plan2, err);
                 if (!ok2) std::fprintf(stderr, "v8 tiered copies: %s\n", err.c_str());
                 CHECK(ok2);
                 if (ok2) {
@@ -670,7 +673,7 @@ int main() {
                             core::ExpertTier::Lookup lk;
                             CHECK(tier2.lookup(l, ids, 4, lk, err));
                             if (tier2.fetch(l, lk) > 0) {
-                                tier2.await_fetch(nullptr);
+                                CHECK(tier2.await_fetch(nullptr, err));
                                 tier2.release_fetch(nullptr);
                             }
                             tier2.promote(l, lk);
@@ -701,7 +704,7 @@ int main() {
                                 CHECK(small_fetched > 0);
                             }
                             if (n_f > 0) {
-                                tier2.await_fetch(nullptr);
+                                CHECK(tier2.await_fetch(nullptr, err));
                                 tier2.release_fetch(nullptr);
                             }
                             tier2.settle();
@@ -797,12 +800,9 @@ int main() {
                     s3.lend_segment = 2ull << 20;
                     core::ExpertTier tier3(s3);
                     core::LoadPlan plan3;
-                    core::ExpertTier::Reserve res3;
+                    const auto res3 = copies_only();
                     bool ok3 = tier3.open(res3, h_rows, plan3, err);
-                    if (ok3) {
-                        core::Loader loader3;
-                        ok3 = loader3.run(plan3, err) && tier3.attach(err);
-                    }
+                    if (ok3) ok3 = load_tier(tier3, plan3, err);
                     if (!ok3) std::fprintf(stderr, "v8 3-class: %s\n", err.c_str());
                     CHECK(ok3);
                     if (ok3) {
@@ -843,7 +843,7 @@ int main() {
                                 }
                                 core::ExpertTier::Lookup lk;
                                 CHECK(tier3.lookup(l, ids, 4, lk, err));
-                                if (tier3.fetch(l, lk) > 0) tier3.await_fetch(nullptr);
+                                if (tier3.fetch(l, lk) > 0) CHECK(tier3.await_fetch(nullptr, err));
                                 tier3.promote(l, lk);
                                 tier3.mark_gap(nullptr);
                                 tier3.pump(l, 4);
