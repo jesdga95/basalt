@@ -221,11 +221,13 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
             return;
         }
         model::SplitKv sk;
+        const int state_slots = (req.diag_tier_frozen && slots > 1) ? slots : 1;
+        const int verify_rows = kRows;
         const int L = (int) g.blocks.size();
         const auto align16 = [](uint64_t v) { return (v + 15) / 16 * 16; };
         for (int l = 0; l < L; ++l) {
             const Block& b = g.blocks[(size_t) l];
-            const uint64_t at = block_kv_state_bytes(g, kv, b, want, slots);
+            const uint64_t at = block_kv_state_bytes(g, kv, b, want, state_slots, verify_rows);
             sk.layer.push_back(at);
             sk.layer_full.push_back(at);
             sk.layer_token.push_back(b.kind == Kind::Sdsa ? align16(kv_row_bytes(kv)) + align16(kIdxRowBytes) : 0);
@@ -233,7 +235,7 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
         const uint64_t mtp_cell = with_mtp ? cell_bytes_for_card(g, kv, true, 0, 0) : 0;
         for (int c = 0; c < (int) cards.size(); ++c) {
             const bool card0 = c == 0;
-            uint64_t fixed_kv = (uint64_t) slots * session_fixed_bytes(g, with_mtp, card0);
+            uint64_t fixed_kv = (uint64_t) state_slots * session_fixed_bytes(g, with_mtp, card0, verify_rows);
             if (card0 && with_mtp) fixed_kv += mtp_cell * (uint64_t) want;
             sk.fixed.push_back(fixed_kv);
             sk.fixed_full.push_back(fixed_kv);
@@ -254,8 +256,11 @@ void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack_in, mod
                                    ? (c < (int) plan.sdsa_n.size() ? plan.sdsa_n[(size_t) c] : 0) +
                                          ((card0 && with_mtp) ? 1 : 0)
                                    : 0;
-            const uint64_t work_c = card_window_bytes(g, c, window_rows, want) +
-                                    (batch_rows > 0 ? batch_card_bytes(g, batch_rows, want, caches) : 0);
+            const bool same = plan.diag_same;
+            const uint64_t work_c = ((!same || c == 0) ? card_window_bytes(g, c, window_rows, want) : 0) +
+                                    (batch_rows > 0 ? (same && c > 0 ? batch_card_table_bytes(g, caches)
+                                                                     : batch_card_bytes(g, batch_rows, want, caches))
+                                                    : 0);
             const uint64_t workspace = prompt_reserve + work_c +
                                        (card0 ? batch_main_bytes(g, batch_rows, want, with_mtp) : 0);
             const uint64_t runtime = kSplitModuleRoom;

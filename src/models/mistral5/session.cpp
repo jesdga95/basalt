@@ -322,6 +322,19 @@ uint64_t batch_card_bytes(const Geometry& g, int rows, int64_t context, int cach
     return sum;
 }
 
+uint64_t batch_card_table_bytes(const Geometry& g, int caches) {
+    (void) g;
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    BatchCard c;
+    lay_card_tables(c, caches, count);
+    return sum;
+}
+
 uint64_t batch_main_bytes(const Geometry& g, int rows, int64_t context, bool mtp) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
@@ -390,6 +403,7 @@ bool batch_init(BatchScratch& b, const Mistral5Model& m, int rows, int verify_ro
             b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
         }
     }
+    const bool same = m.split() && m.split_same();
     for (int c = 0; c < ncards && ok; ++c) {
         BatchCard& bc = b.cards[(size_t) c];
         const core::OnDevice on(bc.device);
@@ -397,7 +411,7 @@ bool batch_init(BatchScratch& b, const Mistral5Model& m, int rows, int verify_ro
         if (rows <= 0) continue;
         const int caches = m.split() ? m.sdsa_n(c) + ((c == 0 && mtp) ? 1 : 0) : g.sdsa_layers() + 1;
         bc.row_kv_layers = std::max(caches, 0);
-        lay_work(bc.w, g, rows, context, a, true);
+        if (!(same && c > 0)) lay_work(bc.w, g, rows, context, a, true);
         lay_card_tables(bc, bc.row_kv_layers, a);
     }
     if (!ok) {
@@ -414,7 +428,8 @@ bool batch_init(BatchScratch& b, const Mistral5Model& m, int rows, int verify_ro
                 err = "cannot create an event";
                 return false;
             }
-        if (cudaHostAlloc((void**) &bc.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
+        if (!(same && c > 0) &&
+            cudaHostAlloc((void**) &bc.io_h, (size_t) kStage * 2 * rows * 4, cudaHostAllocDefault) != cudaSuccess) {
             bc.io_h = nullptr;
             err = "cannot pin the batch window's staging";
             return false;

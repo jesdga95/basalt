@@ -9,7 +9,6 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/model/batch_driver.hpp"
-#include "basalt/model/memory_plan.hpp"
 #include "basalt/spec/draft_ctx.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
@@ -288,9 +287,6 @@ private:
     bool split_same_ = false, split_mode_ = false;
 };
 
-/// The dry run over an already opened pack (no file read): `Mistral5Model::plan_memory` reads the pack and calls this.
-void plan_memory_from_pack(const model::MemoryAsk& ask, const Pack& pack, model::MemoryPlan& p);
-
 /// --draft-vocab FILE (empty: the shipped list; `none`: the whole head), set while the flags are read.
 std::string& draft_vocab_file();
 /// A session over `model`; null with `err` set.
@@ -331,6 +327,8 @@ uint64_t card_window_bytes(const Geometry& g, int card, int rows, int64_t contex
 /// The device bytes of one split card's batch scratch for `rows` batch rows and `caches` local cache rows (its sparse
 /// attention caches and, on card 0, the MTP block's slot when the model has MTP).
 uint64_t batch_card_bytes(const Geometry& g, int rows, int64_t context, int caches);
+/// The device bytes of one split card's batch row tables alone (no Work or staging).
+uint64_t batch_card_table_bytes(const Geometry& g, int caches);
 /// Card 0's main-only shared batch scratch: the solo window Work, the MTP chain scratch when `mtp`, the log probabilities'
 /// scratch, and with batch rows the logits, the batched drafter scratch, draws and picks.
 uint64_t batch_main_bytes(const Geometry& g, int rows, int64_t context, bool mtp);

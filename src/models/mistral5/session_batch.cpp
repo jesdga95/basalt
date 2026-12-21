@@ -83,17 +83,20 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         any_head_ = any_head_ || v.head[i] > 0;
     }
     key.push_back(any_head_ ? 1u : 0u);
+    const bool same = m_.split() && m_.split_same();
     for (int c = 0; c < m_.cards(); ++c) {
         BatchCard& bc = b.card(c);
         const core::OnDevice on(m_.card_device(c));
         const cudaStream_t st = stream_of(c);
         const int slot = (int) (bc.stage_n++ % kStage);
         core::window_sync::host_sync(bc.stage_ev[slot]);
-        int32_t* io = bc.io_h + (size_t) slot * 2 * (size_t) bc.w.R;
-        std::fill(io, io + 2 * (size_t) bc.w.R, 0);
-        std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
-        std::copy(v.w.positions.begin(), v.w.positions.end(), io + bc.w.R);
-        cudaMemcpyAsync(bc.w.io, io, (size_t) 2 * (size_t) bc.w.R * 4, cudaMemcpyHostToDevice, st);
+        if (!(same && c > 0)) {
+            int32_t* io = bc.io_h + (size_t) slot * 2 * (size_t) bc.w.R;
+            std::fill(io, io + 2 * (size_t) bc.w.R, 0);
+            std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
+            std::copy(v.w.positions.begin(), v.w.positions.end(), io + bc.w.R);
+            cudaMemcpyAsync(bc.w.io, io, (size_t) 2 * (size_t) bc.w.R * 4, cudaMemcpyHostToDevice, st);
+        }
         stage_row_kv(slot, false, c);
         cudaEventRecord(bc.stage_ev[slot], st);
     }

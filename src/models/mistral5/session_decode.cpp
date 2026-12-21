@@ -3,6 +3,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/expert_map.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
@@ -116,7 +117,37 @@ std::vector<Session::CardExperts> Session::experts_by_card() const {
 
 bool Session::expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) {
     const std::vector<core::ExpertTier*> ts = tiers_of(m_);
-    return core::tier_map(ts, total, homes, routed);
+    if (!m_.split() || !m_.mtp()) return core::tier_map(ts, total, homes, routed);
+    // Card 0's tier holds its block MoE layers and then the MTP layer, but the map lists every block layer of
+    // every card first and the MTP layer last (core/expert_map.hpp). Move card 0's MTP pairs to the end.
+    std::vector<uint8_t> pair_home, mtp_home;
+    std::vector<uint32_t> lookups, mtp_look;
+    bool any = false;
+    const size_t per = (size_t) std::max(g_.n_expert, 0);
+    for (size_t ci = 0; ci < ts.size(); ++ci) {
+        core::ExpertTier* t = ts[ci];
+        if (!t) continue;
+        std::vector<uint8_t> ch;
+        std::vector<uint32_t> cl;
+        t->expert_pairs(ch, cl);
+        if (ci == 0 && per > 0) {
+            const size_t at = (size_t) std::max(m_.tier_block_layers(0), 0) * per;
+            if (at + per <= ch.size()) {
+                mtp_home.assign(ch.begin() + (ptrdiff_t) at, ch.begin() + (ptrdiff_t) (at + per));
+                if (cl.size() == ch.size()) mtp_look.assign(cl.begin() + (ptrdiff_t) at, cl.begin() + (ptrdiff_t) (at + per));
+                ch.erase(ch.begin() + (ptrdiff_t) at, ch.begin() + (ptrdiff_t) (at + per));
+                if (cl.size() == ch.size() + per) cl.erase(cl.begin() + (ptrdiff_t) at, cl.begin() + (ptrdiff_t) (at + per));
+            }
+        }
+        pair_home.insert(pair_home.end(), ch.begin(), ch.end());
+        lookups.insert(lookups.end(), cl.begin(), cl.end());
+        any = true;
+    }
+    pair_home.insert(pair_home.end(), mtp_home.begin(), mtp_home.end());
+    lookups.insert(lookups.end(), mtp_look.begin(), mtp_look.end());
+    total = (int64_t) pair_home.size();
+    core::expert_map_build(pair_home, lookups, homes, routed);
+    return any;
 }
 
 // SLEEP: the card's expert copies go back to the driver (every expert is in RAM); WAKE takes them again, refilled with the

@@ -92,6 +92,14 @@ bool SplitShared::init(const Mistral5Model& m, cudaStream_t main_stream, std::st
         if (c == 0) {
             cd.stream = main_stream;
         } else {
+            if (same_ && c > 0) {
+                if (cudaEventCreateWithFlags(&cd.done, cudaEventDisableTiming) != cudaSuccess) {
+                    cudaGetLastError();
+                    err = "cannot create an event" + where;
+                    return false;
+                }
+                continue;
+            }
             if (cudaStreamCreateWithFlags(&cd.stream, cudaStreamNonBlocking) != cudaSuccess) {
                 cudaGetLastError();
                 err = "cannot create a stream" + where;

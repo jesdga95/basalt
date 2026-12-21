@@ -117,21 +117,17 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         }
     }
     const int64_t was = backed_;
-    bool any_lent = false;
+    bool any_restore = false;
     for (int c = 0; c < m_.cards(); ++c) {
         CardSession& cs = card_state(c);
         core::SharedKvPool& pool = m_.kv_pool(c);
         const core::OnDevice on(m_.card_device(c));
         const cudaStream_t st = stream_of(c);
-        const bool lent_before = any_lent;
+        const bool restore_before = any_restore;
         const auto rollback = [&]() {
             for (int j = 0; j < c; ++j) {
                 const core::OnDevice on_j(m_.card_device(j));
                 card_state(j).pk_.trim(was, m_.kv_pool(j));
-            }
-            if (lent_before) {
-                std::string ignored;
-                (void) take_back(ignored);
             }
         };
         // the card short of room: the tier's grown slots close, then copies-only tiers lend part or all of their copies;
@@ -140,6 +136,14 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
         core::ExpertTier* const tier = m_.tier(c);
         const bool has_homes = tier->main_card_homes() > 0;
         KvEnsureState kst;
+        const auto abort = [&]() -> bool {
+            bool ok = true;
+            if (kst.needs_restore() || restore_before) {
+                if (!take_back(err)) ok = false;
+            }
+            rollback();
+            return ok;
+        };
         for (;;) {
             bool short_pool = false;
             std::string e;
@@ -152,8 +156,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                 pool_short = cs.pk_.growth(positions) > pool.pool.free();
             }
             if (pool_short || !cs.pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
-                if (kst.needs_restore() && !take_back(err)) return false;
-                rollback();
+                if (!abort()) return false;
                 refused = pool_short;
                 err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
                 return false;
@@ -164,8 +167,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                 continue;
             }
             if (step == KvEnsureStep::Refuse) {
-                if (kst.needs_restore() && !take_back(err)) return false;
-                rollback();
+                if (!abort()) return false;
                 refused = true;
                 size_t fr = 0, tot = 0;
                 if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
@@ -175,35 +177,36 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
                 return false;
             }
             if (!prompt_end(err) || cudaStreamSynchronize(st) != cudaSuccess) {
-                rollback();
+                (void) abort();
                 return false;
             }
             if (step == KvEnsureStep::Shrink) {
                 tier->shrink();
                 kst.shrunk = true;
                 kst.attempt = 1;
+                any_restore = true;
             } else if (step == KvEnsureStep::PartialLend && tier->partial_lend() &&
                        tier->lend(cs.pk_.growth(positions) + (kst.keep_prompt ? prompt_room : 0))) {
                 kst.lent = true;
-                any_lent = true;
                 kst.attempt = 2;
+                any_restore = true;
             } else {
                 std::string r;
                 if (kst.lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
                 tier->lend_all();
                 kst.lent = true;
-                any_lent = true;
                 kst.attempt = 3;
+                any_restore = true;
             }
             tier->settle();   // the slots given up are unmapped once their experts' copies landed
             if (!m_.experts(c)->prompt_begin(st, err) || cudaStreamSynchronize(st) != cudaSuccess) {
-                rollback();
+                (void) abort();
                 return false;
             }
         }
     }
     backed_ = positions;
-    return !any_lent || take_back(err);
+    return !any_restore || take_back(err);
 }
 
 // The tier's copies back where the card has room for them (they refill), its tables rebuilt.

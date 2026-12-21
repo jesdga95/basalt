@@ -248,8 +248,9 @@ void test_plan_maps_and_accounting() {
 
     bool layer_ok = true;
     for (int l = 0; l < (int) g.blocks.size(); ++l) {
+        const int state_slots = (req.diag_tier_frozen && slots > 1) ? slots : 1;
         const uint64_t want = block_weight_bytes(pack, g.blocks[(size_t) l]) +
-                              block_kv_state_bytes(g, KvFmt::Fp8, g.blocks[(size_t) l], ctx, slots);
+                              block_kv_state_bytes(g, KvFmt::Fp8, g.blocks[(size_t) l], ctx, state_slots, kRows);
         layer_ok = layer_ok && pl.spec.layer[(size_t) l] == want;
     }
     check(layer_ok, "a block's layer is its weights plus its cells or state (no experts in this pack)");
@@ -976,6 +977,20 @@ void test_dry_run_one_peer_and_refusals() {
           "the dry run refuses --diag-gpu-same outside split");
 }
 
+void test_multi_slot_split_sizing() {
+    Geometry g = base_geometry();
+    add_block(g, Kind::Gdp, true);
+    add_block(g, Kind::Sdsa, false);
+    Pack pack = make_pack(g, kBlockBytes);
+    const std::vector<model::GpuCards::Card> cards = make_cards(2, 8 * kGiB);
+    model::LoadRequest req = equal_request(2);
+    const SplitPlan unfrozen = plan_for(pack, g, req, KvFmt::Fp8, 1024, 3, 0, false, 8 * kGiB, cards, false, 256);
+    req.diag_tier_frozen = true;
+    const SplitPlan frozen = plan_for(pack, g, req, KvFmt::Fp8, 1024, 3, 0, false, 8 * kGiB, cards, false, 256);
+    check(frozen.spec.fixed[0] > unfrozen.spec.fixed[0] && frozen.spec.layer[0] > unfrozen.spec.layer[0],
+          "multi-slot split sizes one slot's state unless the tier is frozen");
+}
+
 }  // namespace
 
 int main() {
@@ -993,5 +1008,6 @@ int main() {
     test_split_batch_scratch();
     test_dry_run_split();
     test_dry_run_one_peer_and_refusals();
+    test_multi_slot_split_sizing();
     return fail ? 1 : 0;
 }

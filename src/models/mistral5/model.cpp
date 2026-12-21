@@ -297,7 +297,7 @@ bool Mistral5Model::split_place(const model::SplitCut& cut, const std::vector<in
 
 std::string Mistral5Model::split_part(size_t card) const {
     if (card >= split_need_.size()) return {};
-    return split_part_text(card, split_need_[card], pack_.geo.mtp_layers > 0, flags_.vision && pack_.geo.vision);
+    return split_part_text(card, split_need_[card], drafts_ > 0, flags_.vision && pack_.geo.vision);
 }
 
 bool Mistral5Model::experts_off() const {
@@ -720,8 +720,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             const uint64_t slot_c = slot_bytes_for_card(g, mtp_, card0, (size_t) c < gdp_n_.size() ? gdp_n_[(size_t) c] : 0, verify_rows_);
             kv_pools_[(size_t) c]->pool.set_budget(cells_c + (uint64_t) slots_ * slot_c);
             const int caches_c = batch_rows_ > 0 ? sdsa_n(c) + ((card0 && mtp_) ? 1 : 0) : 0;
-            const uint64_t scratch_c = card_window_bytes(g, c, window_rows(), want) +
-                                       (batch_rows_ > 0 ? batch_card_bytes(g, batch_rows_, want, caches_c) : 0) +
+            const uint64_t scratch_c = ((!same || c == 0) ? card_window_bytes(g, c, window_rows(), want) : 0) +
+                                       (batch_rows_ > 0 ? (same && c > 0 ? batch_card_table_bytes(g, caches_c)
+                                                                          : batch_card_bytes(g, batch_rows_, want, caches_c))
+                                                        : 0) +
                                        (card0 ? batch_main_bytes(g, batch_rows_, want, mtp_) : 0);
             card_need[(size_t) c] = cells_c + core::policy::slot_state_room(slot_c, slots_, req.diag_tier_frozen) +
                                     scratch_c + kModuleRoom;
@@ -840,7 +842,7 @@ core::ExpertTierSpec Mistral5Model::tier_spec(int card) const {
     s.diag_tier_ram = flags_.diag_tier_ram;
     s.diag_tier_vram = flags_.diag_tier_vram;
     s.diag_tier_frozen = flags_.diag_tier_frozen;
-    s.vram_reserve_mib = reserve_mib_;   // the floor the tier's copies never grow into
+    s.vram_reserve_mib = split() && card != 0 ? (int) (kSplitMargin >> 20) : reserve_mib_;   // the floor the tier's copies never grow into
     s.peer_reserve_mib = flags_.peer_reserve_mib;
     s.peer_reserves_mib = flags_.peer_reserves_mib;
     // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.

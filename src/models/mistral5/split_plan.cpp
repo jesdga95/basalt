@@ -45,13 +45,13 @@ int count_kind(const Geometry& g, int begin, int end, Kind kind) {
     return n;
 }
 
-uint64_t gdp_layer_state_bytes(const Geometry& g, int slots) {
+uint64_t gdp_layer_state_bytes(const Geometry& g, int slots, int rows = kRows) {
     const GdpShape& s = g.gdp;
     if (s.heads <= 0 || s.n <= 0) return 0;
     const int64_t cc = s.conv_cols(), ab = (int64_t) s.heads * (1 + s.n);
     const int64_t sf = (int64_t) s.heads * kGdpV * kGdpK;
     const int64_t conv = std::max(0, s.conv - 1);
-    const int64_t floats = 2 * sf + conv * cc + (int64_t) kRows * (2 * cc + ab);
+    const int64_t floats = 2 * sf + conv * cc + (int64_t) rows * (2 * cc + ab);
     if (floats <= 0) return 0;
     return (uint64_t) floats * 4 * (uint64_t) std::max(1, slots);
 }
@@ -99,13 +99,13 @@ uint64_t vision_region_bytes(const Geometry& g) {
 
 // The shared scratch of one card's windows: the split's card Work, the batch window's Work and row tables when rows
 // batch (the row tables hold `caches` local cache rows, including card 0's MTP slot when the model has MTP).
-uint64_t work_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, int card, int caches) {
-    const int window_rows = batch_rows > kRows ? batch_rows : kRows;
-    uint64_t sum = card_window_bytes(g, card, window_rows, ctx);
-    if (batch_rows > 0) sum += batch_card_bytes(g, batch_rows, ctx, caches);
+uint64_t work_scratch_bytes(const Geometry& g, int64_t ctx, int batch_rows, int card, int caches, int verify_rows = kRows,
+                            bool same = false) {
+    const int window_rows = batch_rows > verify_rows ? batch_rows : verify_rows;
+    uint64_t sum = (!same || card == 0) ? card_window_bytes(g, card, window_rows, ctx) : 0;
+    if (batch_rows > 0) sum += (same && card > 0) ? batch_card_table_bytes(g, caches) : batch_card_bytes(g, batch_rows, ctx, caches);
     return sum;
 }
-
 
 }  // namespace
 
@@ -126,12 +126,12 @@ MainCardBytes main_card_bytes(const Pack& pack, const Geometry& g, KvFmt kv, int
 
 // Card 0's fixed state outside its DeltaProduct arrays: its logits, tap and last hidden state, its pick and, with the
 // MTP block, the drafter's own buffers.
-uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0) {
+uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0, int rows) {
     if (!card0) return 0;
     uint64_t b = kSessionPickBytes;
     const uint64_t E = (uint64_t) std::max(g.n_embd, 0), V = (uint64_t) std::max(g.n_vocab, 0);
-    b += bump_align((uint64_t) kRows * V * 4);
-    b += bump_align((uint64_t) (kRows + 1) * E * 4);
+    b += bump_align((uint64_t) rows * V * 4);
+    b += bump_align((uint64_t) (rows + 1) * E * 4);
     if (mtp) {
         b += bump_align((uint64_t) kMaxDrafts * bk::kLogprobStride * 4);
         b += bump_align((uint64_t) (2 * kMaxDrafts + 1) * 4);
@@ -246,12 +246,12 @@ uint64_t block_weight_bytes(const Pack& pack, const Block& b) {
     return prefix_bytes(pack, "blk." + std::to_string(b.layer) + ".");
 }
 
-uint64_t block_kv_state_bytes(const Geometry& g, KvFmt kv, const Block& b, int64_t context, int slots) {
+uint64_t block_kv_state_bytes(const Geometry& g, KvFmt kv, const Block& b, int64_t context, int slots, int rows) {
     if (b.kind == Kind::Sdsa) {
         const uint64_t cell = align16(kv_row_bytes(kv)) + align16(kIdxRowBytes);
         return cell * (uint64_t) std::max<int64_t>(context, 0);
     }
-    if (b.kind == Kind::Gdp) return gdp_layer_state_bytes(g, slots);
+    if (b.kind == Kind::Gdp) return gdp_layer_state_bytes(g, slots, rows);
     return 0;
 }
 
@@ -362,14 +362,15 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
     const int L = (int) g.blocks.size();
     const bool card0_has_mtp = mtp;
     const bool vision = flags.vision && g.vision;
-
+    const bool same = diag_same || flags.gpus.diag_same;
+    const int verify_rows = kRows;   // split starts keep a session window at kRows
+    const bool frozen_multi = flags.diag_tier_frozen && slots > 1;
+    const int state_slots = frozen_multi ? slots : 1;
     plan.spec.layer.assign((size_t) std::max(L, 0), 0);
     plan.layer_experts.assign((size_t) std::max(L, 0), 0);
     for (int i = 0; i < L; ++i)
         plan.spec.layer[(size_t) i] = block_weight_bytes(pack, g.blocks[(size_t) i]) +
-                                      block_kv_state_bytes(g, kv, g.blocks[(size_t) i], ctx, slots);
-
-    const int sess = std::max(1, slots);
+                                      block_kv_state_bytes(g, kv, g.blocks[(size_t) i], ctx, state_slots, verify_rows);
     for (int c = 0; c < n; ++c) {
         const bool card0 = c == 0;
         const uint64_t keep = kSplitMargin + (card0 && reserve_mib > 0 ? (uint64_t) reserve_mib * kMiB : 0);
@@ -383,8 +384,8 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
         for (int c = 0; c < n; ++c) {
             const bool card0 = c == 0;
             uint64_t bytes = PromptPath::reserve_bytes(g, ctx) +
-                             work_scratch_bytes(g, ctx, batch_rows, c, caches[(size_t) c]) +
-                             (uint64_t) sess * session_fixed_bytes(g, mtp, card0) +
+                             work_scratch_bytes(g, ctx, batch_rows, c, caches[(size_t) c], verify_rows, same) +
+                             (uint64_t) state_slots * session_fixed_bytes(g, mtp, card0, verify_rows) +
                              kSplitModuleRoom;
             if (card0) {
                 // The embedding is pinned host memory: the single-card plan prices it at 0, so card 0's fixed part
@@ -406,7 +407,6 @@ SplitPlan split_spec_of(const Pack& pack, const Geometry& g, const model::LoadRe
     gpus.mode = program::GpuMode::Split;
     gpus.cards = cards;
     for (int c = 0; c < n && c < (int) free_per_card.size(); ++c) gpus.cards[(size_t) c].free = free_per_card[(size_t) c];
-    const bool same = diag_same || flags.gpus.diag_same;
     plan.diag_same = same;
     gpus.diag_same = same;
     if (same) {

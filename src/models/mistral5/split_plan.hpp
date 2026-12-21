@@ -62,7 +62,7 @@ uint64_t block_weight_bytes(const Pack& pack, const Block& b);
 /// The bytes `b` needs beside its weights for one conversation at `context` and `slots` slots: a sparse-attention
 /// block's cells at the context (one conversation's, as the KV pool budgets), a DeltaProduct block's kept states,
 /// convolution history and window records for every slot; 0 for a dense MLP block.
-uint64_t block_kv_state_bytes(const Geometry& g, KvFmt kv, const Block& b, int64_t context, int slots);
+uint64_t block_kv_state_bytes(const Geometry& g, KvFmt kv, const Block& b, int64_t context, int slots, int rows = kRows);
 
 /// The per-position cell sizes of `card`'s blocks in block order: each sparse-attention layer's key/value row and indexer
 /// row, then the MTP block's when `mtp`.
@@ -108,7 +108,7 @@ uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_la
 uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers, int rows);
 /// The per-session fixed bytes on card `card` outside its blocks: card 0's logits, tap, last hidden state, pick and,
 /// with MTP, the drafter's own rows (0 on later cards; their DeltaProduct state is counted in their blocks).
-uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0);
+uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0, int rows = kRows);
 /// Card 0's fixed bytes beyond the common per-card part, by what allocates them.
 struct MainCardBytes {
     uint64_t embedding = 0;   ///< the token embedding's headroom (pinned host memory: reported, never priced into a card's bytes)
