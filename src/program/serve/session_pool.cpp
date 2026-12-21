@@ -269,10 +269,10 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
 /// Slot `b`'s session backs `positions` positions; while the experts want room back (pool_yield) or the pool is short,
 /// idle conversations (other than b's, the solo one only with `solo`) leave VRAM. Refused when none is left to go; an
 /// error when a window beside one's write failed (pool_park).
-basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo) {
+basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool solo, bool force_yield) {
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     bool failed = false;
-    const bool yielded = pool_yield(b, positions, solo, failed);
+    const bool yielded = pool_yield(b, positions, solo, failed, force_yield);
     if (failed) return {basalt::model::Status::Error, kBesideFailed};
     basalt::model::Result r = s.kv_back(positions);
     if (r.ok() && yielded) s.kv_room_take();
@@ -303,7 +303,7 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
 /// yield), since its next turn would read it all again, and is not offered again in that idle spell (park_refused).
 /// True when one left: the experts then take the room the back leaves. `failed`: a window beside a write failed
 /// (pool_park), and no other conversation leaves.
-bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& failed) {
+bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& failed, bool force_yield) {
     // An idle conversation keeps its KV until the work beside it has run kParkAfterBusy seconds (state.hpp): until then
     // the cells a back needs come from the expert cache, a few slots against moving the conversation out and back at its
     // next turn (both stall the running slot, and each move halves the expert cache for a moment). Past that time it goes
@@ -316,7 +316,7 @@ bool SessionRuntime::pool_yield(int b, int64_t positions, bool solo, bool& faile
     basalt::model::ModelSession& s = *sessions_[(size_t) b];
     int parked = 0;
     for (const auto& it : idle) {
-        if (s.kv_room_wanted(positions) == 0) break;
+        if (!force_yield && s.kv_room_wanted(positions) == 0) break;   // force: a resume needs the cells, not the experts
         if (park_refused(it.second) && !idle_expired(it.second)) continue;
         bool beside_failed = false;
         if (pool_park(it.second, true, &beside_failed)) ++parked;
