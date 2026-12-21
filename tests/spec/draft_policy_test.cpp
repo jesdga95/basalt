@@ -23,6 +23,7 @@
 //  16. an untimed policy always drafts.
 #include "basalt/spec/draft_policy.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <random>
 
@@ -279,6 +280,27 @@ int run_draft_policy_test() {
         DraftPolicy fixed(5, 0.03, false);
         loop(fixed, 100, 1.0, 50.0, 1 << 30, 0.0, d);
         check(d == 50, "untimed: always drafts");
+    }
+    {
+        DraftPolicy full(DraftPolicy::kMaxT);
+        DraftPolicy mixed(DraftPolicy::kMaxT, 0.03, true, 0.2);
+        bool mono_full = true, mono_mixed = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) {
+            const double cf = full.cost_ms(t), cm = mixed.cost_ms(t);
+            mono_full = mono_full && std::isfinite(cf) && cf > 0.0 && (t == 1 || cf > full.cost_ms(t - 1));
+            mono_mixed = mono_mixed && std::isfinite(cm) && cm > 0.0 && (t == 1 || cm > mixed.cost_ms(t - 1));
+        }
+        check(mono_full && mono_mixed, "kShape covers 1..kMaxT with finite strictly increasing costs");
+        const float zero[20] = {};
+        check(full.window(zero, 20) == 1, "zero-acceptance drafts do not pick t >= 17");
+        const double cost = full.cost_ms(DraftPolicy::kMaxT);
+        full.observe(true, 64, 63, 0, 100.0);
+        check(full.cost_ms(DraftPolicy::kMaxT) == cost, "a wider series leaves the calibrated costs alone");
+        full.observe_cost(17, 40.0);
+        bool finite_after = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
+            finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
+        check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

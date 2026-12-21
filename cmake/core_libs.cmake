@@ -217,8 +217,8 @@ add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_source_compl
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
-add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_lookup.cpp src/core/expert_tier_plan.cpp
-  src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
+add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_lookup.cpp
+  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)
@@ -244,6 +244,12 @@ if(BUILD_TESTING)
   basalt_embed_manifest(peer_reassign_test)
   basalt_gpu_test(NAME peer_reassign_test COMMAND peer_reassign_test)
   set_tests_properties(peer_reassign_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+  add_executable(peer_capacity_test tests/core/peer_capacity_test.cpp)
+  target_link_libraries(peer_capacity_test PRIVATE tiers)
+  basalt_embed_manifest(peer_capacity_test)
+  basalt_cpu_test(NAME peer_capacity_test COMMAND peer_capacity_test)
+  set_tests_properties(peer_capacity_test PROPERTIES TIMEOUT 60)
 
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)

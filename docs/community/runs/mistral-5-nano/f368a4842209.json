@@ -1,0 +1,39 @@
+{
+  "submitter": "RecklessactN",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.7,
+      "sm_mhz": 2842,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "Intel Core Ultra 7 270K Plus, 24 cores",
+  "ram_gbps": 89.7,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4156.7,
+  "prefill_64k_tps": 4128.5,
+  "decode_tps": 129.0,
+  "decode_conv_tps": 90.5,
+  "decode_struct_tps": 150.4,
+  "decode_prose_tps": 87.3,
+  "accept_conv_pct": 45.0,
+  "accept_struct_pct": 80.9,
+  "accept_prose_pct": 43.4,
+  "draft_len_conv": 1.7,
+  "draft_len_struct": 2.6,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "Basalt v0.10.0 (a4cfc94), Docker build, GPU free, dedicated host. First 16 GB VRAM + 64 GB RAM preset row (fixed by #3203/#3273)."
+}

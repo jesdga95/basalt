@@ -53,6 +53,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/prompt_split.cpp
   src/models/qwen4exp/serve/session.cpp
   src/models/qwen4exp/serve/slots.cpp
+  src/models/qwen4exp/serve/slot_read.cpp
   src/models/qwen4exp/serve/prompt_read.cpp
   src/models/qwen4exp/serve/serve.cpp
   src/models/qwen4exp/serve/solo.cpp
@@ -105,6 +106,12 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_tier_rank_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_tier_rank_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_tier_rank_test COMMAND qwen4exp_tier_rank_test)
+  # a record on the wrong device is fenced by draining the stream, not left as a stale event (GPU only)
+  add_executable(qwen4exp_record_event_test tests/models/qwen4exp/serve/record_event_test.cpp)
+  target_include_directories(qwen4exp_record_event_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_record_event_test PRIVATE warnings ${_gpu_runtime_target})
+  basalt_gpu_test(NAME qwen4exp_record_event_test COMMAND qwen4exp_record_event_test)
+  set_tests_properties(qwen4exp_record_event_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(qwen4exp_verify_table_puts_test tests/models/qwen4exp/verify_table_puts_test.cpp)
   target_include_directories(qwen4exp_verify_table_puts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_verify_table_puts_test PRIVATE warnings)
@@ -123,6 +130,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_image_refusal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(qwen4exp_image_refusal_test PRIVATE warnings)
   basalt_cpu_test(NAME qwen4exp_image_refusal_test COMMAND qwen4exp_image_refusal_test)
+  # two-rank TP=2 prompt cancellation barrier and abort/drain handling (#2765; host only)
+  add_executable(qwen4exp_tp_prompt_coord_test tests/models/qwen4exp/serve/tp_prompt_coord_test.cpp)
+  target_include_directories(qwen4exp_tp_prompt_coord_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_tp_prompt_coord_test PRIVATE warnings Threads::Threads)
+  basalt_cpu_test(NAME qwen4exp_tp_prompt_coord_test COMMAND qwen4exp_tp_prompt_coord_test)
   # the elastic-KV regrow publishes only refills whose copies landed (#2822; host only)
   add_executable(qwen4exp_regrow_refill_test tests/models/qwen4exp/serve/regrow_refill_test.cpp)
   target_include_directories(qwen4exp_regrow_refill_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -308,6 +320,10 @@ endif()
 
 if(BASALT_MODEL_MISTRAL5)
   include(src/models/mistral5/mistral5.cmake)
+endif()
+
+if(BASALT_MODEL_MUSEGLIMMER)
+  include(src/models/museglimmer/museglimmer.cmake)
 endif()
 
 if(BASALT_MODEL_INKLING2)

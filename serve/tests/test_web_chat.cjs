@@ -193,6 +193,9 @@ for (const want of ["Live server state (as of 12:00:00)", "v0.7.2, commit abc123
   "Last prompt: 2000 tokens, 25% cached", "VRAM 60%, peer card 25%, CPU/RAM 15%", "Last Bench (thinking off, qwen4): conv 150.2 tok/s, struct 170.4 tok/s, prose 140.0 tok/s, prefill 4000 tok/s"])
   assert.ok(full.includes(want), `${want}\n---\n${full}`);
 assert.ok(!BAD.test(full), full);
+const pooled = chatSnapshot(chatSnapshotInput({ ...state, replicas: [{ gpu: 0 }, { gpu: 1 }] }, null, "12:00:00"));
+assert.doesNotMatch(pooled, /peer card/i);
+assert.match(pooled, /VRAM 60%, over PCIe 25%, CPU\/RAM 15%/);
 for (const empty of [null, undefined, {}, { engine: {} }, { engine: { model: "m", version: null, commit: "unknown", max_context: NaN }, live: { slots: {} }, hardware: { gpus: [{}] },
     requests: [{ prompt_tokens: 0 }, null].slice(0, 1), best: { decode: { tok_s: NaN } } }]) {
   const txt = chatSnapshot(chatSnapshotInput(empty, "{not json", "12:00"));

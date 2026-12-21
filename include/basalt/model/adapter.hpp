@@ -161,16 +161,20 @@ struct PrefillImageSpan {
     ImageGrid grid{};
 };
 
-struct PrefillRequest {
+/// Counts are relative to the current text or image span. Callbacks live only for that call.
+struct PrefillCallbacks {
+    std::function<void(int)> progress;   ///< called at the end of each chunk
+    std::function<void(int)> live;       ///< an estimate from a driver thread inside a chunk
+    std::function<bool()> stop;          ///< true ends the read at a chunk's end
+};
+
+struct PrefillRequest : PrefillCallbacks {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
     int64_t pos = 0;
     /// Positions between these tokens and the read's stop, -1 unknown. State is saved or resumed only at that stop: a model
     /// may leave rows further back short of its last layers.
     int64_t rows_after = -1;
-    std::function<void(int)> progress;   ///< optional: called with the tokens of this request read so far
-    std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
-    std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
@@ -239,9 +243,12 @@ public:
     /// False keeps main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights
     /// once, and drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
-    /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
-    /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
-    virtual bool full_draft_windows() const { return false; }
+    /// A model whose batch rounds of `slots` running slots always draft and give every slot its whole draft window within
+    /// round_rows(): no round without drafts, no per-slot or per-round draft share below what round_rows() holds.
+    virtual bool full_draft_windows(int slots) const {
+        (void) slots;
+        return false;
+    }
     /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
     virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
@@ -311,8 +318,15 @@ public:
     /// (`(n_vocab + 31) / 32` words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the
     /// session's active logit bias for this draw; pass `nullptr` to keep it).
     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
-    /// The rows a decode window may hold; 1 when the session drafts nothing.
+    /// The rows of a neural draft window, including the anchor. One when drafting is off.
     virtual int max_window() const { return 1; }
+    /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
+    virtual int max_lookup_window() const { return max_window(); }
+    /// A solo slot may take drafts from the request that drew its first token in this session.
+    virtual bool draft_on_admission() const { return false; }
+    /// Whether a fully verified greedy series of this width can save the next neural draft pass.
+    /// The caller also checks that the next proposal fills another window within the session's limits.
+    virtual bool skip_draft_for_series(int rows) const { (void) rows; return false; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
@@ -329,6 +343,10 @@ public:
     virtual int prompt_fold_window() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
+    /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
+    /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
+    /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
+    virtual int64_t checkpoint_lag_rows() const { return 0; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
@@ -510,6 +528,17 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
+    /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
+    /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in
+    /// seconds, as the model's prompt writes it) describe what was given.
+    virtual Result encode_video(const std::string& path, double fps, int max_frames,
+                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                ImageGrid& grid, std::vector<double>& times) {
+        (void) path; (void) fps; (void) max_frames; (void) group; (void) groups; (void) grid; (void) times;
+        return {Status::NotImplemented, "this model reads no video"};
+    }
+    virtual bool reads_video() const { return false; }
     /// The sessions' positions to keep while encoding pictures, indexed by slot. The encoder may borrow spare KV
     /// backing; active sessions also keep room for their next window.
     struct ImageKvHold { int64_t positions = 0; bool active = false; };
@@ -518,7 +547,8 @@ public:
     virtual void images_done() {}
     /// Feeds `n_rows` embedding rows (from encode_image) at positions pos.. instead of token embeddings; `grid` as
     /// encode_image gave it.
-    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid) {
+    virtual Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, ImageGrid grid,
+                                      const PrefillCallbacks& = {}) {
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }

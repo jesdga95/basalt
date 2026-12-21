@@ -3,7 +3,9 @@
 The server answers its own API's OpenAPI 3.1 document at `/openapi.json`, and renders it at `/docs` (Swagger UI)
 and `/redoc` (ReDoc). The pages ask a CDN for their UI and this process for the document, by a relative URL: a
 server behind a proxy prefix serves all three, and an offline server still serves `/openapi.json` (the two pages
-then have no UI to draw).
+then have no UI to draw). The browser checks the scripts and stylesheet against the SHA-384 hashes in
+`serve/api/openapi.py`. When updating a UI version, refresh its hashes from the matching npm package and
+check that both pages still render.
 
 - The document names the generation routes (`/v1/chat/completions`, `/v1/completions`, `/v1/messages` and
   `/v1/messages/count_tokens`, `/v1/responses`), the model list (`/v1/models`, `/v1/models/{model}`), the
@@ -11,6 +13,17 @@ then have no UI to draw).
   `/status`, `/v1/status`) and the controls (`/v1/load`, `/v1/unload`, `/sleep`, `/wake`, `/pause`, `/v1/vram`,
   `/v1/trace`, `/v1/cache/clear`, `/v1/answer_now`), with the llama.cpp and KoboldCpp compatibility routes
   (`/apply-template`, `/api/v1/generate`, `/api/extra/generate/stream`, `/api/extra/tokencount`).
+- On `/v1/responses`, replayed `compaction` or `context_compaction` snapshots leave one
+  `[Compacted context unavailable]` notice in the system prompt. Send readable conversation items too.
+  A snapshot alone returns HTTP 400.
+- A `system` or `developer` message after the first keeps its role and its place on Muse Glimmer and Mistral 5 Nano,
+  whose prompt formats take a system turn anywhere. On the other models it is sent as a user message in its place, and so
+  is one that holds a picture.
+- On `/v1/messages` and `/v1/messages/count_tokens`, tools with `defer_loading: true` stay out of the prompt
+  prefix. A client-side search returns `{"type": "tool_reference", "tool_name": "read_file"}` blocks inside
+  `tool_result.content`. Keep the deferred definitions in `tools` on later turns so each search result can
+  include the matching schemas. Expanded references together may take up to 64 MiB per request.
+  The grammar and reply parser use the full tool list.
 - `/v1/messages/count_tokens` counts visual tokens using the same encoder and image access rules as
   `/v1/messages`. A count with images can load the model and reads the images. A text-only count needs
   no model load. Neither generates a reply.
