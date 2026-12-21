@@ -893,6 +893,8 @@ class Assembler:
             "input_tokens": prompt, "input_tokens_details": {"cached_tokens": min(done.get("reused") or 0, prompt)},
             "output_tokens": n, "output_tokens_details": {"reasoning_tokens": done.get("reasoning_tokens", 0)},
             "total_tokens": prompt + n}
+        if done.get("reasoning_wrap_up"):
+            self.response["usage"]["output_tokens_details"]["reasoning_wrap_up"] = done["reasoning_wrap_up"]
         if length or unfinished:
             self.response["status"] = "incomplete"
             if length:

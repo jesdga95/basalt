@@ -40,7 +40,9 @@ def _schemas() -> dict:
             "total_tokens": {"type": "integer"},
             "prompt_tokens_details": {"type": "object", "properties": {"cached_tokens": {"type": "integer"}}},
             "completion_tokens_details": {"type": "object",
-                                          "properties": {"reasoning_tokens": {"type": "integer"}}}}},
+                                          "properties": {
+                                              "reasoning_tokens": {"type": "integer"},
+                                              "reasoning_wrap_up": {"type": "string", "enum": ["budget", "loop"]}}}}},
         "TextPart": text_part,
         "ImagePart": image_part,
         # anyOf, not oneOf: a text part matches the text variant and the permissive object alike, and oneOf would
