@@ -99,7 +99,10 @@ __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+template <int Pending>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(Pending));
+}
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -366,16 +369,13 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         stage_tiles(t0, 0);
     } else if constexpr (R::kFrag) {
         stage_raw(t0, 0);
-    } else {   // tile t0 converted, t0 + 1 staged
+    } else {   // Two copy groups let the first tile convert while the second loads.
         stage_raw(t0, 0);
         cp_commit();
-        cp_wait_all();
-        __syncthreads();
-        convert(0, 0);
         if (t0 < t1) stage_raw(t0 + 1, 1);
     }
     cp_commit();
-    // Form the query fragments while the first cache tile loads.
+    // Form the query fragments while the cache tiles load.
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks)
 #pragma unroll
@@ -387,9 +387,15 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             const float2 hv = __half22float2(hi);
             ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
         }
+    if constexpr (!kDirect && !R::kFrag) {
+        // The second group is committed even when there is only one tile.
+        cp_wait<1>();
+        __syncthreads();
+        convert(0, 0);
+    }
     for (int tile = t0; tile <= t1; ++tile) {
         const int buf = (int) ((tile - t0) & 1);
-        cp_wait_all();
+        cp_wait<0>();
         __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
                            // done with the last tile
         if constexpr (kDirect) {
@@ -397,8 +403,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         } else if constexpr (R::kFrag) {
             if (tile < t1) stage_raw(tile + 1, buf ^ 1);
         } else if (tile < t1) {
-            convert(buf ^ 1, buf ^ 1);
             if (tile + 1 < t1) stage_raw(tile + 2, buf);
+            convert(buf ^ 1, buf ^ 1);
         }
         cp_commit();
         if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
