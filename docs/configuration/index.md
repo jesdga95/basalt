@@ -49,7 +49,7 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 
 | Setting | Rule |
 | --- | --- |
-| `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
+| `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does (`--no-peer-exclusive` keeps it off) |
 | `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold. On Windows and WSL2, when the copy is page-locked, its whole arena (the experts, the adaptive swaps' free places and the prompt path's lend region) is also capped at 45% of the machine's total RAM: the cap packs the hottest experts first, and keeps the lend region when the cap holds the whole set and the experts run on one card (a peer start pins the experts and places alone) |
 | `pool-affinity` | `auto` |
 | `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores, and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |

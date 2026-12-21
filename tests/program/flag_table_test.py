@@ -59,6 +59,11 @@ CASES = [
     ("ernie55", ["--max-running", "2"], 2, "unknown argument: --max-running"),
     ("-", ["--list-flags"], 2, "unknown argument: --list-flags"),                     # read before the flags, alone
     ("-", ["--max-new"], 2, "--max-new needs a value"),
+    ("qwen4exp", ["--no-peer-exclusive"], None, "qwen4exp.peer_exclusive_given=true"),
+    ("qwen4exp", ["--no-peer-exclusive"], None, "qwen4exp.peer_exclusive=false"),
+    ("qwen4exp", ["--peer-exclusive", "--no-peer-exclusive"], None, "qwen4exp.peer_exclusive=false"),
+    ("qwen4exp", ["--no-peer-exclusive", "--peer-exclusive"], None, "qwen4exp.peer_exclusive=true"),
+    ("gemma4", ["--no-peer-exclusive"], 2, "unknown argument: --no-peer-exclusive"),
 ]
 
 
