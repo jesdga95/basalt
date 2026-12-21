@@ -187,9 +187,16 @@ installed after it:
 cmake --workflow --preset release
 ```
 
-The preset uses the newest Visual Studio installed and its installed CUDA toolkit (checked via `CUDA_PATH`; pass `-T cuda=<path>` to pick another), so it
-needs no Developer prompt; the configure stops with one line when the toolkit lacks its Visual Studio integration. A Ninja
-build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
+The preset uses the newest installed Visual Studio and needs no Developer prompt. Basalt checks the CUDA toolkit
+named by `CUDA_PATH` for Visual Studio integration. To select a specific toolkit, start with a fresh build directory
+and run the configure and build steps separately. Replace `<path>` with the toolkit directory.
+
+```bat
+cmake --preset release -T "cuda=<path>"
+cmake --build --preset release
+```
+
+A Ninja build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
 `vcvarsall.bat arm64` on an Arm64 machine):
 
 ```bat
