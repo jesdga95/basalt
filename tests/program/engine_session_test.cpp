@@ -91,6 +91,17 @@ int main(int argc, char** argv) {
               "a format outside the list, and a plan without one, are not taken");
     }
 
+    {
+        using basalt::program::parse_depth;
+        long long n = 0;
+        check(parse_depth("9223372036854775807", n) && n == 9223372036854775807LL, "largest integer depth");
+        check(parse_depth("1.5K", n) && n == 1536, "fractional depth");
+        check(parse_depth("262k", n) && n == 262144, "rounded context depth");
+        check(parse_depth("0.0009765625k", n) && n == 1, "one token in k");
+        check(parse_depth("9007199254740991k", n) && n == 9223372036854774784LL, "largest whole k depth");
+        for (const char* s : {"9223372036854775808", "9007199254740992k", "0.0001K", "infk", "nank", "16x"})
+            check(!parse_depth(s, n), "invalid depth", s);
+    }
     const std::string self = std::filesystem::absolute(argv[0]).string();
     const std::string dir = std::filesystem::temp_directory_path().string();
     {

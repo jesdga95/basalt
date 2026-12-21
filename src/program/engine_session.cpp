@@ -10,13 +10,13 @@
 
 #include <algorithm>
 #include <atomic>
-#include <charconv>
 #include <condition_variable>
 #include <cstdio>
 #include <mutex>
 #include <thread>
 #include <cmath>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -396,20 +396,19 @@ bool all_digits(const std::string& s) {
 }
 
 bool parse_depth(const std::string& s, long long& tokens) {
-    std::string d = s;
-    std::transform(d.begin(), d.end(), d.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-    if (d.empty()) return false;
-    char* e = nullptr;
-    if (d.back() == 'k') {
-        const double v = std::strtod(d.c_str(), &e);
-        if (e != d.c_str() + d.size() - 1 || v <= 0) return false;
-        tokens = (long long) (v * 1024);
+    if (s.empty()) return false;
+    if (s.back() == 'k' || s.back() == 'K') {
+        char* e = nullptr;
+        const double v = std::strtod(s.c_str(), &e);
+        const double scaled = v * 1024;
+        if (e != s.data() + s.size() - 1 || !(scaled >= 1 && scaled < 0x1p63)) return false;
+        tokens = (long long) scaled;
         // "262k" names the 262144 context: a number that rounds, in thousands, to a power of two is that power
         for (long long p = 32768; p <= (1ll << 30); p *= 2)
             if (std::llround((double) p / 1000.0) == std::llround(v)) tokens = p;
     } else {
-        if (!all_digits(d)) return false;
-        tokens = std::atoll(d.c_str());
+        const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), tokens);
+        if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
     }
     return tokens > 0;
 }

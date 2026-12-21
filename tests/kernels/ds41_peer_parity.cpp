@@ -29,7 +29,7 @@ namespace kg = basalt::kernels;
 
 namespace {
 
-constexpr int H = 5120, FF = 2304, NB = 8;
+constexpr int H = 5120, FF = 2304, NB = 8, max_rows = 3 * 16;
 constexpr float kLimit = 10.0f;
 int g_fail = 0;
 
@@ -224,6 +224,23 @@ void one_pair(int gu, int d, bool bench, const float* h_x, float* h_rows, cudaSt
         for (int i = 0; i < kTok * kK * H; ++i) ok = ok && h_rows[i] == -1.0f;
         check(ok, "a window's entries, or a share with nothing to do");
         std::printf("%-7s/%-7s a window's last row against the main card, an empty share: %s\n", nm(gu), nm(d), ok ? "bitwise same" : "WRONG");
+    }
+
+    // Cross the 256-word plan copy boundary, then shrink again. A repeated expert at the
+    // two ends of the window must reach both host rows and leave all other rows alone.
+    for (int k : {14, 16, 1}) {
+        int32_t ids[max_rows] = {}, kind[max_rows] = {};
+        const int last = 3 * k - 1;
+        ids[0] = ids[last] = 3;
+        kind[0] = kind[last] = 2;
+        std::fill_n(h_rows, max_rows * H, -1.0f);
+        bool ok = share(3, k, 1, ids, kind);
+        for (int j : {0, last})
+            ok = ok && !std::memcmp(h_rows + j * H, main_rows.data() + 3 * H, H * sizeof(float));
+        for (int j = 1; j < max_rows; ++j)
+            if (j != last)
+                for (int i = 0; i < H; ++i) ok = ok && h_rows[j * H + i] == -1.0f;
+        check(ok, "resizing a sparse peer plan");
     }
 
     // experts fetched into scratch slots for one share (kind 3) beside the ones the card holds (kind 2): the main card's
@@ -538,7 +555,7 @@ int main(int argc, char** argv) {
     float* h_rows = nullptr;
     // three rows: the main card's activation, another, and the first again (a window's rows)
     ck(cudaHostAlloc((void**) &h_x, 3 * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "x");
-    ck(cudaHostAlloc((void**) &h_rows, 8 * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "rows");
+    ck(cudaHostAlloc((void**) &h_rows, max_rows * H * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "rows");
     std::mt19937 rng(9);
     std::normal_distribution<float> nd(0.f, 1.f);
     for (int i = 0; i < 2 * H; ++i) h_x[i] = nd(rng);
