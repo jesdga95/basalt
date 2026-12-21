@@ -59,7 +59,6 @@ Protocol (one line each):
 """
 from __future__ import annotations
 
-import json
 import math
 import os
 import queue
@@ -337,10 +336,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
-        try:                            # a release's BUILD.json gives its version
-            self.info["version"] = json.loads((Path(engine_bin).parent / "BUILD.json").read_text()).get("version")
-        except (OSError, ValueError):
-            self.info["version"] = None
         if lazy:
             return
         if log:
@@ -465,9 +460,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def _activate(self, args):
         proc = self.proc
         self.known_ctx = self.max_context   # survives a failed restart
-        # an engine's own version (INFO engine=) beats the BUILD.json fallback
-        if self.info.get("engine"):
-            self.info["version"] = str(self.info["engine"])
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = flag_int(args, "--max-running") or 0
         # A solo engine has no batch_slots word but can still serve one request.
