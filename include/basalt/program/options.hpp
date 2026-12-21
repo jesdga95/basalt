@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/model/cvec_flags.hpp"
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/rope_flags.hpp"
@@ -63,6 +64,8 @@ struct CommonOptions {
     basalt::model::RopeFlags rope;
     /// --route-tail-skip, --route-prior: taken by the mixture-of-experts models (basalt/model/route_flags.hpp)
     basalt::model::RouteFlags route;
+    /// --control-vector*, --cvec-*: for the models that keep them here (basalt/model/cvec_flags.hpp)
+    basalt::model::CvecFlags cvec;
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = model::flag_default::kv_resident;
