@@ -866,6 +866,12 @@ bool ExpertTier::plan_ext(std::string& err) {
     }
     grow_start();
     if (!grow_finish()) { err = s_.name + ": failed to grow the VRAM expert tier"; return false; }
+    if (!core::policy::holds_exact(exact_per_layer_, per_layer_, ext_per_layer_)) {
+        (void) core::device_memory(-1, free_b, total_b, why);
+        err = core::exact_slots_refusal(s_.expert_cache, per_layer_ + ext_per_layer_, " per layer", free_b,
+                                        s_.vram_reserve_mib);
+        return false;
+    }
     return true;
 }
 
@@ -919,8 +925,8 @@ void ExpertTier::grow_start() {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot query free device memory before growing: %s", why.c_str());
         return;
     }
-    const int64_t uniform_fit =
-        core::policy::grow_slots(free_b, 0, free_floor_, one_each_, per_layer_, (int) (per_layer_ + ext_n_), cap_per_layer_);
+    const int64_t uniform_fit = core::policy::grow_slots(
+        free_b, 0, free_floor_, one_each_, per_layer_, (int) std::min<int64_t>(per_layer_ + ext_n_, n_expert_), cap_per_layer_);
     int64_t n = any_per_expert() ? std::max(uniform_fit, fit_tiered_ext_slots(free_b, 0, free_floor_, ext_n_)) : uniform_fit;
     n = std::min(n, ext_n_);
     if (n < 1) return;

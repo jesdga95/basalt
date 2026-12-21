@@ -7,8 +7,6 @@
 
 using namespace basalt::models::mistral5;
 
-using namespace basalt::models::mistral5;
-
 namespace {
 int g_fail = 0;
 #define CHECK(c)                                                                         \
