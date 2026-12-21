@@ -65,9 +65,21 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                     break;
                 }
             }
+            const auto& block = m_.blocks()[bi];
+            if (prompt_->tiled_pass() && block.b.kind != Kind::Mlp && block.moe.layer >= 0) {
+                // Route every chunk from its committed residual before staging this layer.
+                for (int s = 0; s < S; ++s) {
+                    prompt_->use(s);
+                    prompt_->hold(s + 1 < S);
+                    const StreamRead read{block.moe.read, block.moe.norm, w.xr, nullptr};
+                    stream_step(w.streams, nullptr, nullptr, nullptr, nullptr, g_.max_forget, &read, 1,
+                                g_.rms_eps, n_of(s), E, stream_);
+                    moe_start(w, block.moe, w.xr, n_of(s), true);
+                }
+            }
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
-                prompt_->hold(s + 1 < S);
+                prompt_->hold(!prompt_->tiled_pass() && s + 1 < S);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
         }
@@ -176,6 +188,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     head_rows_ = 0;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the prompt failed"};
     if (done == r.n_tokens) stale_ = false;
+    else if (!prompt_->cancel_tiles(stream_, err)) return {model::Status::Error, "mistral5: " + err};
     return {};
 }
 

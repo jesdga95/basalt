@@ -431,7 +431,10 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             attn.out_bf16 = reinterpret_cast<uint16_t*>(w.xa);
             attn.out_mx = attn.out_bf16 + (size_t) rows * E;
         }
-        if (b.moe.layer >= 0) {
+        if (b.moe.layer >= 0 && only_block >= 0 && prompt_->tiled_pass()) {
+            moe_finish(w, b.moe, rows, true, w.routed);
+            step(attn, {}, 1);
+        } else if (b.moe.layer >= 0) {
             step({b.moe.read, b.moe.norm, w.xr, nullptr}, attn, 2);
             if (fork) {   // the card's own experts beside the mixer
                 // The router, the latent projection and what leaves the card go first, on this stream: the mixer's first
