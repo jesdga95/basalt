@@ -200,6 +200,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
                     soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
+                    thinking_closed, reopen_closes = False, 0
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     watch = ThinkWatch()
@@ -265,6 +266,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
                         ended_thinking = False          # the turn ended inside the thinking
                         opens = False                   # the thinking is over: write the forced call's opening
+                        forced_answer_lead = None       # overrides answer_lead_for(tools) when reopened thinking is closed
                         try:
                             # a held-back tool argument can leave the stream silent for long: ping after a quiet spell
                             last_out = time.monotonic()
@@ -369,6 +371,14 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             wrap = reopened = True   # a second thinking block with nothing said: close it, write the call
                                             break
                                         was_thinking = True
+                                if (thinking_closed and reopen_closes < 2 and parser.state == "reasoning"
+                                        and not parser.buf and not detok.pending()
+                                        and self.dialect.answer_lead_for(None) != self.dialect.answer_lead_for(tools)):
+                                    wrap = looped = True
+                                    loop_reason = "reopened after closing"
+                                    forced_answer_lead = self.dialect.answer_lead_for(None)
+                                    reopen_closes += 1
+                                    break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
@@ -529,13 +539,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         forced_here = bool(force) and (ended_thinking or wrap)
                         if ended_thinking:
                             closed_early = True
+                            thinking_closed = True
                         elif wrap:
                             budget = None
+                            thinking_closed = True
+                        lead = forced_answer_lead if forced_answer_lead is not None else self.dialect.answer_lead_for(tools)
                         extra, close_n, force, stop = self._continuation(
                             ended_thinking=ended_thinking, wrap=wrap, resumed=resumed, quoted=quoted, force=force,
                             room_left=room_left, parser=parser, tail=tail, n=n, thought=thought, thinking_n=thinking_n,
                             looped=looped, asked=asked, reopened=reopened, loop_reason=loop_reason, run_n=watch.run_n,
-                            marker=marker)
+                            marker=marker, answer_lead=lead)
                         if stop == "stop":
                             finish = "stop"
                             break
