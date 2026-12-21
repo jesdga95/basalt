@@ -108,8 +108,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
   `--kv-pool on|N|full` sets the pool's floor: `on` (the default) holds nothing from start and the pool grows as
   conversations do, up to every slot at the whole context; `N` holds N tokens from start (whole conversations of the
-  context and the rest in one); `full` holds every slot at the whole context. Pages above the floor map as conversations
-  grow, and a floor that does not fit is refused with the largest count that does.
+  context and the rest in one); `full` holds every slot at the whole context. A held floor is taken from the shared
+  reservoir before the expert tier opens. Pages above the floor map as conversations grow, and a floor that does not fit
+  is refused with the largest count that does.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
