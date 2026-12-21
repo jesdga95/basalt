@@ -47,7 +47,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
@@ -66,7 +66,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
                 const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
                                                                : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-                if (pk.lookup) {
+                if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
                     w.T = std::min(pk.t, lookup);
                     w.from_sfx = true;
                 }
@@ -307,15 +307,15 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
     // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
-    // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
-    // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
+    // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more than
+    // max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
     if (w.want > 0 && sl.sfx && lone_round) {
         const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf.data());
         const int m = sl.sfx->last_match();
         // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
         // what leaves the neural drafts behind them
         const bool grammar_window = sl.guard != nullptr && sl.guard->on();
-        if (basalt::spec::SuffixDrafter::replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
+        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;

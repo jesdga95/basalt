@@ -276,9 +276,9 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   them and the others only advance their draft K/V. Between rounds the runtime backs each slot's next cells (a slot whose
   cells wait for a prompt read beside it sits the round out, `slot_ready`) and steps the adaptive tier. The runtime's own
   serving (prompt split, peer tier, conversation cache, the solo loop) stays its own.
-- **Cap:** 8 rows a slot (`kVerifySegMaxT`), up to 64 where the host plans a window's experts (`kVerifyHostMaxT`) and 256 with
-  every expert resident (`kVerifyMaxT`). `--max-running 1` with `--kv int8` is one slot (the batch identity
-  tool's reference).
+- **Cap:** Each slot contributes up to 16 rows (`kSegMaxT`) to a batch. A solo window can take up to 32 rows
+  (`kVerifySegMaxT`). A batch holds up to 64 rows with host planning (`kVerifyHostMaxT`) or 256 when every expert
+  is resident (`kVerifyMaxT`). The batch identity tool uses `--max-running 1` with `--kv int8` as its reference.
 - **Checks:** `--diag-batch-check` runs in the serving engine, where the slots exist; a slot reads the check's prompt
   through its own windows.
 - **Row invariance:** a window's CPU experts take a kernel by the window's row count, so a row's bits can depend on the
