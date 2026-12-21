@@ -49,6 +49,9 @@ Protocol (one line each):
     `ENCM`, advertised by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
+    In any other GENI embeddings file each picture or video has a head with its identity ahead of its records; one that a
+    conversation of the engine has read may have the head alone (docs/architecture/serving.md), and
+    `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
@@ -59,6 +62,7 @@ import json
 import math
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import threading
@@ -92,6 +96,19 @@ from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
 
 
+def _launch_error_path(engine_bin, cwd, env=None) -> str:
+    """Path to report when OSError has no filename (Windows CreateProcess): missing cwd if the binary exists, else engine_bin."""
+    fallback = os.fsdecode(engine_bin) if isinstance(engine_bin, (str, bytes, os.PathLike)) else str(engine_bin)
+    try:
+        if cwd and not os.path.isdir(cwd):
+            search_path = next((v for k, v in env.items() if k.upper() == "PATH"), "") if env is not None else None
+            if os.path.isfile(engine_bin) or shutil.which(engine_bin, path=search_path):
+                return os.fsdecode(cwd)
+    except (OSError, ValueError, TypeError):
+        return fallback
+    return fallback
+
+
 # A running request whose engine prints nothing for this long is out of step: the engine is ended and the request
 # fails. ProcessEngine.silence_s overrides it (0: wait forever).
 ENGINE_SILENCE_S = 300.0
@@ -123,6 +140,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     silence_s = ENGINE_SILENCE_S         # kept across restart()
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    ran_slots = 0                        # the requests it ran at once at its last READY; kept across restart()
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
@@ -291,6 +309,15 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
         self._start(lazy=lazy)
 
+    @property
+    def expected_slots(self) -> int:
+        """The requests it runs at once: its slots once READY; while it starts, those of its last run, before its first
+        the --max-running asked (one by default)."""
+        if self.batch or self.ran_slots:
+            return self.batch or self.ran_slots
+        spawn = getattr(self, "spawn", None)
+        return (flag_int(spawn[1], "--max-running") if spawn else None) or 1
+
     def _start(self, *, lazy=False):
         engine_bin, args, cwd, log, env = self.spawn
         with self.slot_cv:
@@ -371,7 +398,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             with self.slot_cv:
                 self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error
-            raise EngineStartError(f"the engine could not be started: {e}", log) from e
+            detail = f"{e}: {_launch_error_path(engine_bin, cwd, env)!r}" if e.filename is None else str(e)
+            raise EngineStartError(f"the engine could not be started: {detail}", log) from e
         frame_pipes(proc, sink is not None or bool(stamped))
         if stamped:
             sink = stamped_writer(self.log)
@@ -443,6 +471,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.info.update(batch_slots_asked=asked, batch_slots_granted=self.batch or 1)
         if asked and (self.batch or 1) != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
+        self.ran_slots = self.batch or 1
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
