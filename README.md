@@ -108,6 +108,23 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
   stored as Q4_0 (`FNX_MTP_EXPERTS`).
 - **Tuning switches:** `FNX_PFX_ATTN_I8`, `FNX_PFX_GDN_TC`, `FNX_PF_HCSPLIT=1`, `FNX_PF_ROUTER_F16`,
   `FNX_DEC_QSA_SHARD`, `FNX_PF_JOB` and `FNX_HC1` expose the measured fast paths for A/B runs.
+- **Thinking-loop mitigation (`FNX_L39_ZERO_HEADS=1` + `--thinking-loop-coverage 0.7`):**
+  - `FNX_L39_ZERO_HEADS=1` (enabled by default in `bin/basalt-tp2` at weight load in
+    [model.cpp](src/models/qwen4exp/tp2/src/model.cpp); set `FNX_L39_ZERO_HEADS=0` to disable): zeroes the
+    `blk.39.attn_output.weight` columns of **Heads 9 and 12** (`2304–2559` and `3072–3327`, 16 blocks on card 1 in
+    TP2) in the host staging buffer before GPU upload, leaving the GGUF file on disk untouched and adding zero
+    runtime overhead. Per community weight-circuit analysis (HF `Qwen/Qwen4-35B-A3B` #130 / Strata #9003), Layer 39
+    KV Group 1 sits directly upstream of `lm_head`: Head 9 suppresses closing delimiters while boosting `\n\n` breaks,
+    and Head 12 carries the strongest negative `'Wait' → </think>` coupling, while Head 13 (the primary `</think>` /
+    `<tool_call>` emitter) remains untouched. In local long-context agent runs up to ~382K tokens, enabling this
+    curbed the 180K+ deliberation loops; treat it as an experimental mitigation (`FNX_L39_ZERO_HEADS=0` reverts it).
+  - `--thinking-loop-coverage` (server option in [flags.toml](data/flags.toml), default `0` in `serve.server`, set to
+    `0.7` by default in [basalt_qwen4-tp2-nvlink-example.sh](basalt_qwen4-tp2-nvlink-example.sh)): every 256 reasoning
+    tokens, [service_think.py](serve/service_think.py) checks whether 12-word passages seen at least three times cover
+    at least that share of the last 2,000 reasoning words (or a periodic tail). When triggered, the server closes
+    thinking with the dialect's `reasoning_wrap_up` prompt (`</think>`) and continues generation so the model outputs
+    its answer or tool call rather than spinning until `max_tokens`. TP2's [sfnx.cpp](src/models/qwen4exp/tp2/tools/sfnx.cpp)
+    also accepts the server's `reply=` continuation hint so wrapped passes succeed without error.
 - **Conversion tools:** `tools/convert/qwen4_split_gguf.py`, `qwen4_split_native.py`, `qwen4_mtp_lr288.py`,
   `mtp_qwen4_rt.py`, `draft_vocab.py` and their GGUF/quant libraries (`basalt_gguf.py`, `basalt_quants.py`,
   `basalt_quant_tables.py`); `test_qwen4_split_gguf.py` passes.
@@ -212,10 +229,12 @@ BASE="/path/to/Qwen4-35B-A3B" GRAMMAR=1 VISION_GPU=2 ./basalt_qwen4-tp2-nvlink-e
 ```
 
 The defaults are `DRAFT=dflash2` (`SPEC=7`), `GRAMMAR=0` (structured/tool grammar off), `VISION_GPU=0` (CPU image encoder), `BATCH=1`,
-`QUANT=iq4nl` (`FNX_EXPERT_RAM_GIB=1.0` at 1M ctx) and `PORT=8095`. `start` and `restart` wait for the server to report `loaded=true` and run the warm-up;
-`up` runs in the foreground, prints the ready URL once the server is loaded and continues tailing the logs; `stop`,
-`status` and `log` do what their names say. The other overrides (`SPEC`, `LOOKUP`, `MAX_CONTEXT`, `GPUS`, `VISION`,
-`CACHE`, `BASALT`, `BASE`) are listed in the script header.
+`QUANT=iq4nl` (`FNX_EXPERT_RAM_GIB=1.0` at 1M ctx), `PORT=8095`, `THINKING_LOOP_COVERAGE=0.7` (`--thinking-loop-coverage 0.7`,
+set `0` to disable repeated-passage wrap-up), and `FNX_L39_ZERO_HEADS=1` (set `0` to keep `blk.39.attn_output` heads 9 & 12
+unmodified). `start` and `restart` wait for the server to report `loaded=true` and run the warm-up; `up` runs in the
+foreground, prints the ready URL once the server is loaded and continues tailing the logs; `stop`, `status` and `log` do what
+their names say. The other overrides (`SPEC`, `LOOKUP`, `MAX_CONTEXT`, `GPUS`, `VISION`, `CACHE`, `BASALT`, `BASE`) are listed
+in the script header.
 
 ### Benchmark: IQ4_NL
 

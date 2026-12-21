@@ -293,7 +293,7 @@ GenReq parse_gen(const std::string& line, int vocab, int pad, bool batch, bool i
         }
         else if (k == "grammar") r.grammar = v;
         else if (k == "gprompt") r.gprompt = field_int(cmd, k, v);
-        else if (k == "more" || k == "clip") {   // server scheduling/UTF-8 hints: the id/prompt read here needs neither
+        else if (k == "more" || k == "clip" || k == "reply") {   // server scheduling/UTF-8/continuation hints
         }
         else if (k == "logit_bias") throw std::runtime_error(cmd + ": logit_bias is not supported");
         else if (k == "keep") r.hints.keep = field_int(cmd, k, v);

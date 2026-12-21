@@ -187,6 +187,9 @@ generated token.
 - **Repeated code-block drafts:** `thinking-max-codeblocks` (default `0`, off; e.g. `6` to `8`) closes the thinking once it completes
   that many fenced code blocks (` ``` `), stopping runaway draft-rewrite loops. The counter resets whenever the parser leaves
   the thinking state.
+- **Repeated reasoning passages:** `thinking-loop-coverage` (`0`, off, by default; set e.g. `0.5` or higher) closes the thinking
+  once 12-word passages seen at least three times cover that share of the last 2,000 reasoning words. A periodic tail is
+  also caught. This catches phrase-level loops such as repeated tool-call narration that the single-token guard does not.
 
 ## The model file's defaults
 

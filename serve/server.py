@@ -343,6 +343,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.reasoning_effort = a.reasoning_effort
     svc.terse = a.terse
     svc.thinking_loop_tokens = a.thinking_loop_tokens
+    svc.thinking_loop_coverage = a.thinking_loop_coverage
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads

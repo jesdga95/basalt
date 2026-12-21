@@ -602,7 +602,7 @@ struct Up {
         return put<float>(h.data(), h.size() * 4);
     }
     // every row, keeping input blocks `blocks` (block indices along ne0) of each: a column slice
-    DW cols(const Tensor& t, const std::vector<int>& blocks) {
+    DW cols(const Tensor& t, const std::vector<int>& blocks, const std::vector<uint8_t>* zero_mask = nullptr) {
         const TypeInfo ti = block32(t);
         DW w;
         w.type = t.type;
@@ -615,8 +615,13 @@ struct Up {
                 throw std::runtime_error(t.name + ": block " + std::to_string(b) + " asked for, a row has " + std::to_string(src_row / ti.bytes));
         std::vector<uint8_t> h((size_t) w.n_out * w.row_bytes);
         for (int r = 0; r < w.n_out; ++r)
-            for (size_t b = 0; b < blocks.size(); ++b)
-                std::memcpy(&h[(size_t) r * w.row_bytes + b * ti.bytes], t.data + (size_t) r * src_row + (size_t) blocks[b] * ti.bytes, ti.bytes);
+            for (size_t b = 0; b < blocks.size(); ++b) {
+                uint8_t* dst = &h[(size_t) r * w.row_bytes + b * ti.bytes];
+                if (zero_mask && (*zero_mask)[b])
+                    std::memset(dst, 0, ti.bytes);
+                else
+                    std::memcpy(dst, t.data + (size_t) r * src_row + (size_t) blocks[b] * ti.bytes, ti.bytes);
+            }
         w.p = put<uint8_t>(h.data(), h.size());
         return w;
     }
@@ -840,6 +845,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     std::vector<int> qrows_all, kvrows_all;
     for (int i = 0; i < NQH * 2 * HD; ++i) qrows_all.push_back(i);
     for (int i = 0; i < NKVH * HD; ++i) kvrows_all.push_back(i);
+    const bool l39_zero_heads = env_int("FNX_L39_ZERO_HEADS", 1) != 0;
     c.L.resize(NL);
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
     for (int l = 0; l < NL; ++l) {
@@ -877,7 +883,19 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.wq = up.dense(up.rows(L(l, "attn_q.weight"), qrows_all));
             w.wk = up.dense(up.rows(L(l, "attn_k.weight"), kvrows_all));
             w.wv = up.dense(up.rows(L(l, "attn_v.weight"), kvrows_all));
-            w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks));
+            std::vector<uint8_t> zmask;
+            if (l == 39 && l39_zero_heads) {
+                zmask.resize(woblocks.size(), 0);
+                int nzero = 0;
+                for (size_t i = 0; i < woblocks.size(); ++i) {
+                    const int head = woblocks[i] / (HD / 32);
+                    if (head == 9 || head == 12) { zmask[i] = 1; ++nzero; }
+                }
+                if (nzero > 0)
+                    std::fprintf(stderr, "fnx: FNX_L39_ZERO_HEADS=1: zeroing blk.39.attn_output heads 9 & 12 on card %d (%d blocks)\n",
+                                 c.dev, nzero);
+            }
+            w.wo = up.dense(up.cols(L(l, "attn_output.weight"), woblocks, zmask.empty() ? nullptr : &zmask));
             w.q_norm = up.f32(L(l, "attn_q_norm.weight"), HD);
             w.k_norm = up.f32(L(l, "attn_k_norm.weight"), HD);
             const Tensor& iq = L(l, "indexer.q_proj.weight");

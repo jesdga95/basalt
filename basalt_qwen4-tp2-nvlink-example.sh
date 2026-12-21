@@ -27,6 +27,8 @@
 #   GPUS=0,1           TP2 cards
 #   CONV_CACHE_MIB=4096
 #   CACHE              config, logs and packs (default: $HOME/.cache/basalt)
+#   THINKING_LOOP_COVERAGE=0.7  repeated-reasoning share that closes thinking (0 = off)
+#   FNX_L39_ZERO_HEADS=1  zero blk.39.attn_output heads 9 & 12 at load to curb 180K+ thinking loops (0 = off)
 #
 set -euo pipefail
 
@@ -82,6 +84,7 @@ LOOKUP="${LOOKUP:-15}"
 CONV_CACHE_MIB="${CONV_CACHE_MIB:-4096}"
 BATCH="${BATCH:-1}"
 GRAMMAR="${GRAMMAR:-0}"
+THINKING_LOOP_COVERAGE="${THINKING_LOOP_COVERAGE:-0.7}"
 
 # NVLink P2P and prefill tuning defaults
 EXPERT_RAM_GIB="${EXPERT_RAM_GIB:-$DEF_EXPERT_RAM_GIB}"
@@ -90,6 +93,7 @@ PF_HCSPLIT_F16="${PF_HCSPLIT_F16:-1}"
 PFX_ATTN_I8="${PFX_ATTN_I8:-1}"
 SKIP_BAR1_CHECK="${SKIP_BAR1_CHECK:-1}"
 MTP_EXPERTS="${MTP_EXPERTS:-q4_0}"
+L39_ZERO_HEADS="${FNX_L39_ZERO_HEADS:-1}"
 
 # Image input uses Basalt's own encoder sidecar and the model's mmproj.
 VISION="${VISION:-1}"
@@ -207,11 +211,13 @@ launch_server() {
         FNX_PFX_ATTN_I8="$PFX_ATTN_I8" \
         FNX_MTP_EXPERTS="$MTP_EXPERTS" \
         FNX_EXPERT_PROFILE="$EXPERT_PROFILE" \
+        FNX_L39_ZERO_HEADS="$L39_ZERO_HEADS" \
         "$PY" -m serve.server \
         --engine-bin "$ENGINE_SHIM" \
         --config "$CONFIG" \
         --host 127.0.0.1 \
         --port "$PORT" \
+        --thinking-loop-coverage "$THINKING_LOOP_COVERAGE" \
         >> "$SERVER_LOG" 2>&1 &
     echo $! > "$PIDFILE"
 }

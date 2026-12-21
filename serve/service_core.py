@@ -399,6 +399,7 @@ class ServiceCore:
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.terse = False                               # Qwen4: append the Sharp terse block when a request sets no terse switch
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.thinking_loop_coverage = 0.0                # repeated reasoning passages covering this share of the last 2,000 words end the thinking (0: off)
         self.thinking_max_codeblocks = 0                 # complete ``` code blocks in thinking before ending it (0: off)
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False

@@ -24,7 +24,8 @@ from serve.service_prompt import ServicePrompt, continued_reply
 from serve.service_raw import ServiceRaw
 from serve.service_sleep import ServiceSleep
 from serve.service_stream import ServiceStream
-from serve.service_think import ServiceThink, ThinkWatch, at_text_boundary, can_close_thinking, phase_sampling
+from serve.service_think import (LOOP_CHECK_EVERY, ServiceThink, ThinkWatch, at_text_boundary,
+                                 can_close_thinking, phase_sampling, reasoning_repeat_coverage)
 from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
 
@@ -253,6 +254,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     notified = False                    # `on_taken` has run: the engine has a token
                     watch = ThinkWatch()
+                    reasoning_parts = []                # reasoning text for the repeated-passage guard
+                    next_reasoning_check = LOOP_CHECK_EVERY
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
                     pass_hit_cap = False
@@ -311,6 +314,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                             return max_new - n_pass0 == ctx_now - CTX_SLACK - prompt_n
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon
                         looped = False                  # the wrap is for a repeated token or code-block limit, not the budget
+                        passage_loop = False            # the wrap is for a repeated reasoning passage
                         loop_reason = ""                # human-readable reason for the loop/stagnation wrap log line
                         reopened = False                # the wrap is for a second thinking block: write a forced call
                         asked = False                   # the wrap is the client's answer now
@@ -513,6 +517,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
                                 for ev in _coalesce(evs, not more_now):
+                                    if ev.kind == "reasoning":
+                                        reasoning_parts.append(ev.text or "")
                                     yield "event", ev
                                 if evs:
                                     last_out = time.monotonic()
@@ -525,10 +531,19 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                                 if think_stagnated is None:
                                     think_stagnated = watch.stagnated(raw_piece, parser.state == "reasoning",
                                                                       self.thinking_max_codeblocks)
-                                think_looped = watch.looping(self.thinking_loop_tokens) or think_stagnated
+                                repeated_passage = ""
+                                if (self.thinking_loop_coverage > 0 and parser.state == "reasoning"
+                                        and thinking_n >= next_reasoning_check and not parser.buf
+                                        and not detok.pending()):
+                                    next_reasoning_check = thinking_n + LOOP_CHECK_EVERY
+                                    coverage = reasoning_repeat_coverage("".join(reasoning_parts))
+                                    if coverage >= self.thinking_loop_coverage:
+                                        repeated_passage = f"repeated reasoning passages (coverage {coverage:.2f})"
+                                think_looped = watch.looping(self.thinking_loop_tokens) or think_stagnated or repeated_passage
                                 if think_looped and can_close_thinking(parser, detok):
                                     wrap = looped = True
-                                    loop_reason = think_looped
+                                    passage_loop = bool(repeated_passage)
+                                    loop_reason = repeated_passage or think_looped
                                     watch.reset_fences()
                                     break
                                 if reopen_force:
@@ -742,7 +757,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceStre
                         extra, close_n, force, stop = self._continuation(
                             ended_thinking=ended_thinking, wrap=wrap, resumed=resumed, quoted=quoted, force=force,
                             room_left=room_left, parser=parser, tail=tail, n=n, thought=thought, thinking_n=thinking_n,
-                            looped=looped, asked=asked, reopened=reopened, loop_reason=loop_reason, run_n=watch.run_n,
+                            looped=looped, passage_loop=passage_loop, asked=asked, reopened=reopened,
+                            loop_reason=loop_reason, run_n=watch.run_n,
                             marker=marker, answer_lead=lead)
                         if stop == "stop":
                             finish = "stop"

@@ -16,6 +16,7 @@ from serve.frontend import ChatTemplate  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
+from serve.service_think import reasoning_repeat_coverage  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 from serve.tests.test_server import CTX, ANSWER, ROOT  # noqa: E402
 
@@ -328,6 +329,38 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(code, 200, b)
         self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
         self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_repeated_reasoning_passages_end_the_thinking(self):
+        """A phrase-level loop the one-token guard misses ends on repeated-passage coverage."""
+        self.svc.thinking_loop_tokens = 0
+        self.svc.thinking_loop_coverage = 0.5
+        self.engine.max_context = 32768
+        self.engine.THOUGHT = "a " * 2200
+        code, b = self.openai(max_tokens=8000)
+        self.assertEqual(code, 200, b)
+        msg = b["choices"][0]["message"]
+        self.assertEqual(msg["content"], ThinkingEngine.ANSWER)
+        self.assertLess(len(msg["reasoning_content"]), len(self.engine.THOUGHT))
+        self.assertEqual(len(self.engine.prompts), 2)
+        wrap_up = self.svc.dialect.reasoning_wrap_up
+        self.assertTrue(wrap_up)
+        self.assertIn(wrap_up, self.tok.decode(self.engine.prompts[1]))
+        self.assertEqual(b["choices"][0]["finish_reason"], "stop")
+
+    def test_repeated_reasoning_coverage_can_be_turned_off(self):
+        self.svc.thinking_loop_tokens = 0
+        self.svc.thinking_loop_coverage = 0
+        self.engine.max_context = 32768
+        self.engine.THOUGHT = "a " * 2200
+        code, b = self.openai(max_tokens=8000)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["choices"][0]["message"]["reasoning_content"], self.engine.THOUGHT)
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+        self.assertEqual(len(self.engine.prompts), 1)
+
+    def test_reasoning_repeat_coverage_distinguishes_serial_counting(self):
+        self.assertGreater(reasoning_repeat_coverage("Need maybe Agent support agent seven b. " * 700), 0.9)
+        self.assertEqual(reasoning_repeat_coverage(" ".join(str(i) for i in range(4000))), 0.0)
 
     def test_thinking_max_codeblocks_wraps_after_nth_block(self):
         self.svc.thinking_loop_tokens = 0
