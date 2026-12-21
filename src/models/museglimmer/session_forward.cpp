@@ -213,7 +213,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
 }
 
 const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                             const int32_t* offsets) {
+                             const int32_t* offsets, const int32_t* probe_query, float* probe_qprob) {
     bk::SamplerParams sp;
     if (r.sampling) sp = *r.sampling;
     else sp.greedy = true;
@@ -237,8 +237,26 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     }
     sampling_ = sp;
     sp.row_offsets = offsets;
-    bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    const bool probe = probe_query != nullptr && probe_qprob != nullptr && !sp.greedy && sp.temperature > 0.0f &&
+                       sp.logit_bias == nullptr;   // a bias request stays exact, as the flag promises
+    // the greedy window's relaxed probe: the pick stays the exact argmax (sample_tokens' greedy path), the probe
+    // gathers the draft-child tokens' raw temperature-1 probabilities beside it, so the walk can keep a near-tie
+    // child the pick missed (--relaxed-drafting is the lossy flag; the greedy pick itself never relaxes).
+    const bool greedy_probe = !probe && probe_query != nullptr && probe_qprob != nullptr &&
+                              (sp.greedy || sp.temperature <= 0.0f) && sp.logit_bias == nullptr;
+    if (probe)
+        bk::sample_tokens_probe(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_,
+                                probe_query, rows, probe_qprob, st);
+    else
+        bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+    if (greedy_probe)
+        bk::greedy_relax_probe(logits_, rows, g_.n_vocab, probe_query, probe_qprob, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+        err = "the pick failed";
+        return nullptr;
+    }
+    if ((probe || greedy_probe) &&
+        cudaMemcpyAsync(rqprob_h_, probe_qprob, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;
     }

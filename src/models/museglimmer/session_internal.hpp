@@ -233,9 +233,11 @@ private:
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
     bool alone() const { return m_.sessions() == 1; }
-    // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index
+    // `offsets`: each row's draw offset on the card (a tree window's depths), null: its row index.
+    // `probe_query`/`probe_qprob` (device, `rows` each): the relaxed-drafting probe's query token per row and its
+    // probabilities; null: no probe.
     const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st,
-                        const int32_t* offsets = nullptr);
+                        const int32_t* offsets = nullptr, const int32_t* probe_query = nullptr, float* probe_qprob = nullptr);
     // drafter.cpp: n rows at pos (their tap sum `dacc`) into the drafter's rings; the rings' content set to start at pos
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
@@ -270,6 +272,8 @@ private:
     float* logits_ = nullptr;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
+    int32_t* rquery_ = nullptr;              // device [kRows]: the relaxed probe's query token per row
+    float *rqprob_ = nullptr, *rqprob_h_ = nullptr;   // device and pinned [kRows]: its probabilities
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)
     cudaEvent_t stage_ev_[kStage] = {};
     uint64_t stage_n_ = 0;

@@ -230,6 +230,9 @@ struct CommonOptions {
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
     /// -1 = off (the checkpoint at the last <|im_start|>).
     int64_t tail_role_token = model::flag_default::tail_role_token;
+    /// --relaxed-drafting [P]: a window keeps a draft the target's distribution gives probability >= P even when the
+    /// target's own draw differs (0 = exact; the bare flag = 0.5). Lossy: changes which token is emitted.
+    float relaxed_drafting = 0.0f;
     /// A flag on in this start that changes the model's output: the flag as typed and the warning line that says how.
     struct LossyFlag {
         std::string flag, effect;

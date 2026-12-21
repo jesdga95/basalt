@@ -3,6 +3,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
@@ -11,6 +12,9 @@
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split.hpp"
 #include "pretok_cased.hpp"
+
+#include <cstdio>
+#include <cstdlib>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -66,6 +70,28 @@ public:
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
         return draft_block(o.model);
     }
+    // --relaxed-drafting [P]: a tree window keeps a draft its row's final distribution gives probability >= P even
+    // when the pick differs (the bare flag = 0.5). Lossy; never for a special token or a special-token pick, and a
+    // greedy window's pick itself always stays the exact argmax.
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue&, model::FlagArgs& args, program::CommonOptions& o,
+                    int& code) const override {
+        if (row.id != model::Flag::relaxed_drafting) return false;
+        o.relaxed_drafting = 0.5f;
+        if (args.peek() != nullptr) {
+            char* e = nullptr;
+            const float v = std::strtof(args.peek(), &e);
+            if (e != args.peek() && *e == '\0') {
+                args.take();
+                if (!(v > 0.0f && v <= 1.0f)) {
+                    basalt::log::error("basalt museglimmer", "--relaxed-drafting: P must be in (0, 1]");
+                    code = 2;
+                    return true;
+                }
+                o.relaxed_drafting = v;
+            }
+        }
+        return true;
+    }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;
         const int block = draft_block(o.model);
@@ -77,6 +103,13 @@ public:
         if (o.spec >= 2 && block == 0) {
             basalt::log::warn("basalt museglimmer", "--spec %d off: the pack has no drafter", o.spec);
             o.spec = 0;
+        }
+        if (o.relaxed_drafting > 0.0f) {
+            char effect[160];
+            std::snprintf(effect, sizeof effect,
+                          "--relaxed-drafting %g accepts draft tokens the model did not pick (ids < 200000 only)",
+                          (double) o.relaxed_drafting);
+            o.lossy.push_back({"--relaxed-drafting", effect});
         }
         return std::nullopt;
     }

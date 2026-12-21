@@ -210,6 +210,19 @@ bool Session::init(std::string& err) {
     else if (ok) pinned_.push_back(io_h_);
     if (ok && ds_ && cudaMallocHost((void**) &tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4) != cudaSuccess) ok = false;
     else if (ok && ds_) pinned_.push_back(tree_h_);
+    if (ok && cudaMallocHost((void**) &rqprob_h_, 4 * kRows) != cudaSuccess) ok = false;
+    else if (ok) pinned_.push_back(rqprob_h_);
+    if (ok && m_.flags().relaxed_drafting > 0.0f) {   // the relaxed probe's tiny buffers sit outside the planned regions
+        if (cudaMalloc((void**) &rquery_, (size_t) kRows * 4) != cudaSuccess ||
+            cudaMalloc((void**) &rqprob_, (size_t) kRows * 4) != cudaSuccess) {
+            cudaGetLastError();
+            rquery_ = nullptr;
+            rqprob_ = nullptr;
+        } else {
+            bufs_.push_back(rquery_);
+            bufs_.push_back(rqprob_);
+        }
+    }
     for (cudaEvent_t& e : stage_ev_)
         if (ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (!ok) {

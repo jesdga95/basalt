@@ -77,21 +77,48 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         return true;
     }
     head_rows_ = N;
-    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
+    // relaxed drafting (--relaxed-drafting P): the probe asks each row's final distribution for the probability of its
+    // best child's token, so the walk below can keep a draft the pick missed. Never in or into a special token
+    // (ids >= kRelaxSpecialFrom: the control tokens end a reply or open one, exactly or not at all).  Greedy windows
+    // probe the raw temperature-1 softmax of the row (greedy_relax_probe): a P the distribution can only meet when it
+    // is nearly indifferent keeps the reply near-deterministic; the pick itself always stays the exact argmax.
+    constexpr int32_t kRelaxSpecialFrom = 200000;
+    const float relax_p = m_.flags().relaxed_drafting;
+    int best_child[kTreeNodes];
+    int32_t query_h[kTreeNodes];
+    const bool relax = relax_p > 0.0f && rquery_ != nullptr && r.sampling != nullptr && draws_.bias() == nullptr;
+    if (relax) {
+        for (int t = 0; t < N; ++t) {
+            int bc = -1;
+            for (int c = t + 1; c < N && bc < 0; ++c)
+                if (par[c] == t) bc = c;
+            best_child[t] = bc;
+            query_h[t] = bc >= 0 ? tok[bc] : 0;
+        }
+        cudaMemcpyAsync(rquery_, query_h, (size_t) N * 4, cudaMemcpyHostToDevice, stream_);
+    }
+    const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots, relax ? rquery_ : nullptr,
+                            relax ? rqprob_ : nullptr);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
-    // the kept path: path[k] the node at depth k, out[k] the pick after it
+    // the kept path: path[k] the node at depth k, out[k] the token at its position - the pick when the path ends, the
+    // accepted child's own token when it goes on (the pick's exact match, or the probe's relaxed one: that row's draw
+    // differs, its token is what the child row was verified with, and that is what the reply must say)
     TreeCompact tc;
     int32_t out[kTreeNodes];
     int L = 0;
     for (int cur = 0;;) {
-        tc.path[L] = cur;
-        out[L++] = p[cur];
         int next = -1;
         for (int c = cur + 1; c < N && next < 0; ++c)
             if (par[c] == cur && tok[c] == p[cur]) next = c;
+        if (next < 0 && relax) {
+            const int bc = best_child[cur];
+            if (bc > 0 && rqprob_h_[cur] >= relax_p && tok[bc] < kRelaxSpecialFrom && p[cur] < kRelaxSpecialFrom) next = bc;
+        }
+        tc.path[L] = cur;
+        out[L++] = next >= 0 ? tok[next] : p[cur];
         if (next < 0) break;
         cur = next;
     }
