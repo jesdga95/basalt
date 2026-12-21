@@ -142,7 +142,7 @@ int main() {
         spec.path = path;
         spec.fd = fd;
         spec.range = core::FileRange(path, 0, data.size());
-        spec.diag_tier_ram = kExperts;   // every expert in RAM: the slots are copies the stream moves
+        spec.diag_tier_ram = kExperts;   // RAM can hold all experts. UMA keeps the first kSlots on device.
         spec.diag_tier_vram = kSlots;
         spec.admit_uses = k;
         core::ExpertTier tier(spec);
@@ -155,7 +155,7 @@ int main() {
         if (ok) {
             core::Loader loader;
             ok = loader.run(plan, err);
-            if (ok) CHECK(tier.host_blob(0, 0) && !tier.pinned_blob(0, 0));  // attach records CUDA pinning
+            if (ok) CHECK(tier.host_blob(0, kSlots) && !tier.pinned_blob(0, kSlots));  // attach records CUDA pinning
             if (ok) ok = tier.attach(err);
         }
         if (!ok) std::fprintf(stderr, "k=%d: %s\n", k, err.c_str());
@@ -329,9 +329,9 @@ int main() {
             run(200);   // the kept slots keep working
             CHECK(bytes_right());
             CHECK(tier.slots() == kept);
-            // A retry can borrow another segment while preserving the newest experts in the smaller arena.
+            // Request half a segment so small changes in available UMA memory still round to one more segment.
             CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
-            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + spec.lend_segment));
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + spec.lend_segment / 2));
             CHECK(tier.slots() > 0 && tier.slots() < kept);
             for (int l = 0; l < kLayers; ++l) CHECK(tier.locate(l, last[l][3]).dev != nullptr);
             CHECK(bytes_right());
@@ -350,7 +350,8 @@ int main() {
             CHECK(!tier.lend(need));   // the same pages cannot be lent to an allocation and scratch together
             const uint64_t lent = tier.lent_bytes();
             CHECK(lent >= arena / 2 && tier.lent_data() != nullptr);
-            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + lent + spec.lend_segment, true, arena));
+            CHECK(core::gpu_mem_info(&free_b, &total_b) == cudaSuccess);
+            CHECK(tier.lend((uint64_t) free_b - tier.free_floor() + lent + spec.lend_segment / 2, true, arena));
             CHECK(tier.slots() > 0 && tier.slots() < kept && tier.lent_bytes() > lent);
             int first_layer = 0;
             std::vector<uint8_t> back(blob);
