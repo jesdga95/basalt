@@ -9,6 +9,8 @@ static int compact_parity() {
     constexpr int nv = 262144, rows = 32;
     constexpr size_t bytes = rows * 3072 * sizeof(float);
     std::vector<float> logits((size_t) nv * rows, -INFINITY);
+    // The first row has finite mass below the compact prefix. It still counts towards top-p.
+    std::fill_n(logits.begin(), nv, -9.f);
     for (int t = 0; t < rows; ++t) {
         const int count = t == 0 ? 1024 : 65 + 3 * t;
         for (int j = 0; j < count; ++j)
@@ -26,17 +28,30 @@ static int compact_parity() {
         return try_sample_compact(d.l, n, nv, p, d.o, scratch, room, nullptr);
     };
     int bad = 0;
-    for (int k : {33, 64, 0}) {
-        p.top_k = k;
-        p.min_p = k == 33 ? 0.f : k == 64 ? 0.75f : 0.25f;
-        p.top_p = k == 0 ? 1.f : 0.8f;
+    auto compare = [&] {
         const auto want = d.sample(p, nullptr);
         check(cudaMemset(d.o, 0xfe, rows * sizeof(int)), "clear compact picks");
         if (!draw(rows, bytes)) ++bad;
         std::vector<int> got(rows);
         check(cudaMemcpy(got.data(), d.o, rows * sizeof(int), cudaMemcpyDeviceToHost), "compact picks");
         for (int t = 0; t < rows; ++t) bad += got[t] < 0 || got[t] != want[t];
+        return got[0];
+    };
+    for (int k : {33, 64, 0}) {
+        p.top_k = k;
+        p.min_p = k == 33 ? 0.f : k == 64 ? 0.75f : 0.25f;
+        p.top_p = k == 0 ? 1.f : 0.8f;
+        compare();
     }
+    const auto floor = p;
+    p.min_keep = 1;
+    p.top_p = .9f;
+    const auto sel = mirror_sorted(logits.data(), nv, {}, p);
+    for (float min_p : {0.f, .005f}) {
+        p.min_p = min_p;
+        bad += compare() != mirror_pick_any(sel, nv, p, 0);
+    }
+    p = floor;
     // Sparse proposals with a guaranteed accept, an absent draft and a partial overlap.
     // The last row is an ordinary draw even in this window.
     {
@@ -64,28 +79,45 @@ static int compact_parity() {
         const auto plain = p;
         p.draw_drafts = true;
         p.n_drawn = n, p.q_n = 4, p.q_ids = di, p.q_p = dp, p.drafts = dd;
-        const auto want = d.sample(p, nullptr);
-        check(cudaMemset(d.o, 0xfe, rows * sizeof(int)), "clear compact drafts");
-        if (!draw(rows, bytes)) ++bad;
-        int got[rows];
-        check(cudaMemcpy(got, d.o, sizeof(got), cudaMemcpyDeviceToHost), "compact drafts");
-        for (int t = 0; t < rows; ++t) bad += got[t] < 0 || got[t] != want[t];
+        compare();
         p = plain;
         cudaFree(di);
         cudaFree(dd);
         cudaFree(dp);
     }
+    auto expect_retry = [&] {
+        check(cudaMemset(d.o, 0xfe, 2 * sizeof(int)), "clear compact fallback");
+        if (!draw(2, bytes)) ++bad;
+        int got[2];
+        check(cudaMemcpy(got, d.o, sizeof(got), cudaMemcpyDeviceToHost), "compact fallback");
+        bad += got[0] != -1 || got[1] != -1;
+    };
     // Both candidate overflow and an all-masked row must request a retry.
     std::fill_n(logits.begin(), nv, 0.f);
     std::fill_n(logits.begin() + nv, nv, -INFINITY);
     check(cudaMemcpy(d.l, logits.data(), 2 * nv * sizeof(float), cudaMemcpyHostToDevice), "compact fallback rows");
     for (int k : {0, 64}) {
         p.top_k = k;
-        if (!draw(2, bytes)) ++bad;
-        int got[2];
-        check(cudaMemcpy(got, d.o, sizeof(got), cudaMemcpyDeviceToHost), "compact fallback");
-        bad += got[0] != -1 || got[1] != -1;
+        expect_retry();
     }
+    p.top_k = 0;
+    p.min_keep = 1;
+    p.top_p = .9f;
+    p.min_p = 0.f;
+    expect_retry();
+    p = floor;
+    // Exactly on a nucleus boundary, then too much tail mass to certify the prefix.
+    std::fill_n(logits.begin(), nv, -INFINITY);
+    logits[0] = logits[1] = 0.f;
+    std::fill_n(logits.begin() + nv, nv, -9.f);
+    logits[nv] = 0.f;
+    check(cudaMemcpy(d.l, logits.data(), 2 * nv * sizeof(float), cudaMemcpyHostToDevice), "nucleus retry rows");
+    p.top_k = 0;
+    p.top_p = .5f;
+    p.min_p = 0.f;
+    if (draw(2, bytes)) ++bad;  // min_keep > 1
+    p.min_keep = 1;
+    expect_retry();
     if (draw(rows, 0)) ++bad;
     p.penalty_last_n = 1;
     if (draw(rows, bytes)) ++bad;

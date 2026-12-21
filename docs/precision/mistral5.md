@@ -39,6 +39,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   range. The correspondence is empirical on this device and build. Other GPU architectures bypass it.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows.
+- **Nucleus sampling** can sort a prefix of at most 1,024 candidates for single-session draws
+  with `top_k=0` and `min_keep=1`. The top-p threshold uses the full vocabulary mass before
+  min-p and temperature. Overflow, an insufficient prefix or a threshold too close to call
+  sends the entire window back to the full sampler with the same logits and counters.
 - **Drafting** uses target scores for verification. Greedy lookup keeps the matching prefix. For
   eligible unseeded sampling, the drafter draws from up to four rescored tokens per step. It uses
   probabilities on a 24-bit grid and stops the chain at the first change to its top pick. The target
