@@ -184,11 +184,6 @@ bool Session::init(std::string& err) {
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
     lay_own(pick_, lp_, ds_.get(), g_, [&](size_t bytes) { return alloc(bytes, ok); });
-    if (ds_ && ok &&
-        (cudaStreamCreateWithFlags(&ds_->tree_stream, cudaStreamNonBlocking) != cudaSuccess ||
-         cudaEventCreateWithFlags(&ds_->tree_go, cudaEventDisableTiming) != cudaSuccess ||
-         cudaEventCreateWithFlags(&ds_->tree_done, cudaEventDisableTiming) != cudaSuccess))
-        ok = false;
     if (ds_ && ok) {
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
