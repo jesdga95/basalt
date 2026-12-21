@@ -132,8 +132,13 @@ void SessionRuntime::sched_note() {
 // first, as the pool has room. A slot the pool cannot back preempts the newest running slot (its cells to RAM) and asks
 // again; when nothing newer is left to preempt it sits out the round. When none can run, including when every active
 // slot is swapped and none could resume, the newest such request ends (finish `room`): its conversation stays cached,
-// so the next round's room comes from it. While no slot can run beside a disk write, a bounded heartbeat says which
-// slots wait for room.
+// so the next round's room comes from it. When every active slot is swapped and none resumes, a bounded grace first
+// lets a pending release (a PFREE of a partial read, a slot ending) or a re-admission free room before `room` ends
+// requests. While no slot can run beside a disk write, a bounded heartbeat says which slots wait for room.
+namespace {
+constexpr auto kSwappedRoomGrace = std::chrono::milliseconds(2000);
+}
+
 bool SessionRuntime::next_batch_window() {
     struct InWindow {
         bool& on;
@@ -206,8 +211,10 @@ bool SessionRuntime::next_batch_window() {
                                        r.message.c_str());
     }
     // Every active slot is swapped and none could resume: no running slot can give room back, so this is the same
-    // none-can-run escape as a running slot the pool cannot back (the newest such request ends with `room`).
-    if (ready == 0 && newest < 0) newest = newest_swapped;
+    // none-can-run escape as a running slot the pool cannot back (the newest such request ends with `room`), after a
+    // bounded grace so a pending PFREE/release can free a partial or idle holder first.
+    const bool all_swapped_blocked = ready == 0 && newest < 0 && newest_swapped >= 0;
+    if (all_swapped_blocked) newest = newest_swapped;
     if (ready == 0 && newest >= 0 && disk.writing_here()) {   // beside a write: its end may make room
         const Clock::time_point now = Clock::now();
         if (room_beat_.time_since_epoch().count() == 0 || now - room_beat_ >= std::chrono::seconds(10)) {
@@ -221,6 +228,20 @@ bool SessionRuntime::next_batch_window() {
             std::fflush(stdout);
         }
         return true;
+    }
+    if (all_swapped_blocked) {
+        const Clock::time_point now = Clock::now();
+        if (swapped_room_since_.time_since_epoch().count() == 0) {
+            swapped_room_since_ = now;
+            basalt::log::info("basalt serve", "KV pool: every active slot is swapped; waiting up to %lld ms for a release before ending slot %d's request",
+                              (long long) kSwappedRoomGrace.count(), newest_swapped);
+        }
+        if (now - swapped_room_since_ < kSwappedRoomGrace) {
+            sched_note();
+            return true;
+        }
+    } else {
+        swapped_room_since_ = Clock::time_point{};
     }
     if (ready == 0 && newest >= 0) {
         basalt::log::warn("basalt serve", "KV pool: every active slot waits for room; slot %d's request ends at %lld positions",
