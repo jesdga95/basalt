@@ -502,7 +502,7 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     credit.store(basalt::model::step_tokens(rt_.last_round_rows));
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
-        if (!failed && rt_.read_window_ready()) {
+        if (!failed && rt_.beside_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
             if (!basalt::model::beside_waiting().load(std::memory_order_acquire) &&

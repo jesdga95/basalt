@@ -78,6 +78,8 @@ public:
     void print_info() override;
     bool prompt_window_ready();
     bool read_window_ready();
+    /// Beside a chunk: a STOP ends the read, not the running slots, so their windows go on until the chunk does.
+    bool beside_window_ready();
     bool next_batch_window() override;
     bool swap_out(int b);
     bool swap_in(int b);

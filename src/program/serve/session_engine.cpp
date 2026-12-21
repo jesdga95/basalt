@@ -149,6 +149,12 @@ bool SessionRuntime::read_window_ready() {
     return prompt_read_queue(in_lines, bs);
 }
 
+bool SessionRuntime::beside_window_ready() {
+    if ((halted() && !(stop_req.load() && !stdin_lost.load() && !ram_stopped())) || !batch_on()) return false;
+    std::lock_guard<std::mutex> lk(in_mu);
+    return prompt_read_queue(in_lines, bs);
+}
+
 // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
 bool SessionRuntime::vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) {
     char* end = nullptr;
