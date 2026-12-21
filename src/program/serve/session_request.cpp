@@ -245,8 +245,13 @@ Flow SessionRequest::set_sampling() {
     return Flow::proceed;
 }
 
-// a slot's prompt lookup history: the conversation, then the token its first window feeds
 void SessionRequest::slot_init(BSlot& sl) {
+    if (!batch_first && n_draft_ > 0) {
+        sl.n_dr = std::min(n_draft_, (int) std::size(sl.dr));
+        std::copy_n(drafts_.data(), sl.n_dr, sl.dr);
+        std::copy_n(conf_.data(), sl.n_dr, sl.dprob);
+    }
+    // The slot's lookup history is the conversation followed by the first token.
     if (!rt_.lookup_on()) return;
     if (!sl.sfx)
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,

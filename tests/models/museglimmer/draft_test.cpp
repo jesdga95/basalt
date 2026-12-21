@@ -48,6 +48,7 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
     model::ModelSession& s = *solo.sessions.front();
     need(s.prepare(), "prepare solo");
     need(s.kv_back(256), "kv_back solo");
+    check(s.draft_on_admission(), "the solo session can seed its first slot window");
     check(s.max_lookup_window() == 32 && s.max_window() == 16, "solo lookup leaves the neural block unchanged");
     check(!s.skip_draft_for_series(16) && !s.skip_draft_for_series(31) && s.skip_draft_for_series(32),
           "only a full wide series can replace a draft pass");

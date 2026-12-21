@@ -258,12 +258,13 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool series, bool, bool grammar_window, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, bool series, bool grammar_window, bool will_draft, bool seed_slot, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
-        if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (max_window() < 2 || ppl != nullptr) return true;
+        if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
         if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
@@ -285,6 +286,7 @@ public:
             if (!hooked) after_launch();
             hooked = true;
         };
+        if (seed_slot) hook();   // emit the first token before starting the slot's drafts
         // Append the accepted tokens before looking for the next series, as the slot path already does.
         if (series && rt_.sfx && !grammar_window && e0 == 0 && a + 1 == T && rt_.session().skip_draft_for_series(T)) {
             hook();

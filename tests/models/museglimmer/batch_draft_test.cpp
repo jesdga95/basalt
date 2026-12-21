@@ -77,6 +77,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 2 * kSlots; ++i) {
         const std::vector<int32_t>& p = prompts[(size_t) (i % kSlots)];
         need(s[(size_t) i]->prepare(), "prepare");
+        check(!s[(size_t) i]->draft_on_admission(), "the batch defers drafting to the shared rounds");
         need(s[(size_t) i]->kv_back(256), "kv_back");
         model::DecodeRequest r;
         r.tokens = p.data(), r.n_tokens = (int) p.size(), r.pos = 0, r.next_token = &next[i];
