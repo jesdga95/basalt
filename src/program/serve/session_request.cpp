@@ -257,6 +257,7 @@ void SessionRequest::slot_init(BSlot& sl) {
     if (!sl.sfx)
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                (size_t) runtime_.o.max_context + 4096);
+    sl.sbuf = std::move(sbuf_);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
 }
