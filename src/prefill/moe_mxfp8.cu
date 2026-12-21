@@ -179,9 +179,9 @@ __device__ __forceinline__ void widen_nv4(const uint8_t* bs, uint8_t* ws, uint8_
         uint8_t* dst = ws + row * kBK + ((sub << 4) ^ ((row & 7) << 4));
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const uint32_t byte = p[4 + ((sub & 3) << 3) + j];
-            *reinterpret_cast<uint16_t*>(dst + 2 * j) =
-                (uint16_t) e2m1_to_e4m3(byte) | ((uint16_t) e2m1_to_e4m3(byte >> 4) << 8);
+            const uint8_t byte = p[4 + ((sub & 3) << 3) + j];
+            dst[j] = e2m1_to_e4m3(byte);
+            dst[j + 8] = e2m1_to_e4m3(byte >> 4);
         }
     }
 }
