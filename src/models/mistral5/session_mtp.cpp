@@ -210,9 +210,7 @@ bool Session::run_draft_steps(int j0, int j1, int64_t keys, std::string& err) {
             bool ok = gr.begin(stream_, err);
             if (ok) {
                 draft_chain(j0, j1, keys);
-                using Priority = core::CapturedGraph::Priority;
-                const Priority prio = m_.experts()->peer() ? Priority::Launch : Priority::Captured;
-                ok = gr.end(stream_, err, prio) && gr.launch(stream_, err);
+                ok = gr.end(stream_, err) && gr.launch(stream_, err);
             }
             if (ok) {
                 ds_.graphs.emplace(key, std::move(gr));
