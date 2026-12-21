@@ -465,9 +465,14 @@ int main() {
         CHECK(gdn_peer_cc_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
         CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(8, 6) && !gdn_peer_cc_supported(8, 0));
         CHECK(!gdn_peer_cc_supported(0, 0));
-        // compiled peer cubins follow PEER_ADA / PEER_AMPERE build options
+        // compiled peer cubins follow PEER_ADA / PEER_AMPERE / PEER_TURING build options
         CHECK(basalt::core::cuda_cc_peer_compiled(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
-        CHECK(!basalt::core::cuda_cc_peer_compiled(7, 5) && !basalt::core::cuda_cc_peer_compiled(0, 0));
+        CHECK(!basalt::core::cuda_cc_peer_compiled(7, 0) && !basalt::core::cuda_cc_peer_compiled(0, 0));
+#ifdef BASALT_PEER_TURING
+        CHECK(basalt::core::cuda_cc_peer_compiled(7, 5));
+#else
+        CHECK(!basalt::core::cuda_cc_peer_compiled(7, 5));
+#endif
 #ifdef BASALT_PEER_ADA
         CHECK(basalt::core::cuda_cc_peer_compiled(8, 9));
 #else
