@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from serve.engine.errors import EngineError
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.engine.slots import AdmissionQueue
@@ -242,6 +243,62 @@ class ResumeProtocolTests(unittest.TestCase):
         self.assertEqual(out, [65, 66])
         self.assertEqual(eng.last["effective_prompt"], 140)
         self.assertEqual(eng.last["effective_cap"], 8044)
+
+    def slot_run(self, mode, tokens, produced, reason, *, cap=128, soft=None):
+        eng = _bare_process_engine(batch=2)
+        eng.info["continuous"] = 1
+        eng.slot_busy[0] = True
+        del eng._hold  # use the real slot accounting
+        release = eng._release_control
+
+        def handoff():
+            release()
+            # A different admission can finish before this slot drains.
+            eng.lines.put(f"BADM 0 {3 - mode}")
+            list(eng._control(threading.Event(), self.fail))
+
+        def send(cmd, **kwargs):
+            eng._sent.append(cmd)
+            if cmd.startswith("PMATCH "):
+                eng.lines.put("PMATCH 1 0:0 0:0")
+            elif cmd.startswith("BGEN "):
+                if mode == 1:
+                    eng.lines.put("T 65")
+                eng.lines.put(f"DONE {2 - mode} 3 1.0 0.0 length 0 0 0")
+                eng.lines.put(f"BADM 1 {mode}")
+                if tokens:
+                    eng.slot_q[1].put("BT 1 " + " ".join(map(str, tokens)))
+                eng.slot_q[1].put(f"BDONE 1 {produced} {reason} 1.0")
+
+        eng._release_control = handoff
+        eng._send = send
+        return eng, eng._generate_batched([1, 2, 3], {"handle": 1, "gen": 1}, 3, cap, {},
+                                          threading.Event(), None, None, soft)
+
+    def test_slot_completion_counts_its_own_admission_after_control_handoff(self):
+        for mode, tokens in ((1, [66, 67]), (2, [65, 66, 67])):
+            with self.subTest(mode=mode):
+                eng, gen = self.slot_run(mode, tokens, 3, "length", cap=3)
+                self.assertEqual(list(gen), [65, 66, 67])
+                self.assertEqual(eng.slot_held[1], 5)
+
+    def test_unexpected_slot_end_is_not_a_token_limit(self):
+        for received, produced, reason in ((0, 128, "stop"), (1, 128, "length"), (22, 22, "cancel")):
+            with self.subTest(received=received, reason=reason):
+                eng, gen = self.slot_run(2, [65] * received, produced, reason)
+                with self.assertRaisesRegex(EngineError, f"slot 1.*{received}"):
+                    list(gen)
+                self.assertEqual(eng.slot_busy, [True, False])
+                self.assertNotIn("BSTOP 1", eng._sent)
+
+    def test_requested_soft_stop_keeps_the_last_window(self):
+        soft = threading.Event()
+        eng, gen = self.slot_run(1, [66, 67], 3, "cancel", soft=soft)
+        self.assertEqual(next(gen), 65)
+        soft.set()
+        self.assertEqual(list(gen), [66, 67])
+        self.assertEqual(eng._sent.count("BSTOP 1"), 1)
+        self.assertEqual(eng.slot_held[1], 5)
 
     def test_batch_handoff_preserves_shortened_cap_across_solo_and_slot(self):
         eng = _bare_process_engine(batch=2)
