@@ -40,15 +40,9 @@ void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* 
     else mxfp4_256_down_rows_base(w, row_bytes, n, act, nt, out, r0, r1);
 }
 
-
-// ---- anaelith: sparse W_down over the column-major layout (mxfp4_permute_down_colmajor) in AVX2 ----
-// The AVX-512 rows' algorithm (mxfp4_avx512.cpp) on 256-bit lanes, for hosts without AVX-512 (the Olares One's Core
-// Ultra 9 275HX): a group's active columns accumulate per row in FP32, w * h for each column in order, then the group's
-// sum takes the row's E8M0 half-scale. Every output lane runs the same fused multiply-adds in the same order as the
-// AVX-512 rows, so the result is bit for bit the same. With 16 YMM registers a 64-row block runs in passes of RP rows
-// (RP / 8 registers a token for the group sums; the block's sums live in L1 between groups).
-namespace sparse256 {
-constexpr int kMaxN = 16384;
+// Column-major sparse W_down. Keep the AVX-512 order of FP32 FMAs within a group and across its half-scales.
+// Each pass uses at most eight YMM group sums. Accumulators between groups live in L1.
+namespace {
 constexpr int kMaxGroups = kMaxN / 32;
 
 inline __m256 e8m0_half_8(const uint8_t* p) {
@@ -88,8 +82,9 @@ int active_groups(const float* const* ff, int n_groups, uint32_t* masks, int* ac
 
 template <int NT, int RP>
 void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float* const* out, int r0, int r1) {
-    static_assert(RP == 8 || RP == 16 || RP == 32 || RP == 64, "a pass is 8, 16, 32 or 64 rows");
+    static_assert(RP == 16 || RP == 32 || RP == 64);
     constexpr int V = RP / 8;
+    static_assert(NT * V <= 8);
     const int n_groups = n_ff / 32;
     const size_t group_bytes = (size_t) n_embd * 17u;
     const size_t col_stride = (size_t) (n_embd >> 1);
@@ -155,9 +150,7 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
                             for (int t = 0; t < NT; ++t) g[t][v] = _mm256_fmadd_ps(wv, a[t], g[t][v]);
                         }
                     } else {
-                        __m128i q;
-                        if constexpr (RP == 8) q = _mm_loadl_epi64((const __m128i*) (cp + b0));
-                        else q = _mm_loadu_si128((const __m128i*) (cp + b0));
+                        const __m128i q = _mm_loadu_si128((const __m128i*) (cp + b0));
                         __m128i nib = hi_half ? _mm_srli_epi16(q, 4) : q;
                         const __m128i w0 = _mm_shuffle_epi8(values, _mm_and_si128(nib, m4b));
                         __m128i w1 = w0;
@@ -186,23 +179,17 @@ void rows(const uint8_t* w, int n_embd, int n_ff, const float* const* ff, float*
         }
     }
 }
-}  // namespace sparse256
+}  // namespace
 
 void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1) {
     if (nt <= 0 || r0 >= r1) return;
-    constexpr int kSparseMaxT = 6;
-    for (int t0 = 0; t0 < nt; t0 += kSparseMaxT) {
-        const int k = nt - t0 < kSparseMaxT ? nt - t0 : kSparseMaxT;
-        const float* const* f = ff + t0;
-        float* const* o = out + t0;
-        switch (k) {   // the group sums of a pass: at most 12 YMM registers
-            case 1: sparse256::rows<1, 64>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 2: sparse256::rows<2, 32>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 3: sparse256::rows<3, 32>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 4: sparse256::rows<4, 16>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            case 5: sparse256::rows<5, 16>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
-            default: sparse256::rows<6, 16>(w_colmajor, n_embd, n_ff, f, o, r0, r1); break;
+    for (int t = 0; t < nt; t += 4) {
+        switch (nt - t) {
+            case 1: rows<1, 64>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
+            case 2: rows<2, 32>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
+            case 3: rows<3, 16>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
+            default: rows<4, 16>(w_colmajor, n_embd, n_ff, ff + t, out + t, r0, r1); break;
         }
     }
 }

@@ -34,7 +34,7 @@ void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const v
 
 /// mxfp4_512_sparse_down_rows (mxfp4_avx512.hpp) in AVX2 + FMA, bit for bit the same outputs: out[t][r] = sum_c
 /// w[r][c] * ff[t][c] in FP32 for rows [r0, r1) (multiples of 64) of a column-major W_down, reading only the columns
-/// where some token's ff[t][c] != 0 (anaelith: for hosts without AVX-512).
+/// where some token's ff[t][c] != 0. Requires mxfp4_sparse_down_fits and cpu_avx2_ok().
 void mxfp4_256_sparse_down_rows(const uint8_t* w_colmajor, int n_embd, int n_ff, const float* const* ff, int nt,
                                 float* const* out, int r0, int r1);
 

@@ -207,7 +207,6 @@ bool ExpertTier::attach(std::string& err) {
 // prompt staging share one layout with no per-transfer unpermute.
 void ExpertTier::init_sparse_down() {
     namespace kc = kernels::cpu;
-    // anaelith: AVX2 + FMA hosts take the same layout (mxfp4_256_sparse_down_rows, bit for bit the AVX-512 rows' outputs)
     if (!s_.sparse_down || !(kc::cpu_avx512_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
     if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;

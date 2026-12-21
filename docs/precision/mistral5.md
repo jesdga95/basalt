@@ -21,10 +21,10 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
-  scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations for
-  their up projection and, when the column-major sparse `W_down` layout is active on an AVX-512 host (all experts resident in
-  RAM), accumulate the down projection directly from the FP32 squared-ReLU hidden rows instead of rounding to q8_1 first. The
-  card and the CPU sum the same product in a different order, so a greedy reply can depend on which experts sit where.
+  scale per 32 values), quantized from the FP32 rows once a product. CPU experts use 8-bit inputs for the up projection.
+  With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
+  reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
+  A greedy reply can depend on expert placement because the CPU and GPU products round differently.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
   fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
