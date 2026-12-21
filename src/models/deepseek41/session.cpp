@@ -122,8 +122,8 @@ bool Session::init(std::string& err) {
         }
         set_card(0);
     }
-    // the shared host rows (on the first card's WindowRows): the drafter's features on their way to it, and the split's
-    // hand-off staging, each made once
+    // Shared staging on card 0's WindowRows: pinned host buffers for drafter features, and two alternating split
+    // hand-off slots (device memory with a peer link or same-device split, pinned host memory otherwise), each made once.
     WindowRows& wr = *rows_[0];
     if (drafter_ && !wr.h_dfeat && !wr.host(wr.h_dfeat, (size_t) drafter_->feature_floats() * kDsparkWindow)) {
         err = "out of memory for the drafter's feature rows";
