@@ -7,6 +7,8 @@
 
 using basalt::program::serve::ParkModeRoute;
 using basalt::program::serve::ParkRoute;
+using basalt::program::serve::idle_slot_asks_ram_after_stream;
+using basalt::program::serve::idle_slot_prefers_stream;
 using basalt::program::serve::park_asks_other_route;
 using basalt::program::serve::park_route;
 
@@ -70,6 +72,23 @@ int run_park_route_test() {
     ask_case(true, true, false);
     ask_case(false, true, true);
     ask_case(false, false, false);
+
+    // idle slot prefers streaming only in stream mode when the disk tier can actually stream this conversation
+    check(!idle_slot_prefers_stream(ParkModeRoute::Auto, true), "auto does not skip RAM first on an idle slot");
+    check(!idle_slot_prefers_stream(ParkModeRoute::Auto, false), "auto without disk stream checks RAM first");
+    check(!idle_slot_prefers_stream(ParkModeRoute::Image, true), "image does not skip RAM first on an idle slot");
+    check(!idle_slot_prefers_stream(ParkModeRoute::Image, false), "image without disk stream checks RAM first");
+    check(idle_slot_prefers_stream(ParkModeRoute::Stream, true), "stream mode skips RAM first when disk can stream");
+    check(!idle_slot_prefers_stream(ParkModeRoute::Stream, false), "stream mode checks RAM when disk cannot stream");
+
+    // RAM fallback after a refused stream runs only when stream went first and was refused before starting
+    check(idle_slot_asks_ram_after_stream(true, false, true), "stream-first refused before start asks RAM");
+    check(!idle_slot_asks_ram_after_stream(true, false, false), "stream-first failed after start does not ask RAM");
+    check(!idle_slot_asks_ram_after_stream(true, true, false), "stream-first stored does not ask RAM");
+    check(!idle_slot_asks_ram_after_stream(true, true, true), "stream-first stored does not ask RAM even if flagged");
+    check(!idle_slot_asks_ram_after_stream(false, false, true), "RAM-first does not re-ask RAM after refused stream");
+    check(!idle_slot_asks_ram_after_stream(false, false, false), "RAM-first does not re-ask RAM after failed stream");
+    check(!idle_slot_asks_ram_after_stream(false, true, false), "RAM-first stored does not re-ask RAM");
 
     std::printf(failures ? "FAIL\n" : "PASS\n");
     return failures ? 1 : 0;
