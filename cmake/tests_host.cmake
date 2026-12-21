@@ -455,6 +455,9 @@ target_link_libraries(grammar_tests PRIVATE grammar warnings)
 basalt_embed_manifest(grammar_tests)
 basalt_cpu_test(NAME grammar_tests COMMAND grammar_tests)
 set_tests_properties(grammar_tests PROPERTIES TIMEOUT 300)
+# The llama_schema cases check that unsupported patterns fall back to a string. Also check the diagnostic.
+basalt_cpu_test(NAME grammar_pattern_warning COMMAND grammar_tests --filter llama_schema)
+set_tests_properties(grammar_pattern_warning PROPERTIES PASS_REGULAR_EXPRESSION "basalt grammar: warning: unsupported JSON Schema pattern")
 
 add_executable(script_guard_test tests/program/script_guard_test.cpp)
 target_link_libraries(script_guard_test PRIVATE grammar warnings)
