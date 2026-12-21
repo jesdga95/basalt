@@ -52,6 +52,10 @@ class Dialect:
         """The mark the Detokenizer writes for `tag`, one of `marked_controls`."""
         return frontend.LITERAL_TAGS[tag]
 
+    def openai_to_messages(self, req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+        """Parse Chat Completions input for both generation and /apply-template."""
+        return frontend.openai_to_messages(req, self.late_system)
+
     def template_kwargs(self, kwargs: dict) -> dict:
         """The frontend's template kwargs as this model's template names them: `preserve_reasoning` (keep earlier
         turns' thinking in the prompt) becomes the template's own switch."""

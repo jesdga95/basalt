@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -342,6 +342,19 @@ class MuseGlimmer(Dialect):
         if level in ("none", "minimal"):
             return "low"
         return level
+
+    def openai_to_messages(self, req):
+        messages, tools, kwargs = super().openai_to_messages(req)
+        current = (req.get("chat_template_kwargs") or {}).get("current_date")
+        if current is not None:
+            # This value goes straight into the system message. Accept only a calendar date.
+            try:
+                if not isinstance(current, str) or date.fromisoformat(current).isoformat() != current:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("chat_template_kwargs.current_date must be a date in YYYY-MM-DD format") from None
+            kwargs["current_date"] = current
+        return messages, tools, kwargs
 
     def template_kwargs(self, kwargs):
         """The template has no switch that turns the reasoning off: off is its lowest strength."""
