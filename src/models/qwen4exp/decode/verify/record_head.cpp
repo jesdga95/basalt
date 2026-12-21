@@ -85,7 +85,7 @@ bool Verifier::WindowRecorder::head() {
         if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
-        const bool tp_topk_on = T <= TpSync::kHeadMaxT && v_.head_keep_d_ != nullptr;
+        const bool tp_topk_on = T <= kQwenHeadKeepMaxT && v_.head_keep_d_ != nullptr;
         if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 1 && v_.tp_head_w_ != nullptr) {
             try {
                 w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
