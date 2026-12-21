@@ -110,7 +110,25 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) {
+    const bool was_began = prompt_->began();
+    if (!prompt_->end(stream_, err)) return false;
+    core::ExpertTier* const t = m_.tier();
+    if (was_began && t && t->closed_wanted(0) > 0 && (!graphs_.empty() || !ds_.graphs.empty())) {
+        size_t free_before = 0, total_b = 0;
+        const bool have_before = core::gpu_mem_info(&free_before, &total_b) == cudaSuccess;
+        if (!have_before) (void) cudaGetLastError();
+        // Evict stale-bucket graphs only so active-bucket graphs are not thrashed on long chats; retry restore only if VRAM grew.
+        const int64_t active_keys = keys_of(std::max<int64_t>(backed_, 1) - 1);
+        if (evict_graphs(active_keys)) {
+            cudaDeviceSynchronize();
+            size_t free_after = 0;
+            const bool grew = !have_before || (core::gpu_mem_info(&free_after, &total_b) == cudaSuccess && free_after > free_before);
+            if (grew && !prompt_->restore_tier(stream_, err)) return false;
+        }
+    }
+    return true;
+}
 
 // The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.

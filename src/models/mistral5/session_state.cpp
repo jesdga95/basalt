@@ -46,6 +46,7 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
     core::ExpertTier* const tier = m_.tier();
     const bool has_homes = tier->main_card_homes() > 0;
     KvEnsureState st;
+    bool graphs_evicted = false;
     for (;;) {
         bool short_pool = false;
         std::string e;
@@ -62,6 +63,17 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
+        }
+        // Reclaim VRAM held by cached CUDA graphs before lending any resident experts.
+        const bool has_batch_graphs = m_.batch().shared.graphs.size() > 0;
+        if (!graphs_evicted && (!graphs_.empty() || !ds_.graphs.empty() || has_batch_graphs)) {
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                err = "the session stream failed";
+                return false;
+            }
+            evict_graphs();
+            graphs_evicted = true;
+            continue;
         }
         const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
         if (step == KvEnsureStep::DropPromptRoom) {
@@ -132,17 +144,69 @@ void Session::kv_trim(int64_t positions) {
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
     backed_ = positions;
+    kv_trimmed_ = true;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
 }
 
+bool Session::evict_graphs(int64_t keep_keys) {
+    bool removed = false;
+    if (keep_keys < 0) {
+        const bool has_batch = m_.batch().shared.graphs.size() > 0;
+        removed = !graphs_.empty() || !ds_.graphs.empty() || has_batch;
+        graphs_.clear();
+        ds_.graphs.clear();
+        nocapture_.clear();
+        if (has_batch) m_.batch().shared.graphs.clear();
+    } else {
+        for (auto it = graphs_.begin(); it != graphs_.end();) {
+            if ((int64_t) (it->first >> 16) != keep_keys) {
+                it = graphs_.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = ds_.graphs.begin(); it != ds_.graphs.end();) {
+            if ((int64_t) (it->first >> 8) != keep_keys) {
+                it = ds_.graphs.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (removed) nocapture_.clear();
+    }
+    if (removed) (void) cudaDeviceGraphMemTrim(m_.device());
+    return removed;
+}
+
 void Session::kv_room_take() {
+    const bool trimmed = kv_trimmed_;
+    kv_trimmed_ = false;
     if (prompt_->began()) return;
     core::ExpertTier* const t = m_.tier();
     if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
     const core::OnDevice on(m_.device());
     cudaDeviceSynchronize();
     std::string e;
-    if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    if (!prompt_->restore_tier(stream_, e)) {
+        basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+        return;
+    }
+    // After KV actually shrank, drop cached CUDA graphs if experts are still lent and retry only when VRAM grew.
+    const bool has_batch_graphs = m_.batch().shared.graphs.size() > 0;
+    if (trimmed && t->closed_wanted(0) > 0 && (!graphs_.empty() || !ds_.graphs.empty() || has_batch_graphs)) {
+        size_t free_before = 0, total_b = 0;
+        const bool have_before = core::gpu_mem_info(&free_before, &total_b) == cudaSuccess;
+        if (!have_before) (void) cudaGetLastError();
+        if (evict_graphs()) {
+            cudaDeviceSynchronize();
+            size_t free_after = 0;
+            const bool grew = !have_before || (core::gpu_mem_info(&free_after, &total_b) == cudaSuccess && free_after > free_before);
+            if (grew && !prompt_->restore_tier(stream_, e))
+                basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed after graph eviction: %s", e.c_str());
+        }
+    }
 }
 
 std::string Session::kv_pool_line() const {
