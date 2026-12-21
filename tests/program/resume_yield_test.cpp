@@ -1,0 +1,184 @@
+// tests/program/resume_yield_test.cpp - a preempted slot's resume offer (CPU only): pool_back's force-yield parks no
+// idle conversation when the pool already backs the positions, parks eligible idle conversations one at a time until
+// the back fits, and next_batch_window offers the pool to a younger swapped slot even when an older one cannot fit.
+#include "session_runtime.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <string>
+#include <vector>
+
+using namespace basalt::program::serve;
+
+namespace {
+
+int g_fail = 0;
+#define CHECK(c)                                                                         \
+    do {                                                                                 \
+        if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } \
+    } while (0)
+
+struct Shared {
+    int parks = 0;
+    int kv_back_calls = 0;
+    int room_take_calls = 0;
+    int parks_needed = 0;
+    int small_limit = 0;   // >0: kv_back fits only up to this many positions
+    std::vector<int> restore_calls;
+};
+
+struct FakeSession final : basalt::model::ModelSession {
+    Shared* sh = nullptr;
+    int slot = 0;
+
+    FakeSession(Shared* s, int b) : sh(s), slot(b) {}
+    basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
+    basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
+    basalt::model::Result kv_back(int64_t positions) override {
+        ++sh->kv_back_calls;
+        if (sh->small_limit > 0)
+            return positions <= sh->small_limit ? basalt::model::Result{}
+                                                : basalt::model::Result{basalt::model::Status::Refused, "no room"};
+        return sh->parks >= sh->parks_needed ? basalt::model::Result{}
+                                            : basalt::model::Result{basalt::model::Status::Refused, "no room"};
+    }
+    void kv_trim(int64_t positions) override {
+        if (positions == 0) ++sh->parks;
+    }
+    void kv_room_take() override { ++sh->room_take_calls; }
+    basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>&, int64_t) override {
+        sh->restore_calls.push_back(slot);
+        return {basalt::model::Status::Error, "test seam: stop before the device copy"};
+    }
+};
+
+struct FakeModel final : basalt::model::LoadedModel {
+    basalt::model::ModelDesc d{};
+    const basalt::model::ModelDesc& desc() const override { return d; }
+    basalt::model::Result plan(const basalt::model::LoadRequest&, basalt::core::LoadPlan&,
+                               std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override { return {}; }
+    basalt::model::Result attach(const basalt::model::LoadRequest&,
+                                 std::vector<std::unique_ptr<basalt::model::ModelSession>>&) override { return {}; }
+};
+
+struct Harness {
+    basalt::program::CommonOptions opts;
+    basalt::core::ModelFile model_file;
+    std::string err;
+    basalt::model::Started started;
+    std::unique_ptr<SessionRuntime> rt;
+    std::shared_ptr<Shared> sh = std::make_shared<Shared>();
+
+    explicit Harness(int slots) {
+        opts.batch = slots;
+        opts.max_context = 4096;
+        opts.conversation_cache_mib = 0;
+        opts.conversation_cache_slots = 0;
+        opts.conversation_cache_min_tokens = 1000;   // keep=false: park drops without touching the RAM/disk tier
+        opts.conversation_idle_seconds = 1;
+        started.model = std::make_unique<FakeModel>();
+        for (int b = 0; b < slots; ++b)
+            started.sessions.push_back(std::make_unique<FakeSession>(sh.get(), b));
+        rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
+        rt->bs.resize((size_t) slots);
+    }
+
+    void idle(int b) {
+        Runtime::BSlot& sl = rt->bs[(size_t) b];
+        sl.active = false;
+        sl.swapped = false;
+        sl.cached = true;
+        sl.partial = false;
+        sl.ids = {1, 2};
+        sl.idle_busy = -20.0;
+        sl.idle_wall = Clock::now() - std::chrono::seconds(20);
+    }
+
+    void swapped(int b, int64_t p) {
+        Runtime::BSlot& sl = rt->bs[(size_t) b];
+        sl.active = true;
+        sl.swapped = true;
+        sl.p = p;
+        sl.ids.assign((size_t) p, 1);
+        sl.t0 = Clock::now() - std::chrono::seconds(30 - b);
+    }
+};
+
+void test_force_yield_no_idle_when_the_back_already_fits() {
+    Harness h(3);
+    h.idle(1);
+    h.idle(2);
+    h.sh->parks_needed = 0;
+    const auto r = h.rt->pool_back(0, 100, true, /*force_yield=*/true);
+    CHECK(r.ok());
+    CHECK(h.sh->kv_back_calls == 1);
+    CHECK(h.sh->parks == 0);
+    CHECK(h.sh->room_take_calls == 0);
+    CHECK(h.rt->bs[1].cached && h.rt->bs[2].cached);
+}
+
+void test_force_yield_parks_one_when_one_is_enough() {
+    Harness h(3);
+    h.idle(1);
+    h.idle(2);
+    h.rt->bs[2].idle_busy = -10.0;   // slot 1 is the older idle conversation
+    h.sh->parks_needed = 1;
+    const auto r = h.rt->pool_back(0, 100, true, /*force_yield=*/true);
+    CHECK(r.ok());
+    CHECK(h.sh->parks == 1);
+    CHECK(h.sh->kv_back_calls == 2);
+    CHECK(h.sh->room_take_calls == 1);
+    CHECK(!h.rt->bs[1].cached);
+    CHECK(h.rt->bs[2].cached);
+}
+
+void test_force_yield_parks_two_when_two_are_needed() {
+    Harness h(3);
+    h.idle(1);
+    h.idle(2);
+    h.sh->parks_needed = 2;
+    const auto r = h.rt->pool_back(0, 100, true, /*force_yield=*/true);
+    CHECK(r.ok());
+    CHECK(h.sh->parks == 2);
+    CHECK(h.sh->kv_back_calls == 3);
+    CHECK(h.sh->room_take_calls == 1);
+    CHECK(!h.rt->bs[1].cached && !h.rt->bs[2].cached);
+}
+
+void test_normal_back_does_not_force_idle_when_experts_want_no_room() {
+    Harness h(3);
+    h.idle(1);
+    h.idle(2);
+    h.sh->parks_needed = 0;   // kv_back fits; FakeSession::kv_room_wanted stays 0
+    const auto r = h.rt->pool_back(0, 100, true, /*force_yield=*/false);
+    CHECK(r.ok());
+    CHECK(h.sh->parks == 0);
+    CHECK(h.sh->kv_back_calls == 1);
+    CHECK(h.rt->bs[1].cached && h.rt->bs[2].cached);
+}
+
+void test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit() {
+    Harness h(2);
+    h.swapped(0, 1000);   // cannot fit
+    h.swapped(1, 100);    // smaller: the pool can back it
+    h.sh->small_limit = 500;
+    const bool ok = h.rt->next_batch_window();
+    CHECK(ok);
+    CHECK(h.sh->restore_calls == std::vector<int>{1});   // slot 1 was offered the pool; slot 0 was refused
+    CHECK(h.rt->bs[0].swapped);
+    CHECK(h.rt->bs[1].swapped);
+}
+
+}  // namespace
+
+int main() {
+    test_force_yield_no_idle_when_the_back_already_fits();
+    test_force_yield_parks_one_when_one_is_enough();
+    test_force_yield_parks_two_when_two_are_needed();
+    test_normal_back_does_not_force_idle_when_experts_want_no_room();
+    test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit();
+    if (g_fail) return 1;
+    std::printf("resume_yield_test: ok\n");
+    return 0;
+}

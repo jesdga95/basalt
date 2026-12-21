@@ -163,7 +163,7 @@ public:
     }
     bool pool_park(int b, bool yield, bool* failed = nullptr);
     basalt::model::Result pool_back(int b, int64_t positions, bool solo, bool force_yield = false);
-    bool pool_yield(int b, int64_t positions, bool solo, bool& failed, bool force_yield = false);
+    bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
     bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
