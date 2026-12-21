@@ -119,7 +119,8 @@ five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 an
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
 so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
 `--spec 16` can verify up to 32 rows when the generated text repeats or follows a series and the KV pages are already
-mapped. The target checks every proposal. Sampling and grammars keep the regular window.
+mapped. When a whole series window matches and the series fills another window, the engine skips the intervening
+DFlash pass. The target checks every proposal. Sampling and grammars keep the regular window.
 
 ## Images and video
 

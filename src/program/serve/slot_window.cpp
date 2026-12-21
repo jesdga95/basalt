@@ -320,6 +320,10 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;
+        } else if (w.from_sfx && !w.match && !grammar_window && w.kept == T && s.skip_draft_for_series(T) &&
+                   series_continues(s, *sl.sfx, (size_t) sl.produced, T, sl.p,
+                                    std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced), sl.sbuf)) {
+            w.want = 0;
         }
     }
     w.drafting = false;

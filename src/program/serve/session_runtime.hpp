@@ -258,7 +258,7 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, int, bool series, bool, bool grammar_window, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
@@ -280,9 +280,20 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
         bool hooked = false;
-        const std::function<void()> hook = [&] { hooked = true; after_launch(); };
+        const std::function<void()> hook = [&] {
+            if (!hooked) after_launch();
+            hooked = true;
+        };
+        // Append the accepted tokens before looking for the next series, as the slot path already does.
+        if (series && rt_.sfx && !grammar_window && e0 == 0 && a + 1 == T && rt_.session().skip_draft_for_series(T)) {
+            hook();
+            const int64_t pos = p + T;
+            if (runtime_.series_continues(rt_.session(), *rt_.sfx, (size_t) produced_n, T, pos,
+                                          std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
+                return true;
+        }
+        const int n = drafts_ahead(T, max_window());
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
@@ -292,7 +303,7 @@ public:
             runtime_.err = dr.message;
             return false;
         }
-        if (!hooked) after_launch();
+        hook();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
         const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
