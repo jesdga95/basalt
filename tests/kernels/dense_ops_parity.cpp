@@ -673,7 +673,93 @@ int main() {
             tie_diff += tied.tokens[i] != i - 1 || tied.parent[i] != 0 || tied.depth[i] != 1 || tied.mask[i] != (1u | (1u << i));
         std::printf("candidate_tree          stable tied frontier differences: %d\n", tie_diff);
         if (tie_diff) ++fails;
+        // the tree from every pair's dots at once (the pairs scratch) against the tree alone, bit for bit: the tied rows
+        // above, then random rows at several candidate counts, depths, node counts and depth scales, with missing
+        // candidates and a missing anchor
+        {
+            const auto same_tree = [&](int top, int depth, int nodes, const float* us, const float* cs, const int32_t* anc) {
+                float* dpairs = nullptr;
+                cudaMalloc(&dpairs, basalt::kernels::candidate_path_pair_floats(depth, top) * 4);
+                DraftTree t[2];
+                for (int f = 0; f < 2; ++f) {
+                    cudaMemset(dtree, 0xff, sizeof(DraftTree));
+                    basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, anc, depth, nodes,
+                                                    dtree, S, us, cs, f ? dpairs : nullptr);
+                    t[f] = down(dtree, 1)[0];
+                }
+                cudaFree(dpairs);
+                return std::memcmp(&t[0], &t[1], sizeof(DraftTree)) == 0;
+            };
+            int bad = !same_tree(K, P, 32, nullptr, nullptr, da), cases = 1;
+            // A tie across the warp boundary: candidate 31 in lane 31 beats candidate 32 in lane 0.
+            const int32_t missing = -1;
+            for (int k = 0; k < 31; ++k) std::memcpy(&lp[2 + 2 * k], &missing, sizeof(missing));
+            cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+            bad += !same_tree(33, 1, 5, nullptr, nullptr, da);
+            ++cases;
+            int32_t* dnone = up(std::vector<int32_t>{-1});
+            // Cover both the short block and the full 15 positions of a Glimmer tree.
+            constexpr int tree_depth = 15;
+            lp.resize((size_t) tree_depth * basalt::kernels::kLogprobStride);
+            h.resize((size_t) tree_depth * R);
+            cudaFree(dlp);
+            cudaFree(dh);
+            dlp = up(lp);
+            dh = up(h);
+            for (int top : {8, 16, 64})
+                for (int holes = 0; holes < 2; ++holes) {
+                    for (int p = 0; p < tree_depth; ++p)
+                        for (int k = 0; k < K; ++k) {
+                            int32_t id = holes && (p == 2 || (k * 7 + p) % 5 == 0) ? -1 : (int32_t) (rng() % V);
+                            std::memcpy(&lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], &id, 4);
+                            lp[(size_t) p * basalt::kernels::kLogprobStride + 3 + 2 * k] = -0.3f * k + 0.1f * nd(rng);
+                        }
+                    if (holes) lp[(size_t) 1 * basalt::kernels::kLogprobStride + 3] = lp[(size_t) 1 * basalt::kernels::kLogprobStride + 5];
+                    cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+                    auto hr = randn(h.size(), 0.3f);
+                    cudaMemcpyAsync(dh, hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+                    std::vector<float> u(tree_depth), c(tree_depth);
+                    for (int p = 0; p < tree_depth; ++p) u[p] = 0.5f + 0.25f * p, c[p] = 1.5f - 0.125f * p;
+                    float *du = up(u), *dc = up(c);
+                    for (int depth : {1, 3, P, tree_depth})
+                        for (int nodes : {2, 5, 16, 32})
+                            for (int sc = 0; sc < 2; ++sc)
+                                for (int an = 0; an < 2; ++an) {
+                                    const bool d = !same_tree(top, depth, nodes, sc ? du : nullptr, sc ? dc : nullptr, an ? dnone : da);
+                                    if (d) std::printf("candidate_tree pairs    top %d holes %d depth %d nodes %d scales %d anchor %d: FAIL\n",
+                                                       top, holes, depth, nodes, sc, an ? -1 : anchor);
+                                    bad += d;
+                                    ++cases;
+                                }
+                    cudaFree(du);
+                    cudaFree(dc);
+                }
+            cudaFree(dnone);
+            std::printf("candidate_tree pairs    trees differing from the tree alone: %d of %d\n", bad, cases);
+            if (bad) ++fails;
+            cudaEvent_t b0, b1;
+            cudaEventCreate(&b0); cudaEventCreate(&b1);
+            float* bpairs = nullptr;
+            cudaMalloc(&bpairs, basalt::kernels::candidate_path_pair_floats(P, K) * 4);
+            for (int top : {16, 64})
+                for (int nodes : {16, 32})
+                    for (int f = 0; f < 2; ++f) {
+                        cudaEventRecord(b0, S);
+                        for (int repeat = 0; repeat < 100; ++repeat)
+                            basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, da, P, nodes,
+                                                            dtree, S, nullptr, nullptr, f ? bpairs : nullptr);
+                        cudaEventRecord(b1, S);
+                        cudaEventSynchronize(b1);
+                        float ms;
+                        cudaEventElapsedTime(&ms, b0, b1);
+                        std::printf("  bench candidate_tree top %d nodes %d %s: %.1f us\n", top, nodes, f ? "pairs" : "alone", ms * 10.0);
+                    }
+            cudaFree(bpairs);
+            cudaEventDestroy(b0); cudaEventDestroy(b1);
+        }
         cudaFree(dtree);
+        cudaFree(dlp);
+        cudaFree(dh);
     }
     // gqa_window_attn: the DFlash 2 drafter's shape (8 non-causal rows over a 2048-cell window, each row its own), then
     // Inkling 2's DSpark (24 query heads, every row of the block in the anchor's 1,024-position window); both caches wrap

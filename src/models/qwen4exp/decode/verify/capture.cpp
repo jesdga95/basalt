@@ -2,6 +2,7 @@
 #include "peer_coverage.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include <algorithm>
@@ -15,6 +16,7 @@ using namespace verify_detail;
 // now (the host table is the one the device copy was uploaded from).  A stage with a device-planned tail changes its
 // commit's form with its graphs, so the last commit is settled in the old form first.
 bool Verifier::refresh_ar(std::string& err) {
+    if (tp_sync_ != nullptr) return true;
     if (peer_only_tail_) {
         const bool off = !peer_coverage(hits_.h_res, peer_->residency(), (size_t) g_->n_layers * g_->n_expert);
         if (off == ar_off_) return true;
@@ -53,6 +55,7 @@ void Verifier::pick_ple_dev() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    const OnDevice on_device(device_);
     pick_ple_dev();
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
     bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];

@@ -40,12 +40,12 @@ WinStats window_stats(const LogBlock& b) {
     if (b.empty()) return s;
     s.present = true;
     s.windows = (long long) b.size();
-    std::array<std::vector<double>, 17> by;
+    std::array<std::vector<double>, WinStats::kMaxT + 1> by;
     double sum_t = 0, toks = 0;
     for (const auto& w : b) {
         sum_t += w[0];
         toks += w[1] + 1;
-        const int t = std::clamp((int) w[0], 0, 16);
+        const int t = std::clamp((int) w[0], 0, WinStats::kMaxT);
         if (w[2] == 0) by[(size_t) t].push_back(w[4]);
     }
     s.mean_t = sum_t / (double) b.size();
@@ -157,12 +157,12 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         // fresh process and each prefill depth in its own, so every measurement is the first of its kind.
         struct Session {
             std::vector<std::string> decode;
-            std::vector<long long> depths;
+            std::vector<PrefillDepth> depths;
         };
         std::vector<Session> sessions;
         if (o.community) {
             sessions.push_back({o.decode, {}});
-            for (long long d : o.depths) sessions.push_back({{}, {d}});
+            for (const auto& d : o.depths) sessions.push_back({{}, {d}});
         } else {
             sessions.push_back({o.decode, o.depths});
         }
@@ -245,11 +245,25 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
             while (std::getline(lg, l))
                 if (l.find("peer GPU") != std::string::npos && l.find("experts") != std::string::npos) peer_line = l;
         }
-        const std::string eng_primary_bus = eng.info.count("gpus") ? eng.info["gpus"].substr(0, eng.info["gpus"].find(',')) : std::string();
-        auto snap_primary = [&]() {
-            Nvml::Snap s;
-            if (!eng_primary_bus.empty() && nvml.snap_bus(eng_primary_bus, s)) return s;
-            return nvml.snap(0);
+        const std::vector<std::string> eng_buses = basalt::program::split_gpu_ids(eng.info.count("gpus") ? eng.info["gpus"] : "");
+        const std::string eng_primary_bus = eng_buses.empty() ? std::string() : eng_buses[0];
+        auto snap_clocks = [&](Result& r) {
+            bool primary_sampled = false;
+            for (const std::string& id : eng_buses) {
+                Nvml::Snap g;
+                if (!nvml.snap_bus(id, g)) continue;
+                r.gpu_clocks.push_back({basalt::program::normalize_bus_id(id), g.sm_mhz, g.mem_mhz});
+                if (id == eng_primary_bus) {
+                    r.sm_mhz = g.sm_mhz;
+                    r.mem_mhz = g.mem_mhz;
+                    primary_sampled = true;
+                }
+            }
+            if (!primary_sampled) {
+                const Nvml::Snap d = nvml.snap(0);
+                r.sm_mhz = d.sm_mhz;
+                r.mem_mhz = d.mem_mhz;
+            }
         };
         for (int run = 1; run <= o.reps && !failed; ++run) {
             for (size_t i = 0; i < kDecodeCount && !failed; ++i) {
@@ -267,20 +281,17 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                     failed = true;
                     break;
                 }
-                const Nvml::Snap s = snap_primary();
-                r.sm_mhz = s.sm_mhz;
-                r.mem_mhz = s.mem_mhz;
+                snap_clocks(r);
                 ++n_requests;
                 ++n_decode_requests;
                 basalt::log::raw("  run %d %-7s %.1f tok/s, %lld tokens\n", run, r.name.c_str(), tok_s(r.d), r.d.generated);
                 results.push_back(std::move(r));
             }
             for (size_t pi = 0; pi < sess.depths.size() && !failed; ++pi) {
-                const long long depth = sess.depths[pi];
+                const auto [depth, n_body] = sess.depths[pi];
                 const auto& pre = prefill_parts[0];
                 const auto& body = prefill_parts[1];
                 const auto& post = prefill_parts[2];
-                const size_t n_body = std::max<size_t>(1, (size_t) std::llround((double) body.size() * (double) depth / (double) kPrefillBase));
                 std::vector<int64_t> ids(pre);
                 // a nonce below the vocabulary (the engine reports its size as logit_bias), so no prompt prefix repeats
                 const int64_t n_vocab = eng.info.count("logit_bias") ? std::atoll(eng.info["logit_bias"].c_str()) : 0;
@@ -298,22 +309,20 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                     failed = true;
                     break;
                 }
-                const Nvml::Snap s = snap_primary();
-                r.sm_mhz = s.sm_mhz;
-                r.mem_mhz = s.mem_mhz;
+                snap_clocks(r);
                 ++n_requests;
                 basalt::log::raw("  run %d pp%lld %lld tokens, %.0f t/s engine, %.0f t/s wall\n", run, depth, r.d.prompt,
                              prefill_engine_ts(r.d), prefill_wall_ts(r.d));
                 results.push_back(std::move(r));
             }
         }
-        std::vector<Nvml::Snap> gpus_end;
-        for (size_t i = 0; i < nvml.count(); ++i) gpus_end.push_back(nvml.snap(i));
+        for (size_t i = 0; i < gpus_start.size(); ++i) {
+            const double before = gpus_start[i].effective_power_limit_w();
+            const double after = nvml.snap(i).effective_power_limit_w();
+            if (before > 0 && after > 0 && before != after)
+                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.10g W -> %.10g W)", i, before, after);
+        }
         eng.stop();
-        for (size_t i = 0; i < gpus_end.size() && i < gpus_start.size(); ++i)
-            if (gpus_end[i].power_limit_w != gpus_start[i].power_limit_w)
-                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.0f W -> %.0f W)", i,
-                             gpus_start[i].power_limit_w, gpus_end[i].power_limit_w);
         }
         if (failed) return 1;
 
@@ -421,8 +430,12 @@ void bench_quality(const Options& o, const std::string& work, const std::string&
                             }
                         }
                         prev_off = cur_size;
-                        if (!basalt::program::quality::parse_basalt_rows(chunk.data(), chunk.size(), parsed, quality.err) ||
-                            !scorer.add_conversation(c, parsed, quality.err)) {
+                        if (!basalt::program::quality::parse_basalt_rows(chunk.data(), chunk.size(), parsed, quality.err)) {
+                            quality.err = fmt("conv %lld: %s", (long long) c, quality.err.c_str());
+                            ok = false;
+                            break;
+                        }
+                        if (!scorer.add_conversation(c, parsed, quality.err)) {
                             ok = false;
                             break;
                         }

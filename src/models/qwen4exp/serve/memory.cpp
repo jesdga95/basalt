@@ -4,6 +4,7 @@
 #include "engine.hpp"
 
 #include "basalt/core/host_plan.hpp"
+#include "basalt/core/loader.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -96,7 +97,8 @@ bool Engine::home_given_up(int64_t live, std::string& e) {
 // `for_sleep` (SLEEP and WAKE): the cache goes to its smallest size and comes back to the same placement, with no
 // request between the two, so neither --vram-elastic (any segmented cache does) nor a peer card's tier stands in
 // the way
-bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply) {
+bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply,
+                          const std::function<bool(std::string&)>& before_reclaim) {
     // `VRAM` alone: the reserve the engine started with (--vram-reserve-mib)
     char* end = nullptr;
     const bool bare = cmd.find_first_not_of(' ', 4) == std::string::npos;
@@ -215,24 +217,42 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
             fills.push_back({slot, b, (int64_t) lay.blob_size(layer, pick % g.n_expert), pick});
             filled[(size_t) pick] = 1;
         }
-        // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
-        const bool repinning = src.complement_unpinned();
-        if (repinning)
-            std::sort(fills.begin(), fills.end(),
-                      [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
-        for (const Fill& f : fills) {
-            if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
-                e = "VRAM: the RAM copy could not be registered again";
-                release_quota_homes();
-                return false;
+        // Without a RAM complement, faulting in thousands of individual blobs on wake serializes the disk reads.
+        // Reuse the startup loader's parallel reads, and publish the slots only once the whole pass succeeds.
+        if (!fills.empty() && o.resident_cpu_experts && srcp == &src && !src.complement_ready()) {
+            std::vector<std::pair<int32_t, int32_t>> pairs;
+            std::vector<int32_t> slots;
+            for (const Fill& f : fills) {
+                pairs.emplace_back((int32_t) (f.pick / g.n_expert), (int32_t) (f.pick % g.n_expert));
+                slots.push_back(f.slot);
             }
-            if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
+            basalt::core::LoadPlan reads;
+            basalt::core::Loader loader;
+            if (!basalt::core::plan_cache_slots(reads, src, xcache, 0, pairs.data(), slots.data(),
+                                                (int64_t) pairs.size(), ferr) || !loader.run(reads, ferr)) {
                 e = "VRAM: refilling the cache failed: " + ferr;
-                release_quota_homes();
                 return false;
             }
+        } else {
+            // after a SLEEP the RAM copy is registered again in address order (WAKE): the copies follow it
+            const bool repinning = src.complement_unpinned();
+            if (repinning)
+                std::sort(fills.begin(), fills.end(),
+                          [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
+            for (const Fill& f : fills) {
+                if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
+                    e = "VRAM: the RAM copy could not be registered again";
+                    release_quota_homes();
+                    return false;
+                }
+                if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
+                    e = "VRAM: refilling the cache failed: " + ferr;
+                    release_quota_homes();
+                    return false;
+                }
+            }
+            if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
         }
-        if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; release_quota_homes(); return false; }
         for (const Fill& f : fills) {
             host_res[(size_t) f.pick] = f.slot;
             xcache.restore(f.pick / g.n_expert, f.pick % g.n_expert, f.slot);   // the shrink retired the cache's entry
@@ -246,6 +266,8 @@ bool Engine::vram_command(const std::string& cmd, std::string& e, bool for_sleep
         // Quota-reserved experts (and occupants of reserved slots) release theirs here too: regrow must not
         // restore them backed, or the victim reserve is lost.
         if (src.complement_ready()) {
+            // Peer wake copies may still refer to these RAM homes. Wait before moving or freeing them.
+            if (before_reclaim && !before_reclaim(e)) return false;
             const int64_t loan_from = pf_parts.empty() || pf_parts[0].first < 0 ? INT64_MAX : pf_parts[0].first;
             const int64_t quota_hi = src.quota_floor_slots();
             size_t released = 0;

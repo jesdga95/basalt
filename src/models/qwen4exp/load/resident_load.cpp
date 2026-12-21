@@ -1,3 +1,4 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "context.hpp"
@@ -37,7 +38,14 @@ int resident_load(Context& context) {
     // streamed during a prompt and copied back after it, so those are kept in RAM too as far as RAM allows.  The
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
-    if (o.resident_cpu_experts) {
+    const bool tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
+    const bool skip_uma_resident = !tp_all_vram && basalt::core::current_device_integrated() && cache_fill_bytes >= expert_total_bytes &&
+                                   stages.empty() && !o.resident_budget_given;
+    if (o.resident_cpu_experts && skip_uma_resident) {
+        if (o.serve) basalt::platform::watch_resident_ram(false, 0);
+        basalt::log::info("basalt generate", "integrated GPU holds all %lld experts in VRAM; skipping duplicate resident RAM copy",
+                          (long long) xcache.resident());
+    } else if (o.resident_cpu_experts && !tp_all_vram) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
             return fatal_start_error(
@@ -101,6 +109,8 @@ int resident_load(Context& context) {
         std::vector<std::pair<int32_t, int32_t>> gpu_only = peer_only;
         gpu_only.insert(gpu_only.end(), stage_held.begin(), stage_held.end());
         const auto& rank = stages.empty() ? profile : profile_all;
+        // Only split stages read FileExpertSource device aliases from another card; single/peer read from the main card.
+        src.set_complement_all_devices(!stages.empty());
         if (o.serve) basalt::platform::stop_memory_watchdog();
         // Peer-exclusive victim quota (see #2339): per layer, reserve eligible eviction victims the prompt
         // backing may not consume, so peer promotions keep a cold, unbacked victim available in each layer.

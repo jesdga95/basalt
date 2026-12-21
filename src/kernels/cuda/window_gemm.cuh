@@ -1,10 +1,11 @@
 // src/kernels/cuda/window_gemm.cuh - the decode window products' kernel for NVFP4, BF16 and Q8 matrices (see
 // include/basalt/kernels/window_gemm.hpp; FP8 runs window_gemm_sliced.cuh).  No kernel is instantiated here.
 //
-// A work item is RS rows of each of NM matrices (NM 2: a SwiGLU pair, gate rows in the first warps, up rows in the
-// others) over one slice of K; a warp owns 16 MW rows.  The grid is at most one wave of blocks, each taking items
-// blockIdx.x, + gridDim.x, ...: their chunks of CH values stream in order through shared memory as one sequence (cp.async,
-// ST stages, the first ones issued before the PDL wait since weights are constant), and each warp runs its rows over them on mma m16n8k16 with the window's rows as the columns, NT tiles of 8.  Thread (g, c) holds weight rows
+// A work item is RS rows of each of NM matrices over one slice of K. Each warp owns MW tiles of 16 rows.
+// For SwiGLU it owns either gate or up rows, or matching tiles of both. The grid is at most one wave of blocks,
+// each taking items blockIdx.x, + gridDim.x, ...: their chunks of CH values stream through shared memory in order.
+// The first copies issue before the PDL wait since weights are constant. Each warp runs its rows on mma m16n8k16
+// with the window's rows as the columns, NT tiles of 8. Thread (g, c) holds weight rows
 // g and g + 8 of its warp and activation column g of each tile; in every 64-value block of K it takes values
 // 16c .. 16c + 15 (for NVFP4 exactly one UE4M3 group per row), step s's k-slots {2c, 2c+1} values 16c + 4s, +1 and
 // {2c+8, 2c+9} values 16c + 4s + 2, +3, and multiplies the same values of its activation column, so the sums are plain
@@ -24,7 +25,15 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <type_traits>
+
 namespace basalt::kernels::wgemm::detail {
+
+// a tensor map's bytes as a kernel argument (the descriptor type's own alignment is not representable on every host
+// compiler: the argument carries the bytes at the boundary the hardware needs)
+struct alignas(64) WMap {
+    unsigned long long w[16];
+};
 
 struct Args {
     const uint8_t* w[kMaxMatrices];
@@ -46,6 +55,16 @@ struct Args {
     float* partial;
     int32_t* tickets;
 };
+
+// a TM kernel's arguments: the call's, and its matrices' codes as [rows][K / 2] bytes, boxes of 128 bytes x RS rows
+struct TmArgs {
+    Args a;
+    WMap wmap[kMaxMatrices];
+};
+__device__ __forceinline__ const Args& arg_of(const Args& a) { return a; }
+__device__ __forceinline__ const Args& arg_of(const TmArgs& p) { return p.a; }
+__device__ __forceinline__ const WMap* maps_of(const Args&) { return nullptr; }
+__device__ __forceinline__ const WMap* maps_of(const TmArgs& p) { return p.wmap; }
 
 template <int F, int RS, int NM, int CH, int ST>
 struct Cfg {
@@ -76,6 +95,26 @@ template <int N> __device__ __forceinline__ void cp_async(void* smem, const void
     else asm volatile("cp.async.ca.shared.global [%0], [%1], %2;\n" ::"r"(s), "l"(gmem), "n"(N));
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
+__device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void mbar_wait(unsigned long long* b, unsigned parity) {
+    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
+                 ::"r"(smem_u32(b)), "r"(parity) : "memory");
+}
+__device__ __forceinline__ void mbar_expect(unsigned long long* b, unsigned bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void tma_2d(void* dst, const WMap* map, int c0, int c1, unsigned long long* b) {
+    // The activation rows feed every output tile. Give the streamed weight codes lower L2 priority.
+    uint64_t policy;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                 "[%0], [%1, {%2, %3}], [%4], %5;"
+                 ::"r"(smem_u32(dst)), "l"(map), "r"(c0), "r"(c1), "r"(smem_u32(b)), "l"(policy) : "memory");
+}
+__device__ __forceinline__ void bulk_copy(void* dst, const void* src, unsigned bytes, unsigned long long* b) {
+    asm volatile("cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 ::"r"(smem_u32(dst)), "l"(src), "r"(bytes), "r"(smem_u32(b)) : "memory");
+}
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
 
 __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0,
@@ -103,19 +142,54 @@ __device__ __forceinline__ uint4 ld_nc16(const void* p) {
     asm volatile("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
     return v;
 }
+// a thread's 32 bytes of an activation column (32-byte aligned) as two 16-byte halves: one 256-bit load where the
+// architecture has it
+__device__ __forceinline__ void ld_nc32(const void* p, uint4& lo, uint4& hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile("ld.global.nc.v8.u32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];"
+                 : "=r"(lo.x), "=r"(lo.y), "=r"(lo.z), "=r"(lo.w), "=r"(hi.x), "=r"(hi.y), "=r"(hi.z), "=r"(hi.w)
+                 : "l"(p));
+#else
+    lo = ld_nc16(p);
+    hi = ld_nc16((const uint8_t*) p + 16);
+#endif
+}
 
 // CS: warps a row tile's columns are split over (each warp NT tiles of the call's CS NT): more warps an item for wide
 // windows, every column's sums still made by one warp in the same order
-template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1>
-__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1) wgemm_kernel(const Args a) {
+// TM (NVFP4): one thread stages a chunk's codes with one tensor copy (TmArgs::wmap, 128-byte swizzle) and its scale lines
+// with one bulk copy, completing on the stage's mbarrier: at these widths the card's power sets the speed, and a few
+// large copies cost far less of it than every thread's 16-byte copies (each its own L2 access)
+// (TM: the maps must stay in the parameter space, as the tensor copies read them: a grid constant)
+template <int F, int RS, int NM, int CH, int ST, int NT, int MW, int CS = 1, bool TM = false>
+__global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
+    wgemm_kernel(const __grid_constant__ std::conditional_t<TM, TmArgs, Args> p) {
+    const Args& a = arg_of(p);
+    const WMap* const wmap = maps_of(p);
     using C = Cfg<F, RS, NM, CH, ST>;
     constexpr bool kBf16 = F == (int) Format::Bf16, kQ8 = F == (int) Format::Q8;
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
+    static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
+    constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
+    // One warp owns matching gate and up rows in a 128-row SwiGLU tile. Each activation load
+    // feeds both products, and their results meet in registers.
+    constexpr bool kPair = TM && NM == 2 && RS == 128;
+    static_assert(!kPair || MW % 2 == 0, "paired SwiGLU warps need as many gate tiles as up tiles");
+    // A paired chunk uses the usual storage for both matrices, with an independent barrier for each
+    // half. The even stages hold gate rows, the odd ones up rows. A full turn still covers ST chunks.
+    constexpr int kTiles = kPair ? MW / 2 : MW;
+    constexpr int kCopies = kPair ? 1 : NM;
+    constexpr int kStages = kPair ? 2 * ST : ST;
+    constexpr int kStage = kCopies * MBP;
+    __shared__ unsigned long long full[TM ? kStages : 1];   // TM: a stage's copies have landed
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
-    extern __shared__ __align__(16) uint8_t smem[];
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    // TM: the tensor copies' 128-byte swizzle needs stages on 1024-byte boundaries (the allowance has room for the shift)
+    // (an offset from smem_raw, not a rounded integer cast back: the reads stay shared loads, not generic ones)
+    uint8_t* const smem = TM ? smem_raw + ((1024u - (smem_u32(smem_raw) & 1023u)) & 1023u) : smem_raw;
     __shared__ int last;
-    __shared__ float xchg[NM == 2 ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
+    __shared__ float xchg[NM == 2 && !kPair ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     // an item of the grid is (row tile, K slice, row group), the group fastest: the blocks that run together read the
     // same weights, so a call of several groups reads each weight tile once from memory
@@ -131,67 +205,107 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         return mi;
     };
     auto chunks_of = [&](int item) { return min(a.cps, a.nchunks - ((item / groups) % ks) * a.cps); };
+    // The tensor copy thread can reuse the same matrix and row through a slice. In the cooperative
+    // copies, compute the addresses at the point of use to keep the per-thread register count down.
+    struct Slice {
+        int mat;
+        int64_t row;
+        int k0;
+    };
+    auto locate = [&](int item) {
+        const int unit = item / groups, tile = unit / ks, mi = matrix_of(tile);
+        return Slice{mi, (int64_t) (tile - a.tile0[mi]) * RS, (unit % ks) * a.cps};
+    };
+    Slice slice{};
     auto issue = [&](int item, int i, int stage) {
-        item /= groups;
-        const int tile = item / ks, mi = matrix_of(tile);
-        const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS;
-        const int64_t kc = (int64_t) ((item % ks) * a.cps + i);   // chunk index along K
-        uint8_t* st = smem + stage * C::kStage;
+        const Slice pos = TM ? slice : locate(item);
+        const int mi = pos.mat;
+        const int64_t row0 = pos.row, kc = pos.k0 + i;
+        uint8_t* st = smem + stage * kStage;
+        if constexpr (TM) {
+            if (threadIdx.x == 0) {
+                mbar_expect(&full[stage], kStage);
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // the stage's earlier reads before the copies
 #pragma unroll
-        for (int m = 0; m < NM; ++m) {
-            const int mat = NM == 1 ? mi : m;
-            const uint8_t* W = a.w[mat];
-            const int64_t rows = a.rows[mat];
-            uint8_t* sm = st + m * C::MB;
-            for (int p = threadIdx.x; p < RS * C::P; p += kThreads) {
-                const int r = p / C::P, q = p - r * C::P;
-                const int64_t row = min(row0 + r, rows - 1);   // rows past the last read the last (not written)
-                cp_async<16>(sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4), W + row * row_bytes + kc * C::CB + q * 16);
-            }
-            if constexpr (kQ8) {   // each row's CH / 32 fp16 scales of the chunk
-                const uint8_t* S = a.sp[mat];
-                for (int r = threadIdx.x; r < RS; r += kThreads) {
-                    const int64_t row = min(row0 + r, rows - 1);
-                    cp_async<CH / 16>(sm + RS * C::CB + r * (CH / 16), S + row * (a.K / 16) + kc * (CH / 16));
+                for (int m = 0; m < kCopies; ++m) {
+                    const int mat = kPair ? (stage & 1) : NM == 1 ? mi : m;
+                    uint8_t* sm = st + m * MBP;
+                    // (constant indices: the maps stay in the parameter space, as the copy needs)
+                    const WMap* map = mat == 0 ? wmap : mat == 1 ? wmap + 1 : wmap + 2;
+                    tma_2d(sm, map, (int) (kc * C::CB), (int) row0, &full[stage]);
+                    bulk_copy(sm + RS * C::CB, a.sp[mat] + ((row0 >> 7) * (a.K / 64) + kc * KB) * 512, KB * 512, &full[stage]);
                 }
             }
-            if constexpr (F == (int) Format::Nvfp4) {
-                const uint8_t* S = a.sp[mat];
-                const int64_t tbase = (row0 >> 7) * (a.K / 64);
-                const int quart = (int) ((row0 & 127) >> 5) * 4;
-                for (int p = threadIdx.x; p < KB * 32; p += kThreads) {
-                    const int kb = p >> 5, l = p & 31;
-                    cp_async<C::kScalePiece>(sm + RS * C::CB + kb * RS * 4 + l * C::kScalePiece,
-                                             S + (tbase + kc * KB + kb) * 512 + l * 16 + quart);
+        } else {
+#pragma unroll
+            for (int m = 0; m < NM; ++m) {
+                const int mat = NM == 1 ? mi : m;
+                const uint8_t* W = a.w[mat];
+                const int64_t rows = a.rows[mat];
+                uint8_t* sm = st + m * C::MB;
+                for (int p = threadIdx.x; p < RS * C::P; p += kThreads) {
+                    const int r = p / C::P, q = p - r * C::P;
+                    const int64_t row = min(row0 + r, rows - 1);   // rows past the last read the last (not written)
+                    cp_async<16>(sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4), W + row * row_bytes + kc * C::CB + q * 16);
+                }
+                if constexpr (kQ8) {   // each row's CH / 32 fp16 scales of the chunk
+                    const uint8_t* S = a.sp[mat];
+                    for (int r = threadIdx.x; r < RS; r += kThreads) {
+                        const int64_t row = min(row0 + r, rows - 1);
+                        cp_async<CH / 16>(sm + RS * C::CB + r * (CH / 16), S + row * (a.K / 16) + kc * (CH / 16));
+                    }
+                }
+                if constexpr (F == (int) Format::Nvfp4) {
+                    const uint8_t* S = a.sp[mat];
+                    const int64_t tbase = (row0 >> 7) * (a.K / 64);
+                    const int quart = (int) ((row0 & 127) >> 5) * 4;
+                    for (int p = threadIdx.x; p < KB * 32; p += kThreads) {
+                        const int kb = p >> 5, l = p & 31;
+                        cp_async<C::kScalePiece>(sm + RS * C::CB + kb * RS * 4 + l * C::kScalePiece,
+                                                 S + (tbase + kc * KB + kb) * 512 + l * 16 + quart);
+                    }
                 }
             }
         }
     };
     int iss_item = blockIdx.x, iss_c = 0, iss_q = 0;
     int iss_n = iss_item < items ? chunks_of(iss_item) : 0;
+    if (TM && iss_item < items) slice = locate(iss_item);
     auto issue_next = [&]() {
         if (iss_item < items) {
-            issue(iss_item, iss_c, iss_q % ST);
+            issue(iss_item, iss_c, iss_q % kStages);
             ++iss_q;
-            if (++iss_c == iss_n) {
+            if ((!kPair || (iss_q & 1) == 0) && ++iss_c == iss_n) {
                 iss_c = 0;
                 iss_item += G;
-                if (iss_item < items) iss_n = chunks_of(iss_item);
+                if (iss_item < items) {
+                    iss_n = chunks_of(iss_item);
+                    if constexpr (TM) slice = locate(iss_item);
+                }
             }
         }
-        cp_commit();
+        if constexpr (!TM) cp_commit();
     };
+    if constexpr (TM) {
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int j = 0; j < kStages; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
+            asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+        }
+        __syncthreads();
+    }
 
 #pragma unroll
-    for (int i = 0; i < ST - 1; ++i) issue_next();
+    for (int i = 0; i < kStages - 1; ++i) issue_next();
     pdl_wait();   // the activations and the workspace come from the kernels before this one
     // the next kernel may take SM room as blocks finish and stage its weights meanwhile; only after the wait, since a
     // dependent may read what the kernel before this one wrote before its own wait
     pdl_launch_dependents();
 
     const int wl = warp % (NM * kWarpsPerM), ct0 = (warp / (NM * kWarpsPerM)) * NT * 8;   // ct0: the warp's first column
-    const int wm = NM == 1 ? 0 : wl / kWarpsPerM;   // this warp's matrix slot in the stage
-    const int rw = wl % kWarpsPerM;
+    const int wm = NM == 1 || kPair ? 0 : wl / kWarpsPerM;   // this warp's matrix slot in the stage
+    const int rw = kPair ? wl : wl % kWarpsPerM;
+    const auto tile_row = [&](int mt) { return (rw * kTiles + mt % kTiles) * 16 + g; };
     int q = 0;   // chunks consumed
     for (int item = blockIdx.x; item < items; item += G) {
         const int grp = item % groups, wi = item / groups;
@@ -213,8 +327,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
             for (int t = 0; t < NT; ++t) acc[mt][t][0] = acc[mt][t][1] = acc[mt][t][2] = acc[mt][t][3] = 0.0f;
 
-        // the activations of chunk i + 1 load while chunk i computes (NT <= 2), per-chunk (NT == 4), or per-subchunk (NT == 8)
+        // Narrow windows can hold the current and next activations. At NT == 4 the tensor-copy
+        // kernels recycle each slice as it is consumed, keeping just one chunk live.
         constexpr bool kAhead = NT <= 2;
+        constexpr bool kSlide = TM && NT == 4;
         constexpr int kHoldB = NT <= 4 ? KB : 1;
         uint4 na[kHoldB][NT], nb[kHoldB][NT];
         auto load_x = [&](int i) {
@@ -222,15 +338,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             for (int b = 0; b < kHoldB; ++b)
 #pragma unroll
                 for (int t = 0; t < NT; ++t) {
-                    const uint16_t* xp = xcol[t] + k0 + i * CH + b * 64;
-                    na[b][t] = live[t] ? ld_nc16(xp) : make_uint4(0, 0, 0, 0);
-                    nb[b][t] = live[t] ? ld_nc16(xp + 8) : make_uint4(0, 0, 0, 0);
+                    na[b][t] = nb[b][t] = make_uint4(0, 0, 0, 0);
+                    if (live[t]) ld_nc32(xcol[t] + k0 + i * CH + b * 64, na[b][t], nb[b][t]);
                 }
         };
-        if constexpr (kAhead) load_x(0);
+        if constexpr (kAhead || kSlide) load_x(0);
         for (int i = 0; i < n; ++i, ++q) {
             issue_next();
-            if constexpr (!kAhead && NT <= 4) load_x(i);
+            if constexpr (!kAhead && !kSlide && NT <= 4) load_x(i);
             uint4 xa[kHoldB][NT], xb[kHoldB][NT];
             if constexpr (NT <= 4) {
 #pragma unroll
@@ -241,13 +356,26 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         xb[b][t] = nb[b][t];
                     }
             }
-            if (kAhead && i + 1 < n) load_x(i + 1);
-            cp_wait<ST - 1>();
-            __syncthreads();
-            const uint8_t* sm = smem + (q % ST) * C::kStage + wm * C::MB;
+            if (!kPair && kAhead && i + 1 < n) load_x(i + 1);
+            const int first = (q % ST) * (kPair ? 2 : 1);
+            if constexpr (TM) mbar_wait(&full[first], (unsigned) (q / ST) & 1u);
+            else {
+                cp_wait<ST - 1>();
+                __syncthreads();
+            }
+            const uint8_t* stage = smem + first * kStage;
 #pragma unroll
             for (int mt = 0; mt < MW; ++mt) {
-                const int r0l = (rw * MW + mt) * 16 + g, r1l = r0l + 8;
+                // Release the gate stage before starting the up tiles, so a new gate can load meanwhile.
+                if (kPair && mt == kTiles) {
+                    __syncthreads();
+                    issue_next();
+                    // Overlap the next activation load with the up tiles after releasing the gate.
+                    if (kAhead && i + 1 < n) load_x(i + 1);
+                    mbar_wait(&full[first + 1], (unsigned) (q / ST) & 1u);
+                }
+                const uint8_t* sm = stage + (kPair ? mt / kTiles : wm) * MBP;
+                const int r0l = tile_row(mt), r1l = r0l + 8;
                 const uint8_t* q0 = sm + r0l * C::CB;
                 const uint8_t* q1 = sm + r1l * C::CB;
 #pragma unroll
@@ -287,11 +415,20 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         }
                     } else {
                         const int pc = 2 * b + (c >> 1), half = (c & 1) * 8;
-                        const uint2 w0 = *(const uint2*) (q0 + ((pc ^ swz<F, C::P>(r0l)) << 4) + half);
-                        const uint2 w1 = *(const uint2*) (q1 + ((pc ^ swz<F, C::P>(r1l)) << 4) + half);
-                        const uint8_t* ss = sm + RS * C::CB + b * RS * 4;
-                        const unsigned s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
-                        const unsigned s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
+                        // TM: the tensor map's 128-byte swizzle (piece j of row r at j ^ (r & 7))
+                        const uint2 w0 = *(const uint2*) (q0 + ((pc ^ (TM ? r0l & 7 : swz<F, C::P>(r0l))) << 4) + half);
+                        const uint2 w1 = *(const uint2*) (q1 + ((pc ^ (TM ? r1l & 7 : swz<F, C::P>(r1l))) << 4) + half);
+                        unsigned s0, s1;
+                        if constexpr (TM) {   // the 128-row line: row r's group c at (r & 31) * 16 + (r >> 5) * 4 + c
+                            const uint8_t* ss = sm + RS * C::CB + b * 512;
+                            const int g0 = (int) (row0 & 127) + r0l, g1 = g0 + 8;
+                            s0 = ss[(g0 & 31) * 16 + (g0 >> 5) * 4 + c];
+                            s1 = ss[(g1 & 31) * 16 + (g1 >> 5) * 4 + c];
+                        } else {
+                            const uint8_t* ss = sm + RS * C::CB + b * RS * 4;
+                            s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
+                            s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
+                        }
                         const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         unsigned h0[8], h1[8];
                         e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
@@ -309,9 +446,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     if constexpr (NT > 4) {
 #pragma unroll
                         for (int t = 0; t < NT; ++t) {
-                            const uint16_t* xp = xcol[t] + k0 + i * CH + b * 64;
-                            xa[0][t] = live[t] ? ld_nc16(xp) : make_uint4(0, 0, 0, 0);
-                            xb[0][t] = live[t] ? ld_nc16(xp + 8) : make_uint4(0, 0, 0, 0);
+                            xa[0][t] = xb[0][t] = make_uint4(0, 0, 0, 0);
+                            if (live[t]) ld_nc32(xcol[t] + k0 + i * CH + b * 64, xa[0][t], xb[0][t]);
                         }
                     }
                     const int bi = NT <= 4 ? b : 0;
@@ -322,6 +458,12 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
                         for (int s = 0; s < 4; ++s) mma(acc[mt][t], a0[s], a1[s], a2[s], a3[s], xw[2 * s], xw[2 * s + 1]);
                     }
+                    // A wide window keeps one chunk in registers. Refill a slice after its last tile.
+                    if (kSlide && mt + 1 == MW && i + 1 < n) {
+#pragma unroll
+                        for (int t = 0; t < NT; ++t)
+                            if (live[t]) ld_nc32(xcol[t] + k0 + (i + 1) * CH + b * 64, na[b][t], nb[b][t]);
+                    }
                 }
             }
             __syncthreads();
@@ -330,30 +472,44 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 
         // ---- the item's epilogue: its slice's sums to the workspace, the last slice of the tile adds them in order
         const int mat = NM == 1 ? mi : wm;
+        // gemm requires NVFP4 matrices to have whole 128-row lines. Every tensor copy fills the tile.
         const int64_t rows = a.rows[mat];
         bool final_block = true;
         if (ks > 1) {
             float* const gpart = a.partial + (int64_t) grp * ks * kRows * a.part_rows;
             int32_t* const gtick = a.tickets + (int64_t) grp * a.tiles;
-            float* part = gpart + (int64_t) slice * kRows * a.part_rows + a.row_off[mat];
+            // A tensor copy fills a whole row tile. Store every 16 x 8 fragment, including
+            // its padding columns, as four contiguous runs of one float per lane.
+            constexpr int width = NT * CS * 8;
+            const auto fragment = [&](int mt, int t, int j) {
+                const int64_t row = row0 + tile_row(mt) - g + (kPair && mt >= kTiles ? rows : 0);
+                return row * width + (ct0 + t * 8) * 16 + j * 32 + lane;
+            };
+            float* part = gpart + (int64_t) slice * kRows * a.part_rows + a.row_off[mat] * (TM ? width : 1);
 #pragma unroll
             for (int mt = 0; mt < MW; ++mt)
 #pragma unroll
                 for (int t = 0; t < NT; ++t)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                        const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                        if (col < T && r < rows) part[col * a.part_rows + r] = acc[mt][t][j];
+                        if constexpr (TM) {
+                            part[fragment(mt, t, j)] = acc[mt][t][j];
+                        } else {
+                            const int col = ct0 + t * 8 + 2 * c + (j & 1);
+                            const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
+                            if (col < T && r < rows)
+                                part[col * a.part_rows + r] = acc[mt][t][j];
+                        }
                     }
-            __threadfence();
+            // The first barrier hands the slice to the ticket writer. Device-scope release publishes it,
+            // and the last ticket acquires every preceding slice before the second barrier.
             __syncthreads();
-            if (threadIdx.x == 0) last = atomicAdd(gtick + tile, 1) == ks - 1;
+            if (threadIdx.x == 0)
+                last = __nv_atomic_fetch_add(gtick + tile, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == ks - 1;
             __syncthreads();
             final_block = last;
             if (final_block) {
-                __threadfence();
-                const float* base = gpart + a.row_off[mat];
+                const float* base = gpart + a.row_off[mat] * (TM ? width : 1);
                 // slice by slice, every element's load of a slice issued together (each element still sums its
                 // slices in order from 0)
 #pragma unroll
@@ -370,9 +526,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int t = 0; t < NT; ++t)
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                                const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                                if (col < T && r < rows) acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r);
+                                if constexpr (TM) {
+                                    acc[mt][t][j] += __ldcg(bk + fragment(mt, t, j));
+                                } else {
+                                    const int col = ct0 + t * 8 + 2 * c + (j & 1);
+                                    const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
+                                    if (col < T && r < rows)
+                                        acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r);
+                                }
                             }
                 }
                 if (threadIdx.x == 0) gtick[tile] = 0;
@@ -380,9 +541,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         }
         if (!final_block) continue;
         if constexpr (NM == 2) {
-            // SwiGLU: the up warps hand their rows to the gate warps
+            // Separate up warps hand off through xchg. Paired warps already have both accumulators.
             const float su = a.scale[1] ? *a.scale[1] : 1.0f, sg = a.scale[0] ? *a.scale[0] : 1.0f;
-            if (wm == 1)
+            if (!kPair && wm == 1)
 #pragma unroll
                 for (int mt = 0; mt < MW; ++mt)
 #pragma unroll
@@ -390,53 +551,70 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                            const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
+                            const int rl = tile_row(mt) + 8 * (j >> 1);
                             if (col < T) xchg[rl * kRows + col] = acc[mt][t][j] * su;
                         }
-            __syncthreads();
+            if constexpr (!kPair) __syncthreads();
             if (wm == 0)
 #pragma unroll
-                for (int mt = 0; mt < MW; ++mt)
+                for (int mt = 0; mt < kTiles; ++mt)
 #pragma unroll
                     for (int t = 0; t < NT; ++t)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                            const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                            if (col >= T || row0 + rl >= rows) continue;
-                            const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kRows + col];
+                            const int rl = tile_row(mt) + 8 * (j >> 1);
+                            if (col >= T || (!TM && row0 + rl >= rows)) continue;
+                            const float gv = acc[mt][t][j] * sg;
+                            const float uv = kPair ? acc[mt + kTiles][t][j] * su : xchg[rl * kRows + col];
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
                             const int64_t cg = c0 + col;
                             if (a.y[0]) a.y[0][cg * a.ld_y[0] + row0 + rl] = hv;
                             if (a.act_out) a.act_out[cg * rows + row0 + rl] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));
                         }
-            __syncthreads();   // xchg is free for the next item
+            if constexpr (!kPair) __syncthreads();   // xchg is free for the next item
         } else {
             const float sc = a.scale[mat] ? *a.scale[mat] : 1.0f;
             float* y = a.y[mat];
             const int64_t ld = a.ld_y[mat];
+            // Choose the output operation once for a tensor-copy tile. The cooperative kernels use fewer
+            // registers in wide windows when the operation stays in the loop.
+            auto write = [&](int epi) {
 #pragma unroll
-            for (int mt = 0; mt < MW; ++mt)
+                for (int mt = 0; mt < MW; ++mt)
 #pragma unroll
-                for (int t = 0; t < NT; ++t)
+                    for (int t = 0; t < NT; ++t)
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                        const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                        if (col >= T || r >= rows) continue;
-                        const float v = acc[mt][t][j] * sc;
-                        const int64_t cg = c0 + col;
-                        if (a.epi == (int) Epilogue::AddBf16) {
-                            uint16_t* d16 = a.y16[mat] + cg * ld + r;
-                            // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
-                            *d16 = __bfloat16_as_ushort(__float2bfloat16_rn(
-                                __fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(acc[mt][t][j], sc))));
-                            continue;
+                        for (int j = 0; j < 4; ++j) {
+                            const int col = ct0 + t * 8 + 2 * c + (j & 1);
+                            const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
+                            if (col >= T || (!TM && r >= rows)) continue;
+                            const float v = acc[mt][t][j] * sc;
+                            const int64_t cg = c0 + col;
+                            if (epi == (int) Epilogue::AddBf16) {
+                                uint16_t* d16 = a.y16[mat] + cg * ld + r;
+                                // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
+                                *d16 = __bfloat16_as_ushort(__float2bfloat16_rn(
+                                    __fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(acc[mt][t][j], sc))));
+                                continue;
+                            }
+                            float* dst = y + cg * ld + r;
+                            // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
+                            // adds; wider tiles fuse the two (a row's bits differ between the widths)
+                            if (epi == (int) Epilogue::Add)
+                                *dst = NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[mt][t][j], sc)) : __fmaf_rn(acc[mt][t][j], sc, *dst);
+                            else *dst = v;
                         }
-                        float* dst = y + cg * ld + r;
-                        if (a.epi == (int) Epilogue::Add) *dst += v;
-                        else *dst = v;
-                    }
+            };
+            if constexpr (!TM) {
+                write(a.epi);
+            } else if (a.epi == (int) Epilogue::AddBf16) {
+                write((int) Epilogue::AddBf16);
+            } else if (a.epi == (int) Epilogue::Add) {
+                write((int) Epilogue::Add);
+            } else {
+                write((int) Epilogue::Store);
+            }
         }
     }
     cp_wait<0>();
@@ -445,7 +623,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 /// A kernel instantiation as the host dispatch sees it.
 struct Kernel {
     void (*fn)(Args) = nullptr;
+    void (*fn_tm)(TmArgs) = nullptr;   // or its weights come through tensor maps (TmArgs::wmap)
     int threads = 0, smem = 0, rs = 0, ch = 0, nm = 1;
+    const void* entry() const { return fn_tm ? (const void*) fn_tm : (const void*) fn; }
 };
 
 }  // namespace basalt::kernels::wgemm::detail

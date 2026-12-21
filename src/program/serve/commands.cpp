@@ -215,7 +215,7 @@ Flow Runtime::dispatch() {
         // waits
         bool got = try_next_line(line), parking = true;
         int park_wait_ms = 0;   // >0: the wait is open only until a conversation ripens for parking, and for that long
-        if (!got && !asleep) expire_idle_conversations();   // after the read: a turn already waiting keeps its KV
+        if (!got && !asleep && expire_idle_conversations()) stats_tick(true);   // after the read: a turn already waiting keeps its KV
         if (!got && !asleep) prefault_during_idle();
         std::string pe;
         while (!asleep && !got && (disk.enabled() || parking || park_wait_ms > 0)) {
@@ -250,7 +250,7 @@ Flow Runtime::dispatch() {
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             if ((got = r == 1 || try_next_line(line))) break;
             const BusyScope busy_scope("expire idle");
-            expire_idle_conversations();
+            if (expire_idle_conversations()) stats_tick(true);
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
@@ -325,7 +325,7 @@ Flow Runtime::dispatch() {
                 std::fflush(stdout);
             }
         } steps{*this};
-        asleep = sleep_or_wake(steps, line == "SLEEP");
+        set_asleep(sleep_or_wake(steps, line == "SLEEP"));
         return Flow::next;
     }
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
@@ -344,7 +344,7 @@ Flow Runtime::dispatch() {
         return Flow::next;
     }
     basalt::platform::ram_guard_pause(false);   // a request without a WAKE first: the guard judges again,
-    asleep = false;                             // and the idle work runs again
+    set_asleep(false);                          // and the idle work runs again
     park_prefault_idle_ = false;
     admit_slot = -1;
     solo_slot = -1;

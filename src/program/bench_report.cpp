@@ -108,11 +108,11 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         bool spec = false;   // some request drafted
     };
     std::vector<Row> rows;
-    for (long long depth : o.depths) {
+    for (const auto& d : o.depths) {
         Row r;
-        r.test = fmt("pp%lld", depth);
+        r.test = fmt("pp%lld", d.tokens);
         for (const Result& x : results)
-            if (x.name == "prefill" && x.depth == depth) r.ts.push_back(prefill_engine_ts(x.d));
+            if (x.name == "prefill" && x.depth == d.tokens) r.ts.push_back(prefill_engine_ts(x.d));
         if (!r.ts.empty()) rows.push_back(std::move(r));
     }
     for (size_t i = 0; i < kDecodeCount; ++i) {
@@ -224,7 +224,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                     seen_carveouts.push_back(norm_id);
                     carveout_total_gib += carveout_gib;
                 }
-                g.power_enforced_w = o.power_label.empty() ? -1 : std::atof(o.power_label.c_str());
+                g.power_enforced_w = o.community_power_w;
                 g.pcie_gen = g.pcie_width = -1;   // no PCIe link: NVML's answer for one is not a link
                 if (g.power_enforced_w <= 0) {
                     gpu_err = "the GPU at " + id + " is integrated and NVML reads no power limit for it: pass --power-label W "
@@ -241,7 +241,17 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                 break;
             }
             g.name = short_card(g.name);
-            crow.gpus.push_back({g.name, g.vram_gib, g.power_enforced_w, pcie_text(g), h2d_of(hw, id)});
+            const std::string norm_id = basalt::program::normalize_bus_id(id);
+            int peak_sm = 0, peak_mem = 0;
+            for (const Result& r : results) {
+                for (const GpuClock& gc : r.gpu_clocks) {
+                    if (gc.bus == norm_id) {
+                        peak_sm = std::max(peak_sm, gc.sm_mhz);
+                        peak_mem = std::max(peak_mem, gc.mem_mhz);
+                    }
+                }
+            }
+            crow.gpus.push_back({g.name, g.vram_gib, g.power_enforced_w, pcie_text(g), h2d_of(hw, id), peak_sm, peak_mem});
             cards.emplace_back(id, g);
         }
         if (gpu_err.empty() && crow.gpus.empty()) gpu_err = "the engine did not report which GPUs it used";
@@ -340,6 +350,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         j.key("cuda_toolkit"); j.str(BASALT_BENCH_CUDA);
         j.key("power_limit"); j.str(power);
         j.key("repetitions"); j.integer(o.reps);
+        if (do_perf && o.seed) { j.key("seed"); j.str(std::to_string(o.seed)); }
         j.key("driver"); j.str(nvml.driver());
         j.key("cuda_driver"); j.str(nvml.cuda_driver());
         j.key("gpus");
