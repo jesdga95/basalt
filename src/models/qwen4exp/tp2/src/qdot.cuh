@@ -637,6 +637,9 @@ static __device__ __forceinline__ float vec_dot_iq4_nl_q8_1(
     return d * sumi;
 }
 
+// LDG=false reads the q8_1 block with plain loads: the down experts keep their activation blocks in shared memory,
+// where __ldg is not valid (the other types' q8 dots already use plain loads there)
+template <bool LDG = true>
 static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
@@ -652,15 +655,23 @@ static __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int2 v = get_int_from_table_16((int) qv[j], kvalues_iq4nl);
-        sumi = qd_dp4a(v.x, __ldg(yqs + j + 0), sumi);
-        sumi = qd_dp4a(v.y, __ldg(yqs + j + 4), sumi);
+        if constexpr (LDG) {
+            sumi = qd_dp4a(v.x, __ldg(yqs + j + 0), sumi);
+            sumi = qd_dp4a(v.y, __ldg(yqs + j + 4), sumi);
+        } else {
+            sumi = qd_dp4a(v.x, yqs[j + 0], sumi);
+            sumi = qd_dp4a(v.y, yqs[j + 4], sumi);
+        }
     }
     const uint16_t* sh_p = reinterpret_cast<const uint16_t*>(bq4);
     const uint16_t d_h = __ldcs(sh_p + 0);
     const uint16_t sh  = __ldcs(sh_p + 1);
     const uint8_t sl   = __ldcs(reinterpret_cast<const uint8_t*>(bq4->scales_l) + (iqs >> 3));
     const int ls = ((sl >> (iqs & 0x04)) & 0x0F) | (((sh >> (iqs >> 1)) & 0x03) << 4);
-    const float d = __half2float(__ushort_as_half(d_h)) * __low2float(__ldg(&bq8_1[iqs >> 2].ds));
+    float dy;
+    if constexpr (LDG) dy = __low2float(__ldg(&bq8_1[iqs >> 2].ds));
+    else dy = __low2float(bq8_1[iqs >> 2].ds);
+    const float d = __half2float(__ushort_as_half(d_h)) * dy;
     return d * (sumi * (ls - 32));
 #else
 #pragma unroll

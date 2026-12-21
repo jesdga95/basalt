@@ -254,7 +254,9 @@ std::vector<Stager::Group> stage_groups(const Gguf& g) {
     return gs;
 }
 
-// the column slicers take block indices that the callers count in 32-value blocks (ff0 / 32, HS / 32, HD / 32)
+// the shared experts' column slicer (cols) takes block indices that the callers count in 32-value blocks (ff0 / 32,
+// HS / 32, HD / 32); the routed down experts (expert_cols) take columns and convert them by the tensor's own block size,
+// so a Q4_K or IQ4_XS down expert slices on 256-value boundaries
 TypeInfo block32(const Tensor& t) {
     const TypeInfo ti = type_info(t.type);
     if (ti.block != 32) throw std::runtime_error(t.name + ": sliced by columns, which needs 32-value blocks, not " + std::to_string(ti.block));
@@ -677,19 +679,21 @@ struct Up {
         h.insert(h.end(), (const float*) t2.data, (const float*) t2.data + t2.ne[0] * t2.ne[1]);
         return put<float>(h.data(), h.size() * 4);
     }
-    // per expert: every row, input blocks [b0, b1) (down), expert-major
-    DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
-        const TypeInfo ti = block32(t);
+    // per expert: every row, input columns [c0, c1) (down), expert-major. The range must be whole quantization
+    // blocks of the tensor's type: block-32 types slice on 32-value boundaries, K/IQ 256-value types on 256.
+    DW expert_cols(const Tensor& t, int c0, int c1, size_t& stride, const char** host_of = nullptr) {
+        const TypeInfo ti = type_info(t.type);
+        if (c0 < 0 || c1 <= c0 || c1 > t.ne[0] || c0 % ti.block || c1 % ti.block)
+            throw std::runtime_error(t.name + ": columns [" + std::to_string(c0) + ", " + std::to_string(c1) + ") asked for, " +
+                                     std::to_string(t.ne[0]) + " to a row in " + std::to_string(ti.block) + "-value blocks");
+        const int b0 = c0 / ti.block, b1 = c1 / ti.block;
         DW w;
         w.type = t.type;
-        w.n_in = (b1 - b0) * ti.block;
+        w.n_in = c1 - c0;
         w.n_out = (int) t.ne[1];
         w.row_bytes = (size_t) (b1 - b0) * ti.bytes;
         stride = (size_t) w.n_out * w.row_bytes;
         const size_t src_row = t.row_bytes(), src_mat = (size_t) t.ne[1] * src_row;
-        if (b0 < 0 || b1 <= b0 || (size_t) b1 * ti.bytes > src_row)
-            throw std::runtime_error(t.name + ": blocks [" + std::to_string(b0) + ", " + std::to_string(b1) + ") asked for, a row has " +
-                                     std::to_string(src_row / ti.bytes));
         std::vector<uint8_t> tmp;
         const size_t bytes = (size_t) t.ne[2] * stride;
         uint8_t* h = expert_buf(bytes, host_of, tmp);
@@ -911,7 +915,7 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
             w.idx_kn = up.f32(L(l, "indexer.k_norm.weight"), QSA_KEY);
         }
         w.gu_e = up.expert_rows2(L(l, "ffn_gate_exps.weight"), L(l, "ffn_up_exps.weight"), c.ff0, c.ff1, w.gu_e_stride, hg);
-        w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0 / 32, c.ff1 / 32, w.down_e_stride, hd);
+        w.down_e = up.expert_cols(L(l, "ffn_down_exps.weight"), c.ff0, c.ff1, w.down_e_stride, hd);
         w.sh_gu = up.dense(up.rows2(L(l, "ffn_gate_shexp.weight"), range(c.ff0, c.ff1), L(l, "ffn_up_shexp.weight"), range(c.ff0, c.ff1)));
         w.sh_down = up.dense(up.cols(L(l, "ffn_down_shexp.weight"), range(c.ff0 / 32, c.ff1 / 32)));
         if (!w.sh_gu.s.q || !w.sh_down.s.q) throw std::runtime_error("fnx: the shared expert is not Q8_0");
@@ -1208,7 +1212,7 @@ void load_mtp_card(const Model& m, const MtpFiles& f, const CardW& c, const std:
     w.idx_qn = up.f32(f["self_attn.indexer.q_layernorm.weight"], QSA_KEY);
     w.idx_kn = up.f32(f["self_attn.indexer.k_layernorm.weight"], QSA_KEY);
     w.gu_e = up.expert_rows2(f.gate, f.up, c.ff0, c.ff1, w.gu_e_stride);
-    w.down_e = up.expert_cols(f.down, c.ff0 / 32, c.ff1 / 32, w.down_e_stride);
+    w.down_e = up.expert_cols(f.down, c.ff0, c.ff1, w.down_e_stride);
     w.sh_gu = up.dense(up.rows2(f["mlp.shared_expert.gate_proj.weight"], range(c.ff0, c.ff1), f["mlp.shared_expert.up_proj.weight"],
                                 range(c.ff0, c.ff1)));
     w.sh_down = up.dense(up.cols(f["mlp.shared_expert.down_proj.weight"], range(c.ff0 / 32, c.ff1 / 32)));

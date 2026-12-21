@@ -52,6 +52,17 @@ with NVLink/CUDA P2P), ported from Strata's sFNX split engine. It is a separate 
   prep and pooling in one launch, the GDN `ab` projection beside `qkvz` where shapes allow, and one-barrier
   hyper-connection reads for short windows (`FNX_HC1`, default `3`; ABBA against `5` with `k_moe_down_iq4_nl_4l`
   measured `308.8` vs `305.5 tok/s` on Short CSV and `379.8` vs `380.1 tok/s` on Short LRU).
+- **Block-256 routed down experts:** the TP2 MoE paths now run column-sliced down experts (`ffn_down_exps.weight`)
+  in 256-value block types (`Q4_K`, `Q5_K`, `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`) as well as the block-32 types
+  (`Q4_0`, `Q5_1`, `Q8_0`, `IQ4_NL`), so a K/IQ quant set keeps its own down experts instead of being requantized to
+  `Q4_0`. [model.cpp](src/models/qwen4exp/tp2/src/model.cpp) slices down columns by the tensor's own block size (each
+  card's FF slice must be whole blocks; 2 cards × 256 columns for Qwen4-35B-A3B), and the down kernels in
+  [moe.cuh](src/models/qwen4exp/tp2/src/moe.cuh) dot one full type block per unit (normal and big-job windows), with
+  the `IQ4_XS` dot loading its shared-memory `q8_1` blocks without `__ldg`
+  ([qdot.cuh](src/models/qwen4exp/tp2/src/qdot.cuh)). Verified on 2x RTX 2080 Ti with a converted ISTA-DASLab
+  `Q4_K_S`-derived set (its 27 `IQ4_XS` + 13 `Q4_K` down layers, `Q8_0` PLE, and the 5 layers whose gate/up experts
+  are `Q2_K`/`Q3_K`—types the engine still does not read—replaced by `IQ4_XS` from the Unsloth set) through load,
+  greedy generation, and the `FNX_PF_MOE_Q8=1` big-job down path.
 - **P2P / NVLink path:** decode sums and the prompt-path exchange use device-memory rings and the prompt P2P push
   (`FNX_HOSTRING=0`), skipping the redundant device-to-device receive copy when peer access is on. The engine checks
   the PCI IOMMU groups (`iommu=pt`) and BAR1 before using it. A prompt chunk's sums run on a copy-engine stream while

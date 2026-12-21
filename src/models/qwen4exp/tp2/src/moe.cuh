@@ -259,7 +259,12 @@ __device__ __forceinline__ float unit_dot(const char* wrow, int u, const block_q
         for (int b = 0; b < U / qk; ++b) {
             const int kbx = u * (U / qk) + b;
 #pragma unroll
-            for (int i = 0; i < qi / vdr; ++i) s += vdot<type>(wrow, y + kbx * (qk / QK8_1), kbx, vdr * i);
+            for (int i = 0; i < qi / vdr; ++i) {
+                if constexpr (type == T_IQ4_XS)   // shared-memory q8 blocks: plain loads, not __ldg
+                    s += vec_dot_iq4_xs_q8_1<false>(wrow, y + kbx * (qk / QK8_1), kbx, vdr * i);
+                else
+                    s += vdot<type>(wrow, y + kbx * (qk / QK8_1), kbx, vdr * i);
+            }
         }
     } else {
         __trap();   // a type whose blocks are wider than the unit: the launcher refuses it
@@ -287,8 +292,10 @@ __global__ void __launch_bounds__(MMVQ_THREADS) k_moe_gu(MoeW w, const Job* __re
 }
 
 // down: one block per (job, rows_per_block rows). The block first makes its tokens' h = silu(gate) * up (gu rows
-// jb.y[j] of [gate (ffs) | up (ffs)]) as q8_1 in shared memory; thread (row, u) then dots its 32-column unit u of the
-// row with each token's h, and the block sums a row's units into out row jb.out[j]
+// jb.y[j] of [gate (ffs) | up (ffs)]) as q8_1 in shared memory; thread (row, u) then dots its unit u of the row
+// with each token's h, and the block sums a row's units into out row jb.out[j]. A unit is one weight block of the
+// type: 32 columns for the block-32 types, 256 for Q4_K/IQ4_XS/IQ3_S/IQ3_XXS/IQ2_S (the down experts of a K/IQ set)
+// when a card's FF slice is whole 256-value blocks.
 constexpr int DN_THREADS = 256, DN_U = 32, DN_MAXB = FF_CARD_MAX / 32 > 8 ? FF_CARD_MAX / 32 : 8;   // DN_MAXB: ffs / 32 on any card
 
 // every pair's h for k_moe_down, made once by k_moe_h (each of the ~70 down blocks of a job made its own). One MoE runs at
@@ -491,17 +498,18 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
     float(*part)[DN_THREADS] = reinterpret_cast<float(*)[DN_THREADS]>(dn_part);   // blocks an SM holds
     if (threadIdx.x == 0) jb = jobs[ji];
     __syncthreads();
-    const int ffs = w.ncols, nb = ffs / DN_U, n = jb.n;
+    constexpr int U = qtraits<TA>::qk;   // columns per unit: one weight block
+    const int ffs = w.ncols, nq = ffs / DN_U, nu = ffs / U, n = jb.n;
     if constexpr (PRE) {
         static_assert(sizeof(block_q8_1) == 36, "a q8_1 block is 9 words");
-        for (int q = threadIdx.x; q < n * nb * 9; q += DN_THREADS) {
-            const int jb9 = q / 9, j = jb9 / nb, b = jb9 % nb;
+        for (int q = threadIdx.x; q < n * nq * 9; q += DN_THREADS) {
+            const int jb9 = q / 9, j = jb9 / nq, b = jb9 % nq;
             reinterpret_cast<int*>(&hq[j][b])[q % 9] = reinterpret_cast<const int*>(&g_moe_hq[jb.y[j]][b])[q % 9];
         }
     } else {
         const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-        for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
-            const int j = q / nb, b = q % nb;
+        for (int q = warp; q < n * nq; q += DN_THREADS / 32) {
+            const int j = q / nq, b = q % nq;
             const float* g = gu + (size_t) jb.y[j] * 2 * ffs;
             const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
@@ -511,19 +519,19 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down(MoeW w, const Job* __re
         }
     }
     __syncthreads();
-    const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
+    const int rpb = DN_THREADS / nu, r = threadIdx.x / nu, u = threadIdx.x % nu;
     const int row = blockIdx.x * rpb + r;
     const bool live = r < rpb && row < w.nrows;
     if (live) {
         const char* wr = moe_expert(w, jb.w) + (size_t) row * w.row_a;
-        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
+        for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, U>(wr, u, hq[j]);
     }
     __syncthreads();
     for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
         const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
         if (orow >= w.nrows) continue;
         float s = 0.f;
-        for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
+        for (int k = 0; k < nu; ++k) s += part[j][rr * nu + k];
         out[(size_t) jb.out[j] * w.nrows + orow] = s;
     }
 }
@@ -570,16 +578,17 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
     __shared__ block_q8_1 hq[MAXT][DN_MAXB];
     __shared__ float part[MAXT][DN_THREADS];
     load_bigjob(jb, jobs + ji);
-    const int ffs = w.ncols, nb = ffs / DN_U, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int rpb = DN_THREADS / nb, r = threadIdx.x / nb, u = threadIdx.x % nb;
+    constexpr int U = qtraits<TA>::qk;
+    const int ffs = w.ncols, nq = ffs / DN_U, nu = ffs / U, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int rpb = DN_THREADS / nu, r = threadIdx.x / nu, u = threadIdx.x % nu;
     const int row = blockIdx.x * rpb + r;
     const bool live = r < rpb && row < w.nrows;
     const char* wr = moe_expert(w, jb.w) + (size_t) (live ? row : 0) * w.row_a;
 #pragma unroll 1
     for (int b0 = 0; b0 < jb.n; b0 += MAXT) {
         const int n = min(MAXT, jb.n - b0);
-        for (int q = warp; q < n * nb; q += DN_THREADS / 32) {
-            const int j = q / nb, b = q % nb;
+        for (int q = warp; q < n * nq; q += DN_THREADS / 32) {
+            const int j = q / nq, b = q % nq;
             const float* g = gu + (size_t) jb.y[b0 + j] * 2 * ffs;
             const float xi = silu_(g[b * 32 + lane]) * g[ffs + b * 32 + lane];
             const float amax = wmax(fabsf(xi)), sm = wsum(xi);
@@ -589,13 +598,13 @@ __global__ void __launch_bounds__(DN_THREADS) k_moe_down_big(MoeW w, const BigJo
         }
         __syncthreads();
         if (live)
-            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, DN_U>(wr, u, hq[j]);
+            for (int j = 0; j < n; ++j) part[j][threadIdx.x] = unit_dot<TA, U>(wr, u, hq[j]);
         __syncthreads();
         for (int e = threadIdx.x; e < n * rpb; e += DN_THREADS) {
             const int j = e / rpb, rr = e % rpb, orow = blockIdx.x * rpb + rr;
             if (orow >= w.nrows) continue;
             float s = 0.f;
-            for (int k = 0; k < nb; ++k) s += part[j][rr * nb + k];
+            for (int k = 0; k < nu; ++k) s += part[j][rr * nu + k];
             out[(size_t) jb.out[b0 + j] * w.nrows + orow] = s;
         }
         __syncthreads();
@@ -606,9 +615,10 @@ template <GgmlType TA>
 void moe_launch_big(bool down, const MoeW& w, const BigJob* jobs, const int* njobs, int njobs_cap, const void* in, float* out,
                     cudaStream_t s) {
     if (down) {
-        if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
+        constexpr int U = qtraits<TA>::qk;
+        if (w.ncols % U || w.ncols % DN_U || w.ncols / DN_U > DN_MAXB)
             throw std::runtime_error("moe_down: shape or type does not fit the units");
-        const int rpb = DN_THREADS / (w.ncols / DN_U);
+        const int rpb = DN_THREADS / (w.ncols / U);
         k_moe_down_big<TA><<<dim3((w.nrows + rpb - 1) / rpb, njobs_cap), DN_THREADS, 0, s>>>(w, jobs, njobs, (const float*) in, out);
         return;
     }
@@ -691,9 +701,10 @@ template <GgmlType TA>
 void moe_launch(bool down, const MoeW& w, const Job* jobs, const int* njobs, int njobs_max, const void* in, float* out,
                 cudaStream_t s, int T) {
     if (down) {
-        if (!unit_ok<TA>(DN_U) || w.ncols / DN_U > DN_MAXB)
+        constexpr int U = qtraits<TA>::qk;
+        if (w.ncols % U || w.ncols % DN_U || w.ncols / DN_U > DN_MAXB)
             throw std::runtime_error("moe_down: shape or type does not fit the units");
-        const int rpb = DN_THREADS / (w.ncols / DN_U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
+        const int rpb = DN_THREADS / (w.ncols / U), nh = njobs_max * (w.ncols / DN_U);   // njobs_max: the window's pairs
         if constexpr (TA == T_Q4_0 || TA == T_IQ4_NL) {
             if (w.ncols == 256) {
                 if (njobs_max > MAXT * TOPK) throw std::runtime_error("moe_down: more pairs than g_moe_hq holds");
