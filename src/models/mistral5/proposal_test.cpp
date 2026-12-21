@@ -66,6 +66,43 @@ int main() {
     tail.id[0] = 2;
     check(draw() == 0, "exclude the end token");
     tail.id[0] = 42;
+    // Scale proposals with temperature. Filtering still belongs to the target.
+    rows[0].logit[1] = 1.f;
+    p.temperature = .5f;
+    p.top_p = .85f;
+    p.min_p = .02f;
+    const float first = float(std::round(kBins / (1. + std::exp(-2.)))) / kBins;
+    for (int k : {0, 8, 32, 33, 64}) {
+        p.top_k = k;
+        check(draw() > 0 && q.prob[0][0] == first && q.prob[0][1] == 1.f - first,
+              "temperature-adjusted proposals retain exact bin masses");
+    }
+    for (int k : {-1, 1, 7, 65}) {
+        p.top_k = k;
+        check(!draw(), "unsupported top-k declines correction");
+    }
+    p.top_k = 0;
+    p.min_p = 0.f;
+    check(draw() > 0, "uncapped nucleus without a floor");
+    p.top_p = 1.f;
+    check(!draw(), "unfiltered requests keep the original chain");
+    p.min_p = .005f;
+    p.temperature = .75f;
+    check(draw() > 0, "temperature-adjusted floor");
+    auto reject = [&](auto field, auto value) {
+        auto other = p;
+        other.*field = value;
+        check(!eligible(other), "unsupported sampling options decline correction");
+    };
+    using basalt::kernels::SamplerParams;
+    reject(&SamplerParams::temperature, .49f);
+    reject(&SamplerParams::temperature, 1.01f);
+    reject(&SamplerParams::top_p, .84f);
+    reject(&SamplerParams::min_p, .03f);
+    reject(&SamplerParams::min_keep, 2);
+    reject(&SamplerParams::penalty_last_n, 1);
+    reject(&SamplerParams::greedy, true);
+    reject(&SamplerParams::draw_drafts, false);
     p.counter = UINT64_MAX;
     check(draw() == 0, "counter overflow disables proposals");
     return failures != 0;

@@ -22,8 +22,11 @@ struct Table {
 
 // Keep the scope narrow. The request's sampler still computes every target term.
 inline bool eligible(const kernels::SamplerParams& p) {
-    return p.draw_drafts && !p.greedy && p.temperature == 1.f && p.think_temperature < 0.f &&
-           p.top_k == 0 && p.top_p == 1.f && p.min_p == .005f && p.min_keep == 1 &&
+    const bool filtered = (p.top_k >= 8 && p.top_k <= 64) ||
+                          (p.top_k == 0 && (p.top_p < 1.f || p.min_p > 0.f));
+    return p.draw_drafts && !p.greedy && p.temperature >= .5f && p.temperature <= 1.f &&
+           p.think_temperature < 0.f && filtered && p.top_p >= .85f && p.top_p <= 1.f &&
+           p.min_p >= 0.f && p.min_p <= .02f && p.min_keep == 1 &&
            p.penalty_last_n == 0 && p.penalty_repeat == 1.f && !p.penalty_freq && !p.penalty_present &&
            !p.xtc_prob && !p.tfs_z && !p.typical_p && !p.top_a && !p.smooth_factor && p.dyna_low == p.dyna_high &&
            !p.logit_bias && !p.allow_mask && !p.top_ids && !p.n_top && !p.row_offsets && !p.row_seeds &&
@@ -48,10 +51,9 @@ inline unsigned ticket(uint64_t seed, uint64_t counter) {
 }
 
 // Order ties by primary, then token ID. Atomic list insertion has no fixed order.
-// Missing entries have zero
-// mass and ID -1. Decline the entire chain before using any random numbers
-// when a live list is malformed, deterministic or contains Nano's EOS.
-inline bool prepare(const kernels::MxScreenRows& x, int primary, Table& q, int j) {
+// Missing entries have zero mass and ID -1. Decline the entire chain before
+// drawing if a live list is malformed, deterministic or contains Nano's EOS.
+inline bool prepare(const kernels::MxScreenRows& x, int primary, Table& q, int j, float temperature) {
     if (x.n < 2 || x.n > x.capacity) return false;
     auto& ids = q.ids[j];
     auto& probs = q.prob[j];
@@ -76,11 +78,14 @@ inline bool prepare(const kernels::MxScreenRows& x, int primary, Table& q, int j
         val[at] = v;
     }
     if (n < 2 || ids[0] != primary) return false;
+    // Temperature adjusts the proposal only. The verifier still computes
+    // the target distribution with all requested filters, in their usual order.
+    const double inv = 1. / double(temperature);
     double z = 0., w[kChoices]{};
     for (int i = 0; i < n; ++i) {
         if (ids[i] == 2) return false;
         for (int l = 0; l < i; ++l) if (ids[i] == ids[l]) return false;
-        z += (w[i] = std::exp(double(val[i]) - double(val[0])));
+        z += (w[i] = std::exp((double(val[i]) - double(val[0])) * inv));
     }
     // Match the sampler's 24-bit uniform exactly. CDF differences sum to
     // one in both float and double, including very small or tied weights.
@@ -100,7 +105,7 @@ inline int plan(const kernels::MxScreenRows* x, const int32_t* primary, int dept
                 const kernels::SamplerParams& p, Table& q) {
     if (!x || !primary || depth < 1 || depth > kDepth || !eligible(p)) return 0;
     for (int j = 0; j < depth; ++j)
-        if (!prepare(x[j], primary[j], q, j)) return 0;
+        if (!prepare(x[j], primary[j], q, j, p.temperature)) return 0;
     for (int j = 0; j < depth; ++j) {
         const unsigned u = ticket(p.seed, kDepth * p.counter + j);
         unsigned end = 0;
