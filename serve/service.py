@@ -137,8 +137,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         emb = getattr(self.embeddings, "path", None)
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
-        counted_last = engine_last0                     # the `last` whose windows are in st: a pass without a DONE adds none
-        timed_last = engine_last0                       # the `last` whose decode time is in st
         path = getattr(self.request_ctx, "path", None)   # the API path serving this request
         # parallel requests keep their own status and rate window; otherwise self.status / self.rate
         par = bool(getattr(self.engine, "batch", 0))
@@ -445,13 +443,13 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
-                        run_last = getattr(self.engine, "last", None)
+                            run_last = getattr(self.engine, "last", None)
+                            self._count_pass(st, run_last, pass_last0, n - n_pass0)
                         rest_of_ctx = is_rest_of_ctx()
                         pass_cap, room_left, pass_hit_cap = pass_effective(
                             self.engine, pass_last0, cap, max_new, n, len(seg),
                             rest_of_ctx=rest_of_ctx, drained=drained,
                         )
-                        counted_last, timed_last = self._count_pass(st, run_last, counted_last, timed_last, n - n_pass0)
                         if isinstance(run_last, dict) and run_last is not engine_last0 and run_last.get("finish") in ("error", "room"):
                             finish = "error"          # the engine ended the request itself
                             if run_last.get("finish") == "room":
@@ -596,7 +594,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     if live is not None:            # generation is over: answer now hears "finished" from here on
                         live.state = "finished"
                     timings = self._settle_request(
-                        st, par, path, ids=ids, n=n, finish=finish, cancel=cancel, engine_last0=engine_last0,
+                        st, par, path, ids=ids, n=n, finish=finish, cancel=cancel,
                         before=before, reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
                         cut_thinking=finish == "length" and parser.state == "reasoning",
