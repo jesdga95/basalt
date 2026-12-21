@@ -187,7 +187,7 @@ installed after it:
 cmake --workflow --preset release
 ```
 
-The preset uses the newest Visual Studio installed and the CUDA toolkit `CUDA_PATH` names (the toolset's `cuda=`), so it
+The preset uses the newest Visual Studio installed and its installed CUDA toolkit (checked via `CUDA_PATH`; pass `-T cuda=<path>` to pick another), so it
 needs no Developer prompt; the configure stops with one line when the toolkit lacks its Visual Studio integration. A Ninja
 build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
 `vcvarsall.bat arm64` on an Arm64 machine):
