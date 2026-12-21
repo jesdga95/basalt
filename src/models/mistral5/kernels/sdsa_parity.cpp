@@ -584,6 +584,21 @@ void test_idx_panel_select(cudaStream_t st, bool bench) {
             cudaEventDestroy(start);
             cudaEventDestroy(end);
         }
+        if (!edge) {
+            // Replay the first query by itself and as the last row of a panel ending at the same key.
+            const int end = pos.front() + 1;
+            idx_scores(d_q, d_w, d_pos, 1, heads, k, cache, end, scores, ld, st);
+            idx_topk(scores, ld, d_pos, 1, k, end, sel, scratch, st);
+            ck(cudaStreamSynchronize(st), "single query");
+            const auto single = host(sel, k);
+            expect(std::equal(single.begin(), single.end(), got.begin()), "panel matches a single query");
+            std::iota(pos.begin(), pos.end(), end - rows);
+            ck(cudaMemcpyAsync(d_pos, pos.data(), rows * sizeof(*d_pos), cudaMemcpyHostToDevice, st), "shift panel");
+            ck(cudaMemcpyAsync(d_w + (rows - 1) * heads, d_w, heads * sizeof(*d_w), cudaMemcpyDeviceToDevice, st), "move weights");
+            expect(idx_panel_select(queries, d_w, d_pos, keys, end, scores, ld, sel, scratch, st), "shifted panel selected");
+            ck(cudaStreamSynchronize(st), "shifted panel");
+            expect(host(sel + (rows - 1) * k, k) == single, "selection independent of panel position");
+        }
         cudaFree(d_pos);
         cudaFree(d_w);
         cudaFree(cache.idx);
