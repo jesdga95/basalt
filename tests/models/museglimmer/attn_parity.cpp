@@ -1,5 +1,5 @@
-// tests/models/museglimmer/attn_parity.cpp - the prompt attention against a CPU reference in double over the same fp16
-// queries, keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
+// tests/models/museglimmer/attn_parity.cpp - the prompt attention against a CPU reference in double over the same
+// fp16 queries and fp16 or int8 keys and values: 32 query heads over 2 key/value heads of 128, a sliding-window layer (window 2048, its ring
 // of 4128 cells) and a global one, rows that start past the window, the output times sigmoid of the gate. Exits 77
 // without a GPU. Cases follow PierpaoloPernici's community port.
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -35,7 +35,8 @@ void ck(cudaError_t e) {
 double fp16(float x) { return (double) __half2float(__float2half_rn(x)); }
 
 // One layer: `rows` positions from pos0 over keys [max(0, p - window + 1), p] (window 0: [0, p]), a cache of `cap` cells.
-void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std) {
+void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, double q_std,
+         mg::KvType type = mg::KvType::F16) {
     constexpr int H = 32, KV = 2, HD = mg::kHeadDim, G = H / KV;
     const int64_t keys = pos0 + rows;
     std::mt19937 rng(1234 + window);
@@ -45,27 +46,47 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     for (float& x : gate) x = nd(rng);
     for (float& x : kf) x = nd(rng);
     for (float& x : vf) x = nd(rng);
-    std::vector<__half> kc((size_t) cap * KV * HD), vc(kc.size());
-    for (int64_t p = std::max<int64_t>(0, keys - cap); p < keys; ++p)
-        for (int i = 0; i < KV * HD; ++i) {
-            kc[(size_t) ((p % cap) * KV * HD + i)] = __float2half_rn(kf[(size_t) (p * KV * HD + i)]);
-            vc[(size_t) ((p % cap) * KV * HD + i)] = __float2half_rn(vf[(size_t) (p * KV * HD + i)]);
+    const int64_t stride = mg::kv_cell_bytes(type, KV, HD);
+    // Keep the values actually stored in the cache for the double reference.
+    auto pack = [&](std::vector<float>& x) {
+        std::vector<uint8_t> cache((size_t) (cap * stride));
+        for (int64_t p = std::max<int64_t>(0, keys - cap); p < keys; ++p) {
+            auto* cell = cache.data() + (p % cap) * stride;
+            for (int i = 0; i < KV * HD; ++i) {
+                float& value = x[(size_t) (p * KV * HD + i)];
+                if (type == mg::KvType::F16) {
+                    const __half v = __float2half_rn(value);
+                    std::memcpy(cell + i * 2, &v, 2);
+                } else {
+                    const int group = i / mg::kKvGroup;
+                    const float scale = (4 + group) / 128.f;
+                    const __half sc = __float2half_rn(scale);
+                    if (i % mg::kKvGroup == 0) std::memcpy(cell + KV * HD + group * 2, &sc, 2);
+                    const int code = std::clamp((int) std::round(value / scale), -127, 127);
+                    cell[i] = (uint8_t) code;
+                    value = (float) code * scale;
+                }
+            }
         }
+        return cache;
+    };
+    const auto kc = pack(kf), vc = pack(vf);
     float *dq, *dg, *dout;
     void *dk, *dv;
     ck(cudaMalloc(&dq, q.size() * 4));
     ck(cudaMalloc(&dg, gate.size() * 4));
     ck(cudaMalloc(&dout, q.size() * 4));
-    ck(cudaMalloc(&dk, kc.size() * 2));
-    ck(cudaMalloc(&dv, vc.size() * 2));
+    ck(cudaMalloc(&dk, kc.size()));
+    ck(cudaMalloc(&dv, vc.size()));
     ck(cudaMemcpy(dq, q.data(), q.size() * 4, cudaMemcpyHostToDevice));
     ck(cudaMemcpy(dg, gate.data(), gate.size() * 4, cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(dk, kc.data(), kc.size() * 2, cudaMemcpyHostToDevice));
-    ck(cudaMemcpy(dv, vc.data(), vc.size() * 2, cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dk, kc.data(), kc.size(), cudaMemcpyHostToDevice));
+    ck(cudaMemcpy(dv, vc.data(), vc.size(), cudaMemcpyHostToDevice));
     mg::AttnPrompt a;
     a.q = dq, a.pos0 = pos0, a.gate = dg, a.ld_gate = (int64_t) H * HD, a.out = dout;
     a.sh.n_head = H, a.sh.n_kv = KV, a.sh.rot = 0, a.sh.window = window;
     a.kv.k = dk, a.kv.v = dv, a.kv.cap = cap;
+    a.kv_type = type, a.kv.cs = a.kv.vcs = stride;
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaDeviceSynchronize());
     std::vector<float> out(q.size()), again(q.size());
@@ -107,6 +128,12 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     check(rel < 2e-3 && max_err < 2e-2, name);
     check(std::equal(out.begin(), out.end(), again.begin(), [](float x, float y) { return std::memcmp(&x, &y, 4) == 0; }),
           "the same bits on a second call");
+    // Recompute the last position alone with the same prefix and ring contents.
+    const size_t at = (size_t) (rows - 1) * H * HD;
+    a.q = dq + at, a.gate = dg + at, a.pos0 += rows - 1;
+    mg::attn_prompt(a, 1, nullptr);
+    ck(cudaMemcpy(again.data(), dout, H * HD * 4, cudaMemcpyDeviceToHost));
+    check(std::memcmp(again.data(), out.data() + at, H * HD * 4) == 0, "the same bits alone and at the end of a batch");
     cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
 }
 
@@ -121,6 +148,8 @@ int main() {
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
+    run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
+    run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
