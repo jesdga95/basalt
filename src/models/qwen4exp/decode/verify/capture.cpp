@@ -47,9 +47,21 @@ void Verifier::pick_ple_dev() {
 bool Verifier::capture(int T, std::string& err) {
     const OnDevice on_device(device_);
     pick_ple_dev();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
-    bool& stale_t = ar_off_ ? stale_nr_[T] : stale_[T];
+    const int cv = cvec_slot();
+    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[cv][T] : exec_[cv][T];
+    bool& stale_t = ar_off_ ? stale_nr_[cv][T] : stale_[cv][T];
     if (exec_t != nullptr && !stale_t) return true;
+    // First graph of a second cvec variant on this session: ask graph_room first, or evict the inactive variant.
+    auto has_variant = [&](int v) {
+        for (int t = 1; t < kSoloWidths; ++t)
+            if (exec_[v][t] != nullptr || exec_nr_[v][t] != nullptr) return true;
+        return false;
+    };
+    if (!has_variant(cv) && has_variant(1 - cv)) {
+        constexpr size_t kSoloSetBytes = 48ull << 20;
+        std::string room_err;
+        if (graph_room && !graph_room(kSoloSetBytes, room_err)) (void) evict_inactive_solo(cv);
+    }
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
     // a window that does not capture or instantiate with programmatic dependent launch is captured again without it
     auto retry_plain = [&](const std::string& why) {
@@ -86,7 +98,11 @@ bool Verifier::capture(int T, std::string& err) {
         return false;
     }
     const bool updated = exec_t != nullptr && stale_t;
-    const cudaError_t ie = place_graph(exec_t, stale_t, graph, cudaGraphInstantiateFlagUseNodePriority) ? cudaSuccess : cudaGetLastError();
+    cudaError_t ie = place_graph(exec_t, stale_t, graph, cudaGraphInstantiateFlagUseNodePriority) ? cudaSuccess : cudaGetLastError();
+    if (ie == cudaErrorMemoryAllocation && evict_inactive_solo(cv)) {
+        (void) cudaGetLastError();
+        ie = place_graph(exec_t, stale_t, graph, cudaGraphInstantiateFlagUseNodePriority) ? cudaSuccess : cudaGetLastError();
+    }
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
         if (pdl_try) return retry_plain(cudaGetErrorString(ie));

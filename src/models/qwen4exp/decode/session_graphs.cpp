@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/session_graphs.cpp - the session's captured graphs and their replay.
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "session_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
@@ -29,7 +30,9 @@ namespace basalt::core {
 
 bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionState& s, const float* parts,
                      SessionGraphs& gr, std::string& err, bool split, int64_t layer_lo, int64_t layer_hi) {
-    if (gr.captured) return true;
+    const bool cvec_now = basalt::kernels::cvec_enabled();
+    if (gr.captured && gr.captured_cvec == cvec_now) return true;
+    if (gr.captured) session_graphs_free(gr);
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     gr.execs = new cudaGraphExec_t[(size_t) g.n_layers]();
@@ -46,6 +49,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
     }
     gr.split_captured = split;
     gr.n = 0;
+    gr.cap = g.n_layers;
 
     int64_t qsa_index = s.qsa_ord0;
     for (int64_t l = layer_lo; l < layer_hi; ++l) {
@@ -122,6 +126,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         if (qsa) ++qsa_index;
     }
     gr.captured = true;
+    gr.captured_cvec = cvec_now;
     gr.parts_dev = const_cast<float*>(parts);   // the address the graphs baked in; the loop copies here
     return true;
 }
@@ -129,6 +134,7 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
 bool session_replay(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, SessionGraphs& gr,
                     void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_replay: not captured"; return false; }
+    if (gr.captured_cvec != basalt::kernels::cvec_enabled()) { err = "session_replay: control vector state changed since capture"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -145,6 +151,10 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
                          SessionGraphs& gr, void* stream, std::string& err) {
     if (!gr.captured || gr.n != g.n_layers || gr.posts == nullptr) {
         err = "session_replay_full: not captured with post graphs";
+        return false;
+    }
+    if (gr.captured_cvec != basalt::kernels::cvec_enabled()) {
+        err = "session_replay_full: control vector state changed since capture";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -171,6 +181,10 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
                                      double& ms_ffn, double& ms_post, std::string& err) {
     if (!gr.split_captured || gr.preA == nullptr || gr.preB == nullptr) {
         err = "session_replay_stages: not captured with the split";
+        return false;
+    }
+    if (gr.captured_cvec != basalt::kernels::cvec_enabled()) {
+        err = "session_replay_stages: control vector state changed since capture";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -229,6 +243,10 @@ bool session_replay_stage_sweep(const ModelGeometry& g, int64_t pos, int32_t pos
         err = "session_replay_stage_sweep: not captured with the split";
         return false;
     }
+    if (gr.captured_cvec != basalt::kernels::cvec_enabled()) {
+        err = "session_replay_stage_sweep: control vector state changed since capture";
+        return false;
+    }
     if (k < 1 || k > 5) { err = "session_replay_stage_sweep: k must be 1..5"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
@@ -268,6 +286,10 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
                                    std::vector<double>& mixer_per_layer, std::string& err) {
     if (!gr.split_captured || gr.preP[0] == nullptr) {
         err = "session_replay_stage_prefixes: not captured with the split";
+        return false;
+    }
+    if (gr.captured_cvec != basalt::kernels::cvec_enabled()) {
+        err = "session_replay_stage_prefixes: control vector state changed since capture";
         return false;
     }
     cudaStream_t cs = (cudaStream_t) stream;
@@ -336,29 +358,30 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
 }
 
 void session_graphs_free(SessionGraphs& gr) {
+    const int64_t lim = gr.cap > 0 ? gr.cap : gr.n;
     if (gr.execs) {
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < lim; ++i)
             if (gr.execs[i] != nullptr) cudaGraphExecDestroy(gr.execs[i]);
         delete[] gr.execs;
     }
     if (gr.posts) {
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < lim; ++i)
             if (gr.posts[i] != nullptr) cudaGraphExecDestroy(gr.posts[i]);
         delete[] gr.posts;
     }
     if (gr.preA) {
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < lim; ++i)
             if (gr.preA[i] != nullptr) cudaGraphExecDestroy(gr.preA[i]);
         delete[] gr.preA;
     }
     if (gr.preB) {
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < lim; ++i)
             if (gr.preB[i] != nullptr) cudaGraphExecDestroy(gr.preB[i]);
         delete[] gr.preB;
     }
     for (int k = 0; k < 5; ++k) {
         if (gr.preP[k] == nullptr) continue;
-        for (int64_t i = 0; i < gr.n; ++i)
+        for (int64_t i = 0; i < lim; ++i)
             if (gr.preP[k][i] != nullptr) cudaGraphExecDestroy(gr.preP[k][i]);
         delete[] gr.preP[k];
         gr.preP[k] = nullptr;
@@ -369,6 +392,8 @@ void session_graphs_free(SessionGraphs& gr) {
     gr.posts = nullptr;
     gr.execs = nullptr;
     gr.parts_dev = nullptr;
+    gr.cap = 0;
+    gr.captured_cvec = false;
     gr.n = 0;
     gr.captured = false;
 }

@@ -73,14 +73,17 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         const int rb = batch_graph_rows(R);
         if (!graph_room || (exec_bm_[bkey(rb)] != nullptr && commit_bm_[rb] != nullptr && commit_gm_[rb] != nullptr)) return true;
         if (graph_room(kBatchGraphBytes, err)) return true;
-        err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
-        return evict_batch_graph(rb);
+        std::string room_err = std::move(err);
+        err.clear();   // the cache cannot give more: a graph that has not run lately gives up its room instead
+        if (evict_batch_graph(rb)) return true;
+        err = std::move(room_err);
+        return false;
     };
     if (!room_for() || !room_for()) return false;
     if (!refresh_ar(err)) return false;
     const int Rb = batch_graph_rows(R);
     if (!capture_batch(Rb, err) || !capture_commit_batch(Rb, err)) return false;
-    bm_used_[Rb] = ++bm_tick_;
+    bm_used_[bkey(Rb)] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
     const int64_t CB = 2 + max_t_;

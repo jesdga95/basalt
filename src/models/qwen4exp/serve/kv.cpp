@@ -45,7 +45,7 @@ int64_t Engine::tracked_kv_vram(int side) const {
     if (!bslot_ss.empty())
         for (const auto& slot : bslot_ss[0])
             if (slot.get() != &ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
-    bytes += (uint64_t) ver.solo_set_count() * kSoloGraphBytes + ver.batch_graph_charge();
+    bytes += (uint64_t) (ver.solo_set_count() + ver.solo_cvec_extra_sets()) * kSoloGraphBytes + ver.batch_graph_charge();
     bytes += repro_prompt_bytes_.load();
     if (df_on) {
         const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);

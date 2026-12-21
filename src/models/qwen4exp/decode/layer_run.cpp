@@ -421,7 +421,7 @@ bool block_layer_pre(const WeightTable& tables, const ModelGeometry& g, int64_t 
     const bool fused = g_fused_gr && stage_prefix == 0 && half == 0 &&
                        basalt::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr);
     // layer-1's FFN write has not been applied to R yet - unless a control vector follows it, which needs R
-    bool pending_ffn = fused && layer > 0 && !basalt::kernels::cvec().covers(layer - 1);
+    bool pending_ffn = fused && layer > 0 && !(basalt::kernels::cvec_enabled() && basalt::kernels::cvec().covers(layer - 1));
     if (ple != nullptr && ple->ready() && layer == 1 && (half == 0 || half == 1)) {
         if (pending_ffn) {
             const basalt::kernels::GrShapes gs0{g.n_embd, g.hc, g.hc_lr};
@@ -554,7 +554,7 @@ st_begin(layer, 5, stream);
     if (g_shared_early ? !moe_combine_parts(g, layer, k, mb, parts, bb.block_out, stream, err)
                        : !moe_finish(tables, g, layer, k, mb, bb.mixed, parts, bb.block_out, stream, err)) return false;
     st_end(layer, 5, stream);    dump_half(bb, g, layer, bb.block_out, (uint64_t) g.n_embd, g.n_embd, stream);    dump_half(bb, g, layer, bb.inject, (uint64_t) 2 * g.n_embd + g.hc, g.hc, stream);    st_begin(layer, 6, stream);
-    const bool steer = basalt::kernels::cvec().covers(layer);   // --control-vector-scaled: after this write
+    const bool steer = basalt::kernels::cvec_enabled() && basalt::kernels::cvec().covers(layer);   // --control-vector-scaled: after this write
     try {
         if (!(g_fused_gr && basalt::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr))) {
             gr_write(bb.R, bb.block_out, bb.inject, gs, bb.R, stream);

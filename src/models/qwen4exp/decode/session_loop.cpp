@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/session_loop.cpp - the session's token loop and the single-token graph.
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "session_internal.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
@@ -57,6 +58,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                   PoolFn pool, HitFn hits, void* user, bool overlap, void* stream, std::string& err,
                   float* dump_layers, SessionLoopScratch* scratch) {
     if (!gr.captured || gr.n != g.n_layers) { err = "session_loop: not captured"; return false; }
+    if (gr.captured_cvec != basalt::kernels::cvec_enabled()) { err = "session_loop: control vector state changed since capture"; return false; }
     if (gr.parts_dev == nullptr) { err = "session_loop: the graphs were captured without a parts buffer"; return false; }
     if (s.db == nullptr) { err = "session_loop: no doorbell; the loop has nothing to poll"; return false; }
 
@@ -305,7 +307,9 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
                            const float* y_miss_host, size_t parts_bytes, TokenGraph& tg, std::string& err,
                            const TokenHits* hits) {
     if (hits != nullptr && !hits->on()) { err = "session_capture_token: incomplete hit configuration"; return false; }
-    if (tg.captured) return true;
+    const bool cvec_now = basalt::kernels::cvec_enabled();
+    if (tg.captured && tg.captured_cvec == cvec_now) return true;
+    if (tg.captured) token_graph_free(tg);
     if (s.db == nullptr || s.db->d_flag == nullptr || s.db->d_seq == nullptr) {
         err = "session_capture_token: the doorbell has no flag";
         return false;
@@ -369,6 +373,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
         return false;
     }
     tg.captured = true;
+    tg.captured_cvec = cvec_now;
     tg.n_layers = g.n_layers;
     tg.y_src = y_miss_host;
     tg.parts_bytes = parts_bytes;
@@ -378,6 +383,7 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
 bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s, TokenGraph& tg,
                        PoolFn pool, void* user, float* y_miss_host, void* stream, std::string& err) {
     if (!tg.captured) { err = "session_run_token: not captured"; return false; }
+    if (tg.captured_cvec != basalt::kernels::cvec_enabled()) { err = "session_run_token: control vector state changed since capture"; return false; }
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     ++tg.calls;

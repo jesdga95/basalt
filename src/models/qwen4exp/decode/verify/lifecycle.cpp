@@ -121,18 +121,22 @@ Verifier::~Verifier() {
     for (cudaStream_t q : qs_)
         if (q) cudaStreamSynchronize(q);
     dm_free();
-    for (auto& e : exec_)
-        if (e) cudaGraphExecDestroy(e);
-    for (auto& e : exec_nr_)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& row : exec_)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
+    for (auto& row : exec_nr_)
+        for (auto& e : row)
+            if (e) cudaGraphExecDestroy(e);
     for (auto& f : commit_exec_)
         for (auto& e : f)
             if (e) cudaGraphExecDestroy(e);
     for (auto& kv : solo_sets_) {
-        for (auto& e : kv.second.exec)
-            if (e) cudaGraphExecDestroy(e);
-        for (auto& e : kv.second.exec_nr)
-            if (e) cudaGraphExecDestroy(e);
+        for (auto& row : kv.second.exec)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
+        for (auto& row : kv.second.exec_nr)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
         for (auto& row : kv.second.commit)
             for (auto& e : row)
                 if (e) cudaGraphExecDestroy(e);
@@ -200,19 +204,29 @@ void Verifier::give_back() {
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
-    for (auto& e : exec_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& e : exec_nr_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& f : commit_exec_)
-        for (auto& e : f)
-            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (int cv = 0; cv < 2; ++cv) {
+        for (int t = 0; t < kSoloWidths; ++t) {
+            if (exec_[cv][t]) { cudaGraphExecDestroy(exec_[cv][t]); exec_[cv][t] = nullptr; }
+            if (exec_nr_[cv][t]) { cudaGraphExecDestroy(exec_nr_[cv][t]); exec_nr_[cv][t] = nullptr; }
+            stale_[cv][t] = false;
+            stale_nr_[cv][t] = false;
+        }
+    }
+    for (int f = 0; f < 2; ++f) {
+        for (int k = 0; k < kCommitBuckets; ++k) {
+            if (commit_exec_[f][k]) { cudaGraphExecDestroy(commit_exec_[f][k]); commit_exec_[f][k] = nullptr; }
+            stale_commit_[f][k] = false;
+        }
+    }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    for (auto& kv : commit_gm_)
+        if (kv.second) cudaGraphExecDestroy(kv.second);
     exec_bm_.clear();
     commit_bm_.clear();
+    commit_gm_.clear();
     bm_used_.clear();
     if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
     if (arena_) { cudaFree(arena_); arena_ = nullptr; }

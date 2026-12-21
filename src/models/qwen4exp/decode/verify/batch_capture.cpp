@@ -187,25 +187,31 @@ bool Verifier::capture_commit_gdn_batch(int R, std::string& err) {
 }
 
 bool Verifier::evict_batch_graph(int keep) {
+    const uint64_t keep_key = bkey(keep);
     int victim = -1;
+    uint64_t victim_key = 0;
     uint64_t at = UINT64_MAX;
     for (const auto& kv : exec_bm_) {
-        const int r = (int) ((kv.first >> 32) & 0x7fffffffu);
-        if (kv.second == nullptr || r == keep || r == last_cap_ || r == last_t_) continue;
-        const auto u = bm_used_.find(r);
+        if (kv.second == nullptr || kv.first == keep_key) continue;
+        const auto u = bm_used_.find(kv.first);
         const uint64_t used = u == bm_used_.end() ? 0 : u->second;
-        if (used < at) { at = used; victim = r; }
+        if (used < at) { at = used; victim = qwen4_bkey_rows(kv.first); victim_key = kv.first; }
     }
     if (victim < 0) return false;
     (void) cudaDeviceSynchronize();
-    auto x = exec_bm_.find(bkey(victim));
+    auto x = exec_bm_.find(victim_key);
     if (x != exec_bm_.end()) { if (x->second != nullptr) cudaGraphExecDestroy(x->second); exec_bm_.erase(x); }
-    auto gc = commit_gm_.find(victim);
-    if (gc != commit_gm_.end()) { if (gc->second != nullptr) cudaGraphExecDestroy(gc->second); commit_gm_.erase(gc); }
-    auto c = commit_bm_.find(victim);
-    if (c != commit_bm_.end()) { if (c->second != nullptr) cudaGraphExecDestroy(c->second); commit_bm_.erase(c); }
-    bm_used_.erase(victim);
-    basalt::log::info("basalt verify", "the device is full: the %d-row batch window's graphs are given up for the %d-row one's", victim, keep);
+    bm_used_.erase(victim_key);
+    const bool row_still_held = std::any_of(exec_bm_.begin(), exec_bm_.end(), [victim](const auto& kv) {
+        return kv.second != nullptr && qwen4_bkey_rows(kv.first) == victim;
+    });
+    if (!row_still_held && victim != keep && victim != last_cap_ && victim != last_t_) {
+        auto gc = commit_gm_.find(victim);
+        if (gc != commit_gm_.end()) { if (gc->second != nullptr) cudaGraphExecDestroy(gc->second); commit_gm_.erase(gc); }
+        auto c = commit_bm_.find(victim);
+        if (c != commit_bm_.end()) { if (c->second != nullptr) cudaGraphExecDestroy(c->second); commit_bm_.erase(c); }
+    }
+    basalt::log::info("basalt verify", "the device is full: a %d-row batch window graph is given up for the %d-row one's", victim, keep);
     return true;
 }
 

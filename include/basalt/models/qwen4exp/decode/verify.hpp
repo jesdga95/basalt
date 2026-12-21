@@ -26,9 +26,11 @@
 
 #include "basalt/core/expert_source.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
+#include "basalt/models/qwen4exp/decode/batch_key.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -407,15 +409,9 @@ public:
     /// session's, pointed at `s`); free when `s` holds a set of its own already.
     bool warm_session(SessionState* s, std::string& err, bool fresh = false);
     /// Whether session `s` holds a set of solo graphs (bound now, or kept for it).
-    bool has_solo_set(SessionState* s) const {
-        if (s != ss_) return solo_sets_.count(s) > 0;
-        for (int f = 0; f < 2; ++f)
-            for (int b = 0; b < kCommitBuckets; ++b)
-                if (commit_exec_[f][b] != nullptr) return true;
-        return exec_[1] != nullptr;
-    }
-    /// The sets of solo graphs held for sessions other than init's.
-    int solo_set_count() const;
+    bool has_solo_set(SessionState* s) const;
+    int solo_set_count() const;        ///< solo graph sets held for sessions other than init's
+    int solo_cvec_extra_sets() const;  ///< extra solo graph variants cached across sessions holding both cvec=0 and cvec=1
     /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
     bool link_stamps(std::vector<unsigned long long>& out);
 
@@ -539,23 +535,22 @@ private:
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
-    /// One window graph per (hand-off base, row count, doorbell variant) and one commit graph per row count.  Which
-    /// slots the rows are is data (the staged segment tables), so a membership change re-records nothing.
+    /// One window graph per (row count, doorbell variant, cvec state) and one commit graph per row count.
     std::map<uint64_t, cudaGraphExec_t> exec_bm_;
     std::map<int, cudaGraphExec_t> commit_bm_;   // the indexer, PLE and table commits, on the window's stream
     std::map<int, cudaGraphExec_t> commit_gm_;   // the GDN commit, on the commit stream
-    std::map<int, uint64_t> bm_used_;     ///< the window counter of each row count's last window (the graphs the least lately used go first)
+    std::map<uint64_t, uint64_t> bm_used_; ///< window counter per batch graph key (least lately used goes first)
     uint64_t bm_tick_ = 0;
-    /// Destroys the graphs of the row count whose last window is the oldest (not `keep`, not the last window's): the device
-    /// cannot hold another row count's. False when none is left to give up.
-    bool evict_batch_graph(int keep);
+    bool evict_batch_graph(int keep);        ///< destroys the oldest batch graph (not bkey(keep))
+    bool evict_inactive_solo(int keep_cv);   ///< destroys cached solo graphs of inactive cvec variant (1 - keep_cv)
     int last_rows_[basalt::kernels::kVerifyMaxT] = {};                ///< the slot of each row of the last batch window
     const int32_t* bh_d_ = nullptr;        ///< set_batch_history
     int bh_len_ = 0;
     int last_nseg_ = 0, last_seg_slot_[basalt::kernels::kVerifyMaxT] = {}, last_seg_len_[basalt::kernels::kVerifyMaxT] = {};   ///< its segments
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
-    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull); }
+    static int cvec_slot() { return basalt::kernels::cvec_enabled() ? 1 : 0; }
+    uint64_t bkey(int S) const { return qwen4_bkey_encode(S, ar_off_, basalt::kernels::cvec_enabled()); }
     /// Instantiates a finished batch capture as the executable of a new key.
     bool instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority = false);
     std::vector<basalt::kernels::SamplerParams> slot_sp_;
@@ -691,18 +686,18 @@ private:
     cudaStream_t ple_s_ = nullptr;   // layer 1's PLE projections, from the window's start
     cudaStream_t ple_s2_ = nullptr;  // the value projection's, beside the key's
     cudaEvent_t ev_ple_fork_ = nullptr, ev_ple_join_ = nullptr, ev_ple_val_ = nullptr;
-    bool ple_side_[2][basalt::kernels::kVerifySegMaxT + 1] = {};   // the window's graph computes them there (the host raises h_flag_[8] with the rows), per graph variant (exec_, exec_nr_) and row count
-    cudaGraphExec_t exec_[basalt::kernels::kVerifySegMaxT + 1] = {};
-    cudaGraphExec_t exec_nr_[basalt::kernels::kVerifySegMaxT + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
-    // the commit by its form (every GDN layer, or the first with the later ones lazy) and its row bucket: the commit's
-    // kept rows are claimed one at a time, and a bucket's graph holds only that many rows of k/v/g/b per thread
+    static constexpr int kSoloWidths = basalt::kernels::kVerifySegMaxT + 1;
+    bool ple_side_[2][kSoloWidths] = {};   // per graph variant (exec_, exec_nr_) and row count
+    cudaGraphExec_t exec_[2][kSoloWidths] = {};
+    cudaGraphExec_t exec_nr_[2][kSoloWidths] = {};   // doorbell variant of a stage that is all-resident otherwise
+    // commit by form (every GDN layer, or first with later lazy) and row bucket
     static constexpr int kCommitBuckets = 3;
     static int commit_bucket(int n) { return n <= 8 ? 0 : (n <= basalt::kernels::kSegMaxT ? 1 : 2); }
     cudaGraphExec_t commit_exec_[2][kCommitBuckets] = {};
     int last_keep_ = 0;   ///< the last commit's kept rows: the bound of an epoch's commit and its lazy layers
     struct SoloGraphs {
-        cudaGraphExec_t exec[basalt::kernels::kVerifySegMaxT + 1] = {}, exec_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, commit[2][kCommitBuckets] = {};
-        bool stale[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit[2][kCommitBuckets] = {};   // still pointed at an earlier session
+        cudaGraphExec_t exec[2][kSoloWidths] = {}, exec_nr[2][kSoloWidths] = {}, commit[2][kCommitBuckets] = {};
+        bool stale[2][kSoloWidths] = {}, stale_nr[2][kSoloWidths] = {}, stale_commit[2][kCommitBuckets] = {};
         uint64_t bound = 0;   // when its session was last bound (bind_tick_)
     };
     uint64_t bind_tick_ = 0;
@@ -711,7 +706,7 @@ private:
     // captured); a session bound without one and not given a new one takes the least recently bound slot's set, and each
     // graph is pointed at it on its next capture (cudaGraphExecUpdate of the same work, no new memory).
     SessionState* home_ss_ = nullptr;
-    bool stale_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_nr_[basalt::kernels::kVerifySegMaxT + 1] = {}, stale_commit_[2][kCommitBuckets] = {};
+    bool stale_[2][kSoloWidths] = {}, stale_nr_[2][kSoloWidths] = {}, stale_commit_[2][kCommitBuckets] = {};
     /// `graph` into `ex`: an update of a graph that points at another session's state, else a new instance.
     bool place_graph(cudaGraphExec_t& ex, bool& stale, cudaGraph_t graph, unsigned long long flags);
 

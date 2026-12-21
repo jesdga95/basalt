@@ -259,7 +259,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         }
     }
     // Make room before refresh_ar selects the variant. The loan can move experts out of VRAM.
-    if (T == series_rows_ && !exec_[T] && !exec_nr_[T] && graph_room && !graph_room(kBatchGraphBytes, err)) return false;
+    const int cv_room = cvec_slot();
+    if (T == series_rows_ && !exec_[cv_room][T] && !exec_nr_[cv_room][T] && graph_room && !graph_room(kBatchGraphBytes, err)) return false;
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(T, err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
@@ -335,8 +336,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;
     }
+    const int cv = cvec_slot();
     progress_at("verify window: launching graph at position", pos0);
-    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[cv][T] : exec_[cv][T], cs_);
     if (le == cudaSuccess) progress_at("verify window: post-launch work at position", pos0);
     for (int i = 0; le == cudaSuccess && i < fill; ++i) (void) cudaMemsetAsync(fill_word, 0, 4, cs_);
     in_place_run_ = T == 1 ? (ar_off_ ? 1 : 0) : -1;

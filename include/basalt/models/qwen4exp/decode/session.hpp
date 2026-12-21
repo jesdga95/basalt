@@ -200,6 +200,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
 struct SessionGraphs {
     cudaGraphExec_t* execs = nullptr;   ///< one per layer, in layer order
     int64_t n = 0;
+    int64_t cap = 0;
     /// **THE SECOND GRAPH PER LAYER: `moe_finish` + `gr_write`, launched AFTER the host has run the pool.**
     ///
     /// Without it the loop has to hand layer `l`'s expert vectors to layer `l+1`, which multiplies them by
@@ -212,6 +213,7 @@ struct SessionGraphs {
     /// why the CPU term is answered by Phase 3's VRAM cache and not by this pipeline.
     cudaGraphExec_t* posts = nullptr;
     bool captured = false;
+    bool captured_cvec = false;
     /// THE DEVICE ADDRESS THE GRAPHS WERE CAPTURED WITH.  The host loop copies each layer's expert outputs
     /// here before launching the next layer, and a graph bakes the POINTER, so it has to be this one.
     float* parts_dev = nullptr;
@@ -441,6 +443,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
 struct TokenGraph {
     cudaGraphExec_t exec = nullptr;
     bool captured = false;
+    bool captured_cvec = false;
     int64_t n_layers = 0;
     const float* y_src = nullptr;    ///< the pinned host staging the graph's H2D copies read (baked in)
     size_t parts_bytes = 0;

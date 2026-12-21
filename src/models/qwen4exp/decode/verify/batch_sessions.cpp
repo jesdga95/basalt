@@ -181,18 +181,25 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     if (s == ss_) return true;
     if (!wait_commit(err)) return false;   // the last commit still works on the old session's state
     SoloGraphs cur;
-    std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
-    std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
-    for (int f = 0; f < 2; ++f)
-        for (int k = 0; k < kCommitBuckets; ++k) cur.commit[f][k] = commit_exec_[f][k];
-    std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
-    std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
-    for (int f = 0; f < 2; ++f)
-        for (int k = 0; k < kCommitBuckets; ++k) cur.stale_commit[f][k] = stale_commit_[f][k];
+    bool has_any = false;
+    for (int f = 0; f < 2; ++f) {
+        for (int k = 0; k < kCommitBuckets; ++k) {
+            cur.commit[f][k] = commit_exec_[f][k];
+            cur.stale_commit[f][k] = stale_commit_[f][k];
+            if (cur.commit[f][k] != nullptr) has_any = true;
+        }
+    }
+    for (int cv = 0; cv < 2; ++cv) {
+        for (int t = 0; t < kSoloWidths; ++t) {
+            cur.exec[cv][t] = exec_[cv][t];
+            cur.exec_nr[cv][t] = exec_nr_[cv][t];
+            cur.stale[cv][t] = stale_[cv][t];
+            cur.stale_nr[cv][t] = stale_nr_[cv][t];
+            if (cur.exec[cv][t] != nullptr || cur.exec_nr[cv][t] != nullptr) has_any = true;
+        }
+    }
     cur.bound = ++bind_tick_;
-    if (std::any_of(std::begin(cur.commit), std::end(cur.commit), [](const auto& row) { return std::any_of(std::begin(row), std::end(row), [](cudaGraphExec_t e) { return e != nullptr; }); }) ||
-        std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
-        std::any_of(std::begin(cur.exec_nr), std::end(cur.exec_nr), [](cudaGraphExec_t e) { return e != nullptr; }))
+    if (has_any)
         solo_sets_[ss_] = cur;   // (a session that captured nothing keeps no set)
     SoloGraphs nx;
     bool other = false;   // the set is another session's: each graph is pointed at `s` before it runs
@@ -205,25 +212,65 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
         nx = it->second;
         solo_sets_.erase(it);
     }
-    std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
-    std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
-    for (int f = 0; f < 2; ++f)
-        for (int k = 0; k < kCommitBuckets; ++k) commit_exec_[f][k] = nx.commit[f][k];
-    for (int t = 0; t < basalt::kernels::kVerifySegMaxT + 1; ++t) {
-        stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
-        stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
+    for (int cv = 0; cv < 2; ++cv) {
+        for (int t = 0; t < kSoloWidths; ++t) {
+            exec_[cv][t] = nx.exec[cv][t];
+            exec_nr_[cv][t] = nx.exec_nr[cv][t];
+            stale_[cv][t] = (other || nx.stale[cv][t]) && exec_[cv][t] != nullptr;
+            stale_nr_[cv][t] = (other || nx.stale_nr[cv][t]) && exec_nr_[cv][t] != nullptr;
+        }
     }
-    for (int f = 0; f < 2; ++f)
-        for (int k = 0; k < kCommitBuckets; ++k)
+    for (int f = 0; f < 2; ++f) {
+        for (int k = 0; k < kCommitBuckets; ++k) {
+            commit_exec_[f][k] = nx.commit[f][k];
             stale_commit_[f][k] = (other || nx.stale_commit[f][k]) && commit_exec_[f][k] != nullptr;
+        }
+    }
     ss_ = s;
     return true;
+}
+
+bool Verifier::has_solo_set(SessionState* s) const {
+    if (s != ss_) return solo_sets_.count(s) > 0;
+    for (int f = 0; f < 2; ++f)
+        for (int b = 0; b < kCommitBuckets; ++b)
+            if (commit_exec_[f][b] != nullptr) return true;
+    return exec_[0][1] != nullptr || exec_[1][1] != nullptr || exec_nr_[0][1] != nullptr || exec_nr_[1][1] != nullptr;
 }
 
 int Verifier::solo_set_count() const {
     int n = ss_ != home_ss_ && has_solo_set(ss_) ? 1 : 0;
     for (const auto& kv : solo_sets_) n += kv.first != home_ss_;
     return n;
+}
+
+int Verifier::solo_cvec_extra_sets() const {
+    auto has_cv = [](const cudaGraphExec_t e[kSoloWidths], const cudaGraphExec_t nr[kSoloWidths]) {
+        for (int t = 1; t < kSoloWidths; ++t)
+            if (e[t] != nullptr || nr[t] != nullptr) return true;
+        return false;
+    };
+    int n = (has_cv(exec_[0], exec_nr_[0]) && has_cv(exec_[1], exec_nr_[1])) ? 1 : 0;
+    for (const auto& kv : solo_sets_)
+        if (has_cv(kv.second.exec[0], kv.second.exec_nr[0]) && has_cv(kv.second.exec[1], kv.second.exec_nr[1])) ++n;
+    return n;
+}
+
+bool Verifier::evict_inactive_solo(int keep_cv) {
+    const int drop = 1 - keep_cv;
+    bool freed = false;
+    auto clear_arr = [&](cudaGraphExec_t e[kSoloWidths], cudaGraphExec_t nr[kSoloWidths], bool st[kSoloWidths], bool st_nr[kSoloWidths]) {
+        for (int t = 1; t < kSoloWidths; ++t) {
+            if (e[t] != nullptr) { cudaGraphExecDestroy(e[t]); e[t] = nullptr; st[t] = false; freed = true; }
+            if (nr[t] != nullptr) { cudaGraphExecDestroy(nr[t]); nr[t] = nullptr; st_nr[t] = false; freed = true; }
+        }
+    };
+    const OnDevice on_device(device_);
+    (void) cudaDeviceSynchronize();
+    clear_arr(exec_[drop], exec_nr_[drop], stale_[drop], stale_nr_[drop]);
+    for (auto& kv : solo_sets_)
+        clear_arr(kv.second.exec[drop], kv.second.exec_nr[drop], kv.second.stale[drop], kv.second.stale_nr[drop]);
+    return freed;
 }
 
 bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
