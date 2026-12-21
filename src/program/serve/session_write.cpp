@@ -226,13 +226,13 @@ bool SessionRuntime::write_streamed(const std::vector<int32_t>& ids, const std::
 
 // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no RAM tier or
 // no room in it.  One written from the session has the batch slots decode beside it (write_beside).
-bool SessionRuntime::park_current(size_t held, int64_t kept) {
+bool SessionRuntime::park_current(basalt::core::ConversationCharge held, int64_t kept) {
     ckd_finish();   // a turn checkpoint's state may still be on its way to the host
     if (!live_ok || live.empty()) return true;
     if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
     if (basalt::core::conversation_keeps_latest_turn(checks, kept)) return true;
     const bool ram_on = conversations->enabled();
-    if (!ram_on && !disk.enabled()) return park_untiered(kept, held != 0);
+    if (!ram_on && !disk.enabled()) return park_untiered(kept, held.bytes != 0);
     const auto t0 = ram_on ? Clock::now() : Clock::time_point{};
     if (ram_on) {
         const auto cover = conversations->covers_park(live, live_imgs, checks, cvec_cached);
@@ -280,7 +280,7 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // What decides here is whether the RAM tier could hold this image at all, not whether it is empty: an image
     // larger than the tier's budget has no RAM home to make room for, so a whole-image copy of it would only sit in
     // the writer's queue until it is written.
-    const bool tier_refuses = !conversations->holds(estimate, held, warm_credit);
+    const bool tier_refuses = !conversations->holds(estimate, held.bytes, warm_credit);
     // RAM does not admit the whole image: what the disk tier takes is written from the session instead, before the
     // RAM tier makes room for an image that will not come
     if (disk_wants && chosen_park_route(session().streams_cells(), tier_refuses, capture_admit(estimate, floor)) ==
@@ -309,7 +309,15 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
                           "is offered to the RAM tier and the writer's queue instead", live.size(),
                           se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
     }
-    const bool ram_room = !to_disk && conversations->make_room(estimate, held, warm_credit);
+    // Charge a complete shared prefix once to the conversation budget.
+    // Keep the full allocation estimate for the physical RAM floor.
+    const bool local = !to_disk && !disk.enabled() && o.batch == 1 && session().document_checkpoints() &&
+                       !o.reproducible && !o.conversation_cache_prefault_mib && live_imgs.empty() && req_imgs.empty();
+    const bool shared = local && !session().reuses_restored_cells() && session().replaceable_segments(positions) > 0;
+    size_t unused = 0;
+    auto prefix = shared ? session().park_prefix(positions, kept, unused) : nullptr;
+    const bool ram_room = !to_disk && unused <= SIZE_MAX - estimate &&
+                          conversations->make_room({estimate + unused, prefix.get()}, held, warm_credit);
     release_park_heap();
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
     size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0
@@ -361,11 +369,6 @@ bool SessionRuntime::park_current(size_t held, int64_t kept) {
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    // Admit the whole image even when segments can be shared. Only a
-    // complete switch may hand the outgoing checkpoint chain to the cache.
-    const bool local = !to_disk && !disk.enabled() && o.batch == 1 && session().document_checkpoints() &&
-                       !o.reproducible && !o.conversation_cache_prefault_mib && live_imgs.empty() && req_imgs.empty();
-    const bool shared = local && !session().reuses_restored_cells() && session().replaceable_segments(positions) > 0;
     const bool give = local && can_handoff_checkpoints(checks, kept);
     const std::vector<ConvCheckpoint> none;
     if (!capture(image, live, live_imgs, give ? none : checks, cvec_cached, err, nullptr, true,

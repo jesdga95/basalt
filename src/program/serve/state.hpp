@@ -188,7 +188,7 @@ public:
     /// sheds parked conversations first, as capture_admit_shedding does, and refuses only if that frees too little.
     bool admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
                        bool shed = false);
-    virtual bool park_current(size_t held, int64_t kept) = 0;
+    virtual bool park_current(basalt::core::ConversationCharge held, int64_t kept) = 0;
     virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.

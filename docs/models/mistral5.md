@@ -66,10 +66,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   share one pass over the expert weights when their separate residual streams fit in memory. A short text
   read may keep a ready set of decode copies instead. Grouping a tail into a prompt pass can change
   [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
-- **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. An in-memory
-  conversation can share complete KV segments with its matching prefix. Before a write or unmap, the engine
-  preserves any bytes the parked conversation still needs. With enough cache slots and scratch space,
-  a staged read can save a midpoint for later edits. An early edit may require a full read.
+- **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. With enough
+  slots and scratch space, a staged read can save a midpoint in the last pass of a long document.
+  An early edit may require a full read.
+  A single text session can share immutable KV storage between branches in the RAM cache. After an edit,
+  only intact rows before the affected draft key can be reused. The cache counts the whole allocation
+  once and still checks available RAM for a full capture. Restores finish on the session stream before
+  the next write.
 - **Verification** can use 32 positions for a single text session at `--spec 4`. A long suffix match or a
   repeating record supplies up to 31 history proposals after the anchor. Repeated fields can also supply
   tokens when nearby records have the same structure. The neural draft limit stays at

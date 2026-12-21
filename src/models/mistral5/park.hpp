@@ -34,23 +34,41 @@ bool preserve(core::ConversationPrefix& p, size_t at, Read read) {
     return true;
 }
 
+inline size_t extent(const core::ConversationKv& k) {
+    return k.prefix_limit ? k.prefix_limit : k.prefix->storage.size();
+}
+
 inline bool usable(const core::ConversationKv& k, size_t bytes, size_t resident,
                    const std::weak_ptr<core::ConversationPrefix>& owner) {
     if (!k.prefix || !k.prefix->valid) return false;
-    const size_t n = k.prefix->storage.size(), same = k.prefix->shared;
-    return n && n % core::ConversationBuffer::segment_bytes == 0 && n < bytes &&
+    const size_t capacity = k.prefix->storage.size(), n = extent(k), same = k.prefix->shared;
+    // A short view must stop exactly between rows. No part of it is lent.
+    if (k.prefix_limit && (!k.prefix->host_copy || same || n >= capacity ||
+                           k.head_dim <= 0 || n % size_t(k.head_dim))) return false;
+    return n && capacity % core::ConversationBuffer::segment_bytes == 0 && capacity < bytes &&
            k.k.size() == bytes - n && same <= n && same <= resident &&
            (!same || owner.lock() == k.prefix);
 }
 
 // The caller has proved ownership and synchronized the writing stream.
 template<class Write>
-bool restore(const core::ConversationKv& k, Write write) {
-    const size_t start = k.prefix->shared, base = k.prefix->storage.size();
+bool restore(const core::ConversationKv& k, Write write, size_t unchanged = 0) {
+    const size_t start = std::max(k.prefix->shared, unchanged), base = extent(k);
+    if (start > base) return false;
     return k.prefix->storage.visit(start, base - start, write) &&
            k.k.visit(0, k.k.size(), [&](const uint8_t* p, size_t bytes, size_t at) {
                return write(p, bytes, base + at);
            });
+}
+
+// A pageable upload may return before its last bytes land. Drain the
+// session stream before releasing the image, even on a partial error.
+inline bool upload(const core::ConversationKv& k, uint8_t* cells, size_t bytes, cudaStream_t stream, size_t unchanged) {
+    const auto copy = [&](const uint8_t* p, size_t n, size_t at) {
+        return cudaMemcpyAsync(cells + at, p, n, cudaMemcpyHostToDevice, stream) == cudaSuccess;
+    };
+    const bool copied = k.prefix ? restore(k, copy, unchanged) : k.k.visit(0, bytes, copy);
+    return cudaStreamSynchronize(stream) == cudaSuccess && copied;
 }
 
 using Alloc = core::CheckpointBytes::allocator_type;

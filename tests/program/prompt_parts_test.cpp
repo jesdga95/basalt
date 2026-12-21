@@ -62,6 +62,14 @@ int run_prompt_parts_test() {
         check(interior_document_point(8191, 7168, 0, 6) < 0 && interior_document_point(49153, 48000, 0, 6) < 0 &&
               interior_document_point(8192, 5119, 0, 6) < 0 && interior_document_point(8192, 7168, 2, 6) < 0,
               "midpoint needs room before the late checkpoint and in the cache");
+        using basalt::program::serve::final_document_point;
+        check(final_document_point(32768, 66438, 65728, 1, 6) == 49152,
+              "align the midpoint after a separate document beginning");
+        check(final_document_point(32769, 66438, 65728, 1, 6) < 0 &&
+              final_document_point(32768, 66438, 49151, 1, 6) < 0 &&
+              final_document_point(32768, 66438, 65728, 2, 6) < 0 &&
+              final_document_point(32768, 66438, 65728, 0, 5) < 0,
+              "the last pass needs an aligned start, a full gap and spare cache slots");
         ids[4079] = 28;
         ids[500] = kTurn;
         check(find(4096) < 0, "keep multi-turn conversations out");

@@ -447,6 +447,12 @@ public:
                                      core::ConversationSegmentPool* pool, int64_t, bool) {
         return save_park_cells(kv, positions, pool);
     }
+    /// Keep a materialized RAM prefix alive from admission through a branch capture.
+    /// Charge any unused tail as well. It remains allocated with the owner.
+    virtual std::shared_ptr<core::ConversationPrefix> park_prefix(int64_t, int64_t, size_t& unused) const {
+        unused = 0;
+        return {};
+    }
     /// Already accounted full segments that can pass directly between
     /// two consecutive images, over and above the optional warm reserve.
     virtual size_t replaceable_segments(int64_t) const { return 0; }

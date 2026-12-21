@@ -430,8 +430,13 @@ Flow SessionRequest::read_to(int64_t to) {
                 prior = appended && end - at > 4096 ? append_fallback(at, prefix_at)
                                                     : near_document_point(small ? 1024 : at, prefix_at, kDeepDocumentLimit);
             }
-            const int64_t mid = !at && !separate && end == turn_at && near > prior && prior > 0
-                ? interior_document_point(end, prior, runtime_.checks.size(), runtime_.o.prompt_cache) : -1;
+            int64_t mid = -1;
+            if (near > prior && prior > at) {
+                if (!at && !separate && end == turn_at)
+                    mid = interior_document_point(end, prior, runtime_.checks.size(), runtime_.o.prompt_cache);
+                else if (final_part && (end == turn_at || (separate && end == document_at)))
+                    mid = final_document_point(at, end, prior, runtime_.checks.size(), runtime_.o.prompt_cache);
+            }
             basalt::core::RunningState interior;
             basalt::model::PrefillCheckpoint extra{prior, earlier}, close{near, nearby}, halfway{mid, interior};
             basalt::model::PrefillCheckpoint capture{last, prefix, prior > at ? &extra : nullptr,
