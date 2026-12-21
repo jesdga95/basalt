@@ -150,7 +150,7 @@ public:
         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
     }
     bool copy_drafts() const override { return true; }
-    std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }
