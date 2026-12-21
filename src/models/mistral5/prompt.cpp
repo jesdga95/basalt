@@ -151,7 +151,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, 
     uint64_t sum = 0;
     work_layout(w, g, rows, context, nullptr, &sum, joined);
     sum += mx::act_bytes(R, wide);
-    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
+    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 4 * (uint64_t) (g.n_expert + 1) * 4 + 2 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
@@ -175,7 +175,8 @@ cudaError_t PromptPath::alloc_all() {
     blk1_ = (int32_t*) a(8);
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
+    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4);
+    eb_.split_plan = (int32_t*) a(2 * (size_t) (g.n_expert + 1) * sizeof(int32_t));
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     xq_lat_ = a(mx::act_bytes(R, LT));
@@ -677,9 +678,8 @@ int PromptPath::stage_active(int l, int rows, cudaStream_t st) {
             prompt_cpu_omit(host_->selected, second);
         }
     }
-    // The per-pair expert IDs are dead after sorting. The two compact block tables
-    // stay there across the mixer. Only the scratch for hidden planes is shared.
-    require_stage(cudaMemcpyAsync(eb_.exp, ready, 2 * n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    // Keep both block tables across the mixer. Only the scratch for hidden planes is shared.
+    require_stage(cudaMemcpyAsync(eb_.split_plan, ready, 2 * n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
     require_stage(cudaEventRecord(staged_, st));
     // The prefix event must precede either product even in layer zero. A complete
     // prefix needs no second event behind a transfer to the other bank.
@@ -870,7 +870,7 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, int blocks, bool down_sectors) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
-    if (ids) bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, b.exp, st);
+    if (ids) bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
     if (blocks < 0) mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
     mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
     up.blobs = up_blobs;
@@ -930,9 +930,9 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     const int NE = g.n_expert;
     if (selective_rows_) {
         if (pending_ != -1) throw std::runtime_error("an expert group is still pending");
-        bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
+        bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
         const int ready = stage_active(l, rows, st);
-        run_group(l, rows, out, eb_.exp, ready, st);
+        run_group(l, rows, out, eb_.split_plan, ready, st);
         return;
     } else if (staging_) {
         require_stage(cudaStreamWaitEvent(st, copied_[l & 1], 0));
@@ -971,7 +971,7 @@ void PromptPath::finish_experts(int l, int rows, float* out, cudaStream_t st) {
         auto* restored = io_h_ + 3 * n;
         prompt_cpu_omit(host_->selected & ~host_->rejected, restored);
         late_blocks_ = restored[n - 1];
-        require_stage(cudaMemcpyAsync(eb_.exp + n, restored, n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        require_stage(cudaMemcpyAsync(eb_.split_plan + n, restored, n * sizeof(int32_t), cudaMemcpyHostToDevice, st));
         require_stage(cudaEventRecord(staged_, st));
     }
     if (collected) {
@@ -990,7 +990,7 @@ void PromptPath::finish_experts(int l, int rows, float* out, cudaStream_t st) {
         stage_selected(l + 1, nullptr);
     // The next bounds readback on st finishes all result transfers before reuse.
     require_stage(cudaStreamWaitEvent(st, copied_[l & 1], 0));
-    run_group(l, rows, out, eb_.exp + n, late_blocks_, st);
+    run_group(l, rows, out, eb_.split_plan + n, late_blocks_, st);
     require_stage(cudaEventRecord(done_[l & 1], st));
     pending_ = -1;
 }

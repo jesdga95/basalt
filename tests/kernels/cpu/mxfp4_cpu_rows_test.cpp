@@ -10,7 +10,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
-#include "../../../src/kernels/cpu/sectors/planes.hpp"
+#include "../../../src/kernels/cpu/sectors/landing.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -250,6 +250,52 @@ int check_extremes(Mode mode) {
     return bad;
 }
 
+// Complete two RAM layers in parallel. Stand in for the device with the same
+// reversible transform so both rollback paths can be checked without a GPU.
+int check_landing(const std::vector<uint8_t>& weights) {
+    using namespace cpu::sectors;
+    cpu::ExpertPool pool(2);
+    if (pool.active_workers() < 2) return 0;
+    struct alignas(64) Plane { uint8_t data[kPlane]; };
+    auto planes = std::make_unique<Plane[]>(3);
+    enum Case { Good, BadRam, BadDevice, Duplicate, Missing };
+    for (Case test : {Good, BadRam, BadDevice, Duplicate, Missing}) {
+        Landing landing(2);
+        for (int i = 0; i < 3; ++i) std::memcpy(planes[i].data, weights.data(), kPlane);
+        if (test == BadRam) planes[1].data[0] = 47;
+        if (test == BadDevice) planes[2].data[0] = 171;
+        landing.add(0, planes[0].data);
+        landing.add(1, planes[1].data);
+        landing.all.device.push_back(planes[2].data);
+        std::thread other([&] { landing.landed(pool, 1); });
+        landing.landed(pool, 2);   // draft
+        if (test != Missing) landing.landed(pool, 0);
+        if (test == Duplicate) landing.landed(pool, 0);
+        other.join();
+        int calls = 0;
+        const auto result = landing.finish(pool, [&](uint8_t* const* p, int n, bool undo, bool& valid) {
+            if (n != 1 || undo != (calls == 1)) return false;
+            ++calls;
+            if (undo) revert(*p);
+            else if constexpr (basalt::platform::kX86) valid = arrange(*p);
+            return true;
+        });
+        if (test == Duplicate || test == Missing) {
+            if (result != Landing::Result::Failed || calls != 0) return 1;
+            continue;
+        }
+        if (test == Good) {
+            if (result != Landing::Result::Packed || calls != 1) return 1;
+            for (int i = 0; i < 3; ++i) revert(planes[i].data);
+        } else if (result != Landing::Result::Canonical || calls != (test == BadRam ? 0 : 2)) return 1;
+        for (int i = 0; i < 3; ++i) {
+            const int first = test == BadRam && i == 1 ? 47 : test == BadDevice && i == 2 ? 171 : weights[0];
+            if (planes[i].data[0] != first || std::memcmp(planes[i].data + 1, weights.data() + 1, kPlane - 1)) return 1;
+        }
+    }
+    return 0;
+}
+
 int check_sectors() {
     if constexpr (basalt::platform::kX86) {
         if (!cpu::cpu_avx512_ok()) return 0;
@@ -260,6 +306,7 @@ int check_sectors() {
         std::vector<uint8_t> weights(kPlane);
         std::mt19937 rng(123);
         for (size_t i = 0; i < kPlane; ++i) weights[i] = i % 17 ? (uint8_t) rng() : (uint8_t) (118 + rng() % 8);
+        if (check_landing(weights)) return 1;
         std::memcpy(packed->data, weights.data(), kPlane);
         if (!arrange(packed->data)) return 1;
         std::vector<float> w(n), x(n), out(rows);

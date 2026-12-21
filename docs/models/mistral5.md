@@ -93,6 +93,9 @@ tier can give some experts a permanent home on the card.
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
+- **Startup** can prepare the resident MXFP4 layout one layer at a time while later weights load. This
+  requires one slot, MTP, an SM 120 device, compatible CPU workers and independent RAM and GPU homes.
+  The draft layer keeps its original layout. An unsupported exponent restores the original target layout.
 - **Decode** runs the resident experts on the card while the worker pool handles the remaining rows.
   With one slot, one GPU and automatic placement, spare VRAM can hold extra copies of draft experts and
   frequently missed routed experts. The main table changes only after the transfers complete. A prompt or
@@ -100,8 +103,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   A long prompt can reuse a finished staging bank to refill the drafter while the last layer runs.
   If the split buffers do not fit, the ordinary staging path stays available.
 - **Prompt staging** normally copies off-card experts two layers ahead. An eligible single text chunk can
-  reuse complete layers from decode and transfer only the missing experts it needs. With enough independent
-  transfers, a pool with AVX-512, VNNI and VBMI can compute small groups using the device's quantized inputs.
+  reuse complete layers from decode and transfer only the missing experts it needs. Eight warps group
+  routes by expert in stable pair order. Two small offset tables track ready and late experts without
+  storing another expert ID per pair. With enough independent transfers, a pool with AVX-512, VNNI and
+  VBMI can compute small groups using the device's quantized inputs.
   The host takes up to eight rows per active worker, capped at 128 rows per layer. Unsupported groups and
   interrupted batches run on the GPU. Peer devices and file spill retain the ordinary staging path.
   The engine can shrink the chunk size or fall back to decode windows when staging space runs out.
