@@ -5,6 +5,7 @@ import json
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 from serve.api import logprobs
 from serve.engine.mock import MockEngine
@@ -74,6 +75,40 @@ class Base(unittest.TestCase):
 
 class Replies(Base):
     MSG = [{"role": "user", "content": "weather in Paris and the time?"}]
+
+    @mock.patch("serve.service.KEEPALIVE_S", 0)
+    def test_buffered_calls_keep_both_streams_alive_without_revealing_the_call(self):
+        good = '[TOOL_CALLS]get_weather[ARGS]{"city":"Paris"}'
+        fn = TOOLS[0]["function"]
+        for path, tools in (("/v1/chat/completions", TOOLS),
+                            ("/v1/messages", [{"name": fn["name"], "input_schema": fn["parameters"]}])):
+            for case, script, cap in (("valid", good, 200), ("malformed", good[:-2], 200), ("capped", good, 22)):
+                with self.subTest(path=path, case=case):
+                    self.serve(script)
+                    run = self.engine.generate
+                    self.engine.generate = lambda *a, **k: (t if t is None else logprobs.token(t, (t, -0.5, []))
+                                                            for t in run(*a, **k))
+                    body = {"messages": self.MSG, "tools": tools, "max_tokens": cap, "stream": True, "logprobs": True}
+                    raw = self.post(body, stream=True, path=path)
+                    events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+                    if path == "/v1/messages":
+                        self.assertIn('event: ping\ndata: {"type": "ping"}', raw)
+                        beats = [i for i, e in enumerate(events) if e == {"type": "ping"}]
+                        calls = [i for i, e in enumerate(events) if e.get("content_block", {}).get("type") == "tool_use"]
+                        if case != "valid":
+                            self.assertNotIn("input_json_delta", raw)
+                    else:
+                        choices = [e["choices"][0] for e in events]
+                        beats = [i for i, c in enumerate(choices) if c["delta"] == {} and c["finish_reason"] is None]
+                        calls = [i for i, c in enumerate(choices) if c["delta"].get("tool_calls")]
+                    self.assertTrue(beats)
+                    self.assertEqual(bool(calls), case == "valid")
+                    if calls:
+                        self.assertLess(beats[0], calls[0])
+                    for i in beats:
+                        self.assertNotIn("logprobs", json.dumps(events[i]))
+                        self.assertNotIn("get_weather", json.dumps(events[i]))
+                        self.assertNotIn("Paris", json.dumps(events[i]))
 
     def test_malformed_arguments_are_only_text_even_in_a_stream(self):
         # Reject non-finite numbers even inside arrays or shadowed by a duplicate key.
