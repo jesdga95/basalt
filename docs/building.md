@@ -83,11 +83,13 @@ The generator is fixed when a build folder is first configured: to change it, co
 
 ## Optional host optimizations
 
-These three settings default to `OFF` and work independently on Linux with GCC for C, C++ and the nvcc host passes.
+These three settings are disabled by default and work independently on Linux with GCC for C, C++ and the nvcc host passes.
 Use a separate worktree for each build that needs its own `bin/`. Replace `PACK` with the model file.
 
-- `-DBASALT_ZNVER5=ON` adds `-mtune=znver5` to host compilation on x86-64. CMake checks compiler support. This
-  changes instruction scheduling while preserving the baseline ISA, per-file vector flags and runtime CPU checks.
+- `-DBASALT_HOST_TUNE=<cpu>` passes `-mtune=<cpu>` to C, C++ and the nvcc host compiler. For example, use
+  `-DBASALT_HOST_TUNE=znver5` or `-DBASALT_HOST_TUNE=skylake`. CMake checks that all three accept the target.
+  Tuning preserves the baseline ISA, per-file vector flags and runtime CPU checks. To restore the compiler default,
+  reconfigure with `-DBASALT_HOST_TUNE=`.
 - `-DBASALT_PGO=GENERATE` instruments C and C++ with thread-safe counters. Train on representative requests and
   reconfigure the same build folder with `-DBASALT_PGO=USE` to read its `pgo/` profiles. Keep the source, compiler,
   paths and other options fixed between stages. Use a fresh build folder when any of them change.
@@ -112,7 +114,7 @@ cmake --build build-bolt --target bolt-optimize
 bin/basalt-bench --engine bin/basalt-bolt --model PACK -t conv,struct,prose
 ```
 
-To combine all three, add `-DBASALT_ZNVER5=ON -DBASALT_BOLT=ON` to the first PGO configure. After the `USE` build,
+To combine all three, add `-DBASALT_HOST_TUNE=znver5 -DBASALT_BOLT=ON` to the first PGO configure. After the `USE` build,
 run the BOLT steps starting with the `bolt-instrument` build, replacing `build-bolt` with `build-pgo`.
 
 ## Building only some models
