@@ -235,6 +235,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | entry or engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
 | `checkpoint-pool-mib` | entry or engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
+| `checkpoint-pool-grow` | entry or engine | switch | off | Start the checkpoint pool with a small seed and grow it in steps up to `checkpoint-pool-mib` as checkpoints accumulate, honoring `ram-reserve-mib`. Spare unsplit blocks are released again when host RAM drops below the reserve. |
 | `prompt-cache-every` | entry or engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
 | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |

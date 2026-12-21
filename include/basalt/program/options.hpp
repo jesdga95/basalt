@@ -180,6 +180,7 @@ struct CommonOptions {
     /// --serve: the page-locked RAM, in MiB, the checkpoints of every chain share (the solo session's and every batch
     /// slot's).  Held from the start; when the chains hold more than it fits, the least recently used checkpoint leaves.
     int64_t checkpoint_pool_mib = model::flag_default::checkpoint_pool_mib;
+    bool checkpoint_pool_grow = false;
     int64_t conversation_cache_prefault_mib = model::flag_default::conversation_cache_prefault_mib;   // diagnostic bounded background park allocation
     int64_t conversation_cache_mib = model::flag_default::conversation_cache_mib;   // opt-in host RAM for independent conversations
     int conversation_cache_slots = model::flag_default::conversation_cache_slots;

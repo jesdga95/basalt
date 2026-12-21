@@ -483,6 +483,7 @@ bool Runtime::capture_check(basalt::model::ModelSession& s, int64_t to, ConvChec
         state_refused = true;
         return false;
     }
+    grow_check_pool(rs.bytes());
     c.state_a.resize(rs.bytes());
     std::memcpy(c.state_a.data(), rs.head.data(), rs.head.size());
     // each card's part on its own device
@@ -602,8 +603,101 @@ uint64_t state_bytes(const ConvCheckpoint& c) {
 }
 }  // namespace
 
+void Runtime::grow_check_pool(uint64_t need_bytes) {
+    if (!o.checkpoint_pool_grow || check_bytes == 0 || check_pool_reserved >= check_pool || need_bytes == 0) return;
+    uint64_t held_bytes = 0;
+    for (const ConvCheckpoint& k : checks) held_bytes += state_bytes(k);
+    if (solo_out != nullptr)
+        for (const ConvCheckpoint& k : solo_out->checks) held_bytes += state_bytes(k);
+    for (const BSlot& s : bs)
+        for (const ConvCheckpoint& k : s.checks) held_bytes += state_bytes(k);
+
+    if (held_bytes + need_bytes <= (uint64_t) check_pool_reserved * check_bytes) return;
+
+    const size_t need_blocks = (size_t) ((held_bytes + need_bytes + check_bytes - 1) / check_bytes);
+    bool known = false;
+    const uint64_t reserve_ram = basalt::platform::ram_reserve();
+    basalt::platform::HostMemory hm;
+    const bool have_hm = basalt::platform::host_available_memory(hm);
+    const uint64_t budget = have_hm ? basalt::platform::ram_usable(hm, reserve_ram, true)
+                                    : basalt::platform::ram_budget(&known, true);
+    if (have_hm) known = true;
+    const uint64_t eff_reserve = have_hm ? basalt::platform::effective_ram_reserve(hm, reserve_ram, true) : reserve_ram;
+    const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
+    size_t fit = check_pool - check_pool_reserved;
+    if (known) {
+        const uint64_t allowed = budget > headroom ? budget - headroom : 0;
+        fit = (size_t) (allowed / check_bytes);
+        if (fit == 0) {
+            static uint64_t last_warn_clock = 0;
+            if (check_clock >= last_warn_clock + 32 || last_warn_clock == 0) {
+                last_warn_clock = check_clock;
+                basalt::log::warn("basalt serve",
+                                  "checkpoint pool capped at %zu/%zu checkpoints (%.0f MiB): RAM reserve %.1f GiB reached (usable %.1f GiB)",
+                                  check_pool_reserved, check_pool,
+                                  (double) ((uint64_t) (check_pool_reserved + 1) * check_bytes) / 1048576.0,
+                                  (double) eff_reserve / (1024.0 * 1024.0 * 1024.0),
+                                  (double) budget / (1024.0 * 1024.0 * 1024.0));
+            }
+            return;
+        }
+    }
+
+    const size_t add = basalt::program::conv_cache::pool_grow_add(check_pool_reserved, check_pool, need_blocks, fit);
+    if (add == 0) return;
+    const size_t locked_before = basalt::core::CheckpointBytes::allocator_type::locked_bytes();
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!basalt::core::CheckpointBytes::allocator_type::reserve((size_t) check_bytes, add, &basalt::core::kCheckpointPin)) {
+        basalt::log::warn("basalt serve",
+                          "checkpoint pool growth refused at %zu/%zu checkpoints (out of host memory)",
+                          check_pool_reserved, check_pool);
+        return;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const size_t locked_added = basalt::core::CheckpointBytes::allocator_type::locked_bytes() - locked_before;
+    const uint64_t added_bytes = (uint64_t) add * check_bytes;
+    const size_t before = check_pool_reserved;
+    check_pool_reserved += add;
+    if (locked_added < added_bytes) {
+        basalt::log::warn("basalt serve",
+                          "checkpoint pool growth: %.0f of %.0f MiB page-locked (remainder pageable; pin refused)",
+                          (double) locked_added / 1048576.0, (double) added_bytes / 1048576.0);
+    }
+    basalt::log::info("basalt serve",
+                      "checkpoint pool grew: %zu -> %zu/%zu checkpoints (%.0f/%.0f MiB reserved, %.1f ms, usable %.1f GiB, reserve %.1f GiB)",
+                      before, check_pool_reserved, check_pool,
+                      (double) ((uint64_t) (check_pool_reserved + 1) * check_bytes) / 1048576.0,
+                      (double) ((uint64_t) (check_pool + 1) * check_bytes) / 1048576.0,
+                      ms,
+                      known ? (double) budget / (1024.0 * 1024.0 * 1024.0) : -1.0,
+                      (double) eff_reserve / (1024.0 * 1024.0 * 1024.0));
+}
+
 void Runtime::trim_check_pool() {
     if (checks_read) return;
+    const size_t eff_pool = check_pool_reserved > 0 ? std::min(check_pool, check_pool_reserved) : check_pool;
+    size_t target_pool = eff_pool;
+    bool pressure_shrink = false;
+    if (o.checkpoint_pool_grow && check_bytes > 0) {
+        const size_t floor_blocks = basalt::program::conv_cache::pool_initial(check_pool, true);
+        if (check_pool_reserved > floor_blocks) {
+            bool known = false;
+            const uint64_t reserve_ram = basalt::platform::ram_reserve();
+            basalt::platform::HostMemory hm;
+            const bool have_hm = basalt::platform::host_available_memory(hm);
+            const uint64_t budget = have_hm ? basalt::platform::ram_usable(hm, reserve_ram, true)
+                                            : basalt::platform::ram_budget(&known, true);
+            if (have_hm) known = true;
+            const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
+            if (known && budget < headroom) {
+                const uint64_t short_bytes = headroom - budget;
+                const size_t drop_blocks = (size_t) ((short_bytes + check_bytes - 1) / check_bytes);
+                target_pool = check_pool_reserved > drop_blocks ? std::max(floor_blocks, check_pool_reserved - drop_blocks)
+                                                                : floor_blocks;
+                pressure_shrink = target_pool < check_pool_reserved;
+            }
+        }
+    }
     for (;;) {   // the pool every chain shares: the solo session's, the one a request in another slot set aside, every slot's
         std::vector<std::vector<ConvCheckpoint>*> chains{&checks};
         if (solo_out != nullptr) chains.push_back(&solo_out->checks);
@@ -619,7 +713,7 @@ void Runtime::trim_check_pool() {
             held += chains[i]->size();
         }
         const size_t most = basalt::program::conv_cache::pool_most(o.prompt_cache, o.batch);
-        if (held <= most && (check_bytes == 0 || held_bytes <= check_pool * check_bytes)) return;
+        if (held <= most && (check_bytes == 0 || held_bytes <= (uint64_t) target_pool * check_bytes)) break;
         const auto [chain, at] = basalt::program::conv_cache::pool_victim(stamps);
         std::vector<ConvCheckpoint>& ch = *chains[chain];
         if (ckd_inflight(ch[at].state_a.data())) {
@@ -627,6 +721,17 @@ void Runtime::trim_check_pool() {
             continue;
         }
         ch.erase(ch.begin() + (std::ptrdiff_t) at);
+    }
+    if (pressure_shrink) {
+        const size_t freed = basalt::core::CheckpointBytes::allocator_type::release_reserved_spare((size_t) check_bytes, target_pool + 1);
+        if (freed > 0) {
+            const size_t before = check_pool_reserved;
+            check_pool_reserved = check_pool_reserved > freed ? check_pool_reserved - freed : 0;
+            basalt::log::info("basalt serve",
+                              "checkpoint pool shrank under RAM pressure: %zu -> %zu/%zu checkpoints (%.0f MiB reserved)",
+                              before, check_pool_reserved, check_pool,
+                              (double) ((uint64_t) (check_pool_reserved + 1) * check_bytes) / 1048576.0);
+        }
     }
 }
 

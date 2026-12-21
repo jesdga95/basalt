@@ -15,6 +15,7 @@
 //   5. the policy is pure: the same stamps, the same victim;
 //   6. a pool shared by every chain: sized by its bytes, never past what the chains can hold, and its victim the least
 //      recently used checkpoint across the chains, a chain's root only when nothing else is left.
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/program/conv_cache.hpp"
 
 #include <cstdint>
@@ -23,6 +24,8 @@
 
 using basalt::program::conv_cache::eviction_victim;
 using basalt::program::conv_cache::pool_checkpoints;
+using basalt::program::conv_cache::pool_grow_add;
+using basalt::program::conv_cache::pool_initial;
 using basalt::program::conv_cache::pool_most;
 using basalt::program::conv_cache::pool_victim;
 
@@ -88,6 +91,31 @@ int run_conv_cache_test() {
         check(r.first == 2 && r.second == 0, "only roots left: the least recently used root");
         const auto e = pool_victim({{}, {}});
         check(e.first == 2, "every chain empty: none");
+    }
+    {
+        check(pool_initial(256, false) == 256, "fixed pool reserves full limit up front");
+        check(pool_initial(256, true) == 4, "growing pool starts with the small seed");
+        check(pool_initial(2, true) == 2, "growing pool never exceeds max_pool");
+        check(pool_grow_add(4, 256, 4, 100) == 0, "no growth when reserved already covers need");
+        check(pool_grow_add(4, 256, 5, 100) == 4, "growth allocates in a four-block step");
+        check(pool_grow_add(4, 6, 6, 100) == 2, "growth clamps to max_pool");
+        check(pool_grow_add(4, 256, 12, 3) == 3, "growth clamps to RAM-allowed fit");
+        check(pool_grow_add(4, 256, 12, 0) == 0, "growth stops when RAM fit is zero");
+    }
+    {
+        using Alloc = basalt::core::CheckpointBytes::allocator_type;
+        constexpr size_t kBlock = 2ull << 20;
+        const size_t base = Alloc::reserved_bytes();
+        check(Alloc::reserve(kBlock, 6), "reserve six unpinned blocks for shrink test");
+        check(Alloc::reserved_bytes() == base + 6 * kBlock, "reserved_bytes counts all six blocks");
+        basalt::core::CheckpointBytes held(kBlock);
+        const size_t freed = Alloc::release_reserved_spare(kBlock, 2);
+        check(freed == 4, "release_reserved_spare frees only unsplit free blocks down to keep_count");
+        check(Alloc::reserved_bytes() == base + 2 * kBlock, "reserved_bytes matches remaining two blocks");
+        held.clear();
+        held.shrink_to_fit();
+        check(Alloc::release_reserved_spare(kBlock, 0) == 2, "release_reserved_spare frees remaining blocks once released");
+        check(Alloc::reserved_bytes() == base, "reserved_bytes returns to baseline after cleanup");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

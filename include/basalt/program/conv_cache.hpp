@@ -72,6 +72,21 @@ inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, i
     return fit < 2 ? 0 : (size_t) std::min(fit - 1, most);
 }
 
+constexpr size_t kPoolInitialBlocks = 4;
+constexpr size_t kPoolGrowStep = 4;
+
+/// Blocks reserved up front for a pool capped at `max_pool`. When `grow` is set, start with a small seed.
+inline size_t pool_initial(size_t max_pool, bool grow) {
+    return grow ? std::min(max_pool, kPoolInitialBlocks) : max_pool;
+}
+
+/// Blocks to add so a growing pool covers `need_blocks` without passing `max_pool` or the RAM-allowed `fit_blocks`.
+inline size_t pool_grow_add(size_t reserved, size_t max_pool, size_t need_blocks, size_t fit_blocks) {
+    if (reserved >= max_pool || need_blocks <= reserved || fit_blocks == 0) return 0;
+    const size_t want = std::max(kPoolGrowStep, need_blocks - reserved);
+    return std::min({want, max_pool - reserved, fit_blocks});
+}
+
 /// The checkpoint to drop once the chains hold more than the pool: `chains[c]` are chain c's stamps, its root first.
 /// The least recently used one that is no chain's root; a root (a head other chats share) only when nothing else is
 /// left.  {chains.size(), 0} when every chain is empty.

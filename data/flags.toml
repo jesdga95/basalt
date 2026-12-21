@@ -169,6 +169,9 @@ prompt-cache.doc = {type = "integer", default = "6", text = "Conversation checkp
 checkpoint-pool-mib.flag = {value = "N", type = "count", limit = "mib", default = 4096}
 checkpoint-pool-mib.help = "--serve: page-locked RAM every slot's checkpoints share, held from the start\n(default {default}); past it the least recently used checkpoint leaves"
 checkpoint-pool-mib.doc = {type = "MiB", default = "4096", text = "Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool."}
+checkpoint-pool-grow.flag = {}
+checkpoint-pool-grow.help = "--serve (opt-in): start the checkpoint pool small and grow it on demand\nup to --checkpoint-pool-mib while keeping --ram-reserve-mib free"
+checkpoint-pool-grow.doc = {type = "switch", default = "off", text = "Start the checkpoint pool with a small seed and grow it in steps up to `checkpoint-pool-mib` as checkpoints accumulate, honoring `ram-reserve-mib`. Spare unsplit blocks are released again when host RAM drops below the reserve."}
 conversation-cache-mib.flag = {value = "N", type = "count", limit = "mib", default = 0, label = "ram-cache"}
 conversation-cache-mib.help = "--serve: RAM budget for parked conversations, held page-locked\nwhile they stay parked (default {default} = off)"
 conversation-cache-mib.doc = {type = "MiB", default = "0 (off)", text = "RAM budget for parked conversations, including the idle slots' own, held page-locked while they stay parked."}

@@ -83,6 +83,8 @@
 "                       of RAM each; 0 = read every prompt from the start)\n"
 "  --checkpoint-pool-mib N  --serve: page-locked RAM every slot's checkpoints share, held from the start\n"
 "                       (default 4096); past it the least recently used checkpoint leaves\n"
+"  --checkpoint-pool-grow  --serve (opt-in): start the checkpoint pool small and grow it on demand\n"
+"                       up to --checkpoint-pool-mib while keeping --ram-reserve-mib free\n"
 "  --conversation-cache-mib N  --serve: RAM budget for parked conversations, held page-locked\n"
 "                       while they stay parked (default 0 = off)\n"
 "  --conversation-cache-prefault-mib N  --serve: background RAM buffer budget for parking (default 0)\n"

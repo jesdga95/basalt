@@ -195,6 +195,37 @@ struct PooledAlloc {
         }
         return n;
     }
+    /// Frees whole, unsplit free reserved blocks of `bytes` down to `keep_count` total reserved blocks of that size.
+    /// Returns the number of blocks freed.
+    static size_t release_reserved_spare(size_t bytes, size_t keep_count) {
+        if (bytes < kMinBytes) return 0;
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        size_t total = 0;
+        for (const auto& r : p.reserved)
+            if (r.second == bytes) ++total;
+        size_t freed = 0;
+        while (total > keep_count) {
+            size_t found = p.blocks.size();
+            for (size_t i = p.blocks.size(); i-- > 0;) {
+                const Block& b = p.blocks[i];
+                if (b.bytes != bytes) continue;
+                auto rit = p.reserved.find(b.ptr);
+                if (rit != p.reserved.end() && rit->second == bytes) {
+                    found = i;
+                    break;
+                }
+            }
+            if (found == p.blocks.size()) break;
+            void* ptr = p.blocks[found].ptr;
+            p.blocks.erase(p.blocks.begin() + (std::ptrdiff_t) found);
+            p.reserved.erase(ptr);
+            drop(p, ptr);
+            --total;
+            ++freed;
+        }
+        return freed;
+    }
     /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
     static size_t reserved_bytes() {
         Pool& p = pool();
