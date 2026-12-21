@@ -93,7 +93,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
   When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
   the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and
-  elastic KV growth leaves that room free above `--vram-reserve-mib`, less what an open prompt's buffers already hold;
+  elastic KV growth tries to leave that room free above `--vram-reserve-mib` (less what an open prompt's buffers already
+  hold), shrinking cached copies first, and uses that room down to `--vram-reserve-mib` rather than refusing a
+  conversation when no borrowable copies remain;
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
