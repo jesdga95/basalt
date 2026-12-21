@@ -561,31 +561,44 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             const float sc = a.scale[mat] ? *a.scale[mat] : 1.0f;
             float* y = a.y[mat];
             const int64_t ld = a.ld_y[mat];
+            // Choose the output operation once for a tensor-copy tile. The cooperative kernels use fewer
+            // registers in wide windows when the operation stays in the loop.
+            auto write = [&](int epi) {
 #pragma unroll
-            for (int mt = 0; mt < MW; ++mt)
+                for (int mt = 0; mt < MW; ++mt)
 #pragma unroll
-                for (int t = 0; t < NT; ++t)
+                    for (int t = 0; t < NT; ++t)
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
-                        const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                        const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
-                        if (col >= T || (!TM && r >= rows)) continue;
-                        const float v = acc[mt][t][j] * sc;
-                        const int64_t cg = c0 + col;
-                        if (a.epi == (int) Epilogue::AddBf16) {
-                            uint16_t* d16 = a.y16[mat] + cg * ld + r;
-                            // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
-                            *d16 = __bfloat16_as_ushort(__float2bfloat16_rn(
-                                __fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(acc[mt][t][j], sc))));
-                            continue;
+                        for (int j = 0; j < 4; ++j) {
+                            const int col = ct0 + t * 8 + 2 * c + (j & 1);
+                            const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
+                            if (col >= T || (!TM && r >= rows)) continue;
+                            const float v = acc[mt][t][j] * sc;
+                            const int64_t cg = c0 + col;
+                            if (epi == (int) Epilogue::AddBf16) {
+                                uint16_t* d16 = a.y16[mat] + cg * ld + r;
+                                // the product rounded as Store leaves it (no fma into the add), then one add, one rounding
+                                *d16 = __bfloat16_as_ushort(__float2bfloat16_rn(
+                                    __fadd_rn(__bfloat162float(__ushort_as_bfloat16(*d16)), __fmul_rn(acc[mt][t][j], sc))));
+                                continue;
+                            }
+                            float* dst = y + cg * ld + r;
+                            // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
+                            // adds; wider tiles fuse the two (a row's bits differ between the widths)
+                            if (epi == (int) Epilogue::Add)
+                                *dst = NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[mt][t][j], sc)) : __fmaf_rn(acc[mt][t][j], sc, *dst);
+                            else *dst = v;
                         }
-                        float* dst = y + cg * ld + r;
-                        // Add, pinned as the compiler contracted it: one tile of columns rounds the product, then
-                        // adds; wider tiles fuse the two (a row's bits differ between the widths)
-                        if (a.epi == (int) Epilogue::Add)
-                            *dst = NT == 1 ? __fadd_rn(*dst, __fmul_rn(acc[mt][t][j], sc)) : __fmaf_rn(acc[mt][t][j], sc, *dst);
-                        else *dst = v;
-                    }
+            };
+            if constexpr (!TM) {
+                write(a.epi);
+            } else if (a.epi == (int) Epilogue::AddBf16) {
+                write((int) Epilogue::AddBf16);
+            } else if (a.epi == (int) Epilogue::Add) {
+                write((int) Epilogue::Add);
+            } else {
+                write((int) Epilogue::Store);
+            }
         }
     }
     cp_wait<0>();
