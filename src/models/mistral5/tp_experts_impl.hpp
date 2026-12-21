@@ -498,12 +498,18 @@ struct TpExpertStore::Impl {
         const uint64_t need[2] = {cfg.need_r0, cfg.need_r1};
         int64_t avail[2];
         for (int r = 0; r < 2; ++r) avail[r] = fr[r] > need[r] + side ? (int64_t) ((fr[r] - need[r] - side) / cfg.slot_bytes) : 0;
-        const int fixed = cfg.diag_tier_vram >= 0 ? cfg.diag_tier_vram : (cfg.expert_cache > 0 ? cfg.expert_cache : -1);
-        TpSlotSplit sp = tp_split_slots(avail, NM, NE, cfg.top_k, mtp, fixed, cfg.layer_weights);
-        for (int r = 0; r < 2; ++r)
-            if (sp.short_of[r] >= 0)
-                basalt::log::warn("basalt mistral5", "gpu-mode tensor experts: GPU %d holds %lld of the %lld asked a layer",
-                                  dev[r], (long long) sp.short_of[r], (long long) (r == 0 ? (fixed + 1) / 2 : fixed / 2));
+        const int fixed = cfg.diag_tier_vram;
+        TpSlotSplit sp;
+        if (cfg.expert_cache > 0) {
+            if (!tp_exact_slots(sp, avail, NM, NE, mtp, cfg.expert_cache, fixed, fr[0] + fr[1], cfg.vram_reserve_mib, err))
+                return false;
+        } else {
+            sp = tp_split_slots(avail, NM, NE, cfg.top_k, mtp, fixed, cfg.layer_weights);
+            for (int r = 0; r < 2; ++r)
+                if (sp.short_of[r] >= 0)
+                    basalt::log::warn("basalt mistral5", "gpu-mode tensor experts: GPU %d holds %lld of the %lld asked a layer",
+                                      dev[r], (long long) sp.short_of[r], (long long) (r == 0 ? (fixed + 1) / 2 : fixed / 2));
+        }
         const int64_t* mtp_n = sp.mtp_n;
         std::vector<int64_t>* counts = sp.counts;
         const int64_t nm = std::max(NM, 1);

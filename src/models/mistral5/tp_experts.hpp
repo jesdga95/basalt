@@ -7,6 +7,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/tp_limits.hpp"
 
 #include <cuda_runtime.h>
 
@@ -64,6 +65,8 @@ public:
         bool pool_affinity_given = false;
         int vram_reserve_mib = 512;
         int expert_cache = 0;
+        uint64_t resident_budget = 0;
+        uint64_t host_staging = 0;
         int diag_tier_vram = -1;
         bool diag_tier_frozen = false;
         uint64_t need_r0 = 0;    ///< non-expert fixed bytes needed on dev0 beside weights
@@ -164,14 +167,7 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-/// The cache slots a card holds: `counts[r][l]` of main layer l on card r and `mtp_n[r]` of the drafter's layer, from
-/// each card's room in slots (`avail`). The split TpExpertStore makes at the start, shared with the dry run.
-struct TpSlotSplit {
-    std::vector<int64_t> counts[2];
-    int64_t mtp_n[2] = {0, 0};
-    int64_t short_of[2] = {-1, -1};   ///< a fixed count a layer card r could not hold: what it holds instead, else -1
-};
-/// `fixed` >= 0: that many slots a layer split between the cards (--expert-cache, --diag-tier-vram); `weights` (one per
+/// `fixed` >= 0: that many slots a layer split between the cards (--diag-tier-vram); `weights` (one per
 /// main layer, or empty) spread each card's room across the layers.
 TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp, int fixed,
                            const std::vector<float>& weights);

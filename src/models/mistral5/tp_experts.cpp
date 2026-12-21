@@ -1,6 +1,8 @@
 // src/models/mistral5/tp_experts.cpp - Dual-GPU TP=2 routed-expert store public lifecycle & tier methods.
 #include "models/mistral5/tp_experts_impl.hpp"
 
+#include "basalt/core/ram_load.hpp"
+#include "basalt/platform/memory.hpp"
 #include <iterator>
 
 namespace basalt::models::mistral5 {
@@ -92,6 +94,8 @@ bool TpExpertStore::open(const Config& cfg, TpWorker& worker, core::LoadPlan& re
     p.pool = std::make_unique<cpu::ExpertPool>(cpu::start_pool_workers(cfg.pool_workers, cfg.pool_affinity_given, aff), aff);
     // the RAM tier: every expert of every layer, one span a layer, read in the start's one pass
     for (int l = 0; l < p.NL; ++l) p.ram_total += core::ram_padded(p.blob_bytes(l) * (uint64_t) p.NE);
+    if (!tp_ram_fits(p.ram_total, cfg.resident_budget, platform::pinnable_memory(), cfg.host_staging,
+                     platform::ram_reserve(), err)) return false;
     const bool huge = !core::pin_reaches_cma(p.ram_total);
     p.ram.resize((size_t) p.NL);
     const int file = reads.file_fd(cfg.fd);

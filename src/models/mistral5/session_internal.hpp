@@ -138,6 +138,7 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kMinChunk = 512;
     static constexpr int kMaxPass = 64;
+    static uint64_t host_bytes(int rows) { return (uint64_t) (2 * kMaxChunk + kMaxPass * 2 * rows) * 4; }
 
     explicit TpPromptPath(Mistral5Model& m);
     ~TpPromptPath();

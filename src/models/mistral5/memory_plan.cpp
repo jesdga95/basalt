@@ -115,10 +115,11 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.kv = ask.kv;
     p.context = want;
     p.longest = g.context_length;
-    // the store holds every layer of the pack, the drafter's included, in RAM and on the cards
-    const int layers = (int) pk.experts.size();
+    auto experts = pk.experts;
+    if (!mtp) experts.resize((size_t) g.n_moe);
+    const int layers = (int) experts.size();
     p.experts_total = (int64_t) layers * g.n_expert;
-    for (const ExpertLayer& e : pk.experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
+    for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
     p.host.available = ask.host_available;
     if (req.sessions > 1) {
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
@@ -208,7 +209,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
 
     // the expert store (TpExpertStore::open): every expert in RAM, each card's slots in what its sums leave
     uint64_t ram_total = 0, slot = 0;
-    for (const ExpertLayer& e : pk.experts) {
+    for (const ExpertLayer& e : experts) {
         ram_total += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
@@ -247,12 +248,26 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         avail_full[r] = at_open > need_full + side && slot ? (int64_t) ((at_open - need_full - side) / slot) : 0;
         p.cards.push_back(c);
     }
-    const int fixed = req.diag_tier_vram >= 0 ? req.diag_tier_vram : (req.expert_cache > 0 ? req.expert_cache : -1);
+    if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
+    p.host.pinned += TpPromptPath::host_bytes(vr);
+    platform::HostMemory hm;
+    const uint64_t pin = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
     const bool store_mtp = layers == g.n_moe + 1;
-    const TpSlotSplit sp = p.why.empty() ? tp_split_slots(avail, g.n_moe, g.n_expert, g.n_used, store_mtp, fixed, tp_layer_slot_weights(layers))
-                                         : TpSlotSplit{};
-    const TpSlotSplit sp_full = p.why.empty() ? tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, fixed, tp_layer_slot_weights(layers))
-                                              : TpSlotSplit{};
+    TpSlotSplit sp, sp_full;
+    std::string reason;
+    if (p.why.empty() && !tp_ram_fits(ram_total, req.resident_budget, pin, p.host.pinned, platform::ram_reserve(), reason))
+        p.why = "mistral5: " + reason;
+    if (p.why.empty() && req.expert_cache > 0) {
+        const uint64_t free = p.cards[0].free + p.cards[1].free;
+        if (!tp_exact_slots(sp, avail, g.n_moe, g.n_expert, store_mtp, req.expert_cache, req.diag_tier_vram,
+                            free, reserve.mib, reason))
+            p.why = "mistral5: " + reason;
+        sp_full = sp;   // an explicit count never borrows the KV tail
+    } else if (p.why.empty()) {
+        const auto w = tp_layer_slot_weights(layers);
+        sp = tp_split_slots(avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+        sp_full = tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+    }
     int64_t held = 0;
     for (int r = 0; r < 2 && p.why.empty(); ++r) {
         model::CardMemory& c = p.cards[(size_t) r];
@@ -265,9 +280,6 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     }
     p.host.experts = std::max<int64_t>(0, p.experts_total - held);
     p.host.expert_bytes = ram_total;
-    // the token embedding in mapped host memory, read by both cards; the prompt path's pinned staging
-    if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
-    p.host.pinned += (uint64_t) (2 * TpPromptPath::kMaxChunk + TpPromptPath::kMaxPass * 2 * vr) * 4;
 }
 
 }  // namespace
