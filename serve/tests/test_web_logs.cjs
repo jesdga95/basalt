@@ -155,6 +155,19 @@ assert.equal(restrictedCtx.restrictedTab, "logs");
     vm.runInContext(`BTViews.console.start(); BTViews.console.state(${JSON.stringify(snapshot)});`, pageCtx);
     const pane = { req: "#p-req", stats: "#p-stats", slots: "#p-slots", hw: "#p-hw" }[tabName];
     if (pane) assert.ok(getEl(pane).innerHTML.length > 100, `${tabName}: the pane was not drawn`);
+    if (tabName === "slots") {
+      // The same offloaded share on two cards, first as peers and then as independent replicas.
+      const moe = { ...snapshot, engine: { expert_slots: 8, expert_total: 16 }, hardware: { gpus: [{ index: 0 }, { index: 1 }] },
+        requests: [{ ...req, hit_rate: .9, pcie_share: .019 }],
+        slots: [{ ...slot(0, true), hit: { vram: .883, peer: .019, cpu: .098 } }, slot(1, false)] };
+      pageCtx.BTViews.console.state(moe);
+      assert.match(getEl("#exp-leg").innerHTML, /Peer card <b>1\.9%/);
+      assert.match(getEl(pane).innerHTML, /Peer card<\/dt><dd>1\.9%/);
+      pageCtx.BTViews.console.state({ ...moe, replicas: [{ gpu: 0 }, { gpu: 1 }] });
+      assert.match(getEl("#exp-leg").innerHTML, /Over PCIe <b>1\.9%/);
+      assert.doesNotMatch(getEl(pane).innerHTML, /Peer card/);
+      assert.match(getEl(pane).innerHTML, /PCIe<\/dt><dd>1\.9%/);
+    }
   }
 }
 
