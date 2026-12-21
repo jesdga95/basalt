@@ -830,7 +830,12 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
         up.tail_idx = 0;   // the up (gateless) rows: tail[0], both halves
         up.tail_off = L.bytes - 16;
         if (fp4_mode) {
-            const float g_h = g.clamp > 0.0f ? (g.clamp * g.clamp) / (6.0f * 448.0f) : 1.0f;
+            const float g_h = native_fp4_plane_scale(g.clamp);
+            if (!(g_h > 0.0f)) {
+                basalt::log::error("basalt mistral5", "prompt path: native FP4 requires activation_clamp > 0 (got %g)",
+                                   (double) g.clamp);
+                std::exit(1);
+            }
             up.w_nvfp4_fp4 = true;
             up.fp4_two = fp4_mode == 2;
             up.act_gs = b.xq_gs;
@@ -854,7 +859,12 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
         dn.tail_idx = 2;
         dn.tail_off = L.bytes - 16 - L.down_off;
         if (fp4_mode) {
-            const float g_h = g.clamp > 0.0f ? (g.clamp * g.clamp) / (6.0f * 448.0f) : 1.0f;
+            const float g_h = native_fp4_plane_scale(g.clamp);
+            if (!(g_h > 0.0f)) {
+                basalt::log::error("basalt mistral5", "prompt path: native FP4 requires activation_clamp > 0 (got %g)",
+                                   (double) g.clamp);
+                std::exit(1);
+            }
             dn.w_nvfp4_fp4 = true;
             dn.fp4_two = fp4_mode == 2;
             dn.act_gs = nullptr;
