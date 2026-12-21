@@ -1,6 +1,7 @@
 // src/core/expert_tier_ram.cpp - the routed-expert tiers' RAM copies and route tables, the slot classes of a layer and
 // the seeding of the base slots.
 #include "basalt/core/expert_tier.hpp"
+#include "basalt/core/profile_learning.hpp"
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
@@ -657,6 +658,16 @@ bool ExpertTier::land_ram(std::string& err) {
 
 int ExpertTier::ranked(int layer, int r) const {
     return rank_.empty() ? r : rank_[(size_t) layer * n_expert_ + r];
+}
+
+void ExpertTier::append_profile(std::vector<std::pair<int32_t, int32_t>>& pairs) const {
+    if (profile_looks_.empty()) return;
+    std::vector<int32_t> order((size_t) n_expert_);
+    for (int l = 0; l < n_layers_; ++l) {
+        for (int r = 0; r < n_expert_; ++r) order[(size_t) r] = ranked(l, r);
+        rank_by_lookups(order, profile_looks_.data() + (size_t) l * n_expert_, [this, l](int e) { return blob_bytes_at(l, e); });
+        for (int e : order) pairs.emplace_back(s_.profile_layer_lo + l, e);
+    }
 }
 
 // The routing order from the profile file: per layer, the order its pairs come in.  A tier that owns a SLICE of the

@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 f021bb8a2b92d3c3bdb0cf01ed4eac906e397430df2b457506f6601f5a50fa52
+// table sha256 bb7f0a7fb5b2155db5e3bed79262959e62c55ad434c92dfa2f002c228912884f
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -61,8 +61,8 @@ BASALT_FLAG(eos_ids, "--eos-ids", Custom, true, false, 0x0, 0x0, 0, "", "", "bas
 BASALT_FLAG(exp, "--exp", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_cache, "--expert-cache", Custom, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(expert_profile, "--expert-profile", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x1, 0x0, 0, "", "", "basalt")
-BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x1, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(expert_profile_save, "--expert-profile-save", String, false, false, 0x3, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(expert_profile_save_every, "--expert-profile-save-every", F64, false, false, 0x3, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(force_zero_doorbell, "--force-zero-doorbell", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gap_warnings, "--gap-warnings", Custom, true, true, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(gpu, "--gpu", String, true, false, 0x0, 0x0, 0, "", "", "basalt")
