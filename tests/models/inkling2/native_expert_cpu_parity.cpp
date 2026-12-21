@@ -40,7 +40,9 @@ void fill(uint8_t* p, size_t len, int type, std::mt19937_64& rng) {
     const size_t bs = ggml_type_size((ggml_type) type);
     for (size_t b = 0; b + bs <= len; b += bs) {
         uint8_t* blk = p + b;
-        if (type == GGML_TYPE_IQ1_M) {   // scale fp16 0x2800 (2^-5) from the 4 top nibbles of scales[0..3] (bytes 48..55)
+        if (type == GGML_TYPE_NVFP4) {   // UE4M3 sub-block scales in [2^-3, 2): exponent field 4..7, any mantissa
+            for (int i = 0; i < 4; ++i) blk[i] = (uint8_t) (0x20 + (blk[i] & 0x1f));
+        } else if (type == GGML_TYPE_IQ1_M) {   // scale fp16 0x2800 (2^-5) from the 4 top nibbles of scales[0..3] (bytes 48..55)
             uint16_t sc[4];
             std::memcpy(sc, blk + 48, sizeof sc);
             const uint16_t nib[4] = {0x0, 0x0, 0x8, 0x2};
@@ -123,12 +125,16 @@ int main() {
     }
     const int gus[] = {GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ2_S,
                        GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S};
-    const int downs[] = {GGML_TYPE_Q2_0, GGML_TYPE_IQ4_NL};
+    const int downs[] = {GGML_TYPE_Q2_0, GGML_TYPE_IQ4_NL, GGML_TYPE_NVFP4};
     cpu::ExpertPool pool(3);
     int bad = 0, pairs = 0;
     double worst_rel = 0.0;
     for (int gu : gus)
         for (int dt : downs) {
+            // an NVFP4 down runs beside the i-quant gate/up the UD builds use (native_scales_supported)
+            if (dt == GGML_TYPE_NVFP4 && gu != GGML_TYPE_IQ1_S && gu != GGML_TYPE_IQ2_XXS && gu != GGML_TYPE_IQ2_XS &&
+                gu != GGML_TYPE_IQ2_S)
+                continue;
             ++pairs;
             cpu::NativeFmt f;
             std::string err;
@@ -142,7 +148,13 @@ int main() {
             std::mt19937_64 rng((uint64_t) gu * 100 + (uint64_t) dt);
             std::vector<uint8_t> blob(f.bytes);
             fill(blob.data(), f.down_off, gu, rng);
-            fill(blob.data() + f.down_off, f.bytes - f.down_off, dt, rng);
+            fill(blob.data() + f.down_off, f.bytes - f.tail - f.down_off, dt, rng);
+            // an NVFP4 down's FP32 tail {s_gate, s_up, s_down, 0}: only s_down applies beside an i-quant gate/up
+            const double s_down = f.tail ? 0.375 + 0.0625 * gu : 1.0;
+            if (f.tail) {
+                const float tail[4] = {1.f, 1.f, (float) s_down, 0.f};
+                std::memcpy(blob.data() + f.bytes - f.tail, tail, sizeof tail);
+            }
             const std::vector<float> wg = rows_f32(gu, blob.data(), F, E), wu = rows_f32(gu, blob.data() + f.up_off, F, E),
                                      wd = rows_f32(dt, blob.data() + f.down_off, E, F);
 
@@ -204,10 +216,14 @@ int main() {
                     cpu::native_quant_h(f, ff.data(), hbuf.data());
                     hq = q8_0_values(hbuf.data(), F);
                 }
-                down_err.add(matvec(wd, E, F, hq), batch[(size_t) t].data());
+                auto scaled = [&](std::vector<double> y) {
+                    for (double& v : y) v *= s_down;
+                    return y;
+                };
+                down_err.add(scaled(matvec(wd, E, F, hq)), batch[(size_t) t].data());
                 // end to end, unquantized activations
                 const std::vector<double> xd(x[(size_t) t].begin(), x[(size_t) t].end());
-                e2e.add(matvec(wd, E, F, swiglu_rows(xd)), batch[(size_t) t].data());
+                e2e.add(scaled(matvec(wd, E, F, swiglu_rows(xd))), batch[(size_t) t].data());
             }
             worst_rel = std::max({worst_rel, gu_err.rel, down_err.rel});
             const bool ok = same && gu_err.rel <= kExact && down_err.rel <= kExact && std::isfinite(e2e.abs);

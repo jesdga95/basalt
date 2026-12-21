@@ -80,10 +80,14 @@ constexpr size_t native_scale_bytes(int gu, int down) noexcept {
     return gu == GGML_TYPE_NVFP4 || down == GGML_TYPE_NVFP4 ? kNvfp4Tail : 0;
 }
 
-/// Gate and up share their activation format. A Q8_0 projection can coexist with a scaled NVFP4 projection.
+/// Gate and up share their activation format. Q8_0 and i-quant gate/up can coexist with a scaled NVFP4 down.
 constexpr bool native_scales_supported(int gu, int up, int down) noexcept {
     if (!native_scale_bytes(gu, down)) return up != GGML_TYPE_NVFP4;
-    return (up < 0 || up == gu) && (gu == GGML_TYPE_NVFP4 || gu == GGML_TYPE_Q8_0) &&
+    if (up >= 0 && up != gu) return false;
+    if ((gu == GGML_TYPE_IQ1_S || gu == GGML_TYPE_IQ2_XXS || gu == GGML_TYPE_IQ2_XS || gu == GGML_TYPE_IQ2_S) &&
+        down == GGML_TYPE_NVFP4)
+        return true;
+    return (gu == GGML_TYPE_NVFP4 || gu == GGML_TYPE_Q8_0) &&
            (down == GGML_TYPE_NVFP4 || down == GGML_TYPE_Q8_0);
 }
 

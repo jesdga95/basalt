@@ -31,8 +31,8 @@ MIXED_DENSE = {"attn_q.weight": "Q5_K", "attn_k.weight": "IQ4_XS", "attn_v.weigh
 MIXED_OUTPUT = "Q6_K"
 # byte offsets of each block's fp16 scales, set to a small finite value so the dequantized weights are finite
 _FP16_FIELDS = {"Q5_K": (0, 2), "Q6_K": (208,), "IQ4_XS": (0,), "IQ2_XXS": (0,)}
-# mode UD: an Unsloth UD i-quant layer. IQ2_XXS (or IQ1_M) gate/up and Q2_0 down, each with an FP32 scale per expert
-# (`.scale`); `ud_down="NVFP4"` gives the NVFP4 down the converter refuses beside an i-quant gate/up
+# mode UD: an Unsloth UD i-quant layer. IQ2_XXS (or IQ1_M) gate/up and Q2_0 or NVFP4 down, each with an FP32 scale
+# per expert (`.scale`)
 UD_SCALES = {"ffn_gate_up_exps": [0.75, 3.0], "ffn_down_exps": [0.5, 2.5]}
 
 
@@ -405,18 +405,68 @@ class Inkling2GgufTest(unittest.TestCase):
                         got = deq(got_dn, "Q2_0")
                         self.assertLessEqual(np.abs(got - ref).max(), np.abs(ref).max() * 2.0 ** -11)
 
-    def test_ud_nvfp4_down_refused(self):
-        """An NVFP4 down beside an i-quant gate/up (Unsloth's UD-IQ2_XXS has 7 such layers) is refused: the engine runs
-        an NVFP4 down only beside an NVFP4 gate/up, and rewriting it in another type would quantize it twice."""
-        with tempfile.TemporaryDirectory() as d:
-            td = pathlib.Path(d)
-            src, out = td / "tiny-ud-nvfp4.gguf", td / "tiny-ud-nvfp4.basalt"
-            _write_synthetic_inkling2_gguf(src, "UD", ud_down="NVFP4")
-            r = self._run_convert(src, out)
-            self.assertNotEqual(r.returncode, 0)
-            self.assertIn("layer 0: gate_up is IQ2_XXS and down is NVFP4", r.stderr + r.stdout)
-            self.assertIn("would quantize it a second time", r.stderr + r.stdout)
-            self.assertFalse(out.exists())
+    def test_ud_nvfp4_down_mixed(self):
+        """An i-quant gate/up (IQ2_XXS) beside an NVFP4 down folds the gate/up scale into d, copies the NVFP4
+        down byte for byte, and appends the FP32 tail {1.0, 1.0, s_down, 0.0} to each expert blob."""
+        hidden, inter, n_expert = 256, 64, 2
+        dn_eb = hidden * S.nvfp4_row_bytes(inter)
+        for gt in ("IQ2_XXS",):
+            bb = IG.BLOCK_GEOMETRY[gt][1]
+            d_mask = np.zeros(bb, np.uint8)
+            if gt == "IQ1_M":
+                d_mask[49:56:2] = 0xF0
+            else:
+                d_mask[:2] = 0xFF
+            with tempfile.TemporaryDirectory() as d:
+                td = pathlib.Path(d)
+                src, out = td / "tiny-ud-nvfp4.gguf", td / "tiny-ud-nvfp4.basalt"
+                _write_synthetic_inkling2_gguf(src, "UD", ud_gate_up=gt, ud_down="NVFP4")
+                r = self._run_convert(src, out)
+                self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+                self.assertIn(f"layer 0: scale folded ({gt} / NVFP4)", r.stdout)
+
+                g = GGUFFile(src)
+                by_name = {t.name: t for t in g.tensors}
+
+                def src_raw(name: str) -> bytes:
+                    t = by_name[name]
+                    with open(src, "rb") as f:
+                        f.seek(g.data_start + t.offset)
+                        return f.read(t.expected_bytes())
+
+                m = ModelFile(str(out))
+                self.assertTrue(m.verify("experts"))
+                gu_eb = 2 * inter * IG._row_bytes(gt, hidden)
+                blob_bytes = gu_eb + dn_eb + S.NVFP4_TAIL
+                gid = int(IG.ggufq.GGMLQuantizationType[gt])
+                lines = [f"{l} {gid} 40 {l * n_expert * blob_bytes} {blob_bytes}" for l in range(2)]
+                self.assertEqual(m.read("experts.layout").decode().splitlines()[1:], lines)
+
+                blob = m.read("experts")
+                self.assertEqual(len(blob), 2 * n_expert * blob_bytes)
+                for l in range(2):
+                    gu, dn = src_raw(f"blk.{l}.ffn_gate_up_exps.weight"), src_raw(f"blk.{l}.ffn_down_exps.weight")
+                    for e in range(n_expert):
+                        at = (l * n_expert + e) * blob_bytes
+                        got_gu = blob[at:at + gu_eb]
+                        got_dn = blob[at + gu_eb:at + gu_eb + dn_eb]
+                        got_tail = np.frombuffer(blob[at + gu_eb + dn_eb:at + blob_bytes], dtype="<f4")
+                        s_gu, s_dn = UD_SCALES["ffn_gate_up_exps"][e], UD_SCALES["ffn_down_exps"][e]
+                        with self.subTest(gt=gt, layer=l, expert=e):
+                            src_b = np.frombuffer(gu[e * gu_eb:(e + 1) * gu_eb], np.uint8).reshape(-1, bb)
+                            got_b = np.frombuffer(got_gu, np.uint8).reshape(-1, bb)
+                            self.assertTrue(np.array_equal(src_b & ~d_mask, got_b & ~d_mask))
+                            ref = IG.ggufq.dequantize(
+                                np.frombuffer(gu[e * gu_eb:(e + 1) * gu_eb], np.uint8),
+                                IG.ggufq.GGMLQuantizationType[gt],
+                            ).reshape(-1).astype(np.float64) * s_gu
+                            got = IG.ggufq.dequantize(
+                                np.frombuffer(got_gu, np.uint8),
+                                IG.ggufq.GGMLQuantizationType[gt],
+                            ).reshape(-1).astype(np.float64)
+                            self.assertLessEqual(np.abs(got - ref).max(), np.abs(ref).max() * 2.0 ** -11)
+                            self.assertEqual(got_dn, dn[e * dn_eb:(e + 1) * dn_eb])
+                            np.testing.assert_allclose(got_tail, [1.0, 1.0, s_dn, 0.0], rtol=0, atol=0)
 
     def test_ud_scale_shape_refused(self):
         """A `.scale` that is not one FP32 per expert is refused, naming the tensor."""

@@ -51,6 +51,7 @@ FLOAT_TYPES = ("F32", "BF16", "F16")
 # cpu::native_fmt) read them in place, gate/up and down each in its own type. Not Q2_0 gate/up: the CPU's Q2_0 gate/up
 # rows (kernels/cpu/pool_native.cpp native_gu_range) have no softcapped SwiGLU. Down rows are 1152 wide: 32- or 64-value blocks.
 STORED_GATE_UP_TYPES = frozenset({"Q8_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"})
+STORED_MIXED_GU_TYPES = frozenset({"IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S"})
 STORED_DOWN_TYPES = frozenset({"Q8_0", "Q2_0", "IQ4_NL"})
 # Quantized types tools/ggufq.py dequantizes (dense tensors are rounded from their values to the engine's types).
 DEQUANT_TYPES = frozenset(t.name for t in ggufq.GGMLQuantizationType if t.name not in FLOAT_TYPES)
@@ -228,6 +229,20 @@ def _expert_scaled_job(args):
         d, n = _fold_scale(bytes(H.pread(dn_path, dn_off + e * dn_eb, dn_eb)), dn_type, float(dn_sc[e]))
         out.append(d)
         sub += n
+    return (b"".join(out), sub)
+
+
+def _expert_scaled_nvfp4_job(args):
+    """Experts [e0, e1) of one UD layer with i-quant gate/up (`.scale` folded into d) and NVFP4 down copied as stored,
+    followed by the FP32 tail {1.0, 1.0, s_down, 0.0}."""
+    (gu_path, gu_off, gu_type, gu_eb, dn_path, dn_off, dn_eb, gu_sc, dn_sc, e0, e1) = args
+    out, sub = [], 0
+    for e in range(e0, e1):
+        g, n = _fold_scale(bytes(H.pread(gu_path, gu_off + e * gu_eb, gu_eb)), gu_type, float(gu_sc[e]))
+        out.append(g)
+        sub += n
+        out.append(bytes(H.pread(dn_path, dn_off + e * dn_eb, dn_eb)))
+        out.append(np.array([1.0, 1.0, float(dn_sc[e]), 0.0], dtype="<f4").tobytes())
     return (b"".join(out), sub)
 
 
@@ -439,13 +454,16 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             layer_types.append((gt, dt, NVFP4, NVFP4, 0, 0, "quant"))
         elif gt != "NVFP4" and l in expert_gu_scale and l in expert_dn_scale:
             # Unsloth's UD i-quant builds: stored blocks in units of the per-expert scale (`.scale`), which the
-            # stored path would drop; the scale goes into each block's d
+            # stored path would drop; the scale goes into each block's d. An NVFP4 down is copied as stored with
+            # its per-expert scale in the blob's FP32 tail.
             if dt == "NVFP4":
-                die(f"layer {l}: gate_up is {gt} and down is NVFP4; the engine runs an NVFP4 down only beside an "
-                    f"NVFP4 gate/up, and rewriting it in another type would quantize it a second time, so this layer "
-                    f"is not supported")
-            if gt not in STORED_GATE_UP_TYPES or dt not in STORED_DOWN_TYPES:
-                die(f"layer {l}: scaled experts gate_up {gt} / down {dt} are not types the engine runs")
+                if gt not in STORED_MIXED_GU_TYPES:
+                    die(f"layer {l}: scaled experts gate_up {gt} / down {dt} are not types the engine runs")
+                mode = "scaled_nvfp4"
+            else:
+                if gt not in STORED_GATE_UP_TYPES or dt not in STORED_DOWN_TYPES:
+                    die(f"layer {l}: scaled experts gate_up {gt} / down {dt} are not types the engine runs")
+                mode = "scaled"
             for tbl, kind in ((expert_gu_scale, "ffn_gate_up_exps"), (expert_dn_scale, "ffn_down_exps")):
                 if tuple(tbl[l][1].shape) != (n_expert,):
                     die(f"blk.{l}.{kind}.scale: expected one FP32 scale per expert")
@@ -457,7 +475,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
             for kind, (_, ti, _), eb in (("gate_up", experts_gu[l], gu_eb), ("down", experts_dn[l], dn_eb)):
                 if ti.expected_bytes() != n_expert * eb:
                     die(f"layer {l} {kind} experts: {ti.expected_bytes()} bytes, expected {n_expert} x {eb}")
-            layer_types.append((gt, dt, experts_gu[l][1].type_id, experts_dn[l][1].type_id, gu_eb, dn_eb, "scaled"))
+            layer_types.append((gt, dt, experts_gu[l][1].type_id, experts_dn[l][1].type_id, gu_eb, dn_eb, mode))
             continue
         elif gt == "NVFP4" or dt == "NVFP4":
             if gt != "NVFP4" or dt != "NVFP4":
@@ -527,8 +545,9 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                     layout_lines.append((l, NVFP4, NVFP4, offset, nvfp4_blob))
                     offset += n_expert * nvfp4_blob
                 else:
-                    layout_lines.append((l, out_gt, out_dt, offset, gu_eb + dn_eb))
-                    offset += n_expert * (gu_eb + dn_eb)
+                    blob_bytes = gu_eb + dn_eb + (S.NVFP4_TAIL if mode == "scaled_nvfp4" else 0)
+                    layout_lines.append((l, out_gt, out_dt, offset, blob_bytes))
+                    offset += n_expert * blob_bytes
             total_exp_bytes = offset
 
             def _scales(tbl, l):
@@ -555,6 +574,12 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                                 e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
                                 tasks.append((gu_p, gu_off, src_gt, gu_eb, dn_p, dn_off, src_dt, dn_eb, gu_sc, dn_sc,
                                               inter, hidden, e0, e1))
+                        elif mode == "scaled_nvfp4":
+                            gu_sc, dn_sc = _scales(expert_gu_scale, l), _scales(expert_dn_scale, l)
+                            fn = _expert_scaled_nvfp4_job
+                            for e0 in range(0, n_expert, EXPERTS_PER_JOB):
+                                e1 = min(e0 + EXPERTS_PER_JOB, n_expert)
+                                tasks.append((gu_p, gu_off, src_gt, gu_eb, dn_p, dn_off, dn_eb, gu_sc, dn_sc, e0, e1))
                         elif mode == "quant":
                             fn = _expert_nvfp4_job
                             for e0 in range(0, n_expert, EXPERTS_PER_JOB):
@@ -573,7 +598,7 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
                                 chunk, n = chunk
                                 sub += n
                             yield chunk
-                        if mode == "scaled":
+                        if mode in ("scaled", "scaled_nvfp4"):
                             print(f"layer {l}: scale folded ({src_gt} / {src_dt}), "
                                   f"{sub} block scales below fp16 normal", flush=True)
 
