@@ -167,6 +167,10 @@ void test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit() {
     const bool ok = h.rt->next_batch_window();
     CHECK(ok);
     CHECK(h.sh->restore_calls == std::vector<int>{1});   // slot 1 was offered the pool; slot 0 was refused
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped);    // both wait through the bounded grace
+    CHECK(h.rt->bs[1].active && h.rt->bs[1].swapped);
+    h.rt->swapped_room_since_ = Clock::now() - std::chrono::seconds(10);   // grace over: the escape ends the newest
+    CHECK(h.rt->next_batch_window());
     CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped);    // slot 0 keeps waiting
     CHECK(!h.rt->bs[1].active && !h.rt->bs[1].swapped);  // slot 1 could not restore: its request ended with `room`
 }
@@ -175,12 +179,36 @@ void test_swapped_slot_that_cannot_resume_ends_instead_of_spinning() {
     Harness h(1);
     h.swapped(0, 1000);
     h.sh->small_limit = 500;
-    const bool ok = h.rt->next_batch_window();
-    CHECK(ok);
-    CHECK(h.sh->restore_calls.empty());   // the pool refused before the device copy
+    CHECK(h.rt->next_batch_window());
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped);   // bounded grace first, not an immediate `room`
+    CHECK(h.sh->restore_calls.empty());                  // the pool refused before the device copy
+    h.rt->swapped_room_since_ = Clock::now() - std::chrono::seconds(10);
+    CHECK(h.rt->next_batch_window());
     CHECK(!h.rt->bs[0].active);
     CHECK(!h.rt->bs[0].swapped);
     CHECK(h.rt->pool_waiting() == 0);
+}
+
+void test_release_inside_the_grace_offers_the_swapped_slots_again() {
+    Harness h(3);
+    h.swapped(0, 1000);
+    h.swapped(1, 100);
+    h.idle(2);
+    const uint64_t owner = h.rt->hold_prompt({{1, 2}, false});
+    h.rt->bs[2].partial = true;   // a held partial read the pool cannot offer yet
+    h.rt->bs[2].partial_owner = owner;
+    h.sh->small_limit = 500;
+    CHECK(h.rt->next_batch_window());
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped && h.rt->bs[1].active && h.rt->bs[1].swapped);
+    CHECK(h.sh->restore_calls == std::vector<int>{1});
+    // The request that held the partial leaves and its cells free enough room inside the grace.
+    h.rt->prompt_command("PFREE " + std::to_string(owner));
+    CHECK(!h.rt->bs[2].partial);
+    h.sh->small_limit = 5000;
+    h.sh->restore_calls.clear();
+    CHECK(h.rt->next_batch_window());
+    CHECK((h.sh->restore_calls == std::vector<int>{0, 1}));   // both were offered the pool again, not ended with `room`
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped && h.rt->bs[1].active && h.rt->bs[1].swapped);
 }
 
 }  // namespace
@@ -192,6 +220,7 @@ int main() {
     test_normal_back_does_not_force_idle_when_experts_want_no_room();
     test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit();
     test_swapped_slot_that_cannot_resume_ends_instead_of_spinning();
+    test_release_inside_the_grace_offers_the_swapped_slots_again();
     if (g_fail) return 1;
     std::printf("resume_yield_test: ok\n");
     return 0;
