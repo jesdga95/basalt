@@ -440,6 +440,96 @@ int check_sparse_down(int H, int FF) {
     }
 }
 
+// anaelith: the AVX2 sparse down rows (mxfp4_256_sparse_down_rows) against double precision, alone and in any batch or
+// 64-row split (bitwise), a NaN h reaching its outputs, and bit for bit the AVX-512 rows where the host has them.
+int check_sparse_down_avx2(int H, int FF) {
+    if constexpr (basalt::platform::kArm64) {
+        return 0;
+    } else {
+    if (!cpu::cpu_avx2_ok()) return 0;
+    constexpr int T = 8;
+    const size_t dn_row = ggml_row_size(GGML_TYPE_MXFP4, FF);
+    std::vector<uint8_t> w_dn(dn_row * H);
+    std::mt19937 rng(4051 + H);
+    random_mxfp4(w_dn, rng);
+    std::vector<uint8_t> w_perm = w_dn;
+    cpu::mxfp4_permute_down_colmajor(w_perm.data(), H, FF);
+    const auto* dw = ggml_get_type_traits(GGML_TYPE_MXFP4);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    std::uniform_real_distribution<float> ud(0.f, 1.f);
+    std::vector<std::vector<float>> ff(T, std::vector<float>(FF, 0.f));
+    const float* ffp[T];
+    for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < FF; ++c)
+            if (ud(rng) < 0.18f) ff[t][c] = std::abs(nd(rng));
+        ffp[t] = ff[t].data();
+    }
+    std::vector<float> wrow(FF);
+    std::vector<std::vector<double>> ref(T, std::vector<double>(H));
+    for (int r = 0; r < H; ++r) {
+        dw->to_float(w_dn.data() + dn_row * (size_t) r, wrow.data(), FF);
+        for (int t = 0; t < T; ++t) {
+            double sum = 0.0;
+            for (int c = 0; c < FF; ++c) sum += (double) wrow[c] * (double) ff[t][c];
+            ref[t][r] = sum;
+        }
+    }
+    int bad = 0;
+    std::vector<std::vector<float>> single(T, std::vector<float>(H)), got(T, std::vector<float>(H));
+    for (int t = 0; t < T; ++t) {
+        const float* f1[1] = {ffp[t]};
+        float* o1[1] = {single[t].data()};
+        cpu::mxfp4_256_sparse_down_rows(w_perm.data(), H, FF, f1, 1, o1, 0, H);
+    }
+    float* outp[T];
+    for (int t = 0; t < T; ++t) outp[t] = got[t].data();
+    double worst = 0.0;
+    size_t batch_bits = 0, v512_bits = 0;
+    for (int nt : {1, 2, 3, 4, 5, 6, 7, 8}) {
+        cpu::mxfp4_256_sparse_down_rows(w_perm.data(), H, FF, ffp + (T - nt), nt, outp, 0, H);
+        for (int t = 0; t < nt; ++t)
+            for (int r = 0; r < H; ++r) {
+                const double v = got[t][r], e = ref[T - nt + t][r], d = std::abs(v - e);
+                worst = std::max(worst, d / std::max(1e-3, std::abs(e)));
+                batch_bits += std::memcmp(&got[t][r], &single[T - nt + t][r], 4) != 0;
+                if (!std::isfinite(v) || d > 1e-4 + 1e-4 * std::abs(e)) ++bad;
+            }
+        if (cpu::cpu_avx512_ok()) {
+            std::vector<std::vector<float>> o5(nt, std::vector<float>(H));
+            float* p5[T];
+            for (int t = 0; t < nt; ++t) p5[t] = o5[t].data();
+            cpu::mxfp4_512_sparse_down_rows(w_perm.data(), H, FF, ffp + (T - nt), nt, p5, 0, H);
+            for (int t = 0; t < nt; ++t) v512_bits += std::memcmp(o5[t].data(), got[t].data(), (size_t) H * 4) != 0;
+        }
+        if (nt == 3) {   // 64-row parts: the same bits as the whole rows
+            std::vector<std::vector<float>> sl(3, std::vector<float>(H, -99.f));
+            float* sp[3] = {sl[0].data(), sl[1].data(), sl[2].data()};
+            cpu::mxfp4_256_sparse_down_rows(w_perm.data(), H, FF, ffp + (T - 3), 3, sp, 0, 128);
+            cpu::mxfp4_256_sparse_down_rows(w_perm.data(), H, FF, ffp + (T - 3), 3, sp, 128, 320);
+            cpu::mxfp4_256_sparse_down_rows(w_perm.data(), H, FF, ffp + (T - 3), 3, sp, 320, H);
+            for (int t = 0; t < 3; ++t)
+                if (std::memcmp(sp[t], got[t].data(), (size_t) H * sizeof(float)) != 0) ++bad;
+        }
+    }
+    bad += batch_bits != 0;
+    bad += v512_bits != 0;
+    {
+        std::vector<float> fn(ff[0]), on(H);
+        fn[FF / 2 + 1] = std::nanf("");
+        const float* f1[1] = {fn.data()};
+        float* o1[1] = {on.data()};
+        cpu::mxfp4_256_sparse_down_rows(w_perm.data(), H, FF, f1, 1, o1, 0, H);
+        size_t nans = 0;
+        for (float v : on) nans += std::isnan(v);
+        if (nans == 0) ++bad;
+    }
+    std::printf("  AVX2      sparse_down (%dx%d, 82%% zero): vs f64 rel=%.3e | batch bit_diff=%zu | vs AVX-512 %s %s\n", H,
+                FF, worst, batch_bits, cpu::cpu_avx512_ok() ? (v512_bits ? "DIFFERENT" : "bit-identical") : "(no AVX-512)",
+                bad ? "FAIL" : "ok");
+    return bad;
+    }
+}
+
 // The gateless ReLU2 expert's down rows at a layer's real size, over an arena past the caches: dense on Q8_0 h and
 // sparse (column-major) on FP32 h.
 void bench_sparse_down(int H, int FF, int threads) {
@@ -661,6 +751,8 @@ int main(int argc, char** argv) {
     bad += check_dispatch();
     bad += check_sparse_down(1024, 2048);
     bad += check_sparse_down(768, 4096);   // a gateless MXFP4 expert of 768 x 4096
+    bad += check_sparse_down_avx2(1024, 2048);
+    bad += check_sparse_down_avx2(768, 4096);
     std::printf("mxfp4_cpu_rows_test: %s\n", bad ? "FAIL" : "PASS");
     if (bench) run_bench();
     return bad ? 1 : 0;
