@@ -73,6 +73,7 @@ public:
     basalt::model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     uint64_t kv_room_wanted(int64_t positions) override;

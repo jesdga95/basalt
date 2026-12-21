@@ -258,6 +258,9 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.partial_chunk = chunk_rows;
         sl.partial_prompt = ids32;
         sl.partial_imgs = runtime_.req_imgs;
+        sl.partial_owner = held_handle;
+        sl.idle_busy = runtime_.busy_now();
+        sl.idle_wall = Clock::now();
         sl.cvec = runtime_.cvec_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
         sl.checks = share_chain(runtime_.checks);
@@ -566,6 +569,7 @@ bool SessionRequest::yield_admission() {
     sb.partial_from0 = read_from == 0 || resumed_from0;
     sb.partial_prompt = ids32;
     sb.partial_imgs = runtime_.req_imgs;
+    sb.partial_owner = held_handle;
     sb.checks = share_chain(runtime_.checks);
     sb.idle_busy = runtime_.busy_now();
     sb.idle_wall = Clock::now();

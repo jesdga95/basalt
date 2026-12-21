@@ -133,7 +133,8 @@ public:
     /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
     /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
+                        const std::vector<ConvCheckpoint>& cks, bool cvec, basalt::core::ConversationFloor floor,
+                        const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered();
@@ -262,12 +263,13 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, bool series, bool grammar_window, bool will_draft, bool seed_slot, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
-        if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        if (max_window() < 2 || ppl != nullptr) return true;
+        if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
         if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
@@ -284,9 +286,21 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
         bool hooked = false;
-        const std::function<void()> hook = [&] { hooked = true; after_launch(); };
+        const std::function<void()> hook = [&] {
+            if (!hooked) after_launch();
+            hooked = true;
+        };
+        if (seed_slot) hook();   // emit the first token before starting the slot's drafts
+        // Append the accepted tokens before looking for the next series, as the slot path already does.
+        if (series && rt_.sfx && !grammar_window && e0 == 0 && a + 1 == T && rt_.session().skip_draft_for_series(T)) {
+            hook();
+            const int64_t pos = p + T;
+            if (runtime_.series_continues(rt_.session(), *rt_.sfx, (size_t) produced_n, T, pos,
+                                          std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
+                return true;
+        }
+        const int n = drafts_ahead(T, max_window());
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
@@ -296,7 +310,7 @@ public:
             runtime_.err = dr.message;
             return false;
         }
-        if (!hooked) after_launch();
+        hook();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
         const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
