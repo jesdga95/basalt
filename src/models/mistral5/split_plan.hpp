@@ -102,10 +102,10 @@ TierLayerSlice split_tier_slice(const Geometry& g, const std::vector<int>& first
 /// The device bytes of one slot's own fixed state and window graphs on a card: its `gdp_layers` DeltaProduct layers'
 /// states and records, and on card 0 the logits, final states, pick and, with the MTP block, the drafter's own rows, plus
 /// the graphs' room.
-uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers);
+uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers, int rows);
 /// The bytes of one slot's fixed state region on a card (without its windows' graphs): its DeltaProduct arrays sized for
 /// `gdp_layers` layers, and on card 0 the logits, tap, last hidden state, pick and, with MTP, the drafter's own rows.
-uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers);
+uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers, int rows);
 /// The per-session fixed bytes on card `card` outside its blocks: card 0's logits, tap, last hidden state, pick and,
 /// with MTP, the drafter's own rows (0 on later cards; their DeltaProduct state is counted in their blocks).
 uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0);

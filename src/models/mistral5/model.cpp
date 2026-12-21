@@ -717,7 +717,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             const bool card0 = c == 0;
             const uint64_t cells_c = cell_bytes_for_card(g, kv_, mtp_ && card0, block_begin(c), block_end(c)) *
                                          (uint64_t) want + (uint64_t) slots_ * (4ull << 20);
-            const uint64_t slot_c = slot_bytes_for_card(g, mtp_, card0, (size_t) c < gdp_n_.size() ? gdp_n_[(size_t) c] : 0);
+            const uint64_t slot_c = slot_bytes_for_card(g, mtp_, card0, (size_t) c < gdp_n_.size() ? gdp_n_[(size_t) c] : 0, verify_rows_);
             kv_pools_[(size_t) c]->pool.set_budget(cells_c + (uint64_t) slots_ * slot_c);
             const int caches_c = batch_rows_ > 0 ? sdsa_n(c) + ((card0 && mtp_) ? 1 : 0) : 0;
             const uint64_t scratch_c = card_window_bytes(g, c, window_rows(), want) +

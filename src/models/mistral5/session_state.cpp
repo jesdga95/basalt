@@ -233,20 +233,26 @@ model::Result Session::ensured(int64_t positions) {
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
-    if (prompt_->began()) return 0;
-    core::ExpertTier* const t = m_.tier();
-    if (!t) return 0;
-    const core::OnDevice on(m_.device());
-    size_t free_b = 0, total_b = 0;
-    if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
-        cudaGetLastError();
-        return 0;
+    if (any_prompt_began()) return 0;
+    uint64_t want = 0;
+    for (int c = 0; c < m_.cards(); ++c) {
+        core::ExpertTier* const t = m_.tier(c);
+        if (!t) continue;
+        const core::OnDevice on(m_.card_device(c));
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        const uint64_t grow = positions > backed_ ? card_state(c).pk_.growth(positions) : 0;
+        const uint64_t after = free_b > grow ? free_b - grow : 0;
+        if (const uint64_t closed = t->closed_wanted(after); closed > 0) {
+            want += closed;
+            continue;
+        }
+        if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) want += t->free_floor() + grow - free_b;
     }
-    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
-    const uint64_t after = free_b > grow ? free_b - grow : 0;
-    if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
-    if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
-    return 0;
+    return want;
 }
 
 void Session::kv_trim(int64_t positions) {
@@ -262,13 +268,19 @@ void Session::kv_trim(int64_t positions) {
 }
 
 void Session::kv_room_take() {
-    if (prompt_->began()) return;
-    core::ExpertTier* const t = m_.tier();
-    if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
-    const core::OnDevice on(m_.device());
-    cudaDeviceSynchronize();
+    if (any_prompt_began()) return;
+    bool closed = false;
+    for (int c = 0; c < m_.cards(); ++c) {
+        core::ExpertTier* const t = m_.tier(c);
+        closed = closed || (t && t->closed_wanted(0) > 0);
+    }
+    if (!closed) return;
+    for (int c = 0; c < m_.cards(); ++c) {
+        const core::OnDevice on(m_.card_device(c));
+        cudaDeviceSynchronize();
+    }
     std::string e;
-    if (!prompt_->restore_tier(stream_, e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
+    if (!take_back(e)) basalt::log::warn("basalt mistral5", "VRAM expert tier stays closed: %s", e.c_str());
 }
 
 std::string Session::kv_pool_line() const {

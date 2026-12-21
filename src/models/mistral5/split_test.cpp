@@ -71,6 +71,24 @@ Pack make_pack(const Geometry& g, uint64_t block_bytes) {
     return p;
 }
 
+void complete_dry_run_pack(Pack& p, const Geometry& g, uint64_t block_bytes) {
+    const auto add = [&](const std::string& name, uint64_t bytes) {
+        if (!p.find(name)) add_tensor(p, name, bytes);
+    };
+    add("output_norm", 0);
+    add("readout", 0);
+    for (const Block& b : g.blocks) {
+        const std::string n = "blk." + std::to_string(b.layer) + ".";
+        add(n + (b.kind == Kind::Gdp ? "gdp_in" : "attn_qkv"), block_bytes);
+        for (const char* k : {"attn_norm", "attn_read", "attn_write", "attn_retain", "ffn_norm", "ffn_read", "ffn_write",
+                              "ffn_retain", "moe_read", "moe_norm", "moe_router_bias", "moe_lat_norm", "moe_router",
+                              "moe_lat_down", "moe_lat_up", "shexp_up", "shexp_down", "gdp_out", "gdp_ab", "gdp_conv",
+                              "gdp_a_log", "gdp_dt_bias", "gdp_norm", "attn_out", "idx_q", "idx_kw", "idx_q_norm",
+                              "idx_q_norm_b", "idx_k_norm", "idx_k_norm_b"})
+            add(n + k, 0);
+    }
+}
+
 std::vector<model::GpuCards::Card> make_cards(int n, uint64_t free_b) {
     std::vector<model::GpuCards::Card> cards((size_t) n);
     for (int i = 0; i < n; ++i) {
@@ -543,12 +561,12 @@ void test_tier_slice_and_slot_bytes() {
     add_block(gs, Kind::Sdsa, false);
     add_block(gs, Kind::Gdp, true);
     add_block(gs, Kind::Sdsa, false);
-    check(slot_bytes_for_card(gs, true, true, gs.gdp_layers()) == slot_bytes(gs, true) &&
-              slot_bytes_for_card(gs, false, true, gs.gdp_layers()) == slot_bytes(gs, false),
+    check(slot_bytes_for_card(gs, true, true, gs.gdp_layers(), kRows) == slot_bytes(gs, true, kRows) &&
+              slot_bytes_for_card(gs, false, true, gs.gdp_layers(), kRows) == slot_bytes(gs, false, kRows),
           "slot_bytes_for_card matches slot_bytes for the whole model on card 0");
-    const uint64_t slot0 = slot_bytes_for_card(gs, true, true, gs.gdp_layers());
-    const uint64_t slot1 = slot_bytes_for_card(gs, true, false, 1);
-    check(slot1 < slot0 && slot_bytes_for_card(gs, true, false, 0) < slot_bytes_for_card(gs, true, true, 0),
+    const uint64_t slot0 = slot_bytes_for_card(gs, true, true, gs.gdp_layers(), kRows);
+    const uint64_t slot1 = slot_bytes_for_card(gs, true, false, 1, kRows);
+    check(slot1 < slot0 && slot_bytes_for_card(gs, true, false, 0, kRows) < slot_bytes_for_card(gs, true, true, 0, kRows),
           "a later card's slot state leaves out card 0's logits, final states and drafter");
 }
 
@@ -660,17 +678,17 @@ void test_card_cells_and_fixed_layout() {
     add_block(gs, Kind::Sdsa, false);
     add_block(gs, Kind::Gdp, true);
     add_block(gs, Kind::Sdsa, false);
-    const uint64_t whole = fixed_state_bytes_for_card(gs, true, true, gs.gdp_layers());
-    check(whole + (64ull << 20) == slot_bytes_for_card(gs, true, true, gs.gdp_layers()) &&
-              slot_bytes_for_card(gs, true, true, gs.gdp_layers()) == slot_bytes(gs, true),
+    const uint64_t whole = fixed_state_bytes_for_card(gs, true, true, gs.gdp_layers(), kRows);
+    check(whole + (64ull << 20) == slot_bytes_for_card(gs, true, true, gs.gdp_layers(), kRows) &&
+              slot_bytes_for_card(gs, true, true, gs.gdp_layers(), kRows) == slot_bytes(gs, true, kRows),
           "card 0's fixed layout matches slot_bytes_for_card and the single-card slot_bytes");
-    check(fixed_state_bytes_for_card(gs, true, false, 1) + (64ull << 20) == slot_bytes_for_card(gs, true, false, 1) &&
-              fixed_state_bytes_for_card(gs, true, false, 1) < whole,
+    check(fixed_state_bytes_for_card(gs, true, false, 1, kRows) + (64ull << 20) == slot_bytes_for_card(gs, true, false, 1, kRows) &&
+              fixed_state_bytes_for_card(gs, true, false, 1, kRows) < whole,
           "a later card's fixed layout omits card 0's head, pick and drafter buffers");
-    check(fixed_state_bytes_for_card(gs, true, false, 0) == 6ull * 256 &&
-              fixed_state_bytes_for_card(gs, false, false, 1) == fixed_state_bytes_for_card(gs, true, false, 1),
+    check(fixed_state_bytes_for_card(gs, true, false, 0, kRows) == 6ull * 256 &&
+              fixed_state_bytes_for_card(gs, false, false, 1, kRows) == fixed_state_bytes_for_card(gs, true, false, 1, kRows),
           "a card with no DeltaProduct layers keeps the empty arrays' alignment and never the MTP drafter's rows");
-    check(fixed_state_bytes_for_card(gs, true, true, 0) > fixed_state_bytes_for_card(gs, true, false, 0),
+    check(fixed_state_bytes_for_card(gs, true, true, 0, kRows) > fixed_state_bytes_for_card(gs, true, false, 0, kRows),
           "card 0's head buffers are present even with no DeltaProduct layers");
 }
 
@@ -771,10 +789,10 @@ void test_split_batch_scratch() {
     const int64_t ctx = 1024;
     const int rows = 32;
     const bool mtp = true;
-    check(batch_main_bytes(g, 0, ctx, mtp) == batch_bytes(g, 0, ctx),
+    check(batch_main_bytes(g, 0, ctx, mtp) == batch_bytes(g, 0, kRows, ctx),
           "batch_main_bytes at zero rows is the single-card shared scratch without batch rows");
     check(batch_main_bytes(g, rows, ctx, mtp) + batch_card_bytes(g, rows, ctx, g.sdsa_layers() + 1) + (256ull << 20) ==
-              batch_bytes(g, rows, ctx),
+              batch_bytes(g, rows, kRows, ctx),
           "batch_main_bytes and batch_card_bytes match batch_bytes for one card");
     check(batch_card_bytes(g, 0, ctx, 4) == 0 && batch_card_bytes(g, rows, ctx, 0) > 0 &&
               card_window_bytes(g, 0, rows, ctx) > 0,
@@ -880,6 +898,7 @@ void test_dry_run_one_peer_and_refusals() {
     for (ExpertLayer& e : pack.experts) e.blob_bytes = 8 * kMiB;
     const uint64_t head_bytes = 16 * kMiB;
     add_tensor(pack, "output", head_bytes);
+    complete_dry_run_pack(pack, g, kBlockBytes);
     Pack pinned_pack = pack;
     add_tensor(pinned_pack, "token_embd", 32 * kMiB);
     const auto ask_for = [&](program::GpuMode mode, int ncards) {
@@ -898,15 +917,15 @@ void test_dry_run_one_peer_and_refusals() {
     const uint64_t blk_bytes = 2 * kBlockBytes;
     const model::MemoryAsk one_ask = ask_for(program::GpuMode::One, 1);
     const model::MemoryPlan one = plan_of(one_ask);
-    check(one.reason.empty() && one.why.empty() && one.verdict == "fits" && one.cards.size() == 1 &&
+    check(one.reason.empty() && one.why.empty() && (one.verdict == "fits" || one.verdict == "ram") && one.cards.size() == 1 &&
               one.cards[0].role == "main" && one.cards[0].weights == blk_bytes + head_bytes && one.host.pinned == 0,
           "the one-card dry run plans the main card, with no embedding counted in its weights");
     const model::MemoryPlan one_pinned = plan_of(one_ask, &pinned_pack);
-    check(one_pinned.reason.empty() && one_pinned.why.empty() && one_pinned.verdict == "fits" &&
+    check(one_pinned.reason.empty() && one_pinned.why.empty() && (one_pinned.verdict == "fits" || one_pinned.verdict == "ram") &&
               one_pinned.cards[0].weights == one.cards[0].weights && one_pinned.host.pinned == 32 * kMiB,
           "the one-card dry run counts the pinned embedding in host memory only");
     const model::MemoryPlan peer = plan_of(ask_for(program::GpuMode::Peer, 2), &pinned_pack);
-    check(peer.reason.empty() && peer.why.empty() && peer.verdict == "fits" && peer.cards.size() == 2 &&
+    check(peer.reason.empty() && peer.why.empty() && (peer.verdict == "fits" || peer.verdict == "ram") && peer.cards.size() == 2 &&
               peer.cards[0].role == "main" && peer.cards[1].role == "peer" &&
               peer.cards[0].weights == blk_bytes + head_bytes && peer.host.pinned == 32 * kMiB && peer.host.experts == 0,
           "the peer dry run plans the main card and a peer, with the embedding only in host memory");

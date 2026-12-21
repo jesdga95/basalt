@@ -131,8 +131,7 @@ uint64_t session_fixed_bytes(const Geometry& g, bool mtp, bool card0) {
     uint64_t b = kSessionPickBytes;
     const uint64_t E = (uint64_t) std::max(g.n_embd, 0), V = (uint64_t) std::max(g.n_vocab, 0);
     b += bump_align((uint64_t) kRows * V * 4);
-    b += bump_align((uint64_t) kRows * E * 4);
-    b += bump_align(E * 4);
+    b += bump_align((uint64_t) (kRows + 1) * E * 4);
     if (mtp) {
         b += bump_align((uint64_t) kMaxDrafts * bk::kLogprobStride * 4);
         b += bump_align((uint64_t) (2 * kMaxDrafts + 1) * 4);
@@ -294,7 +293,7 @@ namespace {
 uint64_t bump_bytes(uint64_t bytes) { return (std::max<uint64_t>(bytes, 16) + 255) & ~255ull; }
 }  // namespace
 
-uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers) {
+uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers, int rows) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     const int64_t ng = std::max(gdp_layers, 0);
@@ -303,14 +302,13 @@ uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int
     add((uint64_t) ng * (uint64_t) sf * 4);                                                   // gs
     add((uint64_t) ng * (uint64_t) sf * 4);                                                   // gs_win
     add((uint64_t) ng * (uint64_t) std::max(g.gdp.conv - 1, 0) * (uint64_t) cc * 4);          // gconv
-    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) cc * 4);                                // rec_in
-    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) cc * 4);                                // rec_conv
-    add((uint64_t) ng * (uint64_t) kRows * (uint64_t) ab * 4);                                // rec_ab
+    add((uint64_t) ng * (uint64_t) rows * (uint64_t) cc * 4);                                 // rec_in
+    add((uint64_t) ng * (uint64_t) rows * (uint64_t) cc * 4);                                 // rec_conv
+    add((uint64_t) ng * (uint64_t) rows * (uint64_t) ab * 4);                                 // rec_ab
     if (card0) {
-        add((uint64_t) kRows * (uint64_t) g.n_vocab * 4);                                     // logits
-        add((uint64_t) kRows * (uint64_t) E * 4);                                             // tap
-        add((uint64_t) E * 4);                                                                // h_last
-        add(4ull * 32);                                                                       // pick
+        add((uint64_t) rows * (uint64_t) g.n_vocab * 4);                                      // logits
+        add((uint64_t) (rows + 1) * (uint64_t) E * 4);                                        // h_last (previous state + window)
+        add(4ull * 2 * (uint64_t) rows);                                                      // pick
         if (mtp) {
             add((uint64_t) kMaxDrafts * bk::kLogprobStride * 4);
             add((uint64_t) (2 * kMaxDrafts + 1) * 4);
@@ -319,8 +317,8 @@ uint64_t fixed_state_bytes_for_card(const Geometry& g, bool mtp, bool card0, int
     return bytes;
 }
 
-uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers) {
-    return fixed_state_bytes_for_card(g, mtp, card0, gdp_layers) + (64ull << 20);   // and its windows' graphs
+uint64_t slot_bytes_for_card(const Geometry& g, bool mtp, bool card0, int gdp_layers, int rows) {
+    return fixed_state_bytes_for_card(g, mtp, card0, gdp_layers, rows) + (64ull << 20);   // and its windows' graphs
 }
 uint64_t cell_bytes_for_card(const Geometry& g, KvFmt kv, bool mtp, int block_begin, int block_end) {
     uint64_t sum = 0;

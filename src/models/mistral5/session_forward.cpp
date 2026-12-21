@@ -411,7 +411,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
     TierExperts* ex = m_.experts(card);
     if (!w.prompt_rows(rows) && ring && ex && ex->off_card())
-        ex->merge(mw.layer, rows, w.ids, w.ex_rows, stream_, warm ? warm->w : nullptr,
+        ex->merge(mw.layer, rows, w.ex_rows, stream_, warm ? warm->w : nullptr,
                   warm ? (size_t) warm->rows * (size_t) (warm->K / 128) * 132 : 0);
     else if (!w.prompt_rows(rows) && ex && ex->off_card() && ex->peer())
         ex->merge_peer(mw.layer, rows, w.ids, w.ex_rows, stream_);
