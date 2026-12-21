@@ -262,9 +262,12 @@ RAM and disk space are available. The limit reserves no memory.
 Zero disables queueing. A supported session can still write directly under memory pressure as described below.
 To disable disk caching, set `--conversation-cache-disk-mib 0`. Check the log for the limit that prevented a save.
 
-Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit to the disk tier from the session a few MiB at a
-time, and reads one that does not fit whole in free RAM with its K/V going from the files straight into the session: neither needs RAM
-for the whole conversation, only for the write buffer or the running states (a layer split copies whole images as before). Such a write
+Qwen3.8-Flash-Next writes a conversation whose whole image free RAM does not admit, or whose image is more than the RAM tier's whole
+budget could ever hold, to the disk tier from the session a few MiB at a time, and reads one that does not fit whole in free RAM with
+its K/V going from the files straight into the session: neither needs RAM for the whole conversation, only for the write buffer or the
+running states (a layer split copies whole images as before). `--conversation-cache-park-mode` chooses the route: `auto` (the default)
+is those two cases, `stream` takes it for every park the disk tier will accept so the RAM tier keeps only what streaming cannot, and
+`image` keeps the whole-image route whatever RAM can hold. Such a write
 holds no image in the writer's queue, so the queue's cap above does not apply to it; the budget does. Batch slots decode between the
 pieces of such a write made for a request (its park, or an idle conversation that leaves VRAM for its room), unless a layer of it is
 read where their windows write (the draft layer's K/V of a server without batch drafting); every slot waits for one made for a slot's
@@ -365,6 +368,7 @@ Nothing is written to disk on the way. The engine empties the cache between requ
 runs to its end first (between two batch windows when slots decode): the call waits for it. A conversation that left the cache is
 read again by the turn that would have resumed it. What the cache does not hold stays: a slot's own conversation, kept in VRAM for its
 next turn, and the checkpoints of the live conversation. Files of other settings in the same `--conversation-cache-dir` stay too.
+Servers of one model may share the folder: each resumes what the others stored there.
 `409` says the model is not loaded or asleep, or has no cache; `503` that the engine cannot be asked and `504` that it did not answer in
 time (it then clears when it reaches the command).
 

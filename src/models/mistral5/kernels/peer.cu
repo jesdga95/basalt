@@ -62,9 +62,45 @@ __global__ void peer_take_kernel(PeerChain c) {
     store_flag(c.last, v);
 }
 
-// The main card's flag, once the rows are in (the copy before it on the stream has completed).
-__global__ void peer_done_kernel(PeerChain c) {
-    if (!c.live || *c.lost) return;
+// The rows of the pairs the peer card computed, to the main card: a warp an entry of the plan (the row of pair dst[i]), eight
+// entries a block. The block's stores are fenced once, by one thread after the barrier (a fence is cumulative over the barrier,
+// as the grid barrier of cooperative groups relies on): a fence in every warp took 16 to 19 percent longer on a card that is
+// slow to wait for its stores, and one in every thread of a block that stores an entry 4.8 times as long. An entry outside the
+// window's pairs is skipped. The last block to count in raises the main card's flag (unless a wait gave up), and a plan
+// without an entry has block 0 raise it.
+constexpr int kReturnWarps = kRingThreads / 32, kReturnVec = 6;   // entries a block; 16-byte loads a lane has out before its stores
+
+__global__ void __launch_bounds__(kRingThreads) peer_return_kernel(PeerChain c, const float4* __restrict__ out, float4* __restrict__ rows,
+                                                                   const int32_t* __restrict__ dst, const int32_t* __restrict__ start,
+                                                                   const int32_t* __restrict__ n_groups, int n4, int pairs) {
+    if (!c.live) return;
+    const int total = start[*n_groups], blocks = (total + kReturnWarps - 1) / kReturnWarps;
+    if (blockIdx.x >= blocks && blockIdx.x > 0) return;
+    const int i = blockIdx.x * kReturnWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (i < total && (unsigned) dst[i] < (unsigned) pairs) {
+        const size_t at = (size_t) dst[i] * n4;
+        for (int j0 = lane; j0 < n4; j0 += 32 * kReturnVec) {
+            float4 v[kReturnVec];
+#pragma unroll
+            for (int q = 0; q < kReturnVec; ++q)
+                if (j0 + 32 * q < n4) v[q] = out[at + j0 + 32 * q];
+#pragma unroll
+            for (int q = 0; q < kReturnVec; ++q)
+                if (j0 + 32 * q < n4) rows[at + j0 + 32 * q] = v[q];
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    if (blocks > 0) {
+        // the barrier above puts every warp's stores before this thread's fence in causality order, and a fence is cumulative:
+        // one fence covers the block, as in the grid barrier of cooperative groups
+        __threadfence_system();
+        if (atomicAdd(c.arrive, 1u) != (unsigned) blocks - 1) return;
+        atomicExch(c.arrive, 0u);
+    }
+    const int32_t gone = *c.lost;   // the mapped word is read once, by this thread: every thread reading it is a read across the link each
+    __threadfence_system();
+    if (gone) return;
     store_flag(c.done, load_flag(c.last));
     __threadfence_system();
 }
@@ -94,14 +130,14 @@ void peer_take(const PeerChain& c, void* stream) {
     check("peer_take");
 }
 
-void peer_return(const PeerChain& c, const float* out, float* rows, size_t bytes, int to, int from, void* stream) {
-    if (c.live) {
-        (void) to, (void) from;   // unified addressing: the pointers say which cards
-        if (const cudaError_t e = cudaMemcpyAsync(rows, out, bytes, cudaMemcpyDeviceToDevice, (cudaStream_t) stream); e != cudaSuccess)
-            throw std::runtime_error(std::string("mistral5 peer_return: ") + cudaGetErrorString(e));
-    }
-    peer_done_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(c);
-    check("peer_done");
+void peer_return(const PeerChain& c, const float* out, float* rows, const int32_t* dst, const int32_t* start,
+                 const int32_t* n_groups, int pairs, int width, void* stream) {
+    if (pairs <= 0 || pairs > kPeerPairs || width % 4 != 0 || (uintptr_t) out % 16 != 0 || (uintptr_t) rows % 16 != 0 ||
+        (c.live && c.arrive == nullptr))
+        throw std::runtime_error("mistral5 peer_return: pairs, width, alignment or counter");
+    peer_return_kernel<<<(pairs + kReturnWarps - 1) / kReturnWarps, kRingThreads, 0, (cudaStream_t) stream>>>(c, reinterpret_cast<const float4*>(out),
+                                                                          reinterpret_cast<float4*>(rows), dst, start, n_groups, width / 4, pairs);
+    check("peer_return");
 }
 
 }  // namespace basalt::models::mistral5

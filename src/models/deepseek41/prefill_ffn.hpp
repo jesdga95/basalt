@@ -55,10 +55,10 @@ public:
     virtual ~PrefillFfn() = default;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
     /// ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids` transfers.
-    virtual void prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream,
-                                const float* x = nullptr) = 0;
+    virtual bool prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream, const float* x,
+                                std::string& err) = 0;
     /// out[t] = sum_k weights[t][k] * expert(ids[t][k])(x[t]) for T tokens (x, out: [T][n_embd] device; ids, weights:
-    /// [T][k] device). Each expert the chunk routes to is staged once, from the ops' expert tier when it has one.
+    /// [T][k] device). The router selects the experts. An early weight copy is usable only for its matching expert.
     virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,
                         void* stream, std::string& err) = 0;
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer

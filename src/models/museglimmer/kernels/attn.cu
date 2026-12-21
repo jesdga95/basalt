@@ -6,6 +6,8 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include "attn_split.cuh"
+#include "kv_fp4.cuh"
+#include "stq_pair_common.cuh"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -73,9 +75,8 @@ __device__ __forceinline__ void warm_keys(const Prep& p, int rows) {
     if (lo < 0) lo = 0;
     if (lo >= pos) return;
     const SegKv& c = seg_kv(p.kv, r);
-    const int eb = p.kv_type == KvType::F16 ? 2 : 1;
-    const int64_t codes = (int64_t) p.sh.n_kv * kHeadDim * eb;
-    const int64_t len = p.kv_type == KvType::I8 ? (codes + (int64_t) p.sh.n_kv * (kHeadDim / kKvGroup) * 2 + 15) / 16 * 16 : codes;
+    const int64_t len = kv_cell_bytes(p.kv_type, p.sh.n_kv, kHeadDim);
+    const int64_t codes = p.kv_type == KvType::N4 ? len : (int64_t) p.sh.n_kv * kHeadDim * (p.kv_type == KvType::F16 ? 2 : 1);
     const int64_t ks = c.cs ? c.cs : codes, vs = c.vcs ? c.vcs : codes;
     const int L = (int) ((len + 127) / 128) + 1;   // a cell's lines, one more for a cell across a line
     const int64_t n = (pos - lo) * 2 * L;
@@ -136,6 +137,23 @@ __global__ void __launch_bounds__(128) prep_kernel(Prep p, int rows) {
         o[1] = __floats2half2_rn(x[2], x[3]);
         return;
     }
+    if (p.kv_type == KvType::N4) {   // the group of 16 (4 lanes): its E4M3 scale and the codes against it, two bytes a lane
+        constexpr int rb = kHeadDim / 2;   // a head's code bytes
+        float amax = 0.f;
+#pragma unroll
+        for (int i = 0; i < D; ++i) amax = fmaxf(amax, fabsf(x[i]));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const uint32_t sb = kv4_scale_code(amax);
+        const float sd = kv4_scale_value(sb);
+        uint32_t q[D];
+#pragma unroll
+        for (int i = 0; i < D; ++i) q[i] = kv4_code(fminf(fmaxf(__fdiv_rn(x[i], sd), -6.0f), 6.0f));
+        uint8_t* cell0 = base + (cs ? cell * cs : cell * kv_cell_bytes(KvType::N4, sh.n_kv, kHeadDim));
+        *reinterpret_cast<uint16_t*>(cell0 + head * rb + lane * 2) = (uint16_t) (q[0] | (q[1] << 4) | (q[2] << 8) | (q[3] << 12));
+        if ((lane & 3) == 0) cell0[sh.n_kv * rb + head * (kHeadDim / kKvGroup4) + (lane >> 2)] = (uint8_t) sb;
+        return;
+    }
     uint8_t* codes = base + kv_elem(cs, cell, sh.n_kv, head, kHeadDim, 1) + lane * D;
     if (p.kv_type == KvType::F8) {   // unit scale, saturating
         uint32_t w = 0;
@@ -174,6 +192,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     bk::pdl_launch_dependents();   // the product after it stages its weights while the attention ends
     bk::pdl_wait();
     __shared__ float wt[kMaxChunks], ls[kMaxChunks], wmax[kHeadDim / 32];
+    __shared__ float fwht_sm[kHeadDim];
     __shared__ float inv_l;
     const LayerShape& sh = a.sh;
     constexpr int hd = kHeadDim;
@@ -214,15 +233,23 @@ __global__ void __launch_bounds__(kHeadDim) attn_merge_kernel(Attn a, int rows) 
     for (int c = 0; c < kMaxChunks; ++c)
         if (c < sp.chunks) A += pv[c] * wt[c];
     const float o = A * inv_l * (1.0f / (1.0f + expf(-gt)));
-    static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+    if (a.stq_suh) {
+        const float sv = __half2float(__ushort_as_half(a.stq_suh[(size_t) head * hd + d]));
+        const float v = stq_detail::fwht128(o * sv, fwht_sm, d);
+        stq_detail::split128_hi(v, wmax, reinterpret_cast<__half*>(a.stq_hi), a.stq_inv, 0, a.stq_r0 + r, a.stq_T,
+                                sh.n_head * hd, head, (unsigned) d);
+    } else {
+        static_cast<uint16_t*>(a.act)[((size_t) r * sh.n_head + head) * hd + d] = bk::bf16_from_f32(o);
+    }
 }
 
 // grid (layer, k / v): a block copies its cache's cells of the path in order
 __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     const SegKv& c = t.c[blockIdx.x];
     uint8_t* base = static_cast<uint8_t*>(blockIdx.y ? c.v : c.k);
-    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : t.cell_bytes;
-    const int n4 = (int) (t.cell_bytes / 4);
+    const int cb = t.cell_bytes[blockIdx.x];
+    const int64_t stride = (blockIdx.y ? c.vcs : c.cs) ? (blockIdx.y ? c.vcs : c.cs) : cb;
+    const int n4 = cb / 4;
     for (int k = 1; k < t.len; ++k) {
         if (t.path[k] == k) continue;
         const uint32_t* src = reinterpret_cast<const uint32_t*>(base + ((t.w0 + t.path[k]) % c.cap) * stride);
@@ -265,7 +292,9 @@ void rope_tables(int hd, int rot, double base, int64_t positions, float* lo, flo
 
 void tree_compact(const TreeCompact& t, void* stream) {
     if (t.len <= 1 || t.n <= 0) return;
-    if (t.n > kTreeLayers || t.cell_bytes % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+    if (t.n > kTreeLayers) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
+    for (int l = 0; l < t.n; ++l)
+        if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
     tree_compact_kernel<<<dim3((unsigned) t.n, 2), 256, 0, (cudaStream_t) stream>>>(t);
     check("tree_compact");
 }
