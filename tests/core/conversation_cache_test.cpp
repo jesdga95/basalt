@@ -243,10 +243,15 @@ int run_conversation_cache_test() {
             return parked;
         };
         ConversationCache cache(0, 1);
-        cache.put_slot(recyclable(1), 1);
+        auto first = recyclable(1);
+        first.kv[0].v.resize(17, 1);   // a tail that cannot be recycled
+        const size_t first_bytes = first.bytes();
+        cache.put_slot(std::move(first), 1);
         cache.put_slot(recyclable(2), 1, segment);
         check(cache.segment_pool().bytes() == segment && cache.size() == 1,
               "ordinary replacement recycles the discarded image without occupying a cache slot");
+        check(cache.take_freed() == first_bytes - segment,
+              "the un-recycled tail and metadata count as freed, the full recycled segment does not");
         auto incoming = cache.take(0);
         check(incoming.kv[0].k.size() == segment, "take leaves incoming bytes intact until restore ends");
         cache.recycle_slot(std::move(incoming), segment);
@@ -481,6 +486,21 @@ int run_conversation_cache_test() {
         check(!cache.put(std::move(huge)), "oversized image rejected");
         check(cache.size() == 1, "oversized put leaves cache unchanged");
         check(!cache.make_room(0, one*2+1), "held larger than budget cannot underflow");
+    }
+    {
+        // The park's admission verdict is whether the RAM tier could hold the image at all: a momentary
+        // shortage and a never-can-fit read the same to the park route, eviction being the tier's job.
+        const size_t one = image({1,2,3}).bytes();
+        ConversationCache off(0, 4);
+        check(!off.holds(one), "a tier of no budget holds nothing");
+        ConversationCache half(one, 4);
+        check(half.holds(one), "an image of the whole budget fits the tier");
+        check(!half.holds(one+1), "an image over the budget cannot be held");
+        check(!half.holds(one, one/2), "an in-flight image takes the tier's room");
+        check(!half.holds(0, one*2), "held over the budget admits nothing");
+        ConversationCache full(one*2, 4);
+        check(full.put(image({1,2,3})), "half the tier filled");
+        check(full.holds(one), "room one eviction away is still room");
     }
     {
         // MAIN -> SUB (9 turns) -> MAIN with 4 slots.  Every SUB turn parks the previous turn's live state

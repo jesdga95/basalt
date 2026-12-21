@@ -13,8 +13,9 @@
 #     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
 #     features, and the fallback exists for tests.
 # speculation components that need no GPU.
-add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp)
+add_library(spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp src/spec/draft_vocab.cpp)
 target_include_directories(spec PUBLIC include)
+target_link_libraries(spec PUBLIC platform)
 if(BUILD_TESTING)
   add_executable(spec_tests
     tests/spec/spec_suite_main.cpp
@@ -23,6 +24,12 @@ if(BUILD_TESTING)
     tests/spec/draft_policy_test.cpp)
   target_link_libraries(spec_tests PRIVATE spec)
   basalt_cpu_test(NAME spec_tests COMMAND spec_tests)
+  add_executable(spec_draft_vocab_test tests/spec/draft_vocab_test.cpp)
+  target_link_libraries(spec_draft_vocab_test PRIVATE spec)
+  basalt_cpu_test(NAME spec_draft_vocab_test COMMAND spec_draft_vocab_test)
+  add_executable(spec_draft_ctx_test tests/spec/draft_ctx_test.cpp)
+  target_link_libraries(spec_draft_ctx_test PRIVATE spec)
+  basalt_cpu_test(NAME spec_draft_ctx_test COMMAND spec_draft_ctx_test)
 endif()
 if(BUILD_TESTING)
   # header-only serve/program policy tests (CPU)
@@ -30,8 +37,10 @@ if(BUILD_TESTING)
     tests/program/program_header_suite_main.cpp
     tests/program/conv_cache_test.cpp
     tests/program/prefix_anchor_test.cpp
+    tests/program/park_mount_test.cpp
     tests/program/prompt_parts_test.cpp
     tests/program/batch_plan_test.cpp
+    tests/program/park_route_test.cpp
     tests/program/media_cache_test.cpp)
   target_include_directories(program_header_tests PRIVATE src include)
   target_link_libraries(program_header_tests PRIVATE platform warnings)
@@ -40,7 +49,8 @@ if(BUILD_TESTING)
   add_executable(kernels_header_tests
     tests/kernels/kernels_header_suite_main.cpp
     tests/kernels/bf16_bits_test.cpp
-    tests/kernels/route_lossy_test.cpp)
+    tests/kernels/route_lossy_test.cpp
+    tests/kernels/sampler_rows_batchable_test.cpp)
   target_include_directories(kernels_header_tests PRIVATE include)
   basalt_cpu_test(NAME kernels_header_tests COMMAND kernels_header_tests)
 endif()
@@ -142,7 +152,7 @@ target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 if(BASALT_ARM64)
   basalt_arm64_kernels_cpu()   # the NEON kernels in place of the x86 ones (cmake/arm64.cmake)
   # deferred to the end of this file, when every target and test exists: the x86 kernels' own tests are not built
-  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_cpu_parity exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
+  cmake_language(DEFER CALL basalt_arm64_disable avx_bench exl3_gpu_parity iq_avx2_test iq1_avx2_test iq_avx512_test nvfp4_cpu_rows_test kq_cpu_rows_test router_dot_parity)
 endif()
 if(BUILD_TESTING)
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
@@ -231,7 +241,7 @@ add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)
 set_target_properties(prefill_fp4 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_fp4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_fp4 PUBLIC mmq ${_gpu_runtime_target})
-add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu)
+add_library(prefill_mxfp8 STATIC src/prefill/moe_mxfp8.cu src/prefill/mx8_dense.cu)
 set_target_properties(prefill_mxfp8 PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(prefill_mxfp8 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(prefill_mxfp8 PUBLIC core ${_gpu_runtime_target})
@@ -242,6 +252,10 @@ if(BUILD_TESTING)
   target_link_libraries(moe_mxfp8_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME moe_mxfp8_test COMMAND moe_mxfp8_test)
   set_tests_properties(moe_mxfp8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(mx8_dense_test tests/kernels/mx8_dense_test.cpp)
+  target_link_libraries(mx8_dense_test PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mx8_dense_test COMMAND mx8_dense_test)
+  set_tests_properties(mx8_dense_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(qwen4_mx8_prefill_parity tests/kernels/qwen4_mx8_prefill_parity.cpp)
   target_link_libraries(qwen4_mx8_prefill_parity PRIVATE prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME qwen4_mx8_prefill_parity COMMAND qwen4_mx8_prefill_parity)

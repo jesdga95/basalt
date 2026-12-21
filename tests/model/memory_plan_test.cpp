@@ -455,11 +455,29 @@ int main() {
     {
         using basalt::core::verify_detail::gdn_keep_heads;
         using basalt::core::verify_detail::gdn_stream_saving;
+        using basalt::core::verify_detail::gdn_peer_cc_supported;
         const basalt::core::ModelGeometry g;
         CHECK(gdn_keep_heads(g, 600e9, 400e9) == 10);
         CHECK(gdn_keep_heads(g, 1000e9, 100e9) == 0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 1) > 0.0);
         CHECK(gdn_stream_saving(1e6, 600e9, 400e9, 8) < 0.0);
+        // the GDN split only on a peer of this build's compute capability
+        CHECK(gdn_peer_cc_supported(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
+        CHECK(!gdn_peer_cc_supported(8, 9) && !gdn_peer_cc_supported(8, 6) && !gdn_peer_cc_supported(8, 0));
+        CHECK(!gdn_peer_cc_supported(0, 0));
+        // compiled peer cubins follow PEER_ADA / PEER_AMPERE build options
+        CHECK(basalt::core::cuda_cc_peer_compiled(basalt::core::kCudaCCMajor, basalt::core::kCudaCCMinor));
+        CHECK(!basalt::core::cuda_cc_peer_compiled(7, 5) && !basalt::core::cuda_cc_peer_compiled(0, 0));
+#ifdef BASALT_PEER_ADA
+        CHECK(basalt::core::cuda_cc_peer_compiled(8, 9));
+#else
+        CHECK(!basalt::core::cuda_cc_peer_compiled(8, 9));
+#endif
+#ifdef BASALT_PEER_AMPERE
+        CHECK(basalt::core::cuda_cc_peer_compiled(8, 6) && basalt::core::cuda_cc_peer_compiled(8, 0));
+#else
+        CHECK(!basalt::core::cuda_cc_peer_compiled(8, 6) && !basalt::core::cuda_cc_peer_compiled(8, 0));
+#endif
         constexpr uint64_t kTier = 512 * kMiB, kPin = 640 * kMiB, kSplit = 300 * kMiB, kPrompt = 200 * kMiB;
         using basalt::models::qwen4exp::engine_local::peer_keep_bytes;
         using basalt::models::qwen4exp::engine_local::PeerKeep;
@@ -542,6 +560,49 @@ int main() {
         MemoryPlan p;
         plan_tier_card(c, t, 10, "made-up: not enough device memory for the expert tier", p);
         CHECK(p.why == "made-up: not enough device memory for the expert tier" && p.cards.size() == 1 && p.cards[0].experts == 0);
+    }
+    // homes beside a prompt's staging of the experts they leave off the card (TierAsk::per_off, ExpertTier::Reserve::per_off):
+    // h x 40 MiB and 8 MiB for each of the other 64 - h, beside the homes' 1000 MiB: room for 15 homes in 2000 MiB
+    {
+        TierAsk t;
+        t.blob.assign(10, 4 * kMiB);
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 1000 * kMiB;
+        t.beside_homes = 500 * kMiB;
+        t.modules = 100 * kMiB;
+        t.per_off = 8 * kMiB;
+        t.ram_reserve = 4096 * kMiB;
+        t.host_total = 1ull << 40;
+        t.host_available = 1ull << 40;
+        t.free = 2000 * kMiB;
+        CHECK(plan_tier(t).room == 15);   // the homes the card has room for (RAM holding every expert leaves it copies)
+        t.per_off = 0;   // none: the homes alone beside their reserve
+        CHECK(plan_tier(t).room == 25);
+    }
+    // cgroup limit with a large host --ram-reserve-mib: 115 GiB host, 72 GiB cgroup, 32 GiB reserve keeps all cold
+    // experts in RAM (f.file == 0); a tight 40 GiB host with the same 72 GiB cgroup spills to file
+    {
+        TierAsk t;
+        t.blob.assign(10, 80 * kMiB);   // 800 MiB per slot across 10 layers; 64 experts = 50 GiB
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.free = 4096 * kMiB;
+        t.ram_reserve = 32 * kGiB;
+        t.host_total = 128 * kGiB;
+        t.host_available = 115 * kGiB;
+        t.cgroup_available = 72 * kGiB;
+        t.cgroup_limit = 72 * kGiB;
+        TierFit f = plan_tier(t);
+        CHECK(f.file == 0 && f.ram > 0);
+        t.host_available = 40 * kGiB;
+        f = plan_tier(t);
+        CHECK(f.file > 0);
     }
     // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
     // homes the same on every second card, and the main card's tier leaves them to the second cards

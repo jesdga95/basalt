@@ -93,7 +93,7 @@ class PleFp8Test(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "t.safetensors"
             path.write_bytes(struct.pack("<Q", len(hb)) + hb + data)
-            ple = S.PleFp8(str(path), chunk_rows=4)
+            ple = S.PleFp8(str(path), chunk_rows=4, dim=S.PLE_DIM)
             self.assertEqual(ple.rows, 8)
             self.assertAlmostEqual(ple.scale, float(np.array([0x3C23 << 16], np.uint32).view(np.float32)[0]), places=9)
             got = b"".join(S._ple_job(j) for j in ple.jobs())
@@ -104,7 +104,7 @@ class PleFp8Test(unittest.TestCase):
                 self.assertEqual(b"".join(ple.chunks(pool, depth=2)), want)
 
             # the same table as IQ4_NL rows: 90 bytes a row and the type the engine's own PLE rows are
-            iq = S.PleFp8(str(path), chunk_rows=4, quant="iq4_nl")
+            iq = S.PleFp8(str(path), chunk_rows=4, quant="iq4_nl", dim=S.PLE_DIM)
             self.assertEqual(iq.row_bytes, 90)
             self.assertEqual((iq.type_name, iq.type_id), ("IQ4_NL", 20))
             self.assertEqual(iq.nbytes, iq.rows * 90)
@@ -112,19 +112,19 @@ class PleFp8Test(unittest.TestCase):
                                for a in shards)
             self.assertEqual(b"".join(S._ple_job(j) for j in iq.jobs()), want_iq)
             with self.assertRaises(S.ConvertError):
-                S.PleFp8(str(path), quant="q4_0")
+                S.PleFp8(str(path), quant="q4_0", dim=S.PLE_DIM)
 
             # a consolidated release spreads the shards over several files; the scale sits in one of them
             a, b = Path(tmp) / "a.safetensors", Path(tmp) / "b.safetensors"
             write(a, [(stem + "shard_1.weight", shards[1], "F8_E4M3")])
             write(b, [(stem + "weight_scale", scale_bf16, "BF16"), (stem + "shard_0.weight", shards[0], "F8_E4M3")])
-            split = S.PleFp8([str(a), str(b)], chunk_rows=4)
+            split = S.PleFp8([str(a), str(b)], chunk_rows=4, dim=S.PLE_DIM)
             self.assertEqual(split.rows, 8)
             self.assertEqual(b"".join(S._ple_job(j) for j in split.jobs()), want)
             # a missing shard is refused, not silently dropped
             write(a, [(stem + "shard_2.weight", shards[1], "F8_E4M3")])
             with self.assertRaises(S.ConvertError):
-                S.PleFp8([str(a), str(b)])
+                S.PleFp8([str(a), str(b)], dim=S.PLE_DIM)
 
 
 class BoundedImapTest(unittest.TestCase):

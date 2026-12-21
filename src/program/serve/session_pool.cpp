@@ -54,9 +54,14 @@ bool SessionRuntime::reserve_checkpoints() {
     // a request and a deferred save still need after it.
     const size_t held = basalt::core::CheckpointBytes::allocator_type::reserved_bytes() / bytes;
     bool known = false;
-    const uint64_t budget = basalt::platform::ram_budget(&known);
     const uint64_t reserve_ram = basalt::platform::ram_reserve();
-    const uint64_t free_ram = known ? budget + reserve_ram : 0;
+    basalt::platform::HostMemory hm;
+    const bool have_hm = basalt::platform::host_available_memory(hm);
+    const uint64_t budget = have_hm ? basalt::platform::ram_usable(hm, reserve_ram, true)
+                                    : basalt::platform::ram_budget(&known);
+    if (have_hm) known = true;
+    const uint64_t eff_reserve = have_hm ? basalt::platform::effective_ram_reserve(hm, reserve_ram, true) : reserve_ram;
+    const uint64_t free_ram = have_hm ? hm.pinnable : (known ? budget + reserve_ram : 0);
     const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
     size_t pool = asked;
     if (known) {
@@ -70,7 +75,7 @@ bool SessionRuntime::reserve_checkpoints() {
                            "checkpoint, %llu MiB kept by --ram-reserve-mib, --checkpoint-pool-mib %lld fits "
                            "fewer than two with the load's headroom",
                            (unsigned long long) (free_ram >> 20), (double) bytes / 1048576.0,
-                           (unsigned long long) (reserve_ram >> 20), (long long) o.checkpoint_pool_mib);
+                           (unsigned long long) (eff_reserve >> 20), (long long) o.checkpoint_pool_mib);
         check_pool = 0;
         check_bytes = 0;
     } else if (pool + 1 > held &&
@@ -151,17 +156,21 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     const int64_t tokens = (int64_t) ids.size();
     const size_t est = session().running_bytes() + session().cells_bytes(tokens) + ids.size() * sizeof(int32_t) +
                        imgs.size() * sizeof(ImgKey);
-    const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
-                                     basalt::platform::ram_reserve()});
+    const auto floor = basalt::core::ConversationFloor::combine(
+        untiered_park_floor(), disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
     if (!keep) ++park_figures.not_stored;   // below the token minimum: never stored, and until now silent
     const size_t warm_credit = park_warm_credit(tokens, active_slot());
+    // --conversation-cache-park-mode stream: the disk tier takes the park, so no RAM is asked for its image. A pool
+    // slot's park is outside the RAM tier's byte budget, so only the mode keeps it out of RAM here.
+    const bool stream_park = park_prefers_stream();
     const bool merge_solo = b == 0 && slot0_solo() && solo_cvec() == cvec;
-    bool to_ram = keep && slot_park_fits(est, cks, merge_solo, warm_credit) &&
-        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor);
-    if (keep && !to_ram) {
+    basalt::core::Admission ram_why;
+    bool to_ram = keep && !stream_park && slot_park_fits(est, cks, merge_solo, warm_credit) &&
+        capture_admit(est - std::min(est, warm_credit) + park_prefault_inflight_bytes(), floor, &ram_why);
+    if (keep && !stream_park && !to_ram) {
         shed_park_pool();
-        to_ram = slot_park_fits(est, cks, merge_solo) && capture_admit_shedding(est + park_prefault_inflight_bytes(), floor);
+        to_ram = slot_park_fits(est, cks, merge_solo) && capture_admit_shedding(est + park_prefault_inflight_bytes(), floor, &ram_why);
     }
     size_t bytes = 0;
     if (to_ram) {
@@ -186,6 +195,7 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
                                   (unsigned long long) (lock.skipped >> 20));
             for (auto& sc : conversations->take_spilled())
                 if (!disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec)) disk.put(std::move(sc), disk_queue_cap());
+            release_park_heap();
         } else {
             if (!e.empty()) basalt::log::warn("basalt serve", "KV pool: %s's idle conversation could not be captured (%s)", who.c_str(), e.c_str());
             to_ram = false;
@@ -194,14 +204,20 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
     // RAM short and not on disk yet: written straight to the disk tier. A session that streams its cells writes it from
     // the session; any other captures its image, held only until the writer has it. Either needs only the RAM guard's
     // floor, not the RAM tier's.
-    const uint64_t guard = std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve());
+    const basalt::core::ConversationFloor guard = guard_park_floor();
     bool to_disk = false, written = false, beside_failed = false;
     const bool stored = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
     if (!to_ram && !stored && keep && disk.enabled() && tokens >= disk_min_floor()) {
+        bool refused_before = false;
         if (session().streams_cells()) {
             std::string se;
-            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true, in_window_ ? nullptr : &beside_failed);
-        } else if (disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
+            written = write_streamed(ids, imgs, cks, cvec, guard, "disk write", se, true,
+                                     in_window_ ? nullptr : &beside_failed, &refused_before);
+        }
+        // a model that copies its cells gets the image, and so does a stream refused before it began: the route of
+        // the single way Basalt had before --conversation-cache-park-mode
+        if (!written && (!session().streams_cells() || basalt::program::serve::park_asks_other_route(written, refused_before)) &&
+            disk.fits(est, disk_queue_cap()) && disk.takes(est, disk_queue_cap()) && capture_admit(est, guard)) {
             basalt::core::SavedConversation image;
             std::string e;
             if (capture(image, ids, imgs, {}, cvec, e)) {
@@ -219,10 +235,12 @@ bool SessionRuntime::pool_park(int b, bool yield, bool* failed) {
         set_active(active);
         double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
         const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
-        if (noted != since)
+        if (noted != since) {
+            const uint64_t shown_floor = ram_why.floor > 0 ? ram_why.floor : floor.host;
             basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens stays in VRAM: neither RAM (%zu MiB "
                               "above the %llu MiB floor) nor the disk tier keeps it; %s", who.c_str(), (long long) tokens,
-                              est >> 20, (unsigned long long) (floor >> 20), sessions_[0]->kv_pool_line().c_str());
+                              est >> 20, (unsigned long long) (shown_floor >> 20), sessions_[0]->kv_pool_line().c_str());
+        }
         noted = since;
         return false;
     }
@@ -271,7 +289,10 @@ basalt::model::Result SessionRuntime::pool_back(int b, int64_t positions, bool s
         pool_park(idle.second, false, &beside_failed);
         if (beside_failed) return {basalt::model::Status::Error, kBesideFailed};
         r = s.kv_back(positions);
-        if (r.status != basalt::model::Status::Refused) return r;
+        if (r.status != basalt::model::Status::Refused) {
+            if (r.ok()) s.kv_room_take();
+            return r;
+        }
     }
     return r;
 }
@@ -350,7 +371,10 @@ bool SessionRuntime::expire_idle_conversations() {
         if (pool_park(b, false, &failed)) ++left;
         if (failed) break;
     }
-    if (left > 0) kv_ceiling_note();
+    if (left > 0) {
+        if (!sessions_.empty()) sessions_[0]->kv_room_take();
+        kv_ceiling_note();
+    }
     return left > 0;
 }
 

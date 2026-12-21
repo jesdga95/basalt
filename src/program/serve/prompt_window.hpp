@@ -40,6 +40,14 @@ bool prompt_first_windows(Slots& slots, Halted halted, Ready ready, Next next) {
     return true;
 }
 
+/// True when a fresh between-chunks admission read should let newly admitted slots take a bounded first turn before chunk 1.
+inline bool prompt_first_windows_before_read(bool batch_running, int64_t remaining, int window_rows,
+                                             int64_t between_min_rows, int beside_rows) {
+    if (!batch_running || window_rows <= 0 || beside_rows <= window_rows) return false;
+    const int64_t floor = between_min_rows > 0 ? between_min_rows : (int64_t) window_rows;
+    return remaining >= floor;
+}
+
 /// Apply leading stops for active slots. Lines that change nothing a window runs are passed over and stay in the queue
 /// for dispatch: "TRACE" (its trace_reply is a no-op once a window's gaps_flush answered it), a held prompt's PFREE, and
 /// a stop for a slot that is not running (one that ended meanwhile, or the slot being admitted). The server sends PFREE
@@ -56,8 +64,9 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
         slots[(size_t) b].stop = true;
         lines.erase(lines.begin() + (long) i);
     }
+    // A swapped-out slot cannot decode until KV room returns; only a pending BSTOP still needs a round to cancel it.
     for (const Slot& s : slots)
-        if (s.active) return true;
+        if (s.active && (!s.swapped || s.stop)) return true;
     return false;
 }
 
@@ -68,7 +77,7 @@ template <class Slot>
 bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     prompt_window_queue(lines, slots);
     for (const Slot& s : slots)
-        if (s.active) return true;
+        if (s.active && (!s.swapped || s.stop)) return true;
     return false;
 }
 

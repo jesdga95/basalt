@@ -20,6 +20,7 @@ from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vi
 from serve.util.config_json import load_config_json
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
+from serve.util.text import THINK_CLOSE_MAX, valid_think_close, valid_think_close_seq
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
@@ -410,6 +411,9 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
         if word in ("--gpu", "--gpu-mode", "--gpu-share"):
             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")
         if known is not None and word.startswith("--") and word not in known:
+            models = flag_table.facts(ENGINE_FLAGS[word[2:]]).get("models") if word[2:] in ENGINE_FLAGS else None
+            if models:      # a flag of the table whose models this build left out (BASALT_MODELS)
+                raise ValueError(f"{where}: {word} is for {', '.join(models)}, which this engine build left out")
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 
@@ -483,9 +487,12 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
+def slots_text(slots: int, per_slot: int, kv_pool: str, requested: int | None = None) -> str:
     """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
-    return f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
+    line = f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
+    if requested and requested > slots:
+        line += f" (requested --max-running {requested}, check KV capacity with --kv-pool {kv_pool})"
+    return line
 
 
 def with_spec(items: list[str], spec) -> list[str]:
@@ -592,6 +599,12 @@ def checked_sampling(req: dict) -> None:
         value = req.get(key)
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
+    tc = req.get("think_close")
+    if tc is not None and not valid_think_close(tc):
+        raise ValueError(f"think_close: expected an integer -1..{THINK_CLOSE_MAX}, not {tc!r}")
+    tcs = req.get("think_close_seq")
+    if tcs is not None and not valid_think_close_seq(tcs):
+        raise ValueError(f"think_close_seq: expected 1 to 4 comma-separated token ids 0..{THINK_CLOSE_MAX}, not {tcs!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
@@ -662,6 +675,12 @@ def sampling_option(key: str):
 SAMPLING_NAMES = {"temperature": "temp", "presence_penalty": "pres", "frequency_penalty": "freq",
                   "repetition_penalty": "rep", "thinking_temperature": "think_temp"}   # the console's short names
 SAMPLING_OFF = {"min_p": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1, "top_k": -1}
+
+
+def unfiltered_penalty(defaults: dict) -> bool:
+    return (defaults.get("repetition_penalty", 1) > 1 and defaults.get("penalty_last_n", 64) > 0
+            and defaults.get("temperature", 1) > 0 and defaults.get("top_k", 0) <= 0
+            and defaults.get("top_p", 1) == 1 and defaults.get("min_p", 0) == 0)
 
 
 def sampling_items(effective: dict) -> list[str]:

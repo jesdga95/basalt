@@ -4,8 +4,10 @@ from __future__ import annotations
 import queue
 import time
 
+from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
 from serve.engine.errors import EngineDied, EngineError
+from serve.engine.media_file import MEDIA_NEEDED, MediaFile
 from serve.prompt import PromptText
 from serve.engine.process_control import ProgressDeadline, _WAKE, _attach_wake
 from serve.engine.process_lines import request_err
@@ -23,6 +25,10 @@ class EngineSolo:
         `stamps` (a dict): the request's `admitted` time (time.time()) is set in it when the engine first starts reading
         its prompt, and taken back should the KV pool send it back to wait; a later pass keeps the first one."""
         self.net_read = None
+        if isinstance(embeddings, MediaFile):
+            yield from self._generate_media(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
+                                            stamps)
+            return
         fallback = getattr(embeddings, "legacy_path", None)
         if fallback is None:
             yield from self._generate_once(ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session,
@@ -41,7 +47,41 @@ class EngineSolo:
                 yield from self._generate_once(ids, max_new, sampling, cancel, fallback(), session, stop_soon,
                                                pin_session, stamps)
 
+    def _generate_media(self, ids, max_new, sampling, cancel, media: MediaFile, session, stop_soon, pin_session, stamps):
+        """A request with pictures or videos. Those the engine has read before go by name; when it has to read one again
+        (its conversation is gone) it says so, and the request is sent again with their rows. That can happen after the
+        first token, when the request moved from the solo run to a slot: it goes on after the tokens it has."""
+        if isinstance(ids, PromptText):
+            ids, max_new = ids.resolve(int(max_new), self.max_context)
+        started = False
+        while True:
+            out = []
+            try:
+                for token in self._generate_once(ids, max_new, sampling, cancel, media, session, stop_soon, pin_session,
+                                                 stamps):
+                    if token is not None:
+                        out.append(token)
+                        if not started:
+                            started = True
+                            media.read()
+                    yield token
+                return
+            except EngineError as e:
+                if not str(e).startswith(MEDIA_NEEDED):
+                    raise
+                if cancel.is_set():
+                    return
+                if not media.supply(str(e)):
+                    raise
+            if out:
+                if sampling and sampling.get(GRAMMAR_KEY) and not sampling.get(GPROMPT_KEY):
+                    sampling = {**sampling, GPROMPT_KEY: len(ids)}     # where the prompt ends and the reply starts
+                ids, max_new = [*ids, *out], int(max_new) - len(out)
+                if max_new < 1:
+                    return
+
     def _generate_once(self, ids, max_new, sampling, cancel, embeddings, session, stop_soon, pin_session, stamps=None):
+        run = self._run
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         text = ids if isinstance(ids, PromptText) else None
@@ -64,7 +104,8 @@ class EngineSolo:
             head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
                 f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
             payload = f"{head} {','.join(str(int(t)) for t in ids)}\n"
-        proc, wlock = self.proc, self._wlock()
+        # A generator can be resumed or closed after restart. Keep both directions on its original child.
+        proc, wlock, lines = run.proc, run.wlock, run.lines
         try:
             with wlock:
                 proc.stdin.write(payload)
@@ -78,10 +119,13 @@ class EngineSolo:
         beat = time.monotonic()
         soft_sent = False
         lp = None                                         # the P line of the next T line (logprobs)
-        detach_cancel = _attach_wake(cancel, self.lines)
-        detach_stop = _attach_wake(stop_soon, self.lines)
+        detach_cancel = _attach_wake(cancel, lines)
+        detach_stop = _attach_wake(stop_soon, lines)
         try:
             while True:
+                if self._run is not run:
+                    done = True
+                    raise EngineDied("the engine restarted during the request")
                 if not soft_sent and stop_soon is not None and stop_soon.is_set():
                     if not self.can_stop:
                         return                            # an engine that cannot stop early: STOP and drain below
@@ -101,9 +145,9 @@ class EngineSolo:
                         done = True                       # nothing is listening: no STOP, no drain
                         raise self._silent(f"the engine said nothing for "
                                            f"{time.monotonic() - clock.progress_at:.0f} s during "
-                                           "the request")
+                                           "the request", run)
                 try:
-                    line = self.lines.get(timeout=min(wait, 0.5))     # polls plain Event; WakeEvent wakes at once
+                    line = lines.get(timeout=min(wait, 0.5))     # polls plain Event; WakeEvent wakes at once
                 except queue.Empty:
                     if cancel.is_set():
                         return
@@ -131,7 +175,7 @@ class EngineSolo:
                 elif line.startswith("PT ") and text is not None:   # the engine tokenized the text
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].lstrip("-").isdigit():
-                        text.set_counted(int(f[1]), int(f[2]))
+                        text.set_counted(int(f[1]), int(f[2]), self.max_context)
                         clock.pt(int(f[1]), int(f[2]))
                     yield None
                 elif line.startswith("PP "):
@@ -168,7 +212,7 @@ class EngineSolo:
         finally:
             detach_cancel()
             detach_stop()
-            if not done:                                  # consumer left early: STOP and drain to DONE
+            if not done and self._run is run:             # consumer left early: STOP and drain to DONE
                 if self.can_stop:
                     try:
                         with wlock:
@@ -185,10 +229,10 @@ class EngineSolo:
                     try:
                         if left is not None and left <= 0:
                             raise queue.Empty
-                        line = self.lines.get(timeout=left)
+                        line = lines.get(timeout=left)
                     except queue.Empty:
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
-                                           f"within {drain_allow:.0f} s") from None
+                                           f"within {drain_allow:.0f} s", run) from None
                     if line is _WAKE:
                         continue
                     if line is None or line.startswith("ERR"):
