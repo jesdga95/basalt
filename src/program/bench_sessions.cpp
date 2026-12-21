@@ -157,12 +157,12 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
         // fresh process and each prefill depth in its own, so every measurement is the first of its kind.
         struct Session {
             std::vector<std::string> decode;
-            std::vector<long long> depths;
+            std::vector<PrefillDepth> depths;
         };
         std::vector<Session> sessions;
         if (o.community) {
             sessions.push_back({o.decode, {}});
-            for (long long d : o.depths) sessions.push_back({{}, {d}});
+            for (const auto& d : o.depths) sessions.push_back({{}, {d}});
         } else {
             sessions.push_back({o.decode, o.depths});
         }
@@ -288,11 +288,10 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 results.push_back(std::move(r));
             }
             for (size_t pi = 0; pi < sess.depths.size() && !failed; ++pi) {
-                const long long depth = sess.depths[pi];
+                const auto [depth, n_body] = sess.depths[pi];
                 const auto& pre = prefill_parts[0];
                 const auto& body = prefill_parts[1];
                 const auto& post = prefill_parts[2];
-                const size_t n_body = std::max<size_t>(1, (size_t) std::llround((double) body.size() * (double) depth / (double) kPrefillBase));
                 std::vector<int64_t> ids(pre);
                 // a nonce below the vocabulary (the engine reports its size as logit_bias), so no prompt prefix repeats
                 const int64_t n_vocab = eng.info.count("logit_bias") ? std::atoll(eng.info["logit_bias"].c_str()) : 0;
