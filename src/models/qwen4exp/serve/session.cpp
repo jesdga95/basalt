@@ -721,6 +721,11 @@ Result Session::restore_cells(const std::vector<basalt::core::ConversationKv>& k
 }
 
 bool Session::copies_cells() const {
+    // A kv-disk session keeps its K/V in a per-slot KvDiskBacking (disk blocks + a pinned ring), not in
+    // the device cells that conversation_kv_copy moves.  Reusing another slot's resident cells would give
+    // this slot only the streamed prefix while its own disk tier still points at different blocks, so a
+    // kv-disk slot never adopts another slot's prefix: it reads the prompt in the slot that will decode it.
+    if (!e_.o.kv_disk.empty()) return false;
     return e_.o.batch > 1 && (!e_.draft_cells() || e_.batch_spec);
 }
 

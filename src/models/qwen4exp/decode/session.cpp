@@ -204,11 +204,33 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
+    // Each session owns its own KvDiskBacking (independent file, ring, staging and scale tables), including
+    // the extra batch slots.  Without this a slot's QsaState has kv_disk == null, so its streamed prefill
+    // falls into kv_stage_from_host with a stage pool that was never laid out for a non-disk session and
+    // crashes ("kv_stream: stage: invalid argument").  Mirror session_init's backing creation exactly.
+    if (!qsa_kv_disk_dir().empty() && g.n_qsa_layers() > 0 && qsa_kv_resident() > 0) {
+        const QsaShapes shapes = qsa_shapes(g);
+        const int64_t pages = (max_cells + shapes.page_size - 1) / shapes.page_size;
+        const int64_t slots = (std::max(qsa_kv_resident(), qsa_kv_resident_min()) + shapes.page_size - 1) / shapes.page_size;
+        if (slots < pages) {
+            s.kv_disk = new basalt::kernels::KvDiskBacking();
+            std::string kerr;
+            if (!s.kv_disk->init(qsa_kv_disk_dir(), (int) s.qsa_alloc, pages, shapes, kerr)) {
+                basalt::log::error("basalt", "kv_disk: slot init failed: %s", kerr.c_str());
+                delete s.kv_disk;
+                s.kv_disk = nullptr;
+                delete[] s.qsa_states;
+                s.qsa_states = nullptr;
+                return 0;
+            }
+        }
+    }
     QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {
+        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope, 0,
+                           s.kv_disk, (int) j) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
