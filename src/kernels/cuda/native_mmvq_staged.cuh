@@ -206,6 +206,24 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     if (n_in / F::DIV < F::BPI) {
         constexpr int ROWS = 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            // The row fits in one iteration. A warp starting beyond it
+            // contributes only zeros to the cross-warp sum.
+            constexpr int per_warp = F::BPI / WARPS;
+            const int nb = n_in / F::DIV;
+            if (nb <= 2 * per_warp) {
+                launch_pdl(native_mmvq_multi_kernel<F, NCOLS, 2, ROWS>, dim3(blocks), dim3(WARP, 2), 0, s, w, x, y, n_in,
+                           n_out);
+                return;
+            }
+            if constexpr (NCOLS >= 4) {
+                if (nb <= 3 * per_warp) {
+                    launch_pdl(native_mmvq_multi_kernel<F, NCOLS, 3, ROWS>, dim3(blocks), dim3(WARP, 3), 0, s, w, x, y,
+                               n_in, n_out);
+                    return;
+                }
+            }
+        }
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out);
     } else {
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, 1>, dim3(unsigned(n_out)), threads, 0, s, w, x, y, n_in,

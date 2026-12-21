@@ -745,7 +745,22 @@ int main(int argc, char** argv) {
     const int bad_off = sweep(false, s, off);
     basalt::kernels::native_mmvq_set_multi_exact(true);   // back to the default
     const int bad_mma = mma_section(s);
-    const int bad_q80 = q80_section(s) + q80_segments_section(s) + q80_heads_section(s) + q80_mma_edges_section(s);
+    // These short rows can give the exact same bits even with the
+    // negative control's two warps. Check them outside that sweep.
+    int short_diff = 0;
+    for (int k : {256, 480, 512, 544, 640, 768, 800}) {
+        const Case c{"Q8_0 short", 8, k, 2049, 32, 34, {0, -1}};
+        for (int t = 2; t <= 8; ++t) {
+            long long nf = 0, df = 0;
+            bool ran = false;
+            const long long diff = compare(c, t, s, nf, df, ran);
+            if (!ran || nf || diff) {
+                std::printf("Q8_0 short K=%d T=%d: %lld differences, %lld non-finite\n", k, t, diff, nf);
+                ++short_diff;
+            }
+        }
+    }
+    const int bad_q80 = short_diff + q80_section(s) + q80_segments_section(s) + q80_heads_section(s) + q80_mma_edges_section(s);
     if (do_bench) { bench(s); bench_q80(s); }
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",
