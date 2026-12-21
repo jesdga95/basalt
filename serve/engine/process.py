@@ -49,6 +49,9 @@ Protocol (one line each):
     `ENCM`, advertised by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
+    In any other GENI embeddings file each picture or video has a head with its identity ahead of its records; one that a
+    conversation of the engine has read may have the head alone (docs/architecture/serving.md), and
+    `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).

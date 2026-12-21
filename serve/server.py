@@ -440,6 +440,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         try:
             import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
         except ModuleNotFoundError as e:
+            if e.name == "tokenizer":                   # Basalt's own file, not a package uv installs
+                raise ModelError(f"{ROOT / 'tools' / 'tokenizer.py'} is missing: the Basalt tree is incomplete") from None
             raise ModelError(f"the tokenizer needs the Python package {e.name} "
                              f"(`uv sync` in {ROOT})") from None
         tok = Lazy(lambda: tokenizer_of(files))
