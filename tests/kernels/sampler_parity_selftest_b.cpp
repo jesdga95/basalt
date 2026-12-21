@@ -11,10 +11,13 @@ static int compact_parity() {
     std::vector<float> logits((size_t) nv * rows, -INFINITY);
     // The first row has finite mass below the compact prefix. It still counts towards top-p.
     std::fill_n(logits.begin(), nv, -9.f);
+    std::mt19937 rng(42);
     for (int t = 0; t < rows; ++t) {
         const int count = t == 0 ? 1024 : 65 + 3 * t;
-        for (int j = 0; j < count; ++j)
-            logits[(size_t) t * nv + (j * 4099 + t) % nv] = -(j % 8) * 0.125f;
+        for (int j = 0; j < count; ++j) {
+            const float jitter = t < rows / 2 ? 0.f : float(rng() & 255) / 2048.f;
+            logits[(size_t) t * nv + (j * 4099 + t) % nv] = -(j % 8) * 0.125f - jitter;
+        }
     }
     DeviceRows d(logits, rows, {}, 0);
     void* scratch = nullptr;
@@ -35,6 +38,21 @@ static int compact_parity() {
         std::vector<int> got(rows);
         check(cudaMemcpy(got.data(), d.o, rows * sizeof(int), cudaMemcpyDeviceToHost), "compact picks");
         for (int t = 0; t < rows; ++t) bad += got[t] < 0 || got[t] != want[t];
+        // Shift a pair to the front of a two-row window, keeping the same absolute counters.
+        constexpr int t = rows / 2;
+        auto pair = p;
+        pair.counter += t;
+        if (pair.n_drawn) {
+            pair.n_drawn = 1;
+            pair.drafts += t;
+            pair.q_ids += t * pair.q_n;
+            pair.q_p += t * pair.q_n;
+        }
+        check(cudaMemset(d.o, 0xfe, sizeof(int)), "clear shifted compact pick");
+        if (!try_sample_compact(d.l + t * nv, 2, nv, pair, d.o, scratch, bytes, nullptr)) ++bad;
+        int shifted;
+        check(cudaMemcpy(&shifted, d.o, sizeof(int), cudaMemcpyDeviceToHost), "shifted compact pick");
+        bad += shifted != got[t];
         return got[0];
     };
     for (int k : {33, 64, 0}) {
@@ -80,6 +98,15 @@ static int compact_parity() {
         p.draw_drafts = true;
         p.n_drawn = n, p.q_n = 4, p.q_ids = di, p.q_p = dp, p.drafts = dd;
         compare();
+        p.min_keep = 1;
+        p.top_p = .9f;
+        for (int k : {0, 33, 64}) {
+            p.top_k = k;
+            for (float min_p : {0.f, .005f}) {
+                p.min_p = min_p;
+                compare();
+            }
+        }
         p = plain;
         cudaFree(di);
         cudaFree(dd);

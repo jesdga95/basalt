@@ -44,8 +44,11 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   min-p and temperature. Overflow, an insufficient prefix or a threshold too close to call
   sends the entire window back to the full sampler with the same logits and counters.
 - **Drafting** uses target scores for verification. Greedy lookup keeps the matching prefix. For
-  eligible unseeded sampling, the drafter draws from up to four rescored tokens per step. It uses
-  probabilities on a 24-bit grid and stops the chain at the first change to its top pick. The target
+  eligible unseeded sampling, the drafter draws from up to four rescored tokens per step.
+  It scales the scores by the inverse temperature, rounds probabilities to a 24-bit grid
+  and stops the chain at the first change to its top pick. This applies to temperatures
+  0.5 to 1, top-p 0.85 to 1, min-p 0 to 0.02 and `min_keep=1`. Top-k must be 8 to 64
+  or disabled with top-p or min-p active. Penalties, masks and logprobs bypass it. The target
   accounts for those probabilities during acceptance and samples the residual on rejection.
   A fixed seed disables this proposal draw. Changing expert placement or prompt chunk boundaries
   can still change rounding, including when disabling the drafter frees space for more experts.

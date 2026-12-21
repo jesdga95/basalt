@@ -238,6 +238,10 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
         // The ordered sums and rounded quotients match sampled_tail_warp.
         __shared__ double plain[64], scaled[64], prefix[64], total;
         __shared__ int keep, result;
+        __shared__ int ids[drawn ? 64 : 1];
+        if constexpr (drawn) {
+            if (i < p.top_k) ids[i] = (int) item;
+        }
         __shared__ float mx;
         const float inv = 1.f / p.temperature;
         const float value = i < p.top_k ? wide_value((unsigned) (item >> 32)) : 0.f;
@@ -292,7 +296,14 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
             }
         }
         __syncthreads();
-        if (i == result) out[t] = (int) item;
+        if constexpr (drawn) {
+            if (i == 0) {
+                const int pick = ids[result];
+                out[t] = t < p.n_drawn && keep > 0
+                    ? drawn_pick(ids, [&](int j) { return scaled[j]; }, keep, p, t, pick)
+                    : pick;
+            }
+        } else if (i == result) out[t] = (int) item;
     } else {
         // n <= kWideChunks makes C=1. Retain the original double-precision
         // tree, including all 32 warp totals, and test the same strict boundary.
@@ -332,7 +343,7 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
         const double total = warp_incl[31];
         bool hit = i < n && u * total < prefix + term;
         if constexpr (drawn) {
-            // C=1 on the floor path. The same sparse overlaps and strict
+            // C=1 on both compact wide paths. The same sparse overlaps and strict
             // threshold as sampler_wide_out_kernel, one thread per sorted ID.
             if (t < p.n_drawn) {
                 __shared__ int pos[4], accepted;
@@ -392,10 +403,10 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     const bool bounded = p.top_k > 32 && p.top_k <= kSamplerNarrowMax &&
                          p.top_p > 0.f && p.top_p <= 1.f && p.min_p >= 0.f && p.min_p <= 1.f;
     const bool floor = p.top_k <= 0 && p.top_p == 1.f && p.min_p > 0.f && p.min_p <= 1.f;
-    const bool drawn = floor && p.draw_drafts && p.n_drawn > 0 && p.n_drawn < rows && p.q_n == 4 &&
-                       p.drafts && p.q_ids && p.q_p;
     const bool nucleus = p.top_k == 0 && p.top_p > 0.f && p.top_p < 1.f && p.min_p >= 0.f &&
                          p.min_p <= 1.f && p.min_keep == 1 && !p.logit_bias;
+    const bool drawn = p.draw_drafts && p.n_drawn > 0 && p.n_drawn < rows && p.q_n == 4 &&
+                       p.drafts && p.q_ids && p.q_p;
     if ((!bounded && !floor && !nucleus) || vocab != kCompactVocab || rows < 1 || rows > 32 ||
         !logits || !out || !scratch || (uintptr_t) scratch % alignof(CompactRow) ||
         bytes < (size_t) rows * sizeof(CompactRow) || p.greedy ||
@@ -411,13 +422,15 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     if (nucleus) {
         compact_limit<false, true><<<rows, kCompactGroups, 0, s>>>(r, p);
         compact_mass<<<dim3(kMassGroups, rows), kMassThreads, 0, s>>>(logits, p, r);
-        compact_draw<false, false, true><<<rows, kCompactCap, 0, s>>>(r, p, out);
+        if (drawn) compact_draw<false, true, true><<<rows, kCompactCap, 0, s>>>(r, p, out);
+        else compact_draw<false, false, true><<<rows, kCompactCap, 0, s>>>(r, p, out);
         return true;
     }
     if (bounded) compact_limit<true><<<rows, kCompactGroups, 0, s>>>(r, p);
     else compact_limit<false><<<rows, kCompactGroups, 0, s>>>(r, p);
     compact_collect<<<grid, kCompactThreads, 0, s>>>(logits, p, r);
-    if (bounded) compact_draw<true><<<rows, kCompactCap, 0, s>>>(r, p, out);
+    if (bounded && drawn) compact_draw<true, true><<<rows, kCompactCap, 0, s>>>(r, p, out);
+    else if (bounded) compact_draw<true><<<rows, kCompactCap, 0, s>>>(r, p, out);
     else if (drawn) compact_draw<false, true><<<rows, kCompactCap, 0, s>>>(r, p, out);
     else compact_draw<false><<<rows, kCompactCap, 0, s>>>(r, p, out);
     return true;
