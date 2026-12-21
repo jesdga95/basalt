@@ -1,0 +1,38 @@
+{
+  "submitter": "Absoluteliu",
+  "date": "2026-12-21",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 2000 Blackwell Generation Laptop GPU",
+      "vram_gib": 8,
+      "power_w": 115,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.4,
+      "sm_mhz": 2722,
+      "mem_mhz": 11001
+    }
+  ],
+  "ram_gib": 31,
+  "cpu": "AMD Ryzen 9 9955HX, 16 cores",
+  "ram_gbps": 58.7,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5362.1,
+  "prefill_64k_tps": 6199.8,
+  "decode_tps": 206.7,
+  "decode_conv_tps": 118.9,
+  "decode_struct_tps": 273.2,
+  "decode_prose_tps": 118.4,
+  "accept_conv_pct": 61.3,
+  "accept_struct_pct": 94.0,
+  "accept_prose_pct": 51.1,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

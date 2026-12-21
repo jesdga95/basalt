@@ -56,6 +56,7 @@
 #include "sampler_split.cuh"
 #include "sampler_sort.cuh"
 #include "sampler_wide.cuh"
+#include "sampler_compact.cuh"
 
 namespace basalt::kernels {
 

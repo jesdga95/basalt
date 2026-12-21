@@ -14,8 +14,12 @@
 //   2. the last of those blocks to finish picks one victim slot per miss with a CLOCK sweep (second chance) that
 //      never takes a slot this call uses, re-points the page table (old block -> -1, new block -> slot);
 //   3. a copy kernel reads the missed blocks from the host copy (zero-copy, over PCIe) into their slots.
-// Writers (`kv_append_*`) write the host copy always, and the slot only if the block is resident, so the slots
-// never go stale and nothing needs invalidating - not after a rejected draft, not on a conversation-cache resume.
+// Writers (`kv_append_*`) mirror into the host copy directly on the token path and on unaligned prompt appends,
+// updating the slot as well when the block is resident so resident slots never go stale. Page-aligned prompt appends
+// under `kv_mode == 1` write the staging pool and resident slots, then publish the new pages to the host copy via
+// `kv_save_to_host` on the history copy stream (complete before `Prefill::run` returns or invokes chunk callbacks).
+// Any path that overwrites `host` without updating mapped resident slots (snapshot restore, slot copy, prompt-split
+// state copy) must reset the residency map before the next prompt read so `kv_stage_selected` D2D reads stay coherent.
 //
 // A RING (the MTP drafter, which only ever reads its last `window` cells) uses the same host copy with a static
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
@@ -91,10 +95,33 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
 void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1, int64_t n_slots,
                   const QsaShapes& s, void* stream);
 
-/// Copy the first `n_blocks` blocks of the host copy into a fully resident (identity-layout) pool: the prompt
-/// path's staging of one layer. Not capturable (DMA).
-void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
+/// Copy the first `n_blocks` blocks of a linear host copy (`host.ring_blocks == 0`) into a fully resident
+/// (identity-layout) pool: the prompt path's staging of one layer. Returns false on ring-backed host pools or a CUDA
+/// submission error (without calling `std::exit`). Not capturable (DMA).
+bool kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream);
+
+/// Copy blocks `[b0, b1)` from an identity-layout staging pool back to a linear host copy (`host.ring_blocks == 0`)
+/// via async bulk DMA D2H. Returns false on ring-backed host pools or a CUDA submission error (without calling
+/// `std::exit`). Not capturable.
+bool kv_save_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
+                     const QsaShapes& s, void* stream);
+
+/// Whether `kv_stage_selected` supports `fmt` and `s` (every plane's page size is a multiple of 16 B and cell size is a
+/// multiple of 4 B).
+bool kv_stage_selected_ready(int fmt, const QsaShapes& s);
+
+/// Copy only the selected historical pages in `[0, past)` from a linear host copy (`host.ring_blocks == 0`) into an
+/// identity-layout staging pool (after top-k selection), preserving cells `>= past` already appended into a partial
+/// final page. When `resident` is non-null with valid pool pointers and `page_table`, pages already resident in VRAM
+/// (`page_table[page] >= 0`) are copied device-to-device instead of over PCIe from `host` (requires resident slots to
+/// match `host`, per the invariant at the top of this file). `page_mask` must hold at least
+/// `((past + page_size - 1) / page_size + 31) / 32` uint32_t entries. Supports all streamed KV formats (`kKvF16`,
+/// `kKvInt8`, `kKvQ4`, `kKvK8V5`). Returns false on invalid input, ring-backed host pools, or CUDA submission error
+/// (without calling `std::exit`). Not capturable.
+bool kv_stage_selected(const QsaAttnPools& stage, const KvHostPools& host, int fmt, const QsaShapes& s,
+                       int64_t past, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
+                       uint32_t* page_mask, void* stream, const QsaAttnPools* resident = nullptr);
 
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;

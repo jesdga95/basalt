@@ -148,20 +148,41 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
             return false;
         }
     }
-    const unsigned long long h = vmm::map(base_ + backed_, n, &out_of_memory_);
-    if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
-        unusable_ = !out_of_memory_;
-        err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be mapped";
-        return false;
+    // Cap each VMM extent so trim() can always reclaim unused tail VRAM even after a large single-shot grow.
+    constexpr uint64_t kMaxExtentBytes = 8ull << 20;
+    const uint64_t max_chunk = step_ >= kMaxExtentBytes ? step_ : ((kMaxExtentBytes + step_ - 1) / step_) * step_;
+    const uint64_t start = backed_;
+    const size_t first = extents_.size();
+    const auto undo = [&] {
+        while (extents_.size() > first) {
+            const Extent& e = extents_.back();
+            if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) {
+                unusable_ = true;
+                return;
+            }
+            extents_.pop_back();
+        }
+    };
+    uint64_t done = 0;
+    while (done < n) {
+        const uint64_t chunk = std::min(n - done, max_chunk);
+        const unsigned long long h = vmm::map(base_ + start + done, chunk, &out_of_memory_);
+        if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
+            undo();
+            if (!unusable_) unusable_ = !out_of_memory_;
+            err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be mapped";
+            return false;
+        }
+        extents_.push_back({start + done, chunk, h});
+        done += chunk;
     }
     bool idle = false;
-    if (!clear_extent(base_ + backed_, n, idle, (cudaStream_t) stream)) {
-        if (!idle) extents_.push_back({backed_, n, h});
-        unusable_ = !idle || !vmm::unmap(base_ + backed_, n, h);
+    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+        if (!idle) unusable_ = true;
+        else undo();
         err = "cannot initialize the array's new backing";
         return false;
     }
-    extents_.push_back({backed_, n, h});
     backed_ = want;
     return true;
 }
@@ -221,6 +242,13 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
     }
     backed_ = start + n;
     return true;
+}
+
+uint64_t ElasticArray::reclaimable(uint64_t bytes) const {
+    if (unusable_ || plain_ || !base_) return 0;
+    uint64_t freed = 0;
+    for (auto it = extents_.rbegin(); it != extents_.rend() && it->off >= bytes; ++it) freed += it->bytes;
+    return freed;
 }
 
 void ElasticArray::trim(uint64_t bytes, KvReservoir*) {

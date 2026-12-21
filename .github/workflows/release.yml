@@ -29,7 +29,29 @@ env:
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
+  # A release whose changelog entry is not complete (tools/check_changelog.py) stops here, before anything is built: the
+  # Summary line and the required sections, and against the history since the previous release tag, a `## Contributors`
+  # that names every pull request author and an `## Upgrading` that names every removed flag. The entry is read at the
+  # tag; the checker is the workflow's own, so rebuilding an older release (workflow_dispatch from main) checks it by
+  # today's rules, which exempt the entries written before the Summary line.
+  changelog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0   # every tag and the commits between them
+          persist-credentials: false
+      - name: Changelog entry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir "$RUNNER_TEMP/at-tag"
+          git archive "$TAG" docs/changelog | tar -x -C "$RUNNER_TEMP/at-tag"
+          python3 tools/check_changelog.py --release "$TAG" --history --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/at-tag/docs/changelog"
+
   build:
+    needs: changelog
     strategy:
       fail-fast: false
       matrix:

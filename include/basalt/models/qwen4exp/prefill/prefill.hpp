@@ -134,6 +134,10 @@ public:
     /// Share Rank 0's gathered PLE host rows with Rank 1 so TP=2 never double-reads the PLE table from SSD.
     void set_tp_ple_share(TpPleShare* share);
 
+    /// Host-to-device copy rate in GB/s for pricing streamed KV history staging. When unset (or <= 0), `init` uses
+    /// the card's fixed driver link estimate (`device_rates`).
+    void set_link_gbps(double gbps);
+
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
     static void set_pinned_share(double share);
@@ -268,6 +272,7 @@ public:
 private:
     struct Run;
     friend struct PrefillFusedRefusalTest;   // drives Run, Chunk and Experts directly, for the refusal test
+    friend struct PrefillCancelStreamSyncTest;   // inspects history_copy directly for deterministic drain tests
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
