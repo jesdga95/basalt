@@ -324,9 +324,13 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    // fl_.pos0 was captured against fl_.backing (the QsaState's disk backing at launch).  A slot's view
+    // can rebind qsa_states to its own backing while ss_->kv_disk still points at the source session's,
+    // so comparing SessionState pointers is not enough.  Only flush when the backing matches; otherwise
+    // this progress belongs to a different tier and must not drive this backing's flushed cursor.
     if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
         const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
-        if (!ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;
+        if (fl_.backing == ss_->kv_disk && !ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;
     }
     ms_commit += ms_since(t0);
     // tensor mode: rank 1's verifier commits the same rows (its own KV and states) in the same call

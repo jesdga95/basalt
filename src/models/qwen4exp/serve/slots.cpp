@@ -68,6 +68,11 @@ void Engine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    // The prefill path reads qsa_states[j].kv_disk (the slot's own backing), but the decode commit
+    // flushes ss_->kv_disk.  `v = ss` copies the main session's backing while qsa_states comes from the
+    // slot, so the two diverge: prefill advances slot A's flushed cursor and commit flushes the main
+    // cursor with A's progress ("un-flushed ring blocks wrapped").  Keep both on the slot's backing.
+    v.kv_disk = t.kv_disk;
     if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;

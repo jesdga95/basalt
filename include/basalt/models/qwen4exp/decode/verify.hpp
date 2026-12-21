@@ -586,6 +586,12 @@ private:
     /// one, -1 = an error.
     int serve_poll(PoolMultiFn pool, void* user, std::string& err);
     struct WindowFlight {
+        // The kv-disk backing this window's progress (pos0) was captured against.  A slot's view copies the
+        // SessionState but rebinds qsa_states to its own KvDiskBacking, so prefill can advance one backing
+        // while commit sees the main session's backing pointer.  Flushing the latter with the former's
+        // progress rewrites the wrong flushed_blocks cursor ("un-flushed ring blocks wrapped").  Compare
+        // backing identity, not SessionState identity (a view and its source share the latter).
+        const void* backing = nullptr;
         int T = 0;
         int64_t pos0 = 0;
         bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false;

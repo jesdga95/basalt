@@ -279,6 +279,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     if (auto f = take_post_launch()) f();
     gm.mark(15);
+    fl_.backing = ss.kv_disk;   // backing this window's progress belongs to, checked before the kv-disk flush
     fl_.T = T;
     fl_.pos0 = pos0;
     fl_.k = 0;
