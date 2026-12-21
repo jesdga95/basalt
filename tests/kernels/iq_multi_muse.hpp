@@ -2,10 +2,11 @@
 #pragma once
 
 // Compare the Muse decode path with the V1 launches, including graph replay.
-void check_muse_mma(int ty, int m, int n, cudaStream_t st, std::mt19937& rng, bool measure) {
+void check_muse_mma(int ty, int m, int n, cudaStream_t st, std::mt19937& rng, bool measure, int w_off = 0) {
     constexpr int cols = 16, sample_rows = 8;
     const auto w = random_rows(ty, m, n, rng);
-    auto* dw = dalloc<uint8_t>(w.size());
+    auto* raw = dalloc<uint8_t>(w.size() + 16);
+    auto* dw = raw + w_off;
     ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "muse weights");
     auto x = random_x((size_t) cols * n, rng);
     for (float& v : x) v *= 0.125f;
@@ -135,5 +136,5 @@ void check_muse_mma(int ty, int m, int n, cudaStream_t st, std::mt19937& rng, bo
     cudaFree(out);
     cudaFree(q);
     cudaFree(dx);
-    cudaFree(dw);
+    cudaFree(raw);
 }

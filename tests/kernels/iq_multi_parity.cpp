@@ -923,8 +923,10 @@ int main(int argc, char** argv) {
         return g_fail ? 1 : 0;
     }
     for (int t : {12, 13, 18, 21}) {
-        check_muse_mma(t, 67, 1024, s, rng, false);     // (67+31)/32 = 3 < sms: MT=1, NT=2
-        check_muse_mma(t, 2560, 1024, s, rng, false);   // (2560+31)/32 = 80 >= sms: MT=2, NT=2
+        check_muse_mma(t, 67, 1024, s, rng, false);        // (67+31)/32 = 3 < sms: MT=1, NT=2
+        check_muse_mma(t, 2560, 1024, s, rng, false);      // aligned tile 32: MT=2, NT=2, FAST_CP16=true
+        check_muse_mma(t, 2565, 1024, s, rng, false);      // n_out tail: MT=2, NT=2, FAST_CP16=false fallback
+        check_muse_mma(t, 2560, 1024, s, rng, false, 4);   // unaligned W: MT=2, NT=2, FAST_CP16=false fallback
     }
     for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows

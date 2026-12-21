@@ -150,9 +150,14 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
                 };
                 if (ncols > kGmCols) {
                     // 9..16 columns: two row tiles (32 rows) when the matrix has a block per SM or more, else the
-                    // 16-row tile for narrow outputs (N=256, 67) where a 32-row grid would leave SMs idle.
-                    if ((n_out + 31) / 32 >= sms) launch(mmvq_mma_kernel<TY, 2, 2>, 32);
-                    else launch(mmvq_mma_kernel<TY, 1, 2>, 16);
+                    // 16-row tile for narrow outputs (N=256, 67) where a 32-row grid would leave SMs idle.  The wide
+                    // tile stages weights with aligned 16-byte cp.async when the rows and output tile allow it.
+                    if ((n_out + 31) / 32 >= sms) {
+                        if ((n_out & 31) == 0 && (((size_t) W & 15) == 0) &&
+                            ((rb & ((TY == 12 || TY == 13) ? 15 : 3)) == 0))
+                            launch(mmvq_mma_kernel<TY, 2, 2, true>, 32);
+                        else launch(mmvq_mma_kernel<TY, 2, 2, false>, 32);
+                    } else launch(mmvq_mma_kernel<TY, 1, 2, false>, 16);
                 }
                 else if constexpr (TY == 21) {
                     if ((n_out + 31) / 32 >= sms) launch(mmvq_mma_kernel<TY, 2, 1>, 32);

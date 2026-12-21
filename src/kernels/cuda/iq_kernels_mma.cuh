@@ -236,18 +236,20 @@ __global__ void __launch_bounds__(256, 2) native_gu_mma_kernel(const unsigned lo
 // Each warp takes one 32-value group. Both n8 tiles use the same A registers.
 // The four partial sums preserve the scalar IQ3 accumulation order.
 constexpr int kM3ColWords = 148;
-template<int TY, int MT, int NT> struct M3Cfg {
+template<int TY, int MT, int NT, bool FAST_CP16 = false> struct M3Cfg {
     using Block = std::conditional_t<TY == 21, block_iq3_s, std::conditional_t<TY == 18, block_iq3_xxs,
                   std::conditional_t<TY == 12, block_q4_K, block_q5_K>>>;
     static constexpr int R = 16 * MT;
     static constexpr int SEG = 2 * sizeof(Block);
     static constexpr int COLS = NT * kGmCols;
     static constexpr int STAGES = (MT == 2 && NT == 2) ? 2 : (TY == 21 && MT == 1 && NT == 1 ? 5 : 3);
-    static constexpr int WBYTES = R * SEG;
+    static constexpr int PITCH = FAST_CP16 && (TY == 18 || TY == 21) ? ((SEG + 12 + 15) / 16) * 16 : SEG;
+    static constexpr int WBYTES = R * PITCH;
     static constexpr int SLOT = WBYTES + COLS * kM3ColWords * 4;
     static constexpr int RING = STAGES * SLOT;
     static constexpr int GRID = TY == 21 ? 512 : TY == 18 ? 256 : 0;
     static constexpr int SMEM = RING + GRID * 4;
+    static_assert(!FAST_CP16 || (MT == 2 && NT == 2));
     static_assert(SMEM <= 48 * 1024 && SLOT % 16 == 0 && WBYTES % 16 == 0);
     static_assert(COLS * R * 9 * 4 <= RING);
 };
@@ -257,6 +259,10 @@ static_assert(sizeof(block_iq3_s) == 110 && sizeof(block_q8_1) == 36);
 __device__ __forceinline__ void gm_cp16(void* dst, const void* src) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
                  "l"(src) : "memory");
+}
+__device__ __forceinline__ void gm_cp16_z(void* dst, const void* src, int src_size) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 ::"r"((unsigned) __cvta_generic_to_shared(dst)), "l"(src), "r"(src_size) : "memory");
 }
 // Row `bp` (an IQ3_S block in shared memory, 2-byte aligned), sub-block ib: the signed grid words t and 4 + t (values
 // 4t..4t+3 and 16+4t..16+4t+3, the A fragment's; sign bit v of the sub-block's 32 is value v's), the integer scale
@@ -291,10 +297,11 @@ __device__ __forceinline__ void mk_decode(const uint8_t* bp, int w, int t, uint3
     dm = __high2float(b->dm) * ((aux[1] >> (8 * (w & 1))) & 63);
 }
 
-template<int TY, int MT, int NT, int IIB>
+template<int TY, int MT, int NT, bool FAST_CP16, int IIB>
 __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_t* slot,
-                                        const uint32_t* s_grid, int w, int g, int t) {
-    using C = M3Cfg<TY, MT, NT>;
+                                        const uint32_t* s_grid, int w, int g, int t, int rb_mod16,
+                                        int c_seg_mod16) {
+    using C = M3Cfg<TY, MT, NT, FAST_CP16>;
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const uint32_t* sx = reinterpret_cast<const uint32_t*>(slot + C::WBYTES) + 9 * (8 * s + w);
@@ -327,7 +334,10 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
             float dw[2], dm[2];
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const uint8_t* bp = slot + (16 * mt + 8 * h + g) * C::SEG + (C::SEG / 2) * s;
+                const int rr = 16 * mt + 8 * h + g;
+                int pad = 0;
+                if constexpr (FAST_CP16) pad = (rr * rb_mod16 + c_seg_mod16) & 15;
+                const uint8_t* bp = slot + rr * C::PITCH + pad + (C::SEG / 2) * s;
                 if constexpr (TY == 21) m3_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 18) gm_decode(bp, w, t, s_grid, a[h], a[2 + h], ls[h], dw[h]);
                 if constexpr (TY == 12 || TY == 13) mk_decode<TY>(bp, w, t, a[h], a[2 + h], ls[h], dw[h], dm[h]);
@@ -354,12 +364,12 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
 }
 #endif
 
-template<int TY, int MT, int NT>
+template<int TY, int MT, int NT, bool FAST_CP16 = false>
 __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
                                                                const block_q8_1* __restrict__ X, float* __restrict__ y,
                                                                int n_in, int n_out, int ncols, int ld_y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    using C = M3Cfg<TY, MT, NT>;
+    using C = M3Cfg<TY, MT, NT, FAST_CP16>;
     __shared__ __align__(16) uint8_t s_m3[C::SMEM];
     uint32_t* s_grid = (uint32_t*) (s_m3 + C::RING);
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -376,7 +386,27 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
     auto issue_w = [&](int c) {
         uint8_t* d = s_m3 + (c % C::STAGES) * C::SLOT;
         const uint8_t* src = W + (size_t) c * C::SEG;
-        if (w4) {
+        if constexpr (FAST_CP16) {
+            if constexpr (TY == 18 || TY == 21) {
+                const int i = tid & 15;
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const int rr = (tid >> 4) + 16 * mt;
+                    const int pad = (rr * (int) rb + c * C::SEG) & 15;
+                    const int left = pad + C::SEG - 16 * i;
+                    if (left > 0) {
+                        const uint8_t* s = W + (size_t) (row0 + rr) * rb + (size_t) c * C::SEG - pad + 16 * i;
+                        gm_cp16_z(d + rr * C::PITCH + 16 * i, s, min(16, left));
+                    }
+                }
+            } else {
+                for (int q = tid; q < C::R * (C::SEG / 16); q += 256) {
+                    const int rr = q / (C::SEG / 16), wq = q - rr * (C::SEG / 16);
+                    gm_cp16(d + rr * C::PITCH + 16 * wq,
+                            src + (size_t) min(row0 + rr, last) * rb + 16 * wq);
+                }
+            }
+        } else if (w4) {
             for (int q = tid; q < C::R * (C::SEG / 4); q += 256) {
                 const int rr = q / (C::SEG / 4), wq = q - rr * (C::SEG / 4);
                 gm_cp4(d + rr * C::SEG + 4 * wq, src + (size_t) min(row0 + rr, last) * rb + 4 * wq);
@@ -419,6 +449,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
         gm_commit();
     }
     float acc[MT][NT][4][4]{};
+    const int rb_mod16 = (int) rb & 15;
     for (int c = 0; c < nch; ++c) {
         gm_wait<C::STAGES - 2>();   // slot c is here (this thread's copies) ...
         __syncthreads();            // ... and everyone's; slot (c - 1) % STAGES is free again
@@ -428,8 +459,9 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
         }
         gm_commit();
         const uint8_t* slot = s_m3 + (c % C::STAGES) * C::SLOT;
-        if (c & 1) m3_slot<TY, MT, NT, 2>(acc, slot, s_grid, w, g, t);
-        else m3_slot<TY, MT, NT, 0>(acc, slot, s_grid, w, g, t);
+        const int c_seg_mod16 = (c * C::SEG) & 15;
+        if (c & 1) m3_slot<TY, MT, NT, FAST_CP16, 2>(acc, slot, s_grid, w, g, t, rb_mod16, c_seg_mod16);
+        else m3_slot<TY, MT, NT, FAST_CP16, 0>(acc, slot, s_grid, w, g, t, rb_mod16, c_seg_mod16);
     }
     gm_wait<0>();
     __syncthreads();
