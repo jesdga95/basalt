@@ -1,6 +1,7 @@
 // src/models/mistral5/model.hpp - a loaded Mistral 5 pack: the dense weights on the main card (MXFP8 products as released
 // or rounded once from BF16, the router, the latent projections and the small products BF16), the token embedding in
-// mapped host memory, the routed experts (MXFP4 as released) where core::ExpertTier places them.
+// mapped host memory, the routed experts (MXFP4 or NVFP4, as the pack's experts.layout says) where core::ExpertTier
+// places them.
 #pragma once
 
 #include "basalt/core/expert_tier.hpp"

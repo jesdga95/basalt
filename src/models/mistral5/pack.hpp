@@ -83,6 +83,10 @@ struct Pack {
         auto it = tensors.find(n);
         return it == tensors.end() ? nullptr : &it->second;
     }
+    /// The routed experts' ggml type (39 MXFP4, 40 NVFP4), or 0 when the pack lists none. Every layer of a pack
+    /// carries one type, so the first layer speaks for all of them.
+    int expert_type() const { return experts.empty() ? 0 : experts.front().gu_type; }
+    bool nvfp4_experts() const { return expert_type() == 40; }
 };
 
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.

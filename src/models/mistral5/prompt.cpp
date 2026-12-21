@@ -244,6 +244,15 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    // NVFP4 packs have no prompt path: expert_products' W4A8 plan (17-byte MXFP4 blocks, plan_blocks_w4) is
+    // MXFP4-only. Read in decode windows instead (capped at 32 rows by Session::chunk_from, kRows per forward);
+    // the grouped kernels and the CPU pool handle NVFP4 there.
+    if (m_.pack().nvfp4_experts()) {
+        if (began_) return true;
+        basalt::log::warn("basalt mistral5", "prompt path: NVFP4 experts, reading in decode windows (the W4A8 prompt path is MXFP4-only)");
+        windows = true;
+        return true;
+    }
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
@@ -418,7 +427,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    // Unreachable for NVFP4 (begin() returns windows above); keep the layout honest for MXFP4 packs.
+    const int expert_type = m_.pack().expert_type() ? m_.pack().expert_type() : kTypeMxfp4;
+    bk::NativeExpertLayout L = bk::native_expert_layout(expert_type, expert_type, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
@@ -801,7 +812,8 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    // The column-major sparse down is an MXFP4-only permute (the W4A8 path above never runs for NVFP4).
+    const bool colmajor_dn = m_.pack().expert_type() == kTypeMxfp4 && m_.tier() && m_.tier()->sparse_down();
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
                     (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);

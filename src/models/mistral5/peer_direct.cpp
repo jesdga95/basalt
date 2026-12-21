@@ -283,7 +283,7 @@ PeerDirect::PeerDirect() : impl_(std::make_unique<Impl>()) {}
 PeerDirect::~PeerDirect() = default;
 
 int PeerDirect::layers() const { return impl_->n_moe; }
-std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geometry& g, std::string& why) {
+std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geometry& g, int expert_type, std::string& why) {
     const auto& peers = tier.peers();
     if (peers.empty()) {
         why = "no second card";
@@ -347,7 +347,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     }
     const size_t tab_n = (size_t) p.n_moe * p.E;
     const size_t q8 = (size_t) kPeerRows * (size_t) (p.LT / 32) * 36;
-    p.L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+    p.L = bk::native_expert_layout(expert_type, expert_type, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(p.L, g.clamp);
     // the main card's words and rows
     bool ok = cudaHostAlloc((void**) &p.lost_h, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&

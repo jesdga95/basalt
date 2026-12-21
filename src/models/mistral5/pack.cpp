@@ -12,6 +12,7 @@ using core::Json;
 using namespace basalt::model::pack_json;
 
 constexpr int kTypeMxfp4 = 39;
+constexpr int kTypeNvfp4 = 40;
 
 }  // namespace
 
@@ -152,8 +153,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         std::istringstream ls(line);
         long long l, gu, dt;
         unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != kTypeMxfp4 ||
-            dt != kTypeMxfp4) {
+        // MXFP4 (39) and NVFP4 (40) packs: gate/up and down share the type, as the kernels' gateless
+        // form takes one type for the up rows and one for the down rows.
+        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || gu != dt ||
+            (gu != kTypeMxfp4 && gu != kTypeNvfp4)) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
