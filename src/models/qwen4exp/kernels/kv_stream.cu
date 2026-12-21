@@ -419,7 +419,8 @@ __device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int 
             d.dev_ctl->active_seq = 0;
             d.dev_ctl->ring_count = 0;
             d.dev_ctl->miss_count = 0;
-            d.dev_ctl->failed = 0;
+            d.dev_ctl->prep_failed = 0;
+            d.dev_ctl->wait_failed = 0;
         }
         return;
     }
@@ -438,7 +439,8 @@ __device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int 
             d.dev_ctl->active_seq = 0;
             d.dev_ctl->ring_count = 0;
             d.dev_ctl->miss_count = 0;
-            d.dev_ctl->failed = 1;
+            d.dev_ctl->prep_failed = 1;
+            d.dev_ctl->wait_failed = 0;
         }
         return;
     }
@@ -452,7 +454,8 @@ __device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int 
             d.dev_ctl->active_seq = 0;
             d.dev_ctl->ring_count = 0;
             d.dev_ctl->miss_count = 0;
-            d.dev_ctl->failed = 1;
+            d.dev_ctl->prep_failed = 1;
+            d.dev_ctl->wait_failed = 0;
         }
         return;
     }
@@ -485,7 +488,8 @@ __device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int 
             d.dev_ctl->active_seq = 0;
             d.dev_ctl->ring_count = 0;
             d.dev_ctl->miss_count = 0;
-            d.dev_ctl->failed = 1;
+            d.dev_ctl->prep_failed = 1;
+            d.dev_ctl->wait_failed = 0;
             return;
         }
         uint64_t active_seq = 0;
@@ -503,7 +507,8 @@ __device__ void disk_prepare_part(const KvStreamMap& m, const KvDiskDev& d, int 
         d.dev_ctl->active_seq = active_seq;
         d.dev_ctl->ring_count = s_ring_n;
         d.dev_ctl->miss_count = s_disk_n;
-        d.dev_ctl->failed = 0;
+        d.dev_ctl->prep_failed = 0;
+        d.dev_ctl->wait_failed = 0;
     }
 }
 
@@ -523,8 +528,9 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
                                       unsigned long long timeout_ns) {
     pdl_launch_dependents();
     pdl_wait();
-    const KvDiskDevCtl ctl = *d.dev_ctl;
-    const int n_ring = (ctl.failed == 0) ? ctl.ring_count : 0;
+    // Read only immutable prepare fields; wait failures are written to wait_failed for disk_copy_staging_kernel.
+    const int prep_failed = d.dev_ctl->prep_failed;
+    const int n_ring = (prep_failed == 0) ? d.dev_ctl->ring_count : 0;
     if (n_ring > 0) {
         const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
         for (int idx = (int) blockIdx.x; idx < n_ring; idx += (int) gridDim.x) {
@@ -546,18 +552,18 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
     }
 
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
-    if (ctl.failed != 0) {
+    if (prep_failed != 0) {
         if (abort_word != nullptr) {
             *abort_word = wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0);
             __threadfence_system();
         }
         return;
     }
-    const uint64_t target = ctl.active_seq;
+    const uint64_t target = d.dev_ctl->active_seq;
     if (target == 0) return;
 
     if (d.doorbell->failed != 0) {
-        d.dev_ctl->failed = 1;
+        d.dev_ctl->wait_failed = 1;
         if (abort_word != nullptr) {
             *abort_word = wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0);
             __threadfence_system();
@@ -567,7 +573,7 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
     const unsigned long long t0 = disk_gtimer_ns();
     while (d.doorbell->done_seq < target) {
         if (d.doorbell->failed != 0) {
-            d.dev_ctl->failed = 1;
+            d.dev_ctl->wait_failed = 1;
             if (abort_word != nullptr) {
                 *abort_word = wait_abort_code_of(kWaitHostRelease, 1, __LINE__, 0);
                 __threadfence_system();
@@ -578,7 +584,7 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
         if (elapsed >= kWaitPollNs &&
             wait_give_up(abort_word, elapsed, timeout_ns, wait_abort_code_of(kWaitHostRelease, 0, __LINE__, 0))) {
             d.doorbell->failed = 1;
-            d.dev_ctl->failed = 1;
+            d.dev_ctl->wait_failed = 1;
             __threadfence_system();
             return;
         }
@@ -586,7 +592,7 @@ __global__ void disk_ring_wait_kernel(QsaAttnPools slots, KvHostPools host, KvDi
     }
     __threadfence_system();
     if (d.doorbell->failed != 0) {
-        d.dev_ctl->failed = 1;
+        d.dev_ctl->wait_failed = 1;
         if (abort_word != nullptr) {
             *abort_word = wait_abort_code_of(kWaitHostRelease, 2, __LINE__, 0);
             __threadfence_system();
@@ -598,7 +604,7 @@ __global__ void disk_copy_staging_kernel(QsaAttnPools slots, KvDiskDev d) {
     pdl_launch_dependents();
     pdl_wait();
     const KvDiskDevCtl ctl = *d.dev_ctl;
-    const int n_disk = (ctl.failed == 0) ? ctl.miss_count : 0;
+    const int n_disk = (ctl.prep_failed == 0 && ctl.wait_failed == 0) ? ctl.miss_count : 0;
     if (n_disk <= 0) return;
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int idx = (int) blockIdx.x; idx < n_disk; idx += (int) gridDim.x) {

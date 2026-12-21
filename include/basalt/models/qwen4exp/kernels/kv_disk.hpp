@@ -56,14 +56,15 @@ struct KvDiskBytes {
     uint64_t pageable = 0;
     uint64_t vram = 0;
 };
-/// Device-side control state written by `resolve_disk_kernel` (and `disk_ring_wait_kernel` on abort) so
-/// subsequent kernels skip mapped-host doorbell reads/fences on zero-miss and ring-only calls.
+/// Device-side control state: `resolve_disk_kernel` writes all fields before releasing dependents; those prepare
+/// fields stay immutable throughout `disk_ring_wait_kernel`, which publishes wait failures solely to `wait_failed`
+/// for `disk_copy_staging_kernel` so concurrent CTAs never race on `prep_failed` / `ring_count`.
 struct KvDiskDevCtl {
     uint64_t active_seq = 0;
     int32_t ring_count = 0;
     int32_t miss_count = 0;
-    int32_t failed = 0;
-    int32_t pad = 0;
+    int32_t prep_failed = 0;
+    int32_t wait_failed = 0;
 };
 inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_blocks, int64_t staging_blocks) {
     const uint64_t scale_elems = (uint64_t) s.n_head_kv * (uint64_t) s.page_size * (uint64_t) (s.head_dim / KV_Q8_GROUP);
