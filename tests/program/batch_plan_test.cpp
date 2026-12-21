@@ -638,6 +638,72 @@ int run_batch_plan_test() {
         }
         check(dense.ready() && std::isfinite(dense.predict(8)) && std::fabs(dense.predict(8) - 7.4) < 0.5,
               "DraftCost: dense (0, 0) model calibrates cleanly");
+        // Defensive guards: inverted or invalid expert counts, sub-microsecond observations, and non-finite/non-positive joint entries
+        basalt::program::serve::DraftCost guard;
+        guard.set_experts(16, 512);
+        check(guard.uniq(0) == 0.0 && std::fabs(guard.uniq(1) - 16.0) < 1e-9 && std::fabs(guard.uniq(4) - 16.0) < 1e-9,
+              "DraftCost: set_experts clamps k > n_expert so uniq(R) stays monotone and finite");
+        guard.set_experts(8, 8);
+        check(std::fabs(guard.uniq(3) - 8.0) < 1e-9, "DraftCost: k == n_expert returns n_expert without pow(0, R)");
+        guard.set_experts(-4, 2);
+        check(guard.uniq(4) == 0.0, "DraftCost: negative n_expert disables unique-expert term");
+        guard.set_experts(64, 4);
+        for (int i = 0; i < 32; ++i) guard.observe(4, 5e-4);
+        check(!guard.ready(), "DraftCost: sub-microsecond observations (< 1e-3 ms) are rejected before squaring");
+        for (int i = 0; i < 32; ++i) guard.observe(2 + (i % 4), 1e-3);
+        check(guard.ready() && std::isfinite(guard.predict(4)), "DraftCost: 1-microsecond boundary observation calibrates cleanly");
+        const Joint bad_joint = {
+            {0.9, std::numeric_limits<double>::quiet_NaN(), 0.0, -0.5, std::numeric_limits<double>::infinity()},
+            {0.0, -1.0, std::numeric_limits<double>::quiet_NaN()}};
+        check(dc.shares(bad_joint, 6, 64) == Rows({2, 1}),
+              "DraftCost: shares ignores non-finite and non-positive joint probabilities");
+        // Executable bucket pricing (trim_rows): only widths that will not be trimmed down are scored or explored
+        const auto bucket = [](int r) {
+            if (r <= 32) return r;
+            const int step = r <= 64 ? 8 : 16;
+            return r / step * step;
+        };
+        const auto is_exec = [&](int n, int total) { return std::max(n, std::min(total, bucket(total))) == total; };
+        const auto sum_rows = [](const Rows& rs) {
+            int s = 0;
+            for (const int x : rs) s += x;
+            return s;
+        };
+        // Uncalibrated exploration snaps every chosen width onto an executable bucket
+        basalt::program::serve::DraftCost uncal;
+        uncal.set_experts(256, 8);
+        Joint eight_high(8, std::vector<double>(8, 0.9));
+        bool snap_ok = true;
+        for (int r = 0; r < 16; ++r) {
+            const Rows sh = uncal.shares(eight_high, 9, 64, bucket);
+            const int tot = sum_rows(sh);
+            snap_ok = snap_ok && tot >= 8 && tot <= 64 && is_exec(8, tot);
+        }
+        check(snap_ok, "DraftCost: uncalibrated exploration snaps total rows onto executable buckets");
+        // Calibrated pricing skips untrimmable widths (e.g. 41..47) and compares executable buckets directly
+        basalt::program::serve::DraftCost buck;
+        buck.set_experts(256, 8);
+        for (int i = 0; i < 40; ++i) {
+            const int r = 8 + (i % 7) * 8;
+            buck.observe(r, 8.0 + 0.12 * r + 0.02 * buck.uniq(r));
+        }
+        buck.observe_draft(1.0);
+        // 8 slots: 4 strong slots (32 drafts) + 4 weak slots (borderline drafts that would land inside 41..47 untrimmed)
+        Joint mixed(8);
+        for (int i = 0; i < 4; ++i) mixed[(size_t) i] = {0.95, 0.92, 0.90, 0.88, 0.85, 0.82, 0.80, 0.78};
+        for (int i = 4; i < 8; ++i) mixed[(size_t) i] = {0.35, 0.25, 0.10, 0.05};
+        const Rows sh_buck = buck.shares(mixed, 9, 64, bucket);
+        const int tot_buck = sum_rows(sh_buck);
+        check(tot_buck >= 40 && is_exec(8, tot_buck),
+              "DraftCost: calibrated trim_rows lands on an executable bucket without picking trimmed intermediate widths");
+        // Identity trim_rows matches default shares
+        check(buck.shares(mixed, 9, 64, [](int r) { return r; }) == buck.shares(mixed, 9, 64),
+              "DraftCost: identity trim_rows matches unbucketed shares");
+        // Non-bucket slot floor (n = 35 where bucket(35) = 32 < n): n itself stays executable and never loops or trims below n
+        Joint thirty_five(35, {0.01, 0.005});
+        const Rows sh_floor = buck.shares(thirty_five, 4, 64, bucket);
+        check(sum_rows(sh_floor) == 35 && is_exec(35, 35),
+              "DraftCost: n > trim_rows(n) keeps the 1-row-per-slot floor executable");
     }
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
