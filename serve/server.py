@@ -887,15 +887,6 @@ def main() -> int:
                 router.preload(first)                   # the first entry; a failed load leaves the others servable
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
-                # The load runs on its own thread. Use this registration thread for the CPU text objects.
-                # Keep the wrappers in place so concurrent first use joins the same Lazy.get() lock.
-                for obj in (first._tok, first._template):
-                    if isinstance(obj, Lazy):
-                        try:
-                            obj.get()
-                        except Exception:
-                            # Lazy leaves a failed factory available to the normal request error path.
-                            break
         if a.open:
             open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
 
