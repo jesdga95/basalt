@@ -40,11 +40,29 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     }
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
+    const int offered = rows;
     const int R = prompt_->chunk_rows();
     if (m_.slots() == 1) rows = prompt_->pass_rows(rows);
     int S = std::max(1, std::min(prompt_->pass_cap(), (rows + R - 1) / R));
     if (S > 1 && rows - (S - 1) * R <= kRows) --S;   // a window-sized tail uses the window kernels
     rows = std::min(rows, S * R);
+    // The caller has backed this whole text request. On a fresh, private
+    // read, only positions through this pass can be read or written by the
+    // mixer and drafter. Reuse the unfilled tail for another pass's streams.
+    // The final pass and its checkpoint captures keep their usual boundaries.
+    const int owned = S;
+    const int64_t streams = (int64_t) R * kStreams * E * sizeof(float);
+    const int64_t bytes = streams + (int64_t) 2 * R * sizeof(int32_t);
+    const bool fresh = request && !request->pos && tokens && !embeds && offered == request->n_tokens - pos0 &&
+        g_.n_embd == 3072 && m_.context() == (1 << 20) && m_.slots() == 1 && w_.R == kSoloRows &&
+        m_.experts()->off_card() && m_.tier() && m_.tier()->peers().empty() && !m_.tier()->spill().experts &&
+        segs_.empty() && !shared_end_ && !win_rows_ && cells_ && !caches_.empty() && caches_.front().cs == cs_ &&
+        owned == prompt_->pass_cap();
+    const int64_t offset = fresh ? prompt_tail_offset(R, S, rows, pos0, request->n_tokens, backed_, cs_, bytes) : 0;
+    if (offset) {
+        S *= 2;
+        rows *= 2;
+    }
     // Decode scratch is idle after settle() during a solo staged prompt. No
     // outstanding window and no subsequent step may share that scratch.
     model::PrefillCheckpoint* cp = request && g_.gdp.heads * (1 + g_.gdp.n) % 4 == 0
@@ -78,11 +96,21 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         return SnapshotRows{prior.rows_in(s), view.rows_in(s), nearby.rows_in(s), interior.rows_in(s)};
     };
     Work& w = prompt_->work();
+    struct RestoreChunk {
+        PromptPath* path;
+        ~RestoreChunk() { path->use(0); }
+    } restore{prompt_};
+    const auto select = [&](int s) {
+        if (s < owned) return prompt_->use(s);
+        uint8_t* base = cells_ + offset + (s - owned) * bytes;
+        w.streams = reinterpret_cast<float*>(base);
+        w.io = reinterpret_cast<int32_t*>(base + streams);
+    };
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
     try {
         for (int s = 0; s < S; ++s) {
-            prompt_->use(s);
+            select(s);
             prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
             if (embeds) {
                 cudaMemcpyAsync(w.hn, embeds + (size_t) s * R * E, (size_t) n_of(s) * E * 4, cudaMemcpyHostToDevice, stream_);
@@ -106,7 +134,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             // The host runs well ahead of the card, so a stop is looked for every few blocks after the card has caught up
             // (it is idle for the time the next launches take). A stopped pass leaves the session stale, as a stop between
             // passes does: nothing continues from it.
-            if (stop_ && *stop_ && bi > 0 && bi % kStopEvery == 0) {
+            if (stop_ && *stop_ && bi > 0 && bi % (offset ? kStopEvery / 2 : kStopEvery) == 0) {
                 cudaStreamSynchronize(stream_);
                 if ((*stop_)()) {
                     stopped = true;
@@ -114,7 +142,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 }
             }
             for (int s = 0; s < S; ++s) {
-                prompt_->use(s);
+                select(s);
                 prompt_->hold(s + 1 < S);
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi, at(s) + n_of(s), cuts(s));
             }
@@ -122,12 +150,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         prompt_->hold(false);
         if (stopped) {
             cudaStreamSynchronize(stream_);
-            prompt_->use(0);
             rows = 0;
             return true;
         }
         for (int s = 0; s < S; ++s) {
-            prompt_->use(s);
+            select(s);
             const int n = n_of(s);
             const int64_t p0 = at(s);
             const int32_t* tk = tokens ? tokens + (size_t) s * R : nullptr;
@@ -156,7 +183,10 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             cudaMemcpyAsync(h_last_, w.hn + (size_t) (n - 1) * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
             mtp_next_ = p0 + n - 1;
         }
-        prompt_->use(0);
+        if (offset && cudaMemsetAsync(cells_ + offset, 0, (size_t) owned * bytes, stream_) != cudaSuccess) {
+            err = "clearing the prompt streams";
+            return false;
+        }
     } catch (const std::exception& e) {
         // A failed launch can unwind before the side stream records or joins its event.
         (void) cudaStreamSynchronize(side_);

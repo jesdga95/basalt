@@ -115,10 +115,44 @@ bool check(int remaining, int width, int capacity, bool alone) {
     return got == (fits ? first + second : first);
 }
 
+// Keep live rows, the guard chunk and any bytes past the aligned end
+// outside every temporary buffer.
+constexpr int64_t chunk_bytes = 4096LL * (3 * 3072 + 2) * 4;
+constexpr int64_t high = 1043037;
+constexpr auto offset(int n, int64_t p, int64_t end = high, int64_t stride = 6544) {
+    return prompt_tail_offset(4096, n, n * 4096, p, end, high, stride, chunk_bytes);
+}
+static_assert(offset(3, 36864) > 0 && offset(3, 36864) % 256 == 0);
+static_assert(offset(3, 36864) + 3 * chunk_bytes <= high * 6544);
+static_assert(offset(3, 966656) == 0 && offset(3, 966656 - 7 * 4096) > 0);
+static_assert(!offset(3, 1) && !offset(3, -4096) && !offset(3, high));
+static_assert(!offset(3, 0, 524287) && !offset(3, 0, high + 1));
+static_assert(!offset(3, 0, high, 0) && !offset(3, 0, high, INT64_MAX));
+static_assert(!offset(1, 0) && !offset(5, 0));
+static_assert(!prompt_tail_offset(4096, 3, 12287, 0, high, high, 6544, chunk_bytes));
+static_assert(!prompt_tail_offset(8192, 2, 16384, 0, high, high, 6544, chunk_bytes));
+static_assert(!prompt_tail_offset(4096, 3, 12288, 0, high, high, 6544, chunk_bytes - 1));
+static_assert(!prompt_tail_offset(4096, 3, 12288, 0, high, high, 6544, INT64_MAX));
+
+bool check_tail() {
+    for (const int stride : {1040, 5408, 6544, 10768})
+        for (int cap = 2; cap <= 4; ++cap)
+            for (int end = 524288; end <= high; end += 29) {
+                for (int p = 0; p < end; p += cap * 4096) {
+                    const auto off = offset(cap, p, end, stride);
+                    const auto first = (int64_t) (p + (2 * cap + 1) * 4096) * stride;
+                    const auto last = (int64_t) end * stride;
+                    if (!off && (first + 255) / 256 * 256 + cap * chunk_bytes <= last) return false;
+                    if (off && (off % 256 || off < first || off + cap * chunk_bytes > last)) return false;
+                }
+            }
+    return true;
+}
+
 }  // namespace
 
 int main() {
-    if (!refill_check()) return 1;
+    if (!check_tail() || !refill_check()) return 1;
     int32_t bounds[513];
     PromptSet late;
     late.set();
