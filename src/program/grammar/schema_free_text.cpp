@@ -39,21 +39,38 @@ std::string join_alts(const std::vector<std::string>& v, const std::string& sep)
 
 const std::string kWhitespace = " \t\r\n";
 
-void add_leading_step(std::vector<std::string>& lead, const std::string& prefix, const std::string& ch, size_t next) {
-    if (ch == "{") return;
+void add_leading_step(std::vector<std::string>& lead, std::vector<std::string>& brace, const std::string& prefix,
+                      const std::string& ch, size_t next) {
+    const std::string lit = gbnf_format_literal(ch);
+    const std::string id = std::to_string(next);
     const bool space = ch.size() == 1 && kWhitespace.find(ch[0]) != std::string::npos;
-    lead.push_back(gbnf_format_literal(ch) + " " + prefix + (space ? "lead-" : "") + std::to_string(next));
+    if (ch == "{") {
+        lead.push_back(lit + " " + prefix + "brace-" + id);
+    } else {
+        lead.push_back(lit + " " + prefix + (space ? "lead-" : "") + id);
+    }
+    if (ch != "\"" && ch != "}") {
+        brace.push_back(lit + " " + prefix + (space ? "brace-" : "") + id);
+    }
 }
 
-// In a text-or-object union the first non-whitespace '{' belongs to the JSON branch. Keep the tag automaton active
-// through the leading whitespace, then continue in the normal text rule after any other non-whitespace character.
-void add_leading_rule(SchemaConverter& c, std::vector<std::string>& lead, const std::string& prefix,
-                      const std::set<std::string>& alpha, const std::string& excluded, size_t state, bool can_end) {
+// In a text-or-object union a leading '{' belongs to the JSON branch only when followed by '"' or '}' (ignoring
+// ASCII whitespace). Keep the tag automaton active through leading whitespace and any whitespace after '{', then
+// continue in the normal text rule after any other non-whitespace character.
+void add_leading_rule(SchemaConverter& c, std::vector<std::string>& lead, std::vector<std::string>& brace,
+                      const std::string& prefix, const std::set<std::string>& alpha, const std::string& excluded,
+                      size_t state, bool can_end) {
     for (char ch : kWhitespace)
-        if (!alpha.count(std::string(1, ch))) add_leading_step(lead, prefix, std::string(1, ch), 0);
+        if (!alpha.count(std::string(1, ch))) add_leading_step(lead, brace, prefix, std::string(1, ch), 0);
+    if (!alpha.count("{")) lead.push_back("\"{\" " + prefix + "brace-0");
     lead.push_back("[^" + excluded + "\\x7b\\x20\\x09\\x0d\\x0a] " + prefix + "0");
-    if (can_end) lead.push_back("\"\"");
+    brace.push_back("[^" + excluded + "\\x22\\x7d\\x20\\x09\\x0d\\x0a] " + prefix + "0");
+    if (can_end) {
+        lead.push_back("\"\"");
+        brace.push_back("\"\"");
+    }
     c.add_rule(prefix + "lead-" + std::to_string(state), join_alts(lead, " | "));
+    c.add_rule(prefix + "brace-" + std::to_string(state), join_alts(brace, " | "));
 }
 
 // Text that never contains the closing tag: a KMP automaton over the tag's characters, one rule per matched length.
@@ -65,7 +82,7 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
     std::string excluded;
     for (const std::string& a : alpha) excluded += a.size() == 1 ? hex_escape((unsigned char) a[0]) : a;
     for (size_t i = 0; i < n; ++i) {
-        std::vector<std::string> alts, lead;
+        std::vector<std::string> alts, lead, brace;
         for (const std::string& a : alpha) {
             std::vector<std::string> seen(chars.begin(), chars.begin() + (std::ptrdiff_t) i);
             seen.push_back(a);
@@ -73,12 +90,12 @@ std::string add_free_text(SchemaConverter& c, const std::string& tag, bool reser
             while (k > 0 && !std::equal(chars.begin(), chars.begin() + (std::ptrdiff_t) k, seen.end() - (std::ptrdiff_t) k)) --k;
             if (k == n) continue;
             alts.push_back(gbnf_format_literal(a) + " free-text-" + std::to_string(k));
-            if (reserve_object) add_leading_step(lead, "free-text-", a, k);
+            if (reserve_object) add_leading_step(lead, brace, "free-text-", a, k);
         }
         alts.push_back("[^" + excluded + "] free-text-0");
         alts.push_back("\"\"");
         c.add_rule("free-text-" + std::to_string(i), join_alts(alts, " | "));
-        if (reserve_object) add_leading_rule(c, lead, "free-text-", alpha, excluded, i, true);
+        if (reserve_object) add_leading_rule(c, lead, brace, "free-text-", alpha, excluded, i, true);
     }
     return reserve_object ? "free-text-lead-0" : "free-text-0";
 }
@@ -162,17 +179,17 @@ std::string add_free_text_any(SchemaConverter& c, const std::vector<std::string>
     }
     for (size_t s = 0; s < n; ++s) {
         if (term[s]) continue;
-        std::vector<std::string> alts, lead;
+        std::vector<std::string> alts, lead, brace;
         for (const std::string& a : alpha) {
             const int t = delta[s][a];
             if (term[(size_t) t]) continue;
             alts.push_back(gbnf_format_literal(a) + " " + prefix + std::to_string(t));
-            if (reserve_object) add_leading_step(lead, prefix, a, (size_t) t);
+            if (reserve_object) add_leading_step(lead, brace, prefix, a, (size_t) t);
         }
         alts.push_back("[^" + excluded + "] " + prefix + "0");
         if (!nonfinal[s]) alts.push_back("\"\"");
         c.add_rule(prefix + std::to_string(s), join_alts(alts, " | "));
-        if (reserve_object) add_leading_rule(c, lead, prefix, alpha, excluded, s, !nonfinal[s]);
+        if (reserve_object) add_leading_rule(c, lead, brace, prefix, alpha, excluded, s, !nonfinal[s]);
     }
     return prefix + (reserve_object ? "lead-0" : "0");
 }

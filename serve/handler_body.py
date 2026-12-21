@@ -3,12 +3,25 @@ from __future__ import annotations
 
 import io
 import re
+import select
 import selectors
 import socket
 import threading
 import time
 
 from serve.engine.process import WakeEvent
+
+
+def _client_gone(sock) -> bool:
+    if sock.recv(1, socket.MSG_PEEK) == b"":
+        return True
+    # A peek keeps returning the same trailing byte even after FIN. Look behind it
+    # without consuming a pipelined request or changing the socket's blocking mode.
+    if hasattr(select, "POLLRDHUP"):
+        probe = select.poll()
+        probe.register(sock, select.POLLRDHUP)
+        return any(mask & (select.POLLRDHUP | select.POLLHUP | select.POLLERR) for _, mask in probe.poll(0))
+    return False
 
 
 class BadBody(Exception):
@@ -223,10 +236,10 @@ def body_reading(shared):
                             return
                         if any(key.fileobj is sock for key, _ in events):
                             try:
-                                peek = sock.recv(1, socket.MSG_PEEK)
+                                gone = _client_gone(sock)
                             except BlockingIOError:
                                 continue
-                            if peek == b"":
+                            if gone:
                                 if not done.is_set():
                                     cancel.set()
                                 return
@@ -268,7 +281,7 @@ def body_reading(shared):
                         with selectors.DefaultSelector() as probe:
                             probe.register(sock, selectors.EVENT_READ)
                             readable = bool(probe.select(timeout=0))
-                        gone = readable and sock.recv(1, socket.MSG_PEEK) == b""
+                        gone = readable and _client_gone(sock)
                     except BlockingIOError:
                         gone = False
                     except (ConnectionError, TimeoutError):

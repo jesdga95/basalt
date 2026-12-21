@@ -1,0 +1,36 @@
+{
+  "submitter": "anon5060",
+  "date": "2026-12-18",
+  "commit": "bb70ebecd4",
+  "engine_version": "0.8.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5060",
+      "vram_gib": 8,
+      "power_w": 170,
+      "pcie": "4.0 x8"
+    }
+  ],
+  "ram_gib": 48,
+  "cpu": "AMD Ryzen 7 5700X, 8 cores",
+  "ram_gbps": 40.8,
+  "os": "Windows",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5567.9,
+  "prefill_64k_tps": 4700.9,
+  "decode_tps": 165.2,
+  "decode_conv_tps": 94.5,
+  "decode_struct_tps": 204.0,
+  "decode_prose_tps": 104.6,
+  "accept_conv_pct": 61.4,
+  "accept_struct_pct": 93.9,
+  "accept_prose_pct": 50.7,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Windows 11, desktop on the same card. Tuned (--kv nvfp4 --drafter mtp --vram-reserve-mib 700, basalt-bench 32k): conv 111, struct 229, prose 124 tok/s"
+}

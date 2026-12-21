@@ -68,7 +68,11 @@ public:
     // sm_89 (-DPEER_ADA=ON). There is no prompt stage and no layer split to deal.
     program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }
 
-    PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4}; }
+    PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4, true}; }
+
+    std::vector<PreTokenizer> pretokenizers() const override {
+        return {pretokenizer(), {"glm5", program::tokenizer::pretok_glm4, true}};
+    }
 
     model::TokenNames token_names() const override {
         return {{"<|endoftext|>", "<|user|>", "<|observation|>"}, "<|assistant|>", "<|image|>", "<|video|>", "", ""};

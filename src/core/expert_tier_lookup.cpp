@@ -172,10 +172,28 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
     return true;
 }
 
+void ExpertTier::stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const {
+    for (int i = 0; i < n; ++i) out[i] = stamp_[(size_t) layer * n_expert_ + (size_t) experts[i]];
+}
+
+void ExpertTier::stamp_rows(int layer, const int32_t* ids, int rows, int k, const uint8_t* keep, const int32_t* seen, int n_seen,
+                            const uint64_t* before) {
+    const size_t base = (size_t) layer * n_expert_;
+    for (int i = 0; i < n_seen; ++i) stamp_[base + (size_t) seen[i]] = before[i];
+    uint64_t at = tick_;
+    for (int r = 0; r < rows; ++r) {
+        if (!keep[r]) continue;
+        ++at;
+        for (int j = 0; j < k; ++j)
+            if (const int e = ids[r * k + j]; e >= 0 && e < n_expert_) stamp_[base + (size_t) e] = at;
+    }
+    tick_ = at;   // a stamp is never ahead of the tick
+}
+
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
     int dev = device_;
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) dev = 0;
-    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes())}};
+    std::vector<CardSlots> out{{dev, slots(), (uint64_t) (cache_.mapped_bytes() + ext_.mapped_bytes()) - lent_bytes_}};
     for (const auto& p : peers_)
         if (p) out.push_back({p->device(), p->cache().slots(), (uint64_t) p->cache().mapped_bytes()});
     return out;
@@ -231,7 +249,7 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
 }
 
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
-    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
+    return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
 }
 
 bool ExpertTier::all_on_main() const {
@@ -627,9 +645,18 @@ void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
     for (const Queued& q : queue_) main = main || q.p.layer == layer;
     for (const PeerMove& m : peer_moves_) far = far || (m.layer == layer && m.in_off < m.in_bytes);
     if (!main && !far) return;
-    cudaStreamWaitEvent(copy_stream_, ev, 0);
-    cudaStreamWaitEvent(out_stream_, ev, 0);
-    if (far) peer_for(layer)->copies_after(ev);
+    if (far) {
+        // A peer refill waiting for this merge can block the doorbell's input copy on the same copy engine.
+        // Wait on the host so the peer can finish the visits the merge needs.
+        if (const cudaError_t ce = cudaEventSynchronize(ev); ce != cudaSuccess) {
+            basalt::log::error(s_.area.c_str(), "tier peer merge layer %d sync: %s", layer, cudaGetErrorString(ce));
+            tier_failed_ = true;
+            return;
+        }
+    } else {
+        cudaStreamWaitEvent(copy_stream_, ev, 0);
+        cudaStreamWaitEvent(out_stream_, ev, 0);
+    }
     gap_marked_ = false;
     if (far) issue_peer(layer, 0);
     if (!main) return;

@@ -304,11 +304,11 @@ class ServiceLoad:
             raise ValueError("response_format json_schema and json_object (structured output) need grammar enabled "
                              "on this server; start it without --no-grammar, or send strict: true")
 
-    def grammar_for(self, tools, tool_choice, raw_tools, response_format) -> dict | None:
+    def grammar_for(self, tools, tool_choice, raw_tools, response_format, parallel: bool = True) -> dict | None:
         """The engine request's `grammar` value (api.grammar.grammar_spec); None when the engine cannot take it."""
         if not self.grammar_engine:
             return None
-        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
+        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format, parallel)
 
     def load(self):
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
@@ -449,8 +449,13 @@ class ServiceLoad:
             except ValueError as e:
                 if idle_for is not None:
                     self.sleep_refused_at = self.last_request_at or self.started_at
-                print(f"[server] warning: the model stays awake ({e})", flush=True)
-                if isinstance(e, RamShort) or "RAM" in str(e):
+                no_ram = isinstance(e, RamShort) or "RAM" in str(e)
+                hint = ""
+                if idle_for is not None and no_ram:
+                    hint = (f". Idle unload is configured for {self.idle_unload_s:g} s of inactivity"
+                            if self.idle_unload_s else ". Set --idle-unload to release VRAM without keeping the model in RAM")
+                print(f"[server] warning: the model stays awake ({e}){hint}", flush=True)
+                if no_ram:
                     return Outcome("no ram", "the GPU state would not fit in RAM" if isinstance(e, RamShort) else str(e),
                                    **getattr(e, "fields", {}))
                 return Outcome("unsupported", str(e))

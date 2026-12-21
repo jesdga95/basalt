@@ -402,6 +402,10 @@ class ConfigFile(unittest.TestCase):
         check_engine_flags(["--anything", "1"], None, "x")      # no readable binary: unchecked
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
+        # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, which this engine "
+                                                "build left out"):
+            check_engine_flags(["--kv-resident", "40960"], known, "x")
 
     def test_list_values_become_words(self):
         engine = load_config_file(conf({"models": [{"model": "m"}], "engine": {
@@ -520,6 +524,14 @@ class Precedence(unittest.TestCase):
 
 class SamplingOptions(unittest.TestCase):
     """The sampling keys are server options: consumed here, never passed to the engine."""
+
+    def test_unfiltered_penalty(self):
+        from serve.config import unfiltered_penalty
+        defaults = {"temperature": 1, "repetition_penalty": 1.1, "penalty_last_n": 128, "top_k": -1}
+        self.assertTrue(unfiltered_penalty(defaults))
+        for change in (dict(top_k=40), dict(top_p=.95), dict(min_p=.1), dict(temperature=0),
+                       dict(repetition_penalty=1), dict(penalty_last_n=0)):
+            self.assertFalse(unfiltered_penalty({**defaults, **change}))
 
     def test_command_line_values(self):
         a, _, _, cli_words = parse(["--temperature", "0.8", "--top-k", "20", "--top-p=0.95", "--min-p", "0.05",

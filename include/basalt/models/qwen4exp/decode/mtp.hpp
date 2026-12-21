@@ -121,6 +121,7 @@ public:
     /// The threshold the host waits by: draft() returns after the drafts this rule keeps while the device (a lower
     /// `set_cum_th`) goes on with the chain; `draft_more` collects those.  Negative: the same as set_cum_th's.
     void set_host_th(float th) { host_th_ = th; }
+    float host_th() const { return host_th_; }
     /// The cost-aware rule for the next chains in place of the cumulative threshold (nullptr: the threshold again).
     void set_rule(const DraftRule* r) { rule_ = r != nullptr ? *r : DraftRule{}; }
     /// Fire-and-forget rounds (the DMTP round): draft() launches the round and returns before it runs; the caller
@@ -355,6 +356,7 @@ public:
     /// the rows one prefill group takes (prefill_cur splits a call into groups of this many rows)
     int prefill_group() const { return (int) std::min<int64_t>(max_t_, basalt::kernels::kVerifySegMaxT); }
     int device() const { return device_; }
+    const ModelGeometry* geometry() const { return g_; }
     bool idle(std::string& err) {
         if (dead_) { err = kDeadMsg; return false; }
         const OnDevice on_device(device_);

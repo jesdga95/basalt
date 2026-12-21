@@ -58,7 +58,7 @@ public:
     };
     std::vector<GpuDeviceRates> gpu_rates;  ///< per-device link/SM rates cached once per model instance
     std::vector<CpuFormatRates> cpu_rates;  ///< CPU prefill rates cached once per model instance (format + workers)
-    std::vector<float> embed;           ///< [kEmbedRows][4 streams][n_embd]
+    std::vector<float> embed;           ///< [kEmbedRows][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]
     size_t engram_layer = 0;            ///< bytes of one layer in engram_raw

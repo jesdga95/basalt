@@ -7,6 +7,7 @@
 #include "decode_gaps.hpp"
 #include "first_token_timing.hpp"
 #include "idle_expiry.hpp"
+#include "park_route.hpp"
 #include "stay_awake_sync.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -346,6 +347,8 @@ public:
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
     /// checkpoint of every chain goes.
     void trim_check_pool();
+    /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
+    bool checks_read = false;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
     /// (conv_cache::pool_checkpoints), set by the runtime once it knows that state's bytes (check_bytes).  Shorter
     /// conversations' checkpoints take their own bytes: the chains hold up to check_pool x check_bytes, and at most
@@ -387,6 +390,32 @@ public:
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     // the RAM the images on their way to the disk hold at one time (conversation_queue_takes)
     uint64_t disk_queue_cap() const { return (uint64_t) o.conversation_cache_disk_queue_mib << 20; }
+    using ParkMode = basalt::program::CommonOptions::ConversationParkMode;
+    // --conversation-cache-park-mode: whether the disk tier takes parks even where RAM could hold one.
+    bool park_prefers_stream() const { return o.conversation_cache_park_mode == ParkMode::Stream; }
+    /// --conversation-cache-park-mode, in the terms park_route chooses between.
+    basalt::program::serve::ParkModeRoute park_mode_route() const {
+        switch (o.conversation_cache_park_mode) {
+            case ParkMode::Image: return basalt::program::serve::ParkModeRoute::Image;
+            case ParkMode::Stream: return basalt::program::serve::ParkModeRoute::Stream;
+            case ParkMode::Auto: break;
+        }
+        return basalt::program::serve::ParkModeRoute::Auto;
+    }
+    /// which route this park asks for first: written from the session, or held as a whole image for the writer.
+    /// `tier_refuses` is the RAM tier's verdict on a park of this size, `ram_admits` whether RAM admits its image.
+    basalt::program::serve::ParkRoute chosen_park_route(bool can_stream, bool tier_refuses, bool ram_admits) const {
+        return basalt::program::serve::park_route(park_mode_route(), can_stream, tier_refuses, ram_admits);
+    }
+    /// what the boot line says the mode is.
+    const char* park_mode_text() const {
+        switch (o.conversation_cache_park_mode) {
+            case ParkMode::Stream: return "from the session";
+            case ParkMode::Image: return "as whole images";
+            case ParkMode::Auto: break;
+        }
+        return "auto";
+    }
     uint64_t disk_floor{};
     bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
     int64_t pp_total{};
@@ -406,6 +435,12 @@ public:
         return !text_tokenizer_note.empty() || id < 0 || (size_t) id >= text_tokenizer.vocab_size() ||
                text_tokenizer.is_special(id)
                    ? std::string_view() : std::string_view(text_tokenizer.token_bytes(id));
+    }
+    int series_window(const basalt::spec::SuffixDrafter& index, size_t generated, int rows, int32_t* out,
+                      const int32_t* drafts, int count) const {
+        const int k = index.propose_series(generated, rows - 1, out, [this](int32_t id) { return token_bytes(id); },
+                                           [this](std::string_view s) { return text_tokenizer.whole_id(s); });
+        return k > 0 && count > 0 && out[0] != drafts[0] ? 0 : k;
     }
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
@@ -449,6 +484,8 @@ public:
     uint64_t guard_floor{};
     uint64_t ready_avail{};
     uint64_t ready_footprint{};
+    uint64_t ready_file_cache{};
+    uint64_t ready_rss{};
     uint64_t shed_drop{};
     std::string line{};
     // ---- the slots: the slots of the batch windows
