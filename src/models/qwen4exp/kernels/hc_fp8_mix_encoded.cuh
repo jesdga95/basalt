@@ -211,7 +211,12 @@ __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* p
         sum = fmaf(partial[index], control[token * Sg::kSegmentPartitions + part], sum);
     }
     const float value = silu(sum * __bfloat162float(weights[row]) * .25F);
-    const float maximum = block_max_broadcast<Sg::kUpGroup>(fabsf(value));
+    constexpr int warps = Sg::kUpGroup / 32;
+    __shared__ float maxima[warps];
+    const float local = warp_max(fabsf(value));
+    if (tid % 32 == 0) maxima[tid / 32] = local;
+    __syncthreads();
+    const float maximum = warp_max<warps>(maxima[tid % warps]);
     const float scale = maximum > 0 ? maximum / 448.F : 0.F;
     const float inverse = scale > 0 ? 1.F / scale : 0.F;
     codes[token * Sg::kRank + row] = __nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3);
