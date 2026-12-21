@@ -217,7 +217,6 @@ def pack_capabilities(engine_bin: str, path: str, gpu: str) -> dict:
         return {"modes": modes, "kv_supported": [], "kv_default": None, "spec_default": None,
                 "max_context": None, "arch": None, "error": str(e)}
     kv = plan.get("kv") if isinstance(plan.get("kv"), dict) else {}
-    talents = pack_talents(path)
     return {"modes": modes, "kv_supported": kv.get("supported") or [], "kv_default": kv.get("default"),
             "spec_default": plan.get("spec"), "max_context": plan.get("max_context"), "arch": plan.get("arch")}
 
