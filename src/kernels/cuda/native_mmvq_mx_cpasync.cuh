@@ -34,7 +34,7 @@ __device__ __forceinline__ void mx_cp_async_wait() {
 template <int CT, int WPB, int STAGES>
 __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict__ w_base,
                                                       const uint32_t* __restrict__ x_base,
-                                                      float* __restrict__ y_base, int n_in, int64_t ld_y, int ncols,
+                                                      float* __restrict__ y_out, int n_in, int64_t ld_y, int ncols,
                                                       int row0, int col0, int tid) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(WPB == 16 || WPB == 8);
@@ -188,11 +188,11 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
                 wv[w] = (WPB == 8) ? p[w] : __fadd_rn(p[w], p[8 + w]);
             const float r0 = __fadd_rn(__fadd_rn(wv[0], wv[4]), __fadd_rn(wv[2], wv[6]));
             const float r1 = __fadd_rn(__fadd_rn(wv[1], wv[5]), __fadd_rn(wv[3], wv[7]));
-            y_base[(int64_t) (col0 + 8 * ct + col) * ld_y + row0 + row] = __fadd_rn(r0, r1);
+            y_out[(int64_t) (col0 + 8 * ct + col) * ld_y + row] = __fadd_rn(r0, r1);
         }
     }
 #else
-    (void) w_base; (void) x_base; (void) y_base; (void) n_in; (void) ld_y; (void) ncols;
+    (void) w_base; (void) x_base; (void) y_out; (void) n_in; (void) ld_y; (void) ncols;
     (void) row0; (void) col0; (void) tid;
     __trap();
 #endif
