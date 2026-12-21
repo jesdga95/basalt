@@ -152,6 +152,7 @@ public:
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
     int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    bool skip_draft_for_series(int rows) const override { return rows == kLookupRows && rows == max_lookup_window(); }
     int window_limit(int64_t pos) const override {
         // Extra guesses must fit in the mapped pages. A normal window takes care of growth.
         return max_lookup_window() > kRows && pooled_[0].growth(pos + kLookupRows) != 0 ? kRows : 0;

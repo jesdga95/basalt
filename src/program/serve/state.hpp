@@ -442,6 +442,14 @@ public:
                                            [this](std::string_view s) { return text_tokenizer.whole_id(s); });
         return k > 0 && count > 0 && out[0] != drafts[0] ? 0 : k;
     }
+    // A greedy series that filled a wide window can replace the next draft pass when it already proposes
+    // another full window. A short tail, a page boundary or a broken series keeps the neural proposals.
+    bool series_continues(const basalt::model::ModelSession& session, const basalt::spec::SuffixDrafter& index,
+                          size_t generated, int rows, int64_t pos, int64_t room, int32_t* out) const {
+        if (room < rows) return false;
+        const int limit = session.window_limit(pos);
+        return (limit <= 0 || limit >= rows) && series_window(index, generated, rows, out, nullptr, 0) == rows - 1;
+    }
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
     uint64_t gent_seq{};
