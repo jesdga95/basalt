@@ -120,6 +120,8 @@ protected:
     // a split runs its windows' graphs itself, one a card (split_window)
     bool batch_captured() const override { return !m_.cut().split(); }
     void batch_take(const model::BatchView& v, int i) override;
+    bool batch_draw_together(const model::BatchView& v) override;
+    bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }

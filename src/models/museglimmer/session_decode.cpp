@@ -173,6 +173,40 @@ void Session::batch_take(const model::BatchView& v, int i) {
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
+// Plain greedy draws have no per-slot inputs. When every row needs a pick, read the contiguous batch head once.
+// batch_take still saves each slot's logits for grammar redraws, logprobs and copy_logits.
+bool Session::batch_draw_together(const model::BatchView& v) {
+    if (v.n < 2 || v.w.rows > kBatchRows) return false;
+    for (int i = 0; i < v.n; ++i) {
+        const auto& r = v.reqs[i];
+        const auto* sp = r.sampling;
+        if (v.head[i] != v.w.segs[(size_t) i].rows || (r.history && r.history_len > 0) ||
+            static_cast<Session*>(v.ss[i])->draws_.bias() ||
+            (sp && (!(sp->greedy || sp->temperature <= 0.f) || sp->allow_mask || sp->penalty_last_n > 0)))
+            return false;
+    }
+    return true;
+}
+
+bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    bk::SamplerParams greedy;
+    greedy.greedy = true;
+    greedy.temperature = 0.f;
+    bk::sample_tokens(sh_->blog, v.w.rows, g_.n_vocab, nullptr, 0, greedy, pick_, v.stream);
+    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+        err = "the batch pick failed";
+        return false;
+    }
+    for (int i = 0; i < v.n; ++i) {
+        auto& slot = *static_cast<Session*>(v.ss[i]);
+        slot.history_len_ = 0;
+        slot.sampling_ = v.reqs[i].sampling ? *v.reqs[i].sampling : greedy;
+        slot.sampling_.logit_bias = nullptr;
+        picks[i] = pick_h_ + v.w.segs[(size_t) i].row0;
+    }
+    return true;
+}
+
 model::Result Session::set_logit_bias(const float* bias) {
     std::string e;
     if (!draws_.set_bias(bias, stream_, e)) return {model::Status::Error, "museglimmer: " + e};
