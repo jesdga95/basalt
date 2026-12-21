@@ -31,4 +31,42 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
     return min_floor;
 }
 
+static_assert(basalt::kernels::kMaxBatchSlots <= basalt::kernels::kVerifyHostMaxT,
+              "a host-planned window's rows hold one row of every slot");
+
+/// Batch window row count for an explicit partial expert cache on one card, shared by the start (cache_size) and the
+/// memory plan: with `expert_cache` slots given and fewer than the model's `n_experts`, some expert is always out of
+/// VRAM, so no window packs more than kVerifyHostMaxT rows (window_pack_rows, round_draft_rows) and the verifier takes
+/// no more. 0: the policy does not apply and the rows are what they were (no server, more than one card, a solo
+/// verifier, an automatic, absent or full cache, a window already within the bound, a draft window past it).
+inline int explicit_partial_window_rows(bool serve, bool one_card, int batch, int spec, int64_t expert_cache,
+                                        int64_t n_experts) {
+    using namespace basalt::kernels;
+    if (!serve || !one_card || batch < 2) return 0;
+    if (expert_cache <= 0 || expert_cache >= n_experts) return 0;
+    if (spec > kVerifyHostMaxT || batch > kVerifyHostMaxT) return 0;
+    const int want = verify_window_rows(batch, spec);
+    return want > kVerifyHostMaxT ? kVerifyHostMaxT : 0;
+}
+
+/// The rows a round packs into one batch window of a verifier of `max_t` rows. Every expert resident (the zero-doorbell
+/// graph): the whole window. Else the device-planned MoE tail's rows (`dm_rows`, 0: no tail is built), since a window of
+/// more rows plans its experts on the host and its rows then differ from the same rows of a narrower window; with no tail
+/// every window is host-planned, up to kVerifyHostMaxT rows.
+inline int window_pack_rows(bool zero_doorbell, int dm_rows, int max_t) {
+    using namespace basalt::kernels;
+    if (zero_doorbell) return std::min(kVerifyMaxT, max_t);
+    const int host = std::min(kVerifyHostMaxT, max_t);
+    return dm_rows > 0 ? std::min(dm_rows, host) : host;
+}
+
+/// The rows the drafts of a round of `slots` slots fill while some expert is out of VRAM: up to the device-planned rows
+/// (kVerifyHostPlanRows with no tail), past them one row a slot, kVerifyHostMaxT at most. More than window_pack_rows:
+/// the round runs several windows.
+inline int round_draft_rows(int slots, int dm_rows, int max_t) {
+    using namespace basalt::kernels;
+    const int dm = dm_rows > 0 ? dm_rows : kVerifyHostPlanRows;
+    return std::min(std::min(kVerifyHostMaxT, max_t), std::max(slots, dm));
+}
+
 }  // namespace basalt::models::qwen4exp::generate

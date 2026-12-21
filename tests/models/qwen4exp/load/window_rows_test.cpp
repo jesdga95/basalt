@@ -67,6 +67,88 @@ int main() {
     check(auto_window_rows(4, 8, 8, true, false, 1024 * MiB, 18 * GiB, wb_full) == 16,
           "partial-resident steps down to highest affordable row count");
 
+    // Per-window packing cap (Session::batch_rows) and the partial-resident round budget (Session::round_rows)
+    using basalt::models::qwen4exp::generate::round_draft_rows;
+    using basalt::models::qwen4exp::generate::window_pack_rows;
+    using basalt::kernels::kVerifyHostMaxT;
+    using basalt::kernels::kVerifyHostPlanRows;
+    using basalt::kernels::kVerifyMaxT;
+    // Every expert resident: the whole window, whatever the tail holds
+    check(window_pack_rows(true, 32, 256) == 256, "all-resident packs the whole 256-row window");
+    check(window_pack_rows(true, 0, 56) == 56, "all-resident packs up to max_t (56)");
+    check(window_pack_rows(true, 32, 512) == kVerifyMaxT, "all-resident never exceeds kVerifyMaxT");
+    // Partially resident with a device-planned tail: never wider than the tail
+    check(window_pack_rows(false, 32, 256) == 32, "partial-resident packs the tail's 32 rows (max_t 256)");
+    check(window_pack_rows(false, 32, 64) == 32, "partial-resident packs the tail's 32 rows (max_t 64)");
+    check(window_pack_rows(false, 32, 40) == 32, "partial-resident 40-row verifier still packs 32");
+    check(window_pack_rows(false, 25, 64) == 25, "partial-resident follows a narrower tail (k=10: 25)");
+    check(window_pack_rows(false, 16, 16) == 16, "partial-resident tail as wide as the verifier");
+    // No device plan: the host-planned fallback is unchanged
+    check(window_pack_rows(false, 0, 256) == kVerifyHostMaxT, "host-only packs kVerifyHostMaxT");
+    check(window_pack_rows(false, 0, 40) == 40, "host-only packs up to max_t (40)");
+
+    // The round's draft budget is what it was before the packing cap followed the tail
+    check(round_draft_rows(1, 32, 64) == 32, "1 slot fills the tail's rows");
+    check(round_draft_rows(8, 32, 64) == 32, "8 slots fill the tail's rows");
+    check(round_draft_rows(32, 32, 64) == 32, "32 slots take one row each");
+    check(round_draft_rows(40, 32, 64) == 40, "40 slots keep one row each past the tail's rows");
+    check(round_draft_rows(64, 32, 256) == kVerifyHostMaxT, "64 slots keep one row each");
+    check(round_draft_rows(4, 0, 64) == kVerifyHostPlanRows, "host-only fills kVerifyHostPlanRows");
+    check(round_draft_rows(40, 0, 64) == 40, "host-only 40 slots keep one row each");
+    check(round_draft_rows(4, 32, 16) == 16, "the round stays within max_t");
+    // 40 slots past a 32-row tail: one row each, in two windows the tail plans (32 + 8), none host-planned
+    {
+        const int pack = window_pack_rows(false, 32, 64), round = round_draft_rows(40, 32, 64);
+        check(round == 40 && pack == 32 && (round + pack - 1) / pack == 2, "40 slots run as two device-planned windows");
+    }
+    bool every_slot_has_row = true, pack_within_tail = true;
+    for (int dm : {8, 16, 25, 32})
+        for (int slots = 1; slots <= basalt::kernels::kMaxBatchSlots; ++slots) {
+            const int max_t = std::max(slots, 64);
+            if (round_draft_rows(slots, dm, max_t) < slots) every_slot_has_row = false;
+            const int pack = window_pack_rows(false, dm, max_t);
+            if (pack > dm || pack < 1) pack_within_tail = false;
+        }
+    check(every_slot_has_row, "partial-resident rounds hold a row for every slot (1..64 slots)");
+    check(pack_within_tail, "partial-resident windows never pack past the tail (1..64 slots)");
+
+    // Explicit partial cache on one card: the verifier takes the host-planned bound; every other case is unchanged (0)
+    using basalt::models::qwen4exp::generate::explicit_partial_window_rows;
+    check(explicit_partial_window_rows(true, true, 40, 8, 6144, 10240) == kVerifyHostMaxT,
+          "explicit partial cache, 40 slots x spec 8: 64 rows, not 256");
+    {
+        const int max_t = explicit_partial_window_rows(true, true, 40, 8, 6144, 10240);
+        check(round_draft_rows(40, 32, max_t) == 40 && window_pack_rows(false, 32, max_t) == 32,
+              "explicit partial 40 slots: a row a slot, windows of the tail's 32 rows");
+        check(round_draft_rows(40, 0, max_t) == 40 && window_pack_rows(false, 0, max_t) == kVerifyHostMaxT,
+              "explicit partial 40 slots: the host-only fallback fits the verifier");
+    }
+    check(explicit_partial_window_rows(true, true, 40, 8, -1, 10240) == 0, "automatic cache keeps its rows");
+    check(explicit_partial_window_rows(true, true, 40, 8, 0, 10240) == 0, "no explicit count keeps its rows");
+    check(explicit_partial_window_rows(true, true, 40, 8, 10240, 10240) == 0, "explicit full cache keeps its rows");
+    check(explicit_partial_window_rows(true, true, 40, 8, 20480, 10240) == 0, "explicit oversized cache keeps its rows");
+    check(explicit_partial_window_rows(true, false, 40, 8, 6144, 10240) == 0, "more than one card keeps its rows");
+    check(explicit_partial_window_rows(false, true, 40, 8, 6144, 10240) == 0, "no server keeps its rows");
+    check(explicit_partial_window_rows(true, true, 0, 8, 6144, 10240) == 0, "solo (batch=0) keeps its rows");
+    check(explicit_partial_window_rows(true, true, 1, 8, 6144, 10240) == 0, "solo (batch=1) keeps its rows");
+    check(explicit_partial_window_rows(true, true, 40, 128, 6144, 10240) == 0,
+          "a draft window past the bound keeps its rows");
+    bool explicit_bound = true, explicit_fits = true;
+    for (int spec : {0, 1, 4, 8})
+        for (int slots = 2; slots <= basalt::kernels::kMaxBatchSlots; ++slots) {
+            const int want = basalt::kernels::verify_window_rows(slots, spec);
+            const int got = explicit_partial_window_rows(true, true, slots, spec, 1, 10240);
+            if (got != (want > kVerifyHostMaxT ? kVerifyHostMaxT : 0)) explicit_bound = false;
+            const int max_t = got > 0 ? got : want;
+            if (max_t < slots || max_t < spec) explicit_fits = false;
+            for (int dm : {0, 8, 16, 25, 32}) {
+                if (round_draft_rows(slots, dm, max_t) < slots) explicit_fits = false;
+                if (window_pack_rows(false, dm, max_t) > max_t) explicit_fits = false;
+            }
+        }
+    check(explicit_bound, "explicit partial rows are min(want, kVerifyHostMaxT), set only when that narrows (2..64 slots)");
+    check(explicit_fits, "explicit partial rows hold every slot's row and every packed window (2..64 slots)");
+
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
