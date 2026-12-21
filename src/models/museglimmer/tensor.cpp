@@ -67,6 +67,10 @@ bool tensor_fits(const Geometry& g, std::string& err) {
 }
 
 bool MuseGlimmerModel::tensor_open(const model::GpuCards& cards, std::string& err) {
+    if (pack_.has_stq) {
+        err = "gpu-mode tensor: STQ-Trellis packs run on one card or split mode";
+        return false;
+    }
     if (cards.cards.size() != kTensorCards) {
         err = "gpu-mode tensor: requires 2 GPUs";
         return false;
@@ -274,7 +278,8 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
         const uint64_t spare = c == 0 ? reserve + vision_extra : kSplitMargin;
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), verify_rows(), gran, 0, g.n_layers, c == 0, g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(device_of(c));
-        const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess) + kSessionOwn : later_card_bytes(g, n_sess) + kCardSlack;
+        const uint64_t own = c == 0 ? shared_bytes(g, want, kv_, n_sess, has_drafter(), pack_.has_stq) + kSessionOwn
+                                    : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
             const std::string& label = flags_.gpus.cards[(size_t) c].label;
@@ -309,6 +314,10 @@ std::string MuseGlimmerModel::tensor_report(int card) const {
 
 void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p) {
     const Geometry& g = pack.geo;
+    if (pack.has_stq) {
+        p.why = "gpu-mode tensor: STQ-Trellis packs run on one card or split mode";
+        return;
+    }
     std::string fit_err;
     if (!tensor_fits(g, fit_err)) {
         p.why = fit_err;
@@ -353,8 +362,9 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.free = ask.cards[(size_t) i].free;
         c.total = ask.cards[(size_t) i].total;
         c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : 0);
-        c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision) : kSplitMargin;
-        c.workspace = i == 0 ? shared_bytes(g, want, kv, n_sess) : later_card_bytes(g, n_sess);
+        c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
+        c.workspace = i == 0 ? shared_bytes(g, want, kv, n_sess, drafter, pack.has_stq)
+                             : later_card_bytes(g, n_sess, drafter, pack.has_stq);
         core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, verify_rows(pack, ask.req, false), gran, 0, g.n_layers, i == 0, g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(c.device);
         const uint64_t conv = shape.plan.conv(want);
