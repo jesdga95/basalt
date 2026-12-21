@@ -151,12 +151,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->hold(false);
-        if (stopped) {
-            cudaStreamSynchronize(stream_);
-            rows = 0;
-            return true;
-        }
-        for (int s = 0; s < S; ++s) {
+        for (int s = 0; !stopped && s < S; ++s) {
             select(s);
             const int n = n_of(s);
             const int64_t p0 = at(s);
@@ -189,6 +184,14 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
         if (offset && cudaMemsetAsync(cells_ + offset, 0, (size_t) owned * bytes, stream_) != cudaSuccess) {
             err = "clearing the prompt streams";
             return false;
+        }
+        if (stopped) {
+            rows = 0;
+            if (cudaStreamSynchronize(stream_) != cudaSuccess) {
+                err = "draining a cancelled prompt pass";
+                return false;
+            }
+            return true;
         }
     } catch (const std::exception& e) {
         // A failed launch can unwind before the side stream records or joins its event.
