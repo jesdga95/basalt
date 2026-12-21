@@ -36,9 +36,9 @@ struct MmaArgs {
     KvType kv_type = KvType::F16;
     float* out = nullptr;
     const int32_t* tree = nullptr;   // decode: the rows' key tables (kernels.hpp kTreeSlots), or null
-    uint8_t grp_r0[kRows] = {};
-    uint8_t grp_rn[kRows] = {};
-    uint8_t grp_seg[kRows] = {};
+    uint8_t grp_r0[kBatchRows] = {};
+    uint8_t grp_rn[kBatchRows] = {};
+    uint8_t grp_seg[kBatchRows] = {};
 };
 
 void check(const char* what) {
@@ -568,7 +568,7 @@ void check_shape(const LayerShape& sh) {
 
 void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
-    if (rows > kRows) throw std::invalid_argument("museglimmer attention: rows exceed kRows");
+    if (rows > kBatchRows) throw std::invalid_argument("museglimmer attention: rows exceed kBatchRows");
     MmaArgs a;
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
@@ -580,7 +580,10 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
         const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
         if (e - b > max_seg) max_seg = e - b;
     }
-    const int rg = max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
+    // Small INT8 trees keep each row independent. Large prefixes amortize the
+    // shared loads. Preserve the existing grouping for ordinary windows.
+    const bool short_tree = d.tree && d.kv_type == KvType::I8 && keys <= 16384;
+    const int rg = short_tree ? 1 : max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
     int ngrp = 0;
     for (int s = 0; s < nseg; ++s) {
         const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;

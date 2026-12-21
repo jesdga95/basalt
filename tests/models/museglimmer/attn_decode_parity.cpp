@@ -25,6 +25,7 @@ namespace mg = basalt::models::museglimmer;
 namespace {
 
 int g_failures = 0;
+bool timing = false;
 
 void ck(cudaError_t e) {
     if (e != cudaSuccess) {
@@ -275,6 +276,33 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     }
 
     mg::attn_decode(a, rows, nullptr);
+    if (timing && cs.kv_type == mg::KvType::I8 && rows == 16 && cs.is_tree && !cs.check_cpu) {
+        cudaStream_t st;
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        cudaEvent_t start, end;
+        ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        ck(cudaDeviceSynchronize());
+        ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+        for (int i=0;i<16;++i) mg::attn_decode(a, rows, st);
+        ck(cudaStreamEndCapture(st, &graph));
+        ck(cudaGraphInstantiate(&exec, graph, 0));
+        ck(cudaEventCreate(&start));
+        ck(cudaEventCreate(&end));
+        ck(cudaGraphLaunch(exec, st));
+        ck(cudaEventRecord(start, st));
+        for (int i=0;i<12;++i) ck(cudaGraphLaunch(exec, st));
+        ck(cudaEventRecord(end, st));
+        ck(cudaEventSynchronize(end));
+        float elapsed=0;
+        ck(cudaEventElapsedTime(&elapsed, start, end));
+        std::printf("timing %s us=%.3f\n", cs.name, elapsed*1000/192);
+        ck(cudaGraphExecDestroy(exec));
+        ck(cudaGraphDestroy(graph));
+        ck(cudaEventDestroy(start));
+        ck(cudaEventDestroy(end));
+        ck(cudaStreamDestroy(st));
+    }
     ck(cudaDeviceSynchronize());
     std::vector<uint16_t> got((size_t) rows * H * HD);
     ck(cudaMemcpy(got.data(), dact, got.size() * 2, cudaMemcpyDeviceToHost));
@@ -372,6 +400,33 @@ int main(int argc, char** argv) {
     }
 
     uint32_t seed = 1000;
+    if (argc > 1 && std::strcmp(argv[1], "--sanitize") == 0) {
+        for (const int n : {3, 11}) {
+            CaseSpec partial{"strided partial tree", mg::KvType::I8, 0, 16448,
+                             mg::kv_cell_bytes(mg::KvType::I8, 2, 128)+64, {}, {}, true, 0, {}, false};
+            fill_tree(partial, n, 16391);
+            run_case(partial, seed++);
+        }
+        CaseSpec c{"global tree 16K",mg::KvType::I8,0,16416,0,{}, {},true,0,{},false};
+        fill_tree(c,16,16383);
+        run_case(c,seed++);
+        CaseSpec ring{"SWA ring wrap",mg::KvType::I8,2048,4128,0,{}, {},true,0,{},false};
+        fill_tree(ring,16,4127);
+        run_case(ring,seed++);
+        return g_failures ? 1 : 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--timing") == 0) {
+        timing = true;
+        for (int w0 : {255, 2047, 4127, 8191, 16383, 32767, 65535, 131071}) {
+            const bool swa=w0==4127;
+            CaseSpec c{"",mg::KvType::I8,swa?2048:0,swa?4128:w0+32,0,{}, {},true,0,{},false};
+            std::string nm=std::string(swa ? "SWA":"GLB") + std::to_string(w0);
+            c.name=nm.c_str();
+            fill_tree(c,16,w0);
+            run_case(c,seed++);
+        }
+        return g_failures ? 1 : 0;
+    }
     for (mg::KvType kt : {mg::KvType::F16, mg::KvType::F8, mg::KvType::I8, mg::KvType::N4}) {
         const char* kn = mg::kv_name(kt);
         // 1. Plain chain windows: rows = 3 (RG=4 partial), 4 (RG=4), 16 (RG=4 SWA and RG=8 global)
@@ -427,7 +482,7 @@ int main(int argc, char** argv) {
         }
         {
             CaseSpec c{"", kt, 0, 5000, 0, {}, {}, true, 0, {}, true};
-            std::string nm = std::string("tree GLB unaligned w0=4900 16r (RG=8) ") + kn;
+            std::string nm = std::string("tree GLB unaligned w0=4900 16r ") + kn;
             c.name = nm.c_str();
             fill_tree(c, 16, 4900);
             run_case(c, seed++);
@@ -482,6 +537,20 @@ int main(int argc, char** argv) {
         run_case(c4, seed++);
     }
 
+    // Keep the original random seeds stable when adding edge cases.
+    for (int w0 : {4095, 4127, 16383, 65535}) {
+        const bool swa = w0 == 4127;
+        CaseSpec c{"", mg::KvType::I8, swa ? 2048 : 0, swa ? 4128 : w0 + 32, 0, {}, {}, true, 0, {}, false};
+        std::string text = std::string(swa ? "SWA" : "GLB") + std::to_string(w0);
+        c.name = text.c_str();
+        fill_tree(c, 16, w0);
+        run_case(c, seed++);
+    }
+    {
+        CaseSpec c{"64 rows, four segments",mg::KvType::I8,0,160,0,{16,16,16,16},{},false,0,{},true};
+        for (int i = 0; i < 64; ++i) c.pos.push_back(12 + i);
+        run_case(c, seed++);
+    }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
