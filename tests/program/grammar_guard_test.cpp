@@ -222,6 +222,27 @@ int run_grammar_guard_test() {
                        nullptr, 0, err));
         const int32_t call[] = {5, 10};
         CHECK(r2.scan(call, 2, 0) == -1);
+        for (const char* tc : {R"({"type":"any"})", R"({"type":"tool","name":"hello"})",
+                               R"({"type":"function","function":{"name":"hello"}})"}) {
+            const std::string req = std::string(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":)") +
+                                    tc + R"(,"think":false})";
+            Guard gt(bv), gc(bv);
+            CHECK(gt.begin(req, nullptr, 0, err) && gt.scan(txt, 2, 0) == 1);
+            CHECK(gc.begin(req, nullptr, 0, err) && gc.scan(call, 2, 0) == -1);
+        }
+        Guard gn(bv);   // object-form tool_choice none: no grammar, guard stays off when thinking is allowed
+        CHECK(gn.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":{"type":"none"}})",
+                       nullptr, 0, err));
+        CHECK(!gn.on());
+        Guard gn_nt(bv);   // with think: false, no tool grammar runs but the guard stays on to refuse thinking
+        CHECK(gn_nt.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":{"type":"none"},"think":false})",
+                          nullptr, 0, err));
+        CHECK(gn_nt.on() && gn_nt.scan(txt, 2, 0) == -1);
+        const int32_t think_tok[] = {5, 6};
+        Guard gn_nt2(bv);
+        CHECK(gn_nt2.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":{"type":"none"},"think":false})",
+                           nullptr, 0, err));
+        CHECK(gn_nt2.scan(think_tok, 2, 0) == 1);
         Guard k(bv);   // the thinking token never opens, whatever precedes it
         CHECK(k.begin(R"({"kind":"tools","tools":[{"name":"hello","parameters":{}}],"tool_choice":"auto","think":false})",
                       nullptr, 0, err));

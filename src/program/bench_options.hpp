@@ -7,6 +7,11 @@ namespace bench_detail {
 
 // ---------------------------------------------------------------------------------------------- options
 
+struct PrefillDepth {
+    long long tokens;
+    size_t body_tokens = 0;   // scaled to the fixture once it is read
+};
+
 struct Options {
     std::string engine, model, config, fixtures, format = "md", logs, kld_base, power_label;
     std::vector<std::pair<std::string, std::string>> sets;
@@ -14,7 +19,7 @@ struct Options {
     std::string spec;                    // --spec N: the engine argument of the same name
     std::string gpu, gpu_mode, gpu_share;   // --gpu, --gpu-mode, --gpu-share: the cards (gpu_select.hpp); one after -- wins
     std::vector<std::string> decode;     // -t: conv, struct, prose
-    std::vector<long long> depths;       // -p: prefill depths in tokens
+    std::vector<PrefillDepth> depths;       // -p: prefill depths in tokens
     bool sel_decode = false, sel_prefill = false;
     int reps = 1;
     bool kld = false, quality = false, smoke = false, no_windows = false, print_command = false;

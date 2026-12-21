@@ -372,9 +372,16 @@ void ConversationStore::writer() {
             busy_ = true;
         }
         std::string why;
+        const char* oom = nullptr;
         uint64_t wrote = 0, whole = 0;
-        const bool ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
-        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
+        bool ok = false;
+        try {
+            ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
+        } catch (const std::bad_alloc&) {
+            ok = false;
+            oom = "conversation store: allocation failed";
+        }
+        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", oom ? oom : why.c_str());
         std::unique_lock<std::mutex> lk(mu_);
         writing_bytes_ = 0;
         active_write_ = nullptr;
@@ -383,7 +390,9 @@ void ConversationStore::writer() {
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
             // dropped while it was being written: the file is nobody's
-            if (ok) basalt::platform::remove_file(dir_ + "/" + job->name);
+            if (ok) {
+                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
+            }
             release_locked(job->held);
         } else if (!ok) {
             for (size_t i = 0; i < entries_.size(); ++i)
@@ -392,33 +401,41 @@ void ConversationStore::writer() {
             ++stats_.dropped;
         } else {
             // the index switches to the file: header and table as written
-            std::string why2;
-            ReadFd rf(dir_ + "/" + job->name);
-            uint64_t file_bytes = 0;
-            std::vector<uint64_t> hashes;
-            if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
-                read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
-                mine->bytes = file_bytes;
-                mine->blocks = job->blocks;
-                mine->check_keys = job->check_keys;
-                mine->refs = std::move(job->held);
-                mine->job.reset();
-                ++stats_.written;
-                over_said_ = false;
-                queue_said_ = false;
-                stats_.whole_bytes += whole;
-            } else {
+            bool indexed = false;
+            try {
+                std::string why2;
+                ReadFd rf(dir_ + "/" + job->name);
+                uint64_t file_bytes = 0;
+                std::vector<uint64_t> hashes;
+                if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
+                    read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
+                    mine->bytes = file_bytes;
+                    mine->blocks = std::move(job->blocks);
+                    mine->check_keys = std::move(job->check_keys);
+                    mine->refs = std::move(job->held);
+                    mine->job.reset();
+                    ++stats_.written;
+                    over_said_ = false;
+                    queue_said_ = false;
+                    stats_.whole_bytes += whole;
+                    indexed = true;
+                }
+            } catch (const std::bad_alloc&) {
+                indexed = false;
+            }
+            if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
-                rf.close();
-                basalt::platform::remove_file(dir_ + "/" + job->name);
+                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
                 release_locked(job->held);
                 ++stats_.dropped;
             }
         }
-        if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
-        evict_locked();
-        unlink_unread_locked();
+        try {
+            if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
+            evict_locked();
+            unlink_unread_locked();
+        } catch (const std::bad_alloc&) {}
         basalt::platform::unlock_file(writer_lock_);
         lk.unlock();
         job.reset();   // its image's RAM is free before a flush returns

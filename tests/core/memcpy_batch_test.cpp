@@ -155,6 +155,7 @@ int main(int argc, char** argv) {
     // the same card's memory
 #if CUDART_VERSION >= 13000
     CHECK(core::peer_copy_verified(0, st));
+    CHECK(core::peer_copy_verified(0, cudaStreamPerThread));
 #endif
     uint8_t* dev0 = nullptr;
     CHECK(cudaMalloc(&dev0, bytes) == cudaSuccess && cudaMemcpy(dev0, image.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess);

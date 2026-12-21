@@ -17,7 +17,6 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
-from serve.tests.support import free_port  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -386,7 +385,7 @@ class EngineStart(unittest.TestCase):
             conf = Path(d) / "c.json"
             conf.write_text(json.dumps({"models": [{"model": "m.basalt", **server_block}]}))
             (Path(d) / "m.basalt").write_bytes(b"")              # the launch check wants the file to exist
-            argv = ["x", "--config", str(conf), "--engine-bin", str(eng), "--port", str(free_port()), *cli]
+            argv = ["x", "--config", str(conf), "--engine-bin", str(eng), "--port", "0", *cli]
             tokdir = Path(d) / "tok"
             tokdir.mkdir()
             (tokdir / "vocab.json").write_text("{}")
@@ -394,6 +393,7 @@ class EngineStart(unittest.TestCase):
             (tokdir / "token_type.json").write_text("[]")
             cfg = {"engine_bin": str(eng), "args": ["--serve"], "log": None, "tokenizer": {n: (tokdir / n).read_bytes() for n in ("vocab.json", "merges.txt", "token_type.json")}}
             with mock.patch.object(sys, "argv", argv), \
+                    mock.patch.object(server, "signal"), mock.patch.object(server, "serve"), \
                     mock.patch("serve.engine.modelfile.model_config", return_value=cfg), \
                     mock.patch.dict(sys.modules, {"tokenizer": types.SimpleNamespace(Tokenizer=lambda *a, **k: ByteTokenizer())}), \
                     mock.patch.object(server, "ProcessEngine", fake), \
@@ -459,6 +459,15 @@ class GrammarSpec(unittest.TestCase):
             {"name": "flat_strict_no_params", "strict": True},
             {"name": "flat_null_params", "parameters": None},
         ]
+
+    def test_parallel_false_is_in_the_spec_only_when_asked(self):
+        tools = self._nested_tools()
+        self.assertNotIn("parallel", grammar_spec(True, tools, "auto", tools, None))
+        self.assertNotIn("parallel", grammar_spec(True, tools, "auto", tools, None, True))
+        for tc in ("auto", "required", {"type": "function", "function": {"name": "flat_open"}}):
+            self.assertIs(grammar_spec(True, tools, tc, tools, None, False)["parallel"], False)
+        fmt = {"type": "json_schema", "json_schema": {"schema": {"type": "object"}}}
+        self.assertIs(grammar_spec(True, tools, "auto", tools, fmt, False)["parallel"], False)
 
     def test_input_tools_are_never_mutated(self):
         tools = self._nested_tools()

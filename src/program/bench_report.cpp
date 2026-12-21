@@ -108,11 +108,11 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         bool spec = false;   // some request drafted
     };
     std::vector<Row> rows;
-    for (long long depth : o.depths) {
+    for (const auto& d : o.depths) {
         Row r;
-        r.test = fmt("pp%lld", depth);
+        r.test = fmt("pp%lld", d.tokens);
         for (const Result& x : results)
-            if (x.name == "prefill" && x.depth == depth) r.ts.push_back(prefill_engine_ts(x.d));
+            if (x.name == "prefill" && x.depth == d.tokens) r.ts.push_back(prefill_engine_ts(x.d));
         if (!r.ts.empty()) rows.push_back(std::move(r));
     }
     for (size_t i = 0; i < kDecodeCount; ++i) {
@@ -350,6 +350,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         j.key("cuda_toolkit"); j.str(BASALT_BENCH_CUDA);
         j.key("power_limit"); j.str(power);
         j.key("repetitions"); j.integer(o.reps);
+        if (do_perf && o.seed) { j.key("seed"); j.str(std::to_string(o.seed)); }
         j.key("driver"); j.str(nvml.driver());
         j.key("cuda_driver"); j.str(nvml.cuda_driver());
         j.key("gpus");
