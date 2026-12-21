@@ -411,8 +411,10 @@ public:
             if (Result r = peers[i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
         return {};
     }
+    /// Sentinel for an unknown draft chance passed to DraftNeed (any negative value asks the policy for its best rate).
+    static constexpr float kUnknownChance = -1.0f;
     /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
-    /// known yet).
+    /// known yet; a negative `chance[j]`, e.g. `kUnknownChance`, means draft `j`'s own chance is not known yet either).
     using DraftNeed = std::function<bool(const float* chance, int j, int n)>;
     /// The drafts draft_begin started: `n` tokens and each one's estimated chance of acceptance, at most `max_n`. A
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window

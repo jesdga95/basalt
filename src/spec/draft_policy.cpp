@@ -218,8 +218,9 @@ int DraftPolicy::window(const float* chance, int n) const {
     return best_t;
 }
 
-// window()'s choice with draft j's chance known and the later ones at best_rate(): the windows without draft j are
-// priced exactly; one with it wins only above them (E grows with every chance), or by the probe one row past t = j + 1
+// window()'s choice with drafts 0..j-1 known, draft j known (or at best_rate() when chance[j] < 0), and the later ones
+// at best_rate(): the windows without draft j are priced exactly; one with it wins only above them (E grows with every
+// chance), or by the probe one row past t = j + 1
 bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     const int most = std::clamp(n + 1, 1, max_t_);
     if (j < 0 || j + 2 > most) return false;
@@ -232,9 +233,10 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
         if (r > best) { best = r; best_t = t; }
     }
     const double hi = best_rate();
-    double joint = all * chance_rate(chance[j]);
+    const double qj = chance[j] >= 0.0f ? chance_rate(chance[j]) : hi;
+    double joint = all * qj;
     for (int t = j + 2; t <= most; ++t) {
-        all *= t == j + 2 ? chance_rate(chance[j]) : hi;
+        all *= t == j + 2 ? qj : hi;
         e += all;
         if (neural_rate(t, e) > best) return true;
     }

@@ -229,6 +229,54 @@ int run_draft_policy_test() {
         const float none[1] = {0.0f};
         check(!p.may_verify(none, 0, 0) && !p.may_verify(none, 5, 5), "may_verify: no draft past the drafts or the cap");
     }
+    {   // may_verify with unknown draft j (chance[j] < 0): uses best_rate() even when the top bin calibrated below a neighbor
+        DraftPolicy p(4);
+        const float one[1] = {1.0f};
+        p.observe_chances(one, 2, 0);
+        check(p.chance_rate(1.0f) < p.chance_rate(0.99f),
+              "may_verify unknown: rejecting 1.0 pulls top bin below 0.99");
+        const float actual[3] = {0.36f, 0.99f, 0.99f};
+        const float probe_one[3] = {0.36f, 1.0f, 0.99f};
+        const float probe_unk[3] = {0.36f, -1.0f, 0.99f};
+        check(p.window(actual, 3) == 3, "may_verify unknown: full chain chooses window 3");
+        check(!p.may_verify(probe_one, 1, 3), "may_verify unknown: probing with 1.0f understates attainable rate");
+        check(p.may_verify(probe_unk, 1, 3), "may_verify unknown: negative sentinel uses best attainable rate");
+
+        // Soundness sweep: whenever may_verify(..., j, n) with unknown chance[j] returns false, no continuation beats it
+        std::mt19937 rng(73);
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        bool unk_sound = true, unk_same = true;
+        int unk_stops = 0;
+        const float hi_samples[] = {0.99f, 0.9949f, 0.979f, 0.949f, 1.0f};
+        for (int pass = 0; pass < 20; ++pass) {
+            DraftPolicy q(6);
+            for (int r = 0; r < 1 + pass % 4; ++r) q.observe_chances(one, 2, 0);
+            for (int k = 0; k < 150; ++k) {
+                float ch[5];
+                for (float& c : ch) c = u(rng);
+                const int n = 2 + k % 4;
+                for (int j = 1; j < n; ++j) {
+                    float probe[5];
+                    std::copy(ch, ch + j, probe);
+                    probe[j] = -1.0f;
+                    if (q.may_verify(probe, j, n)) continue;
+                    ++unk_stops;
+                    const int cut = q.window(ch, j);
+                    for (float fill : hi_samples) {
+                        float full[5];
+                        std::copy(ch, ch + j, full);
+                        for (int i = j; i < n; ++i) full[i] = fill;
+                        const int t = q.window(full, n);
+                        unk_sound = unk_sound && t <= j + 1;
+                        unk_same = unk_same && t == cut;
+                    }
+                    break;
+                }
+            }
+        }
+        check(unk_sound && unk_same && unk_stops > 0,
+              "may_verify unknown: never stops before a draft that some continuation would verify");
+    }
     {   // an untimed policy ignores round times: the same outcomes give the same picks whatever the clock said
         DraftPolicy fast(8, 0.03, false), slow(8, 0.03, false);
         std::mt19937 rng(7);

@@ -311,7 +311,7 @@ model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
     while (got < target && need) {
         float probe[kMaxDrafts];
         for (int i = 0; i < got; ++i) probe[i] = conf[i];
-        probe[got] = 1.0f;
+        probe[got] = kUnknownChance;
         if (!need(probe, got, target)) break;
         std::string err;
         if (!run_draft_steps(got, got + 1, ds_.keys, err))

@@ -59,9 +59,10 @@ public:
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
     int window(const float* chance, int n) const;
-    /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
-    /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
-    /// out, so a drafter that makes its drafts in turn can stop before it.
+    /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j (or 0..j-1 when
+    /// `chance[j] < 0`) are known: every unknown entry is taken at the best rate any stated chance can have. False
+    /// means every window of those drafts leaves draft j out, so a drafter that makes its drafts in turn can stop
+    /// before it.
     bool may_verify(const float* chance, int j, int n) const;
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
