@@ -160,9 +160,12 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = d.bytes;
 
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
+    p.host.pinned += sz.host_tail;   // the streamed K/V's pages (--kv-resident), taken as a prompt grows
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
+    } else if (req.kv_resident < 0) {
+        p.why = "mistral5: --kv-resident must be >= 0";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -177,7 +180,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
-    c.kv_per_token = cell_bytes(g, kv, mtp);
+    c.kv_per_token = sz.per_token;
     const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
 
     model::TierAsk t;

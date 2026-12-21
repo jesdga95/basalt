@@ -105,9 +105,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
 - **Streaming:** set `--kv-resident N` to keep the first N positions of each slot and all index keys on the card.
   The remaining K/V rows grow and shrink in pinned RAM in pages of 2,048 positions (10.25 MiB each with MTP).
-  Decode reads selected rows across the bus, which can slow generation. Long prompts can temporarily stage one layer's
-  tail on the card. The shared pool budgets a prefix for each slot, so reducing VRAM needs N times the slot count
-  below the context limit. Zero (default) or N at least the context limit keeps everything resident.
+  The plan leaves room for those pages before placing experts. The shared GPU pool shrinks when N times the slot
+  count is below the context limit. Zero (default) or N at least the context limit keeps everything resident.
+  Decode reads selected rows across the bus, which can slow generation. Prompt buffers include space for one layer's
+  entire tail even for short prompts. With MTP, a 1,048,576 context and N = 20,480, that buffer takes about 518 MiB.
+  The aligned index keys grow to 1,296 MiB on the main card as the conversation fills the context.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

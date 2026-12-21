@@ -1,5 +1,6 @@
 // A cut of a parked split cache must restore the same cells as a save at the shorter position.
 #include "models/mistral5/cell_image.hpp"
+#include "models/mistral5/model.hpp"
 
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/platform/system.hpp"
@@ -80,6 +81,27 @@ std::vector<ConversationKv> save(const CellImage& image, int n) {
     return kv;
 }
 
+void sizing() {
+    Geometry g;
+    g.blocks.assign(8, Block{0, Kind::Sdsa});
+    basalt::model::LoadRequest req{};
+    constexpr int64_t context = 65536;
+    const auto plan = [&](int n, bool mtp = true) {
+        req.kv_resident = n;
+        return size_start(g, KvFmt::Fp8, mtp, mtp ? 1 : 0, context, req);
+    };
+    const Sizing full = plan(0), split = plan(8192);
+    check(full.pool == plan(context).pool && full.host_tail == 0 && full.stage == 0, "resident plan");
+    check(full.pool - split.pool == (context - 8192) * 5248 && split.per_token == 1296 && !split.lendable,
+          "streamed card plan");
+    check(split.stage == (context - 8192) * 528 && split.host_tail == (context - 8192) * 5248, "streamed tail");
+    check(plan(context - 1, false).host_tail == kKvPage * 4224, "last partial page without MTP");
+    req.sessions = 4;
+    check(plan(16384).pool == plan(0).pool && plan(16384).host_tail == (context - 16384) * 5248,
+          "one full slot still needs a tail when all prefixes fill the pool");
+    check(plan(63).host_tail == 35ull * kKvPage * 5248, "separate partial pages");
+}
+
 void resident_image() {
     Cache src(false, 128);
     src.fill(false);
@@ -90,8 +112,9 @@ void resident_image() {
     const CellImage image{src.index, src.index_cs, layers, draft, pages};
     const auto kv = save(image, 4096);
     check(kv.size() == 1 && kv.front().format == 0x4d35 && image.matches(kv, 4096), "resident format");
+    const auto expected = kv.front().k;
     gpu(cudaMemset(src.index, 0, 4096 * src.index_cs));
-    check(image.transfer(kv, 4096) && save(image, 4096).front().k == kv.front().k, "resident restore");
+    check(image.transfer(kv, 4096) && save(image, 4096).front().k == expected && kv.front().k == expected, "resident restore");
 }
 
 void test(bool mtp) {
@@ -156,6 +179,7 @@ void test(bool mtp) {
 
 int main() {
     try {
+        sizing();
         resident_image();
         test(false);
         test(true);
