@@ -12,6 +12,13 @@ basalt_cpu_test(NAME platform_memory_test COMMAND platform_memory_test)
 add_executable(gpu_mem_info_test tests/core/gpu_mem_info_test.cpp)
 target_link_libraries(gpu_mem_info_test PRIVATE core ${_gpu_runtime_target})
 basalt_cpu_test(NAME gpu_mem_info_test COMMAND gpu_mem_info_test)
+# half of the card's SMs: the share's size (CPU only), and which SMs a kernel on its stream runs on (needs a GPU).
+add_executable(green_ctx_test tests/core/green_ctx_test.cu)
+target_link_libraries(green_ctx_test PRIVATE core ${_gpu_runtime_target})
+basalt_embed_manifest(green_ctx_test)
+basalt_cpu_test(NAME green_ctx_size_test COMMAND green_ctx_test --cpu)
+basalt_gpu_test(NAME green_ctx_test COMMAND green_ctx_test)
+set_tests_properties(green_ctx_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
 
 # A path carried as UTF-8 reaching the OS intact: the seam in both directions, and a path past 260 chars
 # (longPathAware). The program also runs itself as a child with a non-ASCII name as one argument, which is how a

@@ -583,6 +583,19 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 
 int64_t Prefill::chunk() const { return impl_->T; }
 
+bool Prefill::set_stream(void* stream, std::string& err) {
+    Impl& m = *impl_;
+    const cudaStream_t to = stream != nullptr ? (cudaStream_t) stream : m.cs_home;
+    if (to == m.cs) return true;
+    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        err = "prefill: set_stream: the stream failed";
+        return false;
+    }
+    m.cs = to;
+    m.gemm.set_stream(to);
+    return true;
+}
+
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
 float* Prefill::Impl::mixed32(int64_t T, void* stream) {
     if (!mixed32_ok) {

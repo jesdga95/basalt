@@ -44,6 +44,7 @@ struct Prefill::Impl {
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
     cudaStream_t cs = nullptr, copy = nullptr, history_copy = nullptr;
+    cudaStream_t cs_home = nullptr;          // the stream init was given (set_stream)
     cudaEvent_t stage_available = nullptr, stage_append_done = nullptr, history_done = nullptr;
     bool history_busy = false;
     double link_gbps = 0.0;                           // host-to-device rate (GB/s) from startup plan or device_rates

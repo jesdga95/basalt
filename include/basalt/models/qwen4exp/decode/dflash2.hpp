@@ -130,6 +130,8 @@ public:
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
                 const float* taps_override = nullptr);
+    /// Lane 1's commits on `s` from the next one (each returns once run); null: lane 1's own stream.
+    void set_prompt_stream(cudaStream_t s) { prompt_s_ = s; }
     /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
     /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
@@ -253,6 +255,7 @@ private:
     int kv_layers(const Lane& ln, int T) const;
     void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream
+    cudaStream_t prompt_s_ = nullptr;   // set_prompt_stream
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
     void* act_ = nullptr;

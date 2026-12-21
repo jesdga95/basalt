@@ -160,7 +160,10 @@ waits in the engine's queue behind the read (the next request's command is taken
 spends the budget between slices of its layers with `model::beside_take`; one that returns false from `prefill_beside_paced` is not
 held, and the stream priorities alone share the card. Work of a chunk that touches state the windows use is posted to the
 serving thread (`beside_service`), and nothing on the chunk's thread may wait for the whole device: a solo window's kernels
-wait on the host, so such a wait would never return. Gemma 4's short pieces beside windows run on a
+wait on the host, so such a wait would never return. Qwen4-35B-A3B's chunk runs on half of the card's SMs (a green
+context, `core/green_ctx.hpp`, split off at the start), so a window always finds the other half free; the windows, and a read
+with no slot running, keep the whole card. Where the toolkit (before CUDA 13.1), the driver or the card allows no such share, the
+chunk runs on the whole card too. Gemma 4's short pieces beside windows run on a
 side scratch of their own. A model that cannot read
 beside windows returns 0 from `prefill_window_rows`, and its reads stay exclusive. A chunk shorter than the model's
 `prefill_beside_rows` (one it reads as decode windows, on the windows' own scratch) is read on the serving thread between

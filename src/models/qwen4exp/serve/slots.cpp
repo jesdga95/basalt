@@ -2,6 +2,7 @@
 // and the facts the shared server reports.
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/green_ctx.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -772,9 +773,25 @@ void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     }
 }
 
+bool Engine::beside_card() const {
+    return o.batch > 1 && !multi_gpu && !tp.active && stages.empty() && !turns && !peer.valid() && xpeers.empty();
+}
+
+void Engine::split_read_share() {
+    if (!beside_card() || mtp_on) return;
+    std::string why;
+    if (basalt::core::green::init_half(why)) read_share_ = basalt::core::green::stream();
+    if (read_share_ != nullptr)
+        basalt::log::info("basalt serve", "a prompt read beside the running slots runs on %d of the card's %d SMs",
+                          basalt::core::green::sms(), basalt::core::green::card_sms());
+    else
+        basalt::log::info("basalt serve", "a prompt read beside the running slots runs on the whole card (%s)",
+                          why.empty() ? "no stream on a share of it" : why.c_str());
+}
+
 bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
     why.clear();
-    if (o.batch <= 1 || multi_gpu || tp.active || !stages.empty() || turns || peer.valid() || !xpeers.empty())
+    if (!beside_card())
         why = "the model is not on one card";
     else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
     else if (mtp_on) why = "the MTP drafter";
@@ -835,6 +852,10 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         df_read_sess = b;
         sp.set_ple_warm(read_ids_.data(), r.pos, r.pos + r.n_tokens, last);
         sp.set_warm(false);   // its allocations and frees would wait for the windows' kernels
+        if (read_share_ != nullptr) {   // the chunk's kernels on the share's SMs, the windows' on the whole card
+            if (!sp.set_stream(read_share_, e)) { ok = false; return; }
+            if (df_on) dflash2.set_prompt_stream((cudaStream_t) read_share_);
+        }
         read_others_ = true;   // the lone running slot stays on batch windows (solo_enter)
         loan_part_complete_ = false;
     });
@@ -848,6 +869,10 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         slot.ple_prev[1] = view.ple_prev[1];
         slot.ple_token = view.ple_token;
         sp.set_warm(true);
+        if (read_share_ != nullptr) {
+            if (df_on) dflash2.set_prompt_stream(nullptr);
+            if (!sp.set_stream(nullptr, e)) ok = false;
+        }
         read_others_ = false;
         if (!ok && claimed) reading_claims.finish(b);   // a failed read rolls its claim back
         // a read that had to lend cache slots gives them back before the next window

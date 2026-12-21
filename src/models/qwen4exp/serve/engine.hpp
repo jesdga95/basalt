@@ -789,6 +789,11 @@ private:
     BesideMail mail_{};                  ///< the chunk's work that runs on the serving thread (beside_mail.hpp)
     std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers
     std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
+    void* read_share_ = nullptr;          ///< the stream such a chunk runs on, on a share of the card's SMs; null: the prompt path's own
+    /// Whether this start can read beside windows at all: several slots, the model on one card.
+    bool beside_card() const;
+    /// Splits off the share, once at the start. Without one a chunk runs on the whole card.
+    void split_read_share();
     /// Whether a chunk of a read beside running slots may read beside their windows: one card, every expert of every layer
     /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter
     /// and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.

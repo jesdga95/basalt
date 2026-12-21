@@ -187,6 +187,9 @@ public:
     /// Off: a run warms no new product size on a thread (that thread allocates and frees, which waits for the whole
     /// device), for runs beside other work on the card.
     void set_warm(bool on) { warm_ = on; }
+    /// The stream the next runs and their products launch on, after the current one is synchronized; null: the stream
+    /// `init` was given.  For runs on a share of the card's SMs (core::green).
+    bool set_stream(void* stream, std::string& err);
 
     const PrefillStats& stats() const { return stats_; }
 
