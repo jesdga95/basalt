@@ -39,6 +39,8 @@ public:
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
     void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
+    /// The device bytes trim(bytes) would release (0 for a plain or unusable array).
+    uint64_t reclaimable(uint64_t bytes = 0) const;
     /// False once a new extent's map, clear or release could not be confirmed: the array is not grown or trimmed again.
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).

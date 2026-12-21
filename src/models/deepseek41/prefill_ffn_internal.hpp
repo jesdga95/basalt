@@ -1,9 +1,9 @@
 // src/models/deepseek41/prefill_ffn_internal.hpp - PrefillFfnImpl, the routed and shared experts over a chunk of prompt tokens. With gpu-mode
 // split one instance runs one card's layers: its buffers live on that device and it stages experts from that card's tier.
 //
-// Routed: the (token, slot) pairs of the chunk are grouped by expert; each expert's blob is staged once (copied from the
-// VRAM tier or the pinned RAM tier, else read from the file) and runs over all its tokens on the MMQ products (gate/up,
-// clamped SwiGLU, down). Staging of one launch overlaps the products of the previous one. A second card computes its own
+// Routed: a chunk groups (token, slot) pairs by expert. The MMQ products (gate/up, clamped SwiGLU, down) run on all
+// the expert's rows together. The first two groups can take weights copied from pinned RAM during attention. Staging
+// of later launches overlaps the products of the previous one. A second card computes its own
 // experts and a share of the RAM ones, read over its own link, beside the main card (prefill::PeerShare); in a short chunk
 // the CPU also takes RAM experts with few rows. Their rows join the main card's before the weighted sum. Shared: the dense
 // matvec over columns of up to eight tokens.
@@ -71,6 +71,12 @@ struct alignas(32) StqFusedPlan {
     int32_t ng;
 };
 
+// Both products must stay inside the blob to use per-expert pointers without staging padding.
+inline bool direct_weights(const ExpertLayer& layer, const Geometry& g) {
+    namespace mmq = basalt::prefill::mmq;
+    return mmq::read_past_bytes(layer.gu_type, g.n_embd) == 0 && mmq::read_past_bytes(layer.d_type, g.n_ff_exp) == 0;
+}
+
 // The scale tails of a launch's experts (NVFP4 only), either via per-expert device pointers or strided staging blobs.
 inline basalt::prefill::mmq::ClampedTails clamped_tails_of(const ExpertLayer& el, const void* const* w_ptrs,
                                                     const uint8_t* blobs, const int32_t* bounds, int n) {
@@ -107,7 +113,7 @@ public:
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
     void chunk_layers(const std::vector<int>& tokens) override;
-    void prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x = nullptr) override;
+    bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                 std::string& err) override;
     bool shared(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
@@ -116,8 +122,8 @@ public:
     bool dense_rows(const void* w, int type, int rows, int cols, const float* x, int T, float* out, void* stream) override;
 private:
     // prefill_ffn_stq.cpp
-    bool routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
-                    std::string& err);
+    bool routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
+                    cudaStream_t st, std::string& err);
 
     struct Share {
         CpuRows cpu;
@@ -179,11 +185,12 @@ private:
     bool wait_ready(int64_t seq, std::string& err);
     bool ahead_buffers();
     bool issue_next(std::string& err);
-    bool routed_ahead(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
-                      std::string& err);
+    bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
+                      std::string& err, cudaEvent_t input_ready);
     void stop_prefetch();
     void prefetch_loop(int nl);
     // prefill_ffn.cpp
+    bool stage_next(int il, std::string& err);
     void dense(const DevTensor* w, int rows, int cols, const void* xq, int nc, float* dst, void* stream);
 
     template <class P>
@@ -221,6 +228,9 @@ private:
         cudaEvent_t copied = nullptr, done = nullptr;
     };
     Stage stage_[2];
+    prefillp::EarlyExperts early_;
+    int early_layer_ = -1;
+    std::vector<std::vector<int>> recent_;   // first main-card experts of each layer in the previous chunk
     cudaStream_t copy_ = nullptr, ids_st_ = nullptr;
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr, x_f16_ev_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;

@@ -7,6 +7,7 @@
 // whatever the window width or the row's place in it; the prompt kernel's rows agree with decode's within fp16 rounding.
 // Exit 77 without a GPU.  Prints one line per check and a microbench line for the decode and prompt kernels.
 #include "gqa_attn_parity.hpp"
+#include <cstring>
 
 using namespace gqa_attn_parity_test;
 
@@ -107,7 +108,7 @@ int main(int argc, char** argv) {
     nvfp4_qk_prepare_checks(nd, fails);
 
     // ---- attention: a cache of L cells, decode windows and a prompt chunk
-    const int64_t L = 3000, max_cells = 4096;
+    const int64_t L = 3000, max_cells = 8192;   // four chunks per split selects the two-tile kernel
     std::vector<uint16_t> kc((size_t) max_cells * NKV * HD), vc(kc.size());
     for (auto& x : kc) x = basalt::kernels::f16_from_f32(nd(rng));
     for (auto& x : vc) x = basalt::kernels::f16_from_f32(nd(rng));
@@ -384,6 +385,28 @@ int main(int argc, char** argv) {
                                          max_cells, d_out, nullptr, nullptr, q8);
         std::vector<float> g8((size_t) NH * HD);
         ck(cudaMemcpy(g8.data(), d_out, g8.size() * 4, cudaMemcpyDeviceToHost), "copy");
+        // The aligned vector load and unaligned scalar load must give the
+        // same rows, including a partially filled second query tile.
+        float* shifted = dev<float>(8 * NH * HD + 1);
+        for (int rows : {5, 6, 7, 8}) {
+            const float* aligned = d_q + (size_t) (TP - rows) * NH * HD;
+            const size_t n = (size_t) rows * NH * HD;
+            ck(cudaMemcpy(shifted + 1, aligned, n * sizeof(float), cudaMemcpyDeviceToDevice), "shift query");
+            std::vector<float> a(n), b(n);
+            auto run = [&](const float* input, std::vector<float>& output) {
+                basalt::kernels::gqa_decode_attn(input, nullptr, nullptr, NH, NKV, p0 + TP - rows, rows, d_scr,
+                                                 max_cells, d_out, nullptr, nullptr, q8);
+                ck(cudaMemcpy(output.data(), d_out, n * sizeof(float), cudaMemcpyDeviceToHost), "query staging");
+            };
+            run(aligned, a);
+            run(shifted + 1, b);
+            if (std::memcmp(a.data(), b.data(), n * sizeof(float)) != 0 ||
+                std::memcmp(a.data() + n - g8.size(), g8.data(), g8.size() * sizeof(float)) != 0) {
+                std::printf("int8 cache: query staging differs at %d rows\n", rows);
+                ++fails;
+            }
+        }
+        cudaFree(shifted);
         Err e8;
         for (int j = 0; j < NH * HD; ++j) e8.add(g8[(size_t) j], w8[(size_t) j]);
         std::printf("int8 cache: decode max abs %.3g rel %.3g vs double on the dequantized cells\n", e8.abs, e8.rel);

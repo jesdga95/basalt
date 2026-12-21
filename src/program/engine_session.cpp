@@ -16,6 +16,7 @@
 #include <thread>
 #include <cmath>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <fstream>
@@ -395,20 +396,19 @@ bool all_digits(const std::string& s) {
 }
 
 bool parse_depth(const std::string& s, long long& tokens) {
-    std::string d = s;
-    std::transform(d.begin(), d.end(), d.begin(), [](unsigned char c) { return (char) std::tolower(c); });
-    if (d.empty()) return false;
-    char* e = nullptr;
-    if (d.back() == 'k') {
-        const double v = std::strtod(d.c_str(), &e);
-        if (e != d.c_str() + d.size() - 1 || v <= 0) return false;
-        tokens = (long long) (v * 1024);
+    if (s.empty()) return false;
+    if (s.back() == 'k' || s.back() == 'K') {
+        char* e = nullptr;
+        const double v = std::strtod(s.c_str(), &e);
+        const double scaled = v * 1024;
+        if (e != s.data() + s.size() - 1 || !(scaled >= 1 && scaled < 0x1p63)) return false;
+        tokens = (long long) scaled;
         // "262k" names the 262144 context: a number that rounds, in thousands, to a power of two is that power
         for (long long p = 32768; p <= (1ll << 30); p *= 2)
             if (std::llround((double) p / 1000.0) == std::llround(v)) tokens = p;
     } else {
-        if (!all_digits(d)) return false;
-        tokens = std::atoll(d.c_str());
+        const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), tokens);
+        if (ec != std::errc{} || ptr != s.data() + s.size()) return false;
     }
     return tokens > 0;
 }
@@ -467,18 +467,22 @@ std::string engine_failure(const std::string& log_path) {
 bool read_id_lines(const std::string& path, std::vector<std::vector<int64_t>>& lines, std::string& err) {
     std::ifstream f(path);
     if (!f) { err = "cannot read " + path; return false; }
+    const auto separator = [](char c) { return c == ',' || c == ' ' || c == '\t' || c == '\r'; };
     std::string line;
     while (std::getline(f, line)) {
         std::vector<int64_t> v;
-        const char* p = line.c_str();
-        char* e = nullptr;
-        for (;;) {
-            while (*p == ',' || *p == ' ' || *p == '\t' || *p == '\r') ++p;
-            if (*p == '\0') break;
-            const long long x = std::strtoll(p, &e, 10);
-            if (e == p) { err = path + ": not a list of token ids"; return false; }
-            v.push_back(x);
-            p = e;
+        const char* p = line.data();
+        const char* end = p + line.size();
+        while (p != end) {
+            if (separator(*p)) { ++p; continue; }
+            int32_t id = 0;
+            const auto [next, ec] = std::from_chars(p, end, id);
+            if (ec != std::errc{} || id < 0 || (next != end && !separator(*next))) {
+                err = path + ": not a list of token ids";
+                return false;
+            }
+            v.push_back(id);
+            p = next;
         }
         if (!v.empty()) lines.push_back(std::move(v));
     }
