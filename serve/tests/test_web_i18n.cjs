@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["ar", "en", "es", "fr", "it", "ko", "ru", "tr", "zh"]);
+assert.deepEqual(codes, ["ar", "en", "es", "fr", "hu", "it", "ko", "ru", "tr", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -32,7 +32,7 @@ for (const [key, value] of Object.entries(en.strings)) {
 
 // Other locales have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["ar", "es", "fr", "it", "ko", "ru", "tr", "zh"]) {
+for (const code of ["ar", "es", "fr", "hu", "it", "ko", "ru", "tr", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
@@ -134,7 +134,7 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-ar") > at("i18n-en") && at("i18n-es") > at("i18n-ar") && at("i18n-fr") > at("i18n-es") && at("i18n-it") > at("i18n-fr") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-ar") > at("i18n-en") && at("i18n-es") > at("i18n-ar") && at("i18n-fr") > at("i18n-es") && at("i18n-hu") > at("i18n-fr") && at("i18n-it") > at("i18n-hu") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
   assert.ok(!src.includes("<select"), `${f}: the language list is the "..." menu, not a native select`);
   assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
@@ -147,6 +147,8 @@ for (const [opts, lang, tag] of [
   [{ language: "ar-SA" }, "ar", "ar-u-nu-latn"],
   [{ language: "ar" }, "ar", "ar-u-nu-latn"],
   [{ stored: "fr", language: "en-US" }, "fr", "fr-FR"],
+  [{ stored: "hu", language: "en-US" }, "hu", "hu-HU"],
+  [{ language: "hu-HU" }, "hu", "hu-HU"],
   [{ stored: "it", language: "en-US" }, "it", "it-IT"],
   [{ stored: "ko", language: "en-US" }, "ko", "ko-KR"],
   [{ stored: "ru", language: "en-US" }, "ru", "ru-RU"],
@@ -295,6 +297,12 @@ for (const f of ["index.html"]) {
   assert.equal(ctx.BTI18N.stateLabel("queued"), "في الانتظار");
   ctx.BTI18N.setLang("ko");
   assert.equal(ctx.document.documentElement.dir, "ltr");
+  ctx.BTI18N.setLang("ar");
+  ctx.BTI18N.setLang("hu");
+  assert.equal(ctx.document.documentElement.dir, "ltr");
+  assert.equal(ctx.document.documentElement.lang, "hu");
+  assert.equal(ctx.BTI18N.t("roles.user"), "Felhasználó");
+  assert.equal(ctx.BTI18N.t("roles.assistant"), "Asszisztens");
   assert.equal(ctx.reloads, 0);
 }
 

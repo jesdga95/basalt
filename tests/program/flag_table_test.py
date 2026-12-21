@@ -54,6 +54,9 @@ CASES = [
     ("qwen4exp", ["--ple-io", "auto"], None, 'ple_io="auto"'),
     ("qwen4exp", ["--ple-io", "vram"], None, 'ple_io="vram"'),
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
+    ("qwen4exp", [], None, "ple_io_given=false"),
+    ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),
+    ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two

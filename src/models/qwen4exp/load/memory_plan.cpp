@@ -236,7 +236,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
         (!srcs.dflash2.empty() && (o.drafter.empty() || o.drafter == "dflash2")) ||
         (!srcs.mtp_dense.empty() && (o.drafter.empty() || o.drafter == "mtp"));
     const bool pair = n == 2 && o.serve && o.batch > 1 && has_split_drafter &&
-                      !o.reproducible && !o.vision && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
+                      !o.reproducible && !o.vision_in_engine && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const uint64_t keep = reserve + (pair ? (uint64_t) serve::kPipeReserveMib * kMiB : 0);
     std::vector<uint64_t> extra(n, 0);
     for (size_t i = 0; i < n; ++i)

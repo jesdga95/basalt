@@ -181,11 +181,12 @@ class ParserTests(unittest.TestCase):
                         text = head + call[:end]
                         ev = parse([text[i:i + step] for i in range(0, len(text), step)], capped=True, stream_tools=stream)
                         self.assertEqual(content(ev), "Looking.")
-                        self.assertFalse([e for e in ev if e.kind == "tool_call"])
+                        self.assertFalse([e for e in ev if e.kind in ("tool_start", "tool_args", "tool_call")])
         # a call that is whole at the cap is a call, and the calls before a cut one are kept
         whole = parse([head + call], capped=True)
         self.assertEqual([(e.call.name, e.call.arguments) for e in whole if e.kind == "tool_call"], [("get_weather", {"city": "Paris"})])
         two = parse([head + call + '[TOOL_CALLS]f[ARGS]{"a": '], capped=True)
+        self.assertEqual([e.kind for e in two if e.kind.startswith("tool_")], ["tool_start", "tool_args", "tool_call"])
         self.assertEqual(([e.call.name for e in two if e.kind == "tool_call"], content(two)), (["get_weather"], "Looking."))
         # at a stop the arguments that do not parse are still the model's own text
         self.assertEqual(content(parse([head + call[:-3]])), 'Looking.[TOOL_CALLS]get_weather[ARGS]{"city": "Pari')

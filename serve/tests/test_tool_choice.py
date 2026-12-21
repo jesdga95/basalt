@@ -262,6 +262,26 @@ class Anthropic(Base):
                         else:
                             self.assertTrue(self.tok.decode(self.engine.prompts[0]).endswith(self.opening(name)))
 
+    def test_deferred_tool_can_be_called_after_a_search(self):
+        tools = [{"name": "ToolSearch"}, dict(AN[0], defer_loading=True)]
+        messages = [{"role": "user", "content": "2+2?"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "s", "name": "ToolSearch",
+                                                        "input": {"query": "web"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s", "content": [
+                        {"type": "tool_reference", "tool_name": "search"}]}]}]
+        body = dict(tools=tools, messages=messages, tool_choice={"type": "tool", "name": "search"}, **self.NO_THINKING)
+        code, count = self.post("/v1/messages/count_tokens", {"model": "basalt", **body})
+        self.assertEqual(code, 200, count)
+        for stream in (False, True):
+            stop, content = self.blocks(*self.msg(stream=stream, **body), stream)
+            self.assertEqual(stop, "tool_use")
+            self.assertEqual([(c["name"], c["input"]) for c in content if c["type"] == "tool_use"],
+                             [("search", {"q": "2+2"})])
+            prompt = self.tok.decode(self.engine.prompts[-1])
+            self.assertEqual(count["input_tokens"], len(self.engine.prompts[-1]))
+            self.assertEqual(prompt.count("search the web"), 1)
+            self.assertLess(prompt.index("2+2?"), prompt.index("search the web"))
+
     def test_auto_and_none(self):
         for choice in (None, {"type": "auto"}, {"type": "none"}):
             with self.subTest(choice=choice):
