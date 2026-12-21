@@ -23,10 +23,10 @@ class TpWorker;
 ///
 /// Owns:
 ///  - A shared pinned host RAM tier holding all routed experts (accessible by both cards and the shared CPU pool).
-///  - Two segmented core::ExpertCache arenas (`cache_[0]` on dev0, `cache_[1]` on dev1, 128 MiB segments) holding
-///    disjoint hot experts across both cards (snake hotness assignment for the main MoE layers, and a disjoint full
-///    split for the MTP layer when enabled). MTP slots sit at the tail of each arena so prefill `lend()` reclaims
-///    unused MTP VRAM first before trimming main-layer depth slots.
+///  - Two segmented core::ExpertCache arenas per card (`cache_[r]` for main MoE layers, `mtp_cache_[r]` for the MTP
+///    layer when enabled, 128 MiB segments) holding disjoint hot experts across both cards. Prefill `lend(..., true)`
+///    borrows unused `mtp_cache_` first with zero compaction before trimming main-layer depth; elastic KV `lend(..., false)`
+///    trims only main-layer depth so the drafter's experts stay resident across the full context range.
 ///  - A single authoritative ownership table `owner_[l * n_expert + e]` in `{0=R0, 1=R1, 2=CPU}` that generates:
 ///      * `tab(0, l)`       : Rank 0 VRAM blob addresses (0 if on R1 or CPU) -> Rank 0 `moe_plan`
 ///      * `tab(1, l)`       : Rank 1 VRAM blob addresses (0 if on R0 or CPU) -> Rank 1 `moe_plan`
@@ -134,7 +134,8 @@ public:
     bool prompt_begin(cudaStream_t st0, cudaStream_t st1, TpWorker& worker, std::string& err);
 
     /// Segmented VRAM loan/reclaim across BOTH GPUs (used by PromptPath, Session::ensure, and set_low_memory).
-    bool lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker);
+    /// `allow_mtp` lets prefill borrow the idle MTP arena first; KV growth keeps MTP resident.
+    bool lend(uint64_t need_r0, uint64_t need_r1, TpWorker& worker, bool allow_mtp = false);
     void lend_all(TpWorker& worker);
     bool reclaim(TpWorker& worker, std::string& err, bool restore = false);
     void shrink(TpWorker& worker);

@@ -78,9 +78,9 @@ struct TpExpertStore::Impl {
     std::vector<core::RamPin> pins;
     std::vector<uint8_t> pinned;        // [l] the span is page-locked (async copies from it)
     uint64_t ram_total = 0;
-    // the cards' caches: each layer's slots by depth (hottest first), each slot's layer and expert (-1: empty)
-    core::ExpertCache cache[2];
-    int64_t total_slots[2] = {0, 0}, main_slots[2] = {0, 0};
+    // the cards' caches: main MoE layers in cache[r] (0..main_slots-1) and MTP layer in mtp_cache[r] (main_slots..total-1)
+    core::ExpertCache cache[2], mtp_cache[2];
+    int64_t total_slots[2] = {0, 0}, main_slots[2] = {0, 0}, mtp_slots[2] = {0, 0};
     std::vector<std::vector<int32_t>> lslots[2];
     std::vector<int32_t> slot_layer[2], slot_exp[2];
     // the placement and the policy's counts
@@ -149,6 +149,7 @@ struct TpExpertStore::Impl {
                             r == 0 ? (void*) seq : nullptr})
                 if (d) cudaFree(d);
             cache[r].close();
+            mtp_cache[r].close();
         }
         for (void* h : {(void*) h_tab[0], (void*) h_tab[1], (void*) h_ring, (void*) h_mask[0], (void*) h_mask[1],
                         (void*) h_log[0], (void*) h_log[1], (void*) bell, (void*) x_m, (void*) ids_m, (void*) out_m})
@@ -162,7 +163,18 @@ struct TpExpertStore::Impl {
     int ranked(int l, int r) const { return rank.empty() ? r : rank[(size_t) l * NE + r]; }
     uint64_t blob_bytes(int l) const { return cfg.layers[(size_t) l].blob_bytes; }
     const uint8_t* host_blob(int l, int e) const { return ram[(size_t) l].data() + (size_t) e * blob_bytes(l); }
-    bool live(int r, int32_t s) const { return cache[r].valid() && s >= 0 && s < cache[r].slots(); }
+    bool is_mtp_slot(int r, int32_t s) const { return mtp && s >= main_slots[r]; }
+    bool live(int r, int32_t s) const {
+        if (s < 0) return false;
+        if (is_mtp_slot(r, s)) return mtp_cache[r].valid() && (s - main_slots[r]) < mtp_cache[r].slots();
+        return cache[r].valid() && s < cache[r].slots();
+    }
+    uint8_t* slot_ptr(int r, int32_t s) {
+        return is_mtp_slot(r, s) ? mtp_cache[r].device_slot(s - main_slots[r]) : cache[r].device_slot(s);
+    }
+    const uint8_t* slot_ptr(int r, int32_t s) const {
+        return is_mtp_slot(r, s) ? mtp_cache[r].device_slot(s - main_slots[r]) : cache[r].device_slot(s);
+    }
 
     template <class F>
     void on_rank(int r, TpWorker& worker, F&& f) {
@@ -199,7 +211,7 @@ struct TpExpertStore::Impl {
                 const size_t idx = base + e;
                 int o = owner[idx];
                 if (o != kCpu && !live(o, slot[idx])) evict(l, e), o = kCpu;
-                for (int r = 0; r < 2; ++r) h_tab[r][idx] = o == r ? (unsigned long long) cache[r].device_slot(slot[idx]) : 0ull;
+                for (int r = 0; r < 2; ++r) h_tab[r][idx] = o == r ? (unsigned long long) slot_ptr(r, slot[idx]) : 0ull;
                 h_ring[idx] = o != kCpu ? 1ull : 0ull;
                 // draft_chain_tp2 never rings CPU for MTP experts, so Rank 0 claims only GPU 0 residents on MTP layer.
                 h_mask[0][idx] = idx >= mtp_base ? (o == 0 ? 1 : 0) : (o != 1 ? 1 : 0);
@@ -286,7 +298,7 @@ struct TpExpertStore::Impl {
                 cudaError_t ce = grp != last ? cudaStreamWaitEvent(copy_st[r], done_ev[r][(size_t) grp], 0) : cudaSuccess;
                 last = grp;
                 if (ce == cudaSuccess)
-                    ce = cudaMemcpyAsync(cache[r].device_slot(c.slot), c.blob, c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
+                    ce = cudaMemcpyAsync(slot_ptr(r, c.slot), c.blob, c.bytes, cudaMemcpyHostToDevice, copy_st[r]);
                 if (ce != cudaSuccess) return fail(std::string("promotion copy: ") + cudaGetErrorString(ce));
             }
             if (const cudaError_t ce = cudaEventRecord(copy_done_ev[r], copy_st[r]); ce != cudaSuccess)
@@ -493,10 +505,12 @@ struct TpExpertStore::Impl {
         const int64_t* mtp_n = sp.mtp_n;
         std::vector<int64_t>* counts = sp.counts;
         const int64_t nm = std::max(NM, 1);
-        // main layers depth-interleaved (a shrink trims the coldest depth of every layer), the drafter's layer last
+        // main layers depth-interleaved in cache[r] (0..main_slots-1); MTP layer in its own mtp_cache[r] (main_slots..total-1)
         for (int r = 0; r < 2; ++r) {
             int64_t maxd = 0, sum = 0;
             for (int64_t c : counts[r]) maxd = std::max(maxd, c), sum += c;
+            main_slots[r] = sum;
+            mtp_slots[r] = mtp_n[r];
             total_slots[r] = sum + mtp_n[r];
             lslots[r].assign((size_t) NL, {});
             slot_layer[r].assign((size_t) total_slots[r], -1);
@@ -505,16 +519,20 @@ struct TpExpertStore::Impl {
             for (int64_t d = 0; d < maxd; ++d)
                 for (int l = 0; l < NM; ++l)
                     if (d < counts[r][(size_t) l]) lslots[r][(size_t) l].push_back(s), slot_layer[r][(size_t) s++] = l;
-            main_slots[r] = s;
             for (int64_t i = 0; i < mtp_n[r]; ++i) lslots[r][(size_t) NM].push_back(s), slot_layer[r][(size_t) s++] = NM;
         }
         for (int r = 0; r < 2; ++r) {
             bool ok = true;
             std::string e;
             on_rank(r, worker, [&] {
-                if (total_slots[r] == 0) return;
-                cache[r].set_segment_bytes(kSegBytes);
-                ok = cache[r].open(total_slots[r], NL, NE, (int64_t) cfg.slot_bytes, e);
+                if (main_slots[r] > 0) {
+                    cache[r].set_segment_bytes(kSegBytes);
+                    ok = cache[r].open(main_slots[r], NM, NE, (int64_t) cfg.slot_bytes, e);
+                }
+                if (ok && mtp && mtp_slots[r] > 0) {
+                    mtp_cache[r].set_segment_bytes(kSegBytes);
+                    ok = mtp_cache[r].open(mtp_slots[r], 1, NE, (int64_t) cfg.slot_bytes, e);
+                }
             });
             if (!ok) return refuse(err, "GPU " + std::to_string(dev[r]) + " cache: " + e);
             basalt::log::info("basalt mistral5", "tensor-mode experts: GPU %d holds %lld slots (%.2f GiB), %lld a main layer on "
@@ -528,13 +546,16 @@ struct TpExpertStore::Impl {
     // ---- lend / reclaim -----------------------------------------------------------------------------------------------
 
     // Plan host-side compaction moves for card r so both GPUs can execute D2D copies + shrink in parallel.
-    void plan_compact(int r, int64_t keep_slots, std::vector<std::pair<int32_t, int32_t>>& moves) {
+    void plan_compact(int r, int64_t keep_main, int64_t keep_mtp, std::vector<std::pair<int32_t, int32_t>>& moves) {
         moves.clear();
         for (int l = 0; l < NL; ++l) {
+            const bool is_m = mtp && l == NM;
+            const int64_t keep_lim = is_m ? (keep_mtp >= 0 ? main_slots[r] + keep_mtp : -1) : keep_main;
+            if (keep_lim < 0) continue;
             std::vector<int32_t> keep_s, free_s;
             std::vector<int> res;
             for (const int32_t s : lslots[r][(size_t) l]) {
-                if (s < keep_slots) keep_s.push_back(s);
+                if (s < keep_lim) keep_s.push_back(s);
                 if (live(r, s) && slot_exp[r][(size_t) s] >= 0) res.push_back(slot_exp[r][(size_t) s]);
             }
             std::stable_sort(res.begin(), res.end(), [&](int a, int b) {
@@ -548,7 +569,7 @@ struct TpExpertStore::Impl {
             size_t fi = 0;
             for (size_t i = 0; i < n_keep; ++i) {
                 const int32_t from = slot[(size_t) l * NE + res[i]];
-                if (from < keep_slots) continue;
+                if (from < keep_lim) continue;
                 moves.emplace_back(from, free_s[fi]);
                 slot_exp[r][(size_t) from] = -1;
                 assign(l, res[i], r, free_s[fi++]);
@@ -556,27 +577,35 @@ struct TpExpertStore::Impl {
         }
     }
 
-    bool exec_compact_shrink(int r, int64_t keep_bytes, const std::vector<std::pair<int32_t, int32_t>>& moves) {
+    bool exec_compact_shrink(int r, int64_t keep_main_b, int64_t keep_mtp_b, const std::vector<std::pair<int32_t, int32_t>>& moves) {
         bool ok = true;
         if (!moves.empty()) {
             std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;
             dsts.reserve(moves.size()); srcs.reserve(moves.size()); lens.reserve(moves.size());
             for (const auto& [from, to] : moves)
-                dsts.push_back(cache[r].device_slot(to)), srcs.push_back(cache[r].device_slot(from)), lens.push_back((size_t) cfg.slot_bytes);
+                dsts.push_back(slot_ptr(r, to)), srcs.push_back(slot_ptr(r, from)), lens.push_back((size_t) cfg.slot_bytes);
             if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                 for (size_t i = 0; i < dsts.size(); ++i)
                     ok = ok && cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyDeviceToDevice, copy_st[r]) == cudaSuccess;
             ok = cudaStreamSynchronize(copy_st[r]) == cudaSuccess && ok;
             if (!ok) fail("moving experts on GPU " + std::to_string(dev[r]) + " before a lend");
         }
-        if (std::string e; ok && !cache[r].shrink(keep_bytes, e)) { basalt::log::warn("basalt mistral5", "tensor-mode experts: GPU %d lend: %s", dev[r], e.c_str()); ok = false; }
+        if (std::string e; ok && keep_mtp_b >= 0 && !mtp_cache[r].shrink(keep_mtp_b, e)) {
+            basalt::log::warn("basalt mistral5", "tensor-mode experts: GPU %d mtp lend: %s", dev[r], e.c_str()); ok = false;
+        }
+        if (std::string e; ok && keep_main_b >= 0 && !cache[r].shrink(keep_main_b, e)) {
+            basalt::log::warn("basalt mistral5", "tensor-mode experts: GPU %d lend: %s", dev[r], e.c_str()); ok = false;
+        }
         shrunk[r] = true;
         return ok;
     }
 
     bool shrink_cache(int r, int64_t keep_bytes, TpWorker& worker) {
         bool ok = true; std::string e;
-        on_rank(r, worker, [&] { ok = cache[r].shrink(keep_bytes, e); });
+        on_rank(r, worker, [&] {
+            if (mtp_cache[r].valid() && mtp_cache[r].segmented()) ok = mtp_cache[r].shrink(keep_bytes, e) && ok;
+            if (cache[r].valid() && cache[r].segmented()) ok = cache[r].shrink(keep_bytes, e) && ok;
+        });
         if (!ok) basalt::log::warn("basalt mistral5", "tensor-mode experts: GPU %d lend: %s", dev[r], e.c_str());
         shrunk[r] = true;
         return ok;
@@ -611,22 +640,30 @@ struct TpExpertStore::Impl {
         auto go = [&](int r) {
             std::vector<void*> dsts; std::vector<const void*> srcs; std::vector<size_t> lens;
             dsts.reserve(slots[r].size()); srcs.reserve(slots[r].size()); lens.reserve(slots[r].size());
-            int64_t batched = 0;
+            int64_t batched_main = 0, batched_mtp = 0;
             for (const int32_t s : slots[r]) {
                 const int l = slot_layer[r][(size_t) s], x = slot_exp[r][(size_t) s];
                 if (x < 0) continue;
-                if (pinned[(size_t) l])
-                    dsts.push_back(cache[r].device_slot(s)), srcs.push_back(host_blob(l, x)), lens.push_back((size_t) blob_bytes(l)), ++batched;
-                else if (!(ok[r] = cache[r].fill_slot_queued(s, host_blob(l, x), e[r], (int64_t) blob_bytes(l)))) return;
+                const bool is_m = is_mtp_slot(r, s);
+                if (pinned[(size_t) l]) {
+                    dsts.push_back(slot_ptr(r, s)), srcs.push_back(host_blob(l, x)), lens.push_back((size_t) blob_bytes(l));
+                    ++(is_m ? batched_mtp : batched_main);
+                } else {
+                    auto& c = is_m ? mtp_cache[r] : cache[r];
+                    const int32_t ps = is_m ? (int32_t) (s - main_slots[r]) : s;
+                    if (!(ok[r] = c.fill_slot_queued(ps, host_blob(l, x), e[r], (int64_t) blob_bytes(l)))) return;
+                }
             }
             if (!dsts.empty()) {
                 if (!core::memcpy_batch_async(dsts, srcs, lens, copy_st[r]))
                     for (size_t i = 0; i < dsts.size() && ok[r]; ++i)
                         ok[r] = cuda_ok(cudaMemcpyAsync(dsts[i], srcs[i], lens[i], cudaMemcpyHostToDevice, copy_st[r]), "fill", e[r]);
                 if (ok[r]) ok[r] = cuda_ok(cudaStreamSynchronize(copy_st[r]), "fill sync", e[r]);
-                if (ok[r]) cache[r].note_filled(batched);
+                if (ok[r] && batched_main > 0) cache[r].note_filled(batched_main);
+                if (ok[r] && batched_mtp > 0) mtp_cache[r].note_filled(batched_mtp);
             }
-            if (ok[r]) ok[r] = cache[r].sync_queued(e[r]);
+            if (ok[r] && cache[r].valid()) ok[r] = cache[r].sync_queued(e[r]);
+            if (ok[r] && mtp_cache[r].valid()) ok[r] = mtp_cache[r].sync_queued(e[r]);
         };
         worker.run_pair([&] { const core::OnDevice on(dev[0]); go(0); }, [&] { go(1); });
         for (int r = 0; r < 2; ++r) if (!ok[r]) return refuse(err, "filling GPU " + std::to_string(dev[r]) + ": " + e[r]);

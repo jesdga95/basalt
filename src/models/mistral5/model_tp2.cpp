@@ -819,8 +819,14 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.expert_cache = req.expert_cache;
     ecfg.diag_tier_vram = req.diag_tier_vram;
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
-    ecfg.need_r0 = need0;
-    ecfg.need_r1 = need1;
+    // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
+    // as the conversation grows (matching one-card ExpertTier).
+    uint64_t lendable = 0;
+    if (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
+        !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+        lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
+    ecfg.need_r0 = need0 - lendable;
+    ecfg.need_r1 = need1 - lendable;
     ecfg.layer_weights = tp_layer_slot_weights(ecfg.n_layers);
     if (g.mtp_layers > 0 && ecfg.n_layers == g.n_moe) {
         ecfg.profile_layers = g.n_moe + 1;

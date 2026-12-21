@@ -211,7 +211,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         const uint64_t avail0 = free0 > floor ? free0 - floor : 0;
         const uint64_t avail1 = free1 > floor ? free1 - floor : 0;
         if (avail0 >= need0 && avail1 >= need1) break;
-        const bool lent = round < 8 && ex->lend(need0, need1, worker);
+        const bool lent = round < 8 && ex->lend(need0, need1, worker, /*allow_mtp=*/true);
         if (lent) did_lend = true;
         if (!lent && want_p > 1) {
             --want_p;

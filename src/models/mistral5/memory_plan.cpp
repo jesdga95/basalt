@@ -212,8 +212,13 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         ram_total += core::ram_padded(e.blob_bytes * (uint64_t) g.n_expert);
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
+    const uint64_t lendable =
+        (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
+         !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+            ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
+            : 0;
     const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, vr * g.n_used);
-    int64_t avail[2] = {0, 0};
+    int64_t avail[2] = {0, 0}, avail_full[2] = {0, 0};
     for (int r = 0; r < 2; ++r) {
         model::CardMemory c;
         c.device = ask.cards[(size_t) r].device;
@@ -222,33 +227,39 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.total = ask.cards[(size_t) r].total;
         c.reserve = floor;
         c.weights = d.bytes[r];
-        c.kv = c.kv_full = cells + slot_fixed;
+        c.kv = cells - lendable + slot_fixed;
+        c.kv_full = cells + slot_fixed;
         c.kv_per_token = cell_bytes(lg, kv, mtp);
         c.workspace = logits[r] + scratch[r] + vhead_scr;
         c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
         const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
-        const uint64_t need = c.kv + c.workspace;
+        const uint64_t need_full = c.kv_full + c.workspace;
+        const uint64_t need_start = c.kv + c.workspace;
         if (!p.why.empty()) {
         } else if (c.weights + kContextBytes + kTensorLinkBytes > c.free) {
             p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights on GPU " +
                     std::to_string(c.device) + ", " + std::to_string(c.free >> 20) + " MiB are free";
-        } else if (need + floor > at_open) {
-            p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) + " MiB on GPU " +
+        } else if (need_full + floor > at_open) {
+            p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(need_full >> 20) + " MiB on GPU " +
                     std::to_string(c.device) + " (" + std::to_string(at_open >> 20) + " MiB free)";
         }
-        avail[r] = at_open > need + side && slot ? (int64_t) ((at_open - need - side) / slot) : 0;
+        avail[r] = at_open > need_start + side && slot ? (int64_t) ((at_open - need_start - side) / slot) : 0;
+        avail_full[r] = at_open > need_full + side && slot ? (int64_t) ((at_open - need_full - side) / slot) : 0;
         p.cards.push_back(c);
     }
     const int fixed = req.diag_tier_vram >= 0 ? req.diag_tier_vram : (req.expert_cache > 0 ? req.expert_cache : -1);
     const bool store_mtp = layers == g.n_moe + 1;
     const TpSlotSplit sp = p.why.empty() ? tp_split_slots(avail, g.n_moe, g.n_expert, g.n_used, store_mtp, fixed, tp_layer_slot_weights(layers))
                                          : TpSlotSplit{};
+    const TpSlotSplit sp_full = p.why.empty() ? tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, fixed, tp_layer_slot_weights(layers))
+                                              : TpSlotSplit{};
     int64_t held = 0;
     for (int r = 0; r < 2 && p.why.empty(); ++r) {
         model::CardMemory& c = p.cards[(size_t) r];
         for (int64_t n : sp.counts[r]) c.experts += n;
         c.experts += sp.mtp_n[r];
-        c.experts_full = c.experts;
+        for (int64_t n : sp_full.counts[r]) c.experts_full += n;
+        c.experts_full += sp_full.mtp_n[r];
         c.expert_bytes = (uint64_t) c.experts * slot;
         held += c.experts;
     }
