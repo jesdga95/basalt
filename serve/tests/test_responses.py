@@ -214,6 +214,14 @@ class Parsing(unittest.TestCase):
         self.assertEqual(names["clock.sleep"], ("clock", "sleep", "function"))
         self.assertEqual(skipped, [])
 
+    def test_an_explicit_empty_tools_array_keeps_the_live_set_empty(self):
+        tools, names, _ = request_tools({
+            "tools": [],
+            "input": [{"type": "additional_tools", "tools": [
+                {"type": "function", "name": "replayed"}]}]})
+        self.assertIsNone(tools)
+        self.assertNotIn("replayed", names)
+
     def test_additional_tools_do_not_override_a_top_level_tools_array(self):
         tools, names, _ = request_tools({
             "tools": [{"type": "function", "name": "live"}],
