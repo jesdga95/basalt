@@ -26,8 +26,8 @@ benchmark run as the way to help without money. It never opens by itself.
 
 Chat in the top bar opens a drawer on the right, a test bench for the loaded model: one conversation, streamed from
 `POST /v1/chat/completions`. Enter sends, Shift+Enter starts a new line, Stop ends a reply, `+` starts a new chat and Escape
-closes the drawer. The conversation and both toggles are kept for the browser tab, so a reload keeps them and a new tab starts
-fresh.
+closes the drawer. The conversation, the draft and both toggles are kept in this browser, so a reload, a new tab or a
+reopened browser keeps them; `+` starts a fresh conversation. The API key still lasts only for the browser tab.
 
 - **Thinking on or off:** sends `enable_thinking` to the chat template; off also sends `reasoning_effort: "none"`. A reply's
   thinking folds into a Thinking row above the answer.
@@ -51,7 +51,7 @@ He runs on the loaded model itself, so he is as good as that model is at calling
   of it is experts and KV cache; every configured model with its status (loaded, asleep, parked in RAM, unloaded, failed), its
   cards, context, slots and own decode rate; the model the chat talks to; the shown model's context and slots, recent and best
   decode and prefill, the last prompt and its cache hit, and where the last request's expert lookups were served (VRAM, a
-  peer card, CPU and RAM, the SSD); the last Benchmark run in this tab; and the `--config` file as written and the command line,
+  peer card, CPU and RAM, the SSD); the last Benchmark run in this browser; and the `--config` file as written and the command line,
   with secrets left out (`GET /api/salty/config`).
 - **`search_docs`:** the best-matching sections of `docs/` for a query, each with a short snippet (`GET /api/docs/search?q=`). A
   section needs one of the words; one that matches more of them, or matches in its heading or file name, ranks first.
@@ -91,7 +91,7 @@ idle server. A generation row reports decode tokens a second and, with a drafter
 verify pass; rates come from the server's `timings`, else from the wall clock, and the panel says so.
 
 It is one pass, a quick look at this machine. A number to publish comes from `basalt-bench`
-([community runs](community.md)). The result stays with the tab; Salty's `live_state` includes it.
+([community runs](community.md)). The result is kept in this browser; Salty's `live_state` includes it.
 
 ## Share card
 

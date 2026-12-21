@@ -62,8 +62,9 @@ assert.equal(benchTimings({}, 1000), null);
 const vm = require("node:vm");
 (async () => {
   const benchSrc = fs.readFileSync(path.join(__dirname, "../web/bench.js"), "utf8");
-  async function runBenchAuth({ btLock, sessionStorage, window, urls = [] }) {
+  async function runBenchAuth({ btLock, sessionStorage, localStorage: localStorageStub, window, urls = [], fresh = true }) {
     const authHeaders = [];
+    const shared = [];
     const hostChildren = [];
     const makeNode = (tag = "div") => {
       const n = {
@@ -97,8 +98,9 @@ const vm = require("node:vm");
       clearInterval() {},
       AbortController,
       sessionStorage,
+      localStorage: localStorageStub,
       BTI18N: { t: k => k, onChange() {}, apply() {} },
-      BTShare: { open() {} },
+      BTShare: { open(card) { shared.push(card); } },
       document: {
         activeElement: null,
         body: { append(x) { hostChildren.push(x); } },
@@ -120,33 +122,47 @@ const vm = require("node:vm");
     if (btLock !== undefined) ctx.BTLock = btLock;
     if (window !== undefined) ctx.window = window;
     vm.runInNewContext(benchSrc + "\nglobalThis.BTBench = BTBench;", ctx);
-    ctx.BTBench.open(() => ({ ready: true, busy: false, model: "m", gpu: "g", cpu: "c", build: "b" }), true);
-    const host = hostChildren.at(-1);
-    host.querySelector("#bn-run").onclick();
-    for (let i = 0; i < 40; i++) await Promise.resolve();
-    return authHeaders;
+    ctx.BTBench.open(() => ({ ready: true, busy: false, model: "m", gpu: "g", cpu: "c", build: "b" }), fresh);
+    if (fresh) {
+      const host = hostChildren.at(-1);
+      host.querySelector("#bn-run").onclick();
+      for (let i = 0; i < 40; i++) await Promise.resolve();
+    }
+    return { authHeaders, shared };
   }
 
   const throwingStorage = {
     getItem() { throw new Error("SecurityError"); },
     setItem() { throw new Error("SecurityError"); },
   };
-  const hPrivate = await runBenchAuth({ btLock: { key: () => "mem-bench-key" }, sessionStorage: throwingStorage });
+  const hPrivate = (await runBenchAuth({ btLock: { key: () => "mem-bench-key" }, sessionStorage: throwingStorage, localStorage: throwingStorage })).authHeaders;
   assert.equal(hPrivate.length, 4, "all 4 benchmark fixtures ran in private mode");
   assert.ok(hPrivate.every(h => h === "Bearer mem-bench-key"), `expected BTLock.key() auth header, got ${JSON.stringify(hPrivate)}`);
 
-  const hFallback = await runBenchAuth({
+  const hFallback = (await runBenchAuth({
     btLock: undefined,
     sessionStorage: { getItem: k => (k === "basalt.key" ? "stored-bench-key" : null), setItem() {} },
-  });
+    localStorage: throwingStorage,
+  })).authHeaders;
   assert.equal(hFallback.length, 4);
   assert.ok(hFallback.every(h => h === "Bearer stored-bench-key"), `expected fallback sessionStorage key, got ${JSON.stringify(hFallback)}`);
 
   // split ports: the server gave the page the API origin (--web-port), and every fixture goes there
   const urls = [];
-  await runBenchAuth({ btLock: { key: () => "k" }, sessionStorage: throwingStorage, window: { BT_API_ORIGIN: "http://box.lan:9080/" }, urls });
+  await runBenchAuth({ btLock: { key: () => "k" }, sessionStorage: throwingStorage, localStorage: throwingStorage, window: { BT_API_ORIGIN: "http://box.lan:9080/" }, urls });
   assert.equal(urls.length, 4);
   assert.ok(urls.every(u => u === "http://box.lan:9080/v1/chat/completions"), urls.join(","));
+
+  // the last result lives in localStorage, so a new tab opens it on the Share card without running the fixtures again
+  const local = new Map();
+  const localStub = { getItem: k => (local.has(k) ? local.get(k) : null), setItem: (k, v) => local.set(k, String(v)) };
+  const first = await runBenchAuth({ btLock: { key: () => "k" }, sessionStorage: throwingStorage, localStorage: localStub });
+  assert.equal(first.authHeaders.length, 4);
+  assert.equal(JSON.parse(local.get("basalt.bench")).rows.conv.n, 10, "the result is saved in localStorage");
+  const second = await runBenchAuth({ btLock: { key: () => "k" }, sessionStorage: throwingStorage, localStorage: localStub, fresh: false });
+  assert.equal(second.authHeaders.length, 0, "a saved result opens without running the fixtures");
+  assert.equal(second.shared.length, 1, "the saved result is shown on the Share card");
+  assert.equal(second.shared[0].bench.rows.conv.n, 10);
 
   console.log("test_web_bench: ok");
 })().catch(e => { console.error(e); process.exit(1); });

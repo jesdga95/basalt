@@ -1,8 +1,8 @@
 "use strict";
 /* The chat drawer: a test bench for the loaded model, one conversation streamed from POST v1/chat/completions.
-   It opens from the right under the top bar, over the page. Messages, the two settings and the open state live in
-   sessionStorage so a reload keeps them. Model text is rendered by marked with raw HTML
-   escaped (see CHAT_MD). */
+   It opens from the right under the top bar, over the page. Messages, the two settings, the draft and the model pick
+   live in localStorage so a reload or a new tab keeps them; the API key stays in sessionStorage. Model text is
+   rendered by marked with raw HTML escaped (see CHAT_MD). */
 
 const CHAT_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 const chatEsc = s => String(s ?? "").replace(/[&<>"']/g, c => CHAT_ESC[c]);
@@ -309,8 +309,9 @@ if (typeof module !== "undefined") module.exports = { chatEsc, chatRender, chatS
 const BTChat = typeof document === "undefined" ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
   const KEY = "basalt.chat";
-  const get = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
-  const put = (k, v) => { try { sessionStorage.setItem(k, v); } catch (_) { /* private mode */ } };
+  const tabGet = k => { try { return sessionStorage.getItem(k); } catch (_) { return null; } };
+  const get = k => { try { return localStorage.getItem(k); } catch (_) { return null; } };
+  const put = (k, v) => { try { localStorage.setItem(k, v); } catch (_) { /* private mode */ } };
   let S = { msgs: [], think: true, ctx: false, open: false, draft: "" };
   try { Object.assign(S, JSON.parse(get(KEY) || "{}")); } catch (_) { /* a damaged copy starts fresh */ }
   if (!Array.isArray(S.msgs)) S.msgs = [];
@@ -523,7 +524,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       usage(); buddy();
     });
   }
-  const key = () => (typeof BTLock !== "undefined" && BTLock ? BTLock.key() : get("basalt.key")) || "";
+  const key = () => (typeof BTLock !== "undefined" && BTLock ? BTLock.key() : tabGet("basalt.key")) || "";
   const auth = () => key() ? { Authorization: `Bearer ${key()}` } : {};
   // Salty needs the docs the server ships: without them its toggle is off and says why
   let docsErr = "";

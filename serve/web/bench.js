@@ -69,8 +69,8 @@ const BTBench = (typeof document === "undefined") ? null : (function () {
   let host = null, getRig = null, run = null, returnTo = null, tick = 0;
 
   const key = () => { if (typeof BTLock !== "undefined" && BTLock) return BTLock.key() || ""; try { return sessionStorage.getItem("basalt.key") || ""; } catch (_) { return ""; } };
-  const saved = () => { try { return JSON.parse(sessionStorage.getItem(KEY) || "null"); } catch (_) { return null; } };
-  const save = r => { try { sessionStorage.setItem(KEY, JSON.stringify(r)); } catch (_) { /* private mode: the card still shows */ } };
+  const saved = () => { try { return JSON.parse(localStorage.getItem(KEY) || "null"); } catch (_) { return null; } };
+  const save = r => { try { localStorage.setItem(KEY, JSON.stringify(r)); } catch (_) { /* private mode: the card still shows */ } };
   const fmt = (v, d = 0) => v == null ? "-" : v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 
   function rowHtml(id) {

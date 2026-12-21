@@ -253,7 +253,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     num: (v, d) => v.toLocaleString(tag, { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
   });
 
-  function bootChat({ initialMsgs = [], btLock, sessionStorage, onFetch } = {}) {
+  function bootChat({ initialMsgs = [], btLock, sessionStorage, localStorage: localOverride, localStore, onFetch } = {}) {
     const makeNode = (tag = "div") => {
       const classes = new Set(), attrs = {}, listeners = {};
       return {
@@ -324,7 +324,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       },
       addEventListener() {},
     };
-    const store = new Map([["basalt.chat", JSON.stringify({ msgs: initialMsgs, think: true, ctx: false, open: false, draft: "" })]]);
+    const store = new Map();
+    const local = localStore || new Map([["basalt.chat", JSON.stringify({ msgs: initialMsgs, think: true, ctx: false, open: false, draft: "" })]]);
+    const localStub = localOverride || {
+      getItem: k => (local.has(k) ? local.get(k) : null),
+      setItem: (k, v) => local.set(k, String(v)),
+      removeItem: k => local.delete(k),
+    };
     const rafs = [];
     let rafId = 0, parseCount = 0;
     const ctx = {
@@ -334,6 +340,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       requestAnimationFrame(fn) { const id = ++rafId; rafs.push({ id, fn }); return id; },
       cancelAnimationFrame(id) { for (let i = rafs.length - 1; i >= 0; i--) if (rafs[i].id === id) rafs.splice(i, 1); },
       sessionStorage: sessionStorage || { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
+      localStorage: localStub,
       BTI18N: makeI18n(),
       BTBar: { model: () => "qwen", snapshot: () => ({ engine: { max_context: 8192 } }), refresh() {}, copy: async () => true },
       fetch: onFetch || (async () => ({ ok: true, status: 200, json: async () => ({ results: [] }) })),
@@ -359,6 +366,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     };
     return {
       ctx, aside, log: aside.querySelector(".clog"), ta: aside.querySelector("textarea"),
+      localStorage: localStub,
       flushRaf, click,
       getParseCount: () => parseCount, resetParseCount: () => { parseCount = 0; },
       html: () => aside.querySelector(".clog").children.map(c => c._outerHTML),
@@ -373,6 +381,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     const h = bootChat({
       btLock: { key: () => "private-chat-key" },
       sessionStorage: throwingStorage,
+      localStorage: throwingStorage,
       onFetch: async (url, opts) => {
         seenAuth.push([url, opts.headers.Authorization || null]);
         if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
@@ -610,7 +619,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.ctx.BTBar.snapshot = () => ({ engine: { max_context: 8192 }, models });
     h.ctx.BTBar.model = () => (models.find(m => m.status.value === "loaded" && !m.asleep) || {}).id || "";
     const mdl = h.aside.querySelector(".mdl"), pk = h.aside.querySelector(".pk");
-    const stored = () => JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).pick;
+    const stored = () => JSON.parse(h.localStorage.getItem("basalt.chat")).pick;
     const settle = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
     h.ctx.BTChat.toggle();
     assert.equal(pk.hidden, true, "one loaded (a parked one does not count): no menu");
@@ -664,6 +673,21 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.ctx.BTChat.sync();                                   // the picked model unloaded
     assert.equal(stored(), "", "the pick gives way to the default");
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
+  }
+
+  // chat state lives in localStorage so a new tab keeps it; the API key stays with the tab
+  {
+    const local = new Map();
+    const tab = new Map([["basalt.key", "tab-key"]]);
+    const tabStorage = { getItem: k => (tab.has(k) ? tab.get(k) : null), setItem: (k, v) => tab.set(k, String(v)) };
+    const h1 = bootChat({ btLock: undefined, localStore: local, sessionStorage: tabStorage });
+    h1.click(["data-think"]);
+    assert.equal(JSON.parse(local.get("basalt.chat")).think, false, "chat settings are saved in localStorage");
+    assert.equal(local.get("basalt.key"), undefined, "the API key is not copied to localStorage");
+    h1.ctx.BTChat.toggle();
+    const h2 = bootChat({ btLock: undefined, localStore: local, sessionStorage: tabStorage });
+    assert.equal(h2.ctx.BTChat.state().think, false, "a new tab reads the chat state from localStorage");
+    assert.equal(h2.ctx.BTChat.isOpen(), false, "the drawer opens closed even if it was open when saved");
   }
 }
 
