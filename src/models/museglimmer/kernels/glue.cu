@@ -40,9 +40,9 @@ __device__ float block_sum(float v) {
         total = s;
     }
     __syncthreads();
-    const float r = total;
-    __syncthreads();
-    return r;
+    // The next call cannot write total until its first barrier, by which
+    // time every thread has read this result. The warp sums are separate.
+    return total;
 }
 
 // 1 / rms of a row of `width` values.
