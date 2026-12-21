@@ -32,6 +32,7 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
    - Changed numerics (new reduction order, precision, quantization): run the [quality suite](docs/precision/quality-suite.md) against the model's BF16 reference through the decode path, in its paired mode against the previous build. Report mean KLD, top-1 agreement and the PPL ratio with their error bars. Large changes need the full set, not just the smoke slice. The `docs/precision/` page that covers the change is updated in the same change, with fresh numbers where it quotes them.
    - The bar: a default path is lossless only when mean KLD and top-1 are the same or better than the previous build's (within the suite's paired error bar). A change that costs quality is opt-in (a flag, as `--kv fp8` is) and its precision page states the measured cost.
    - Activation precision: decode never runs 4-bit activations (W4A4); a change that does is not accepted. Prefill may run W4A4. MoE decode experts run 8-bit (q8_1) or 16-bit activations; a new NVFP4 model uses the 16-bit tensor-core tiles where an ABBA shows they are at least as fast, and keeps q8_1 where they are not.
+   - Quantize once. Weights go to their kernel format straight from the BF16 (or float) checkpoint, either stored that way in the pack or converted from stored BF16 at load. Converting an already quantized format into another one (for example Q8_0 to int8 rows) adds a second rounding and is not accepted.
 4. **Benchmark hygiene:**
    - Every performance number states the GPU power limit it was measured at.
    - A/B comparisons alternate the two builds in the same session (ABBA), with the expert tiers pinned to the same placement in both. Numbers taken in different sessions drift and aren't comparable.
@@ -53,6 +54,8 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 - Ported or adapted work keeps its original authors as `Co-Authored-By` lines.
 - Never amend or force-push shared branches; add new commits.
 - Before opening a PR, search open PRs and issues for the same change. If one already covers it, contribute there or coordinate before opening another.
+- **At most 5 open PRs per author.** A PR opened, reopened or marked ready while its author already has 5 other open PRs (drafts included) is closed automatically; reopen it once some of the others are merged or closed. Community benchmark PRs do not count against this.
+- **Stale labels close a PR.** A PR that has carried `rebase-needed` or `needs-evidence` for 3 days with no new commit is closed automatically. Rebase it or add the evidence, then reopen it.
 - No notes, scratch files or generated reports in the repo.
 - Docs: no file over 300 lines; split a longer topic into a folder of files; keep docs short, stateless and free of duplication. Web UI text uses proper casing ("Basalt") and no em dashes.
 - **An agent-written PR uses the template, in full.** An AI agent that writes a PR description reads `.github/PULL_REQUEST_TEMPLATE.md` and fills every section in order. Write "n/a" and the reason in a section the change does not touch; do not delete it and do not replace the template with a summary of your own.
@@ -74,4 +77,4 @@ Basalt is a local inference engine for NVIDIA Blackwell GPUs. Every rule below e
 
 ## License
 
-Basalt is MIT licensed and is based on Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors). By contributing you agree your contribution is licensed under the same terms. See `LICENSE` and `THIRD_PARTY_LICENSES`.
+Basalt is MIT licensed and includes code from Strata (MIT, Copyright (c) 2026 Niko1221 and the Strata contributors). By contributing you agree your contribution is licensed under the same terms. See `LICENSE` and `THIRD_PARTY_LICENSES`.

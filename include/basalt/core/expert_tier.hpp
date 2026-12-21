@@ -51,6 +51,7 @@ struct ExpertTierSpec {
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU
+        float relu2 = 0;          ///< > 0: gateless experts, blob [up | down], h = relu(c tanh(u / c))^2 with c = relu2
         /// v8: optional per-expert types, relative offsets inside the layer, and exact blob sizes. Empty for uniform.
         std::vector<int> expert_gu_type{}, expert_up_type{}, expert_d_type{};
         std::vector<uint64_t> expert_offset{}, expert_bytes{};
@@ -81,6 +82,10 @@ struct ExpertTierSpec {
     /// Optional extra peer VRAM held free beside `peer_reserve_mib` for model-specific peer prefill buffers (capped at
     /// 10% of each peer card's free VRAM so small cards never lose their decode tier). 0: none.
     uint64_t peer_prefill_reserve_bytes = 0;
+    std::vector<int> peer_reserves_mib;
+    int peer_reserve_for(size_t peer) const {
+        return peer < peer_reserves_mib.size() ? peer_reserves_mib[peer] : peer_reserve_mib;
+    }
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;
@@ -141,6 +146,9 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
+    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM with AVX-512 available.
+    bool sparse_down = false;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -207,6 +215,9 @@ public:
     struct Reserve {
         uint64_t copies = 0;       ///< beside slots that are all copies, which a long prompt borrows
         uint64_t homes = 0;        ///< beside homes, which stay through a prompt at the full context
+        /// ... and this much more for each expert a layer leaves off the main card (a keep_homes prompt's staging of it), so
+        /// the homes and the staging's room come from one reading of the free memory
+        uint64_t per_off = 0;
         uint64_t beside_homes = 0; ///< beside homes and the copies next to them, where a short prompt's workspaces fit
         uint64_t modules = 0;      ///< ... until a first token has loaded the kernel modules
         /// Of `copies` and `homes`, the caches of one whole-context conversation, which grow into that room: what a KV floor
@@ -223,6 +234,8 @@ public:
     /// Once the experts have landed: the RAM tier pinned, the main card's copies seeded, and the slots beside the base arena
     /// planned once (an exact --expert-cache that does not fit stops the start here) and opened.
     bool attach(std::string& err);
+    /// True when every expert's MXFP4 down matrix is stored in the unified column-major sparse layout.
+    bool sparse_down() const { return sparse_down_; }
 
     /// The tier's size is planned once, at the start (`attach`); nothing reads the free VRAM afterwards. A prompt
     /// borrows slots inside that total and gives the same number back.
@@ -232,19 +245,32 @@ public:
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     void shrink();
     void grow();
+    /// Splits `grow` into async open/enqueue and final stream sync so multi-card callers can overlap cards.
+    void grow_start();
+    bool grow_finish();
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
     /// copied before it returns. Homes stay.
     void lend_all();
-    bool reclaim(std::string& err, bool restore = false);
+    /// On failure no_room distinguishes a lend that can safely stay out from a query, allocation or restore error.
+    bool reclaim(std::string& err, bool restore = false, bool* no_room = nullptr);
     /// Whether lend() can give up part of the base arena (ExpertTierSpec::lend_segment, copies, a segmented arena).
     bool partial_lend() const { return !live_.empty(); }
     /// Leaves `bytes` device bytes free above the floor by giving up the fewest slots: the ones beside the base arena,
     /// then each layer's last base slots in proportion to its share (the arena's tail holds every layer's last ones).
     /// First the most recently used experts of each layer move into the slots it keeps. False, with nothing given up,
     /// when all of them would not free that much (or without partial_lend). reclaim() maps them again (refilled with restore).
-    bool lend(uint64_t bytes);
+    /// For temporary scratch, keep the surrendered tail mapped when possible. Its bytes then count
+    /// towards the request. Use it after the final lend and finish using it before reclaim() or lend_all().
+    /// `preserve` estimates the bytes at the beginning of a scratch loan worth saving displaced copies in.
+    /// The first `staged_layers` can also use copies farther into the loan before scratch overwrites them.
+    bool lend(uint64_t bytes, bool scratch = false, uint64_t preserve = 0, int staged_layers = 0);
+    /// A displaced expert that lies entirely in the first `untouched` bytes of the mapped scratch loan.
+    /// The caller may read it until those bytes are used for scratch or the loan ends.
+    const uint8_t* lent_copy(int layer, int expert, uint64_t untouched) const;
+    uint64_t lent_bytes() const { return lent_bytes_; }
+    uint8_t* lent_data() { return lent_bytes_ ? cache_.device_slot(0) + (cache_.mapped_bytes() - lent_bytes_) : nullptr; }
     /// An explicit new --vram-reserve-mib (`mib` < 0: the start's): the one time the size is planned again after the
     /// start. The slots that fit above the new reserve are opened; the response reports them.
     bool replan(int64_t mib, std::string& err);
@@ -269,6 +295,13 @@ public:
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
+    /// The recency of `n` experts of a layer, for stamp_rows to give back.
+    void stamps_of(int layer, const int32_t* experts, int n, uint64_t* out) const;
+    /// After the layer's lookup of the window's experts `seen` (their recency before it: `before`): an expert's recency is
+    /// the last of the `keep`-marked rows of `ids` ([rows][k]) that chose it, and unchanged when none did, so it follows
+    /// the order of the rows kept and not how they were grouped into windows.
+    void stamp_rows(int layer, const int32_t* ids, int rows, int k, const uint8_t* keep, const int32_t* seen, int n_seen,
+                    const uint64_t* before);
     /// The reads the last lookup started have landed.
     bool await_reads(std::string& err);
     /// The CPU's share: the experts of `lk` without a device blob, over the activation `x` (n_embd floats, host).
@@ -302,11 +335,12 @@ public:
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
-    /// makes `main` wait for them.
+    /// makes `main` wait for them. A direct file fetch also marks cold CPU misses in `reading`: wait
+    /// with await_reads() and finish the CPU batch before the next lookup reuses the staging ring.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
-    void await_fetch(cudaStream_t main);
+    bool await_fetch(cudaStream_t main, std::string& err);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
@@ -324,9 +358,11 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
-    /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
+    /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
+    /// The RAM bytes of (layer, e) only when the tier has confirmed CUDA pinning for that layer, else null.
+    const uint8_t* pinned_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
     core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
@@ -341,10 +377,18 @@ public:
     const prefill::ShareRates* share_rates_for(int layer) const {
         return (size_t) layer < rates_.size() ? &rates_[(size_t) layer] : nullptr;
     }
-    /// Peer-card VRAM reserve in bytes (`peer_reserve_mib`).
-    uint64_t peer_reserve_bytes() const { return (uint64_t) s_.peer_reserve_mib << 20; }
+    /// VRAM to keep free on the zero-based peer in peers().
+    uint64_t peer_reserve_bytes(size_t peer) const { return (uint64_t) s_.peer_reserve_for(peer) << 20; }
     /// Number of peer homes per layer (0 without peers) and whether v8 compact per-expert peer slots are active.
     int peer_homes() const { return homes_.peer; }
+    /// Main card homes per layer (the same in every layer).
+    int main_card_homes() const { return homes_.main; }
+    /// The tables `locate` and `host_blob` answer from: each [layer * n_expert + e]'s card slot (or -1) and pinned RAM slot
+    /// (or -1), and whether the tier failed. A model that keeps its own view of the places compares them with the copy
+    /// it took when it last rebuilt that view.
+    const std::vector<int32_t>& residency_table() const { return res_; }
+    const std::vector<int32_t>& ram_table() const { return ram_idx_; }
+    bool tier_failed() const { return tier_failed_; }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
@@ -442,6 +486,8 @@ private:
     void land_all();
     void apply(const Pending& p);
     void apply(const PeerMove& m);
+    /// A layer split's stage: each stage opens a tier of its own on the card that runs its layers.
+    bool split_stage() const { return s_.profile_layers > 0 && peers_.empty(); }
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
@@ -457,7 +503,8 @@ private:
     int ranked(int layer, int r) const;
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
-    void seed_copies(int64_t n, bool base_shares = false);
+    bool seed_copies(int64_t n, bool base_shares = false);
+    void seed_copies_enqueue(int64_t n, bool base_shares);
     /// [layer] the experts a shrink, lend or lend_all took off the card that no restore has put back, the most recently used
     /// first; `recall` adds the owners of slots [lo, lo + n) of `layer` (call before they are cleared).
     std::vector<std::vector<int32_t>> recall_;
@@ -465,8 +512,18 @@ private:
     bool recalled() const;
     /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
-    void restore(bool ranked_too);
+    bool restore(bool ranked_too);
+    void restore_enqueue(bool ranked_too);
+    bool bulk_place(int layer, int e);
+    bool place_with_reloc(int layer, int e, bool allow_base);
+    bool rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
+    bool resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
+    bool base_ready();
+    bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
+    bool cuda_pinned(int layer) const {
+        return layer >= 0 && (size_t) layer < ram_pins_.size() && ram_pins_[(size_t) layer].registered_bytes > 0;
+    }
     /// Whether `layer` carries per-expert formats/sizes (from ExpertTierSpec::Layer or global expert_layout).
     bool has_per_expert(int layer) const;
     /// The layer's exact expert bytes: the sum of a v8 layer's per-expert sizes, else the slot size times the count.
@@ -529,6 +586,7 @@ private:
     int device_ = -1;                       ///< CUDA device open() bound this tier's primary cache to (-1 before open)
     int n_layers_ = 0, n_expert_ = 0;
     int64_t per_layer_ = 0;                 ///< VRAM slots per layer in the base arena (their mean, with layer_weights)
+    int64_t base_layer_cap_ = 0;            ///< optional cap on weighted base slots so base_n(l) + ext_n_ <= n_expert_
     std::vector<int64_t> base_lo_;          ///< [layer] its first base arena slot; [n_layers] the arena's size
     /// The base arena's layout for `per_layer` slots a layer on average: the layers' shares (set_base), each layer's, all.
     void set_base(int64_t per_layer);
@@ -547,7 +605,7 @@ private:
     int64_t live_base() const;
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
-    void keep_hottest(const std::vector<int64_t>& keep);
+    void keep_hottest(const std::vector<int64_t>& keep, const uint8_t* save_end, int staged_layers);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
     /// [ext slot] byte capacity of each ext_ slot when multi-class mixed-rate sizing is active (empty = uniform max_blob).
@@ -556,6 +614,8 @@ private:
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
     int64_t exact_per_layer_ = 0;           ///< an exact --expert-cache, per layer; 0 when auto
+    std::vector<const uint8_t*> lent_copies_;   ///< [layer * n_expert + e] displaced copies in the mapped tail
+    uint64_t lent_bytes_ = 0;              ///< the arena's mapped tail on loan as scratch
     int64_t lent_per_layer_ = 0;            ///< base slots given up by lend_all(), 0 when none
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
@@ -563,6 +623,23 @@ private:
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
+    struct BulkPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t slot = -1;
+    };
+    std::vector<BulkPending> bulk_pending_; ///< whole-expert bulk copies queued on copy_stream_ by restore/seed_copies
+    struct D2dPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t src_slot = -1;
+        int32_t dst_slot = -1;
+    };
+    std::vector<D2dPending> d2d_pending_;   ///< D2D slot relocations queued on copy_stream_ for multi-class bin-packing
+    bool base_zero_pending_ = false;        ///< base arena zeroed on stream 0, not yet synced against copy_stream_
+    bool ext_zero_pending_ = false;         ///< ext_ arena memset queued on copy_stream_ awaiting sync
+    bool bulk_submit_failed_ = false;
+    bool tier_failed_ = false;              ///< a failed zero/drain could not be recovered safely
     std::vector<Pending> pending_;          ///< issued copies not landed yet
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
@@ -619,7 +696,7 @@ private:
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
-    int64_t read_ = 0;                      ///< experts read into the RAM tier
+    int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
@@ -643,10 +720,42 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    bool sparse_down_ = false;
+    void init_sparse_down();
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
+
+    // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a
+    // unified-memory GPU by reading misses via FileReads into a small shared device-accessible host ring and copying
+    // them inline on the caller's stream into permanent VRAM slots via copy_spans_sm.
+    struct DirectPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t vram_slot = -1;
+        int stage_slot = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr int kStageSlots = 16;
+    bool direct_vram_ssd_ = false;
+    uint8_t* stage_buf_ = nullptr;
+    const uint8_t* stage_dev_ = nullptr;
+    uint64_t stage_mapped_ = 0;             ///< > 0 when backed by vmm::alloc_host; 0 when cudaHostAllocMapped
+    uint64_t stage_stride_ = 0;             ///< 4096-byte aligned slot stride for unbuffered file reads
+    uint64_t stage_bytes_ = 0;              ///< total ring bytes
+    int stage_head_ = 0;
+    cudaEvent_t stage_ev_[kStageSlots] = {};
+    bool stage_in_flight_[kStageSlots] = {};
+    std::vector<DirectPending> direct_pending_;
+    bool open_direct_staging(uint64_t max_blob);
+    void close_direct_staging();
+    void wait_stage_all();
+    void drain_direct_pending();
+    void seed_direct_ext();
+    int fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const int* start);
+    bool await_direct_ssd(cudaStream_t main, std::string& err);
+
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)

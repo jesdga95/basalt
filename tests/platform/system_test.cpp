@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <fstream>
 #include <string>
+#include <utility>
 
 #if defined(_WIN32)
 #include "basalt/platform/mapped_file.hpp"
@@ -52,6 +53,44 @@ void trimmed_view_case() {
     check(b1.footprint_mib >= b0.footprint_mib + 15 && b1.footprint_mib <= b0.footprint_mib + 17,
           "footprint counts private growth across a view trim");
     check(b1.rss_mib < b0.rss_mib, "trimming the mapped view shrinks the working set");
+}
+
+void leave_background_priority_case() {
+    using namespace basalt::platform;
+    const HANDLE self = GetCurrentProcess();
+    const DWORD orig_class = GetPriorityClass(self);
+    MEMORY_PRIORITY_INFORMATION orig_memory{};
+    const bool memory_read = GetProcessInformation(self, ProcessMemoryPriority, &orig_memory, sizeof orig_memory);
+
+    // the class Task Scheduler gives a task's program goes to normal, and the call says it raised it
+    check(SetPriorityClass(self, BELOW_NORMAL_PRIORITY_CLASS) && leave_background_priority() &&
+              GetPriorityClass(self) == NORMAL_PRIORITY_CLASS,
+          "leave_background_priority raises a below-normal class to normal");
+
+    // an idle class was asked for (start /low): the engine leaves the process alone, class and memory
+    // priority both (the contract's "memory priority included"), and says it raised nothing
+    MEMORY_PRIORITY_INFORMATION idle_low{}, idle_back{};
+    idle_low.MemoryPriority = MEMORY_PRIORITY_LOW;
+    check(SetPriorityClass(self, IDLE_PRIORITY_CLASS) &&
+              SetProcessInformation(self, ProcessMemoryPriority, &idle_low, sizeof idle_low) &&
+              !leave_background_priority() &&
+              GetPriorityClass(self) == IDLE_PRIORITY_CLASS &&
+              GetProcessInformation(self, ProcessMemoryPriority, &idle_back, sizeof idle_back) &&
+              idle_back.MemoryPriority == MEMORY_PRIORITY_LOW,
+          "leave_background_priority leaves an idle class and its memory priority as asked");
+
+    // a memory priority below normal is raised to normal, and reads back as normal
+    MEMORY_PRIORITY_INFORMATION low{}, back{};
+    low.MemoryPriority = MEMORY_PRIORITY_LOW;
+    const bool raised = SetProcessInformation(self, ProcessMemoryPriority, &low, sizeof low) &&
+                        SetPriorityClass(self, NORMAL_PRIORITY_CLASS) && leave_background_priority() &&
+                        GetProcessInformation(self, ProcessMemoryPriority, &back, sizeof back) &&
+                        back.MemoryPriority == MEMORY_PRIORITY_NORMAL;
+    check(raised, "leave_background_priority raises a low memory priority to normal");
+
+    // the process is left where it started: the raise is the engine's to make, the test undoes its own
+    SetPriorityClass(self, orig_class);
+    if (memory_read) SetProcessInformation(self, ProcessMemoryPriority, &orig_memory, sizeof orig_memory);
 }
 #endif
 }  // namespace
@@ -111,10 +150,87 @@ int main() {
         check((pt.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0 &&
                   (pt.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) == 0,
               "and the OS reports execution speed as never lowered");
+    leave_background_priority_case();
 #endif
 
     const std::string os = host_os_name();
     check(gpu_memory_pages() == (os == "Windows" || os == "WSL2"), "gpu_memory_pages: only the Windows driver pages");
+
+    {
+        StayAwake empty;
+        check(!empty.active() && !static_cast<bool>(empty), "default StayAwake is inactive");
+        empty.release();
+        check(!empty.active(), "releasing an inactive StayAwake is a no-op");
+
+#if defined(_WIN32)
+        constexpr bool expect_supported = true;
+#else
+        constexpr bool expect_supported = false;
+#endif
+        check(StayAwake::supported() == expect_supported, "StayAwake::supported matches platform contract");
+
+        StayAwake g = StayAwake::acquire("basalt system_test");
+        check(static_cast<bool>(g) == g.active(), "StayAwake bool conversion matches active()");
+        if (!expect_supported) {
+            check(!g.active(), "StayAwake::acquire is inactive when unsupported");
+        } else {
+            std::printf("system_test: StayAwake::acquire active=%d\n", g.active() ? 1 : 0);
+        }
+
+        if (g.active()) {
+            StayAwake moved(std::move(g));
+            check(moved.active() && !g.active(), "StayAwake move constructor transfers ownership");
+
+            StayAwake dst;
+            dst = std::move(moved);
+            check(dst.active() && !moved.active(), "StayAwake move assignment transfers ownership");
+
+            StayAwake over = StayAwake::acquire("basalt system_test overwrite");
+            check(over.active(), "StayAwake second guard acquired before overwrite");
+            over = std::move(dst);
+            check(over.active() && !dst.active(),
+                  "StayAwake move assignment over an active guard releases and replaces it");
+
+            StayAwake* same = &over;
+            over = std::move(*same);
+            check(over.active(), "StayAwake self-move preserves state");
+
+            over.release();
+            check(!over.active() && !static_cast<bool>(over), "StayAwake release clears active state");
+            over.release();
+            check(!over.active(), "StayAwake release is idempotent");
+
+            StayAwake outer = StayAwake::acquire("basalt system_test outer");
+            check(outer.active(), "StayAwake outer guard acquired");
+            {
+                StayAwake inner = StayAwake::acquire("basalt system_test inner");
+                check(inner.active() && outer.active(), "StayAwake nested guards are independent");
+                inner.release();
+                check(!inner.active() && outer.active(), "StayAwake releasing inner guard leaves outer active");
+            }
+            check(outer.active(), "StayAwake outer guard survives inner scope exit");
+            outer.release();
+            check(!outer.active(), "StayAwake outer guard releases cleanly");
+
+            StayAwake def = StayAwake::acquire(nullptr);
+            check(def.active(), "StayAwake::acquire accepts a null reason");
+            def.release();
+        } else {
+            StayAwake moved(std::move(g));
+            check(!moved.active() && !g.active(), "inactive StayAwake move constructor stays inactive");
+
+            StayAwake dst;
+            dst = std::move(moved);
+            check(!dst.active() && !moved.active(), "inactive StayAwake move assignment stays inactive");
+
+            StayAwake* same = &dst;
+            dst = std::move(*same);
+            check(!dst.active(), "inactive StayAwake self-move stays inactive");
+
+            dst.release();
+            check(!dst.active(), "inactive StayAwake release is a no-op");
+        }
+    }
     const DynLib nvml = DynLib::open_nvml();
     if (nvml) {
         check(nvml.sym<void*>("nvmlInit_v2") != nullptr, "the management library, when present, exports nvmlInit_v2");

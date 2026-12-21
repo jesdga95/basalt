@@ -20,11 +20,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import struct
+import tempfile
+from pathlib import Path
+
 import numpy as np
-from safetensors.torch import load_file
 
 PROJ_MAP = {
     "q_proj": 0,
@@ -33,39 +36,66 @@ PROJ_MAP = {
 
 
 def write_tjlora(out_path: str, entries: list[dict]) -> None:
-    with open(out_path, "wb") as f:
-        f.write(b"TJLORA01")
-        f.write(struct.pack("<II", 1, len(entries)))
-        for e in entries:
-            A = np.ascontiguousarray(e["A"], dtype=np.float32)
-            B = np.ascontiguousarray(e["B"], dtype=np.float32)
-            if A.shape != (e["rank"], e["in_dim"]):
-                raise ValueError(f"Bad A shape {A.shape}, expected ({e['rank']}, {e['in_dim']})")
-            if B.shape != (e["out_dim"], e["rank"]):
-                raise ValueError(f"Bad B shape {B.shape}, expected ({e['out_dim']}, {e['rank']})")
-            f.write(
-                struct.pack(
-                    "<iIIIIf",
-                    int(e["layer"]),
-                    int(e["proj"]),
-                    int(e["in_dim"]),
-                    int(e["out_dim"]),
-                    int(e["rank"]),
-                    float(e["scale"]),
-                )
+    if not entries:
+        raise ValueError("An adapter needs at least one projection")
+    target = Path(out_path)
+    temp = tempfile.NamedTemporaryFile(dir=target.parent, delete=False)
+    try:
+        with temp:
+            _write_entries(temp, entries)
+        Path(temp.name).replace(target)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def _write_entries(f, entries):
+    seen = set()
+    f.write(b"TJLORA01")
+    f.write(struct.pack("<II", 1, len(entries)))
+    for e in entries:
+        key = (e["layer"], e["proj"])
+        if key in seen or key[0] < 0 or key[1] not in (0, 1):
+            raise ValueError(f"Invalid or duplicate adapter entry {key}")
+        seen.add(key)
+        if not 1 <= e["rank"] <= 64 or min(e["in_dim"], e["out_dim"]) <= 0:
+            raise ValueError(f"Invalid dimensions for entry {key}")
+        A = np.ascontiguousarray(e["A"], dtype="<f4")
+        B = np.ascontiguousarray(e["B"], dtype="<f4")
+        if not math.isfinite(e["scale"]) or not np.isfinite(A).all() or not np.isfinite(B).all():
+            raise ValueError(f"Non-finite weight or scale for entry {key}")
+        if A.shape != (e["rank"], e["in_dim"]):
+            raise ValueError(f"Bad A shape {A.shape}, expected ({e['rank']}, {e['in_dim']})")
+        if B.shape != (e["out_dim"], e["rank"]):
+            raise ValueError(f"Bad B shape {B.shape}, expected ({e['out_dim']}, {e['rank']})")
+        f.write(
+            struct.pack(
+                "<iIIIIf",
+                int(e["layer"]),
+                int(e["proj"]),
+                int(e["in_dim"]),
+                int(e["out_dim"]),
+                int(e["rank"]),
+                float(e["scale"]),
             )
-            f.write(A.tobytes())
-            f.write(B.tobytes())
+        )
+        f.write(A.tobytes())
+        f.write(B.tobytes())
 
 
 def convert_peft_dir(in_dir: str, out_path: str) -> None:
+    from safetensors.torch import load_file
+
     cfg_path = os.path.join(in_dir, "adapter_config.json")
     wt_path = os.path.join(in_dir, "adapter_model.safetensors")
     with open(cfg_path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
     r = int(cfg["r"])
     alpha = float(cfg["lora_alpha"])
-    scale = alpha / r
+    if not 1 <= r <= 64 or not math.isfinite(alpha):
+        raise ValueError("Expected rank 1..64 and a finite LoRA alpha")
+    if any(cfg.get(k) for k in ("rank_pattern", "alpha_pattern", "use_dora", "fan_in_fan_out")):
+        raise ValueError("This converter requires uniform rank and alpha, standard Q/V orientation and no DoRA")
+    scale = alpha / (math.sqrt(r) if cfg.get("use_rslora") else r)
     sd = load_file(wt_path)
 
     grouped: dict[tuple[int, int], dict[str, np.ndarray]] = {}
@@ -77,10 +107,15 @@ def convert_peft_dir(in_dir: str, out_path: str) -> None:
         layer = int(m.group(1))
         proj = PROJ_MAP[m.group(2)]
         ab = m.group(3)
-        grouped.setdefault((layer, proj), {})[ab] = v.float().cpu().numpy()
+        pair = grouped.setdefault((layer, proj), {})
+        if ab in pair:
+            raise ValueError(f"Duplicate LoRA tensor for {layer}/{proj}/{ab}")
+        pair[ab] = v.float().cpu().numpy()
 
     entries = []
     for (layer, proj), pair in sorted(grouped.items()):
+        if set(pair) != {"lora_A", "lora_B"}:
+            raise ValueError(f"Incomplete A/B pair at layer {layer}, projection {proj}")
         A = pair["lora_A"]
         B = pair["lora_B"]
         rank, in_dim = A.shape

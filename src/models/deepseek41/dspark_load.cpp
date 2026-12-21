@@ -45,6 +45,8 @@ DsparkDrafter::Impl::~Impl() {
     if (br_st) cudaStreamSynchronize(br_st);
     if (st) cudaStreamSynchronize(st);
     for (void* p : allocs) cudaFree(p);
+    if (owned_vproxy) cudaFree(owned_vproxy);
+    if (vhead_ws) cudaFree(vhead_ws);
     if (h_feat) cudaFreeHost(h_feat);
     if (h_pos) cudaFreeHost(h_pos);
     if (ev_staged) cudaEventDestroy(ev_staged);
@@ -268,6 +270,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
     head.type = h->type;
     if (device == head_dev) {
         head.p = h->ptr;
+        head_on_main = true;
     } else {
         if (!alloc(&head.p, h->bytes)) {
             err = "dspark: out of device memory (output matrix)";

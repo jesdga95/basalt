@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -80,7 +81,34 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::short_read: o.short_read = value.number; break;
     case Flag::drafter: o.drafter = text; break;
     case Flag::dmtp_weights: o.dmtp_weights = text; break;
+    case Flag::draft_vocab: o.draft_vocab = text; break;
+    case Flag::diag_tensor_link: o.tensor_link = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
+    case Flag::qsa_lora: {
+        std::string path(text);
+        const size_t colon = path.rfind(':');
+        float scale = 1.0f;
+        const bool drive = colon == 1 && path.size() > 2 && (path[2] == '/' || path[2] == '\\');
+        if (colon != std::string::npos && !drive) {
+            const char* start = path.c_str() + colon + 1;
+            char* end = nullptr;
+            scale = std::strtof(start, &end);
+            if (end == start || *end != '\0' || !std::isfinite(scale)) {
+                basalt::log::error("basalt", "--qsa-lora expects FILE[:SCALE] with a finite scale");
+                code = 2;
+                return true;
+            }
+            path.resize(colon);
+        }
+        if (path.empty() || !o.qsa_lora.empty()) {
+            basalt::log::error("basalt", "--qsa-lora takes a single adapter file");
+            code = 2;
+            return true;
+        }
+        o.qsa_lora = path;
+        o.qsa_lora_scale = scale;
+        break;
+    }
     case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
     case Flag::control_vector_scaled: {
         // FILE:SCALE, comma-separated; the LAST colon splits
@@ -120,11 +148,13 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     }
     case Flag::adapt_swaps: o.adapt_swaps = (int) value.number; o.adapt_swaps_given = true; break;
     case Flag::peer_exclusive: o.peer_exclusive = true; o.peer_exclusive_given = true; break;
+    case Flag::no_prompt_split: o.no_prompt_split = true; break;
     case Flag::peer_adapt_swaps: o.peer_adapt_swaps = (int) value.number; break;
     case Flag::expert_profile_save: o.expert_profile_save = text; break;
     case Flag::expert_profile_save_every: o.expert_profile_save_min = value.real; break;
     case Flag::gpu_stages: o.gpu_stages = true; break;
     case Flag::mmap_experts: o.mmap_experts = true; break;
+    case Flag::kv_disk: o.kv_disk = text; break;
     case Flag::shared_expert_arena: o.shared_expert_arena = text; break;
     case Flag::resident_cpu_experts: o.resident_cpu_experts = o.resident_cpu_explicit = true; break;
     case Flag::resident_experts:

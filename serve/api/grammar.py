@@ -51,11 +51,12 @@ def _as_function(tool: dict) -> dict:
     return tool if wrapped else {"type": "function", "function": fn}
 
 
-def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) -> dict | None:
+def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format, parallel: bool = True) -> dict | None:
     """The `grammar` value for a request, or None. `tools`: the tools offered (None when there are none or
     tool_choice is none); `raw_tools`: the request's tools as received, for strict; `response_format`: the chat
     path's shape ({"type": "json_schema", "json_schema": {...}} or {"type": "json_object"}), None for text.
-    A JSON format with tools under tool_choice auto: the answer is tool calls or the JSON value."""
+    A JSON format with tools under tool_choice auto: the answer is tool calls or the JSON value. `parallel` false
+    (parallel_tool_calls: false) limits a reply to one call: the spec says "parallel": false."""
     answer = None
     kind = response_format.get("type") if isinstance(response_format, dict) else None
     if kind == "json_schema":
@@ -72,11 +73,43 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) 
         return None
     calls = [_as_function(t) for t in tools]
     if use_answer:
-        return dict(answer, tools=calls)
+        return dict(answer, tools=calls, **({} if parallel else {"parallel": False}))
     tc = "auto" if tool_choice is None else tool_choice
     if kind_tc == "named" and isinstance(tool_choice, dict) and tool_choice.get("namespace"):
         tc = {"type": "function", "function": {"name": forced_name}}
-    return {"kind": "tools", "tools": calls, "tool_choice": tc}
+    spec = {"kind": "tools", "tools": calls, "tool_choice": tc}
+    return spec if parallel else dict(spec, parallel=False)
+
+
+GBNF_MAX_GROUP_DEPTH = 100      # nested ( ... ) groups a request's own GBNF may hold; the engine parses them by recursion
+
+
+def gbnf_group_depth(text: str) -> int:
+    """The deepest nesting of ( ... ) groups in a GBNF text, read as the engine's parser reads it: a "string", a [class]
+    and a <token> hold no groups (a backslash escapes the next character in the first two), and # starts a comment."""
+    depth = deepest = 0
+    i, n = 0, len(text)
+    close = {'"': '"', "[": "]", "<": ">"}
+    while i < n:
+        c = text[i]
+        if c == "#":
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if c in close:
+            end = close[c]
+            i += 1
+            while i < n and text[i] != end:
+                i += 2 if text[i] == "\\" and c != "<" else 1
+            i += 1
+            continue
+        if c == "(":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif c == ")" and depth:
+            depth -= 1
+        i += 1
+    return deepest
 
 
 def unenforced(enabled: bool, response_format) -> bool:

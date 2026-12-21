@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,26 @@ struct CardRoom {
 /// `bytes` more of the card counted free, up to its total.
 void reclaim(CardRoom& r, uint64_t bytes);
 
+/// What a planner reads from the pack, kept for every plan of one ask and its copies: memory_json plans the asked flags,
+/// then each KV format's largest contexts over the same pack, flags and cards, so a planner reads and parses its inputs
+/// (header, metadata, index sections) on the first plan and takes them as they are in the rest. Holds one object of the
+/// planner's own type, made on first use.
+class PackReads {
+public:
+    /// The object `read(T&)` filled on the first call; the same one after.
+    template <class T, class Read> const T& get(Read&& read) {
+        if (!held_) {
+            auto t = std::make_shared<T>();
+            read(*t);
+            held_ = std::move(t);
+        }
+        return *static_cast<const T*>(held_.get());
+    }
+
+private:
+    std::shared_ptr<const void> held_;
+};
+
 /// What the dry run is asked: the flags as the start reads them, the request a session model's start is handed, and the
 /// rooms. `kv` and `context` are what to plan for (the flags' values, or one of the driver's alternatives); a planner reads
 /// them instead of the flags'.
@@ -46,6 +67,8 @@ struct MemoryAsk {
     uint64_t host_available = 0;   ///< RAM available now (platform::available_memory)
     std::string kv;
     int64_t context = 0;
+    /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
+    std::shared_ptr<PackReads> reads = std::make_shared<PackReads>();
 };
 
 /// One card's part of the start.
@@ -76,8 +99,9 @@ struct HostMemory {
     std::string ple_mode;          ///< --ple-io for a model with an n-gram table: "direct" (read from the file per token) or "ram"
     uint64_t ple = 0;              ///< the table's RAM (ram mode; direct mode reads it from the drive)
     uint64_t pinned = 0;           ///< other page-locked buffers: the token embedding, codebooks, checkpoints
+    uint64_t pageable = 0;         ///< ordinary (non page-locked) host RAM the start takes, counted apart from `pinned`
     uint64_t available = 0;        ///< RAM available before the start
-    uint64_t total() const { return expert_bytes + ple + pinned; }
+    uint64_t total() const { return expert_bytes + ple + pinned + pageable; }
 };
 
 /// The dry run's answer. An empty `reason` holds a plan; otherwise `reason` says why the model has none.
@@ -113,7 +137,7 @@ SplitCut plan_split(const GpuCards& c, const std::vector<CardRoom>& rooms, const
 
 /// gpu-mode peer with experts dealt as the start deals them: model::deal_peers of `s` over the peers' rooms, each a card's
 /// free memory less `keep` (per card: what it holds before its experts); one CardMemory a peer ("peer"), `keep` as its
-/// runtime and the spec's reserve as its reserve, its experts at start and at the whole context. A peer that would hold
+/// runtime and the spec's reserve for that peer as its reserve, its experts at start and at the whole context. A peer that would hold
 /// nothing sets p.why to the start's refusal. Returns the deal.
 PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, const PeerSpec& s, const std::vector<uint64_t>& keep,
                          MemoryPlan& p);
@@ -126,11 +150,13 @@ struct TierAsk {
     int n_expert = 0, top_k = 1;
     uint64_t free = 0;              ///< the card's free memory when the tier opens
     uint64_t copies = 0, homes = 0, beside_homes = 0, modules = 0, caches = 0;
+    uint64_t per_off = 0;           ///< more kept free beside the homes for each expert a layer leaves off the card (a prompt's staging of it)
     uint64_t vram_floor = 0;        ///< --vram-reserve-mib (the model's default)
     uint64_t kv_floor = 0, kv_floor_one_conv = 0;   ///< a KV floor held before the tier, and one whole-context conversation of it
     int peer_slots = 0;             ///< homes per layer on the second cards
     int64_t cap = -1;               ///< --expert-cache's per-layer cap (-1: none)
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
+    uint64_t cgroup_available = ~uint64_t{0}, cgroup_limit = ~uint64_t{0};
 };
 
 /// What ExpertTier::open and plan_ext size from a TierAsk: homes per layer on each place (the main card's `main` 0 when its
@@ -145,11 +171,12 @@ struct TierFit {
 TierFit plan_tier(const TierAsk& a);
 
 /// gpu-mode peer of an expert tier: the cards (the main one first), each second card's room less `keep` (what it holds before
-/// its slots) and the reserve it leaves free beside them.
+/// its slots) and the reserve it leaves free beside them (`reserves`: one a peer in --gpu order, past its end `reserve`).
 struct TierPeers {
     const GpuCards* cards = nullptr;
     std::vector<CardRoom> rooms;
     uint64_t keep = 0, reserve = 0;
+    std::vector<uint64_t> reserves;
 };
 
 /// The main card of an expert-tier start once its weights, KV and workspace are counted in `c`: the tier's placement

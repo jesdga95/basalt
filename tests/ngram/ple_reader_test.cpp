@@ -576,6 +576,18 @@ int window_prefetch_check(const std::string& dir) {
             direct.prefetch_batch(rows.data(), T);
             CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "gather_batch: %s", err.c_str());
             same(rows, T, got, "window");
+            // A block draft starts only the anchor. Verify can extend it or arrive with different history.
+            for (bool changed : {false, true}) {
+                rows = rows_of(T);
+                direct.prefetch_batch(rows.data(), 1);
+                if (changed) {
+                    auto& last = rows[k::PLE_N_HEADS - 1];
+                    last = (last + 1) % N;
+                }
+                direct.prefetch_batch(rows.data(), T);
+                CHECK(direct.gather_batch(rows.data(), T, got.data(), err), "anchor gather: %s", err.c_str());
+                same(rows, T, got, changed ? "changed anchor" : "window after anchor");
+            }
             // the first tokens already prefetched one by one
             rows = rows_of(T);
             const size_t pre = (T + 1) / 2;

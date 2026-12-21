@@ -18,9 +18,9 @@
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/qsa_lora.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_mid.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
-#include "basalt/kernels/taiji_lora.hpp"
 
 namespace basalt::core {
 using namespace verify_detail;
@@ -88,17 +88,20 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qp.rot = fused_q4 || k8v5_batch;   // nvfp4 and k8v5 store rotated keys, so the query rotates with them
         return qp;
     };
-    // K, V and the indexer key/query each on a branch of their own, beside the query (one row: the
-    // multi-row GEMV is the one-row one)
+    // K, V and the selection each on a branch of their own, beside the query (one row: the multi-row GEMV is the
+    // one-row one)
     const bool qsaf_wide = ((fused_pre && (qb || n == 1)) || fused_q4) && v_.qs_[0] != nullptr;
     // the query projection's query rows first; its gate rows, which only the merge reads, beside the selection and the
     // attention chunks
-    const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 && !taiji_lora_has_layer(l) &&
+    const auto* adapter = g.qsa_lora ? &g.qsa_lora[l] : nullptr;
+    const bool qhalf = qsaf_wide && !v_.batch_rec_ && N == 2560 && !(adapter && adapter->q.active()) &&
                        qsa_qproj_half_supported(wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
-    // The selection on branches of its own: the indexer key and its appends on one, the indexer query with its norm and
-    // RoPE on another (before V, which only the attention waits for), then the scores and the top-k. They need neither
-    // the query projection nor K/V, so they run beside them (the query projection takes the longest). The K/V appends
-    // gate the attention chunks; all join before them.
+    // The selection on a branch of its own: both indexer projections in one launch (they read the hc read's output),
+    // both posts' indexer halves in one, then the scores and the top-k, each launch after its predecessor. A batch
+    // window: the indexer query and its post on V's branch before V (which only the attention waits for), the indexer
+    // key and its appends on the selection's. The selection needs neither the query projection nor K/V, so it runs
+    // beside them (the query projection takes the longest). The K/V appends gate the attention chunks; all join before
+    // them.
     if (qsaf_wide) {
         {
             PdlScope ps(pdl);   // after the hc read
@@ -106,49 +109,48 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
-        {
-            PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
-                                      IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+        if (v_.batch_rec_) {
+            {
+                PdlScope pz(pdl, true);
+                bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
+                                          IQ * ID, N, IQ * ID, n, v_.qs_[1]);
+            }
+            {
+                QsaDecQPost qi2 = q_post_args();
+                qi2.part = 2;
+                qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
+            }
+            cudaEventRecord(v_.qev_[4], v_.qs_[1]);
+            {
+                PdlScope pz(pdl, true);
+                bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
+                                          n, v_.qs_[2]);
+            }
+            {
+                QsaDecKvPost ia = kv_post_args();
+                ia.part = 2;
+                kv_post(ia, v_.qs_[2]);
+            }
+            cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
+        } else {
+            PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
+            bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
+                                     (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
+            qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
+            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                             s, v_.scores_, v_.qs_[2], -1, true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         }
-        {
-            QsaDecQPost qi2 = q_post_args();
-            qi2.part = 2;
-            qsa_dec_q_post(qi2, n, s, rope_scaling(), v_.qs_[1]);
-        }
-        cudaEventRecord(v_.qev_[4], v_.qs_[1]);
+        cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
             PdlScope pz(pdl, true);
             dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD),
                        n, v_.qs_[1]);
-            if (taiji_lora_has(l, kTaijiLoraProjV))
-                taiji_lora_apply_f32(l, kTaijiLoraProjV, xm, v_.vcur_, n, N, NKV * HD, v_.qs_[1]);
+            if (adapter) adapter->v.add(xm, v_.vcur_, n, v_.qs_[1]);
         }
         cudaEventRecord(v_.qev_[1], v_.qs_[1]);
-        {
-            PdlScope pz(pdl, true);
-            bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID,
-                                      n, v_.qs_[2]);
-        }
-        {
-            QsaDecKvPost ia = kv_post_args();
-            ia.part = 2;
-            kv_post(ia, v_.qs_[2]);
-        }
-        cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
-        if (v_.batch_rec_) {
-            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
-        } else {
-            {
-                PdlScope pb(pdl);   // after the indexer query post
-                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_,
-                                 v_.qs_[2], -1, true);
-            }
-            PdlScope pt(pdl);   // after the scores kernel
-            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
-        }
-        cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
             PdlScope pz(pdl, true);
             dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD),
@@ -168,8 +170,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                                0, cs);
             else {
                 dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N, (int) (NH * 2 * HD), n, cs);
-                if (taiji_lora_has(l, kTaijiLoraProjQ))
-                    taiji_lora_apply_f32(l, kTaijiLoraProjQ, xm, v_.qfull_, n, N, NH * 2 * HD, cs);
+                if (adapter) adapter->q.add(xm, v_.qfull_, n, cs);
             }
         }
         for (int i = 7; i <= 9; ++i) stamp(l, i);
@@ -200,8 +201,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         stamp(l, 7);
         dense_proj(32, wk->native_type, wk->native_data, v_.xq_, v_.kcur_, (int) N, (int) (NKV * HD), n, cs);
         dense_proj(32, wv->native_type, wv->native_data, v_.xq_, v_.vcur_, (int) N, (int) (NKV * HD), n, cs);
-        if (taiji_lora_has(l, kTaijiLoraProjV))
-            taiji_lora_apply_f32(l, kTaijiLoraProjV, xm, v_.vcur_, n, N, NKV * HD, cs);
+        if (adapter) adapter->v.add(xm, v_.vcur_, n, cs);
     }
     if (fused_pre || fused_q4) {
         kv_post(kv_post_args(), cs);
@@ -251,8 +251,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pq(pdl2 && fused_pre && qb);   // PDL2: after the K/V post kernel
         dense_proj(8, wq->native_type, wq->native_data, v_.xq_, v_.qfull_, (int) N,
                    (int) (NH * 2 * HD), n, cs);
-        if (taiji_lora_has(l, kTaijiLoraProjQ))
-            taiji_lora_apply_f32(l, kTaijiLoraProjQ, xm, v_.qfull_, n, N, NH * 2 * HD, cs);
+        if (adapter) adapter->q.add(xm, v_.qfull_, n, cs);
         if ((fused_pre || fused_q4) && (qb || fused_q4))
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wiq->data, v_.qidx_,
                                       IQ * ID, N, IQ * ID, n, cs);

@@ -7,7 +7,6 @@
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
-#include "basalt/kernels/taiji_lora.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -383,7 +382,6 @@ int prompt_split(Context& context) {
     for (auto& step : *context.after)
         if (!step(err)) return fatal_start_error(err);
     context.after->clear();
-    if (!basalt::kernels::taiji_lora_init_from_env(err)) return fatal_start_error(err);
     drive.d.peer = peer.valid() ? &peer : nullptr;
 
     context.read_cap = read_cap;

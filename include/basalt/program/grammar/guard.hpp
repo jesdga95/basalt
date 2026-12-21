@@ -22,10 +22,11 @@ namespace basalt::program::grammar {
 
 struct PackVocab {
     std::shared_ptr<const Vocab> vocab;
-    int32_t think_open = -1;    ///< the token that opens a thinking block, or -1
-    int32_t think_close = -1;   ///< the token that closes it (a reply of blocks: that ends any block), or -1
-    int32_t block_header = -1;  ///< a reply of blocks: the token that opens a block, else -1
-    int32_t answer_open = -1;   ///< a reply of blocks: the tag of the answer block, or -1
+    int32_t think_open = -1;          ///< the token that opens a thinking block, or -1
+    int32_t think_close = -1;         ///< the token that closes it (a reply of blocks: that ends any block), or -1
+    int32_t block_header = -1;        ///< a reply of blocks: the token that opens a block, else -1
+    int32_t answer_open = -1;         ///< a reply of blocks: the tag of the answer block, or -1
+    bool reply_opens_think = false;   ///< non-block reply: the model may emit think_open as its first token
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -112,6 +113,7 @@ private:
     struct State {
         GrammarState st;
         bool thinking = false;
+        bool can_open_think = false;      // non-block reply: think_open is allowed before the answer starts
         bool blocks = false;              // this request's reply is read as blocks
         bool after_header = false;        // the last token opened a block
         bool header_starts_call = false;  // a grammar of blocks also allows tool calls opening with block_header

@@ -80,6 +80,8 @@ public:
     /// released with its other workspaces so the expert tier plans for them.
     virtual bool open_batch(int max_tokens, std::string& err) { (void) max_tokens; (void) err; return true; }
     virtual void close_batch() {}
+    /// Pre-allocates the card's small pinned expert staging buffers before any card's ExpertTier pins host RAM.
+    virtual bool ensure_staging(std::string& err) { (void) err; return true; }
     /// The expert tier (VRAM slots and the pinned RAM copy), opened on first use; null when this implementation has none.
     virtual core::ExpertTier* expert_tier(std::string& err) { (void) err; return nullptr; }
     /// Backs the per-position state (the compressed caches) for positions below `positions`; the layer calls need it
@@ -97,6 +99,10 @@ public:
     virtual void trim_to(int64_t positions) { (void) positions; }
     /// The device bytes the caches map now.
     virtual uint64_t kv_backing() const { return 0; }
+    /// The bytes trim_to(0) returns to this card's KV pool.
+    virtual uint64_t kv_pool_held() const { return kv_backing(); }
+    /// The pool bytes ensure_positions(positions) would add beyond what is backed now.
+    virtual uint64_t kv_growth(int64_t positions) const { (void) positions; return 0; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
@@ -147,6 +153,9 @@ public:
     /// routed_and_shared_staged for the rows of a window: each distinct expert runs once over the rows that routed to it.
     virtual bool routed_shared_window(int layer, int n_tokens, const float* weights, float* out, float* shared_out, void* stream,
                                       std::string& err) = 0;
+    /// Registers a one-shot host callback fired inside the next routed_shared_window / routed_and_shared_staged once
+    /// the GPU, peer, and CPU expert work is in flight and before waiting on peer/CPU joins.
+    virtual void set_routed_overlap(bool (*fn)(void*), void* ctx) { (void) fn; (void) ctx; }
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
 };
