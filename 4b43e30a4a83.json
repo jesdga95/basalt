@@ -1,0 +1,38 @@
+{
+  "submitter": "TrashyPixl",
+  "date": "2026-12-21",
+  "commit": "8d78deb50f",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5,
+      "sm_mhz": 2887,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 5950X, 16 cores",
+  "ram_gbps": 48.8,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7201.2,
+  "prefill_64k_tps": 3844.4,
+  "decode_tps": 434.2,
+  "decode_conv_tps": 191.1,
+  "decode_struct_tps": 717.9,
+  "decode_prose_tps": 193.7,
+  "accept_conv_pct": 54.1,
+  "accept_struct_pct": 95.7,
+  "accept_prose_pct": 52.1,
+  "draft_len_conv": 1.5,
+  "draft_len_struct": 14.5,
+  "draft_len_prose": 1.2,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}

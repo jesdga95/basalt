@@ -1,0 +1,38 @@
+{
+  "submitter": "TrashyPixl",
+  "date": "2026-12-21",
+  "commit": "8d78deb50f",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "4.0 x8",
+      "h2d_gbps": 14.5,
+      "sm_mhz": 2880,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 63,
+  "cpu": "AMD Ryzen 9 5950X, 16 cores",
+  "ram_gbps": 47.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 26511.9,
+  "prefill_64k_tps": 31662.1,
+  "decode_tps": 1065.8,
+  "decode_conv_tps": 675.5,
+  "decode_struct_tps": 1434.2,
+  "decode_prose_tps": 528.0,
+  "accept_conv_pct": 62.5,
+  "accept_struct_pct": 93.7,
+  "accept_prose_pct": 52.6,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}
