@@ -174,12 +174,12 @@ __device__ __forceinline__ void mma_k16(float* c, unsigned a0, unsigned a1, unsi
 __device__ __forceinline__ void widen_nv4(const uint8_t* bs, uint8_t* ws, uint8_t* wsc, int pad) {
     for (int idx = threadIdx.x; idx < kBR * 8; idx += kThreads) {
         const int row = idx >> 3, sub = idx & 7;
-        const uint8_t* p = bs + row * kB4RowStride + pad + (sub >> 1) * 36;
-        wsc[row * 8 + sub] = p[sub & 1];
+        const uint8_t* p = bs + row * kB4RowStride + pad + (sub >> 2) * 36;
+        wsc[row * 8 + sub] = p[sub & 3];
         uint8_t* dst = ws + row * kBK + ((sub << 4) ^ ((row & 7) << 4));
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const uint32_t byte = p[4 + ((sub & 1) << 3) + j];
+            const uint32_t byte = p[4 + ((sub & 3) << 3) + j];
             *reinterpret_cast<uint16_t*>(dst + 2 * j) =
                 (uint16_t) e2m1_to_e4m3(byte) | ((uint16_t) e2m1_to_e4m3(byte >> 4) << 8);
         }
