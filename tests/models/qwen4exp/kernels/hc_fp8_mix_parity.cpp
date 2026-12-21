@@ -143,10 +143,10 @@ int main() {
         }
     std::printf("hc_fp8_mix_parity: %d window/token mismatches (must be 0), checksum %016llx\n", bad,
                 (unsigned long long) sum);
-    // Wide-window bitwise invariance (T = 81..256 vs T = 1): covers the wide down_small and grouped_up_wide paths.
+    // Wide-window bitwise invariance (T = 80..256 vs T = 1): covers the wide down_small and grouped_up_wide paths.
     {
         constexpr int WM = 256;
-        const int widths[] = {81, 110, 128, 160, 161, 224, 256};
+        const int widths[] = {80, 81, 110, 127, 128, 129, 160, 161, 224, 256};
         const std::vector<float> wRin = floats((size_t) WM * KT, 1.f), wbo = floats((size_t) WM * H, 1.f),
                                  wparts = floats((size_t) WM * CK * H, 1.f), wcw = floats((size_t) WM * CK, 0.5f),
                                  wsh = floats((size_t) WM * H, 1.f), winj = floats((size_t) WM * S, 1.f);

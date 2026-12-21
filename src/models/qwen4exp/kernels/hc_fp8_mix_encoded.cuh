@@ -129,7 +129,7 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
 #pragma unroll
         for (int stage = 0; stage < Stages; ++stage) {
             cta_mbarrier_init(full + stage, 1);
-            cta_mbarrier_init(empty + stage, S::kConsumerWarps);
+            if constexpr (Steps > Stages) cta_mbarrier_init(empty + stage, S::kConsumerWarps);
         }
         cta_mbarrier_fence_init();
     }
@@ -167,9 +167,12 @@ __global__ __launch_bounds__(SmallDownSchedule<Sg, Columns, Stages>::kThreads, 1
         const int stage = kt % Stages;
         cta_mbarrier_wait(full + stage, (kt / Stages) & 1U);
         fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
-        cta_fence_reads_before_refill();
-        __syncwarp();
-        if (lane == 0) cta_mbarrier_arrive(empty + stage);
+        // An empty notification only has a consumer if this stage is refilled.
+        if (kt + Stages < Steps) {
+            cta_fence_reads_before_refill();
+            __syncwarp();
+            if (lane == 0) cta_mbarrier_arrive(empty + stage);
+        }
     }
 #pragma unroll
     for (int mt = 0; mt < S::kMmaTokens; ++mt) {
