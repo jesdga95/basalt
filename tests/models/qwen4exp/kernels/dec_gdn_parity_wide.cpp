@@ -21,6 +21,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
     CK(cudaDeviceSynchronize());
     int32_t* tree_parent = nullptr;
     bool tree_split = false;
+    unsigned long long* stamps = nullptr;
     int embed_width = N;
     const uint16_t *wa = L.wa, *wb = L.wb;
     float* rec_x = d_x;
@@ -31,6 +32,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
         a.h = hh + (size_t) row0 * C; a.gate = gg + (size_t) row0 * HV; a.beta = bb + (size_t) row0 * HV;
         a.y = yy + (size_t) row0 * ZV; a.yq = yq; a.C = C; a.n_embd = embed_width; a.h_k = HK; a.h_v = HV; a.eps = EPS;
         a.tree_parent = tree_parent;
+        a.stamps = stamps;
         if (tree_split) {
             a.o = a.y;
             dec_gdn_rec_split(a, T, s);
@@ -108,6 +110,33 @@ bool parity_wide(cudaStream_t s, bool timing) {
     const double dense_error = max_err(dense_y.data(), tree_y.data(), tree_y.size());
     std::printf("tree dense geometry versus narrow max relative error %.9g\n", dense_error);
     ok = ok && std::isfinite(dense_error) && dense_error < 1e-5;
+    // A timestamped call uses one head per cluster. Compare the dense output at
+    // every width against its prefix in that reference, both straight and branching.
+    unsigned long long* trace = nullptr;
+    CK(cudaMalloc(&trace, 4 * HV * 10 * sizeof(*trace)));
+    int32_t* const branches = tree_parent;
+    for (bool tree : {false, true}) {
+        tree_parent = tree ? branches : nullptr;
+        stamps = trace;
+        rec(L.state, 0, W, h1, g1, b1, y1);
+        stamps = nullptr;
+        CK(cudaStreamSynchronize(s));
+        const auto bytes = [&](const void* src, size_t n) { return down(static_cast<const uint8_t*>(src), n); };
+        const auto out = bytes(y1, W * ZV * sizeof(float)), packed = bytes(yq, W * (ZV / 32) * 36);
+        for (int T = 1; T <= W; ++T) {
+            CK(cudaMemsetAsync(y1, 0xff, T * ZV * sizeof(float), s));
+            CK(cudaMemsetAsync(yq, 0xff, T * (ZV / 32) * 36, s));
+            rec(L.state, 0, T, h1, g1, b1, y1);
+            CK(cudaStreamSynchronize(s));
+            const auto prefix = bytes(y1, T * ZV * sizeof(float)), q = bytes(yq, T * (ZV / 32) * 36);
+            if (!std::equal(prefix.begin(), prefix.end(), out.begin()) || !std::equal(q.begin(), q.end(), packed.begin())) {
+                std::printf("dense prefix T=%d tree=%d differs\n", T, (int) tree);
+                ok = false;
+            }
+        }
+    }
+    tree_parent = branches;
+    CK(cudaFree(trace));
     tree_split = true;
     rec(L.state, 0, W, h1, g1, b1, y1);
     CK(cudaStreamSynchronize(s));

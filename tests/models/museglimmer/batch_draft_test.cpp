@@ -7,6 +7,8 @@
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either.
 #include "models/museglimmer/adapter.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -75,6 +77,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < 2 * kSlots; ++i) {
         const std::vector<int32_t>& p = prompts[(size_t) (i % kSlots)];
         need(s[(size_t) i]->prepare(), "prepare");
+        check(!s[(size_t) i]->draft_on_admission(), "the batch defers drafting to the shared rounds");
         need(s[(size_t) i]->kv_back(256), "kv_back");
         model::DecodeRequest r;
         r.tokens = p.data(), r.n_tokens = (int) p.size(), r.pos = 0, r.next_token = &next[i];
@@ -125,6 +128,41 @@ int main(int argc, char** argv) {
         for (int k = 0; k < tn; ++k) marked = marked && tconf[k] == 2.0f;
         check(marked && tids[0] == ids[i][0],
               "slot " + std::to_string(i) + " alone offers a tree of " + std::to_string(kDrafts) + " marked nodes led by its path's first draft");
+    }
+    // Fill all 64 rows, then vary the offsets and mix in a sampled request. Even with one greedy draw over
+    // the whole head each slot must retain its own last row for a logprob query and a later redraw.
+    kernels::SamplerParams sampled;
+    sampled.temperature = 0.6f;
+    sampled.seed = 37;
+    for (int pass = 0; pass < 3; ++pass) {
+        int32_t rows[2 * kSlots][16] = {};
+        for (int i = 0; i < 2 * kSlots; ++i) {
+            w[i] = {};
+            ids[i][15] = 323;
+            w[i].tokens = ids[i];
+            w[i].n_tokens = pass == 0 ? 16 : 1 + i % kSlots;
+            w[i].pos = pos[i];
+            w[i].row_tokens = rows[i];
+            if (pass == 2 && i % kSlots == 1) w[i].sampling = &sampled;
+            pos[i] += w[i].n_tokens;
+        }
+        need(s[0]->decode_batch(s.data(), w, kSlots), "draw batch");
+        for (int i = 0; i < kSlots; ++i) {
+            const int j = kSlots + i;
+            need(s[(size_t) j]->decode_window(w[j]), "draw alone");
+            const int last = w[i].n_tokens - 1;
+            check(std::memcmp(rows[i], rows[j], (size_t) w[i].n_tokens * sizeof(int32_t)) == 0,
+                  "slot " + std::to_string(i) + " has the same picks in the batch and alone");
+            float lp[2][kernels::kLogprobStride] = {};
+            for (int k = 0; k < 2; ++k) {
+                const int t = k == 0 ? i : j;
+                need(s[(size_t) t]->row_logprobs(last, 1, rows[t] + last, 0, lp[k]), "last logprob");
+            }
+            check(lp[0][0] == lp[1][0], "slot keeps the last pick's logprob");
+            int32_t redraw = -1;
+            need(s[(size_t) i]->resample_row(last, nullptr, nullptr, redraw), "redraw");
+            check(redraw == rows[i][last], "slot redraws the same last pick");
+        }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
