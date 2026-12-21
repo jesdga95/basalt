@@ -47,7 +47,7 @@ class PreemptClock:
     slots sit preempted (their cells in RAM, waiting for KV room) from then on, so the time to the next line counts that
     many times. The open stretch counts up to the moment it is read."""
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.perf_counter):
         self.clock, self.lock = clock, threading.Lock()
         self.n, self.since, self.total = 0, None, 0.0
 

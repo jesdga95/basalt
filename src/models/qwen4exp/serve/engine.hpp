@@ -691,6 +691,13 @@ private:
     basalt::core::SessionState* solo_bound_ = nullptr;
     basalt::core::SessionState* tp_solo_bound_ = nullptr;
     int solo_b_ = -1;
+    int solo_rule_slot_ = -1;   // owner of the sequence history, including while unbound
+    void reset_solo_rule(int slot) {
+        solo_rule_.reset_sequence();
+        solo_rule_now_ = {};
+        solo_dpos_ = -1;
+        solo_rule_slot_ = slot;
+    }
     std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once

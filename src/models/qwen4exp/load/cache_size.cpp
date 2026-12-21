@@ -1,6 +1,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/program/image_loan.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -229,8 +230,11 @@ int cache_size(Context& context) {
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) lb.held() + gs_b + first_b;
         // page-locked host memory takes device memory for its mapping (pin_mapping_bytes), for what a server locks after
         // this (pin_plan.hpp): the RAM copy of the experts and the checkpoint pool
+        int64_t extra_pin_b = 0;
         if (o.serve) {
+            const bool integrated = basalt::core::current_device_integrated();
             PinFacts pf;
+            pf.integrated = integrated;
             pf.experts_in_ram = !tp_on && o.resident_cpu_experts;
             pf.pin = o.resident_pin;
             pf.expert_bytes = expert_total_bytes;
@@ -240,14 +244,31 @@ int cache_size(Context& context) {
                 pf.profile_blobs.push_back((int64_t) basalt::kernels::cpu::expert_layout().blob_size(pr.first, pr.second));
             pf.prompt_lends = o.prefill_chunk > 0 && pf_borrow;
             pf.lend_auto = o.prefill_auto;
+            if (integrated && pf.prompt_lends && pf.lend_auto && cache_slot_bytes > 0) {
+                const auto& ex_lay = basalt::kernels::cpu::expert_layout();
+                bool stq_dequant = false;
+                if (ex_lay.native) {
+                    for (const auto& lf : ex_lay.fmt)
+                        if (basalt::kernels::cpu::stq_pair_supported(lf.gu_type)) { stq_dequant = true; break; }
+                }
+                const size_t fit = ranked_fill(pf.profile_blobs, 0, pf.cache_room);
+                const bool experts_fit = !pf.profile_blobs.empty() && blob_sum(pf.profile_blobs, 0, fit) >= expert_total_bytes;
+                const int64_t max_chunk = max_auto_prefill_chunk(o.gpus.cards.size(), experts_fit, stq_dequant, ex_lay.max_blob);
+                const int64_t ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
+                const int64_t cap_chunk = std::min<int64_t>(ceiling, max_chunk);
+                const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, ss, cap_chunk);
+                pf.loan_slot_cap = (int64_t) ((need + cache_slot_bytes - 1) / cache_slot_bytes);
+            }
             pf.kv_tail_bytes = kv_unbacked;
             pf.peer_exclusive = o.peer_exclusive;
             pf.peer_room = (uint64_t) peer_room_bytes;
             pf.resident_budget = o.resident_budget;
             basalt::platform::HostMemory hm;
             pf.ram_known = basalt::platform::host_available_memory(hm);
-            pf.pinnable = hm.pinnable;
-            pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+            const uint64_t ram_res = basalt::platform::ram_reserve();
+            const uint64_t plan_res = basalt::core::plan_reserve(ram_res);
+            pf.pinnable = pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0;
+            pf.ram_reserve = plan_res > ram_res ? plan_res - ram_res : 0;
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
@@ -268,13 +289,18 @@ int cache_size(Context& context) {
                 pf.checkpoints = checkpoint_blocks(bytes, parts, limit, o.prompt_cache, 0).pinned;
                 pf.checkpoint_topup = checkpoint_topup(pf.checkpoints, lb.checkpoint, limit, o.prompt_cache, o.batch);
             }
-            la.pinned = pinned_after_cache(pf).total();
+            const PinBytes pb_plan = pinned_after_cache(pf);
+            la.pinned = pb_plan.total();
             lb = late_bytes(la, rows, (uint64_t) o.window_graph_bytes, false);
             context.pin_map_bytes = lb.pin_map;
+            if (integrated) {
+                const uint64_t uma_pin = late_pin_charge(pf, pb_plan, 0, 0);
+                if (uma_pin > lb.pin_map) extra_pin_b = (int64_t) (uma_pin - lb.pin_map);
+            }
         }
         // the log's figures: the draft head on its own, what the rest of the start loads, what the first requests add
         o.first_request_bytes = first_b;
-        int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b;
+        int64_t late_b = (int64_t) (lb.held() - lb.draft_bind) + gs_b + first_b + extra_pin_b;
         int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + draft_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
         int64_t slots = ((int64_t) free_b - reserve) / blob;

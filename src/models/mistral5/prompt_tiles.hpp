@@ -10,6 +10,22 @@ namespace basalt::models::mistral5::tiles {
 
 constexpr int kMaxChunks = 10;
 
+// Extra chunks keep independent routing maps. The caller supplies the latent
+// storage size for its product format. Round each allocation separately.
+inline uint64_t extra_bytes(int chunks, int width, uint64_t stream_width, int used, int latent,
+                            int experts, uint64_t activation_bytes, int full_chunks) {
+    const uint64_t pairs = (uint64_t) width * used;
+    const uint64_t bounds = (experts + 1) * sizeof(int32_t);
+    const uint64_t streams = (uint64_t) width * stream_width * 4;
+    const auto granule = core::cuda_malloc_bytes;
+    const uint64_t mapped = granule(streams) + granule((uint64_t) width * 8) + granule(pairs * 4) * 3 +
+                            granule(pairs * latent * 4) + granule(activation_bytes) + granule(bounds);
+    // Reserve the previous allocation slack on short passes.
+    const uint64_t padded = streams + (uint64_t) width * 8 + pairs * (4ull * latent + 12) +
+                            activation_bytes + bounds + (14ull << 20);
+    return (chunks - 1) * (chunks <= full_chunks ? std::max(mapped, padded) : mapped);
+}
+
 struct Plan {
     int width = 0;
     int chunks = 0;

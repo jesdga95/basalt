@@ -18,6 +18,14 @@ void check(bool ok, const char* what) {
 int main() {
     constexpr uint64_t slot = 3ull << 20;
     constexpr int rows = 8192;
+    const auto bytes = [](int chunks, uint64_t activation) {
+        return tiles::extra_bytes(chunks, 512, 9216, 10, 768, 512, activation, 3);
+    };
+    check(bytes(1, 0) == 0, "first chunk uses the base allocation");
+    check(bytes(2, 1024) == 512ull * (9216 * 4 + 8 + 10 * (768 * 4 + 12)) + 1024 + 513 * 4 + (14ull << 20),
+          "short pass includes allocation slack");
+    check(bytes(5, 1024) * 3 == bytes(4, 1024) * 4, "long passes pay per extra chunk");
+    check(bytes(4, 1025) - bytes(4, 1024) == 3 * 512, "activation allocation crosses a page boundary");
     const auto work = [](int width) { return (uint64_t) width << 18; };
     const auto extra = [](int n, int width) { return (uint64_t) (n - 1) * width << 16; };
     const auto refuse = [](uint64_t) { return false; };

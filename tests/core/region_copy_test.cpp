@@ -7,6 +7,7 @@
 // regions of a checkpoint (window rings and convolution rings).
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/region_copy.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -112,6 +113,57 @@ void test_restore() {
     std::printf("CheckpointDeferral::restore, 300 regions: = checkpoint_copy_in\n");
 }
 
+void test_copy_spans_sm() {
+    std::mt19937 rng(42);
+    // 1. Mixed aligned, tail-byte, unaligned, and multi-batch (>256) spans: exact parity + untouched guard bytes.
+    for (int count : {1, 4, 16, 300}) {
+        const auto lay = layout(rng, count);
+        Arena src_a(lay), dst_a(lay);
+        std::vector<uint8_t> h_src(src_a.bytes);
+        for (auto& b : h_src) b = (uint8_t) rng();
+        src_a.put(h_src);
+        dst_a.put(std::vector<uint8_t>(dst_a.bytes, 0xA5));
+        std::vector<SpanCopy> copies;
+        copies.reserve((size_t) count);
+        for (int i = 0; i < count; ++i)
+            copies.push_back({dst_a.regions[(size_t) i].dev, src_a.regions[(size_t) i].dev, lay[(size_t) i].second});
+        cuda_check(copy_spans_sm(copies.data(), count, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        const std::vector<uint8_t> got = dst_a.get();
+        std::vector<uint8_t> expect(dst_a.bytes, 0xA5);
+        for (const auto& [at, sz] : lay)
+            std::copy(h_src.begin() + (long) at, h_src.begin() + (long) (at + sz), expect.begin() + (long) at);
+        check(got == expect, "copy_spans_sm bitwise match and guard bytes untouched");
+    }
+    // 2. Real expert-sized span (8 MiB + odd tail) from host VMM (when supported) or mapped host -> device VRAM.
+    const uint64_t sz = (8ull << 20) + 12;
+    uint64_t mapped = 0;
+    uint8_t* h_src = vmm::alloc_host(sz, mapped);
+    const uint8_t* d_src = h_src;
+    if (!h_src) {
+        void* p = nullptr;
+        void* dp = nullptr;
+        cuda_check(cudaHostAlloc(&p, (size_t) sz, cudaHostAllocMapped | cudaHostAllocPortable));
+        cuda_check(cudaHostGetDevicePointer(&dp, p, 0));
+        h_src = static_cast<uint8_t*>(p);
+        d_src = static_cast<const uint8_t*>(dp);
+    }
+    for (uint64_t i = 0; i < sz; ++i) h_src[i] = (uint8_t) ((i * 131u + 17u) & 0xffu);
+    uint8_t* d_dst = nullptr;
+    cuda_check(cudaMalloc(&d_dst, (size_t) sz));
+    cuda_check(cudaMemset(d_dst, 0, (size_t) sz));
+    SpanCopy one{d_dst, d_src, sz};
+    cuda_check(copy_spans_sm(&one, 1, nullptr));
+    cuda_check(cudaDeviceSynchronize());
+    std::vector<uint8_t> h_got((size_t) sz);
+    cuda_check(cudaMemcpy(h_got.data(), d_dst, (size_t) sz, cudaMemcpyDeviceToHost));
+    check(std::memcmp(h_got.data(), h_src, (size_t) sz) == 0, "copy_spans_sm 8 MiB+tail host->device bitwise match");
+    cudaFree(d_dst);
+    if (mapped > 0) vmm::free_host(h_src, mapped);
+    else cudaFreeHost(h_src);
+    std::printf("copy_spans_sm: bitwise round trip (1/4/16/300 spans + 8 MiB host->device)\n");
+}
+
 void bench() {
     // a checkpoint of 48 visits: 36 window rings' keys and values (~1 MiB each at a short position) and 4 convolution
     // rings a visit (two of 76 KiB, two of 171 KiB)
@@ -145,6 +197,50 @@ void bench() {
                     a.regions.size(), (double) total / 1048576.0, us, 2.0 * (double) total / (us * 1e3));
     }
     cudaFree(packed);
+    // Single and 4x 8 MiB host VMM (or mapped host) -> device VRAM microbench: SM copy vs cudaMemcpyAsync.
+    const uint64_t blob = 8ull << 20;
+    const int kBatch = 4;
+    uint64_t mapped = 0;
+    uint8_t* h_buf = vmm::alloc_host(blob * kBatch, mapped);
+    const uint8_t* d_src = h_buf;
+    if (!h_buf) {
+        void* p = nullptr;
+        void* dp = nullptr;
+        cuda_check(cudaHostAlloc(&p, (size_t) (blob * kBatch), cudaHostAllocMapped | cudaHostAllocPortable));
+        cuda_check(cudaHostGetDevicePointer(&dp, p, 0));
+        h_buf = static_cast<uint8_t*>(p);
+        d_src = static_cast<const uint8_t*>(dp);
+    }
+    std::memset(h_buf, 0x5A, (size_t) (blob * kBatch));
+    uint8_t* d_dst = nullptr;
+    cuda_check(cudaMalloc(&d_dst, (size_t) (blob * kBatch)));
+    for (int n : {1, kBatch}) {
+        SpanCopy sp[kBatch];
+        for (int i = 0; i < n; ++i) sp[i] = {d_dst + (size_t) i * blob, d_src + (size_t) i * blob, blob};
+        for (int w = 0; w < 5; ++w) cuda_check(copy_spans_sm(sp, n, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 50; ++it) cuda_check(copy_spans_sm(sp, n, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        const double us_sm = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 50.0;
+        for (int w = 0; w < 5; ++w)
+            for (int i = 0; i < n; ++i)
+                cuda_check(cudaMemcpyAsync(sp[i].dst, h_buf + (size_t) i * blob, (size_t) blob, cudaMemcpyHostToDevice, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int it = 0; it < 50; ++it)
+            for (int i = 0; i < n; ++i)
+                cuda_check(cudaMemcpyAsync(sp[i].dst, h_buf + (size_t) i * blob, (size_t) blob, cudaMemcpyHostToDevice, nullptr));
+        cuda_check(cudaDeviceSynchronize());
+        const double us_ce = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t1).count() / 50.0;
+        const double mb = (double) (n * blob) / 1048576.0;
+        std::printf("bench copy_spans_sm (%s, %dx8 MiB = %.0f MiB): SM %.1f us (%.1f GB/s) vs cudaMemcpyAsync %.1f us (%.1f GB/s)\n",
+                    mapped > 0 ? "host VMM" : "mapped host", n, mb,
+                    us_sm, (double) (n * blob) / (us_sm * 1e3), us_ce, (double) (n * blob) / (us_ce * 1e3));
+    }
+    cudaFree(d_dst);
+    if (mapped > 0) vmm::free_host(h_buf, mapped);
+    else cudaFreeHost(h_buf);
 }
 }  // namespace
 
@@ -162,6 +258,7 @@ int main(int argc, char** argv) {
     test_round_trip(290);
     test_round_trip(700);
     test_restore();
+    test_copy_spans_sm();
     std::printf("region_copy_test: %d checks passed\n", checks);
     return 0;
 }
