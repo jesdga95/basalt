@@ -84,6 +84,7 @@ public:
             core::OnDevice here(dev_[c]);
             if (cd_[c].batch_open) op_[c]->close_batch();
             if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);   // a copy still landing reads rows_all
+            cd_[c].ffn.reset();   // drain the ID stream before freeing its source, even if recording completion failed
             for (void* p : cd_[c].allocs) cudaFree(p);
             for (cudaEvent_t e : cd_[c].wait_ev)
                 if (e) cudaEventDestroy(e);
@@ -93,7 +94,6 @@ public:
             if (cd_[c].stage_ready) cudaEventDestroy(cd_[c].stage_ready);
             if (cd_[c].stage_raw) cudaFree(cd_[c].stage_raw);
             if (cd_[c].stage_st) cudaStreamDestroy(cd_[c].stage_st);
-            cd_[c].ffn.reset();
         }
         if (ev_link_) {
             core::OnDevice here(dev_[0]);
@@ -858,7 +858,7 @@ private:
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
-                    cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx);
+                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {

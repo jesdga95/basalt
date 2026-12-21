@@ -458,7 +458,7 @@ class WebApp(unittest.TestCase):
     def test_build_model_path_and_slot_status(self):
         engine = self.svc.engine
         engine.model_path = "models/example.gguf"
-        engine.info = {"version": "0.1.21"}
+        self.svc.build = {"version": "0.1.21", "commit": "4503d9a78a"}   # the binary's --version, read once at start
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
@@ -476,7 +476,7 @@ class WebApp(unittest.TestCase):
         finally:
             with self.svc.status_lock:
                 self.svc.status["busy"] = False
-            del engine.model_path, engine.info
+            del engine.model_path, self.svc.build
         props = json.loads(self.get("/props")[2])
         self.assertNotIn("build_info", props)
         self.assertNotIn("model_path", props)

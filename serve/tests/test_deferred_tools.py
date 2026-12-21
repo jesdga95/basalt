@@ -1,0 +1,93 @@
+"""Messages API tool search: deferred schemas belong to the result that loads them."""
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from serve.api.grammar import grammar_spec
+from serve.engine.mock import MockEngine
+from serve.frontend import anthropic_to_messages, forced_call
+from serve.models.museglimmer import MuseGlimmer
+from serve.models.qwen4 import Qwen4
+from serve.service import Service
+from serve.util.text import ByteTokenizer
+
+TEMPLATE = (Path(__file__).parent / "fixtures" / "museglimmer_chat_template.jinja").read_text(encoding="utf-8")
+EAGER = [{"name": "Read", "defer_loading": False}, {"name": "ToolSearch"}]
+DEFERRED = [{"name": "TaskCreate", "description": "Create a task", "defer_loading": True,
+             "input_schema": {"type": "object", "properties": {"title": {"type": "string"}}}},
+            {"name": "TaskUpdate", "description": "Update a task", "defer_loading": True}]
+USER = [{"role": "user", "content": "Add a task and start it."}]
+
+
+def result(parts):
+    return USER + [{"role": "assistant", "content": [
+        {"type": "tool_use", "id": "c1", "name": "ToolSearch", "input": {"query": "tasks"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": parts}]}]
+
+
+def ref(name):
+    return {"type": "tool_reference", "tool_name": name}
+
+
+class DeferredTools(unittest.TestCase):
+    def test_search_keeps_the_prompt_prefix_and_adds_the_schemas_at_the_result(self):
+        first = EAGER + [{"name": "DeferredToolPlaceholder", "defer_loading": True}]
+        history = result([ref("TaskUpdate"), ref("TaskCreate")])
+        for dialect, source in ((MuseGlimmer(), TEMPLATE), (Qwen4(), "")):
+            with self.subTest(dialect=dialect.name):
+                tok = ByteTokenizer()
+                svc = Service(MockEngine(tok, "ok"), tok, dialect.template(source), dialect=dialect)
+
+                def render(messages, tools):
+                    m, t, kw = anthropic_to_messages({"messages": messages, "tools": tools})
+                    return svc.render_text(m, t, dict(kw, current_date="2026-01-02"))[0]
+
+                before = render(USER, EAGER)
+                self.assertEqual(render(USER, first), before)
+                self.assertEqual(render(USER, DEFERRED), render(USER, []))
+                after = render(history, first[::-1] + DEFERRED)
+                self.assertTrue(after.startswith(before))
+                self.assertIn("ToolSearch", before)
+                self.assertNotIn("DeferredToolPlaceholder", after)
+                self.assertLess(after.index("tasks"), after.index("Update a task"))
+                self.assertLess(after.index("Update a task"), after.index("Create a task"))
+                self.assertEqual(after.count("Create a task"), 1)
+                self.assertIn('"title"', after)
+
+    def test_references_only_expand_deferred_names_and_keep_surrounding_parts(self):
+        parts = [{"type": "text", "text": "before"}, ref("Read"), ref("missing"), ref([]), ref("TaskCreate"),
+                 {"type": "image", "source": {"type": "url", "url": "https://example.org/a.png"}},
+                 ref("TaskUpdate"), {"type": "text", "text": "after"}]
+        messages, tools, _ = anthropic_to_messages({"messages": result(parts), "tools": EAGER + DEFERRED})
+        content = messages[-1]["content"]
+        self.assertEqual([p["type"] for p in content], ["text", "text", "image", "text", "text"])
+        self.assertEqual((content[0], content[-1]), (parts[0], parts[-1]))
+        self.assertEqual(json.loads(content[1]["text"]), [tools[2]])
+        self.assertEqual(json.loads(content[3]["text"]), [tools[3]])
+
+    def test_search_expands_only_the_current_requests_definitions(self):
+        history = result([ref("TaskUpdate"), ref("TaskCreate")])
+        req = {"messages": history, "tools": EAGER + DEFERRED}
+        messages, tools, _ = anthropic_to_messages(req)
+        self.assertEqual(json.loads(messages[-1]["content"]), [tools[3], tools[2]])
+        self.assertEqual(anthropic_to_messages(dict(req, tools=EAGER))[0][-1]["content"], "")
+        self.assertEqual(anthropic_to_messages(req)[0], messages)
+
+    def test_deferred_tool_still_has_a_schema_and_can_be_forced(self):
+        msgs, tools, _ = anthropic_to_messages({"messages": result(ref("TaskCreate")), "tools": DEFERRED})
+        self.assertEqual(json.loads(msgs[-1]["content"]), [tools[0]])
+        choice = {"type": "tool", "name": "TaskCreate"}
+        self.assertIs(forced_call(choice, tools)[0], tools)
+        spec = grammar_spec(True, tools, choice, DEFERRED, None)
+        self.assertEqual(spec["tools"][0]["function"]["parameters"]["properties"],
+                         DEFERRED[0]["input_schema"]["properties"])
+
+    def test_repeated_references_share_one_expansion_limit_across_results(self):
+        history = result([ref("TaskCreate")])
+        req = {"messages": history, "tools": DEFERRED}
+        size = len(anthropic_to_messages(req)[0][-1]["content"].encode())
+        with patch("serve.frontend.MAX_TOOL_REFERENCE_BYTES", size):
+            anthropic_to_messages(req)
+            with self.assertRaisesRegex(ValueError, "tool_reference"):
+                anthropic_to_messages(dict(req, messages=history + history[1:]))

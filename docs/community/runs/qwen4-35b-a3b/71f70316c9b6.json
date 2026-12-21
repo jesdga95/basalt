@@ -1,0 +1,39 @@
+{
+  "submitter": "GeoffCunningham",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x8",
+      "h2d_gbps": 28.9,
+      "sm_mhz": 2902,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "AMD Ryzen 9 7950X3D, 16 cores",
+  "ram_gbps": 73.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 26724.4,
+  "prefill_64k_tps": 30021.2,
+  "decode_tps": 1032.9,
+  "decode_conv_tps": 622.1,
+  "decode_struct_tps": 1363.2,
+  "decode_prose_tps": 509.6,
+  "accept_conv_pct": 59.6,
+  "accept_struct_pct": 93.2,
+  "accept_prose_pct": 50.8,
+  "draft_len_conv": 2.9,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Official jesdga NVFP4 pack; desktop display/browser stayed active on the RTX 5090 during the run."
+}

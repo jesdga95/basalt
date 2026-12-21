@@ -691,6 +691,13 @@ private:
     basalt::core::SessionState* solo_bound_ = nullptr;
     basalt::core::SessionState* tp_solo_bound_ = nullptr;
     int solo_b_ = -1;
+    int solo_rule_slot_ = -1;   // owner of the sequence history, including while unbound
+    void reset_solo_rule(int slot) {
+        solo_rule_.reset_sequence();
+        solo_rule_now_ = {};
+        solo_dpos_ = -1;
+        solo_rule_slot_ = slot;
+    }
     std::atomic<bool> read_others_{false};   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
     bool solo_off_ = false;
     bool solo_short_noted_ = false;   ///< the first solo graph set found no room, said once
@@ -745,6 +752,8 @@ private:
     /// each card's KV floor pages no session maps (its reservoir's free pages)
     std::vector<basalt::model::ModelSession::CardKv> kv_unmapped_by_card();
     std::string kv_line(int b);
+    int64_t kv_spare_bytes(const KvSide& sd, int64_t floor_slots = -1);
+    int slot_kv_fits_after(int b, int64_t positions, int freed_b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
     bool slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e);

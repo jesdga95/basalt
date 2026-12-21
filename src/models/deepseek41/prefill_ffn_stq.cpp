@@ -42,8 +42,8 @@ bool PrefillFfnImpl::prime_files(int il, int rows, std::string& err) {
 
 // STQ / EXL3 routed experts over a prompt chunk: each active expert is dequantized to FP16 in a double-buffered
 // ring on `dq_st_` (overlapping H2D copy on `copy_` and cuBLAS FP16 GEMMs + clamped SwiGLU on `st`).
-bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, cudaStream_t st,
-                std::string& err) {
+bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, bool x_pre_staged, const float* w, float* out,
+                               cudaStream_t st, std::string& err) {
     const int K = g_.n_used, NE = g_.n_expert, n = g_.n_embd, ff = g_.n_ff_exp;
     struct DrainReads {
         core::FileReads& io;
@@ -57,18 +57,7 @@ bool PrefillFfnImpl::routed_stq(int il, int T, const float* x, const int32_t* id
     if (sp && T > sp->max_tokens()) sp = nullptr;
     const bool is_split_peer = (sp != nullptr && sp == split_stq_);
     const bool can_reduce = (sp != nullptr && sp->has_reduce());
-    bool x_pre_staged = false;
-    if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
-        cudaEventSynchronize(ids_ev_out_);
-        x_pre_staged = ids_x_f16_ready_;
-        ids_staged_layer_ = -1;
-        ids_x_f16_ready_ = false;
-    } else {
-        cudaStreamSynchronize(st);
-        basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
-    }
     const int buf = il & 1;
-    cudaEventSynchronize(h_done_[buf]);
     int32_t* const map_h = h_map_[buf];
     int32_t* const tok_h = h_tok_[buf];
     std::vector<std::vector<int32_t>> by((size_t) NE);   // pair = t * K + slot
