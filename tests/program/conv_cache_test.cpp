@@ -43,7 +43,7 @@ int run_conv_cache_test() {
         using basalt::program::serve::put_ram_image;
         std::vector<ConversationCheckpoint> checks(1);
         checks[0].ids = {7, 8};
-        checks[0].state_a.resize(8);
+        checks[0].state_a.assign(8, 0);
         checks[0].used = 42;
         checks[0].anchor = true;
         check(can_handoff_checkpoints(checks, 0) && !can_handoff_checkpoints(checks, 2),
