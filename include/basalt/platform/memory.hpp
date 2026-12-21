@@ -5,6 +5,7 @@
 // minimum plus VirtualLock on Windows.
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -199,6 +200,26 @@ struct HostMemory {
     uint64_t host_available = 0;
     uint64_t host_pinnable = 0;
     uint64_t cgroup_available = ~uint64_t{0};
+    // Siblings share every ancestor above the visible leaf. Even a looser ancestor can bind after the full reserve.
+    uint64_t ancestor_available = ~uint64_t{0}, ancestor_limit = ~uint64_t{0};
+
+    uint64_t shared_room(bool pinned) const {
+        const uint64_t host = host_available ? (pinned ? host_pinnable : host_available) : (pinned ? pinnable : available);
+        return std::min(host, ancestor_available);
+    }
+
+    /// Placement by capacity ignores current usage but preserves both the shared and leaf ceilings.
+    HostMemory capacity(uint64_t physical) const {
+        HostMemory m;
+        const uint64_t cma = host_available > host_pinnable ? host_available - host_pinnable : 0;
+        m.host_available = physical;
+        m.host_pinnable = physical > cma ? physical - cma : 0;
+        m.ancestor_available = m.ancestor_limit = ancestor_limit;
+        m.cgroup_available = m.cgroup_limit = cgroup_limit;
+        m.available = std::min(physical, cgroup_limit);
+        m.pinnable = std::min(m.host_pinnable, cgroup_limit);
+        return m;
+    }
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
@@ -239,16 +260,15 @@ inline uint64_t ram_hard_floor(uint64_t floor) {
     return half < kRamHardFloor ? half : kRamHardFloor;
 }
 
-/// Reserve held below a finite cgroup limit: `--ram-reserve-mib` protects the host while the container keeps at most
+/// Reserve held below the leaf limit: `--ram-reserve-mib` protects shared RAM while the container keeps at most
 /// the default headroom (or a smaller explicit reserve) below its own ceiling.
 inline uint64_t cgroup_ram_reserve(uint64_t reserve) {
     return reserve < kDefaultRamReserveBytes ? reserve : kDefaultRamReserveBytes;
 }
 
-/// Usable RAM above `reserve` on the host and `cgroup_ram_reserve(reserve)` under any finite cgroup ceiling.
+/// The host and all ancestors keep the full reserve. Only the visible leaf gets the smaller cushion.
 inline uint64_t ram_usable(const HostMemory& m, uint64_t reserve, bool pinned = true) {
-    const uint64_t host = m.host_available > 0 ? (pinned ? m.host_pinnable : m.host_available)
-                                               : (pinned ? m.pinnable : m.available);
+    const uint64_t host = m.shared_room(pinned);
     const uint64_t host_room = host > reserve ? host - reserve : 0;
     if (m.cgroup_available == ~uint64_t{0}) return host_room;
     const uint64_t cg_res = cgroup_ram_reserve(reserve);
@@ -266,7 +286,7 @@ struct RamGuardReading {
 /// Picks the tighter of the host reading against `host_floor` and any finite cgroup reading against `cg_floor`:
 /// prefers critical over low, then the larger deficit, then the smaller margin.
 inline RamGuardReading ram_guard_reading_for(const HostMemory& m, uint64_t host_floor, uint64_t cg_floor) {
-    const uint64_t host = m.host_available > 0 ? m.host_available : m.available;
+    const uint64_t host = m.shared_room(false);
     if (m.cgroup_available == ~uint64_t{0}) return {host, host_floor, false};
     const uint64_t cg = m.cgroup_available;
     const uint64_t host_def = host < host_floor ? host_floor - host : 0;

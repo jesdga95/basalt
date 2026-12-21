@@ -254,10 +254,7 @@ int resident_plan(Context& context) {
         } else {
             const uint64_t host_tot = in.ram_total > 0 ? in.ram_total
                                                        : (have_hm ? hm.host_available : basalt::platform::available_memory());
-            const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~uint64_t{0};
-            plan_hm.host_available = plan_hm.host_pinnable = host_tot;
-            plan_hm.cgroup_available = plan_hm.cgroup_limit = cgroup;
-            plan_hm.available = plan_hm.pinnable = std::min(host_tot, cgroup);
+            plan_hm = hm.capacity(host_tot);
             in.ram_available = plan_hm.available > 0 ? plan_hm.available : basalt::platform::available_memory();
         }
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card

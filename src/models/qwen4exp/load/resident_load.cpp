@@ -76,16 +76,7 @@ int resident_load(Context& context) {
             const uint64_t base_extra = resident_headroom > ram_res ? resident_headroom - ram_res : 0;
             const uint64_t total = basalt::platform::total_physical_memory();
             const uint64_t phys_host = total > 0 ? total : (have_hm ? hm.host_available : avail);
-            const uint64_t host_cma =
-                have_hm && hm.host_available > hm.host_pinnable ? hm.host_available - hm.host_pinnable : 0;
-            const uint64_t cgroup = have_hm ? hm.cgroup_limit : ~uint64_t{0};
-            basalt::platform::HostMemory total_hm;
-            total_hm.host_available = phys_host;
-            total_hm.host_pinnable = phys_host > host_cma ? phys_host - host_cma : 0;
-            total_hm.cgroup_available = cgroup;
-            total_hm.cgroup_limit = cgroup;
-            total_hm.available = std::min(total_hm.host_available, cgroup);
-            total_hm.pinnable = std::min(total_hm.host_pinnable, cgroup);
+            const basalt::platform::HostMemory total_hm = hm.capacity(phys_host);
             uint64_t cache_keep =
                 basalt::core::file_cache_keep(usable, base_extra, o.resident_pin, complement, *context.file_cache);
             if (o.resident_pin) cache_keep = basalt::core::pinned_cache_keep(cache_keep, hm.available - hm.pinnable);

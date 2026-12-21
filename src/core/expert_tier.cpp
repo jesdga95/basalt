@@ -314,14 +314,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
     // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
     const uint64_t phys = platform::total_physical_memory();
-    const uint64_t host_cma = hm.host_available > hm.host_pinnable ? hm.host_available - hm.host_pinnable : 0;
-    platform::HostMemory total_hm;
-    total_hm.host_available = phys;
-    total_hm.host_pinnable = phys > host_cma ? phys - host_cma : 0;
-    total_hm.cgroup_available = hm.cgroup_limit;
-    total_hm.cgroup_limit = hm.cgroup_limit;
-    total_hm.available = std::min(total_hm.host_available, total_hm.cgroup_available);
-    total_hm.pinnable = std::min(total_hm.host_pinnable, total_hm.cgroup_available);
+    const platform::HostMemory total_hm = hm.capacity(phys);
     // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
     // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
     // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.

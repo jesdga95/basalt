@@ -128,6 +128,47 @@ int cgroup_reserve_cases() {
         m.pinnable = m.cgroup_available < m.host_pinnable ? m.cgroup_available : m.host_pinnable;
         return m;
     };
+    // The same 60 GiB of room belongs either to this process's leaf or to a slice shared with siblings.
+    namespace fs = std::filesystem;
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto dir = fs::temp_directory_path() / ("basalt-cgroup-test-" + std::to_string(stamp));
+    if (!fs::create_directory(dir)) return 1;
+    std::ofstream(dir / "meminfo") << "MemAvailable: 104857600 kB\n";
+    for (bool v1 : {false, true}) {
+        const auto root = dir / (v1 ? "v1" : "v2");
+        const auto parent = (v1 ? root / "memory" : root) / "slice";
+        const auto leaf = parent / "service";
+        fs::create_directories(leaf);
+        std::ofstream(dir / "self") << (v1 ? "5:memory:" : "0::") << "/slice/service\n";
+        auto set_limit = [&](const fs::path& group, int limit) {
+            std::ofstream(group / (v1 ? "memory.limit_in_bytes" : "memory.max"))
+                << (limit ? std::to_string(gib(limit)) : v1 ? "9223372036854771712" : "max");
+            std::ofstream(group / (v1 ? "memory.usage_in_bytes" : "memory.current")) << gib(12);
+            std::ofstream(group / "memory.stat") << (v1 ? "total_inactive_file 0\n" : "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+        };
+        auto probe = [&](int ancestor, int own, int usable, int floor, int capacity) {
+            set_limit(parent, ancestor);
+            set_limit(leaf, own);
+            HostMemory m;
+            if (!host_available_memory(m, (dir / "meminfo").string(), (dir / "self").string(), root.string())) return false;
+            const auto guard = ram_guard_reading(m, gib(32));
+            return ram_usable(m, gib(32)) == gib(usable) && ram_usable(m, gib(32), false) == gib(usable) &&
+                   guard.floor == gib(floor) && guard.available == gib(usable + floor) &&
+                   ram_usable(m.capacity(gib(128)), gib(32)) == gib(capacity);
+        };
+        check(v1 ? "v1 leaf" : "v2 leaf", probe(0, 72, 58, 2, 70));
+        check(v1 ? "v1 parent" : "v2 parent", probe(72, 0, 28, 32, 40));
+        // The leaf is tighter before the reserve, but the parent binds once the full reserve is deducted.
+        check(v1 ? "v1 both" : "v2 both", probe(80, 72, 36, 32, 48));
+        // A container namespace can expose only the leaf at the root of its memory controller.
+        std::ofstream(dir / "self") << (v1 ? "5:memory:/" : "0::/") << "\n";
+        set_limit(v1 ? root / "memory" : root, 72);
+        HostMemory m;
+        check(v1 ? "v1 namespace root" : "v2 namespace root",
+              host_available_memory(m, (dir / "meminfo").string(), (dir / "self").string(), root.string()) &&
+                  ram_usable(m, gib(32)) == gib(58));
+    }
+    fs::remove_all(dir);
     // 128G host / 115G avail / 72G cgroup (0.5G used -> 71.5G avail) / 32G reserve
     {
         const HostMemory m = mk(115.0, 115.0, 71.5);

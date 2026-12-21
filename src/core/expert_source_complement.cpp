@@ -49,15 +49,7 @@ bool read_host_memory(basalt::platform::HostMemory& m, uint64_t& bytes, bool pin
 basalt::platform::HostMemory total_host_memory(const basalt::platform::HostMemory& hm, uint64_t fallback_phys) {
     const uint64_t total = basalt::platform::total_physical_memory();
     const uint64_t phys = total > 0 ? total : (hm.host_available > 0 ? hm.host_available : fallback_phys);
-    const uint64_t host_cma = hm.host_available > hm.host_pinnable ? hm.host_available - hm.host_pinnable : 0;
-    basalt::platform::HostMemory out;
-    out.host_available = phys;
-    out.host_pinnable = phys > host_cma ? phys - host_cma : 0;
-    out.cgroup_available = hm.cgroup_limit;
-    out.cgroup_limit = hm.cgroup_limit;
-    out.available = std::min(out.host_available, out.cgroup_available);
-    out.pinnable = std::min(out.host_pinnable, out.cgroup_available);
-    return out;
+    return hm.capacity(phys);
 }
 
 }  // namespace

@@ -143,11 +143,13 @@ struct LoadMemorySample {
     uint64_t host_available = 0;
     const char* source = "OS";
     std::filesystem::path group{};
+    bool leaf = false;
 
-    void limited_by(uint64_t room, uint64_t available, const char* metric, const std::filesystem::path& path) {
+    void limited_by(uint64_t room, uint64_t available, const char* metric, const std::filesystem::path& path, bool is_leaf) {
         if (room >= available || room >= floor) return;
         source = metric;
         group = path;
+        leaf = is_leaf;
     }
 };
 
@@ -226,12 +228,24 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
         if (path.string().rfind(top.string(), 0) != 0 || !std::filesystem::is_directory(path)) return top;
         return path;
     };
+    auto account = [&](uint64_t cap, uint64_t room, uint64_t raw_room, const auto& path, bool leaf, const char* metric) {
+        if (sample) sample->limited_by(room, bytes, metric, path, leaf);
+        bytes = std::min(bytes, room);
+        m.cgroup_limit = std::min(m.cgroup_limit, cap);
+        m.cgroup_available = std::min(m.cgroup_available, room);
+        m.cgroup_free = std::min(m.cgroup_free, raw_room);
+        if (!leaf) {
+            m.ancestor_limit = std::min(m.ancestor_limit, cap);
+            m.ancestor_available = std::min(m.ancestor_available, room);
+        }
+    };
     if (!v1_path.empty()) {
         // cgroup v1 (also the hybrid layout, where the unified line carries no memory controller): the memory
         // controller's memory.limit_in_bytes - memory.usage_in_bytes, with the clean inactive file cache counted as
         // free as for v2.  An unlimited group says a number near 2^63 (rounded to its page size).
         const std::filesystem::path mroot = root / "memory";
-        for (auto path = visible_group(mroot, v1_path); path.string().rfind(mroot.string(), 0) == 0;
+        const auto leaf = visible_group(mroot, v1_path);
+        for (auto path = leaf; path.string().rfind(mroot.string(), 0) == 0;
              path = path.parent_path()) {
             std::ifstream limit_file(path / "memory.limit_in_bytes"), usage_file(path / "memory.usage_in_bytes");
             uint64_t cap = 0, usage = 0;
@@ -240,16 +254,13 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
                 uint64_t room = raw_room;
                 CgroupMemoryStat stat;
                 if (read_cgroup_v1_memory_stat(path, usage, stat) && !cgroup_available_bytes(cap, stat, room)) return false;
-                if (sample) sample->limited_by(room, bytes, "cgroup-v1", path);
-                bytes = std::min(bytes, room);
-                m.cgroup_limit = std::min(m.cgroup_limit, cap);
-                m.cgroup_available = std::min(m.cgroup_available, room);
-                m.cgroup_free = std::min(m.cgroup_free, raw_room);
+                account(cap, room, raw_room, path, path == leaf, "cgroup-v1");
             }
             if (path == mroot) break;
         }
     } else if (v2) {
-        for (auto path = visible_group(root, v2_path); path.string().rfind(root.string(), 0) == 0;
+        const auto leaf = visible_group(root, v2_path);
+        for (auto path = leaf; path.string().rfind(root.string(), 0) == 0;
              path = path.parent_path()) {
             std::ifstream limit_file(path / "memory.max"), current_file(path / "memory.current");
             std::string limit;
@@ -265,11 +276,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
                     uint64_t cgroup_available = 0;
                     if (!cgroup_available_bytes(cap, stat, cgroup_available)) return false;
                     const uint64_t raw_room = current < cap ? cap - current : 0;
-                    if (sample) sample->limited_by(cgroup_available, bytes, "cgroup-v2", path);
-                    bytes = std::min(bytes, cgroup_available);
-                    m.cgroup_limit = std::min(m.cgroup_limit, cap);
-                    m.cgroup_available = std::min(m.cgroup_available, cgroup_available);
-                    m.cgroup_free = std::min(m.cgroup_free, raw_room);
+                    account(cap, cgroup_available, raw_room, path, path == leaf, "cgroup-v2");
                 } catch (...) { return false; }
             }
             if (path == root) break;
@@ -352,7 +359,7 @@ struct MemoryWatchdog {
                 if (avail > 0 && avail < floor_bytes) {
                     const auto group = sample.group.string();
                     const uint64_t reserve = ram_reserve();
-                    const uint64_t eff_reserve = group.empty() ? reserve : cgroup_ram_reserve(reserve);
+                    const uint64_t eff_reserve = sample.leaf ? cgroup_ram_reserve(reserve) : reserve;
                     basalt::log::info("basalt", "RAM load check: %llu MiB available (%s%s%s), %llu MiB on host, "
                                                 "%llu MiB required, %llu MiB reserve",
                                       (unsigned long long) (avail >> 20), sample.source, group.empty() ? "" : " at ",

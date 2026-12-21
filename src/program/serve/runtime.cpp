@@ -286,7 +286,7 @@ void Runtime::start_guard() {
     // what a stop's error compares against, to tell the engine's own growth from other programs'
     basalt::platform::HostMemory ready_hm;
     if (basalt::platform::host_available_memory(ready_hm)) {
-        ready_avail = ready_hm.host_available > 0 ? ready_hm.host_available : ready_hm.available;
+        ready_avail = ready_hm.shared_room(false);
         ready_cgroup_avail = ready_hm.cgroup_available != ~uint64_t{0} ? ready_hm.cgroup_available : ready_avail;
     } else {
         ready_avail = basalt::platform::available_memory();

@@ -194,15 +194,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
-        t.host_available = hm.host_pinnable;
+        t.host_available = hm.shared_room(true);
         t.cgroup_available = hm.cgroup_available;
         t.cgroup_limit = hm.cgroup_limit;
     } else {
         t.host_available = ask.host_available;
     }
     const uint64_t phys = platform::total_physical_memory();
-    const uint64_t host_cma = hm.host_available > hm.host_pinnable ? hm.host_available - hm.host_pinnable : 0;
-    t.host_total = phys > host_cma ? phys - host_cma : 0;
+    t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.pinned;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
