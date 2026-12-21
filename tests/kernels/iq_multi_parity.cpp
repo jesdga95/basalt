@@ -722,7 +722,7 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
     cudaFree(dq);
 }
 
-// Production-envelope checks for the cp.async MXFP4 grouped path: clamped 5120 x 2304 and softcapped 2048 x 2048
+// Production-envelope checks for the cp.async MXFP4 grouped paths, including the staged 768 x 4096 kernels,
 // across empty (ng = 0), single-group (ng = 1), over-provisioned cap_groups (48), group-stride wraparound
 // (grid_groups < ng), PDL on/off, and batch/token-position invariance, bitwise against both v1 and old kernels.
 void check_mxfp4_cpasync_envelope(cudaStream_t s, std::mt19937& rng) {
@@ -733,6 +733,7 @@ void check_mxfp4_cpasync_envelope(cudaStream_t s, std::mt19937& rng) {
     const Cfg cfgs[] = {
         {5120, 2304, 10.0f, 0.0f, 0.0f},
         {2048, 2048, 0.0f, 4.0f, 25.0f},
+        {768, 4096, 10.0f, 0.0f, 0.0f},
     };
     for (const auto& c : cfgs) {
         const auto L = [&] {
@@ -779,7 +780,9 @@ void check_mxfp4_cpasync_envelope(cudaStream_t s, std::mt19937& rng) {
             {"ng=4_hot", {4, 4, 4, 4}, 4, 0, true},
             {"ng=16_gy=48_pdl", {1, 2, 1, 0, 3, 1, 7, 1, 2, 1, 6, 1, 1, 2, 1, 4}, kCapG, 0, true},
             {"ng=16_gy=48_nopdl", {1, 2, 1, 0, 3, 1, 7, 1, 2, 1, 6, 1, 1, 2, 1, 4}, kCapG, 0, false},
+            // Block row 0 visits groups 0, 4 (empty), 8. Racecheck catches an undrained copy even if the bits match.
             {"ng=12_stride4", {1, 2, 3, 1, 0, 6, 7, 1, 2, 1, 4, 2}, 12, 4, true},
+            {"ng=12_stride4_nopdl", {1, 2, 3, 1, 0, 6, 7, 1, 2, 1, 4, 2}, 12, 4, false},
         };
         for (const auto& cs : cases) {
             const int ng = (int) cs.counts.size();
@@ -934,6 +937,7 @@ int main(int argc, char** argv) {
     check_grouped_ref(39, 39, 5120, 2304, s, rng);
     check_grouped(39, 39, 2048, 2048, s, rng);                               // MXFP4 gate/up + down at 2048 x 2048
     check_grouped_ref(39, 39, 2048, 2048, s, rng);
+    check_grouped_ref(39, 39, 768, 4096, s, rng);
     check_mxfp4_cpasync_envelope(s, rng);
     check_mxfp4_edge_scales(s, rng);   // the MXFP4 dequantizer at the E8M0 exponent edges
     check_mmvq(21, 2304, 67, s, rng);                                       // IQ3_S rows at the down row length
@@ -941,6 +945,7 @@ int main(int argc, char** argv) {
     check_q8_1_finite(s, rng);
     auto staged_rng = rng;
     check_grouped_ref(8, 8, 2560, 640, s, staged_rng);   // Q8_0 down with 20 staged activation blocks
+    check_grouped(16, 39, 5120, 2304, s, staged_rng);   // IQ2_XXS gate/up with 160 Q8_1 blocks per row
     check_grouped(39, 39, 768, 4096, s, staged_rng);   // staged MXFP4 rows, including the aligned last eight bytes
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);

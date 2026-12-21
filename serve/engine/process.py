@@ -31,7 +31,8 @@ Protocol (one line each):
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
     and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
-    engine runs adds after it); `PFREE <handle>` drops it.
+    engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
+    conversation unless the same prompt is held again under another handle.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
@@ -49,13 +50,15 @@ Protocol (one line each):
     `ENCM`, advertised by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
+    In any other GENI embeddings file each picture or video has a head with its identity ahead of its records; one that a
+    conversation of the engine has read may have the head alone (docs/architecture/serving.md), and
+    `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
 """
 from __future__ import annotations
 
-import json
 import math
 import os
 import queue
@@ -81,7 +84,7 @@ from serve.util.loglevel import unstamp
 from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
 from serve.engine.process_lines import (engine_line, frame_pipes,
-                                        info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
+                                        info_facts, info_kv_floors, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
 from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, request_err  # noqa: F401
 from serve.engine.process_control import slot_progress  # noqa: F401
@@ -333,10 +336,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
-        try:                            # a release's BUILD.json gives its version
-            self.info["version"] = json.loads((Path(engine_bin).parent / "BUILD.json").read_text()).get("version")
-        except (OSError, ValueError):
-            self.info["version"] = None
         if lazy:
             return
         if log:
@@ -344,6 +343,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self._rotate_log(log)
         loading = threading.Event()                     # set once READY: stops the narrator
         kv_rooms: list = []                             # INFO kv_room words, all in before READY: the narrator's kv line
+        kv_floors: list = []                            # INFO kv_floor words, the floor held on a card from the start
         narrator = None
         try:
             self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
@@ -353,12 +353,13 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 visible = (env or os.environ).get("CUDA_VISIBLE_DEVICES", "")
                 gpus = [int(x) for x in visible.split(",") if x.strip().isdigit()]
                 narrator = threading.Thread(target=narrate_start, args=(log, log_start, loading),
-                                            kwargs={"gpus": gpus, "on_progress": self._run.note_load, "kv_rooms": kv_rooms},
+                                            kwargs={"gpus": gpus, "on_progress": self._run.note_load, "kv_rooms": kv_rooms,
+                                                    "kv_floors": kv_floors},
                                             daemon=True)
                 narrator.start()
             self.max_context = 0
             ready_q = self._launch(engine_bin, args, cwd, log, env)
-            failure = self._wait_ready(ready_q, kv_rooms)
+            failure = self._wait_ready(ready_q, kv_rooms, kv_floors)
         except BaseException:
             self._abort_start(kill=True)
             raise
@@ -407,7 +408,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.pump = self._run.start_reader(self._ready_pump, proc, ready_q, self.log)
         return ready_q
 
-    def _wait_ready(self, ready_q, kv_rooms):
+    def _wait_ready(self, ready_q, kv_rooms, kv_floors):
         """None on success, an empty string on EOF (use the log), otherwise the reason to kill the child."""
         ready_deadline = time.monotonic() + ENGINE_READY_S
         while True:
@@ -425,6 +426,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             if line.startswith("INFO "):
                 self.info.update(info_facts(line))
                 kv_rooms.extend(info_kv_rooms(line))
+                kv_floors.extend(info_kv_floors(line))
             if line.startswith("VIDEO "):                # whether the in-engine encoder reads video
                 self.video = line[6:].strip()
             if line.startswith("READY"):
@@ -458,9 +460,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def _activate(self, args):
         proc = self.proc
         self.known_ctx = self.max_context   # survives a failed restart
-        # an engine's own version (INFO engine=) beats the BUILD.json fallback
-        if self.info.get("engine"):
-            self.info["version"] = str(self.info["engine"])
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = flag_int(args, "--max-running") or 0
         # A solo engine has no batch_slots word but can still serve one request.

@@ -14,6 +14,38 @@ void check(bool ok, const char* what) {
 }
 
 void unit_tests() {
+    {   // Mixed cycles and ascending or descending counters, with no knowledge of the text's format.
+        const std::string_view pieces[] = {"", "[", "]", "x", "y", "11", "16", "21", "26", "31", "36", "41"};
+        auto bytes = [&](int32_t id) { return pieces[id]; };
+        auto piece = [&](std::string_view s) {
+            for (int i = 1; i < 12; ++i) if (pieces[i] == s) return i;
+            return -1;
+        };
+        SuffixDrafter d;
+        int32_t out[17] = {};
+        for (int i = 0; i < 4; ++i) {
+            const int32_t line[] = {1, 5 + i, 2, 1, 3 + i % 2, 2, 1, 11 - i, 2, 1, 1, 2};
+            d.append(line, 12);
+        }
+        check(!d.propose_series(23, 16, out, bytes, piece), "earlier requests cannot supply evidence for a series");
+        check(!d.propose_series(d.size(), 7, out, bytes, piece), "short tails keep ordinary proposals");
+        check(d.propose_series(d.size(), 16, out, bytes, piece) == 16 && out[1] == 9 && out[4] == 3 &&
+              out[7] == 7 && out[13] == 10 && out[16] == 0, "series advances both counters and repeats a cycle within budget");
+        d.append(0);
+        check(!d.propose_series(d.size(), 16, out, bytes, piece), "a break in the pattern leaves no pending proposal");
+    }
+    {
+        SuffixDrafter d;
+        const int32_t cycle[] = {1, 2, 3, 4};
+        for (int i = 0; i < 10; ++i) d.append(cycle, 4);
+        int32_t out[64] = {};
+        const auto bytes = [](int32_t) { return std::string_view("x"); };
+        const auto piece = [](std::string_view) { return -1; };
+        const int k = d.propose_series(d.size(), 63, out, bytes, piece);
+        bool exact = k == 63 && out[63] == 0;
+        for (int i = 0; i < 63; ++i) exact &= out[i] == cycle[i % 4];
+        check(exact, "a repeating series fills a wide target window within its proposal budget");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
@@ -433,6 +465,12 @@ void unit_tests() {
     }
     {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and no grammar
         using S = SuffixDrafter;
+        check(S::lookup_rows(4, 16, 100, true, false) == 16, "a lookup can fill the verifier beyond a short neural chain");
+        check(S::lookup_rows(4, 16, 100, false, false) == 4, "sampled continuations keep the normal width");
+        check(S::lookup_rows(4, 16, 9, true, false) == 9, "a copied tail respects the remaining output budget");
+        check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
+        check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
+        check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
         check(S::replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
         check(S::replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
         check(!S::replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");

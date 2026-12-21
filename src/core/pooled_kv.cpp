@@ -194,6 +194,20 @@ uint64_t PooledKv::backing() const {
     return n;
 }
 
+uint64_t PooledKv::pool_held() const {
+    if (backed_ <= 0) return 0;
+    uint64_t n = unmapped_;
+    for (const auto& a : arrays_) n += a->reclaimable(0);
+    return n;
+}
+
+int PooledKv::fits_after(int64_t positions, const SharedKvPool& shared, const PooledKv& freed) const {
+    if (arrays_.empty()) return -1;
+    const std::lock_guard<std::mutex> lk(shared.mu);
+    const KvCardNeed card{positions > backed_ ? growth(positions) : 0, shared.pool.free(), freed.pool_held()};
+    return kv_pool_fits_after(&card, 1);
+}
+
 uint64_t PooledKv::cell_backing() const {
     uint64_t n = 0;
     for (size_t i = 0; i < arrays_.size(); ++i)
