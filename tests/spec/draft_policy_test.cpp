@@ -73,17 +73,20 @@ int run_draft_policy_test() {
         for (int i = 0; i < 10; ++i) block.observe(past, win, rows, 0, 44, false);
         check(block.pick(policy, chances, 7).t < initial && other.pick(policy, chances, 7).t == initial,
               "consecutive misses shorten only this request's block");
-        check(!block.rewrite(past, win, rows), "sampled misses leave no correction");
+        check(!block.rewrite(past, win, rows, chances), "sampled misses leave no correction");
         block.observe(past, win, rows, 1, 33, true);
         check(block.pick(policy, chances, 7).t == initial, "an accepted prefix clears the tail discount");
-        check(!other.rewrite(past, win, rows), "a correction belongs to one request");
-        check(!block.rewrite({8, 7}, win, rows), "all three context tokens must match");
-        check(block.rewrite(past, win, rows) && rows == 3 && win[1] == 11 && win[2] == 33,
+        check(!other.rewrite(past, win, rows, chances), "a correction belongs to one request");
+        check(!block.rewrite({8, 7}, win, rows, chances), "all three context tokens must match");
+        const float confident[] = {0.4f, 0.99f, 0.2f};
+        check(!block.rewrite(past, win, rows, confident) && rows == 4 && win[2] == 12,
+              "a confident token keeps its continuation despite a matching correction");
+        check(block.rewrite(past, win, rows, chances) && rows == 3 && win[1] == 11 && win[2] == 33,
               "repair only the rejected proposal and discard its dependent tail");
         win[2] = 12;
-        check(!block.rewrite(past, win, rows), "a used correction expires");
+        check(!block.rewrite(past, win, rows, chances), "a used correction expires");
         block.observe(past, win, rows, 0, 77, true);
-        check(!block.rewrite({}, win, rows) && block.rewrite(past, win, rows) && rows == 2 && win[1] == 77,
+        check(!block.rewrite({}, win, rows, chances) && block.rewrite(past, win, rows, chances) && rows == 2 && win[1] == 77,
               "a first-row correction includes the anchor and two history tokens");
         check(block.pick(policy, nullptr, 0).t == 1 && block.pick(policy, nullptr, 0, 5, 32).lookup,
               "a skipped launch accepts a reliable copy, an empty proposal keeps the anchor");

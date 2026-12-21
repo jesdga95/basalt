@@ -53,10 +53,11 @@ public:
 
     // 'past' ends before the anchor in win[0]. Only the target can accept a replacement. Drop everything conditioned
     // on the replaced token, and retire the entry on use so a stale correction cannot repeat indefinitely.
-    bool rewrite(const std::vector<int32_t>& past, std::vector<int32_t>& win, int& rows) {
+    bool rewrite(const std::vector<int32_t>& past, std::vector<int32_t>& win, int& rows, const float* chance) {
         if (!entries_) return false;
         for (int i = 1; i < rows; ++i) {
-            if (past.size() + i < 3) continue;
+            // A short repeated prefix can precede several valid continuations. A confident draft keeps its tail.
+            if (past.size() + i < 3 || chance[i - 1] >= 0.95f) continue;
             const Key key = key_at(past, win, i);
             Entry& entry = (*entries_)[index(key)];
             if (entry.next < 0 || entry.key != key) continue;

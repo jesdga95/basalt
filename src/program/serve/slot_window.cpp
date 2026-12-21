@@ -84,7 +84,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win[0] = sl.x;
     std::copy_n(w.from_sfx ? sl.sbuf.data() : sl.dr, T - 1, w.win.begin() + 1);
     w.corrected = w.block && !w.from_sfx && !sl.hybrid && retry_greedy(sp) &&
-                  sl.block.rewrite(sl.ids, w.win, T);
+                  sl.block.rewrite(sl.ids, w.win, T, sl.dprob);
     w.T = T;
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
