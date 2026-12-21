@@ -143,6 +143,34 @@ multilingual, so decode keeps A16. Prompt reads of 1,024 tokens or more run the 
 measurable on the short kinds; on the long conversations' prompt reads it is KLD 0.0611 against 0.0537 with 16-bit
 activations, at about twice the prompt-read speed.
 
+### Prompt rows on a peer
+
+With `--gpu-mode peer`, each layer of a routed-only prompt chunk (up to 6,143 tokens) divides the peer's experts between the two
+cards. With NVFP4 experts, the expert's card sets its activation precision in chunks of 1,024 tokens or more: the peer computes
+with 8-bit activations (q8_1), the main card with FP4 activations (W4A4). Below 1,024 tokens both cards use 8-bit activations. An
+expert that moves to the other card can then change only the rounding. Decode does not change.
+
+The published NVFP4 pack over the whole quality suite (417 conversations, 205,459 assistant rows), `--kv fp16`, `--prefill 2048`,
+RTX 5090 with an RTX 4090 peer, half of the experts on each card. The baseline (`88f646f57`) gives the peer all of its experts in
+chunks of up to 767 tokens and none in larger chunks. The balanced build is `55c3bc0c3`:
+
+| Prompt rows on the peer | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| fixed limit, 767 tokens | 0.07188 ± 0.00364 | 93.625 ± 0.243% | 1.04716 ± 0.00259 |
+| balanced per layer | 0.07177 ± 0.00362 | 93.612 ± 0.248% | 1.04763 ± 0.00263 |
+
+Paired on the same rows, the balanced build changes KLD by -0.00011 ± 0.00025 and top-1 by -0.013 ± 0.033 points: no measurable
+difference. Only the 7 long conversations (4,011 rows) have prompts of 1,024 tokens or more, where the precision can change. On
+those, KLD changes by -0.0006 ± 0.0029 and top-1 by -0.12 ± 0.49 points, so the suite cannot show a small effect there.
+
+The balancer measures the two cards at each start, so the experts that the peer takes can change between starts, and the score
+with them. Each build ran once; the paired errors cover the choice of conversations, not this change between starts. With
+`--reproducible` it uses fixed rates and the split is the same each time.
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-NVFP4.basalt --quality ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 -o json -- --gpu 0,1 --gpu-mode peer --expert-cache 5120 --prefill 2048 --adapt-swaps 0 --peer-adapt-swaps 0
+```
+
 ### KV cache
 
 `--kv int8` against `--kv fp16` on the same pack, paired over the chat (every third conversation) and multilingual sets: KLD
