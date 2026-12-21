@@ -68,7 +68,7 @@ select option, select optgroup { background-color: var(--surface); color: var(--
   padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg);
   font: 400 var(--fs-body)/1.2 var(--font-mono); text-align: left; }
 .mgr-dd-btn:hover { border-color: var(--accent-line); }
-.mgr-dd-btn .mgr-chev { flex: none; color: var(--fg-3); }
+.mgr-dd-btn .mgr-chev { flex: none; width: 16px; height: 16px; color: var(--fg-3); }
 .mgr-dd-list { position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 40; max-height: 300px;
   overflow-y: auto; background: var(--raised); border: 1px solid var(--line); border-radius: 8px;
   box-shadow: 0 10px 30px rgba(0, 0, 0, .5); }
