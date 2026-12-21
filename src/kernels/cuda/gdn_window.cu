@@ -831,7 +831,7 @@ static int mapped_heads(const DecRecArgs& a) {
     return a.nk * (a.h_v / a.h_k);
 }
 
-bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 5120; }
+bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
 
 // the kernel for a block width: NJ = n_embd / 256
 template<template<int, int> class K, int NJ, class L>
@@ -843,6 +843,7 @@ template<template<int, int> class K, class L>
 static void by_width(int n_embd, int max_t, L launch) {
     if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
+    else if (n_embd == 3072) by_rows<K, 12>(max_t, launch);   // Ornith-1.5-122B: 3072 / 256
     else by_rows<K, 10>(max_t, launch);
 }
 static void check_gdn(cudaError_t status, const char* op) {
@@ -925,6 +926,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     };
     if (a.n_embd == 5120) launch(gates_kernel<20, false>, gates_kernel<20, true>);
     else if (a.n_embd == 2048) launch(gates_kernel<8, false>, gates_kernel<8, true>);
+    else if (a.n_embd == 3072) launch(gates_kernel<12, false>, gates_kernel<12, true>);
     else launch(gates_kernel<10, false>, gates_kernel<10, true>);
     check_gdn(cudaGetLastError(), "dec_gdn_gates");
 }
