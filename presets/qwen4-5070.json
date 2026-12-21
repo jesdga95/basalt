@@ -1,0 +1,30 @@
+{
+  "_comment": "Qwen4-5070 Runtime — стартовый профиль для RTX 5070 12 GB + i5-14600KF + 32 GB RAM. Это НЕ финальный релизный профиль: значения B1 из BASELINE.md, подлежат замене по результатам замеров (этап 1). Vision выключен, один GPU, один активный запрос.",
+  "models": [
+    {
+      "model": "models/Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt",
+      "alias": "qwen4-5070",
+      "gpu": 0,
+      "kv": "int8",
+      "max-context": 131072
+    }
+  ],
+  "server": {
+    "port": 8080
+  },
+  "_flags": {
+    "drafter": "dflash2",
+    "spec": 8,
+    "ple-io": "direct",
+    "max-running": 1,
+    "vision": "off",
+    "_notes": [
+      "kv: int8 — рекомендация дока для STQ 2.75/12GB; проверить nvfp4 (B3) — на 128K экономит ~0.6 GiB под экспертов",
+      "max-context 131072 — стартовая точка из дока для 12GB; 32768 — если VRAM впритык с DFlash 2",
+      "drafter: dflash2 — дефолт дока; mtp дешевле на 0.5 GiB overhead (B2); dmtp — третий вариант, проверить",
+      "ple-io direct — PLE 10.73 GiB остаётся на NVMe, RAM не занимает; ram — только если NVMe медленный (B5)",
+      "pool-workers/pool-affinity НЕ заданы — авто (tune_low сам сравнит); зафиксировать после B6/B7",
+      "expert profile: data/profiles/qwen4exp-40x256.prof — shipped, натренирован на 5060 Ti; переобучить под код (этап 3)"
+    ]
+  }
+}
