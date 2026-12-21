@@ -101,6 +101,10 @@ int main() {
         const uint64_t pp_nv = PromptPath::bytes(ps.geo, false, false), pp_stq = PromptPath::bytes(ps.geo, false, true);
         check(pp_stq > pp_nv && (pp_stq - pp_nv) < 40 * (1ull << 20),
               "PromptPath::bytes aliases STQ activation scratch (< 40 MiB delta vs NVFP4)");
+        check(PromptPath::bytes(ps.geo, false, true, 106496) == pp_stq,
+              "the existing projection buffers cover 106496 INT8 cells");
+        check(PromptPath::bytes(ps.geo, false, true, 262144) == pp_stq + (152ull << 20),
+              "only the excess of both FP16 planes is reserved at 256K");
         check(stq_decode_scratch_bytes(64, 19968, 19968) > stq_decode_scratch_bytes(16, 19968, 19968),
               "stq_decode_scratch_bytes scales with batch window rows");
     }
