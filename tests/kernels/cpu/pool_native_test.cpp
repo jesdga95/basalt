@@ -133,9 +133,9 @@ double now_ms() {
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
-    if (!cpu::cpu_avx2_ok()) {
-        std::printf("pool_native_test SKIPPED: this CPU lacks AVX2\n");
-        return 0;
+    if (!cpu::cpu_kernels_ok()) {
+        std::printf("pool_native_test SKIPPED: neither AVX2 nor NEON is available\n");
+        return 77;
     }
     std::vector<Format> formats;
     for (auto g : {std::pair<int, int>{22, 20}, {18, 20}, {21, 20}, {23, 20}, {22, 42}, {21, 42}, {42, 20}, {42, 42}, {40, 40}}) {
