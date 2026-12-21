@@ -1,0 +1,39 @@
+{
+  "submitter": "gihaume",
+  "date": "2026-12-19",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 500,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 23.9,
+      "sm_mhz": 2880,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "13th Gen Intel Core i7-13700, 16 cores",
+  "ram_gbps": 46.9,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 12320.2,
+  "prefill_64k_tps": 9209.1,
+  "decode_tps": 622.4,
+  "decode_conv_tps": 325.6,
+  "decode_struct_tps": 1124.3,
+  "decode_prose_tps": 217.5,
+  "accept_conv_pct": 22.5,
+  "accept_struct_pct": 97.3,
+  "accept_prose_pct": 12.6,
+  "draft_len_conv": 14.8,
+  "draft_len_struct": 14.9,
+  "draft_len_prose": 14.9,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "Linux Mint 22.3, system power mode: performance; display driven by the CPU iGPU, dGPU for compute only; RAM: dual-channel DDR4-3600, 4x32 GiB."
+}

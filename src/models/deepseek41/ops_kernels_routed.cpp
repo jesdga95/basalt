@@ -223,7 +223,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             return false;
         }
         if (n_fetched) {
-            tier_->await_fetch(st);
+            if (!tier_->await_fetch(st, err)) return false;
             const bool ok = dispatch_v8(true, ex_plan2_);
             tier_->release_fetch(st);
             if (!ok) return false;
@@ -253,7 +253,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
         if (n_fetched) {
             const int ng = make_plan(plan, true, entries);
-            tier_->await_fetch(st);
+            if (!tier_->await_fetch(st, err)) return false;
             gpu_share_L(L, plan, ex_plan2_, ng, entries);
             tier_->release_fetch(st);
         }
@@ -272,6 +272,15 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         kernels::wait_word(d_join_, jw.value, stream);
     }
     weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
+    // Run any deferred host overlap work while GPU, peer, and CPU experts are all executing concurrently.
+    bool overlap_ok = true;
+    if (overlap_fn_) {
+        auto fn = overlap_fn_;
+        void* ctx = overlap_ctx_;
+        overlap_fn_ = nullptr;
+        overlap_ctx_ = nullptr;
+        overlap_ok = fn(ctx);
+    }
     // the CPU's share ran while the GPU works; its rows land in their rows
     if (cpu) join.now();
     if (reading) {
@@ -287,7 +296,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
     tier_->pump(-1, 2 + T);
     for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
     sc_->ids_read = false;
-    return true;
+    return overlap_ok;
 }
 
 // Every id of the layer landed in the mapped ids (stage_ids writes them after the rows); the stream goes on meanwhile.
@@ -483,7 +492,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         };
         dispatch_v8(false, ex_plan_);
         if (n_fetched) {
-            tier_->await_fetch(st);
+            if (!tier_->await_fetch(st, err)) return false;
             dispatch_v8(true, ex_plan2_);
             tier_->release_fetch(st);
         }
@@ -536,7 +545,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (n_fetched) {
             ExpertPlan plan2;
             make_plan(plan2, true);
-            tier_->await_fetch(st);
+            if (!tier_->await_fetch(st, err)) return false;
             put_words(&plan2, ex_plan2_, (int) (sizeof(ExpertPlan) / 4), stream);
             ExpertPlan* dp = (ExpertPlan*) ex_plan2_;
             kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
@@ -558,6 +567,14 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         kernels::wait_word(d_join_, jw.value, stream);
     }
     weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
+    bool overlap_ok = true;
+    if (overlap_fn_) {
+        auto fn = overlap_fn_;
+        void* ctx = overlap_ctx_;
+        overlap_fn_ = nullptr;
+        overlap_ctx_ = nullptr;
+        overlap_ok = fn(ctx);
+    }
     // the CPU's share ran while the GPU works; its rows land in the router index's row
     if (cpu) join.now();
     if (reading) {
@@ -573,7 +590,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
     tier_->pump(-1, 3);
     for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
     sc_->ids_read = false;
-    return true;
+    return overlap_ok;
 }
 
 bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* stream, std::string& err) {

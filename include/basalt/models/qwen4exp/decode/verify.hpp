@@ -26,6 +26,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
@@ -46,7 +47,7 @@
 #include <vector>
 
 namespace basalt::kernels::cpu { class ExpertPool; }
-namespace basalt::kernels { struct DmMixLayer; }
+namespace basalt::kernels { struct DmMixLayer; struct TpSync; }
 
 namespace basalt::core {
 class LoadPlan;
@@ -231,9 +232,7 @@ public:
     /// A slot's QSA K/V is streamed from RAM (batch windows resolve it before they attend).
     bool batch_streamed() const { return batch_stream_; }
     /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
-    bool capture_batch_rows(int R, std::string& err) {
-        return refresh_ar(err) && capture_batch(R, err) && capture_commit_batch(R, err);
-    }
+    bool capture_batch_rows(int R, std::string& err);
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -310,6 +309,28 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R_all` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    /// 2-GPU Tensor Parallelism: configure Rank 0 (paired with Rank 1's Verifier) or Rank 1 before init().
+    void set_tp_rank0(Verifier* peer, const basalt::kernels::TpSync* sync, int r0, int r1) {
+        tp_peer_ = peer;
+        tp_sync_ = sync;
+        tp_rank_ = 0;
+        tp_r0_ = r0;
+        tp_r1_ = r1;
+    }
+    void set_tp_rank1(const basalt::kernels::TpSync* sync, const void* head_w, float* head_logits, int r0, int r1) {
+        tp_sync_ = sync;
+        tp_rank_ = 1;
+        tp_head_w_ = head_w;
+        tp_head_logits_ = head_logits;
+        tp_r0_ = r0;
+        tp_r1_ = r1;
+    }
+    /// Rank 1: where its logits rows land for rank 0, row t at peer_logits[t * ld] (rank 0's head_logits_ + r0 with
+    /// ld n_vocab over P2P; mapped host rows with ld r1 over host memory).  Rank 0: `r1_rows`, those host rows (null
+    /// over P2P, the rows are already in place).
+    void set_tp_peer_logits(float* peer_logits, int ld) { tp_peer_logits_ = peer_logits; tp_peer_ld_ = ld; }
+    void set_tp_r1_rows(const float* r1_rows) { tp_r1_rows_ = r1_rows; }
+    float* head_logits_ptr() const { return head_logits_; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
     /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
@@ -417,11 +438,13 @@ public:
             slot_rope_off_[(size_t) slot] = offset;
         }
         if (next_) next_->set_slot_rope_offset(slot, offset);
+        if (tp_peer_) tp_peer_->set_slot_rope_offset(slot, offset);
     }
     /// The solo windows' offset into the same table (the bound slot's): their rows rotate by table rows `offset + cell`.
     void set_solo_rope_offset(int32_t offset) {
         solo_rope_off_ = offset;
         if (next_) next_->set_solo_rope_offset(offset);
+        if (tp_peer_) tp_peer_->set_solo_rope_offset(offset);
     }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
@@ -549,11 +572,14 @@ private:
     /// a sampled request (64 at most), 1 for a greedy pick; 0 (every row exact) for a request whose sampling reads more
     /// than that list: a longer list, a logit bias, non-neutral penalties.
     int head_keep() const;
+    /// Batch-window analogue of head_keep() for TP=2 distributed LM head push/finish (0 = full logits).
+    int batch_head_keep(int S) const;
     /// The list length for the next launched window (stream-ordered, written only when it changes).
     void set_head_keep(int keep);
     /// After a two-stage window: the head again over its columns, every row exact (the plain kernel's bits).
     bool head_exact_again() const;
-    bool window_intact(std::string& err);   // after a window's sync: false when a bounded device wait of it timed out
+    bool window_intact(std::string& err);   // after a window's sync: false on kv_disk error or device wait timeout
+    friend struct VerifierDiskTestAccess;
     void ar_handoff();                      // the zero-doorbell window's one hand-off (its rows are staged)
     bool ar_plan_intact(std::string& err);  // after a zero-doorbell window: false when its plan met an expert out of VRAM
     /// One step of the host's service of the window's rings: 1 = every ring served, 0 = the GPU has not reached the next
@@ -924,6 +950,16 @@ private:
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    // 2-GPU Tensor Parallelism state
+    Verifier* tp_peer_ = nullptr;
+    const basalt::kernels::TpSync* tp_sync_ = nullptr;
+    int tp_rank_ = -1;
+    const void* tp_head_w_ = nullptr;
+    float* tp_head_logits_ = nullptr;
+    float* tp_peer_logits_ = nullptr;
+    int tp_peer_ld_ = 0;
+    const float* tp_r1_rows_ = nullptr;
+    int tp_r0_ = 0, tp_r1_ = 0;
 };
 
 static_assert(Verifier::batch_graph_bucket(1, 256) == 1 && Verifier::batch_graph_bucket(32, 256) == 32);

@@ -22,6 +22,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/conversation_stream.hpp"
 #include "basalt/platform/direct_file.hpp"
+#include "basalt/platform/file.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -77,7 +78,7 @@ public:
         uint64_t bytes = 0, written_bytes = 0, read_bytes = 0;
         uint64_t whole_bytes = 0;   ///< what the written conversations hold, their shared files counted in full
         uint64_t streamed_bytes = 0;   ///< what the streamed writes put in the folder
-        uint64_t counted = 0;   ///< every file the budget holds, other settings' files included
+        uint64_t counted = 0;   ///< every byte the budget holds: other settings' included, read-held files and queued writes counted
         uint64_t budget = 0;    ///< the byte budget open() was given
     };
 
@@ -88,13 +89,23 @@ public:
 
     /// Creates `dir` if needed and indexes the files written under `identity`.  `budget` bytes of files at most (every
     /// identity's files count).  False with `error` when the directory cannot be used.
+    /// Several processes may store in one directory: each indexes what the others write and remove (at most once a
+    /// second when it looks for a prefix, and always before it removes anything), what removes files holds the
+    /// directory's lock file, and while another process writes a conversation no file that nothing refers to is removed:
+    /// the write may be about to refer to it.
     bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error);
     bool enabled() const { return open_; }
     uint64_t budget() const { return budget_; }
 
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
-    /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
-    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
+    /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.  Indexes first what other processes
+    /// stored in the directory since it last looked.
+    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec);
+
+    /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
+    /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
+    /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
+    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
@@ -107,15 +118,16 @@ public:
     /// the chain's root (its shortest checkpoint) and that state once more when it is a checkpoint.  A file that fails
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it),
     /// and so does one whose read stopped for want of a read buffer.  False when the entry matched has left the index
-    /// since (an eviction or a later turn of it); one that only moved in it is read where it is.
+    /// since (an eviction or a rewrite of the same snapshot); one that only moved in it is read where it is.
+    /// A host allocation that fails also returns false (the file stays): the caller reads the prompt instead.
     /// With `kv`, the K/V is not copied: `out.kv` holds the layers' shapes with empty buffers and `*kv` reads their
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
               std::unique_ptr<ConversationKvRead>* kv = nullptr);
 
-    /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
-    /// a turn back) are dropped.  False, with nothing queued and a line that says why, when the image is larger than
-    /// the budget or than `queue_cap`, or the queue does not take it now (conversation_queue_takes).
+    /// Queues `image` for the writer thread. Older checkpoint sets stay until evicted, least recently used first.
+    /// Returns false without queuing if the image exceeds the budget or `queue_cap`, the queue cannot take it now
+    /// (conversation_queue_takes), or eviction cannot free enough space while reads and writes are in progress.
     bool put(SavedConversation&& image, uint64_t queue_cap);
     /// Whether the queue takes an image of `bytes` now (conversation_queue_takes): one that fits() may still wait for
     /// the images ahead of it.  A caller asks before it copies a conversation off the card.
@@ -135,8 +147,8 @@ public:
     /// The RAM a write() of `tokens` tokens takes beside its source.
     static uint64_t write_bytes(size_t tokens);
     /// Whether a conversation of `bytes` could be written now: what write() and the writer refuse before they begin
-    /// (one larger than the budget, or one fits() finds no room for on the volume), so a caller can tell before it
-    /// makes room for the write.
+    /// (one larger than the budget, one fits() finds no room for in the budget's total or on the volume), so a
+    /// caller can tell before it makes room for the write.
     bool may_take(uint64_t bytes) const;
 
     /// What clear() removed: the conversations of this identity (stored or queued) and the bytes the folder held less.
@@ -153,16 +165,40 @@ public:
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
+    /// Whether each checkpoint can already be restored from a stored or queued conversation.
+    bool holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const;
+
     /// Waits until every queued image is written and its RAM given back; `waiting` is called about once a second
     /// meanwhile.
     void flush(const std::function<void()>& waiting = {});
 
     Stats stats() const;
     uint64_t queued_bytes() const;
-    /// Whether an image of `bytes` would be written: it is within the budget and within `queue_cap`, and the volume
+    /// Whether an image with these live tokens is written: it is within the budget and within `queue_cap`, the
+    /// folder's total with the image stays within the budget or an eviction could make room for it, and the volume
     /// keeps its floor free after the queue and the image.  A caller asks before it copies a conversation off the
-    /// card, so none is copied for the writer to drop.  Each refusal is said once, until it ends.
+    /// card, so none is copied for the writer to drop; it never evicts, and a false safely means the conversation
+    /// stays in RAM.  Each refusal is said once, until it ends.
     bool fits(uint64_t bytes, uint64_t queue_cap) const;
+
+    /// Which check of fits() and put() would refuse an image of `bytes`, first one failing.  Asking it counts no
+    /// refusal and says no line: a caller that drops a conversation for want of room asks it so the line it says
+    /// names the check the store said nothing about.
+    enum class PutRoom {
+        Ok,          ///< every check passes: the image would be written
+        Closed,      ///< the store is not open
+        Budget,      ///< larger than the whole disk budget (--conversation-cache-disk-mib)
+        QueueCap,    ///< larger than the RAM one write may hold (--conversation-cache-disk-queue-mib)
+        Volume,      ///< its files would leave less than the volume's floor free
+        QueueFull,   ///< the images already waiting for the writer fill that RAM
+    };
+    /// Which check would refuse an image of `bytes` behind `queue_cap`: the questions fits() and put() ask between
+    /// them, asked without a counter or a log line.
+    PutRoom put_room(uint64_t bytes, uint64_t queue_cap) const;
+    /// A PutRoom as the phrase to name it by in a log line.
+    static const char* room_text(PutRoom room);
+    /// Bytes free on the volume the folder is on, before the floor fits() keeps out of it.
+    uint64_t volume_free() const;
 
 private:
     friend struct ConversationStoreFixture;   // loses the read buffers for the test of a read that has none
@@ -175,38 +211,53 @@ private:
     };
     class KvFileRead;
     class KvQueuedRead;
+    class DirLock;                           ///< the directory's lock file, held for this process at one level
     void writer();
+    /// The index entry of the conversation file `f`: null with `why` when it does not check out (`stopped`: it could
+    /// not be read for want of a read buffer, and stays).
+    std::unique_ptr<Entry> index_file(const basalt::platform::DirFile& f, std::string& why, bool& stopped);
+    /// Indexes what other processes stored in the directory or removed from it since the last look; removes nothing.
+    void refresh_locked();
     std::unique_ptr<Entry> entry_of(const ConversationSource& c, uint64_t bytes) const;
-    std::vector<const Entry*> superseded_locked(const Entry& e) const;
     Entry& place_locked(std::unique_ptr<Entry> e);
-    void supersede_locked(std::vector<const Entry*>& superseded, const Entry& e, bool own_file);
+    void drop_previous_locked(const Entry& fresh, bool keep_file);
     bool write_now(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& why,
                    std::string* staged);
     bool write_job(Job& job, const ConversationSource& src, uint64_t& wrote, uint64_t& whole, std::string& error,
                    std::string* staged);
     Entry* find_entry_locked(const Match& m) const;
-    void evict_locked();
+    void evict_locked(uint64_t need = 0);   ///< evicts least recently used jobless entries until counted bytes plus `need` fit `budget_`
     void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
+    bool load_checked(const Match& m, SavedConversation& out, std::string& error,
+                      std::unique_ptr<ConversationKvRead>* kv_read);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
-    /// What the budget holds now: every indexed conversation's bytes and every shared file's, other settings' included.
-    /// The figure evict_locked() compares against `budget_`, and the one stats() reports.
+    /// What the budget holds now: every indexed conversation's bytes — a queued or active write by its estimate of
+    /// its image — and every shared file's, one a read still holds open included; other settings' included.  The
+    /// figure evict_locked() compares against `budget_` (with the room an admission asks for), and stats() reports.
     uint64_t counted_bytes_locked() const;
+    /// What evicting every jobless, unread entry and reclaiming its unshared part files could free.
+    uint64_t evictable_bytes_locked() const;
+    bool projected_budget_locked(uint64_t need, uint64_t counted) const;
     /// Whether the budget holds an image of `bytes` at all.  One larger would push every other conversation out and
     /// then itself: it is not written, which is said once until a conversation is written again.
     bool within_budget(uint64_t bytes) const;
     /// Whether `queue_cap` holds an image of `bytes` at all.  One larger is not written, which is said once until a
     /// conversation is written again.
     bool within_queue(uint64_t bytes, uint64_t queue_cap) const;
+    /// Whether a volume with `free_bytes` free takes an image of `bytes` behind `queued` bytes of images and still
+    /// keeps the floor free.  The term fits() counts a refusal at, asked here without the counting.
+    static bool within_volume(uint64_t bytes, uint64_t queued, uint64_t free_bytes);
 
     std::string dir_;
     mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
-    mutable std::atomic<bool> over_said_{false};   ///< within_budget() said an image is larger than the budget
+    mutable std::atomic<bool> over_said_{false};   ///< the budget gate said why once (an image larger than it, or no room for it)
     mutable std::atomic<bool> queue_said_{false};  ///< within_queue() said an image is larger than the queue's cap
     /// The writes each gate refused before a byte was copied, counted every time: the `*_said_` flags above say once,
-    /// which is enough for a log line and not enough for a figure.
+    /// which is enough for a log line and not enough for a figure.  refused_budget_ counts both of the budget's
+    /// reasons: an image larger than it, and no room for it once the least recently used are evicted.
     mutable std::atomic<uint64_t> refused_budget_{0}, refused_volume_{0}, refused_queue_{0};
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;
@@ -216,10 +267,11 @@ private:
     int direct_waiting_ = 0;                  ///< write() calls waiting for write_mu_
     std::condition_variable cv_, idle_;
     std::map<std::string, int> reading_;      ///< files a ConversationKvRead holds open: removed once it closed them
-    std::vector<std::string> unlinked_;       ///< conversation files dropped while open for such a read
+    std::map<std::string, uint64_t> unlinked_; ///< dropped files whose removal waits for a read or the OS
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
     std::deque<std::shared_ptr<Job>> queue_;
+    Job* active_write_ = nullptr;           ///< whose remaining on-disk reservation is held under mu_
     uint64_t queue_bytes_ = 0, writing_bytes_ = 0, clock_ = 0, next_id_ = 0;
     uint64_t revision_ = 0;                   ///< counts the entries indexed and dropped
     bool stop_ = false, busy_ = false;
@@ -227,6 +279,14 @@ private:
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept
     std::thread thread_;
     int64_t row_cells_ = 1;
+    basalt::platform::FileLock dir_lock_{};   ///< the directory's lock file while held (dir_lock_depth_ > 0)
+    int dir_lock_depth_ = 0;
+    int64_t refreshed_at_ = 0;                ///< when refresh_locked() last looked, on the file clock
+    /// The directory's writer lock while this store writes a conversation, from before its first file until the index has
+    /// it: one process writes at a time, and the others remove no unused file meanwhile.  Set and cleared under mu_.
+    basalt::platform::FileLock writer_lock_{};
+    /// Whether another process is writing a conversation into the directory now.
+    bool another_writes_locked();
 };
 
 /// What conversation_cache_to_store moved: the conversations that left the cache and their bytes, those of them it

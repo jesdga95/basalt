@@ -44,12 +44,17 @@ inline constexpr VramReserveDefault kHy4flashReserve = {
 inline constexpr VramReserveDefault kGemma4Reserve = {
     "gemma4", 1024, 1024,
     "the card's spare: the graphs and scratch allocated after the plan, and the vision modules' load",
-    "1 GiB on Gemma 4 and Inkling-2-Mini"};
+    "1 GiB on Gemma 4, Inkling-2-Mini and Muse Glimmer 1.5"};
 
 inline constexpr VramReserveDefault kInkling2Reserve = {
     "inkling2", 1024, 1024,
     "the card's spare the spill and the sessions are sized against, beside the plan's own graphs",
-    "1 GiB on Gemma 4 and Inkling-2-Mini"};
+    "1 GiB on Gemma 4, Inkling-2-Mini and Muse Glimmer 1.5"};
+
+inline constexpr VramReserveDefault kMuseglimmerReserve = {
+    "museglimmer", 1024, 1024,
+    "the card's spare: the graphs and scratch allocated after the plan",
+    "1 GiB on Gemma 4, Inkling-2-Mini and Muse Glimmer 1.5"};
 
 inline constexpr VramReserveDefault kGlm5nextReserve = {
     "glm5next", 0, 0,
@@ -61,12 +66,18 @@ inline constexpr VramReserveDefault kDeepseek41Reserve = {
 inline constexpr VramReserveDefault kErnie55Reserve = {
     "ernie55", 0, 0, "nothing: the model's plan counts what it allocates", ""};
 
+inline constexpr VramReserveDefault kMistral5Reserve = {
+    "mistral5", 512, 512,
+    "the room the expert tier never grows into: the kernels loaded at their first launch, the prompt products' pools and "
+    "the graphs",
+    "512 MiB on Mistral 5 Nano"};
+
 inline constexpr VramReserveDefault kQwen35Reserve = {
     "qwen35", 0, 0, "nothing: the model's plan counts what it allocates", ""};
 
 /// Every entry, in the order the docs row lists them.
 inline constexpr const VramReserveDefault* kVramReserveDefaults[] = {
-    &kQwen4expReserve, &kQwen4A3bReserve, &kGemma4Reserve, &kInkling2Reserve, &kHy4flashReserve,
-    &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kQwen35Reserve};
+    &kQwen4expReserve, &kQwen4A3bReserve, &kGemma4Reserve, &kInkling2Reserve, &kMuseglimmerReserve, &kHy4flashReserve,
+    &kGlm5nextReserve, &kDeepseek41Reserve, &kErnie55Reserve, &kMistral5Reserve, &kQwen35Reserve};
 
 }  // namespace basalt::models

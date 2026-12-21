@@ -1,14 +1,16 @@
-"""Tests for checkpoint_gemma4.py's vision tower (the pack's vision/mmproj) on a tiny synthetic checkpoint shaped as
-Google's release: one block of the gemma4_vision tower, its position tables, standardisation and embedding projection.
+"""Tests for checkpoint_gemma4.py: the vision tower (vision/mmproj), routed experts (NVFP4 and MXFP8), and --mlp-nvfp4
+planes on tiny synthetic checkpoints.
 
     python3 tools/convert/test_checkpoint_gemma4.py
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_gemma4.py'"""
 import concurrent.futures
 import json
+import multiprocessing
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -18,6 +20,7 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_gemma4 as G  # noqa: E402
 import checkpoint_qwen35 as Q  # noqa: E402
+import fp4q_cuda  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_reader import GGUFFile  # noqa: E402
 from test_checkpoint import write_safetensors  # noqa: E402
@@ -394,6 +397,234 @@ class F8LutAndAmax(unittest.TestCase):
             for k in ("special", "finite_only", "with_inf", "big", "empty"):
                 G._ROW_AMAX.pop((str(ck.dir), k), None)
                 G._AMAX.pop((str(ck.dir), k), None)
+
+
+class TextNvfp4AndMxfp8(unittest.TestCase):
+    def _write_moe_checkpoint(self, d: Path):
+        h, ff, moe_ff, n_exp = 128, 128, 64, 3
+        vals, tens = {}, {}
+
+        def add(name, sh, positive=False):
+            v = bf16_values(sh)
+            if positive:
+                v = ((np.abs(v) + np.float32(0.25)).view(np.uint32) & 0xFFFF0000).view(np.float32)
+            vals[name] = v
+            tens[name] = ("BF16", sh, (v.view(np.uint32) >> 16).astype("<u2").tobytes())
+
+        P = G.TEXT
+        for l in range(2):
+            L = f"{P}layers.{l}."
+            add(L + "experts.gate_up_proj", (n_exp, 2 * moe_ff, h))
+            add(L + "experts.down_proj", (n_exp, h, moe_ff))
+            add(L + "router.per_expert_scale", (n_exp,), positive=True)
+        write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+        tc = {"model_type": "gemma4_text", "num_hidden_layers": 2, "num_experts": n_exp,
+              "hidden_size": h, "intermediate_size": ff, "moe_intermediate_size": moe_ff}
+        (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": tc}))
+        return vals, h, moe_ff, n_exp
+
+    def test_experts_nvfp4_and_mxfp8_match_cpu_reference_and_fallback(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            vals, h, moe_ff, n_exp = self._write_moe_checkpoint(d)
+            ck = C.Checkpoint(d)
+            exp = G.Experts(ck, frozenset({1}))
+            with multiprocessing.Pool(1) as pool:
+                got = b"".join(exp.chunks(pool))
+            with mock.patch.object(fp4q_cuda, "rows_bf16", new=lambda *_: None):
+                cpu_fallback = b"".join(G._job(j) for j in exp.jobs())
+            self.assertEqual(got, cpu_fallback)
+            self.assertEqual(len(got), exp.total)
+
+            # Check layer 0's NVFP4 blobs directly against checkpoint_qwen35.fp4q_rows.
+            L0 = f"{G.TEXT}layers.0."
+            gu = vals[L0 + "experts.gate_up_proj"]
+            dn = vals[L0 + "experts.down_proj"]
+            pes = vals[L0 + "router.per_expert_scale"]
+            want_l0 = []
+            for e in range(n_exp):
+                parts, scales = [], []
+                for mat in (gu[e, :moe_ff], gu[e, moe_ff:], dn[e]):
+                    gs = Q.fp4q_global(float(np.abs(mat).max()))
+                    c, sc = Q.fp4q_rows(mat, gs)
+                    parts.append(C.nvfp4_rows(c, sc).tobytes())
+                    scales.append(gs)
+                tail = np.array([scales[0], scales[1], np.float32(scales[2]) * np.float32(pes[e]), 0.0], dtype="<f4")
+                want_l0.extend(parts + [tail.tobytes()])
+            l0_bytes = b"".join(want_l0)
+            self.assertEqual(got[:len(l0_bytes)], l0_bytes)
+
+    def test_mlp_nvfp4_planes_match_cpu_reference_and_fallback(self):
+        h, ff, vocab, hd = 256, 256, 16, 128
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            G._AMAX.clear()
+            G._ROW_AMAX.clear()
+            vals, tens = {}, {}
+
+            def add(name, sh):
+                v = bf16_values(sh)
+                vals[name] = v
+                tens[name] = ("BF16", sh, (v.view(np.uint32) >> 16).astype("<u2").tobytes())
+
+            P, L = G.TEXT, f"{G.TEXT}layers.0."
+            add(P + "embed_tokens.weight", (vocab, h))
+            add(P + "norm.weight", (h,))
+            add(L + "input_layernorm.weight", (h,))
+            add(L + "self_attn.q_proj.weight", (2 * hd, h))
+            add(L + "self_attn.k_proj.weight", (hd, h))
+            add(L + "self_attn.v_proj.weight", (hd, h))
+            add(L + "self_attn.o_proj.weight", (h, 2 * hd))
+            add(L + "self_attn.q_norm.weight", (hd,))
+            add(L + "self_attn.k_norm.weight", (hd,))
+            add(L + "post_attention_layernorm.weight", (h,))
+            add(L + "pre_feedforward_layernorm.weight", (h,))
+            add(L + "mlp.gate_proj.weight", (ff, h))
+            add(L + "mlp.up_proj.weight", (ff, h))
+            add(L + "mlp.down_proj.weight", (h, ff))
+            add(L + "post_feedforward_layernorm.weight", (h,))
+            add(L + "layer_scalar", (1,))
+            write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+            tc = {"model_type": "gemma4_text", "num_hidden_layers": 1, "hidden_size": h, "intermediate_size": ff,
+                  "vocab_size": vocab, "num_attention_heads": 2, "num_key_value_heads": 1,
+                  "num_global_key_value_heads": 1, "head_dim": hd, "global_head_dim": hd,
+                  "layer_types": ["sliding_attention"], "enable_moe_block": False, "attention_k_eq_v": False,
+                  "attention_bias": False, "hidden_size_per_layer_input": 0, "num_kv_shared_layers": 0,
+                  "use_double_wide_mlp": False, "hidden_activation": "gelu_pytorch_tanh", "tie_word_embeddings": True}
+            (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": tc}))
+            ck = C.Checkpoint(d)
+            plan = G.Plan(ck, None, mlp_nvfp4=True)
+            with multiprocessing.Pool(1) as pool:
+                got = b"".join(plan.chunks("blk.0.ffn_gate.weight", pool))
+            with mock.patch.object(fp4q_cuda, "rows_bf16", new=lambda *_: None), \
+                 mock.patch.object(S, "bounded_imap", side_effect=lambda _pool, fn, jobs, _depth: (fn(j) for j in jobs)):
+                cpu_fallback = b"".join(plan.chunks("blk.0.ffn_gate.weight", None))
+            self.assertEqual(got, cpu_fallback)
+
+            mat = vals[L + "mlp.gate_proj.weight"]
+            gs = Q.fp4q_global(float(np.abs(mat).max()))
+            c, sc = Q.fp4q_rows(mat, gs)
+            want = c.tobytes() + Q.nvfp4_scale_tiles(sc).tobytes()
+            self.assertEqual(got, want)
+
+
+class HeadEmbeddingTest(unittest.TestCase):
+    H, FF, VOCAB, HD = 128, 128, 16, 64
+
+    def _write_text_checkpoint(self, d: Path, tied: object = True, top_tied: object = None,
+                               with_lm_head: bool = False, extra_tensors: dict | None = None):
+        G._AMAX.clear()
+        G._ROW_AMAX.clear()
+        h, ff, vocab, hd = self.H, self.FF, self.VOCAB, self.HD
+        vals, tens = {}, {}
+
+        def add(name, sh):
+            v = bf16_values(sh)
+            vals[name] = v
+            tens[name] = ("BF16", sh, (v.view(np.uint32) >> 16).astype("<u2").tobytes())
+
+        P, L = G.TEXT, f"{G.TEXT}layers.0."
+        add(P + "embed_tokens.weight", (vocab, h))
+        if with_lm_head:
+            add("lm_head.weight", (vocab, h))
+        add(P + "norm.weight", (h,))
+        add(L + "input_layernorm.weight", (h,))
+        add(L + "self_attn.q_proj.weight", (2 * hd, h))
+        add(L + "self_attn.k_proj.weight", (hd, h))
+        add(L + "self_attn.v_proj.weight", (hd, h))
+        add(L + "self_attn.o_proj.weight", (h, 2 * hd))
+        add(L + "self_attn.q_norm.weight", (hd,))
+        add(L + "self_attn.k_norm.weight", (hd,))
+        add(L + "post_attention_layernorm.weight", (h,))
+        add(L + "pre_feedforward_layernorm.weight", (h,))
+        add(L + "mlp.gate_proj.weight", (ff, h))
+        add(L + "mlp.up_proj.weight", (ff, h))
+        add(L + "mlp.down_proj.weight", (h, ff))
+        add(L + "post_feedforward_layernorm.weight", (h,))
+        add(L + "layer_scalar", (1,))
+        if extra_tensors:
+            tens.update(extra_tensors)
+        write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+        tc = {"model_type": "gemma4_text", "num_hidden_layers": 1, "hidden_size": h, "intermediate_size": ff,
+              "vocab_size": vocab, "num_attention_heads": 2, "num_key_value_heads": 1,
+              "num_global_key_value_heads": 1, "head_dim": hd, "global_head_dim": hd,
+              "layer_types": ["sliding_attention"], "enable_moe_block": False, "attention_k_eq_v": False,
+              "attention_bias": False, "hidden_size_per_layer_input": 0, "num_kv_shared_layers": 0,
+              "use_double_wide_mlp": False, "hidden_activation": "gelu_pytorch_tanh"}
+        if tied is not None:
+            tc["tie_word_embeddings"] = tied
+        cfg = {"model_type": "gemma4", "text_config": tc}
+        if top_tied is not None:
+            cfg["tie_word_embeddings"] = top_tied
+        (d / "config.json").write_text(json.dumps(cfg))
+        return vals
+
+    def test_tied_head_uses_embed_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            vals = self._write_text_checkpoint(d, tied=True, with_lm_head=False)
+            plan = G.Plan(C.Checkpoint(d), None)
+            self.assertTrue(plan.tied)
+            self.assertEqual(plan.tensors["output.weight"].src, G.TEXT + "embed_tokens.weight")
+            self.assertEqual(plan.tensors["output.scale"].src, G.TEXT + "embed_tokens.weight")
+            emb = vals[G.TEXT + "embed_tokens.weight"]
+            want_sc = Q.f8q_row_scales(np.abs(emb).max(-1))
+            want_codes = Q.e4m3_round(emb.astype(np.float64) / want_sc.astype(np.float64)[:, None]).tobytes()
+            self.assertEqual(plan.float_bytes("output.scale"), want_sc.astype("<f4").tobytes())
+            with multiprocessing.Pool(1) as pool:
+                self.assertEqual(b"".join(plan.chunks("output.weight", pool)), want_codes)
+
+    def test_untied_head_uses_lm_head_and_keeps_embed_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            vals = self._write_text_checkpoint(d, tied=False, top_tied=False, with_lm_head=True)
+            plan = G.Plan(C.Checkpoint(d), None)
+            self.assertFalse(plan.tied)
+            self.assertEqual(plan.tensors["token_embd.weight"].src, G.TEXT + "embed_tokens.weight")
+            self.assertEqual(plan.tensors["output.weight"].src, "lm_head.weight")
+            self.assertEqual(plan.tensors["output.scale"].src, "lm_head.weight")
+            emb = vals[G.TEXT + "embed_tokens.weight"]
+            head = vals["lm_head.weight"]
+            self.assertEqual(plan.float_bytes("token_embd.weight"),
+                             (emb.view(np.uint32) >> 16).astype("<u2").tobytes())
+            want_sc = Q.f8q_row_scales(np.abs(head).max(-1))
+            want_codes = Q.e4m3_round(head.astype(np.float64) / want_sc.astype(np.float64)[:, None]).tobytes()
+            self.assertEqual(plan.float_bytes("output.scale"), want_sc.astype("<f4").tobytes())
+            with multiprocessing.Pool(1) as pool:
+                got_codes = b"".join(plan.chunks("output.weight", pool))
+            self.assertEqual(got_codes, want_codes)
+            emb_sc = Q.f8q_row_scales(np.abs(emb).max(-1))
+            self.assertNotEqual(got_codes, Q.e4m3_round(emb.astype(np.float64) / emb_sc.astype(np.float64)[:, None]).tobytes())
+
+    def test_untied_validation_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self._write_text_checkpoint(d, tied=False, with_lm_head=False)
+            with self.assertRaisesRegex(S.ConvertError, "no tensor lm_head\\.weight"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied=True, with_lm_head=True)
+            with self.assertRaisesRegex(S.ConvertError, "tie_word_embeddings is True.*lm_head\\.weight"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied=True, top_tied=False, with_lm_head=True)
+            with self.assertRaisesRegex(S.ConvertError, "disagrees"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied="false", with_lm_head=True)
+            with self.assertRaisesRegex(S.ConvertError, "expected bool"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied=False, with_lm_head=True,
+                                        extra_tensors={"lm_head.bias": ("BF16", (self.VOCAB,), bytes(2 * self.VOCAB))})
+            with self.assertRaisesRegex(S.ConvertError, "no pack counterpart.*lm_head\\.bias"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied=False, with_lm_head=False,
+                                        extra_tensors={"lm_head.weight": ("F32", (self.VOCAB, self.H),
+                                                                          bytes(4 * self.VOCAB * self.H))})
+            with self.assertRaisesRegex(S.ConvertError, "lm_head\\.weight is F32"):
+                G.Plan(C.Checkpoint(d), None)
 
 
 if __name__ == "__main__":

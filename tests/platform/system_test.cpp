@@ -54,6 +54,44 @@ void trimmed_view_case() {
           "footprint counts private growth across a view trim");
     check(b1.rss_mib < b0.rss_mib, "trimming the mapped view shrinks the working set");
 }
+
+void leave_background_priority_case() {
+    using namespace basalt::platform;
+    const HANDLE self = GetCurrentProcess();
+    const DWORD orig_class = GetPriorityClass(self);
+    MEMORY_PRIORITY_INFORMATION orig_memory{};
+    const bool memory_read = GetProcessInformation(self, ProcessMemoryPriority, &orig_memory, sizeof orig_memory);
+
+    // the class Task Scheduler gives a task's program goes to normal, and the call says it raised it
+    check(SetPriorityClass(self, BELOW_NORMAL_PRIORITY_CLASS) && leave_background_priority() &&
+              GetPriorityClass(self) == NORMAL_PRIORITY_CLASS,
+          "leave_background_priority raises a below-normal class to normal");
+
+    // an idle class was asked for (start /low): the engine leaves the process alone, class and memory
+    // priority both (the contract's "memory priority included"), and says it raised nothing
+    MEMORY_PRIORITY_INFORMATION idle_low{}, idle_back{};
+    idle_low.MemoryPriority = MEMORY_PRIORITY_LOW;
+    check(SetPriorityClass(self, IDLE_PRIORITY_CLASS) &&
+              SetProcessInformation(self, ProcessMemoryPriority, &idle_low, sizeof idle_low) &&
+              !leave_background_priority() &&
+              GetPriorityClass(self) == IDLE_PRIORITY_CLASS &&
+              GetProcessInformation(self, ProcessMemoryPriority, &idle_back, sizeof idle_back) &&
+              idle_back.MemoryPriority == MEMORY_PRIORITY_LOW,
+          "leave_background_priority leaves an idle class and its memory priority as asked");
+
+    // a memory priority below normal is raised to normal, and reads back as normal
+    MEMORY_PRIORITY_INFORMATION low{}, back{};
+    low.MemoryPriority = MEMORY_PRIORITY_LOW;
+    const bool raised = SetProcessInformation(self, ProcessMemoryPriority, &low, sizeof low) &&
+                        SetPriorityClass(self, NORMAL_PRIORITY_CLASS) && leave_background_priority() &&
+                        GetProcessInformation(self, ProcessMemoryPriority, &back, sizeof back) &&
+                        back.MemoryPriority == MEMORY_PRIORITY_NORMAL;
+    check(raised, "leave_background_priority raises a low memory priority to normal");
+
+    // the process is left where it started: the raise is the engine's to make, the test undoes its own
+    SetPriorityClass(self, orig_class);
+    if (memory_read) SetProcessInformation(self, ProcessMemoryPriority, &orig_memory, sizeof orig_memory);
+}
 #endif
 }  // namespace
 
@@ -112,6 +150,7 @@ int main() {
         check((pt.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) != 0 &&
                   (pt.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) == 0,
               "and the OS reports execution speed as never lowered");
+    leave_background_priority_case();
 #endif
 
     const std::string os = host_os_name();

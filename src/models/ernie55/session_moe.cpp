@@ -108,9 +108,9 @@ void ErnieSession::matmul_f32(const float* w, const float* x, float* y, int n_in
     cublasSgemm(cublas_, CUBLAS_OP_T, CUBLAS_OP_N, n_out, T, n_in, &alpha, w, n_in, x, n_in, &beta, y, n_out);
 }
 
-// ---- Fast Prompt MoE (Basalt Tensor-Core MMQ + Copy-Stream Double-Buffering + Dual-GPU PeerShare) ----
+// ---- Fast Prompt MoE (Basalt Tensor-Core MMQ + Copy-Stream Double-Buffering + Multi-GPU PeerShare) ----
 
-// Pre-stage layer `moe_l`'s GPU-1 resident experts on the peer card while the main card runs attention.
+// Pre-stage layer `moe_l`'s expert block on the peer card that owns it while the main card runs attention.
 void ErnieSession::prepare_peer(int moe_l, core::ExpertTier* tier) {
     peer_prepared_ = -1;
     if (!tier || moe_l < 0 || moe_l >= m_.tier_n(card_)) return;
@@ -260,7 +260,7 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
             }
             h_grp_start_[(size_t) n_gpu_grp] = n_gpu_ent;
             if (n_gpu_grp > 0) {
-                tier->await_fetch(stream_);
+                if (!tier->await_fetch(stream_, err)) return false;
                 cudaMemcpyAsync(d_grp_ptr_, h_grp_ptr_.data(), (size_t) n_gpu_grp * sizeof(unsigned long long),
                                 cudaMemcpyHostToDevice, stream_);
                 cudaMemcpyAsync(d_grp_start_, h_grp_start_.data(), (size_t) (n_gpu_grp + 1) * sizeof(int32_t),
@@ -503,7 +503,7 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
         WindowPlan p2;
         const int ng = make_plan(p2, true, ne);
         if (ng > 0) {
-            tier->await_fetch(stream_);
+            if (!tier->await_fetch(stream_, err)) return false;
             put_words(&p2, d_ex_plan2_, (int) (sizeof(WindowPlan) / 4), stream_);
             launch(d_ex_plan2_, ng, ne);
             tier->release_fetch(stream_);

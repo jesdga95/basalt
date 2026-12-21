@@ -61,6 +61,15 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .brand { display: flex; align-items: center; gap: 11px; flex: none; }
 .brand img { width: 28px; height: 28px; display: block; }
 .wordmark { font: 700 22px/1 var(--font-sans); letter-spacing: -.035em; }
+/* the build tag: the version in a pill as tall as its line, centred on the bar's centre line; the commit while hovered or focused
+   and "Copied" after a click float in a small tip under it, out of the layout, in the popovers' surface */
+.top .ver { position: relative; flex: none; display: inline-flex; align-items: center; height: 22px; padding: 0 7px; box-sizing: border-box;
+  font: 500 12px/1 var(--font-mono); letter-spacing: 0; color: var(--fg-3); background: var(--raised); border: 1px solid var(--line); border-radius: 5px; }
+.top .ver:hover, .top .ver:focus-visible { color: var(--fg-2); }
+.top .ver .vtip { position: absolute; top: calc(100% + 6px); left: 50%; transform: translateX(-50%); z-index: 40; display: none; padding: 5px 7px;
+  font: 500 11px/1 var(--font-mono); color: var(--fg-2); white-space: nowrap; pointer-events: none;
+  background: #090B0D; border: 1px solid var(--line); border-radius: 4px; box-shadow: 0 10px 24px -8px rgba(0, 0, 0, .85); }
+.top .ver:hover .vtip, .top .ver:focus-visible .vtip, .top .ver.ok .vtip { display: block; }
 .top .sep { width: 1px; height: 20px; background: var(--line); flex: none; }
 .top .nav { display: flex; gap: 20px; align-items: center; flex: none; }
 .top .nav a { font: 500 14px/1 var(--font-sans); color: var(--fg-3); padding: 8px 0; }
@@ -178,7 +187,6 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; max-width: 1920px; margin: 0 auto; padding: 0 var(--gut); }
 
-
 /* ---------- the hero: decode | prefill | experts. Two focal points: the decode number and the expert map ---------- */
 /* the hero takes the height the panel leaves, and scales with the window: figures, gaps, charts and the expert map */
 .hero { --fs-hero: clamp(56px, min(calc(7.5 * var(--vh)), calc(5.2 * var(--vw))), 128px); --hgap: clamp(16px, calc(2.4 * var(--vh)), 34px);
@@ -281,7 +289,7 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .rq .fixed h3:not(:first-child) { margin-top: 14px; }
 .rq td { padding: 8px 8px 8px 0; }
 .rq th { padding-right: 8px; }
-.rq tr > :last-child { padding-right: 0; }
+.rq tr > :last-child { padding-right: 8px; }
 /* below the full page width the request table keeps the whole width and the three lists sit under it, the pane scrolling */
 @media (min-width: 1181px) and (max-width: 1599px) {
   .pane#p-req { overflow: auto; }
@@ -322,8 +330,7 @@ tr.live td { color: var(--accent); }
 .kv dd .u { font-size: var(--fs-meta); margin-left: 6px; }
 
 /* Slots (serve/web's grid, tighter) */
-.sl { display: flex; flex-direction: column; --cols: 90px 60px minmax(0, 1fr) 110px 120px 70px; }
-.sl.dense { --cols: 130px 48px minmax(0, 1fr) 100px 110px 52px; }
+.sl { display: flex; flex-direction: column; container-type: inline-size; --cols: 120px 72px minmax(0, 1fr) 140px 150px 80px; }
 .rw { min-height: 70px; display: grid; grid-template-columns: var(--cols); grid-template-rows: 1fr auto auto 1fr; column-gap: 20px; align-items: baseline; border-top: 1px solid var(--line-soft); white-space: nowrap; }
 .sl.dense .rw { min-height: 40px; grid-template-rows: 1fr auto 1fr; }
 .sl .rw.h { min-height: 0; height: 26px; grid-template-rows: 1fr; align-items: center; font: 400 var(--fs-meta)/1 var(--font-sans); color: var(--fg-3); border-top: 0; }
@@ -482,7 +489,7 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .hw .sb-met { gap: 6px; }
 .hw .sb-ch { height: clamp(40px, calc(6 * var(--vh)), 90px); }   /* a deliberate chart height, a little taller on a big window */
 /* Slots: two columns past 4 */
-.sl2 { display: grid; grid-template-columns: 1fr 1fr; gap: 48px; height: 100%; }
+.sl2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 48px; height: 100%; }
 /* the slot rows fill the panel: they share its height, and the sparkline takes the width the numbers leave */
 #p-slots { padding-bottom: 12px; }
 #p-slots > .sl, .sl2 > .sl { height: 100%; min-height: 0; }
@@ -490,7 +497,23 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .sl .rw:not(.h) { flex: 1 1 0; min-height: 40px; max-height: 84px; }
 .sl.dense { --cols: 112px 52px minmax(0, 1fr) 104px 108px 48px; }
 .sl.dense .rw { column-gap: 18px; }
-.sl:not(.dense) { --cols: 120px 72px minmax(0, 1fr) 140px 150px 80px; }
+/* Size the chart against its own slot list, including each half of a split pane. */
+.sl:not(.dense) .rw:not(.h) { min-height: 60px; }
+.sl.dense .nm { overflow: hidden; text-overflow: ellipsis; }
+@container (max-width: 760px) {
+  .sl .rw { --cols: 112px 68px minmax(0, 1fr) 94px 108px 52px; }
+  .sl .rw, .sl.dense .rw { column-gap: 10px; }
+}
+/* The selectors below match the exact inline styles from slotRows() in console-panes.js.
+   Keep grid-column:4 (output) and grid-column:6 (acceptance) in sync, including whitespace. */
+@container (max-width: 580px) {
+  .sl .rw { --cols: 108px 68px minmax(0, 1fr) 0 100px 48px; }
+  .rw > [style*="grid-column:4"], .rw .sk { display: none; }
+}
+@container (max-width: 460px) {
+  .sl .rw { --cols: min(104px, 42%) 68px minmax(0, 1fr); }
+  .rw .cx, .rw > [style*="grid-column:6"] { display: none; }
+}
 
 /* Logs */
 .pane.logs { padding: 0; overflow: hidden; display: flex; flex-direction: column; }
@@ -539,6 +562,8 @@ a.tot { color: inherit; text-decoration: none; }
   .none { grid-column: 1 / -1; }
   .rq { grid-template-columns: minmax(0, 1fr); gap: 32px; height: auto; }
   .pane#p-req { overflow: auto; }
+  .sl2, #p-slots > .sl, .sl2 > .sl { height: auto; }
+  .sl .rw:not(.h) { flex: none; }
   .hw, .sl2, .scards.n2, .scards.n3, .scards.n4, .gpus.rich.n2, .gch3 { grid-template-columns: minmax(0, 1fr); gap: 20px; }
   .scard.full .secs, .scard.half .secs, .scard.quarter .secs { grid-template-columns: 1fr 1fr; row-gap: 16px; }
   .scards, .hw { height: auto; max-height: none; }
@@ -579,11 +604,6 @@ a.tot { color: inherit; text-decoration: none; }
   .pane#p-req { overflow: auto; }
   .gpus, .gpus.n3, .gpus.n4, .gpus.n1 .gch { grid-template-columns: minmax(0, 1fr); gap: 32px; }
   .gpus.n1 .gpu > .sb-met { max-width: none; }
-  .sl, .sl.dense { --cols: 64px 48px minmax(0, 1fr) 0 92px 48px; }
-  .rw { column-gap: 10px; }
-  .sl2, #p-slots > .sl, .sl2 > .sl { height: auto; }
-  .sl .rw:not(.h) { flex: none; }
-  .rw > [style*="grid-column:4"], .rw .sk { display: none; }
   .rq table th:nth-child(4), .rq table td:nth-child(4) { display: none; }
   #log > div { grid-template-columns: 62px minmax(0, 1fr); }
   #log u { display: none; }
@@ -758,7 +778,6 @@ a.tot { color: inherit; text-decoration: none; }
 .sidle b { font: 500 16px/1.2 var(--font-sans); color: var(--fg-2); }
 .sidle span { font: 400 12px/1.4 var(--font-mono); color: var(--fg-3); }
 
-
 /* ---------- the Share dialog (share.js): the card over a dimmed, blurred page; its controls are DOM over the canvas ---------- */
 .scrim { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 20px; background: rgba(8, 10, 12, .82); backdrop-filter: blur(6px); }
 .shr { width: min(860px, calc(62 * var(--vw))); outline: none; }
@@ -921,3 +940,69 @@ a.tot { color: inherit; text-decoration: none; }
 @media (min-width: 2600px) { :root { zoom: 1.33; --vw: calc(1vw / 1.33); --vh: calc(1vh / 1.33); } }
 @media (min-width: 3200px) { :root { zoom: 1.6; --vw: calc(1vw / 1.6); --vh: calc(1vh / 1.6); } }
 @media (min-width: 3600px) { :root { zoom: 2; --vw: calc(1vw / 2); --vh: calc(1vh / 2); } }
+
+/* ---------- right-to-left (Arabic): i18n.js sets <html dir="rtl">, which mirrors flex rows, grids and text; these rules swap the
+   physical left and right ones. Charts, maps, code and the share card keep their own left-to-right drawing. ---------- */
+/* Geist has no Arabic letters, so they come from the system's Arabic face (no font file is shipped, as for Chinese and Korean) */
+html[dir="rtl"] {
+  --font-sans: "Geist", "Segoe UI", "SF Arabic", "Noto Sans Arabic", "Helvetica Neue", Arial, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, "Segoe UI", "SF Arabic", "Noto Sans Arabic", monospace;
+}
+html[dir="rtl"] :not(.wordmark) { letter-spacing: 0 !important; text-transform: none; }
+html[dir="rtl"] .ch, html[dir="rtl"] .cx-chart, html[dir="rtl"] .strip, html[dir="rtl"] .map, html[dir="rtl"] .lb,
+html[dir="rtl"] pre, html[dir="rtl"] code, html[dir="rtl"] .shr { direction: ltr; }
+html[dir="rtl"] pre, html[dir="rtl"] code { text-align: left; unicode-bidi: isolate; }
+html[dir="rtl"] .price-in { direction: ltr; }   /* a price reads $0, with the sign before the figure */
+/* a figure, unit or model name inside Arabic text takes its own direction from its first letter, so "21.3 / 23.9 GiB" stays in order */
+html[dir="rtl"] span, html[dir="rtl"] b, html[dir="rtl"] small, html[dir="rtl"] dd { unicode-bidi: plaintext; text-align: right; }
+html[dir="rtl"] .mon-kick > span { unicode-bidi: isolate; direction: rtl; }
+html[dir="rtl"] .top .cnt { margin-left: 0; margin-right: 6px; }
+html[dir="rtl"] .top .stx { margin-left: 0; margin-right: -5px; }
+html[dir="rtl"] .top .t > .stx:first-child { margin-right: 0; }
+html[dir="rtl"] .top .stx.ic { margin-left: 0; margin-right: -2px; }
+html[dir="rtl"] .pp { left: auto; right: 0; text-align: right; }
+html[dir="rtl"] .pp.r { right: auto; left: 0; }
+html[dir="rtl"] .pp .mi, html[dir="rtl"] .pp .mi.md button.tx { text-align: right; }
+html[dir="rtl"] .pp .mi.lng { padding-left: 8px; padding-right: 34px; }
+html[dir="rtl"] .pp .mi.md .fxw .fx.cp { left: auto; right: 0; }
+html[dir="rtl"] .pp .mi.md .fx > span + span { margin-left: 0; margin-right: 8px; padding-left: 0; padding-right: 8px; border-left: 0; border-right: 1px solid var(--line); }
+html[dir="rtl"] .k span, html[dir="rtl"] .v small { margin-left: 0; margin-right: 10px; }
+html[dir="rtl"] .v small .sw, html[dir="rtl"] .sdown .scard.idle .xl small, html[dir="rtl"] .scard.quarter .xl small, html[dir="rtl"] .sb-row .num .u { margin-left: 0; margin-right: 4px; }
+html[dir="rtl"] .scard .xl small { margin-left: 0; margin-right: 8px; }
+html[dir="rtl"] .scard.half .xl small { margin-left: 0; margin-right: 5px; }
+html[dir="rtl"] #tabs button:first-child { margin-left: 0; margin-right: -14px; }
+html[dir="rtl"] .rq th { padding-right: 0; padding-left: 8px; }
+html[dir="rtl"] .rq tr > :last-child { padding-left: 8px; }
+html[dir="rtl"] th { padding: 6px 0 8px 12px; text-align: right; }
+html[dir="rtl"] th.r, html[dir="rtl"] td.r { text-align: left; padding-left: 0; padding-right: 12px; }
+html[dir="rtl"] table.mini td.r, html[dir="rtl"] table.mini th.r { padding-left: 0; }
+html[dir="rtl"] .kv dd, html[dir="rtl"] .rw .e, html[dir="rtl"] .ccd b, html[dir="rtl"] .price-sum .meta { text-align: left; }
+html[dir="rtl"] .kv dd .u { margin-left: 0; margin-right: 6px; }
+html[dir="rtl"] .sb-row .num { margin-left: 0; margin-right: auto; }
+html[dir="rtl"] .sb-tbl .h, html[dir="rtl"] .sb-tbl .t, html[dir="rtl"] .sb-tbl .c { text-align: left; }
+html[dir="rtl"] .sb-tbl .h.l, html[dir="rtl"] .sb-tbl .t { text-align: right; }
+html[dir="rtl"] .ticker, html[dir="rtl"] .mon-row { text-align: right; }
+html[dir="rtl"] .heart { margin-right: 0; margin-left: -4px; }
+html[dir="rtl"] .support-link svg { margin-left: 0; margin-right: auto; }
+html[dir="rtl"] .mon-idx { border-right: 0; border-left: 1px solid var(--line-soft); padding-right: 0; padding-left: 16px; }
+html[dir="rtl"] .mon-caret { margin-left: 0; margin-right: 2px; }
+html[dir="rtl"] .mon-tools dl { padding-left: 0; padding-right: 18px; border-left: 0; border-right: 1px solid var(--line-soft); }
+html[dir="rtl"] #chat { right: auto; left: 0; border-left: 0; border-right: 1px solid var(--line); box-shadow: 18px 0 36px -14px rgba(0, 0, 0, .85); transform: translateX(-100%); }
+html[dir="rtl"] #chat.open { transform: none; }
+html[dir="rtl"] #chat .x, html[dir="rtl"] .bnp .xb { margin-right: 0; margin-left: -6px; }
+html[dir="rtl"] #chat .x.nw { margin-right: 0; margin-left: -8px; }
+html[dir="rtl"] #chat .pk .pp { left: auto; right: -12px; }
+html[dir="rtl"] #chat .buddy { right: auto; left: 12px; }
+html[dir="rtl"] #chat .bb ul, html[dir="rtl"] #chat .bb ol { padding-left: 0; padding-right: 20px; }
+html[dir="rtl"] #chat .bb th, html[dir="rtl"] #chat .bb td { text-align: right; }
+html[dir="rtl"] #chat .bb th[align=right], html[dir="rtl"] #chat .bb td[align=right] { text-align: left; }
+html[dir="rtl"] #chat .bb blockquote, html[dir="rtl"] #chat .tb { padding-left: 0; padding-right: 10px; border-left: 0; border-right: 2px solid var(--line); }
+html[dir="rtl"] #chat .tch { text-align: right; }
+html[dir="rtl"] #chat .tch .to { margin-left: 0; margin-right: auto; }
+html[dir="rtl"] #chat .hx { margin-left: 0; margin-right: 6px; }
+html[dir="rtl"] #chat .wkb { margin: 4px 9px 0 0; padding: 2px 18px 2px 0; border-left: 0; border-right: 1px solid var(--line-soft); }
+html[dir="rtl"] #chat .bb, html[dir="rtl"] .mon-turn { unicode-bidi: plaintext; }
+html[dir="rtl"] #chat .bb :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th) { unicode-bidi: plaintext; }
+html[dir="rtl"] .mon-tx :is(.txt, .mon-turn div, pre, p, li, blockquote) { unicode-bidi: plaintext; text-align: right; }
+html[dir="rtl"] .big { direction: ltr; unicode-bidi: isolate; text-align: right; }
+html[dir="rtl"] #chat .st { unicode-bidi: plaintext; text-align: right; }

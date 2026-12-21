@@ -59,6 +59,11 @@ int main() {
     }
 
     {
+        const Finding f = check_wsl("WSL2");
+        check(!f.problem && f.warn && f.id == "wsl" && !f.text.empty(), "WSL2: a warning named wsl");
+        check(check_wsl("Linux").text.empty() && check_wsl("Windows").text.empty(), "Linux and Windows: no line");
+    }
+    {
         const Finding f = check_ram(65536, 4096);
         check(!f.problem && f.warn && has(f.text, "64 GiB total") && has(f.text, "4 GiB available"), "low available RAM: a warning");
         check(!check_ram(65536, 40000).warn, "plenty of RAM: no warning");
