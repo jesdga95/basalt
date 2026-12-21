@@ -338,6 +338,16 @@ void Context::run(const Product& p, void* stream) {
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
+void relu2_clamped_quantize(const float* x, void* xq, int d_type, int64_t rows, int64_t n_ff, float limit, void* stream) {
+    if (rows <= 0 || n_ff <= 0) return;
+    if (d_type == kMxfp8) {
+        basalt::log::error("basalt", "prefill mmq: relu2_clamped_quantize with MXFP8 down weights");
+        std::exit(1);
+    }
+    relu2_clamped_quantize_mmq_q8_1_cuda(x, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit, (cudaStream_t) stream);
+    ck(cudaGetLastError(), "relu2_clamped_quantize");
+}
+
 void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
                              float limit, void* stream, const ClampedTails* tails, bool exact_exp) {
     if (rows <= 0) return;

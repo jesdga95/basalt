@@ -23,6 +23,9 @@
 namespace basalt::kernels {
 struct RouterArgs;
 }
+namespace basalt::prefill::mmq {
+class Context;
+}
 
 namespace basalt::models::mistral5 {
 
@@ -118,7 +121,7 @@ public:
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
-    /// A layer whose experts are not MXFP4 runs the native grouped fallback (quantized rows, batches of experts).
+    /// A layer whose experts are not MXFP4 runs the MMQ prompt path when its formats fit, else the native grouped fallback.
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
@@ -182,6 +185,20 @@ private:
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false, first_pending_ = false;
+    // the non-MXFP4 experts' prompt path: prefill::mmq int8 tensor-core products, in batches of up to kMqBatchPairs (row, slot) pairs
+    static constexpr int kMqBatchPairs = 4096;
+    static constexpr int kMqBoundsSlots = 4;
+    bool mq_ = false;
+    std::unique_ptr<prefill::mmq::Context> mq_ctx_;
+    void* mq_xq_tok_ = nullptr;      // q8_1 of the chunk's latent rows for the layer's gu_type
+    void* mq_xq_gu_ = nullptr;       // q8_1 of a batch's pair rows (gathered from mq_xq_tok_)
+    void* mq_xq_h_ = nullptr;        // q8_1 of a batch's hidden rows for the layer's d_type
+    float* mq_gu_ = nullptr;         // [kMqBatchPairs][n_ff_exp] the up product's FP32 rows
+    int32_t* mq_ident_ = nullptr;    // [kMqBatchPairs] identity row map (the up product's ids)
+    int32_t* mq_bounds_[kMqBoundsSlots] = {};        // [n_expert + 2] a batch's expert row bounds (device)
+    int32_t* mq_bounds_h_[kMqBoundsSlots] = {};      // the same, page-locked
+    cudaEvent_t mq_bounds_ev_[kMqBoundsSlots] = {};  // its upload landed (the slot may be reused)
+    void experts_mmq(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     // the non-MXFP4 experts' fallback: native_expert_grouped over batches of the layer's experts whose entries fit the scratch
     static constexpr int kIqBatchEntries = 512;
     bool iq_ = false;

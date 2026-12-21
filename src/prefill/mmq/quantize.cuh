@@ -28,6 +28,13 @@ void swiglu_clamped_quantize_mmq_q8_1_cuda(
         const uint8_t * const * tail_ptrs, const uint8_t * tail_blobs, size_t tail_stride, size_t tail_off,
         const int32_t * tail_bounds, int tail_n, cudaStream_t stream);
 
+// Fused squared ReLU with the model's soft clamp + block_q8_1_mmq quantization (requires ne00 % 4 == 0):
+// x [rows][ne00] floats -> vy as block_q8_1_mmq for weights of type_x. r = limit > 0 ? max(limit*tanh(u/limit), 0) : max(u, 0);
+// y = r*r.
+void relu2_clamped_quantize_mmq_q8_1_cuda(
+        const float * x, void * vy, ggml_type type_x,
+        int64_t ne00, int64_t ne0, int64_t rows, float limit, cudaStream_t stream);
+
 // Same as above, compiled without -use_fast_math (IEEE expf / division; unclamped when limit <= 0).
 void swiglu_clamped_quantize_exact_mmq_q8_1_cuda(
         const float * gate, const float * up, void * vy, ggml_type type_x,
