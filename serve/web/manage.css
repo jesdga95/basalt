@@ -63,7 +63,20 @@ select option, select optgroup { background-color: var(--surface); color: var(--
 .mgr-field select:focus { border-color: var(--accent-line); outline: none; }
 .mgr-field select option { background: var(--basalt-900); color: var(--fg); padding: 8px 10px; }
 .mgr-field .add { display: flex; gap: 8px; align-items: center; max-width: 100%; }
-.mgr-field .add select { flex: 0 1 320px; width: auto; min-width: 0; }
+.mgr-dd { position: relative; flex: 1 1 auto; min-width: 0; }
+.mgr-dd-btn { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg);
+  font: 400 var(--fs-body)/1.2 var(--font-mono); text-align: left; }
+.mgr-dd-btn:hover { border-color: var(--accent-line); }
+.mgr-dd-btn .mgr-chev { flex: none; color: var(--fg-3); }
+.mgr-dd-list { position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 40; max-height: 300px;
+  overflow-y: auto; background: var(--raised); border: 1px solid var(--line); border-radius: 8px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, .5); }
+.mgr-dd-opt { display: block; width: 100%; text-align: left; padding: 9px 12px; font: 400 var(--fs-body)/1.2 var(--font-mono);
+  color: var(--fg); border-bottom: 1px solid var(--line-soft); }
+.mgr-dd-opt:last-child { border-bottom: 0; }
+.mgr-dd-opt:hover { background: var(--basalt-800); }
+.mgr-dd-opt.sel { color: var(--accent); }
 .mgr-field .add { display: flex; gap: 8px; align-items: center; }
 .mgr-field .add select { flex: 1; width: auto; }
 .mgr-field input[type="text"]:focus { border-color: var(--accent-line); outline: none; }

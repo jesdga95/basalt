@@ -21,6 +21,8 @@ let settingsSel = 0;                   // which model entry the settings tab edi
 let pending = [];                      // saved changes that wait for the restart to take effect
 let unreg = null;                      // an unregister armed for its second click: {alias, until}
 let caps = {};                         // the engine's word on a pack: {alias: {modes, kv_supported}}
+let dd = null;                         // an open dropdown: { key } for setting rows, "__add" for the add-a-setting list
+let addPick = {};                      // the add-a-setting picker's chosen key per control id
 let timer = 0, catalogRound = 0, cfgRound = 0;   // one guard per refresher: they run side by side, not in each other's way
 
 const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -185,8 +187,11 @@ function field(sector, path, key, value, choices) {
   let control;
   if (choices && choices.values && choices.values.length) {
     if (!choices.values.includes(String(value ?? ""))) choices.values.unshift(String(value ?? ""));
-    control = `<select id="${id}" data-key="${esc(name)}" data-was="${esc(JSON.stringify(value ?? ""))}">
-      ${choices.values.map(v => `<option value="${esc(v)}"${String(value ?? "") === v ? " selected" : ""}>${esc(v)}</option>`).join("")}</select>`;
+    const cur = String(value ?? "");
+    const chev = `<svg class="mgr-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`;
+    const opts = choices.values.map(v =>
+      `<button type="button" class="mgr-dd-opt${v === cur ? " sel" : ""}" role="option" aria-selected="${v === cur}" data-ddpick="${esc(name)}" data-v="${esc(v)}">${esc(v)}</button>`).join("");
+    control = `<div class="mgr-dd"><button type="button" class="mgr-dd-btn" data-ddopen="${esc(name)}" aria-haspopup="listbox" aria-expanded="${dd === name ? "true" : "false"}">${esc(cur)}${chev}</button>${dd === name ? `<div class="mgr-dd-list" role="listbox">${opts}</div>` : ""}</div>`;
   } else if (typeof value === "boolean") {
     control = `<input id="${id}" type="checkbox" data-key="${esc(name)}" ${value ? "checked" : ""}>`;
   } else {
@@ -213,11 +218,14 @@ function optionsFor(sector) {
 function addControl(sector, path, obj) {
   const missing = optionsFor(sector).filter(o => !Object.keys(obj || {}).includes(o.key));
   if (!missing.length) return "";
-  const id = `mgr-add-${sector}-${path}`.replace(/[^\w-]/g, "_");
+  const ctl = `__add-${sector}-${path}`;
+  const chosen = addPick[ctl] && missing.some(o => o.key === addPick[ctl]) ? addPick[ctl] : missing[0].key;
+  const chev = `<svg class="mgr-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>`;
+  const opts = missing.map(o =>
+    `<button type="button" class="mgr-dd-opt${o.key === chosen ? " sel" : ""}" role="option" aria-selected="${o.key === chosen}" data-ddpickadd="${ctl}" data-k="${esc(o.key)}">${esc(o.key)}</button>`).join("");
   return `<div class="mgr-field add"><span>${esc(BTI18N.t("manage.addSetting"))}</span>
-    <span class="add"><select id="${id}" data-add-sector="${sector}" data-add-path="${path}">
-      ${missing.map(o => `<option value="${esc(o.key)}">${esc(o.key)}</option>`).join("")}</select>
-    <button type="button" class="btn q sm" data-do="add-setting" data-sector="${sector}" data-path="${path}">${esc(BTI18N.t("manage.add"))}</button></span></div>`;
+    <span class="add"><span class="mgr-dd"><button type="button" class="mgr-dd-btn" data-ddopen="${esc(ctl)}" aria-haspopup="listbox" aria-expanded="${dd === ctl ? "true" : "false"}">${esc(chosen)}${chev}</button>${dd === ctl ? `<div class="mgr-dd-list" role="listbox">${opts}</div>` : ""}</span>
+    <button type="button" class="btn q sm" data-do="add-setting" data-sector="${sector}" data-path="${path}" data-addctl="${esc(ctl)}">${esc(BTI18N.t("manage.add"))}</button></span></div>`;
 }
 async function fetchCaps(alias) {
   caps[alias] = null;                                  // asked: the rows draw as text until the answer lands
@@ -295,21 +303,22 @@ function drawSettings() {
 }
 
 /* a change marks the page dirty and keeps the value's original JSON type (a number stays a number, a path a string) */
-function onEdit(input) {
-  const key = input.dataset.key, was = input.dataset.was;
-  const apply = obj => {
-    const parts = key.split(/[\[\].]/).filter(Boolean);
-    let o = obj;
-    for (let i = 0; i < parts.length - 1; i++) {
-      const p = parts[i];
-      o = Array.isArray(o) ? (o[+p] ??= {}) : (o[p] ??= {});
-    }
-    o[parts[parts.length - 1]] = typeOf(input, was);
-  };
-  if (!cfg || !cfg.config) return;
-  apply(cfg.config);
+function setValueByKey(key, value) {
+  if (!cfg || !cfg.config) return false;
+  const parts = key.split(/[\[\].]/).filter(Boolean);
+  let o = cfg.config;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const p = parts[i];
+    o = Array.isArray(o) ? (o[+p] ??= {}) : (o[p] ??= {});
+  }
+  if (o[parts[parts.length - 1]] === undefined) return false;
+  o[parts[parts.length - 1]] = value;
   dirty = true;
   const btn = $('[data-do="save"]'); if (btn) btn.disabled = false;
+  return true;
+}
+function onEdit(input) {
+  if (setValueByKey(input.dataset.key, typeOf(input, input.dataset.was))) drawSettings();
 }
 function typeOf(input, was) {
   if (input.type === "checkbox") return input.checked;
@@ -442,7 +451,7 @@ async function restartNow() {
 
 /* ---------- clicks ---------- */
 document.addEventListener("click", async e => {
-  const t = e.target.closest("[data-do],[data-t]");
+  const t = e.target.closest("[data-do],[data-t],[data-ddopen],[data-ddpick],[data-ddpickadd]");
   if (!t) return;
   if (t.dataset.t) {
     tab = t.dataset.t;
@@ -452,6 +461,20 @@ document.addEventListener("click", async e => {
     if (tab === "settings") refreshConfig();
     return;
   }
+  if (t.dataset.ddopen) { dd = dd === t.dataset.ddopen ? null : t.dataset.ddopen; drawSettings(); return; }
+  if (t.dataset.ddpick) {
+    setValueByKey(t.dataset.ddpick, t.dataset.v);      // the value lands in the entry; Save carries it
+    dd = null;
+    drawSettings();
+    return;
+  }
+  if (t.dataset.ddpickadd) {
+    addPick[t.dataset.ddpickadd] = t.dataset.k;
+    dd = null;
+    drawSettings();
+    return;
+  }
+  if (!e.target.closest(".mgr-dd") && dd) { dd = null; drawSettings(); }
   const act = t.dataset.do;
   if (act === "load" || act === "unload" || act === "sleep" || act === "wake") {
     BTBar.control(act === "load" ? "v1/load" : act === "unload" ? "v1/unload" : act, t.dataset.m);
@@ -507,10 +530,9 @@ document.addEventListener("click", async e => {
   }
   else if (act === "add-setting") {
     const sector = t.dataset.sector, path = t.dataset.path;
-    const sel = $("#" + `mgr-add-${sector}-${path}`.replace(/[^\w-]/g, "_"));
-    if (!sel || !cfg || !cfg.config) return;
-    const key = sel.value;
-    if (!key) return;
+    const key = addPick[t.dataset.addctl];
+    if (!key || !cfg || !cfg.config) return;
+    delete addPick[t.dataset.addctl];
     const o = optionsFor(sector).find(x => x.key === key);
     const numTypes = ["int", "i64", "count", "float", "cost", "sampling", "budget", "video-tokens"];
     const init = o && o.default != null ? o.default
@@ -537,6 +559,10 @@ document.addEventListener("input", e => { if (e.target.closest("#mgr-settings") 
 document.addEventListener("change", e => {
   if (e.target.id === "mgr-model-sel") { settingsSel = +e.target.value; drawSettings(); return; }
   if (e.target.closest("#mgr-settings") && e.target.dataset.key && (e.target.type === "checkbox" || e.target.tagName === "SELECT")) onEdit(e.target);
+});
+
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape" && dd) { dd = null; drawSettings(); }
 });
 
 /* ---- a language switch redraws every tab from the state held ---- */

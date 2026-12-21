@@ -105,7 +105,7 @@ function bootManage({ posts, models } = {}) {
   vm.runInNewContext(source, ctx);
   const view = ctx.BTViews.manage;
   const click = dataset => {
-    const btn = { dataset, closest: sel => (sel === "[data-do],[data-t]" ? btn : null) };
+    const btn = { dataset, closest: sel => (sel.startsWith("[data-do],[data-t],[data-ddopen],[data-ddpick],[data-ddpickadd]") ? btn : null) };
     for (const fn of [...(docListeners.click || [])]) fn({ target: btn });
   };
   const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -221,14 +221,16 @@ async function main() {
                               kv_supported: ["fp8", "int8"], kv_default: "fp8" });
     t.click({ do: "settings", t: "settings" });          // open the Settings tab: its rows draw from the caps
     await t.settle(); await t.settle();
-    const html = t.getEl("#mgr-settings").innerHTML;
-    const at = html.indexOf('data-key="models[0].gpu-mode"');
-    assert.ok(at >= 0, "the gpu-mode row is drawn");
-    const rowTail = html.slice(at, at + 500);
-    assert.ok(rowTail.includes("<select"), "gpu-mode is a select, the engine having answered");
+    let html = t.getEl("#mgr-settings").innerHTML;
+    assert.ok(html.includes('data-ddopen="models[0].gpu-mode"'), "the gpu-mode row is a dropdown");
+    assert.ok(html.includes("this model does not run it"), "the refused current value keeps the engine's reason beside it");
+    t.click({ ddopen: "models[0].gpu-mode" });          // open the list: the modes it accepted are the options
+    await t.settle();
+    html = t.getEl("#mgr-settings").innerHTML;
+    assert.ok(html.includes("mgr-dd-list"), "the open list renders");
     assert.ok(html.includes(">split<"), "the accepted mode is an option");
-    assert.ok(html.includes("this model does not run it"), "the refused current mode carries the engine's reason");
-    assert.ok(html.includes('data-key="models[0].kv"'), "kv drawn");
+    assert.ok(html.includes(">peer<"), "the refused current value stays visible");
+    assert.ok(html.includes('data-ddopen="models[0].kv"'), "kv drawn as a dropdown too");
   }
 
   // ---- a failed model's own refusal is on its row, not behind a blanket word
@@ -251,12 +253,15 @@ async function main() {
     await t.settle(); await t.settle();
     t.click({ do: "settings", t: "settings" });
     await t.settle(); await t.settle();
-    const html = t.getEl("#mgr-settings").innerHTML;
-    const at = html.indexOf('data-key="models[0].vision"');
-    assert.ok(at >= 0, "the vision row is drawn");
-    const rowTail = html.slice(at, at + 400);
-    assert.ok(rowTail.includes("<option"), "vision is a select");
-    assert.ok(rowTail.includes(">off<") && rowTail.includes(">dynamic<"), "both settings are offered, the pack having no say");
+    let html = t.getEl("#mgr-settings").innerHTML;
+    t.click({ ddopen: "models[0].vision" });             // open the list
+    await t.settle(); await t.settle();
+    html = t.getEl("#mgr-settings").innerHTML;
+    const at = html.indexOf('data-ddopen="models[0].vision"');
+    assert.ok(at >= 0, "the vision dropdown opened");
+    const listHead = html.slice(at, at + 600);
+    assert.ok(listHead.includes("mgr-dd-list"), "the open list renders");
+    assert.ok(listHead.includes(">dynamic<") && listHead.includes(">off<"), "both settings are offered");
     assert.ok(html.includes("ships no vision"), "the note says the pack reads no images");
   }
 
