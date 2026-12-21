@@ -207,7 +207,7 @@ public:
                                   core::ConversationSegmentPool* pool) override;
     model::Result save_branch_cells(std::vector<core::ConversationKv>& kv, int64_t positions,
                                     core::ConversationSegmentPool* pool, int64_t kept, bool exchanging) override;
-    std::shared_ptr<core::ConversationPrefix> park_prefix(int64_t positions, int64_t kept) const override;
+    std::shared_ptr<core::ConversationPrefix> park_prefix(int64_t positions, int64_t kept, size_t& unused) const override;
     size_t replaceable_segments(int64_t positions) const override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     int batch_rows() const override { return m_.batch_rows(); }

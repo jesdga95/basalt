@@ -103,6 +103,9 @@ struct ConversationKv {
     int64_t held_from = -1;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
     std::shared_ptr<ConversationPrefix> prefix;
+    // An immutable RAM image may use only the beginning of its owner.
+    // Zero uses the whole prefix. Charge the entire backing in either case.
+    size_t prefix_limit = 0;
     size_t bytes() const {
         return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes() +
                (prefix ? sizeof(ConversationPrefix) + prefix->storage.bytes() : 0);

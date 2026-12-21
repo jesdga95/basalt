@@ -314,8 +314,10 @@ bool SessionRuntime::park_current(basalt::core::ConversationCharge held, int64_t
     const bool local = !to_disk && !disk.enabled() && o.batch == 1 && session().document_checkpoints() &&
                        !o.reproducible && !o.conversation_cache_prefault_mib && live_imgs.empty() && req_imgs.empty();
     const bool shared = local && !session().reuses_restored_cells() && session().replaceable_segments(positions) > 0;
-    auto prefix = shared ? session().park_prefix(positions, kept) : nullptr;
-    const bool ram_room = !to_disk && conversations->make_room({estimate, prefix.get()}, held, warm_credit);
+    size_t unused = 0;
+    auto prefix = shared ? session().park_prefix(positions, kept, unused) : nullptr;
+    const bool ram_room = !to_disk && unused <= SIZE_MAX - estimate &&
+                          conversations->make_room({estimate + unused, prefix.get()}, held, warm_credit);
     release_park_heap();
     if (!to_disk && !ram_room && disk_wants) to_disk = true;
     size_t disk_estimate = estimate + (o.conversation_cache_prefault_mib > 0

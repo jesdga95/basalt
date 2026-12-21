@@ -282,7 +282,8 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     return save_branch_cells(kv, positions, pool, 0, false);
 }
 
-std::shared_ptr<core::ConversationPrefix> Session::park_prefix(int64_t positions, int64_t kept) const {
+std::shared_ptr<core::ConversationPrefix> Session::park_prefix(int64_t positions, int64_t kept, size_t& unused) const {
+    unused = 0;
     if (m_.slots() != 1 || positions <= 0 || positions > backed_) return {};
     auto p = branch_.lock();
     if (!p || !p->host_copy || !p->valid || p->shared) return {};
@@ -290,8 +291,16 @@ std::shared_ptr<core::ConversationPrefix> Session::park_prefix(int64_t positions
     // its predecessor too, since a new token supplies the preceding MTP key.
     const int64_t start = win_rows_ ? std::min(positions, win_pos_) : positions;
     const size_t n = p->storage.size();
-    if (start < 1 || n > cells_bytes(std::min(shared_end_, start - 1)) ||
-        n < park::lendable(positions, kept, cs_, SIZE_MAX) || n >= cells_bytes(positions)) return {};
+    if (start < 1 || !n || n < park::lendable(positions, kept, cs_, SIZE_MAX) ||
+        n >= cells_bytes(positions)) return {};
+    const size_t safe = cells_bytes(std::min(shared_end_, start - 1));
+    if (safe < n) {
+        // After a late edit, keep the intact rows on a full switch. Avoid
+        // pinning more unused data than we would save. A continuation
+        // can still earn a new prefix at its own boundary.
+        if (kept || safe < n - safe) return {};
+        unused = n - safe;
+    }
     return p;
 }
 
@@ -328,8 +337,12 @@ model::Result Session::save_branch_cells(std::vector<core::ConversationKv>& kv, 
     if (!pool && (kept || exchanging) && m_.slots() == 1 && !k.prefix) {
         auto p = branch_.lock();
         const size_t want = park::lendable(positions, kept, cs_, SIZE_MAX);
-        if (p && p->valid && !p->shared && p->storage.size() >= want &&
-            p->storage.size() <= cells_bytes(shared_end_) && p->storage.size() < cells_bytes(positions)) {
+        size_t unused = 0;
+        if (auto retained = park_prefix(positions, kept, unused)) {
+            k.prefix = std::move(retained);
+            if (unused) k.prefix_limit = k.prefix->storage.size() - unused;
+        } else if (p && !p->host_copy && p->valid && !p->shared && p->storage.size() >= want &&
+                   p->storage.size() <= cells_bytes(shared_end_) && p->storage.size() < cells_bytes(positions)) {
             k.prefix = std::move(p);
         } else if (want && (!p || !p->shared)) {
             k.prefix = std::make_shared<core::ConversationPrefix>();
@@ -339,7 +352,7 @@ model::Result Session::save_branch_cells(std::vector<core::ConversationKv>& kv, 
             k.prefix->host_copy = true;
         }
     }
-    const size_t shared = k.prefix ? k.prefix->storage.size() : fresh;
+    const size_t shared = k.prefix ? park::extent(k) : fresh;
     if (fresh) {
         k.prefix = std::make_shared<core::ConversationPrefix>();
         k.prefix->storage.resize_for_overwrite(shared, pool);
@@ -365,6 +378,8 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     const size_t bytes = cells_bytes(positions);
     const bool host = kv.size() == 1 && kv[0].format == kHostBranch;
     const bool partial = host || (kv.size() == 1 && kv[0].format == kBranchFormat);
+    if (!host && kv.size() == 1 && kv[0].prefix_limit)
+        return {model::Status::Error, "mistral5: only a host branch can have a short prefix"};
     if (host && (!kv[0].prefix || kv[0].prefix->shared))
         return {model::Status::Error, "mistral5: a host branch is incomplete"};
     if (kv.size() != 1 || kv[0].cells != positions || kv[0].head_dim != cs_ ||
@@ -373,18 +388,19 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    // Pointer identity plus the write/trim boundary proves these cells
+    // still match. Revoke that proof before copying in case a write fails.
+    const size_t unchanged = host && m_.slots() == 1 && kv[0].prefix->host_copy && branch_.lock() == kv[0].prefix
+        ? std::min(park::extent(kv[0]), cells_bytes(std::min(backed_, shared_end_))) : 0;
     if (shared_end_ && (host || !partial || branch_.lock() != kv[0].prefix) && !release_cells(0))
         return {model::Status::Error, "mistral5: preserving a branch before restore failed"};
-    const auto copy = [&](const uint8_t* p, size_t n, size_t at) {
-        return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
-    };
-    if (!(partial ? park::restore(kv[0], copy) : kv[0].k.visit(0, bytes, copy)))
+    if (!park::upload(kv[0], cells_, bytes, stream_, unchanged))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
     // A complete restore established identity even after a conversation
     // switch. Re-arm the same first-write and unmap checks used after save.
     if (host && m_.slots() == 1) {
         branch_ = kv[0].prefix;
-        shared_end_ = (int64_t) ((kv[0].prefix->storage.size() + cs_ - 1) / cs_);
+        shared_end_ = (int64_t) ((park::extent(kv[0]) + cs_ - 1) / cs_);
     }
     return {};
 }
