@@ -588,6 +588,7 @@ bool ensure_decode_dyn_smem(size_t smem) {
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
+    check_prior("gqa decode attention");
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
     const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
     int tiles_max = 0;
