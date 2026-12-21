@@ -347,24 +347,31 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         // Scores may fit only 32 or 64 rows at long context. The selection
         // buffer fits w.pass rows independently. Queue complete lists there
         // and run many one-block attention rows together on the same stream.
+        const bool screen = panels && kb == (1 << 20) && g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer();
         int queued = 0;
         for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
             const int n = std::min(pass, row0 + nrows - r0);
             const int64_t live = prompt_end - rows + r0 + n;
-            if (panels && n % 32 == 0)
-                idx_panel_scores(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, n, g_.top_k,
-                                 panels, (int) live, w.scores, (int) kb, stream_);
-            else if (n == 32 && H == 4 && prompt_end && kb >= 524288 && segs_.empty())
-                idx_scores_packed(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, g_.top_k,
-                                  index, kb, w.scores, w.iq, stream_);
-            else
-                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                           kb, stream_, fragments);
-            // Balance full prompt selection slices only. Captured windows keep the bucket.
-            const bool balance = (kb == 262144 && n == 64 && live <= 229376) ||
-                                 (kb == 524288 && n == 32) || (kb == 1048576 && (n == 16 || n == 32));
-            const int64_t bound = balance && live > kb / 2 && segs_.empty() ? live : kb;
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, bound, w.sel + (size_t) queued * g_.top_k, w.top_scr, stream_);
+            int32_t* selected = w.sel + (size_t) queued * g_.top_k;
+            const bool screened = screen && n == 32 &&
+                idx_panel_select(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, panels,
+                                 (int) live, w.scores, (int) kb, selected, w.top_scr, stream_);
+            if (!screened) {
+                if (panels && n % 32 == 0)
+                    idx_panel_scores(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, n, g_.top_k,
+                                     panels, (int) live, w.scores, (int) kb, stream_);
+                else if (n == 32 && H == 4 && prompt_end && kb >= 524288 && segs_.empty())
+                    idx_scores_packed(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, g_.top_k,
+                                      index, kb, w.scores, w.iq, stream_);
+                else
+                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
+                               kb, stream_, fragments);
+                // Balance full prompt selection slices only. Captured windows keep the bucket.
+                const bool balance = (kb == 262144 && n == 64 && live <= 229376) ||
+                                     (kb == 524288 && n == 32) || (kb == 1048576 && (n == 16 || n == 32));
+                const int64_t bound = balance && live > kb / 2 && segs_.empty() ? live : kb;
+                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, bound, selected, w.top_scr, stream_);
+            }
             if (use_q8) {
                 sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
                                  w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);

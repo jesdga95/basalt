@@ -283,6 +283,10 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
 /// Score a 32-aligned subrange of the prepared queries. The dense stride ld is even and live bounds pos[r]+1.
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int ld, void* stream);
+/// Screen one full 32-row, four-head prompt slice in the 1M bucket. Select 2,048 positions in ascending order.
+/// Uses the ordinary score and selector buffers. False leaves selection to the caller's regular path.
+bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int live,
+                      float* scores, int ld, int32_t* sel, void* scratch, void* stream);
 /// Exactly 32 prompt rows, four heads, score stride max_keys. Requires 16 KiB of separate query scratch.
 void idx_scores_packed(const float* qf, const float* qw, const int32_t* pos, int top_k, const SdsaCache& c,
                        int64_t max_keys, float* scores, float* packed, void* stream);
