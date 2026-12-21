@@ -77,7 +77,7 @@ bool MuseGlimmerModel::tensor_open(const model::GpuCards& cards, std::string& er
     }
     if (!tensor_fits(pack_.geo, err)) return false;
     tensor_ = true;
-    tensor_devs_ = {cards.cards[0].index, cards.cards[1].index};
+    tensor_devs_ = {cards.cards[0].device, cards.cards[1].device};
     kernels::wgemm::plan_device(tensor_devs_[0]);
     core::plan_sms_device(tensor_devs_[0]);
     int tried = 0;
