@@ -128,6 +128,17 @@ void write_format(int rows) {
     mg::attn_prep(p, rows, nullptr);
     ck(cudaDeviceSynchronize());
     const std::vector<uint8_t> kc = down(ck_, zero.size()), vc = down(cv_, zero.size());
+    // Repeat after wrapping the ring. Warming the preceding cells must not change the writes.
+    const auto query = down(dout, q.size());
+    for (int r = 0; r < rows; ++r) pos[r] += (int) cap;
+    ck(cudaMemcpy(dp, pos.data(), rows * sizeof(int32_t), cudaMemcpyHostToDevice));
+    ck(cudaMemset(ck_, 0xEE, zero.size()));
+    ck(cudaMemset(cv_, 0xEE, zero.size()));
+    p.warm_keys = 2 * cap;
+    mg::attn_prep(p, rows, nullptr);
+    ck(cudaDeviceSynchronize());
+    check(query == down(dout, q.size()) && kc == down(ck_, zero.size()) && vc == down(cv_, zero.size()),
+          "warming a wrapped cache preserves the queries and key/value cells with rotary disabled");
     bool v_exact = true, k_close = true, pad_kept = true;
     double worst = 0;
     for (int r = 0; r < rows; ++r) {
