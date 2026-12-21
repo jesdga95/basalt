@@ -152,7 +152,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, 
     uint64_t sum = 0;
     work_layout(w, g, rows, context, nullptr, &sum, joined);
     sum += mx::act_bytes(R, wide);
-    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 4 * (uint64_t) (g.n_expert + 1) * 4 + 2 * (uint64_t) P * 4 + 6 * 256;
+    sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 4 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += mx::act_bytes(R, LT);
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += (uint64_t) R * g.n_embd * 2 + kBlasWorkspace;
@@ -176,7 +176,7 @@ cudaError_t PromptPath::alloc_all() {
     blk1_ = (int32_t*) a(8);
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
-    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4);
+    eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4), eb_.exp = (int32_t*) a((size_t) P * 4);
     eb_.split_plan = (int32_t*) a(2 * (size_t) (g.n_expert + 1) * sizeof(int32_t));
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
@@ -904,7 +904,7 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     const int NE = g.n_expert;
     if (selective_rows_) {
         if (pending_ != -1) throw std::runtime_error("an expert group is still pending");
-        bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, nullptr, st);
+        bk::moe_sort(ids, rows, g.n_used, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
         const int ready = stage_active(l, rows, st);
         run_group(l, rows, out, eb_.split_plan, ready, st);
         return;
