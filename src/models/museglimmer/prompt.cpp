@@ -36,11 +36,15 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
-    x_ = c.take<float>(C * E), tmp_ = c.take<float>(C * E), mlp_ = c.take<float>(C * E);
+    // The two projection outputs are dead during attention. Size their storage
+    // for one pair of expanded key and value planes, shared by every layer.
+    const size_t plane = std::max(C * E, (size_t) stage_cells * kd / 2);
+    stage_bytes_ = plane * sizeof(float);
+    x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
     // qp_ is dead and holds STQ's single-matrix hi_in[0]; during the MLP all three (qp_ + qg_ + att_) are dead and hold
     // both hi_in[0..1] and hi_down, saving ~130 MiB per card without touching attention/MLP lifetimes.
@@ -85,10 +89,10 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq)
     }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq);
+    p.layout(c, g, drafter, has_stq, stage_cells);
     return c.at;
 }
 
@@ -163,7 +167,8 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq;
     Carve c;
-    layout(c, m_->geo(), use_draft, has_stq);
+    const int64_t cells = !m_->cut().split() && m_->kv_type() == KvType::I8 ? m_->context() : 0;
+    layout(c, m_->geo(), use_draft, has_stq, cells);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -171,7 +176,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq);
+    layout(c, m_->geo(), use_draft, has_stq, cells);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -262,6 +267,11 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
+        if (a.kv_type == KvType::I8 && !m.cut().split()) {
+            a.stage_k = tmp_;
+            a.stage_v = mlp_;
+            a.stage_bytes = stage_bytes_;
+        }
         attn_prompt(a, rows, st);
         if (w.stq_o.blob) {
             stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);

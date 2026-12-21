@@ -93,6 +93,45 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
     ck(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
     mg::attn_prompt(a, rows, nullptr);
     ck(cudaMemcpy(again.data(), dout, again.size() * 4, cudaMemcpyDeviceToHost));
+    if (type == mg::KvType::I8) {
+        const size_t bytes = (size_t) std::min<int64_t>(keys, cap) * KV * HD * 2;
+        void *sk, *sv;
+        ck(cudaMalloc(&sk, bytes));
+        ck(cudaMalloc(&sv, bytes));
+        for (int pass : {0, 1, 1, 0}) {
+            a.stage_k = sk;
+            a.stage_v = sv;
+            a.stage_bytes = bytes - (pass ? 0 : 1);
+            ck(cudaMemset(sk, 0x7f, bytes));
+            ck(cudaMemset(sv, 0x7f, bytes));
+            cudaEvent_t t, u;
+            ck(cudaEventCreate(&t));
+            ck(cudaEventCreate(&u));
+            ck(cudaEventRecord(t));
+            for(int i=0;i<4;i++) mg::attn_prompt(a,rows,nullptr);
+            ck(cudaEventRecord(u));
+            ck(cudaEventSynchronize(u));
+            float ms=0;
+            ck(cudaEventElapsedTime(&ms,t,u));
+            ck(cudaEventDestroy(t)); ck(cudaEventDestroy(u));
+            ck(cudaMemcpy(again.data(),dout,out.size()*4,cudaMemcpyDeviceToHost));
+            unsigned k=0,v=0;
+            ck(cudaMemcpy(&k,sk,4,cudaMemcpyDeviceToHost));
+            ck(cudaMemcpy(&v,sv,4,cudaMemcpyDeviceToHost));
+            const bool used = k!=0x7f7f7f7fu && v!=0x7f7f7f7fu;
+            const bool same = !std::memcmp(out.data(),again.data(),out.size()*4);
+            std::printf("rows %d keys %lld stage %d used %d exact %d ms %.4f\n",
+                        rows,(long long)keys,pass,used,same,ms/4);
+            if (!same || (used != (pass != 0))) std::exit(1);
+        }
+        cudaFree(sk);
+        cudaFree(sv);
+        a.stage_k = a.stage_v = nullptr;
+        if (rows == 2048) {
+            cudaFree(dq), cudaFree(dg), cudaFree(dout), cudaFree(dk), cudaFree(dv);
+            return;
+        }
+    }
     // the reference on every 7th row (and the last): fp16 q, k, v as the kernel reads them, everything else in double
     double max_err = 0, sum_sq = 0, ref_sq = 0;
     std::vector<double> s;
@@ -139,15 +178,23 @@ void run(const char* name, int window, int64_t cap, int64_t pos0, int rows, doub
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no GPU\n");
         return 77;
     }
+    if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) {
+        run("ring",2048,4096,4095,2048,0.25,mg::KvType::I8);
+        for (int keys : {2048,4096,16384,32768,65536,106496,131072}) {
+            run("stage",0,keys,keys-2048,2048,0.25,mg::KvType::I8);
+        }
+        return 0;
+    }
     run("sliding window 2048, ring of 4128, rows 3000..3299", 2048, 4128, 3000, 300, 0.25);
     run("global, rows 2048..2347 over every key", 0, 2048 + 300, 2048, 300, 0.25);
     run("global, sharp scores, rows 0..199", 0, 200, 0, 200, 0.6);
+    run("int8, short ring with partial last tile", 2048, 4128, 0, 129, 0.25, mg::KvType::I8);
     run("int8, global, both sides of a tile boundary", 0, 128, 29, 68, 0.25, mg::KvType::I8);
     run("int8, sliding window, ring wrap", 2048, 4128, 4093, 99, 0.25, mg::KvType::I8);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
