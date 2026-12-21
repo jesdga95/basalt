@@ -200,6 +200,7 @@ inline double peer_stripe_share(double main_gbps, double peer_gbps, bool uniform
 
 constexpr double kPeerBwPenaltyScale = 400.0;   // LRU age handicap (lookups) per unit of (main_bw / peer_bw - 1) slowdown
 constexpr double kPeerLoadBiasScale = 320.0;    // max LRU age shift (lookups) from per-layer load skew
+constexpr double kPeerMainLoadFrac = 0.20;      // main-card non-routed work share of window GPU routed hits
 
 /// Whether a promotion into the second card is preferred over the main card, combining LRU victim age
 /// with memory-bandwidth ratio and per-layer EMA load balance for uniform-blob layers (falling back to
@@ -211,7 +212,8 @@ inline bool prefer_peer_promotion(uint64_t peer_stamp, uint64_t main_stamp, bool
     if (!uniform_blobs || main_gbps <= 0.0 || peer_gbps <= 0.0) return peer_stamp + kPeerMoveAge < main_stamp;
     const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
     const int64_t base_pen = ratio < 1.0 ? (int64_t) ((1.0 / ratio - 1.0) * kPeerBwPenaltyScale) : 0;
-    const double lm = (double) ema_main + 1.0;
+    const double tot = (double) ema_main + (double) ema_peer;
+    const double lm = (double) ema_main + std::max(1.0, tot * kPeerMainLoadFrac);
     const double lp = (double) ema_peer / ratio;
     const double imb = (lm - lp) / std::max(1.0, lm + lp);
     const int64_t load_bias = (int64_t) std::llround(imb * kPeerLoadBiasScale);
@@ -221,17 +223,21 @@ inline bool prefer_peer_promotion(uint64_t peer_stamp, uint64_t main_stamp, bool
     return age_diff + load_bias > base_pen;
 }
 
-constexpr double kPeerMainLoadOffset = 1.5;     // main-card expert-equivalent offset for shared-expert / dense work
-constexpr double kPeerRebalanceThreshold = 2.0; // sustained normalized load skew (experts) that triggers one background swap
+constexpr double kPeerMainLoadOffset = 1.5;     // minimum main-card expert-equivalent offset for shared-expert / dense work
+constexpr double kPeerRebalanceThreshold = 2.0; // minimum normalized load skew (experts) that triggers one background swap
+constexpr double kPeerRebalanceFrac = 0.20;     // proportional skew hysteresis across wide decode windows
 
-/// Per-layer active rebalance direction: +1 moves one hot expert main -> peer, -1 moves peer -> main, 0 holds.
+/// Per-layer active background rebalance direction: +1 moves one hot main-card copy onto the peer in the background
+/// (zero CPU misses) when the main card is overloaded, 0 holds. Peer-to-main relief stays on natural promotions via
+/// prefer_peer_promotion() so hot peer experts are never evicted to RAM to force a CPU miss.
 inline int peer_rebalance_dir(double main_gbps, double peer_gbps, float ema_main, float ema_peer) {
     if (main_gbps <= 0.0 || peer_gbps <= 0.0) return 0;
     const double ratio = std::clamp(peer_gbps / main_gbps, 0.1, 4.0);
-    const double lm = (double) ema_main + kPeerMainLoadOffset;
+    const double tot = (double) ema_main + (double) ema_peer;
+    const double lm = (double) ema_main + std::max(kPeerMainLoadOffset, tot * kPeerMainLoadFrac);
     const double lp = (double) ema_peer / ratio;
-    if (lm - lp > kPeerRebalanceThreshold) return 1;
-    if (lp - lm > kPeerRebalanceThreshold) return -1;
+    const double thr = std::max(kPeerRebalanceThreshold, tot * kPeerRebalanceFrac);
+    if (lm - lp > thr) return 1;
     return 0;
 }
 

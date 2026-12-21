@@ -862,82 +862,35 @@ void ExpertTier::rebalance_peer(int layer, const int32_t* ids, int k) {
     double main_gbps = 0.0, peer_gbps = 0.0;
     peer_bandwidths(layer, main_gbps, peer_gbps);
     const int dir = core::policy::peer_rebalance_dir(main_gbps, peer_gbps, ema_main_[(size_t) layer], ema_peer_[(size_t) layer]);
-    if (dir == 0) return;
+    if (dir <= 0) return;
     const size_t base = (size_t) layer * n_expert_;
     const uint64_t slot_stride = s_.layers[(size_t) layer].blob_bytes;
-    if (dir > 0) {
-        // Main card overloaded: move one hot active main copy onto the peer, evicting the peer's coldest idle home.
-        int hot_m = -1;
-        uint16_t hot_looks = 0;
-        for (int i = 0; i < k; ++i) {
-            const int e = ids[i];
-            if (e < 0 || e >= n_expert_) continue;
-            const int32_t ms = res_[base + e];
-            if (ms < 0 || busy_[(size_t) ms] || !pinned(layer, e)) continue;
-            const uint16_t lv = looks_.empty() ? 1 : looks_[base + e];
-            if (hot_m < 0 || lv > hot_looks) { hot_m = e; hot_looks = lv; }
-        }
-        uint64_t oldest = ~0ull;
-        uint16_t best_looks = 0;
-        const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks) : -1;
-        if (slot < 0 || (!looks_.empty() && best_looks > hot_looks)) return;
-        const int32_t out_e = peer_owner_[(size_t) slot];
-        const int32_t place = spare_[(size_t) layer];
-        spare_[(size_t) layer] = -1;
-        const int rank = (int) (slot - (int64_t) layer * homes_.peer);
-        const int32_t local = peer_local_of(layer, rank);
-        peer_moves_.push_back({layer, hot_m, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
-                               ram_ptr(layer, hot_m), slot_stride, slot_stride});
-        peer_moves_.back().card = peer_card_of(layer, rank);
-        peer_owner_[(size_t) slot] = hot_m;
-        ema_main_[(size_t) layer] = std::max(0.0f, ema_main_[(size_t) layer] - 1.0f);
-        ema_peer_[(size_t) layer] += 1.0f;
-        ++promoted_;
-        return;
-    }
-    // Peer card overloaded: displace one hot active peer home to RAM (to promote onto main) with a cold idle main copy.
-    int32_t hot_slot = -1;
+    // Main card overloaded: move one hot active main copy onto the peer, evicting the peer's coldest idle home.
+    int hot_m = -1;
     uint16_t hot_looks = 0;
-    for (int64_t s = (int64_t) layer * homes_.peer; s < (int64_t) (layer + 1) * homes_.peer; ++s) {
-        const int32_t po = peer_owner_[(size_t) s];
-        if (stamp_[base + po] != tick_) continue;
-        const uint16_t lv = looks_.empty() ? 1 : looks_[base + po];
-        if (hot_slot < 0 || lv > hot_looks) { hot_slot = (int32_t) s; hot_looks = lv; }
+    for (int i = 0; i < k; ++i) {
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_) continue;
+        const int32_t ms = res_[base + e];
+        if (ms < 0 || busy_[(size_t) ms] || !pinned(layer, e)) continue;
+        const uint16_t lv = looks_.empty() ? 1 : looks_[base + e];
+        if (hot_m < 0 || lv > hot_looks) { hot_m = e; hot_looks = lv; }
     }
-    if (hot_slot < 0) return;
-    int cold_m = -1;
-    uint64_t best_st = ~0ull;
-    uint16_t best_lv = std::numeric_limits<uint16_t>::max();
-    auto scan_cold = [&](int64_t lo, int64_t n) {
-        for (int64_t s = lo; s < lo + n; ++s) {
-            if (busy_[(size_t) s]) continue;
-            const int32_t o = owner_[(size_t) s];
-            if (o < 0 || res_[base + o] != s || !pinned(layer, o)) continue;
-            const uint64_t st = stamp_[base + o];
-            if (st == tick_) continue;
-            if (!looks_.empty()) {
-                const uint16_t lv = looks_[base + o];
-                if (cold_m < 0 || core::policy::yields_before(lv, st, best_lv, best_st)) { best_lv = lv; best_st = st; cold_m = o; }
-            } else if (st < best_st) {
-                best_st = st;
-                cold_m = o;
-            }
-        }
-    };
-    scan_cold(base_lo_[(size_t) layer], live_n(layer));
-    if (ext_per_layer_) scan_cold(base_slots() + (int64_t) layer * ext_per_layer_, ext_per_layer_);
-    if (cold_m < 0 || (!looks_.empty() && best_lv > hot_looks)) return;
-    const int32_t hot_p = peer_owner_[(size_t) hot_slot];
+    uint64_t oldest = ~0ull;
+    uint16_t best_looks = 0;
+    const int32_t slot = hot_m >= 0 ? oldest_peer_slot(layer, oldest, best_looks) : -1;
+    if (slot < 0 || (!looks_.empty() && best_looks > hot_looks)) return;
+    const int32_t out_e = peer_owner_[(size_t) slot];
     const int32_t place = spare_[(size_t) layer];
     spare_[(size_t) layer] = -1;
-    const int rank = (int) (hot_slot - (int64_t) layer * homes_.peer);
+    const int rank = (int) (slot - (int64_t) layer * homes_.peer);
     const int32_t local = peer_local_of(layer, rank);
-    peer_moves_.push_back({layer, cold_m, hot_p, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
-                           ram_ptr(layer, cold_m), slot_stride, slot_stride});
+    peer_moves_.push_back({layer, hot_m, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride,
+                           ram_ptr(layer, hot_m), slot_stride, slot_stride});
     peer_moves_.back().card = peer_card_of(layer, rank);
-    peer_owner_[(size_t) hot_slot] = cold_m;
-    ema_peer_[(size_t) layer] = std::max(0.0f, ema_peer_[(size_t) layer] - 1.0f);
-    ema_main_[(size_t) layer] += 1.0f;
+    peer_owner_[(size_t) slot] = hot_m;
+    ema_main_[(size_t) layer] = std::max(0.0f, ema_main_[(size_t) layer] - 1.0f);
+    ema_peer_[(size_t) layer] += 1.0f;
     ++promoted_;
 }
 }  // namespace basalt::core
