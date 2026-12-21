@@ -60,14 +60,16 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr int64_t kStageCells = 0;   // Split inference never expands the prompt's K and V buffers.
 constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what its first launches load
 
-// The main card's own part: the embedding, the head, the final norm and the drafter when it runs (the image encoder's
-// weights are not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later
-// card's, every session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it
-// borrows.
-uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft) {
+// The main card's own part: the head, the final norm and the drafter when it runs (the token embedding stays in
+// mapped page-locked RAM unless host pinning fell back to VRAM, and the image encoder's weights are staged in RAM),
+// the head's scratch and the side scratch beyond a later card's, every session's own buffers and fixed region, and
+// the image encoder's room beyond the prompt path's buffers it borrows.
+uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft, bool embd_in_vram = false) {
     const Geometry& g = pack.geo;
     uint64_t n = 0;
-    for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
+    if (embd_in_vram)
+        if (const TensorRef* r = pack.find("token_embd.weight")) n += r->bytes;
+    for (const char* t : {"token_embd.scale", "output.weight", "output.scale"})
         if (const TensorRef* r = pack.find(t)) n += r->bytes;
     if (draft) n += drafter_card_bytes(pack);
     n += (uint64_t) g.n_embd * 4;   // the final norm's factors
@@ -93,7 +95,8 @@ uint64_t main_reserve(const model::LoadRequest& req) {
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     const int n = std::max(flags_.sessions, 1);
     const bool draft = flags_.draft && pack_.geo.draft.layers > 0;
-    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, kv_, n, flags_.vision, draft),
+    return split_spec_of(pack_, split_want_, kv_, c,
+                         main_fixed_bytes(pack_, kv_, n, flags_.vision, draft, !embedding_in_ram()),
                          card_fixed_bytes(pack_.geo, split_want_, n, draft, pack_.has_stq), main_reserve(flags_));
 }
 
@@ -112,7 +115,8 @@ bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector
 
 std::string MuseGlimmerModel::split_part(size_t card) const {
     if (card != 0) return {};
-    return "embedding, head" + std::string(vis_.staged() ? ", image encoder's room" : "");
+    return std::string(embedding_in_ram() ? "head" : "embedding, head") +
+           std::string(vis_.staged() ? ", image encoder's room" : "");
 }
 
 // Each card's fit at the context once the weights are on: what it still allocates (the main card its shared scratch, the
@@ -169,9 +173,10 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     for (const model::KvFloorLaid& l : laid) floor_extras_.push_back(l.extra);
     floor_shape_ = floor_shapes_[0];
     ctx_ = want;
-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s over %d cards; context %lld x %d sessions",
+    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s over %d cards, %.2f GiB of embedding in %s; context %lld x %d sessions",
                       (double) weight_bytes_ / (double) (1ull << 30), pack_.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4 as the release stores them",
-                      cut_.cards(), (long long) ctx_, n_sess);
+                      cut_.cards(), (double) embd_bytes_ / (double) (1ull << 30), embedding_in_ram() ? "page-locked RAM" : "VRAM",
+                      (long long) ctx_, n_sess);
     return {};
 }
 
@@ -207,6 +212,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
     }
+    if (const TensorRef* te = pack.find("token_embd.weight")) p.host.pinned += te->bytes;
     p.host.available = ask.host_available;
 }
 

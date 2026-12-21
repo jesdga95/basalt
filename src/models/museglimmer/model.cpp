@@ -1,6 +1,6 @@
-// src/models/museglimmer/model.cpp - loads a Muse Glimmer pack: every weight to the main card as the release stores it, the
-// norms' BF16 weights made fp32 factors, the context sized from what the weights leave, the sessions' caches from the KV
-// pool.
+// src/models/museglimmer/model.cpp - loads a Muse Glimmer pack: projections and head to the main card as the release
+// stores them, the token embedding in mapped page-locked host RAM (with VRAM fallback), the norms' BF16 weights made
+// fp32 factors, the context sized from what the weights leave, the sessions' caches from the KV pool.
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
@@ -13,6 +13,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/mapped_table.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -159,6 +160,7 @@ MuseGlimmerModel::~MuseGlimmerModel() {
         const core::OnDevice on(d);
         cudaFree(p);
     }
+    if (embd_host_) cudaFreeHost(embd_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -298,15 +300,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     kv_ = kv_type_of(req.kv);
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    // [split] the cut before the weights: each layer's weights and cells on its card
-    cut_ = CardCut{};
-    cut_.n_layers = g.n_layers;
-    cut_.devices = {device_};
-    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
-        split_want_ = want;
-        split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
-        if (!split_open(req.gpus, err)) return {model::Status::Error, err};
-    }
     desc_.arch = "museglimmer";
     desc_.n_layers = g.n_layers;
     desc_.n_embd = g.n_embd;
@@ -319,7 +312,46 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const int64_t E = g.n_embd, Vr = g.vocab_rows();
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd;
 
-    if (!mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err)) return fail(err);
+    // the token embedding: NVFP4 planes in mapped page-locked host memory, gathered by the card (or in VRAM when host
+    // pinning fails, e.g. under WSL2's ~1 GiB pinned budget). Allocated before split_open so split sizing knows whether
+    // the table sits in RAM or VRAM.
+    {
+        namespace nvfp4p = basalt::kernels::nvfp4p;
+        const TensorRef* t = pack_.find("token_embd.weight");
+        if (!t || t->type != kTypeNvfp4Planes || t->bytes != (uint64_t) nvfp4p::bytes(Vr, E) || t->shape.size() != 2 ||
+            (int64_t) t->shape[0] != E || (int64_t) t->shape[1] != Vr || !nvfp4p::fits(Vr, E))
+            return fail("token_embd.weight" +
+                        std::string(t ? " is not NVFP4_PLANES [" + std::to_string(Vr) + "][" + std::to_string(E) + "]" : " is missing"));
+        core::LoadItem it;
+        it.file = file;
+        it.off = t->offset;
+        it.bytes = t->bytes;
+        core::MappedTable embd;
+        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt museglimmer", "the token embedding",
+                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
+            return fail(err);
+        embd_host_ = static_cast<uint8_t*>(embd.host);
+        embd_bytes_ = t->bytes;
+        embd_.w = static_cast<const uint8_t*>(embd.dev);
+        embd_.rows = Vr;
+        embd_.K = E;
+        if (embd.in_vram()) weight_bytes_ += t->bytes;
+        reads.add(it);
+        embd_.scale = small_f32("token_embd.scale", reads, file, err);
+        if (!embd_.scale) return fail(err);
+    }
+
+    // [split] the cut before the weights: each layer's weights and cells on its card
+    cut_ = CardCut{};
+    cut_.n_layers = g.n_layers;
+    cut_.devices = {device_};
+    if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
+        split_want_ = want;
+        split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
+        if (!split_open(req.gpus, err)) return {model::Status::Error, err};
+    }
+
+    if (!mat("output", Vr, E, reads, file, head_, err)) return fail(err);
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
@@ -448,8 +480,9 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return {model::Status::Error, e};
     floor_extras_ = {laid[0].extra};
     ctx_ = want;
-    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card (projections, embedding and head); context %lld x %llu sessions, %s KV",
+    basalt::log::info("basalt museglimmer", "weights: %.2f GiB of %s on the card, %.2f GiB of embedding in %s; context %lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, pack_.has_stq ? "STQ_PAIR1 + NVFP4" : "NVFP4 as the release stores them",
+                      (double) embd_bytes_ / (double) kGiB, embedding_in_ram() ? "page-locked RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     return {};
 }
@@ -576,6 +609,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.total = ask.cards[0].total;
     for (const auto& [name, t] : pack.tensors) {
         if (name.starts_with("dflash.") || name.starts_with("v.")) continue;   // drafter below; vision staged in RAM
+        if (name == "token_embd.weight") {   // mapped host memory
+            p.host.pinned += t.bytes;
+            continue;
+        }
         if (t.type == kTypeBF16) {   // a norm: its fp32 factors
             c.weights += core::cuda_malloc_bytes(t.bytes * 2);
             continue;

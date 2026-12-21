@@ -231,9 +231,10 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
     return {};
 }
 
-// the KV format and the weights' placement (a community row reads both): every weight on the card
+// the KV format and the weights' placement (a community row reads both)
 std::string Session::info_words() const {
-    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) + " host_weight_bytes=0 host_embedding_bytes=0 " +
+    return std::string("kv=") + kv_name(m_.kv_type()) + " gpu_weight_bytes=" + std::to_string(m_.weight_bytes()) +
+           " host_weight_bytes=0 host_embedding_bytes=" + std::to_string(m_.embedding_in_ram() ? m_.embedding_bytes() : 0) + " " +
            program::spill_words({});
 }
 

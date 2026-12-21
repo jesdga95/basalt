@@ -80,7 +80,8 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 
 ## Memory
 
-Weights 14.6 GiB on the main card. Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
+Weights 13.9 GiB on the main card (`NVFP4`); the token embedding (`0.70 GiB`) stays in mapped page-locked host RAM and
+the card gathers its rows (falling back to VRAM if host pinning fails). Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
 a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with `--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
@@ -137,7 +138,7 @@ with its time in the prompt, each 2 x 2 square of its patches averaged as the re
 ## Several cards
 
 `--gpu 0,1 --gpu-mode split` (up to 8 cards) divides the layers in order: each card holds its layers' weights and their
-cells, the main card also the embedding, the head, sampling and the drafter. Without `--gpu-share` the main card takes every layer it has
+cells, the main card also the head, sampling and the drafter (the token embedding stays in mapped page-locked RAM). Without `--gpu-share` the main card takes every layer it has
 room for at the context and the later cards the rest, so a model that nearly fits one card keeps its decode speed there;
 `--gpu-share` divides by the shares instead. The split's tokens and logits are bitwise those of one card, at every
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions

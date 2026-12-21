@@ -1,6 +1,6 @@
-// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: every weight on the main card as the release stores it
-// (NVFP4 planes: the attention's stacked [q; gate; k; v] and output projections, the MLP, the token embedding and the
-// head), the norms as fp32 factors made from their BF16 weights at load.
+// src/models/museglimmer/model.hpp - a loaded Muse Glimmer pack: projections and head on the main card as the release
+// stores them (NVFP4 planes or STQ_PAIR1), the token embedding in mapped page-locked host RAM (with VRAM fallback),
+// and the norms as fp32 factors made from their BF16 weights at load.
 #pragma once
 
 #include "basalt/core/pooled_kv.hpp"
@@ -97,6 +97,8 @@ public:
     /// Each layer's projection bytes on the card (the server's weight map).
     const std::vector<uint64_t>& layer_bytes() const { return layer_bytes_; }
     uint64_t weight_bytes() const { return weight_bytes_; }   ///< the card's weight bytes (the load log's figure)
+    bool embedding_in_ram() const { return embd_host_ != nullptr; }
+    uint64_t embedding_bytes() const { return embd_bytes_; }
     int verify_rows() const { return museglimmer::verify_rows(pack_, flags_, cut_.split()); }
     int window_rows() const { return std::max(verify_rows(), museglimmer::window_rows(sessions())); }
     /// [split] Where the layers run (split.hpp): one card unless gpu-mode split.
@@ -144,6 +146,8 @@ private:
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;
+    uint8_t* embd_host_ = nullptr;           ///< mapped page-locked token_embd.weight, freed with cudaFreeHost (null if in VRAM)
+    uint64_t embd_bytes_ = 0;                ///< byte size of token_embd.weight
     std::unique_ptr<DraftWeights> draft_;
     float* output_norm_ = nullptr;
     std::vector<RopeTab> rope_swa_;          ///< per card
