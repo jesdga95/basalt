@@ -752,6 +752,8 @@ private:
     /// each card's KV floor pages no session maps (its reservoir's free pages)
     std::vector<basalt::model::ModelSession::CardKv> kv_unmapped_by_card();
     std::string kv_line(int b);
+    int64_t kv_spare_bytes(const KvSide& sd, int64_t floor_slots = -1);
+    int slot_kv_fits_after(int b, int64_t positions, int freed_b);
     size_t running_bytes(int b);
     bool slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e);
     bool slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e);
