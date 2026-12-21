@@ -248,6 +248,9 @@ bool SessionRuntime::next_batch_window() {
                           newest, (long long) bs[(size_t) newest].p);
         end_slot(newest, "room");
         pool_ready_[(size_t) newest] = 1;
+        // The last active slot left: the next batch must start its own grace, not inherit the expired one. While other
+        // slots remain blocked in this batch the timer stays expired so they end newest-first without another wait.
+        if (!batch_running()) swapped_room_since_ = Clock::time_point{};
         std::fflush(stdout);
         sched_note();
         return true;

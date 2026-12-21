@@ -189,6 +189,23 @@ void test_swapped_slot_that_cannot_resume_ends_instead_of_spinning() {
     CHECK(h.rt->pool_waiting() == 0);
 }
 
+void test_new_batch_gets_a_fresh_grace_after_the_previous_batch_drains() {
+    Harness h(1);
+    h.swapped(0, 1000);
+    h.sh->small_limit = 500;
+    CHECK(h.rt->next_batch_window());                     // starts the grace
+    CHECK(h.rt->swapped_room_since_.time_since_epoch().count() != 0);
+    h.rt->swapped_room_since_ = Clock::now() - std::chrono::seconds(10);
+    CHECK(h.rt->next_batch_window());                     // grace expired: the request ends with `room`
+    CHECK(!h.rt->bs[0].active && !h.rt->bs[0].swapped);
+    CHECK(h.rt->swapped_room_since_.time_since_epoch().count() == 0);   // the drained batch leaves no stale timer
+    // A new batch starts already swapped: it gets a fresh grace instead of ending on the previous batch's expired timer.
+    h.swapped(0, 100);
+    CHECK(h.rt->next_batch_window());
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped);
+    CHECK(h.rt->swapped_room_since_.time_since_epoch().count() != 0);
+}
+
 void test_release_inside_the_grace_offers_the_swapped_slots_again() {
     Harness h(3);
     h.swapped(0, 1000);
@@ -220,6 +237,7 @@ int main() {
     test_normal_back_does_not_force_idle_when_experts_want_no_room();
     test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit();
     test_swapped_slot_that_cannot_resume_ends_instead_of_spinning();
+    test_new_batch_gets_a_fresh_grace_after_the_previous_batch_drains();
     test_release_inside_the_grace_offers_the_swapped_slots_again();
     if (g_fail) return 1;
     std::printf("resume_yield_test: ok\n");
