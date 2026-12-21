@@ -517,8 +517,10 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
-        const bool qsa_staging = m.qsa_bf16 && qsa_qkv_lora(g, ss);
-        const bool qsa_o_staging = qsa_o_lora(g, ss);
+        // tensor mode has no staged LoRA route: its products leave quantized rows and its out projection
+        // goes through the all-reduce, so the same 'no staging under TP' rule as gdn and the shared expert
+        const bool qsa_staging = m.qsa_bf16 && qsa_qkv_lora(g, ss) && m.tp_sync == nullptr;
+        const bool qsa_o_staging = qsa_o_lora(g, ss) && m.tp_sync == nullptr;
         // sh_staging has to be in the count: the MoE half carves the shared expert's FP32 span
         // out of this region (below), and hc_set_bytes grows with it
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz, sh_staging);
@@ -804,7 +806,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     const std::pair<uintptr_t, uintptr_t> written[] = {span(m.grs, T * HC * 4), span(m.xn16, T * D * 2)};
     const std::pair<uintptr_t, uintptr_t> read[] = {span(m.w, T * K * 4), span(m.slot_dev, T * K * 4),
                                                     span(m.Dm, dm_floats(T, fp4_fz) * 4),
-                                                    span(m.shared, sh_lora_staging(g, ss) ? T * N * 4 : T * N * 2),
+                                                    span(m.shared, !tp && sh_lora_staging(g, ss) ? T * N * 4 : T * N * 2),
                                                     span(m.sg, T * 4)};
     for (const auto& a : written)
         for (const auto& b : read)
