@@ -244,15 +244,9 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
-    // NVFP4 packs have no prompt path: expert_products' W4A8 plan (17-byte MXFP4 blocks, plan_blocks_w4) is
-    // MXFP4-only. Read in decode windows instead (capped at 32 rows by Session::chunk_from, kRows per forward);
-    // the grouped kernels and the CPU pool handle NVFP4 there.
-    if (m_.pack().nvfp4_experts()) {
-        if (began_) return true;
-        basalt::log::warn("basalt mistral5", "prompt path: NVFP4 experts, reading in decode windows (the W4A8 prompt path is MXFP4-only)");
-        windows = true;
-        return true;
-    }
+    // NVFP4 packs use the W4A8 prompt path too: expert_products reads their 36-byte blocks with per-16 UE4M3
+    // scales and the FP32 tail (the 96-token plan is format-independent). Only a shortage of room falls back
+    // to decode windows below.
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
@@ -427,7 +421,6 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    // Unreachable for NVFP4 (begin() returns windows above); keep the layout honest for MXFP4 packs.
     const int expert_type = m_.pack().expert_type() ? m_.pack().expert_type() : kTypeMxfp4;
     bk::NativeExpertLayout L = bk::native_expert_layout(expert_type, expert_type, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
@@ -771,11 +764,11 @@ size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors) {
+                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors, bool nvfp4) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+    mx::Product up;   // W4A8: the experts' 4-bit codes on the FP8 tensor cores
     up.blobs = up_blobs;
     up.w_rows = F;
     up.w_cols = LT;
@@ -786,15 +779,34 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.blk_off = b.blk;
     up.blocks = mx::max_blocks_w4(max_pairs, NE);
     up.ids = b.tok;
-    up.w_mxfp4 = true;
     up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
     up.relu2_rows = max_pairs;
     up.relu2_cap = g.clamp;
+    bk::NativeExpertLayout L;   // NVFP4 only, below
+    if (nvfp4) {
+        // The up blob starts at the blob; the down table points at down_off, so the tail offset is measured
+        // from each product's own matrix start.
+        L = bk::native_expert_layout(40, 40, g.n_latent, g.n_ff_exp);
+        bk::native_expert_gateless(L, g.clamp);
+        up.w_nvfp4 = true;
+        up.tail_idx = 0;   // the up (gateless) rows: tail[0], both halves
+        up.tail_off = L.bytes - 16;
+    } else {
+        up.w_mxfp4 = true;
+    }
     mx::run(up, st);
     mx::Product dn = up;
     dn.relu2_act = nullptr;
     dn.colmajor_w4 = colmajor_down;
     dn.down_sectors = down_sectors;
+    if (nvfp4) {
+        // The copy inherited the up product's tail: reset both, explicitly (down reads tail[2]).
+        dn.w_nvfp4 = true;
+        dn.w_mxfp4 = false;
+        dn.colmajor_w4 = false;
+        dn.tail_idx = 2;
+        dn.tail_off = L.bytes - 16 - L.down_off;
+    }
     dn.blobs = dn_blobs;
     dn.w_rows = LT;
     dn.w_cols = F;
@@ -812,11 +824,12 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     const int NE = g.n_expert, LT = g.n_latent;
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    // The column-major sparse down is an MXFP4-only permute (the W4A8 path above never runs for NVFP4).
+    // The column-major sparse down and sector layout are MXFP4-only.
     const bool colmajor_dn = m_.pack().expert_type() == kTypeMxfp4 && m_.tier() && m_.tier()->sparse_down();
+    const bool down_sectors = m_.pack().expert_type() == kTypeMxfp4 && m_.tier() && m_.tier()->fmt(l).down_sectors;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+                    (int64_t) rows * g.n_used, out, st, colmajor_dn, down_sectors, m_.pack().nvfp4_experts());
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.

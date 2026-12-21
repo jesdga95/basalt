@@ -78,6 +78,13 @@ struct Product {
     /// columns: the w_rows scales, then 32 columns of w_rows / 2 bytes of row nibble pairs) instead of block rows; the
     /// same bytes, 16-byte aligned (base, stride, w_off, each blob), and the same results bit for bit.
     bool colmajor_w4 = false;
+    /// The weights in NVFP4 blocks (36 bytes a 64 values: 4 UE4M3 scales per 16 values, then 32 E2M1 code bytes),
+    /// the plain product only, with the W4A8 96-token blocks: the E2M1 codes widen exactly to E4M3 for the FP8 tensor
+    /// cores and each 16-value sub-block's UE4M3 scale is applied in FP32 after its k16 MMA, so no scale is
+    /// re-quantized. Mutually exclusive with w_mxfp4 and colmajor_w4; requires tail_idx in {0, 1, 2} and tail_off != 0.
+    bool w_nvfp4 = false;
+    int tail_idx = -1;                  ///< with w_nvfp4: the FP32 tail slot of this product (0 = up, 2 = down)
+    size_t tail_off = 0;                ///< with w_nvfp4: byte offset of the blob's 16-byte FP32 tail from the matrix start
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.

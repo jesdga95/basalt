@@ -116,8 +116,6 @@ bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); 
 // a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    // NVFP4 has no prompt path (PromptPath::begin falls back to windows): cap windowed reads at 32 rows.
-    if (m_.pack().nvfp4_experts()) return 2 * kRows;
     return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
 }
 
