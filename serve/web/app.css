@@ -495,6 +495,17 @@ table.mini td { padding: 4px 8px 4px 0; line-height: 16px; border-top: 1px solid
 .hw .sb-ch { height: clamp(40px, calc(6 * var(--vh)), 90px); }   /* a deliberate chart height, a little taller on a big window */
 /* Slots: two columns past 4 */
 .sl2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 48px; height: 100%; }
+/* a pool's slots under a row per replica: GPU, live state, slots busy, decode rate */
+.slp { height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.slp > .reps { flex: none; }
+.slp > .sdown, .slp > .sl, .slp > .sl2, .slp > .scards, .slp > .sidle { flex: 1 1 auto; min-height: 0; height: auto; }
+.reps { display: flex; flex-direction: column; border-top: 1px solid var(--line-soft); }
+.rep { display: flex; align-items: baseline; gap: 20px; padding: 8px 0; border-bottom: 1px solid var(--line-soft); font: 400 var(--fs-meta)/1.2 var(--font-mono); color: var(--fg-3); white-space: nowrap; }
+.rep .gp { flex: none; width: 76px; font: 500 var(--fs-body)/1.2 var(--font-sans); color: var(--fg); }
+.rep .st { flex: none; width: 112px; overflow: hidden; text-overflow: ellipsis; color: var(--fg-2); }
+.rep .st.hot { color: var(--accent); }
+.rep .sb { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--fg-2); }
+.rep .rt { flex: none; text-align: right; font: 500 var(--fs-body)/1.2 var(--font-mono); color: var(--fg-2); }
 /* the slot rows fill the panel: they share its height, and the sparkline takes the width the numbers leave */
 #p-slots { padding-bottom: 12px; }
 #p-slots > .sl, .sl2 > .sl { height: 100%; min-height: 0; }
