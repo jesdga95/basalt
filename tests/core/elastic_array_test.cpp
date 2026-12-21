@@ -84,6 +84,23 @@ int main() {
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
     check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
+    {   // a large single-shot grow (e.g. a slot's first prompt of 150k+ tokens) must still trim cleanly when a shorter
+        // prompt arrives, both with default step_granules and with PooledKv's step_granules=1
+        ElasticArray big;
+        check(big.open(gran * 32, err, 1), "open single-granule array for single-shot grow + partial trim");
+        check(big.ensure(gran * 24, 0, err) && big.backed() == gran * 24, "single-shot grow backs 24 granules");
+        std::vector<uint8_t> keep(gran * 4);
+        for (uint64_t i = 0; i < keep.size(); ++i) keep[i] = pattern(i + 19);
+        check(cudaMemcpy(big.data(), keep.data(), keep.size(), cudaMemcpyHostToDevice) == cudaSuccess, "write retained prefix");
+        big.trim(gran * 4);
+        check(big.backed() == gran * 4, "partial trim after single-shot grow releases tail extents");
+        check(read(big, 0, gran * 4) == keep, "partial trim preserves retained prefix bytes");
+        check(big.ensure(gran * 12, 0, err) && big.backed() == gran * 12, "regrow after single-shot partial trim succeeds");
+        const std::vector<uint8_t> regrown = read(big, gran * 4, gran * 12);
+        bool regrown_zero = !regrown.empty();
+        for (uint8_t b : regrown) regrown_zero = regrown_zero && b == 0;
+        check(regrown_zero, "regrown bytes after single-shot partial trim are zero");
+    }
     // with a KV floor held: the pages come from the reservoir (free VRAM does not move below the floor), are zeroed again on
     // reuse, and a trim gives them back to the floor first
     {
