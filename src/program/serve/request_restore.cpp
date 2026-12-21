@@ -150,9 +150,7 @@ Flow Request::restore() {
             own_partial_chunk = sb.partial_chunk;
         }
         sb.cached = false;
-        sb.partial = false;
-        sb.partial_prompt.clear();
-        sb.partial_imgs.clear();
+        sb.end_partial();
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
         slot_bound = true;
@@ -174,9 +172,7 @@ Flow Request::restore() {
                                    return basalt::core::conversation_ids_equal(a, n_ids, b);
                                });
         s0.cached = false;
-        s0.partial = false;
-        s0.partial_prompt.clear();
-        s0.partial_imgs.clear();
+        s0.end_partial();
         if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
     resume = 0;
@@ -546,7 +542,7 @@ Flow Request::restore() {
                 resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
                 resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
                 for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
-                runtime_.bs[(size_t) slot_source].partial = false;
+                runtime_.bs[(size_t) slot_source].end_partial();
             }
             // the slot's root comes along (slot_root_checkpoint), ahead of the point the resume starts at; a read
             // that gave way, above, brought the slot's whole chain already

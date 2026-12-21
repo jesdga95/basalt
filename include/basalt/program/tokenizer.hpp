@@ -80,6 +80,7 @@ private:
         bool first[256] = {};
         int distinct_first = 0;
         int single_first = -1;
+        bool may_overlap = false;   // can another literal start inside a match?
     };
     struct StringIdMap {
         struct Slot {
