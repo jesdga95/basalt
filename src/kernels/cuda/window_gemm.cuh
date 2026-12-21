@@ -472,6 +472,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 
         // ---- the item's epilogue: its slice's sums to the workspace, the last slice of the tile adds them in order
         const int mat = NM == 1 ? mi : wm;
+        // gemm requires NVFP4 matrices to have whole 128-row lines. Every tensor copy fills the tile.
         const int64_t rows = a.rows[mat];
         bool final_block = true;
         if (ks > 1) {
@@ -486,7 +487,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     for (int j = 0; j < 4; ++j) {
                         const int col = ct0 + t * 8 + 2 * c + (j & 1);
                         const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
-                        if (col < T && r < rows) part[col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0)] = acc[mt][t][j];
+                        if (col < T && (TM || r < rows))
+                            part[col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0)] = acc[mt][t][j];
                     }
             __threadfence();
             __syncthreads();
@@ -514,7 +516,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             for (int j = 0; j < 4; ++j) {
                                 const int col = ct0 + t * 8 + 2 * c + (j & 1);
                                 const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
-                                if (col < T && r < rows) acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0));
+                                if (col < T && (TM || r < rows))
+                                    acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0));
                             }
                 }
                 if (threadIdx.x == 0) gtick[tile] = 0;
@@ -545,7 +548,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
                             const int rl = tile_row(mt) + 8 * (j >> 1);
-                            if (col >= T || row0 + rl >= rows) continue;
+                            if (col >= T || (!TM && row0 + rl >= rows)) continue;
                             const float gv = acc[mt][t][j] * sg;
                             const float uv = kPair ? acc[mt + kTiles][t][j] * su : xchg[rl * kRows + col];
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
@@ -566,7 +569,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     for (int j = 0; j < 4; ++j) {
                         const int col = ct0 + t * 8 + 2 * c + (j & 1);
                         const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
-                        if (col >= T || r >= rows) continue;
+                        if (col >= T || (!TM && r >= rows)) continue;
                         const float v = acc[mt][t][j] * sc;
                         const int64_t cg = c0 + col;
                         if (a.epi == (int) Epilogue::AddBf16) {
