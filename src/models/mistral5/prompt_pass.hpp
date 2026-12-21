@@ -131,6 +131,19 @@ constexpr PromptPass joined_pass(int offered, int piece, int width, int capacity
     return ordinary;
 }
 
+// A long solo read can already own many more backed cells than it has filled.
+// Fit the stream buffers for one more complete pass at the far end of that
+// allocation. Leave a full chunk untouched after the last row of both passes.
+// Limit all byte products to the 1M-position path and keep each buffer aligned.
+constexpr int64_t prompt_tail_offset(int width, int chunks, int rows, int64_t start, int64_t end,
+                                     int64_t backed, int64_t stride, int64_t bytes) {
+    if (width != 4096 || chunks < 2 || chunks > 4 || rows != chunks * width ||
+        start < 0 || start >= end || start % width || end < (1 << 19) || end > (1 << 20) || end > backed ||
+        stride <= 0 || stride > (1 << 20) || bytes <= 0 || bytes > (1 << 29) || bytes % 256) return 0;
+    const int64_t offset = end * stride / 256 * 256 - chunks * bytes;
+    return offset >= (start + 2 * rows + width) * stride ? offset : 0;
+}
+
 // Exclusive row counts inside one chunk. A zero count skips that cut.
 struct SnapshotRows {
     int earlier = 0;
