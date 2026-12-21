@@ -1,7 +1,9 @@
 // tests/models/museglimmer/attn_decode_parity.cpp - decode attention parity across F16, F8, I8 and N4 caches: plain
 // windows, branching draft trees (aligned and unaligned boundaries, ring wrap, w0 = 0, and 64K global context), and
 // multi-segment batched windows (including strided pooled cells). Verifies exact bit-for-bit equality against running
-// each row alone (rows = 1) and numerical accuracy against a double-precision CPU reference. Exits 77 without a GPU.
+// each row alone (rows = 1), emits deterministic per-case 64-bit FNV-1a output hashes for cross-revision checks, and
+// checks numerical accuracy (max abs, relative RMS, and max pointwise relative error with a 1e-2 denominator floor)
+// against a double-precision CPU reference. Exits 77 without a GPU.
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -138,6 +140,13 @@ float bf16_to_f32(uint16_t bits) {
     float f = 0.f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+
+uint64_t fnv1a64(const void* data, size_t bytes) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < bytes; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
 }
 
 // Double-precision CPU reference for row r over its cache (and optional tree table).
@@ -291,11 +300,13 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
     ck(cudaDeviceSynchronize());
     ck(cudaMemcpy(solo.data(), dact, solo.size() * 2, cudaMemcpyDeviceToHost));
 
+    const uint64_t out_hash = fnv1a64(got.data(), got.size() * sizeof(uint16_t));
     int bit_diffs = 0;
     for (size_t i = 0; i < got.size(); ++i)
         if (got[i] != solo[i]) ++bit_diffs;
 
-    double max_abs = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+    constexpr double kRelFloor = 1e-2;
+    double max_abs = 0.0, max_rel = 0.0, sum_sq = 0.0, ref_sq = 0.0;
     if (cs.check_cpu) {
         std::vector<float> ref_row;
         for (int r = 0; r < rows; r += std::max(1, rows / 4)) {
@@ -311,14 +322,21 @@ void run_case(const CaseSpec& cs, uint32_t seed) {
                 const double rval = (double) ref_row[i];
                 const double e = std::fabs(gval - rval);
                 max_abs = std::max(max_abs, e);
+                max_rel = std::max(max_rel, e / std::max(std::fabs(rval), kRelFloor));
                 sum_sq += e * e;
                 ref_sq += rval * rval;
             }
         }
     }
-    const double rel = cs.check_cpu ? std::sqrt(sum_sq / std::max(ref_sq, 1e-300)) : 0.0;
-    const bool ok = bit_diffs == 0 && (!cs.check_cpu || (rel < 5e-3 && max_abs < 3e-2));
-    std::printf("%s %-52s | bit_diffs=%d | cpu_max=%.3g cpu_rel=%.3g\n", ok ? "ok  " : "FAIL", cs.name, bit_diffs, max_abs, rel);
+    const double rms_rel = cs.check_cpu ? std::sqrt(sum_sq / std::max(ref_sq, 1e-300)) : 0.0;
+    const bool ok = bit_diffs == 0 && (!cs.check_cpu || (rms_rel < 5e-3 && max_abs < 3e-2 && max_rel < 2e-2));
+    if (cs.check_cpu) {
+        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d | cpu_max=%.3g cpu_rms_rel=%.3g cpu_max_rel=%.3g (floor=1e-2)\n",
+                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs, max_abs, rms_rel, max_rel);
+    } else {
+        std::printf("%s %-48s | fnv=%016llx | bit_diffs=%d | cpu=skipped\n",
+                    ok ? "ok  " : "FAIL", cs.name, (unsigned long long) out_hash, bit_diffs);
+    }
     if (!ok) ++g_failures;
 
     cudaFree(dq), cudaFree(dg), cudaFree(dpos), cudaFree(dscr), cudaFree(dact);
