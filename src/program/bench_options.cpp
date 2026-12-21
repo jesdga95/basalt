@@ -74,6 +74,7 @@ std::string community_submitter_error(const Options& o, std::string& err) {
 }
 
 bool parse_args(int argc, char** argv, Options& o, std::string& err) {
+    bool power_label_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* what) -> std::string {
@@ -112,7 +113,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         else if (a == "--community-dir") o.community_dir = next("--community-dir");
         else if (a == "--fixtures") o.fixtures = next("--fixtures");
         else if (a == "-o") o.format = next("-o");
-        else if (a == "--power-label") o.power_label = next("--power-label");
+        else if (a == "--power-label") { o.power_label = next("--power-label"); power_label_set = true; }
         else if (a == "--logs") o.logs = next("--logs");
         else if (a == "--kld-base") { o.kld_base = next("--kld-base"); o.quality_mod_set = true; }
         else if (a == "--no-windows") o.no_windows = true;
@@ -149,7 +150,7 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             for (const auto& d : depths) {
                 long long t = 0;
                 if (!parse_depth(d, t)) { err = "-p: bad depth " + d; return false; }
-                o.depths.push_back(t);
+                o.depths.push_back({t});
             }
         } else if (a == "-t") {
             o.sel_decode = true;
@@ -193,6 +194,17 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
             return false;
         }
         if (o.model.empty()) { err = "--community needs --model FILE"; return false; }
+        if (power_label_set) {
+            const auto& v = o.power_label;
+            double w = 0;
+            const auto [ptr, ec] = std::from_chars(v.data(), v.data() + v.size(), w);
+            w = std::nearbyint(w);   // the row and its id use %.0f
+            if (ec != std::errc{} || ptr != v.data() + v.size() || !(w >= 1 && w <= std::numeric_limits<int>::max())) {
+                err = "--power-label needs a positive number of watts for --community";
+                return false;
+            }
+            o.community_power_w = (int) w;
+        }
         // an engine flag is refused first (in main, which asks the engine whether it is lossy): a run with one needs no submitter
         if (o.passthrough.empty() && o.sets.empty() && !community_submitter_error(o, err).empty()) return false;
     }

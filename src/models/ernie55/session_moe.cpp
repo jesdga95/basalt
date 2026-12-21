@@ -270,7 +270,7 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
             }
             h_grp_start_[(size_t) n_gpu_grp] = n_gpu_ent;
             if (n_gpu_grp > 0) {
-                tier->await_fetch(stream_);
+                if (!tier->await_fetch(stream_, err)) return false;
                 if (exl3) {
                     uint32_t words[kMaxV8Words];
                     unsigned long long ptr[kLookupK];
@@ -669,14 +669,14 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
     if (pend_.word) read_ahead(l, pend_.word, stream_);
     if (n_fetched) {
         if (exl3) {
-            tier->await_fetch(stream_);
+            if (!tier->await_fetch(stream_, err)) return false;
             dispatch_v8(true, d_v8_plan2_);
             tier->release_fetch(stream_);
         } else {
             WindowPlan p2;
             const int ng = make_plan(p2, true, ne);
             if (ng > 0) {
-                tier->await_fetch(stream_);
+                if (!tier->await_fetch(stream_, err)) return false;
                 put_words(&p2, d_ex_plan2_, (int) (sizeof(WindowPlan) / 4), stream_);
                 launch(d_ex_plan2_, ng, ne);
                 tier->release_fetch(stream_);
