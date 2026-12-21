@@ -236,34 +236,46 @@ void parity_q8(int64_t rows, int64_t K) {
 }
 
 // q, k, v as one call: each matrix against the reference
-void parity_multi() {
+void parity_multi(wg::Format fmt) {
     const int64_t K = 5120;
-    const Mat q = make_mat(wg::Format::F8, 12288, K), k = make_mat(wg::Format::F8, 1024, K), v = make_mat(wg::Format::F8, 1024, K);
-    const auto x = make_x(K);
+    const Mat q = make_mat(fmt, 12288, K), k = make_mat(fmt, 1024, K), v = make_mat(fmt, 1024, K);
+    // For NVFP4, let a block move between matrices and wrap to the next group of columns.
+    // Its short final group repeats three columns from the first group.
+    const int tail = fmt == wg::Format::Nvfp4 ? 3 : 0;
+    const int T = R + tail, groups = (T + R - 1) / R;
+    auto x = make_x(K);
+    x.resize((size_t) T * K);
+    std::copy_n(x.data() + K, (size_t) tail * K, x.data() + (size_t) R * K);
     float* d_x = up(x);
     void* act;
-    cudaMalloc(&act, wg::act_bytes(K));
-    wg::pack(d_x, K, K, R, act, nullptr);
+    cudaMalloc(&act, groups * wg::act_bytes(K));
+    wg::pack(d_x, K, K, T, act, nullptr);
     const Mat* ms[3] = {&q, &k, &v};
     wg::Call c;
-    c.fmt = wg::Format::F8;
+    c.fmt = fmt;
     c.K = K;
     c.n = 3;
     uint8_t* dw[3];
     float* dy[3];
     for (int i = 0; i < 3; ++i) {
         dw[i] = up(ms[i]->bytes);
-        cudaMalloc(&dy[i], (size_t) R * ms[i]->rows * 4);
+        cudaMalloc(&dy[i], (size_t) T * ms[i]->rows * 4);
         c.m[i] = {dw[i], ms[i]->rows, nullptr, dy[i], ms[i]->rows};
     }
-    need(c);
-    wg::gemm(c, act, R, ws, nullptr);
-    const auto hx = bf16_rows(act, (size_t) R * K);
-    const std::vector<float> fac(R, 1.0f);
+    need(c, groups);
+    wg::gemm(c, act, T, ws, nullptr);
+    const auto hx = bf16_rows(act, (size_t) T * K);
+    const std::vector<float> fac(T, 1.0f);
     double worst = 0;
-    for (int i = 0; i < 3; ++i) worst = std::max(worst, check_ref(*ms[i], hx, fac, down(dy[i], (size_t) R * ms[i]->rows), ms[i]->rows, 1.0, R));
-    const bool ok = worst < 5e-5;
-    std::printf("%-24s vs double: %.3g%s\n", "F8 q,k,v in one call", worst, ok ? "" : "  FAIL");
+    bool same = true;
+    for (int i = 0; i < 3; ++i) {
+        const int64_t rows = ms[i]->rows;
+        const auto y = down(dy[i], (size_t) T * rows);
+        worst = std::max(worst, check_ref(*ms[i], hx, fac, y, rows, 1.0, T));
+        if (tail && std::memcmp(y.data() + rows, y.data() + R * rows, (size_t) tail * rows * sizeof(float))) same = false;
+    }
+    const bool ok = worst < 5e-5 && same;
+    std::printf("%-24s vs double: %.3g%s\n", tail ? "NVFP4 grouped q,k,v" : "F8 q,k,v in one call", worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     for (int i = 0; i < 3; ++i) { cudaFree(dw[i]); cudaFree(dy[i]); }
     cudaFree(d_x); cudaFree(act);
@@ -874,13 +886,14 @@ int main(int argc, char** argv) {
     for (const Shape& sh : kShapes) parity(sh);
     parity_swiglu(17408, 5120);
     parity_swiglu(19968, 6656);   // Glimmer
-    parity_multi();
+    parity_multi(wg::Format::F8);
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);
     parity_drafter_rounding(6144, 2048, "drafter gate 6144x2048");
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);
     parity_packs();
+    parity_multi(wg::Format::Nvfp4);
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }
