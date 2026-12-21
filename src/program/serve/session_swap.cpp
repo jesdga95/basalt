@@ -1,5 +1,6 @@
 // src/program/serve/session_swap.cpp - the session server's batch rounds: a slot swapped out and in, preemption, the next
 // batch window, and the image encoder's commands.
+#include "err_line.hpp"
 #include "preempt_policy.hpp"
 #include "session_runtime.hpp"
 
@@ -200,7 +201,7 @@ bool SessionRuntime::next_batch_window() {
             continue;
         }
         if (r.status != basalt::model::Status::Refused) {
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return false;
         }
         if (sl.stop) {   // a stopped request that cannot run its window ends here

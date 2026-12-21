@@ -5,6 +5,7 @@
 #pragma once
 
 #include "request.hpp"
+#include "err_line.hpp"
 #include "logprobs.hpp"
 #include "reply_rows.hpp"
 #include "basalt/core/trace.hpp"
@@ -104,7 +105,7 @@ Flow Request::decode_loop(B& b) {
         const int room_verdict = b.before_window(T, p);   // 0 go on, 1 the reply ends here (kv_stop), 2 failed
         const double kv_ms = std::chrono::duration<double, std::milli>(Clock::now() - kv0).count();
         if (room_verdict == 1) break;
-        if (room_verdict == 2) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
+        if (room_verdict == 2) { emit_err("%s", runtime_.err.c_str()); return Flow::error; }
         if (hist_n > 0) {
             // the tails the penalties count over, one per row: the tokens the state has consumed, the fed-back
             // head `x` (it joins `consumed` only after this window commits), then the drafts before that row -
@@ -133,8 +134,12 @@ Flow Request::decode_loop(B& b) {
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);
         if (!ran || b.window_failed()) {
-            std::printf("ERR %s\n", b.window_error());
-            return b.window_refused() ? Flow::next : Flow::error;   // refused: the session holds what it held, the engine serves on
+            if (b.window_refused()) {   // the session already logged the refusal as a warning
+                std::printf("ERR %s\n", b.window_error());
+                return Flow::next;
+            }
+            emit_err("%s", b.window_error());
+            return Flow::error;
         }
         if (ppl_forced)   // the chunk's tokens stand in for the target's picks
             for (int t = 0; t < T; ++t) outv[(size_t) t] = ppl->token(p + t + 1);
@@ -154,7 +159,7 @@ Flow Request::decode_loop(B& b) {
                     [&](int miss, const std::vector<float>& bias, int32_t& t) {
                         return b.resample_row(miss, p, nullptr, 0, bias.data(), t, runtime_.err);
                     })) {
-                std::printf("ERR %s\n", runtime_.err.empty() ? "the script filter draw failed" : runtime_.err.c_str());
+                emit_err("%s", runtime_.err.empty() ? "the script filter draw failed" : runtime_.err.c_str());
                 return Flow::error;
             }
         }
@@ -200,7 +205,7 @@ Flow Request::decode_loop(B& b) {
                     },
                     gtok);
                 if (verdict == basalt::program::grammar::Redraw::failed) {
-                    std::printf("ERR %s\n", runtime_.err.empty() ? "the masked draw failed" : runtime_.err.c_str());
+                    emit_err("%s", runtime_.err.empty() ? "the masked draw failed" : runtime_.err.c_str());
                     return Flow::error;
                 }
                 if (verdict == basalt::program::grammar::Redraw::dead) {
@@ -227,7 +232,7 @@ Flow Request::decode_loop(B& b) {
             lp_rows.resize((size_t) (emit_a + 1 - e0) * S);
             lp_fields.assign((size_t) emit_a + 1, std::string());
             if (!b.row_logprobs(e0, emit_a + 1 - e0, outv.data() + e0, req_logprobs, lp_rows.data())) {
-                std::printf("ERR logprobs: the head logits read failed\n");
+                emit_err("logprobs: the head logits read failed");
                 return Flow::error;
             }
             for (int i = e0; i <= emit_a; ++i)
@@ -239,7 +244,7 @@ Flow Request::decode_loop(B& b) {
                 if (req_ppl_score != 0) {
                     std::vector<float> lg((size_t) runtime_.n_vocab);
                     if (!b.copy_logits(t, lg.data()) || !ppl->score(p + t, std::move(lg), runtime_.err)) {
-                        std::printf("ERR ppl: %s\n", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
+                        emit_err("ppl: %s", runtime_.err.empty() ? "the head logits copy failed" : runtime_.err.c_str());
                         return Flow::error;
                     }
                 }
@@ -249,7 +254,7 @@ Flow Request::decode_loop(B& b) {
         bool hold = false;
         if constexpr (kSpec) {
             if (!b.after_accept(T, a, e0, from_sfx, from_grammar, held_run, paired, hold)) {
-                std::printf("ERR %s\n", runtime_.err.c_str());
+                emit_err("%s", runtime_.err.c_str());
                 return Flow::error;
             }
         }
@@ -264,7 +269,7 @@ Flow Request::decode_loop(B& b) {
         if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);
         b.stamp_before_commit();
         if (!hold && !b.commit(keep, runtime_.err, 2)) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
+            emit_err("%s", runtime_.err.c_str());
             return Flow::error;
         }
         Host::mark(Host::kCommit);
@@ -337,15 +342,15 @@ Flow Request::decode_loop(B& b) {
         runtime_.stats_tick();
         b.mark_after_window();
         if (!commit_ok) {
-            std::printf("ERR %s\n", cerr.c_str());
+            emit_err("%s", cerr.c_str());
             return Flow::error;
         }
         if (!tier.ok()) {
-            std::printf("ERR an adaptive refill failed\n");
+            emit_err("an adaptive refill failed");
             return Flow::error;
         }
         if (!drafted) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
+            emit_err("%s", runtime_.err.c_str());
             return Flow::error;
         }
         Host::mark(-1);
@@ -364,7 +369,7 @@ Flow Request::decode_loop(B& b) {
     }
     b.decode_end();
     if (ppl != nullptr && !ppl->finish(runtime_.err)) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
+        emit_err("%s", runtime_.err.c_str());
         return Flow::error;
     }
     return Flow::proceed;

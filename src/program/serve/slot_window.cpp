@@ -1,6 +1,7 @@
 // src/program/serve/slot_window.cpp - a batch slot's window: its begin, finish, accept, emit and end, and the slot's end and drop.
 #include "slot_window.hpp"
 #include "batch_plan.hpp"
+#include "err_line.hpp"
 #include "logprobs.hpp"
 #include "prompt_parts.hpp"
 #include "state.hpp"
@@ -174,7 +175,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
     basalt::model::ModelSession* s = &slot_session(b);
     const Clock::time_point kept0 = Clock::now();
     if (const basalt::model::Result r = s->decode_kept(&s, &w.kept, 1); !r.ok()) {
-        std::printf("ERR %s\n", r.message.c_str());
+        emit_err("%s", r.message.c_str());
         return false;
     }
     gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - kept0).count();
@@ -183,7 +184,7 @@ bool Runtime::slot_window_finish(int b, SlotWin& w) {
         const basalt::model::Result r = s->draft_begin(bs[(size_t) b].x, bs[(size_t) b].p, w.want);
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         if (!r.ok() && r.status != basalt::model::Status::NotImplemented) {
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return false;
         }
         w.drafting = r.ok();
@@ -245,7 +246,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     std::vector<float> lp_rows;   // a logprobs slot's kept rows (row_logprobs)
     bool grammar_dead = false;    // the grammar allowed no token: the slot ends as an error after this window
     const auto failed = [&](const std::string& m) {
-        std::printf("ERR %s\n", m.c_str());
+        emit_err("%s", m.c_str());
         return false;
     };
     BSlot& sl = bs[(size_t) b];
@@ -454,7 +455,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         if (sl.p == sl.pend_check) {
             if (!slot_turn_checkpoint(b)) {
-                std::printf("ERR saving a conversation checkpoint failed: %s\n", err.c_str());
+                emit_err("saving a conversation checkpoint failed: %s", err.c_str());
                 return false;
             }
             // The reply header can advance the same state on a different stream. Let the snapshot land first.
@@ -509,7 +510,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         const auto need = [&](const float* c, int j, int m) { return (j == 0 && sl.sfx) || w.confident || bpolicy->may_verify(c, j, m); };
         const Clock::time_point draft0 = Clock::now();
         if (const basalt::model::Result r = s.draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
+            emit_err("%s", r.message.c_str());
             return false;
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
