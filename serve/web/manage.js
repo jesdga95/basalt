@@ -59,8 +59,7 @@ function drawInstalled() {
   if (!models.length) { set(el, `<p class="mgr-none">${esc(BTI18N.t("manage.noModels"))}</p>`); return; }
   set(el, models.map(m => {
     const c = m.basalt || {}, word = m.asleep && m.status.value === "loaded" ? BTI18N.t("ui.asleep")
-      : BTI18N.t(m.status.value === "loaded" ? "ui.loaded" : m.status.value === "loading" ? "ui.loading"
-        : m.status.value === "failed" ? "ui.failed" : "ui.unloaded");
+      : BTI18N.stateLabel(m.status.value);
     const busy = m.status.value === "loading" || m.status.value === "starting";
     const loaded = m.status.value === "loaded";
     const off = busy ? " disabled" : "";
