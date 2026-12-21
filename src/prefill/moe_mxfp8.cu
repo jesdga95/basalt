@@ -695,9 +695,10 @@ __global__ __launch_bounds__(kThreads, W4 || NV4 ? 2 : 1) void gemm_kernel(const
             const uint8_t* bs = smem + NS * AStage + st * BStage;
             const uint32_t* asc = reinterpret_cast<const uint32_t*>(as + ACodeBytes);
             if constexpr (NV4) {
-                // Plain m16n8k16 FP8 MMAs over the widened E4M3 codes; the activation UE8M0 scale (per 32) and the
-                // weight UE4M3 scale (per 16) multiply the accumulator in FP32 after each k16 step, the same order
-                // the decode kernels use, so neither scale is re-quantized. `bs` is unused: widen_nv4 read it.
+                // Plain m16n8k16 FP8 MMAs over the widened E4M3 codes; each k16 step's partial product is multiplied
+                // once by its activation UE8M0 scale (per 32) and weight UE4M3 scale (per 16) in FP32, then added to
+                // the accumulator, so no scale is re-quantized and no prior contribution is rescaled. `bs` is unused:
+                // widen_nv4 read it.
                 (void) bs;
                 const uint8_t* ws = smem + kSmemBytes4;
                 const uint8_t* wsc = ws + kBR * kBK;
@@ -729,11 +730,13 @@ __global__ __launch_bounds__(kThreads, W4 || NV4 ? 2 : 1) void gemm_kernel(const
                             const int sr = warp_n * 32 + r * 8 + group;
                             const unsigned b = *reinterpret_cast<const uint32_t*>(
                                 ws + sr * kBK + ((ks * 16 + tig * 4) ^ ((sr & 7) << 4)));
-                            mma_k16(acc[mt][r], a0, a1, b);
-                            acc[mt][r][0] *= as0 * wscale[r][ks][0];
-                            acc[mt][r][1] *= as0 * wscale[r][ks][1];
-                            acc[mt][r][2] *= as1 * wscale[r][ks][0];
-                            acc[mt][r][3] *= as1 * wscale[r][ks][1];
+                            float part[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            mma_k16(part, a0, a1, b);
+                            const float ws0 = wscale[r][ks][0], ws1 = wscale[r][ks][1];
+                            acc[mt][r][0] += part[0] * (as0 * ws0);
+                            acc[mt][r][1] += part[1] * (as0 * ws1);
+                            acc[mt][r][2] += part[2] * (as1 * ws0);
+                            acc[mt][r][3] += part[3] * (as1 * ws1);
                         }
                     }
                 }
