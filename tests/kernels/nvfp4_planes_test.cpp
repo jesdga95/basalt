@@ -2,6 +2,7 @@
 // ggml NVFP4 matrix land where nvfp4_planes.hpp says, and dequantize to the same floats as artifact/dequant.hpp's blocks.
 // Exit 77 without a GPU.
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 
 #include <cuda_runtime.h>
@@ -28,6 +29,12 @@ int main() {
     p::from_blocks(d_b, rows, K, d_p, nullptr);
     std::vector<uint8_t> pl(blk.size());
     cudaMemcpy(pl.data(), d_p, pl.size(), cudaMemcpyDeviceToHost);
+    uint16_t* d_y = nullptr;
+    std::vector<uint16_t> y((size_t) rows * K);
+    cudaMalloc(&d_y, y.size() * sizeof(uint16_t));
+    p::to_bf16(d_p, rows, K, d_y, nullptr);
+    cudaMemcpy(y.data(), d_y, y.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    cudaFree(d_y);
     static const float e2m1[16] = {0, 0.5f, 1, 1.5f, 2, 3, 4, 6, -0.0f, -0.5f, -1, -1.5f, -2, -3, -4, -6};
     int bad = 0;
     std::vector<float> ref(64);
@@ -40,6 +47,7 @@ int main() {
                 const int code = (k & 1) ? byte >> 4 : byte & 15;
                 const uint8_t sc = pl[p::scale_offset(rows, K) + (size_t) p::scale_index(r, k / 16, K)];
                 const float got = e2m1[code] * basalt::ue4m3_to_fp32_half(sc) * 2.0f;
+                bad += y[(size_t) (r * K + k)] != basalt::kernels::bf16_from_f32(got);
                 bad += got != ref[(size_t) v] && !(got == 0.0f && ref[(size_t) v] == 0.0f);
             }
         }
