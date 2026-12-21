@@ -62,9 +62,9 @@ struct DraftScratch {
     float *dk = nullptr, *dv = nullptr;   ///< [R][n_kv hd] the context's keys and values before their prep
     int32_t* cpos = nullptr;     ///< [R][3] the context rows' positions
     // a block (kRows rows)
-    float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bh = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
-    float *bqo = nullptr, *battn = nullptr, *bao = nullptr, *tmp = nullptr, *h = nullptr;
-    void *act = nullptr, *act_h = nullptr;   ///< bf16 rows of the products' inputs [kRows][max(E, qd, ff)]
+    float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
+    float *bqo = nullptr, *battn = nullptr, *tmp = nullptr;
+    void *act = nullptr, *act_h = nullptr;   ///< bf16 inputs [B][max(E, qd)] and [B][ff]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
@@ -126,6 +126,7 @@ struct DraftOps {
     float* xn;                  // the normed fp32 rows (the convolutions read them)
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
+    void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -136,18 +137,22 @@ struct DraftOps {
         kernels::wgemm::norm_pack(x, nw, w.g.eps, g.n_embd, R, abuf, xn, s);
         return abuf;
     }
-    const void* act_of(const float* x, int cols, int R) {
-        kernels::wgemm::pack(x, cols, cols, R, abuf, s);
+    // Only the down projection asks for act(): its input is already packed by SwiGLU.
+    const void* act(spec::dflash2::Kind, int, const float*, int, int) { return hbuf; }
+    void* attn_act() { return abuf; }
+    int64_t ld_dyn() const { return 4 * (int64_t) g.n_embd / w.g.conv_group; }
+    const void* conv_act(spec::dflash2::Kind, int, const float* x, const float* dyn, const float* base, int R,
+                         const kernels::WindowSegs* segs) {
+        kernels::dyn_conv2_bf16(x, dyn, ld_dyn(), base, abuf, R, g.n_embd, w.g.conv_group, s, segs);
         return abuf;
     }
-    const void* act(spec::dflash2::Kind, int, const float* x, int cols, int R) { return act_of(x, cols, R); }
     static kernels::wgemm::Matrix mat(const Mat& m, float* y, int64_t ld) { return {m.w, m.rows, m.scale, y, ld}; }
     void run(kernels::wgemm::Call& c, const void* a, int R) { kernels::wgemm::gemm(c, a, R, ws, s); }
     void prod(spec::dflash2::Kind k, int l, const void* a, float* y, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
         if (k == spec::dflash2::Kind::ConvA || k == spec::dflash2::Kind::ConvF) {
-            const int64_t dyn = 4 * (int64_t) g.n_embd / w.g.conv_group;
+            const int64_t dyn = ld_dyn();
             c.fmt = kernels::wgemm::Format::Bf16;
             c.K = g.n_embd;
             c.m[0] = {(const uint8_t*) (k == spec::dflash2::Kind::ConvA ? L.conv_a : L.conv_f), dyn, nullptr, y, dyn};
@@ -170,15 +175,16 @@ struct DraftOps {
         c.n = 3;
         run(c, a, R);
     }
-    void swiglu(int l, const float*, const void* a, float* h, int R) {
+    void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
-        c.m[0] = mat(L.gate, h, L.gate.rows);
+        c.m[0] = mat(L.gate, nullptr, L.gate.rows);
         c.m[1] = mat(L.up, nullptr, L.up.rows);
         c.n = 2;
         c.epi = kernels::wgemm::Epilogue::SwiGLU;
+        c.act_out = hbuf;
         run(c, a, R);
     }
     void kv(int l, const void* a, float* k, float* v, int n) {
@@ -218,11 +224,11 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) 
     s.dact = a((size_t) R * E * 2);
     s.dk = f(R * kd), s.dv = f(R * kd);
     s.cpos = i(R * 3);
-    s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group), s.bh = f(B * E);
-    s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.bao = f(B * qd), s.tmp = f(B * E), s.h = f(B * d.n_ff);
+    s.x = f(B * E), s.xn = f(B * E), s.dyn = f(B * 4 * E / d.conv_group);
+    s.bq = f(B * qd), s.bk = f(B * kd), s.bv = f(B * kd), s.bqo = f(B * qd), s.tmp = f(B * E);
     s.att_cells = draft_ring_cells(d);
     s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
-    s.act = a((size_t) B * std::max<int64_t>({E, qd, d.n_ff}) * 2);
+    s.act = a((size_t) B * std::max(E, qd) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
     s.sel = f(B * d.rank);
     s.lp = f(kRows * kernels::kLogprobStride);
