@@ -425,7 +425,8 @@ bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft
     // When experts spill to disk (reads_open()), learn() starts async SSD->RAM refills that overwrite victim slots
     // in ram_[] in place. Running it here after log_done (inside learn()) guarantees the prior window's doorbell
     // thread is done reading p.blob[], and ready() settles those reads and rebuilds p.blob[] before the next window.
-    if (p.tier->reads_open() && !p.learn(err)) {
+    // Skip on draft windows so a mixed batch's non-drafting sessions still record settle_rows() before learn() clears h_log.
+    if (!draft && p.tier->reads_open() && !p.learn(err)) {
         p.fail(err);
         return false;
     }
