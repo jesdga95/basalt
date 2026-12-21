@@ -467,7 +467,7 @@ private:
         Reserve reserve{};
         int device = 0;
         uint64_t one_each = 0, one_each_ram = 0, max_blob = 0, compact_ram_total = 0;
-        uint64_t free_b = 0, ram_reserve = 0, vram_floor = 0, unified_gpu_reserve = 0;
+        uint64_t free_b = 0, ram_reserve = 0, eff_ram_reserve = 0, vram_floor = 0, unified_gpu_reserve = 0;
         uint64_t planned_vram_bytes = 0;
         bool unified = false, any_per_expert = false;
         int copies = 0, main_homes = 0, uniform_peer_slots = 0, peer_slots = 0;
@@ -488,9 +488,9 @@ private:
     uint64_t cold_ram_bytes(int homed) const;
     int peer_compact_count(OpenProbe& p, const std::vector<int>& rank_offset) const;
     bool probe_open(const Reserve& reserve, float* h_rows, uint64_t planned_vram_on_dev, OpenProbe& p, std::string& err);
-    bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, uint64_t avail, uint64_t tier_reserve,
-                     uint64_t est_ram_bytes, bool ram_given, bool log_ram_floor, core::LoadPlan& reads,
-                     std::string& err);
+    bool finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, uint64_t avail, uint64_t usable,
+                     uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes, bool ram_given,
+                     bool log_ram_floor, core::LoadPlan& reads, std::string& err);
     bool plan_ext(std::string& err);
     bool reopen_base(int64_t n, std::string& err);
     /// A slot's copy on its way. `out` >= 0: the home it replaces is on its way to RAM place `place`.

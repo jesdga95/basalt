@@ -500,7 +500,7 @@ class ServiceCore:
     def wrap_up_cost(self) -> int:
         """The tokens of the wrap-up the server writes when thinking reaches its budget."""
         wrap_up = self.wrap_up_text()
-        return len(self.tok.encode(wrap_up + self.dialect.answer_lead, parse_special=True)) if wrap_up else 0
+        return len(self.tok.encode(wrap_up + self.dialect.answer_lead_for(None), parse_special=True)) if wrap_up else 0
 
     def wrap_up_fits(self, max_new: int) -> bool:
         """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with

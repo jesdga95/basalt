@@ -85,13 +85,20 @@ uint64_t ExpertTier::least_free(const ExpertTierSpec& spec, const Reserve& reser
     uint64_t one_each = 0;   // one slot in every layer, as open() counts it
     for (const ExpertTierSpec::Layer& e : spec.layers) one_each += (e.blob_bytes + 255) / 256 * 256;
     const uint64_t asked_free = (uint64_t) spec.vram_reserve_mib << 20;
-    const uint64_t vram_floor = core::current_device_unified_memory() ? std::max(asked_free, platform::ram_reserve()) : asked_free;
+    uint64_t eff_ram_reserve = platform::ram_reserve();
+    if (core::current_device_unified_memory()) {
+        platform::HostMemory hm;
+        if (platform::host_available_memory(hm))
+            eff_ram_reserve = platform::effective_ram_reserve(hm, eff_ram_reserve, true);
+    }
+    const uint64_t vram_floor = core::current_device_unified_memory() ? std::max(asked_free, eff_ram_reserve) : asked_free;
     return reserve.copies + vram_floor + (uint64_t) std::max(spec.top_k, 1) * one_each;
 }
 
 ExpertTier::OpenProbe::OpenProbe(OpenProbe&& o) noexcept
     : reserve(o.reserve), device(o.device), one_each(o.one_each), one_each_ram(o.one_each_ram), max_blob(o.max_blob),
-      compact_ram_total(o.compact_ram_total), free_b(o.free_b), ram_reserve(o.ram_reserve), vram_floor(o.vram_floor),
+      compact_ram_total(o.compact_ram_total), free_b(o.free_b), ram_reserve(o.ram_reserve),
+      eff_ram_reserve(o.eff_ram_reserve), vram_floor(o.vram_floor),
       unified_gpu_reserve(o.unified_gpu_reserve), planned_vram_bytes(o.planned_vram_bytes), unified(o.unified),
       any_per_expert(o.any_per_expert), copies(o.copies), main_homes(o.main_homes),
       uniform_peer_slots(o.uniform_peer_slots), peer_slots(o.peer_slots), early_vram_guard(o.early_vram_guard),
@@ -226,8 +233,14 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
     if (!load_rank(err)) return false;
     p.unified = core::current_device_unified_memory();
     p.ram_reserve = platform::ram_reserve();
+    p.eff_ram_reserve = p.ram_reserve;
+    if (p.unified) {
+        platform::HostMemory hm0;
+        if (platform::host_available_memory(hm0))
+            p.eff_ram_reserve = platform::effective_ram_reserve(hm0, p.ram_reserve, true);
+    }
     const uint64_t asked_free = (uint64_t) s_.vram_reserve_mib << 20;
-    p.vram_floor = p.unified ? std::max(asked_free, p.ram_reserve) : asked_free;
+    p.vram_floor = p.unified ? std::max(asked_free, p.eff_ram_reserve) : asked_free;
     p.copies = copies_in(p, free_b + floor_credit(p, reserve.copies));
     p.main_homes = main_homes_in(p, free_b + floor_credit(p, reserve.homes));
     start_floor_ = free_floor_ = p.vram_floor;
@@ -271,7 +284,8 @@ bool ExpertTier::probe_open(const Reserve& reserve, float* h_rows, uint64_t plan
             p.copies = (int) std::min<int64_t>(p.copies, cap_per_layer_);
         }
     }
-    p.unified_gpu_reserve = reserve.homes + (p.unified ? p.vram_floor - p.ram_reserve : 0);
+    p.unified_gpu_reserve = reserve.homes +
+                             (p.unified && p.vram_floor > p.eff_ram_reserve ? p.vram_floor - p.eff_ram_reserve : 0);
     const uint64_t copies_b = p.copies > 0
         ? (p.any_per_expert ? tiered_base_bytes(p.copies, /*allow_weighted=*/true) : (uint64_t) p.copies * p.one_each)
         : 0;
@@ -284,23 +298,26 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (!probe_open(reserve, h_rows, /*planned_vram_on_dev=*/0, p, err)) return false;
 
     platform::HostMemory hm;
-    uint64_t free_raw = 0;
-    auto available = [&] {
-        const uint64_t free_now = platform::host_available_memory(hm) ? hm.pinnable : 0;
-        free_raw = free_now;
-        return free_now > reads.planned_ram_bytes ? free_now - reads.planned_ram_bytes : 0;
+    uint64_t free_raw = 0, avail = 0;
+    auto read_usable = [&] {
+        const bool ok = platform::host_available_memory(hm);
+        free_raw = ok ? hm.pinnable : 0;
+        avail = free_raw > reads.planned_ram_bytes ? free_raw - reads.planned_ram_bytes : 0;
+        const uint64_t usable_now = ok ? platform::ram_usable(hm, p.ram_reserve, true) : 0;
+        return usable_now > reads.planned_ram_bytes ? usable_now - reads.planned_ram_bytes : 0;
     };
-    uint64_t tier_reserve = p.ram_reserve;   // and the file cache's floor once experts stay in the file
-    uint64_t avail = available();
+    uint64_t tier_extra = 0;   // process-local file-cache keep once experts stay in the file
+    uint64_t usable = read_usable();
     // On a unified-memory GPU, GPU VRAM and host RAM draw from one physical pool: subtract main_homes and full-context
     // prompt reserve before sizing the RAM tier, and keep homes on the GPU rather than duplicating into copies-only.
-    auto ram_avail_for = [&](uint64_t host_avail, int homes) -> uint64_t {
+    // Subtract only the excess of vram_floor over the effective RAM reserve here since `usable` already deducts it.
+    auto ram_avail_for = [&](uint64_t host_usable, int homes) -> uint64_t {
         return p.unified
-            ? core::policy::unified_ram_available_bytes(host_avail, homes_commit(p, homes), p.unified_gpu_reserve)
-            : host_avail;
+            ? core::policy::unified_ram_available_bytes(host_usable, homes_commit(p, homes), p.unified_gpu_reserve)
+            : host_usable;
     };
     auto places_in = [&](uint64_t bytes, int dev_homes, uint64_t cold_ram_total) {
-        const uint64_t room = core::ram_tier_room(bytes, tier_reserve, true);
+        const uint64_t room = core::ram_tier_room(bytes, tier_extra, true);
         if (p.any_per_expert && room >= p.compact_ram_total) return (uint64_t) n_expert_;
         if (p.any_per_expert && dev_homes > 0 && room >= cold_ram_total) return (uint64_t) (n_expert_ - dev_homes);
         const uint64_t places = room / p.one_each_ram;
@@ -310,7 +327,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     auto ram_in = [&] {
         const int dev_homes = std::min(n_expert_, p.main_homes + p.peer_slots);
         const uint64_t cold_ram_total = (p.any_per_expert && dev_homes > 0) ? cold_ram_bytes(dev_homes) : 0;
-        const uint64_t ram_avail = ram_avail_for(avail, p.main_homes);
+        const uint64_t ram_avail = ram_avail_for(usable, p.main_homes);
         int slots = (int) std::min<uint64_t>(places_in(ram_avail, dev_homes, cold_ram_total), (uint64_t) n_expert_);
         if (s_.resident_budget > 0) {
             uint64_t b_slots = s_.resident_budget / p.one_each_ram;
@@ -325,9 +342,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     int ram_slots = ram_in();
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
     // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
-    const uint64_t machine = std::min(platform::total_physical_memory(), hm.cgroup_limit);
-    const uint64_t total = machine - std::min(machine, hm.available - hm.pinnable);   // less what a pin cannot take
-    const uint64_t whole_room = core::ram_tier_room(total > host_bytes_ ? total - host_bytes_ : 0, tier_reserve, true);
+    // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
+    // that slice's size; share the machine's whole expert RAM room proportionally across the slices so split tiers do
+    // not each claim the whole host RAM and falsely switch from VRAM homes to copies-only.
+    const uint64_t whole_room =
+        core::ram_tier_room(hm.capacity(platform::total_physical_memory()), p.ram_reserve, true, host_bytes_);
     const uint64_t slice_room = core::policy::split_ram_share(whole_room, n_layers_, s_.profile_layers);
     const int eff_main = std::min(p.main_homes, std::max(0, n_expert_ - std::min(p.peer_slots, n_expert_)));
     const uint64_t cap_places =
@@ -341,7 +360,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     core::policy::Homes homes = core::policy::plan_homes(n_expert_, p.main_homes, p.peer_slots, ram_slots, ram_cap);
     if (homes.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
-        avail = available();
+        usable = read_usable();
         uint64_t fb = 0, tb = 0;
         std::string why;
         if (p.unified && core::device_memory(-1, fb, tb, why)) {
@@ -352,14 +371,15 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         core::FileCache cache;
         for (int l = 0; l < n_layers_; ++l) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, layer_bytes(l));
         if (!ram_given) {
-            const uint64_t ram_avail = ram_avail_for(avail, p.main_homes);
+            const uint64_t ram_avail = ram_avail_for(usable, p.main_homes);
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, p.ram_reserve, true,
+                core::file_cache_keep(ram_avail, 0, true,
                                       (uint64_t) (homes.ram + homes.file + 1) * p.one_each_ram, cache),
                 hm.available - hm.pinnable);
+            // On unified memory, what the homes leave free is already free in the same pool for prompts/page cache; only
+            // keep any file-cache requirement beyond it.
             const uint64_t beside = homes_room(p, p.main_homes);
-            const uint64_t extra = p.unified ? (keep > beside ? keep - beside : 0) : keep;
-            tier_reserve = p.ram_reserve + extra;
+            tier_extra = p.unified ? (keep > beside ? keep - beside : 0) : keep;
         }
         // On unified memory, when experts spill to the file and the caller fetches misses through fetch()/await_fetch()
         // (!keep_homes) without an explicit RAM tier cap, stream file misses through a small shared device-accessible
@@ -396,10 +416,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                 }
                 const int carve = p.any_per_expert || reserve.per_off > 0
                     ? core::policy::unified_carve_homes_by_bytes(
-                          avail, p.main_homes, [&](int h) { return homes_commit(p, h); }, p.one_each_ram,
-                          p.unified_gpu_reserve, tier_reserve, want_ram, min_main)
-                    : core::policy::unified_carve_homes(avail, p.main_homes, p.one_each, p.one_each_ram,
-                                                        p.unified_gpu_reserve, tier_reserve, want_ram, min_main);
+                          usable, p.main_homes, [&](int h) { return homes_commit(p, h); }, p.one_each_ram,
+                          p.unified_gpu_reserve, tier_extra, want_ram, min_main)
+                    : core::policy::unified_carve_homes(usable, p.main_homes, p.one_each, p.one_each_ram,
+                                                        p.unified_gpu_reserve, tier_extra, want_ram, min_main);
                 p.main_homes -= carve;
             }
             ram_slots = ram_in();
@@ -423,15 +443,16 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                           "past the free RAM and the guard will stop it (%lld MiB planned before this tier)",
                           (long long) (reads.planned_ram_bytes >> 20), (long long) (free_raw >> 20),
                           (long long) (planned_before >> 20));
-    return finish_open(p, homes, ram_slots, avail, tier_reserve, est_ram_bytes, ram_given, /*log_ram_floor=*/true, reads,
-                       err);
+    return finish_open(p, homes, ram_slots, avail, usable, platform::effective_ram_reserve(hm, p.ram_reserve, true),
+                       tier_extra, est_ram_bytes, ram_given, /*log_ram_floor=*/true, reads, err);
 }
 
 bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_slots, uint64_t avail,
-                             uint64_t tier_reserve, uint64_t est_ram_bytes, bool ram_given, bool log_ram_floor,
-                             core::LoadPlan& reads, std::string& err) {
+                             uint64_t usable, uint64_t eff_ram_reserve, uint64_t tier_extra, uint64_t est_ram_bytes,
+                             bool ram_given, bool log_ram_floor, core::LoadPlan& reads, std::string& err) {
     homes_ = homes;
-    const uint64_t ram_floor = tier_reserve + (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+    const uint64_t ram_floor = eff_ram_reserve + tier_extra +
+                               (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // the base arena (homes, or copies a long prompt borrows) leaves its reserve free; plan_ext() sizes what fills it
     // beside a short prompt
     reserve_ = p.reserve.beside_homes;
@@ -477,7 +498,7 @@ bool ExpertTier::finish_open(OpenProbe& p, core::policy::Homes homes, int ram_sl
             cur_ram == 0 ||
             (s_.diag_tier_ram >= 0
                  ? cur_ram <= s_.diag_tier_ram
-                 : core::ram_tier_room(avail, tier_reserve, true) >= new_cold &&
+                 : core::ram_tier_room(usable, tier_extra, true) >= new_cold &&
                        (s_.resident_budget == 0 || s_.resident_budget >= new_cold));
         if (ram_fits && cur_peer > 0) {
             peer_compact_ = true;
