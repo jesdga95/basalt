@@ -68,7 +68,6 @@ struct DraftScratch {
     float* hraw = nullptr;                   ///< the head's rows [kRows][vocab rows]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
-    float* tree_pairs = nullptr;             ///< the same for the tree beside the path, on the tree's stream
     int32_t *tok = nullptr, *bpos = nullptr;
     int64_t att_cells = 0;
 };
@@ -101,13 +100,6 @@ struct DraftState {
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
-    cudaStream_t tree_stream = nullptr;   ///< the tree's walk beside the path's
-    cudaEvent_t tree_go = nullptr, tree_done = nullptr;
-    ~DraftState() {
-        if (tree_go) cudaEventDestroy(tree_go);
-        if (tree_done) cudaEventDestroy(tree_done);
-        if (tree_stream) cudaStreamDestroy(tree_stream);
-    }
 };
 
 
@@ -238,7 +230,6 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));
     s.pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
-    s.tree_pairs = f((int64_t) kernels::candidate_path_pair_floats((int) B, d.top_k));
     s.tok = i(B), s.bpos = i(B * 3);
 }
 
