@@ -292,6 +292,13 @@ private:
     // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:
     // every `prompt_cache_every` tokens from where the request resumed), and the last stage puts them together.
     std::mutex part_mu{};
+    // The prompt path's loan state (pf_parts, host_res, and the expert cache's borrowed slots) is shared by
+    // the whole engine and is designed for one prompt read at a time ("a read owns the card").  With more
+    // than one slot, two concurrent prefill reads would move the same cache slots into their layouts, so the
+    // second read laid its buffers over the first's and the decode read a prompt buffer as an expert.  A
+    // recursive mutex serialises slot_read: a split read re-enters it on the same thread, while two slots'
+    // prompts are read one after the other (their decode windows still batch as usual).
+    std::recursive_mutex prefill_mu{};
     std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
     std::vector<int64_t> part_next{};
     bool all_experts_resident{};

@@ -16,6 +16,10 @@ int Engine::mtp_store_for_slot(int b) const {
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t Engine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self) {
+    // Serialise the prompt path: pf_parts / host_res / the expert-cache loan are engine-wide state that
+    // assumes one read owns the card.  A split read re-enters on this thread (recursive), but two slots'
+    // concurrent long prompts must not lay their buffers into the same borrowed cache slots.
+    std::lock_guard<std::recursive_mutex> prefill_lock(prefill_mu);
     solo_leave(e);
     // tensor mode: both ranks' open commits land before the read binds the slot on either card
     if (tp.active && (!pipe_land(e) || !commit_settle(e) || !ver.wait_commit(e) || (pipe_batch_on && !ver_b.wait_commit(e)))) return 1;
