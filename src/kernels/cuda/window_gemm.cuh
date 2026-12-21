@@ -201,11 +201,22 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         return mi;
     };
     auto chunks_of = [&](int item) { return min(a.cps, a.nchunks - ((item / groups) % ks) * a.cps); };
+    // The tensor copy thread can reuse the same matrix and row through a slice. In the cooperative
+    // copies, compute the addresses at the point of use to keep the per-thread register count down.
+    struct Slice {
+        int mat;
+        int64_t row;
+        int k0;
+    };
+    auto locate = [&](int item) {
+        const int unit = item / groups, tile = unit / ks, mi = matrix_of(tile);
+        return Slice{mi, (int64_t) (tile - a.tile0[mi]) * RS, (unit % ks) * a.cps};
+    };
+    Slice slice{};
     auto issue = [&](int item, int i, int stage) {
-        item /= groups;
-        const int tile = item / ks, mi = matrix_of(tile);
-        const int64_t row0 = (int64_t) (tile - a.tile0[mi]) * RS;
-        const int64_t kc = (int64_t) ((item % ks) * a.cps + i);   // chunk index along K
+        const Slice pos = TM ? slice : locate(item);
+        const int mi = pos.mat;
+        const int64_t row0 = pos.row, kc = pos.k0 + i;
         uint8_t* st = smem + stage * kStage;
         if constexpr (TM) {
             if (threadIdx.x == 0) {
@@ -255,6 +266,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     };
     int iss_item = blockIdx.x, iss_c = 0, iss_q = 0;
     int iss_n = iss_item < items ? chunks_of(iss_item) : 0;
+    if (TM && iss_item < items) slice = locate(iss_item);
     auto issue_next = [&]() {
         if (iss_item < items) {
             issue(iss_item, iss_c, iss_q % kStages);
@@ -262,7 +274,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             if ((!kPair || (iss_q & 1) == 0) && ++iss_c == iss_n) {
                 iss_c = 0;
                 iss_item += G;
-                if (iss_item < items) iss_n = chunks_of(iss_item);
+                if (iss_item < items) {
+                    iss_n = chunks_of(iss_item);
+                    if constexpr (TM) slice = locate(iss_item);
+                }
             }
         }
         if constexpr (!TM) cp_commit();
@@ -335,7 +350,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         xb[b][t] = nb[b][t];
                     }
             }
-            if (kAhead && i + 1 < n) load_x(i + 1);
+            if (!kPair && kAhead && i + 1 < n) load_x(i + 1);
             const int first = (q % ST) * (kPair ? 2 : 1);
             if constexpr (TM) mbar_wait(&full[first], (unsigned) (q / ST) & 1u);
             else {
@@ -349,6 +364,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                 if (kPair && mt == kTiles) {
                     __syncthreads();
                     issue_next();
+                    // Overlap the next activation load with the up tiles after releasing the gate.
+                    if (kAhead && i + 1 < n) load_x(i + 1);
                     mbar_wait(&full[first + 1], (unsigned) (q / ST) & 1u);
                 }
                 const uint8_t* sm = stage + (kPair ? mt / kTiles : wm) * MBP;
