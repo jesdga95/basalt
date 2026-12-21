@@ -115,7 +115,7 @@ double DraftPolicy::base_from(int t, bool lately) const {
     for (int u = 1; u <= kMaxT; ++u) {
         if (u == t || base_n_[u] <= 0 || (lately && !recent(u))) continue;
         if (u < t) { below = lo; lo = u; }
-        else if (hi == 0) hi = u;
+        else { hi = u; break; }
     }
     if (lo > 0 && hi > 0) return base_[lo] + (base_[hi] - base_[lo]) * (double) (t - lo) / (double) (hi - lo);
     if (lo > 0 && below > 0)
@@ -268,6 +268,7 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
 }
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+    if (lookup && !match && t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
     t = std::clamp(t, 1, kMaxT);
     observe_cost(t, round_ms);
     if (lookup) {

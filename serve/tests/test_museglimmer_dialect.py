@@ -6,7 +6,7 @@ from pathlib import Path
 
 from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import dialect_for
-from serve.models.museglimmer import (EOM, EOT, END_TEXT, FRAMING, IMAGE_PAD, M_EOM, M_EOT, M_MESSAGE, M_START, MARK,
+from serve.models.museglimmer import (CALLS, CALLS_END, EOM, EOT, END_TEXT, FRAMING, IMAGE_PAD, M_EOM, M_EOT, M_MESSAGE, M_START, MARK,
                                       MESSAGE, START, VIDEO_PAD, GlimmerParser, MuseGlimmer)
 from serve.tests.support import merged
 
@@ -148,6 +148,167 @@ class Parse(unittest.TestCase):
         events = parse(" to=get_weather" + MESSAGE + "<atem:function_calls>" + EOT, tools=None)
         self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_call")])
         self.assertEqual(merged(events), [("content", "<atem:function_calls>")])
+
+    def test_bare_header_opens_tool_call_after_text_or_reasoning(self):
+        call = ('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+                '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>' + EOT)
+        for opener, kind, body in ((" to=commentary", "content", "Checking."), (" to=self", "reasoning", "Plan.")):
+            for sep in (" ", ""):
+                reply = opener + MESSAGE + body + sep + "to=get_weather" + MESSAGE + call
+                for chunk in (None, 1, 3, 7):
+                    self.assertEqual(
+                        [x for x in merged(parse(reply, chunk, WEATHER)) if x[0] != "args"],
+                        [(kind, body), ("call", "get_weather", {"city": "Paris"})],
+                        (opener, sep, chunk),
+                    )
+
+    def test_bare_header_switches_text_and_reasoning_recipients(self):
+        reply = (" to=self" + MESSAGE + "Think."
+                 + " to=commentary" + MESSAGE + "Working."
+                 + "to=self" + MESSAGE + "More."
+                 + " to=user" + MESSAGE + "Done." + EOT)
+        for chunk in (None, 1, 3, 7):
+            self.assertEqual(
+                merged(parse(reply, chunk)),
+                [("reasoning", "Think."), ("content", "Working."), ("reasoning", "More."), ("content", "Done.")],
+                chunk,
+            )
+
+    def test_back_to_back_tool_calls_and_trailing_text_with_bare_header(self):
+        c1 = ('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+              '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+        c2 = ('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+              '<atem:parameter name="city">London</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+        reply = " to=get_weather" + MESSAGE + c1 + " to=get_weather" + MESSAGE + c2 + EOT
+        for chunk in (None, 1, 3, 7):
+            self.assertEqual(
+                [x for x in merged(parse(reply, chunk, WEATHER)) if x[0] != "args"],
+                [("call", "get_weather", {"city": "Paris"}), ("call", "get_weather", {"city": "London"})],
+                chunk,
+            )
+        # First call is emitted as soon as the second bare header finishes, before <|eot|>.
+        p = GlimmerParser(True, WEATHER)
+        early = p.feed(" to=get_weather" + M_MESSAGE + c1 + " to=get_weather" + M_MESSAGE)
+        self.assertEqual([x for x in merged(early) if x[0] != "args"], [("call", "get_weather", {"city": "Paris"})])
+        self.assertEqual(p.recipient, "get_weather")
+        self.assertEqual([x for x in merged(p.feed(c2 + M_EOT) + p.finish()) if x[0] != "args"],
+                         [("call", "get_weather", {"city": "London"})])
+        reply_with_text = " to=get_weather" + MESSAGE + c1 + " to=user" + MESSAGE + "Sunny." + EOT
+        for chunk in (None, 1, 3, 7):
+            self.assertEqual(
+                [x for x in merged(parse(reply_with_text, chunk, WEATHER)) if x[0] != "args"],
+                [("call", "get_weather", {"city": "Paris"}), ("content", "Sunny.")],
+                chunk,
+            )
+
+    def test_bare_header_with_constrain_routes_and_holds_back_partials(self):
+        call = ('<atem:function_calls>\n<atem:invoke name="get_weather">\n'
+                '<atem:parameter name="city">Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>')
+        reply = (" to=commentary" + MESSAGE + "Checking."
+                 + " to=get_weather constrain=json" + MESSAGE + call
+                 + " to=self constrain=json" + MESSAGE + "Think."
+                 + " to=commentary constrain=json" + MESSAGE + "Almost."
+                 + " to=self constrain=json" + MESSAGE + "Again."
+                 + " to=user constrain=json" + MESSAGE + "Done." + EOT)
+        for chunk in (None, 1, 3, 7):
+            self.assertEqual(
+                [x for x in merged(parse(reply, chunk, WEATHER)) if x[0] != "args"],
+                [("content", "Checking."), ("call", "get_weather", {"city": "Paris"}),
+                 ("reasoning", "Think."), ("content", "Almost."),
+                 ("reasoning", "Again."), ("content", "Done.")],
+                chunk,
+            )
+        for header, want in (
+            (" to=get_weather constrain=json" + MESSAGE, ("call", "get_weather")),
+            (" to=user constrain=json" + MESSAGE, ("content", "user")),
+            (" to=commentary constrain=json" + MESSAGE, ("content", "commentary")),
+            (" to=self constrain=json" + MESSAGE, ("reasoning", "self")),
+        ):
+            p = GlimmerParser(True, WEATHER)
+            p.feed(written(header))
+            self.assertEqual((p.state, p.recipient), want, header)
+        # While streaming 1 char at a time, partial constrain= prefixes stay buffered.
+        for partial in (" to=get_weather ", " to=get_weather c", " to=get_weather con",
+                        " to=get_weather constrain", " to=get_weather constrain=",
+                        " to=get_weather constrain=json"):
+            p = GlimmerParser(True, WEATHER)
+            emitted = []
+            for ch in " to=commentary" + M_MESSAGE + "Hi." + partial:
+                emitted += p.feed(ch)
+            self.assertEqual(merged(emitted), [("content", "Hi.")], partial)
+            self.assertEqual(merged(p.finish()), [("content", partial)], partial)
+
+    def test_quoted_bare_header_stays_in_reasoning(self):
+        quoted = "Literal to=user" + MESSAGE + " secret"
+        for chunk in (None, 1, 3, 7):
+            reply = " to=self" + M_MESSAGE + quoted + M_EOT
+            self.assertEqual(merged(parse_written(reply, chunk)), [("reasoning", quoted)], chunk)
+
+    def test_bare_header_quoted_tool_stays_in_reasoning(self):
+        quoted = " to=get_weather" + MESSAGE + CALLS + '\n<atem:invoke name="get_weather"></atem:invoke>' + CALLS_END
+        for chunk in (None, 1, 3, 7):
+            reply = " to=self" + M_MESSAGE + quoted + M_EOT
+            self.assertEqual(merged(parse_written(reply, chunk, WEATHER)), [("reasoning", quoted)], chunk)
+
+    def test_bare_header_negative_plain_text_and_eof_tails(self):
+        cases = [
+            "I want to go to the shop, to=be or not to be.",
+            "walk over to",
+            "hello to=",
+            "hello to=get_weather con",
+            "`--set-upstream to=origin`",
+            "Photo=Bild und auto=Wagen",
+            "x = dict(to=1)",
+        ]
+        for text in cases:
+            for chunk in (None, 1, 3, 7):
+                self.assertEqual(merged(parse(text, chunk, WEATHER)), [("content", text)], (text, chunk))
+        for tail in ("to", "to=", " to=get_weather con"):
+            reply = " to=user" + MESSAGE + "end " + tail
+            for chunk in (None, 1, 3, 7):
+                self.assertEqual(merged(parse(reply, chunk, WEATHER)), [("content", "end " + tail)], (tail, chunk))
+        # A bare header stuck onto a word inside a text message stays text.
+        glued = "xto=get_weather" + MESSAGE + "nope"
+        for chunk in (None, 1, 3, 7):
+            self.assertEqual(merged(parse(" to=user" + MESSAGE + glued, chunk, WEATHER)), [("content", glued)], chunk)
+
+    def test_bare_header_length_limit_matches_full_and_streaming(self):
+        from serve.models.museglimmer import _BARE_HEADER_MAX
+
+        prefix = "to=user constrain="
+        exact_n = _BARE_HEADER_MAX - len(prefix) - len(MESSAGE)
+        # Exact limit (with and without leading space): recognized identically whole and chunked.
+        for lead in ("", " "):
+            reply = " to=self" + MESSAGE + "plan." + lead + prefix + "a" * exact_n + MESSAGE + "answer" + EOT
+            for chunk in (None, 1, 3, 7):
+                self.assertEqual(
+                    merged(parse(reply, chunk, WEATHER)),
+                    [("reasoning", "plan."), ("content", "answer")],
+                    (lead, chunk),
+                )
+        # One character past limit (with and without leading space): stays reasoning identically whole and chunked.
+        for lead in ("", " "):
+            over = lead + prefix + "a" * (exact_n + 1) + MESSAGE + "answer"
+            reply = " to=self" + MESSAGE + "plan." + over + EOT
+            for chunk in (None, 1, 3, 7):
+                self.assertEqual(
+                    merged(parse(reply, chunk, WEATHER)),
+                    [("reasoning", "plan." + over)],
+                    (lead, chunk),
+                )
+        # Review counterexample: 500-char constrain value exceeds the 512-char core cap in both modes.
+        review_reply = " to=self" + MESSAGE + "plan. to=user constrain=" + "a" * 500 + MESSAGE + "answer" + EOT
+        self.assertEqual(merged(parse(review_reply, 1, WEATHER)), merged(parse(review_reply, None, WEATHER)))
+        # An overlong false bare header does not mask a valid short bare header after it.
+        after = " to=a-" + "b" * 500 + "-to=user" + MESSAGE + "ok"
+        reply_after = " to=self" + MESSAGE + "plan." + after + EOT
+        for chunk in (None, 1, 3, 7):
+            self.assertEqual(merged(parse(reply_after, chunk, WEATHER)), merged(parse(reply_after, None, WEATHER)), chunk)
+        # The streaming holdback buffer stays strictly bounded at _BARE_HEADER_MAX.
+        p = GlimmerParser(True, WEATHER)
+        for ch in " to=self" + M_MESSAGE + "plan. to=user constrain=" + "a" * 2000:
+            p.feed(ch)
+            self.assertLessEqual(len(p.buf), _BARE_HEADER_MAX)
 
 
 class ForcedCall(unittest.TestCase):
