@@ -1,6 +1,7 @@
 // src/program/serve/session_request.cpp - a session server request's decode: a window's drafts, its run, the accepts and
 // the commit, and the request flow's hooks.
 #include "session_runtime.hpp"
+#include "park_mount.hpp"
 
 namespace basalt::program::serve {
 
@@ -11,7 +12,7 @@ void SessionRequest::decode_state_begin() {
     drafter_before_ = drafter_after_ = false;
     drafts_.assign((size_t) max_window(), 0);
     conf_.assign((size_t) max_window(), 0.0f);
-    sbuf_.assign((size_t) max_window(), 0);
+    sbuf_.assign((size_t) max_lookup_window(), 0);
     if (rt_.sfx && (!in_slot || solo_req))
         rt_.sfx->sync(ids32.data(), ids32.size());
 }
@@ -46,8 +47,19 @@ int64_t SessionRequest::most_rows() const {
 // expects more tokens per ms from it
 void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
-    const int most = (int) std::min<int64_t>(max_window(), most_rows());
+    const int64_t room = most_rows();
+    const int neural = (int) std::min<int64_t>(max_window(), room);
+    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
+        std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()));
     if (most < 2) return;
+    if (most > neural) {
+        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, most, sbuf_.data(), drafts_.data(), n_draft_);
+        if (series > 0) {
+            T = series + 1;
+            from_sfx = true;
+            return;
+        }
+    }
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
@@ -97,7 +109,8 @@ int SessionRequest::before_window(int T, int64_t at) {
 }
 
 int32_t* SessionRequest::history_stage() {
-    history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
+    // A greedy lookup can feed more rows than a neural window. Each input row needs its own penalty history.
+    history_.resize(window.size() * hist_n);
     return history_.data();
 }
 
@@ -233,22 +246,30 @@ Flow SessionRequest::set_sampling() {
     return Flow::proceed;
 }
 
-// a slot's prompt lookup history: the conversation, then the token its first window feeds
 void SessionRequest::slot_init(BSlot& sl) {
+    if (!batch_first && n_draft_ > 0) {
+        sl.n_dr = std::min(n_draft_, (int) std::size(sl.dr));
+        std::copy_n(drafts_.data(), sl.n_dr, sl.dr);
+        std::copy_n(conf_.data(), sl.n_dr, sl.dprob);
+    }
+    // The slot's lookup history is the conversation followed by the first token.
     if (!rt_.lookup_on()) return;
     if (!sl.sfx)
         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
                                                                (size_t) runtime_.o.max_context + 4096);
+    sl.sbuf = std::move(sbuf_);
     const auto* prepared = runtime_.admit_slot == 0 && rt_.o.batch == 1 && rt_.sfx ? &*rt_.sfx : nullptr;
     sl.sfx->sync_and_append(runtime_.live.data(), runtime_.live.size(), x, prepared);
 }
 
 Flow SessionRequest::restore_image() {
     const int64_t positions = (int64_t) incoming->live.ids.size();
-    // a conversation stored by a build whose running state had another layout is read again, not mounted
-    bool sized = incoming->live.state_a.size() == rt_.running_bytes_at(positions);
+    // a conversation stored by a build whose running state had another layout is read again, not mounted.
+    // an unmeasurable size (the KV pool refused the probe) says nothing about the layout: it mounts and
+    // the restore below reports the pool's own refusal.
+    bool sized = rt_.running_state_fits(positions, incoming->live.state_a.size());
     for (const ConvCheckpoint& c : incoming->checkpoints)
-        sized = sized && c.state_a.size() == rt_.running_bytes_at((int64_t) c.ids.size());
+        sized = sized && rt_.running_state_fits((int64_t) c.ids.size(), c.state_a.size());
     basalt::model::Result r = !sized ? basalt::model::Result{basalt::model::Status::Error, "its running state has another size"}
                               : incoming_kv ? rt_.session().restore_cells_read(incoming->kv, *incoming_kv, positions)
                                             : rt_.session().restore_cells(incoming->kv, positions);
@@ -257,7 +278,13 @@ Flow SessionRequest::restore_image() {
     rt_.conversations->limit_reuse(0);   // a restore replaced this session's former positional state
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "conversation cache: restoring a parked conversation failed (%s); reading the prompt from the start", r.message.c_str());
-        drop_incoming();
+        // a refusal is the pool's, not the image's: nothing of it was moved into the session, so it goes
+        // back to the cache for a later turn instead of being lost.
+        if (r.status == basalt::model::Status::Refused && incoming && !incoming_kv) {
+            repark_refused(*rt_.conversations, incoming, rt_.bs.size());
+        } else {
+            drop_incoming();
+        }
         runtime_.live.clear();
         runtime_.live_imgs.clear();
         runtime_.checks.clear();

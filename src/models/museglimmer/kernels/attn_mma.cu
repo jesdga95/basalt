@@ -99,7 +99,10 @@ __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+template <int Pending>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(Pending));
+}
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -138,8 +141,9 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
     for (int j = 0; j < RG && r0 + j < rows; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
-        if (ch >= sp.chunks) continue;
-        const int lo = (int) (sp.lo + ch * sp.len), hi = (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1;
+        const int64_t start = ch * sp.len;
+        if (start >= sp.n) continue;
+        const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + sp.len, sp.n) - 1);
         kmin = min(kmin, lo), kmax = max(kmax, hi);
         if (j == rg) wlo = lo, whi = hi;
     }
@@ -164,21 +168,15 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // the queries as A fragments: 8 steps of 16 dims, as two fp16 terms (the rounding and what it leaves), so the scores
     // keep the fp32 queries' precision
     unsigned qf[KS][4], ql[KS][4];
-#pragma unroll
-    for (int ks = 0; ks < KS; ++ks)
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
-            const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            const __half2 hi = __floats2half2_rn(v.x, v.y);
-            qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
-            const float2 hv = __half22float2(hi);
-            ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
-        }
 
     constexpr bool kDirect = KF == (int) KvType::F16;
     const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
-    const auto cell_of = [&](int key) { return tree_cell(tt, key) % cache.cap; };
+    const bool prefix = !tt || kmax < tt[0];
+    const auto cell_of = [&](int key) {
+        const int64_t cell = prefix ? key : tree_cell(tt, key);
+        // A wrap implies that cap fits in the position's 32 bits too.
+        return cell < cache.cap ? cell : (int64_t) ((unsigned) cell % (unsigned) cache.cap);
+    };
     const auto stage_tiles = [&](int tile, int buf) {   // fp16: the rows into the tiles
         constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
         __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
@@ -215,15 +213,20 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             }
             return;
         }
-        constexpr int per_row = HD / 16, n = 2 * kKeys * per_row, ng = HD / kKvGroup;
+        constexpr int per_row = HD / 16, n = kKeys * per_row, ng = HD / kKvGroup;
         uint8_t* raw = sm + R::kOff + buf * R::kStage;
+        // K and V use the same cell, but their byte strides may differ. A zero stride means packed rows.
+        const int64_t span = (int64_t) sh.n_kv * HD;
+        const int64_t k_stride = cache.cs ? cache.cs : span, v_stride = cache.vcs ? cache.vcs : span;
         for (int i = tid; i < n; i += C::kThreads) {
-            const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
+            const int j = i / per_row, c = i - j * per_row;
             const int key = tile * kKeys + j;
             const bool ok = key >= kmin && key <= kmax;
-            const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                 kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, HD, 1) + 16 * c;
-            cp16(raw + (isv * kKeys + j) * R::kRow + 16 * c, src, ok);
+            const int64_t cell = ok ? cell_of(key) : 0;
+            const uint8_t* k = static_cast<const uint8_t*>(cache.k) + cell * k_stride + (int64_t) h * HD;
+            const uint8_t* v = static_cast<const uint8_t*>(cache.v) + cell * v_stride + (int64_t) h * HD;
+            cp16(raw + j * R::kRow + 16 * c, k + 16 * c, ok);
+            cp16(raw + (kKeys + j) * R::kRow + 16 * c, v + 16 * c, ok);
         }
         if constexpr (KF == (int) KvType::I8) {   // each row's ng scales of head h: 4 bytes a row (ng = 2)
             static_assert(HD / kKvGroup == 2, "a row's scales in one 4-byte copy");
@@ -231,8 +234,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
                 const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
                 const bool ok = key >= kmin && key <= kmax;
                 const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, 0, HD, 1) + (int64_t) sh.n_kv * HD +
-                                     h * ng * 2;
+                                     (ok ? cell_of(key) : 0) * (isv ? v_stride : k_stride) + span + h * ng * 2;
                 cp4(raw + R::kCodes + i * ng * 2, src, ok);
             }
         }
@@ -367,18 +369,33 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         stage_tiles(t0, 0);
     } else if constexpr (R::kFrag) {
         stage_raw(t0, 0);
-    } else {   // tile t0 converted, t0 + 1 staged
+    } else {   // Two copy groups let the first tile convert while the second loads.
         stage_raw(t0, 0);
         cp_commit();
-        cp_wait_all();
-        __syncthreads();
-        convert(0, 0);
         if (t0 < t1) stage_raw(t0 + 1, 1);
     }
     cp_commit();
+    // Form the query fragments while the cache tiles load.
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
+            const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
+            const __half2 hi = __floats2half2_rn(v.x, v.y);
+            qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
+            const float2 hv = __half22float2(hi);
+            ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
+        }
+    if constexpr (!kDirect && !R::kFrag) {
+        // The second group is committed even when there is only one tile.
+        cp_wait<1>();
+        __syncthreads();
+        convert(0, 0);
+    }
     for (int tile = t0; tile <= t1; ++tile) {
         const int buf = (int) ((tile - t0) & 1);
-        cp_wait_all();
+        cp_wait<0>();
         __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
                            // done with the last tile
         if constexpr (kDirect) {
@@ -386,8 +403,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         } else if constexpr (R::kFrag) {
             if (tile < t1) stage_raw(tile + 1, buf ^ 1);
         } else if (tile < t1) {
-            convert(buf ^ 1, buf ^ 1);
             if (tile + 1 < t1) stage_raw(tile + 2, buf);
+            convert(buf ^ 1, buf ^ 1);
         }
         cp_commit();
         if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile

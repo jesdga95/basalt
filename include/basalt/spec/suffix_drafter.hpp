@@ -18,6 +18,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <string_view>
 #include <vector>
 
 namespace basalt::spec {
@@ -26,6 +28,13 @@ class SuffixDrafter {
 public:
     static constexpr int WAYS = 8;
     static constexpr int LONG_ORDER = 8;
+
+    /// Only extend greedy copies. A sampled continuation tends to diverge early, leaving most of
+    /// a wide verification unused. Keep the regular window at a short tail or under a grammar.
+    static constexpr int lookup_rows(int neural, int lookup, int64_t room, bool greedy, bool constrained) {
+        if (!greedy || constrained || room <= neural) return neural;
+        return room < lookup ? (int) room : lookup;
+    }
 
     /// The proposals that let a lookup window replace a drafter's launch: as many as the window carries (window - 1
     /// tokens), and no more than LONG_ORDER when the window is wider. A proposal never holds more than window - 1, so a
@@ -55,6 +64,10 @@ public:
     int propose(int max_k, int32_t* out);
     /// Propose next tokens as if `extra[0..extra_n)` were appended to the history, without mutating the index.
     int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
+
+    /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
+    int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
+                       const std::function<int32_t(std::string_view)>& piece) const;
 
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }

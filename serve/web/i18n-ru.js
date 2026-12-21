@@ -294,6 +294,7 @@ window.BASALT_LOCALES.ru = {
   "topbar.address": "Адрес",
   "topbar.copyAddress": "Копировать адрес",
   "topbar.copyModelTitle": "Копировать имя модели",
+  "topbar.copyBuild": "Копировать версию и коммит",
   "topbar.language": "Язык",
   "topbar.sleepModel": "Усыпить",
   "topbar.wakeModel": "Разбудить",

@@ -1,8 +1,70 @@
 #include "sampler_parity.hpp"
+#include "basalt/kernels/sampler_compact.hpp"
 
 namespace sampler_parity_test {
 
+// One full verification window with tied scores, varying candidate counts and absolute draw counters.
+static int compact_parity() {
+    using namespace basalt::kernels;
+    constexpr int nv = 262144, rows = 32;
+    constexpr size_t bytes = rows * 3072 * sizeof(float);
+    std::vector<float> logits((size_t) nv * rows, -INFINITY);
+    for (int t = 0; t < rows; ++t) {
+        const int count = t == 0 ? 1024 : 65 + 3 * t;
+        for (int j = 0; j < count; ++j)
+            logits[(size_t) t * nv + (j * 4099 + t) % nv] = -(j % 8) * 0.125f;
+    }
+    DeviceRows d(logits, rows, {}, 0);
+    void* scratch = nullptr;
+    check(cudaMalloc(&scratch, bytes), "compact scratch");
+    SamplerParams p;
+    p.seed = 654321;
+    p.counter = (1ull << 32) - 3;
+    p.temperature = 0.75f;
+    p.min_keep = 5;
+    auto draw = [&](int n, size_t room) {
+        return try_sample_compact(d.l, n, nv, p, d.o, scratch, room, nullptr);
+    };
+    int bad = 0;
+    for (int k : {33, 64, 0}) {
+        p.top_k = k;
+        p.min_p = k == 33 ? 0.f : k == 64 ? 0.75f : 0.25f;
+        p.top_p = k == 0 ? 1.f : 0.8f;
+        const auto want = d.sample(p, nullptr);
+        check(cudaMemset(d.o, 0xfe, rows * sizeof(int)), "clear compact picks");
+        if (!draw(rows, bytes)) ++bad;
+        std::vector<int> got(rows);
+        check(cudaMemcpy(got.data(), d.o, rows * sizeof(int), cudaMemcpyDeviceToHost), "compact picks");
+        for (int t = 0; t < rows; ++t) bad += got[t] < 0 || got[t] != want[t];
+    }
+    // Both candidate overflow and an all-masked row must request a retry.
+    std::fill_n(logits.begin(), nv, 0.f);
+    std::fill_n(logits.begin() + nv, nv, -INFINITY);
+    check(cudaMemcpy(d.l, logits.data(), 2 * nv * sizeof(float), cudaMemcpyHostToDevice), "compact fallback rows");
+    for (int k : {0, 64}) {
+        p.top_k = k;
+        if (!draw(2, bytes)) ++bad;
+        int got[2];
+        check(cudaMemcpy(got, d.o, sizeof(got), cudaMemcpyDeviceToHost), "compact fallback");
+        bad += got[0] != -1 || got[1] != -1;
+    }
+    if (draw(rows, 0)) ++bad;
+    uint64_t dummy = 0;
+    p.row_seeds = &dummy;
+    if (draw(rows, bytes)) ++bad;
+    p.row_seeds = nullptr;
+    p.row_counters = &dummy;
+    if (draw(rows, bytes)) ++bad;
+    p.row_counters = nullptr;
+    p.penalty_last_n = 1;
+    if (draw(rows, bytes)) ++bad;
+    check(cudaFree(scratch), "free compact scratch");
+    std::printf("  compact sampler: %d mismatches\n", bad);
+    return bad;
+}
+
 void selftest_b(int& bad) {
+    bad += compact_parity();
     const int NV = 512, NT = 4;
 
     // ---- fixture 13: HISTORY IDS OUTSIDE THE VOCABULARY ARE IGNORED.  The bitmap is sized for n_vocab bits; an id >=

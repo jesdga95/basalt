@@ -1,6 +1,7 @@
 // src/platform/memory.cpp - see include/basalt/platform/memory.hpp.
 // This file: locking memory resident and the host regions.
 #include "memory_internal.hpp"
+#include <new>
 #if defined(_WIN32)
 #include <psapi.h>
 #endif
@@ -44,6 +45,19 @@ WorkingSetQuota& working_set_quota() {
     return *q;
 }
 
+const char* working_set_hint(DWORD error) {
+    if (error != ERROR_PRIVILEGE_NOT_HELD) return "";
+    struct {
+        TOKEN_MANDATORY_LABEL label;
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+    } info{};
+    DWORD size = 0;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenIntegrityLevel, &info, sizeof info, &size) ||
+        !IsWellKnownSid(info.label.Label.Sid, WinLowLabelSid))
+        return "";
+    return ". Process runs at Low Integrity. Check the executable's integrity label";
+}
+
 /// Keep the minimum hard while a region is held. Restore the original flags on the last release.
 /// Both changes can trim the working set, so size a soft maximum from the live resident bytes
 /// on the way down as well as up. Never relax an existing hard maximum. The caller holds q.mu.
@@ -78,7 +92,7 @@ std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
     const DWORD error = GetLastError();
     q.ledger.refused(previous);
     return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min >> 20)) + " MiB) failed (error " +
-           std::to_string(error) + ")";
+           std::to_string(error) + ")" + working_set_hint(error);
 }
 
 /// Makes room in the minimum for `bytes` about to be locked. A quota that cannot be raised is reported and the lock
@@ -611,6 +625,31 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
         mapping_bytes = bytes;
     }
     return p;
+}
+
+void* alloc_reclaimable(size_t bytes) {
+    if (bytes == 0) return nullptr;
+#if defined(_WIN32)
+    if (bytes >= kReclaimableAllocThreshold) {
+        void* p = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        if (!p) throw std::bad_alloc();
+        return p;
+    }
+#endif
+    return ::operator new(bytes);
+}
+
+void free_reclaimable(void* p, size_t bytes) noexcept {
+    if (!p) return;
+#if defined(_WIN32)
+    if (bytes >= kReclaimableAllocThreshold) {
+        (void) VirtualFree(p, 0, MEM_RELEASE);
+        return;
+    }
+#else
+    (void) bytes;
+#endif
+    ::operator delete(p);
 }
 
 }  // namespace basalt::platform

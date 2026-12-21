@@ -31,7 +31,8 @@ Protocol (one line each):
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
     and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
-    engine runs adds after it); `PFREE <handle>` drops it.
+    engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
+    conversation unless the same prompt is held again under another handle.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
@@ -49,16 +50,19 @@ Protocol (one line each):
     `ENCM`, advertised by `INFO media_cache=1`, also returns a `media=<handle>` for the engine-owned rows.
     A GENI embeddings file may then contain `SVM1` and one handle per image, each on its own line.
     Missing handles return `ERR media cache miss` before consuming any prompt cells.
+    In any other GENI embeddings file each picture or video has a head with its identity ahead of its records; one that a
+    conversation of the engine has read may have the head alone (docs/architecture/serving.md), and
+    `ERR media rows needed <place,...>` asks for the records of those this request has to read again.
     `ENCV <video> <out> [k=v ...]`: one `ENC OK <groups> <nx> <ny> <ms> <time,...>`, or `ENC ERR`. At start a
     `VIDEO on|off ...` line says whether the encoder reads video.
   * Requests share one pipe, serialized by the service FIFO (batch: by the `ctl` lock).
 """
 from __future__ import annotations
 
-import json
 import math
 import os
 import queue
+import shutil
 import signal
 import subprocess
 import threading
@@ -80,7 +84,7 @@ from serve.util.loglevel import unstamp
 from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
 from serve.engine.process_lines import (engine_line, frame_pipes,
-                                        info_facts, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
+                                        info_facts, info_kv_floors, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
 from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, request_err  # noqa: F401
 from serve.engine.process_control import slot_progress  # noqa: F401
@@ -90,6 +94,19 @@ from serve.engine.process_slots import EngineSlots
 from serve.engine.process_batch import EngineBatch
 from serve.engine.process_batch import SLOT_MARGIN  # noqa: F401
 from serve.engine.process_solo import EngineSolo
+
+
+def _launch_error_path(engine_bin, cwd, env=None) -> str:
+    """Path to report when OSError has no filename (Windows CreateProcess): missing cwd if the binary exists, else engine_bin."""
+    fallback = os.fsdecode(engine_bin) if isinstance(engine_bin, (str, bytes, os.PathLike)) else str(engine_bin)
+    try:
+        if cwd and not os.path.isdir(cwd):
+            search_path = next((v for k, v in env.items() if k.upper() == "PATH"), "") if env is not None else None
+            if os.path.isfile(engine_bin) or shutil.which(engine_bin, path=search_path):
+                return os.fsdecode(cwd)
+    except (OSError, ValueError, TypeError):
+        return fallback
+    return fallback
 
 
 # A running request whose engine prints nothing for this long is out of step: the engine is ended and the request
@@ -123,6 +140,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     silence_s = ENGINE_SILENCE_S         # kept across restart()
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    ran_slots = 0                        # the requests it ran at once at its last READY; kept across restart()
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
     stderr_sink = None                   # callable(line): engine stderr when there is no log file
     quit_s = QUIT_S
@@ -154,11 +172,16 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     conversation_totals = _run_field("conversation_totals")
     load_status = _run_field("load_status")
 
+    @cached_property
+    def _tl(self) -> threading.local:
+        # Concurrent first reads must agree on the same container.
+        return self.__dict__.setdefault("_tl", threading.local())
+
     # `last`: figures of the last DONE line; per thread with batch slots, since requests run concurrently.
     @property
     def last(self):
         if self.batch:
-            tl = self.__dict__.setdefault("_tl", threading.local())
+            tl = self._tl
             if not hasattr(tl, "last"):
                 tl.last = {}
             return tl.last
@@ -168,60 +191,59 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def last(self, value):
         self.__dict__["_last"] = value
         if self.batch:
-            tl = self.__dict__.setdefault("_tl", threading.local())
-            tl.last = value
+            self._tl.last = value
 
     # The batch windows of the engine run in progress on this thread: (windows, tokens in them), counted from its
     # `BT` lines. Only the live figure of the status page; a finished request's windows are the engine's own (`windows`
     # on DONE and BDONE), which also cover its solo runs and every pass.
     def window_stats(self) -> tuple[int, int]:
-        tl = self.__dict__.setdefault("_wtl", threading.local())
+        tl = self._tl
         return getattr(tl, "windows", 0), getattr(tl, "tokens", 0)
 
     def _count_window(self, tokens: int) -> None:
-        tl = self.__dict__.setdefault("_wtl", threading.local())
+        tl = self._tl
         tl.windows, tl.tokens = getattr(tl, "windows", 0) + 1, getattr(tl, "tokens", 0) + tokens
 
     def _reset_windows(self) -> None:
-        tl = self.__dict__.setdefault("_wtl", threading.local())
+        tl = self._tl
         tl.windows = tl.tokens = 0
 
     # `read_ms`: prompt-read time of the request in progress, summed over its engine runs (per thread with batch slots).
     @property
     def read_ms(self) -> float:
         if self.batch:
-            return getattr(self.__dict__.setdefault("_tl", threading.local()), "read_ms", 0.0)
+            return getattr(self._tl, "read_ms", 0.0)
         return self.__dict__.get("_read_ms", 0.0)
 
     @read_ms.setter
     def read_ms(self, value: float):
         self.__dict__["_read_ms"] = value
         if self.batch:
-            self.__dict__.setdefault("_tl", threading.local()).read_ms = value
+            self._tl.read_ms = value
 
     # Net read milliseconds and tokens across the request's reporting runs. None means no run reported them.
     @property
     def net_read(self) -> tuple[float, int] | None:
         if self.batch:
-            return getattr(self.__dict__.setdefault("_tl", threading.local()), "net_read", None)
+            return getattr(self._tl, "net_read", None)
         return self.__dict__.get("_net_read")
 
     @net_read.setter
     def net_read(self, value: tuple[float, int] | None):
         if self.batch:
-            self.__dict__.setdefault("_tl", threading.local()).net_read = value
+            self._tl.net_read = value
         else:
             self.__dict__["_net_read"] = value
 
     # The prompt read of the request in progress on this thread (`progress` is the last line of any request):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
-        return dict(getattr(self.__dict__.setdefault("_ptl", threading.local()), "state", None) or {})
+        return dict(getattr(self._tl, "state", None) or {})
 
     def _note_read(self, f: list[str]) -> None:
         """A `PP`/`PL <position> <total> <ms> <tok/s>` line: this thread's read, as well as `progress`."""
         self.progress = (int(f[1]), int(f[2]))
-        tl = self.__dict__.setdefault("_ptl", threading.local())
+        tl = self._tl
         state = dict(getattr(tl, "state", None) or {})
         state.update(read=int(f[1]), total=int(f[2]))
         try:
@@ -246,12 +268,12 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                     update["cap"] = eff_cap
             except ValueError:
                 pass
-        tl = self.__dict__.setdefault("_ptl", threading.local())
+        tl = self._tl
         tl.state = {**(getattr(tl, "state", None) or {}), **update}
 
     def _set_resume_effective(self, eff_prompt: int | None, eff_cap: int | None) -> None:
         """Update this thread's live prompt/cap in logical pass coordinates after a batch sub-run commits."""
-        tl = self.__dict__.setdefault("_ptl", threading.local())
+        tl = self._tl
         state = dict(getattr(tl, "state", None) or {})
         if eff_prompt is not None:
             state["prompt"] = eff_prompt
@@ -260,7 +282,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         tl.state = state
 
     def _reset_read(self) -> None:
-        self.__dict__.setdefault("_ptl", threading.local()).state = None
+        self._tl.state = None
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
@@ -287,6 +309,15 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
         self._start(lazy=lazy)
 
+    @property
+    def expected_slots(self) -> int:
+        """The requests it runs at once: its slots once READY; while it starts, those of its last run, before its first
+        the --max-running asked (one by default)."""
+        if self.batch or self.ran_slots:
+            return self.batch or self.ran_slots
+        spawn = getattr(self, "spawn", None)
+        return (flag_int(spawn[1], "--max-running") if spawn else None) or 1
+
     def _start(self, *, lazy=False):
         engine_bin, args, cwd, log, env = self.spawn
         with self.slot_cv:
@@ -305,10 +336,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
-        try:                            # a release's BUILD.json gives its version
-            self.info["version"] = json.loads((Path(engine_bin).parent / "BUILD.json").read_text()).get("version")
-        except (OSError, ValueError):
-            self.info["version"] = None
         if lazy:
             return
         if log:
@@ -316,6 +343,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self._rotate_log(log)
         loading = threading.Event()                     # set once READY: stops the narrator
         kv_rooms: list = []                             # INFO kv_room words, all in before READY: the narrator's kv line
+        kv_floors: list = []                            # INFO kv_floor words, the floor held on a card from the start
         narrator = None
         try:
             self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
@@ -325,12 +353,13 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 visible = (env or os.environ).get("CUDA_VISIBLE_DEVICES", "")
                 gpus = [int(x) for x in visible.split(",") if x.strip().isdigit()]
                 narrator = threading.Thread(target=narrate_start, args=(log, log_start, loading),
-                                            kwargs={"gpus": gpus, "on_progress": self._run.note_load, "kv_rooms": kv_rooms},
+                                            kwargs={"gpus": gpus, "on_progress": self._run.note_load, "kv_rooms": kv_rooms,
+                                                    "kv_floors": kv_floors},
                                             daemon=True)
                 narrator.start()
             self.max_context = 0
             ready_q = self._launch(engine_bin, args, cwd, log, env)
-            failure = self._wait_ready(ready_q, kv_rooms)
+            failure = self._wait_ready(ready_q, kv_rooms, kv_floors)
         except BaseException:
             self._abort_start(kill=True)
             raise
@@ -367,7 +396,8 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             with self.slot_cv:
                 self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error
-            raise EngineStartError(f"the engine could not be started: {e}", log) from e
+            detail = f"{e}: {_launch_error_path(engine_bin, cwd, env)!r}" if e.filename is None else str(e)
+            raise EngineStartError(f"the engine could not be started: {detail}", log) from e
         frame_pipes(proc, sink is not None or bool(stamped))
         if stamped:
             sink = stamped_writer(self.log)
@@ -378,7 +408,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         self.pump = self._run.start_reader(self._ready_pump, proc, ready_q, self.log)
         return ready_q
 
-    def _wait_ready(self, ready_q, kv_rooms):
+    def _wait_ready(self, ready_q, kv_rooms, kv_floors):
         """None on success, an empty string on EOF (use the log), otherwise the reason to kill the child."""
         ready_deadline = time.monotonic() + ENGINE_READY_S
         while True:
@@ -396,6 +426,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             if line.startswith("INFO "):
                 self.info.update(info_facts(line))
                 kv_rooms.extend(info_kv_rooms(line))
+                kv_floors.extend(info_kv_floors(line))
             if line.startswith("VIDEO "):                # whether the in-engine encoder reads video
                 self.video = line[6:].strip()
             if line.startswith("READY"):
@@ -429,9 +460,6 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
     def _activate(self, args):
         proc = self.proc
         self.known_ctx = self.max_context   # survives a failed restart
-        # an engine's own version (INFO engine=) beats the BUILD.json fallback
-        if self.info.get("engine"):
-            self.info["version"] = str(self.info["engine"])
         # the engine reports the slots it actually runs (INFO batch_slots=N), possibly fewer than asked
         asked = flag_int(args, "--max-running") or 0
         # A solo engine has no batch_slots word but can still serve one request.
@@ -439,6 +467,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
             self.info.update(batch_slots_asked=asked, batch_slots_granted=self.batch or 1)
         if asked and (self.batch or 1) != asked:
             print(f"[server] warning: {asked} running requests asked, the engine runs {self.batch or 'one'}", flush=True)
+        self.ran_slots = self.batch or 1
         self.slot_order = list(range(self.batch))
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
