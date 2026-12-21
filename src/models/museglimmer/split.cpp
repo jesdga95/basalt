@@ -115,11 +115,13 @@ std::string MuseGlimmerModel::split_part(size_t card) const {
 
 // Each card's fit at the context once the weights are on: what it still allocates (the main card its shared scratch, the
 // sessions' own buffers and the encoder's room; a later card its scratch and prompt path) and one conversation's cells
-// of its layers, past its spare (the main card's reserve, a later card's margin). Then each card's KV floor.
-model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra) {
+// of its layers, past its spare (the main card's reserve, less what staging the encoder left on it; a later card's
+// margin). Then each card's KV floor.
+model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules) {
     const Geometry& g = pack_.geo;
     const int n_sess = std::max(flags_.sessions, 1);
-    const uint64_t reserve = main_reserve(flags_);
+    const uint64_t asked = main_reserve(flags_);
+    const uint64_t reserve = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (flags_.kv_floor != 0 && gran == 0)
         return {model::Status::Error, "museglimmer: --kv-pool " + core::kv_floor_text(flags_.kv_floor) + " needs the driver's virtual memory management"};
