@@ -2,6 +2,8 @@
 
 Releases, newest first. Versions are 0.x: a minor release adds a model or another large change; a patch release brings fixes and smaller features, and can rename or remove a flag (a removed or renamed flag breaks a config, as Basalt keeps no shims, so each entry's Upgrading section lists them). Each release is an annotated tag `vX.Y.Z` with a GitHub Release carrying its entry. From 0.3.2 each release also carries Linux and Windows archives, for every platform the release supports ([platforms](../platforms.md#release-archives)); or build from source ([building](../building.md)).
 
+From 0.10.1 an entry's first line below its title is `Summary: <text>`: one line of at most 280 characters, which the Discord announcement posts and the GitHub Release body opens with (`python3 tools/check_changelog.py --body vX.Y.Z --repo jesdga95/basalt` writes that body). The entry's row below carries the same text; `tools/check_changelog.py` checks both, in CI and before a release is built.
+
 | Release | Date | Summary |
 | --- | --- | --- |
 | [0.10.0](0.10.0.md) | 2026-12-19 | Muse Glimmer 1.5 30B from Meta's NVFP4 release bit for bit, with text, images, video, tools, Meta's DFlash 2 drafter, up to 64 requests at once, a layer split over up to 8 cards and Meta's 4-bit KV cache; Mistral 5 Nano's attention and drafter run faster, long prompts stage in passes, prompts and pictures keep room beside the card's experts and peer mode takes six cards; the Responses API streams thinking once; two adjacent images are read. |

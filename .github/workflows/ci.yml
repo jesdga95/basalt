@@ -109,6 +109,9 @@ jobs:
         run: tools/check_cu_includes.sh
       - name: File length
         run: python3 tools/check_file_lines.py
+      # every release entry after the cutoff opens with its Summary line, and the index row carries the same text
+      - name: Changelog summaries
+        run: python3 tools/check_changelog.py
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
