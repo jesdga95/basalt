@@ -999,12 +999,10 @@ a.tot { color: inherit; text-decoration: none; }
 .mlinks a:hover { filter: brightness(1.1); }
 
 /* a pack the config names loads from its own row: the button sits by its tag, the size line keeps the full width */
-.mpack .mserve { grid-column: 3; grid-row: 1; justify-self: end; }
-.mpack .mserve .btn { flex: none; }
+.mpack .mserve { grid-column: 3; grid-row: 1; justify-self: end; } .mpack .mserve .btn { flex: none; }
 
 /* the download row of a model with no pack here: the button, the progress bar and its line, the failure */
-.mdown { margin-top: 4px; display: flex; flex-direction: column; gap: 7px; }
-.mdown .btn { align-self: flex-start; }
+.mdown { margin-top: 4px; display: flex; flex-direction: column; gap: 7px; } .mdown .btn { align-self: flex-start; }
 .mprog { height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .mprog i { display: block; height: 100%; background: var(--accent); border-radius: 2px; transition: width .3s linear; }
 .mprogline { display: flex; align-items: center; gap: 10px; font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg-3); }
@@ -1015,15 +1013,11 @@ a.tot { color: inherit; text-decoration: none; }
 .mfail { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--err); }
 
 /* the folder the page looks for packs in: its path, the change form and the scanned count */
-.mcat-dir:empty { display: none; }
-.mcat-dir { display: flex; align-items: center; gap: 10px; margin-top: -8px; }
+.mcat-dir:empty { display: none; } .mcat-dir { display: flex; align-items: center; gap: 10px; margin-top: -8px; }
 .mdir-view, .mdir-edit { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
 .mdir-lab { font: 500 var(--fs-ui)/1.4 var(--font-sans); color: var(--fg-2); white-space: nowrap; }
 .mdir-path { font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg-3); background: var(--surface); border: 1px solid var(--line-soft); border-radius: 5px; padding: 3px 7px; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .mdir-edit input { font: var(--fs-meta)/1.4 var(--font-mono); color: var(--fg-1); background: var(--surface); border: 1px solid var(--line); border-radius: 5px; padding: 4px 7px; min-width: 260px; flex: 1 1 380px; }
 .mdir-err { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--err); }
 .mdir-ok { font: var(--fs-meta)/1.4 var(--font-sans); color: var(--ok); }
-@media (max-width: 760px) {
-  #view-models { padding-top: 20px; }
-  .mcat-grid { grid-template-columns: minmax(0, 1fr); }
-}
+@media (max-width: 760px) { #view-models { padding-top: 20px; } .mcat-grid { grid-template-columns: minmax(0, 1fr); } }
