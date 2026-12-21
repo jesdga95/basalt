@@ -80,7 +80,10 @@ uint16_t hfr(float f) {
     std::memcpy(&u, &h, 2);
     return u;
 }
-float hfv(uint16_t u) { __half h; std::memcpy(&h, &u, 2); return __half2float(h); }
+// GCC's -Werror=class-memaccess refuses to memcpy INTO a `__half` (its `__x` is protected, and the
+// default constructor is not trivial), so the bits go through CUDA's own bit-preserving converters;
+// the repo already does this in src/kernels/cuda/dequant_bf16.cu:21 and exl3_dequant.cuh:88
+float hfv(uint16_t u) { return __half2float(__ushort_as_half(u)); }
 
 void fill(std::vector<float>& v, uint64_t seed, float lo, float hi) {
     uint64_t s = seed * 2654435761ull + 1024u;
