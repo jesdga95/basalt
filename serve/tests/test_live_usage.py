@@ -19,7 +19,8 @@ from serve.engine.errors import EngineDied  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import Service, request_timings  # noqa: E402
+from serve.service_core import request_timings  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from serve.tests.test_server import CTX, ROOT, RecordingEngine  # noqa: E402
@@ -61,7 +62,7 @@ class LiveRate(unittest.TestCase):
             self.assertIn(want, out.getvalue())
 
     def test_done_line_formats(self):
-        from serve.service import done_line, request_timings
+        from serve.service_core import done_line, request_timings
         last = {"prompt_ms": 1200.0, "decode_ms": 8560.0, "generated": 412, "reused": 3700,
                 "drafts_offered": 100, "drafts_accepted": 65}
         tm = request_timings(3838, 412, last)
@@ -109,8 +110,39 @@ class LiveRate(unittest.TestCase):
                                "s3 tg=100/512 50.0t/s | s4 tg=0/512 0.0t/s | total 250t/s")
         self.assertIsNone(self.live([], now))
         # just after the first token: no rate
-        self.assertEqual(self.live([(0, 1, 100, 0.1, 1, 1)], now), "[server] live | s1 tg=1/100 | total 0t/s")
+        self.assertEqual(self.live([(0, 1, 100, 0.1, 1, 1)], now), "[server] live | s1 tg=1/100 | total --")
+        self.assertEqual(self.live([(0, 10, 100, 2.0, 1, 1), (1, 1, 100, 0.1, 1, 1)], now),
+                         "[server] live | s1 tg=10/100 5.0t/s | s2 tg=1/100 | total --")
+        self.assertEqual(self.live([(0, 0, 100, 2.0, 0, 0)], now),
+                         "[server] live | s1 tg=0/100 0.0t/s | total 0t/s")
         self.assertNotIn("acc=", self.live([(0, 454, 2048, 4.0, 150, 454)], now))      # exact figures only on the done line
+
+    def test_window_stats_reuses_thread_storage(self):
+        from unittest.mock import patch
+        eng = ProcessEngine.__new__(ProcessEngine)
+        eng._reset_windows()
+        with patch("serve.engine.process.threading") as threads:
+            eng._count_window(3)
+            self.assertEqual(eng.window_stats(), (1, 3))
+            threads.local.assert_not_called()
+
+    def test_concurrent_first_windows_keep_both_counts(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import patch
+        eng = ProcessEngine.__new__(ProcessEngine)
+        both = threading.Barrier(2, timeout=10)
+
+        def local():
+            both.wait()  # both threads reached the first lookup before either stored a value
+            return threading.local()
+
+        def count(tokens):
+            eng._count_window(tokens)
+            both.wait()
+            return eng.window_stats()
+
+        with patch("serve.engine.process.threading", SimpleNamespace(local=local)), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(list(pool.map(count, (3, 5))), [(1, 3), (1, 5)])
 
     def test_the_engine_counts_windows_per_thread(self):
         eng = ProcessEngine.__new__(ProcessEngine)
@@ -352,7 +384,9 @@ class WebApp(unittest.TestCase):
         self.assertIn(b"\"web/app.js\"", body)   # relative (works behind a path-prefixed proxy)
         for icon in (b'"web/favicon.svg"', b'"web/favicon-32.png"', b'"web/apple-touch-icon.png"'):
             self.assertIn(icon, body)
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/mark.svg", "image/svg+xml"),
+        self.assertLess(body.index(b'"web/app.css"'), body.index(b'"web/rtl.css"'))
+        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
+                           ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
                            ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-card-wave.webp", "image/webp"),
                            ("/fonts/geist-latin-wght.woff2", "font/woff2"),
@@ -426,7 +460,7 @@ class WebApp(unittest.TestCase):
     def test_build_model_path_and_slot_status(self):
         engine = self.svc.engine
         engine.model_path = "models/example.gguf"
-        engine.info = {"version": "0.1.21"}
+        self.svc.build = {"version": "0.1.21", "commit": "4503d9a78a"}   # the binary's --version, read once at start
         try:
             props = json.loads(self.get("/props")[2])
             self.assertEqual(props["model_path"], engine.model_path)
@@ -444,7 +478,7 @@ class WebApp(unittest.TestCase):
         finally:
             with self.svc.status_lock:
                 self.svc.status["busy"] = False
-            del engine.model_path, engine.info
+            del engine.model_path, self.svc.build
         props = json.loads(self.get("/props")[2])
         self.assertNotIn("build_info", props)
         self.assertNotIn("model_path", props)
@@ -614,6 +648,19 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(s["last_timings"]["cache_n"], ClockedEngine.REUSED)
         self.assertIn("at", s["last_timings"])
         self.assertIsNone(s["context"]["elastic_kv_ceiling"])             # an engine without an elastic KV
+
+    def test_v1_status_needs_no_history(self):
+        from serve.util.telemetry import Telemetry
+        tel = Telemetry.__new__(Telemetry)
+        tel.lock = threading.Lock()
+        tel.now = {"gpus": [{"mem_used": 3 << 20}], "ram_used": 2 << 30, "ram_total": 8 << 30}
+        tel.static = {"gpus": [{"name": "card"}]}
+        self.addCleanup(setattr, self.svc, "telemetry", self.svc.telemetry)
+        self.svc.telemetry = tel
+        machine = self.svc.v1_status()["machine"]
+        self.assertEqual(machine["gpu"]["name"], "card")
+        self.assertEqual(machine["gpu"]["used_mib"], 3)
+        self.assertEqual(machine["ram"], {"used_gib": 2, "total_gib": 8})
 
     def test_v1_status_elastic_kv_ceiling(self):
         """The ceiling is the engine's latest INFO elastic_kv_ceiling, as it moves."""

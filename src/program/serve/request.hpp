@@ -57,6 +57,8 @@ protected:
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
+    int req_ppl_score{};   ///< ppl_score=0: force the same windows without scoring or writing rows (a timing mode)
+    int req_ppl_force{};   ///< ppl_force=1: draft and size windows as decode does, judged against the chunk's tokens
     long long req_score{};
     int req_score_top{};
     int req_clip{};
@@ -67,6 +69,7 @@ protected:
     std::string pe{};
     bool ids_ok{};
     bool from_text{};
+    uint64_t held_handle{};   ///< the held prompt the ids start with (`#<handle>`; 0: none)
     int64_t n{};
     std::unique_ptr<basalt::program::grammar::Guard> gguard{};
     basalt::program::ScriptGuard script_guard{};
@@ -133,6 +136,12 @@ protected:
     int64_t draft_offered{};
     int64_t draft_accepted{};
     int64_t windows{};   ///< the decode windows this run took, for DONE (the server's tokens per window)
+    /// --decode-timing: this pass's time to its first token, by phase; it goes to the batch slot that writes that token.
+    std::optional<FirstTokenTiming> first_token_timing{};
+    /// The time since the last mark goes to `phase`, until the first token is out.
+    void mark_first_phase(FirstTokenTiming::Phase phase) {
+        if (first_token_timing && !first_token_timing->emitted) first_token_timing->mark(phase, Clock::now());
+    }
     double decode_ms{};
     Clock::time_point d0{};
     int64_t fresh{};
@@ -145,6 +154,9 @@ protected:
     int64_t yielded_at{};
     int yielded_slot{};
     int64_t turn_at{};
+    /// The turn checkpoint at `turn_at` becomes the chain's anchor (ConversationCheckpoint::anchor): this request did
+    /// not continue the conversation it found token for token (it resumed from a checkpoint, or read from the start).
+    bool turn_anchor{};
     int64_t root_at{};
     int64_t media_at{};
     int64_t media_prefix_at{};
@@ -159,6 +171,9 @@ protected:
     /// slot, so their replies are the same): many slots' prompts then share one pass over the weights.
     static constexpr int64_t kWindowReadMax = 128;
     double prompt_ms{};
+    Clock::time_point read_t0{};   ///< the RESUME that starts the read: the net read's clock starts here
+    /// The net prompt read: from that RESUME to the read's end, without the restore's time.
+    double read_ms{};
     bool starts_with(const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs);
     /// The prompt, with the ids a held conversation wrote standing for the tokens that spell the same bytes.
     void respell_prompt();

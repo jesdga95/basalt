@@ -76,10 +76,6 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<6>(attn_chunk_v2<6, false>, bytes);
         launch_pdl(attn_chunk_v2<6, false>, grid, dim3(THREADS), bytes, st, a);
-    } else if (mode == 5) {   // Q4_0 stores rotated keys; same tail as NVFP4
-        constexpr size_t bytes = sizeof(ChunkSmem<5>);
-        opt_in<5>(attn_chunk_v2<5, false>, bytes);
-        launch_pdl(attn_chunk_v2<5, false>, grid, dim3(THREADS), bytes, st, a);
     } else if (mode == 1 && n_q == 1 && cap >= 8192) {   // the draft layer's wide window (verify's cap is a few thousand cells)
         a.chunk = 0;
         a.n_chunks = max_draft_chunks(cap);
@@ -136,15 +132,15 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
         basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported geometry, table or buffers");
         std::exit(1);
     }
-    if (mode != 0 && mode != 1 && mode != 5 && mode != 6) {
-        basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported mode %d (0 fp16, 1 int8, 5 q4_0, 6 nvfp4)", mode);
+    if (mode != 0 && mode != 1 && mode != 6) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported mode %d (0 fp16, 1 int8, 6 nvfp4)", mode);
         std::exit(1);
     }
-    if (rotate_out && mode != 5 && mode != 6) {
-        basalt::log::error("basalt", "qsa_dec_attn_seg: rotate_out is only for the rotated modes 5/6");
+    if (rotate_out && mode != 6) {
+        basalt::log::error("basalt", "qsa_dec_attn_seg: rotate_out is only for NVFP4 mode 6");
         std::exit(1);
     }
-    if (!rotate_out && (mode == 5 || mode == 6) && q_full != nullptr) {
+    if (!rotate_out && mode == 6 && q_full != nullptr) {
         // the merge would read H·o; the gate is a function of the un-rotated value, so it cannot run there
         basalt::log::error("basalt", "qsa_dec_attn_seg: mode %d needs rotate_out to gate in the merge", mode);
         std::exit(1);
@@ -179,10 +175,6 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int mode, const int3
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<8>(attn_chunk_v2<6, true>, bytes);
         launch_pdl(attn_chunk_v2<6, true>, grid, dim3(THREADS), bytes, st, a);
-    } else if (mode == 5) {   // Q4_0: rotated keys too, its blocks staged the same way
-        constexpr size_t bytes = sizeof(ChunkSmem<5>);
-        opt_in<7>(attn_chunk_v2<5, true>, bytes);
-        launch_pdl(attn_chunk_v2<5, true>, grid, dim3(THREADS), bytes, st, a);
     } else {   // FP16
         constexpr size_t bytes = sizeof(ChunkSmem<0>);
         opt_in<3>(attn_chunk_v2<0, true>, bytes);

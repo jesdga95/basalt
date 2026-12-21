@@ -299,7 +299,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 128;
         bytes = 132;
         return true;
-    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + 160 steps of K bits
+    case 181: case 182: case 183: case 184: case 185: case 186: case 187: case 188:   // EXL3 n-gram row: fp16 scale + K-bit steps; 160 here, a tensor's own width in block_geometry(TensorInfo)
         elems = 160;
         bytes = 2 + 20 * (int) (t - 180);
         return true;
@@ -320,6 +320,19 @@ struct TensorInfo {
     }
     const char* type_name() const { return ggml_type_name(type); }
 };
+
+// A tensor's block geometry: its type's, except that an EXL3 n-gram row (types 181 .. 188) is one block of the tensor's
+// own row width ne0, a multiple of 16 and at most 65536: an fp16 scale and ne0 steps of K bits, 2 + ne0 K / 8 bytes.
+inline bool block_geometry(const TensorInfo& t, int& elems, int& bytes) {
+    if (t.type >= 181 && t.type <= 188 && !t.shape.empty()) {
+        const uint64_t ne0 = t.shape[0];
+        if (ne0 == 0 || ne0 % 16 != 0 || ne0 > 65536) return false;
+        elems = (int) ne0;
+        bytes = 2 + (int) (ne0 * (t.type - 180) / 8);
+        return true;
+    }
+    return block_geometry(t.type, elems, bytes);
+}
 
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
 // corrupt file produces a precise error rather than a segfault.
@@ -474,10 +487,13 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 
 // A GGUF-shaped view of a file that is not a GGUF: the metadata and the tensor directory come from elsewhere
 // (a .basalt model file's `meta` section) and every tensor offset is an absolute file offset.  Registered under the
-// file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.
+// file's path, so everything that opens `GgufFile(path)` reads the tensors in place from it.  A pack in parts is
+// registered under its first part's path, and `data_path` names the part whose bytes the offsets index (the one that
+// holds the `gguf` section).
 struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
-    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the file
+    std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
+    std::string data_path;             // the file the offsets index; empty: the path it is registered under
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -536,7 +552,10 @@ private:
         // A read-only view: the pages are the cache manager's or page cache's, demand faulted, and nothing here writes
         // to them.
         std::string why;
-        auto m = platform::MappedFile::open_ro(path_, &why);
+        const auto& reg = gguf_virtual_registry();
+        const auto it = range_bytes_ ? reg.end() : reg.find(path_);
+        const bool is_virtual = it != reg.end();
+        auto m = platform::MappedFile::open_ro(is_virtual && !it->second->data_path.empty() ? it->second->data_path : path_, &why);
         if (!m) throw std::runtime_error(why);
         map_ = std::move(*m);
         base_ = map_.data();
@@ -548,9 +567,7 @@ private:
             parse();
             return;
         }
-        const auto& reg = gguf_virtual_registry();
-        const auto it = reg.find(path_);
-        if (it != reg.end()) {
+        if (is_virtual) {
             virtual_ = true;
             meta_ = it->second->meta;
             tensors_ = it->second->tensors;
@@ -633,7 +650,7 @@ private:
 // blocks, or the count overflows.
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+    if (t.shape.empty() || !block_geometry(t, be, bb) || t.shape[0] % (uint64_t) be) return 0;
     uint64_t elements = 1;
     for (uint64_t d : t.shape) {
         if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;

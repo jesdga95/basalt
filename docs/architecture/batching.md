@@ -65,9 +65,13 @@ one for batch windows, whose rounds cost differently. A runtime may hold a slot 
 elastic KV beside a prompt read); it keeps its place.
 
 A short text part before a prompt's last token (`Request::kWindowReadMax`, a model with `prompt_fold_window` above 1) is
-read as decode windows of forced rows: a batch admission leaves it to its slot (`BSlot::pend`), whose windows run in the
-rounds beside the other slots' (many prompts share one pass over the weights) and take the turn checkpoint after the last
-one; a solo request reads the same windows itself (`read_windows`), so its cells and reply are the same.
+read as decode windows of forced rows. A batch admission leaves it to its slot (`BSlot::pend`), so many prompts share
+one pass over the weights. A solo request reads the same windows itself (`read_windows`). When another slot is running
+or another admission is waiting for a separate slot, a fresh short text prompt can share both parts of its read.
+Its first stop must be the turn checkpoint within `prompt_fold_turn_limit`. A window ends exactly at that checkpoint
+and the slot saves it before reading the reply header. Groups containing these prefix windows split at the model's
+preferred width for one slot (`round_rows(1)`) so the forced rows keep the same expert plan. With all experts
+resident the full batch still fits.
 
 ## Shared code and what a model provides
 
@@ -118,7 +122,7 @@ would send some back, idle conversations park the same way and `kv_room_take` pu
 start also gives the pool the cells past its prompt and first window. Nothing parks between backs: an idle conversation
 stays in VRAM until a back asks for its room, as vLLM's cached blocks go only when a new block needs them.
 
-With `--kv-pool full|N` (the server's `kv-pool` entry key; `off` and `--no-kv-pool` are the old words for `full`) a floor of the
+With `--kv-pool full|N` (the server's `kv-pool` entry key) a floor of the
 pool is held from start. One `core::KvReservoir` per card sits under `SharedKvPool`: `PooledKv::back` and `trim` pass it to
 `ElasticArray`, which takes a granule-sized physical page from the reservoir's free pages first and creates a new one only above the
 floor, and gives pages back to the floor until it is whole and to the driver above it. The model sizes the floor from its sessions'
@@ -157,8 +161,10 @@ held already.
    `batch_name`, `batch_context`, `batch_shared`, `batch_stream`, `batch_reserve` (room for positions), `batch_stage` (rows'
    tokens and positions to the card, the launch bounds into the graph key), `batch_forward` (the layers over the segments and
    the head; false with an error when the window fails), `batch_take` (a segment's logits rows into its session, its
-   history) and `batch_draw` (its draws, queued). A model whose forward only launches is captured by the driver, a graph per
-   composition. A model whose host steers its forward between launches (Hy4 places its experts between per-layer graphs)
+   history) and `batch_draw` (its draws, queued). Two hooks are optional: `batch_draw_together` (a host check before the
+   takes) and `batch_draw_all` (every session's draw queued as one call after the takes, which then replaces the `batch_draw`
+   calls); both default to false, so a model that does not write them draws slot by slot. A model whose forward only launches
+   is captured by the driver, a graph per composition. A model whose host steers its forward between launches (Hy4 places its experts between per-layer graphs)
    returns false from `batch_captured`: the driver runs its forward directly every window and the model replays its own
    graphs of the stretches between. A session whose state the batch path does not cover yet returns false from
    `batch_ready`, and the batch's windows run in turn. `batch_end` (optional) runs once on every exit after `batch_stage`,
@@ -181,7 +187,7 @@ Every model batches through the shared driver and the shared rounds: no separate
   offset), segment table and per-layer KV addresses (`stage_batch`); `batch_forward` is the layer walk and the head over every
   row into `WindowScratch` (`batch_body`, keyed by launch shape alone via `batch_key_per_seg` and `batch_key_sessions` false);
   `batch_take` copies each segment's logits, MTP hidden and block-drafter rows into its session and updates bookkeeping;
-  `batch_draw` runs its sampler. The window scratch is the model's, shared by every session. A layer split runs its two cards'
+  `batch_draw` runs its sampler (or `batch_draw_all` once for the window). The window scratch is the model's, shared by every session. A layer split runs its two cards'
   graphs itself (`batch_captured` false: `forward_batch` keeps each card's shape-keyed graphs in its model's `BatchShared`).
   The block drafter's batched pass (`draft_batch`) stays the model's.
 - **Gemma 4** (`src/models/gemma4`) is on the driver. A window holds 16 rows a slot (`kRows`) up to 64 (`kBatchRows`); a pack with
@@ -210,7 +216,8 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
 - **On the driver:** `batch_stage` stages every row's token and position, `batch_forward` runs the visits with each
   segment's caches, then the head over every row into the shared batch logits, and commits each session's drafter context
   from its rows of the shared tap; `batch_take` copies a segment's head rows into its session's logits; `batch_draw` samples
-  with the session's own sampler into its pinned picks. With experts on the CPU, `batch_stage` takes the CPU experts'
+  with the session's own sampler into its pinned picks; Mistral 5 draws a window of one row a slot in one wide sampler call
+  (`batch_draw_all`) when every slot samples a list longer than 64 and shares its settings but for the seed and draw index. With experts on the CPU, `batch_stage` takes the CPU experts'
   admission and `batch_end` gives it up at the driver's sync, withholding a window the CPU experts' abort interrupted.
 - **Shared:** the forward's row buffers and expert scratch, the prompt path (its chunk buffers) and the drafter's tap.
 
@@ -230,7 +237,7 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
   pick and logits equal its solo window's.
 - **Checks:** both with the tier frozen and its size pinned (`--diag-tier-frozen --expert-cache N`): each running slot costs
   VRAM, so an unpinned tier holds fewer experts at more slots; a frozen tier never gives its slots to growing caches (a slot
-  the card cannot back waits for room). The serve check runs on one card: with a second card a
+  the card cannot back waits for room; Mistral 5 keeps every slot's state free at the start of a frozen tier, so none waits for that). The serve check runs on one card: with a second card a
   prompt's experts split between the cards by measured rates, so two engine starts can differ (in turn as well); together
   equals alone on two cards too.
 - **Experts:** one tier shared by every session. Most decode time goes to experts on the bus and in RAM, so the MoE caveat
@@ -311,7 +318,7 @@ rows.
 - **Concurrent requests** each give the tokens they give alone, greedy: their rows' logits are bitwise the same, and verify
   keeps exactly the greedy tokens, whatever drafts a smaller row share left in the window.
 - **Sampling:** each session draws with its own sampler, counter and history, so a seeded request draws the same alone or
-  beside others.
+  beside others; in one wide call each row still takes its own seed and draw index, and its pick is the one its own call makes.
 - **No new defaults:** KV formats (fp8, 4-bit) stay opt-in; batching changes no flag's default.
 
 ## Tests and bench

@@ -23,7 +23,7 @@ namespace basalt::core {
 /// serving thread's.
 struct SharedKvPool {
     KvPool pool;
-    std::mutex mu;
+    mutable std::mutex mu;
     /// The pages the sessions' growth takes from (kv_reservoir.hpp): empty unless a floor is held.
     KvReservoir reservoir;
     /// The floor asked on this card (--kv-pool full|N; 0: none) and the room the start leaves it (hold_kv_floor).
@@ -40,14 +40,13 @@ struct SharedKvPool {
     bool hold_floor(uint64_t bytes, std::string& err);
 };
 
-/// Holds a model's KV floor on the current device (--kv-pool full|N; core/kv_floor.hpp) out of the pool's `budget` and what
-/// the card has free (the pages an opened reservoir already has counted in) beyond `after`, the bytes the start still places on it once the floor is held (the expert tier's least
-/// placement and what is staged before it; kv_floor_room). A floor past that room is refused with the numbers and the
-/// largest count of tokens that fits (the floor is never cut to what fits). With `defer` it is not refused here: nothing is
-/// held, the start goes on and check_kv_floors refuses it once the slots are made, the count it names counting their
-/// buffers too (a model whose cards hold one floor each names the count every card fits). `label` names the model and card.
-bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorPlan& plan, uint64_t budget, const std::string& label,
-                   std::string& err, uint64_t after = 0, bool defer = false);
+/// Holds a model's KV floor on the current device (--kv-pool full|N; core/kv_floor.hpp) as `shape` lays it out on the card,
+/// out of the pool's `budget` and what the card has free (the pages an opened reservoir already has counted in) beyond
+/// `shape.after`, what the start still places on it once the floor is held (kv_floor_room). A floor past that room is
+/// refused with the numbers and the largest count of tokens that fits (the floor is never cut to what fits). With `defer`
+/// it is not refused here: nothing is held, the start goes on and check_kv_floors refuses it once the slots are made, the
+/// count it names counting their buffers too (a model whose cards hold one floor each names the count every card fits).
+bool hold_kv_floor(SharedKvPool& shared, int64_t floor, const KvFloorShape& shape, uint64_t budget, std::string& err, bool defer = false);
 
 /// Once a model's pool budgets are final (the slots' own buffers placed): every card's floor must fit its room at the hold
 /// and its budget less `unmapped`, the bytes the sessions count beside their pages there. Refused (kv_floor_refusal) with the
@@ -97,12 +96,18 @@ public:
     /// Bytes the session takes from the pool's budget while it backs anything, beyond what it maps: device memory it
     /// allocates otherwise meanwhile (its own window graphs, given back with trim(0)).
     void set_unmapped(uint64_t bytes) { unmapped_ = bytes; }
+    uint64_t unmapped() const { return unmapped_; }
+    /// The bytes trim(0) gives back to the pool: mapped non-plain pages plus unmapped bytes while backed > 0.
+    uint64_t pool_held() const;
+    /// Tri-state pool-fit check (kv_pool_fits_after) for backing `positions` once `freed` leaves via trim(0).
+    int fits_after(int64_t positions, const SharedKvPool& shared, const PooledKv& freed) const;
     /// The device bytes back(1) maps from nothing: the fixed regions and one allocation step of every cache.
     uint64_t least_backing() const;
     /// The device bytes back(positions) would map beyond what is mapped now (allocation rounding included).
     uint64_t growth(int64_t positions) const;
     /// The device bytes of pages a session maps to back `positions` positions from nothing, allocation rounding included: its
-    /// caches' cells and fixed regions, without the unmapped bytes (set_unmapped) that are not pages. The size of a KV floor.
+    /// caches' cells and fixed regions, without the unmapped bytes (set_unmapped) that are not pages, whatever is backed now.
+    /// 0 without virtual memory management, where the caches are allocated whole when they are made.
     uint64_t pages_growth(int64_t positions) const;
     /// False once a cache's map, clear or release could not be confirmed (ElasticArray::usable).
     bool usable() const;

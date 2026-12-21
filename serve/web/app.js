@@ -27,7 +27,7 @@ function sbChart(a, lo, hi, accent, limit) {
     + `</svg></div>`;
 }
 /* ---- session figures ---- */
-const uptime = () => M && M.totals && num(M.totals.since) ? dur(Date.now() - M.totals.since * 1000) : "-";
+const uptime = () => num(M?.started) && M.started > 0 ? dur(Date.now() - M.started * 1000) : "-";
 function drawTotals(t) {
   const n = t && num(t.requests) ? t : null;
   const cost = n && num(n.cost_usd) && n.cost_usd > 0 ? `<b>${usd(n.cost_usd)}</b> · ` : "";
@@ -50,7 +50,8 @@ function drawHero(live, hist, reqs, best, slots, total) {
   // the live rate while generating, else the newest finished request's that has one
   const r = reqs[0], rd = reqs.find(x => num(x.decode_tok_s)), last = rd ? rd.decode_tok_s : null;
   const liveDec = generating && num(live.tok_s), dec = liveDec ? live.tok_s : last;
-  html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : total > 1 && liveDec ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}`);
+  // the live figure is the last 2 s summed over the pool, the idle one a single request's own rate: the qualifiers say which
+  html($("#dec-k"), `${esc(BTI18N.t('hero.decode'))}${!liveDec && last != null ? `<span>${esc(BTI18N.t('hero.decodeLastRequest'))}</span>` : liveDec ? `${total > 1 ? `<span>${esc(BTI18N.t('hero.allSlots'))}</span>` : ""}<span>${esc(BTI18N.t('hero.last2s'))}</span>` : ""}`);
   html($("#dec-v"), num(dec) ? `${dec.toFixed(1)}<small>tok/s</small>` : "-");
   $("#dec-v").classList.toggle("idle", !liveDec);
   $("#dec-v").style.color = liveDec ? heatAt(Math.max(.56, clamp(dec / heatTop(best.decode && best.decode.tok_s, dec), 0, 1))) : "";
@@ -87,7 +88,7 @@ function drawHero(live, hist, reqs, best, slots, total) {
    quarter of its lookups, a light outline for a lookup off the GPUs in the last second; the heat drawn over it is the routing. Cells change only when the data does. ---- */
 const T_VRAM = "var(--t-vram)", T_PEER = "var(--t-peer)", T_CPU = "var(--t-cpu)", T_SSD = "var(--warn)";
 const TIERS = ["t0", "t1", "t2", "t3"], SPLIT_CELLS = 640;
-let mapKey = "";
+let mapKey = "", easeSeq = 0;
 const MAP_CELLS = 576;   // the engine's map: every model's experts (or a dense model's weights) over 576 cells
 const MAP_SHAPES = [72, 64, 48, 36, 32, 24, 18, 16, 12];   // column counts that make a full block of 576
 let mapCols = 36;   // the drawn block's columns: each row is a band of layers, top to bottom
@@ -107,6 +108,23 @@ function mapLayout(N, W, H, g = 2, pad = 0) {
   }
   return best || { c: 40, r: Math.ceil(N / 40), w: 8, h: 9.2 };
 }
+function snapMap() {
+  easeSeq++;
+  const el = $("#exp-map");
+  el.classList.remove("eased");
+  if (typeof el.getAnimations === "function") {
+    const anims = el.getAnimations({ subtree: true });
+    if (Array.isArray(anims)) for (const a of anims) a.cancel();
+  }
+}
+function easeMap() {
+  const seq = ++easeSeq, el = $("#exp-map");
+  el.classList.remove("eased");
+  if (!active || document.hidden) return;
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    if (seq === easeSeq && active && !document.hidden) el.classList.add("eased");
+  }));
+}
 function buildMap(N, pad = 0) {
   const el = $("#exp-map"), W = el.clientWidth, H = el.clientHeight;
   if (!W || !H) return false;
@@ -124,15 +142,15 @@ function buildMap(N, pad = 0) {
     xs[i] = ox + w / 2 + col * sx + (row % 2 ? sx / 2 : 0); ys[i] = oy + h / 2 + row * sy;
     p += `<polygon points="${pts(xs[i], ys[i])}"/>`;
   }
-  el.classList.remove("eased");     // a rebuilt map paints at once; only later changes ease
+  snapMap();     // a rebuilt map paints at once; only later changes ease
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" aria-hidden="true">${p}</svg><canvas class="act" aria-hidden="true"></canvas>`;
   actGeom(el.lastElementChild, W, H, xs, ys, h / 2, sx);
-  requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add("eased")));
+  easeMap();
   return true;
 }
 // cls[i], op[i]: each cell's class and fill opacity ("" keeps the stylesheet's)
 function paintMap(cls, op, pad = 0) {
-  if (!buildMap(cls.length, pad)) return;
+  if (document.hidden || !buildMap(cls.length, pad)) return;
   $("#exp-map").querySelectorAll("polygon").forEach((el, i) => {
     if (el.getAttribute("class") !== cls[i]) el.setAttribute("class", cls[i]);
     if (el.style.fillOpacity !== op[i]) el.style.fillOpacity = op[i];
@@ -194,6 +212,7 @@ function actFeed(rates) {
 // a cell's heat for its rate: 0 at the quieter cells, 1 at the busy end
 const actTarget = i => XA.rate ? Math.min(1, Math.max(0, XA.rate[i] - XA.base) / XA.scale) : 0;
 function actKick() {
+  if (document.hidden) return;
   if (XA.raf || still()) { if (still() && XA.cv) actFrame(0); return; }
   XA.last = performance.now();
   XA.raf = requestAnimationFrame(actLoop);
@@ -383,12 +402,14 @@ function drawPanes() {
 
 function sessionList(t) {
   const n = t && num(t.requests) ? t : null;
+  const since = n && num(n.since) && n.since > 0
+    ? BTI18N.date(n.since * 1000, { year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "-";
   return `<h3>${esc(BTI18N.t('requests.totals'))}</h3><dl class="kv">`
     + (n ? kv(esc(BTI18N.t('requests.requestsServed')), fmt(n.requests)) + kv(esc(BTI18N.t('requests.tokensWritten')), fmt(n.written)) + kv(esc(BTI18N.t('requests.promptTokens')), fmt(n.prompt)) + kv(esc(BTI18N.t('requests.reusedFromCache')), fmt(n.reused))
       + kv(esc(BTI18N.t('requests.timeReading')), esc(dur(n.prompt_ms))) + kv(esc(BTI18N.t('requests.timeGenerating')), esc(dur(n.decode_ms)))
       + kv(esc(BTI18N.t('requests.averageDecode')), n.decode_ms > 0 ? `${(n.written / (n.decode_ms / 1000)).toFixed(1)} <span class="u">tok/s</span>` : "-")
       + kv(esc(BTI18N.t('requests.averageRead')), n.prompt_ms > 0 ? `${fmt((n.prompt - n.reused) / (n.prompt_ms / 1000))} <span class="u">tok/s</span>` : "-")
-      + kv(esc(BTI18N.t('requests.uptime')), esc(uptime())) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
+      + kv(esc(BTI18N.t('requests.countingSince')), esc(since)) : kv(esc(BTI18N.t('requests.requestsServed')), "-")) + `</dl>`;
 }
 // Stats: the tokens of the recent requests, the last request with the best since the server started, and the totals
 function drawStats(live, reqs) {
@@ -495,7 +516,7 @@ function drawHw(hw, st, hist, eng) {
     : G.length > 4 ? `<div class="gtab">${sbTable(G, G.map(g => H[g.index] || {}), title)}</div>`
     : G.length <= 2 ? `<div class="gpus rich n${G.length}">${G.map(g => gpuRich(g, H[g.index] || {}, title(g), G.length === 1 ? "one" : "two")).join("")}</div>`
     : `<div class="gpus n${G.length}">${G.map(g => sbGpu(g, H[g.index] || {}, title(g), named[g.index], gpuFoot(g))).join("")}</div>`;
-  const R = hw.ram_parts, T = hw.ram_total || 1, dh = hw.disk_hist, bw = ahead(hw, "ram_bw_gbs"), commit = eng.commit;
+  const R = hw.ram_parts, T = hw.ram_total || 1, dh = hw.disk_hist, bw = ahead(hw, "ram_bw_gbs");
   const ccd = (hw.cpu_ccd || []).map((v, i) => `<div class="ccd"><span>CCD ${i}</span>${bar(num(v) ? v / 100 : 0)}<b>${num(v) ? `${Math.round(v)}%` : "-"}</b></div>`).join("");
   const ram = R ? labelledBar([[esc(BTI18N.t('hardware.experts')), "var(--t-cpu)", R.experts], [esc(BTI18N.t('hardware.other')), "var(--raised)", R.other],
     [esc(BTI18N.t('hardware.available')), "var(--basalt-800)", T - hw.ram_used]], T, 340) : bar(num(hw.ram_total) ? hw.ram_used / T : 0);
@@ -507,8 +528,7 @@ function drawHw(hw, st, hist, eng) {
     + `<div class="blk"><div class="srow"><span>${esc(BTI18N.t('hardware.read'))}</span>${disk}<b>${num(hw.disk_read_mb) ? hw.disk_read_mb.toFixed(1) : "-"} <span class="u">MB/s</span></b></div></div>`
     + cells([R ? [esc(BTI18N.t('hardware.pageCache')), `${gib(R.page_cache)} <span class="u">GiB</span>`] : null,
       when(bw, [esc(BTI18N.t('hardware.ramBandwidth')), `${bw} <span class="u">GB/s</span>`]), held ? [esc(BTI18N.t('hardware.expertsInVram')), held, BTI18N.t('hardware.expertsHeldInVram')] : null, [esc(BTI18N.t('hardware.uptime')), esc(uptime())],
-      [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"],
-      eng.version ? ["Basalt", `${esc(eng.version)}${commit ? ` <span class="u">${esc(commit)}</span>` : ""}`] : null]);
+      [esc(BTI18N.t('hardware.driver')), st.driver ? `${esc(st.driver)} <span class="u">CUDA ${esc(st.cuda || "-")}</span>` : "-"]]);
   html($("#p-hw"), `<div class="hw"><div class="hw-g">${gpus}</div><div class="hw-s">${sys}</div></div>`);
 }
 
@@ -578,7 +598,7 @@ new ResizeObserver(() => { if (SS.on) { saverLayout(); saverFrame(true); } }).ob
 
 /* ---- the whole page ---- */
 function draw() {
-  if (!M || !active) return;
+  if (!M || !active || document.hidden) return;
   const live = M.live || {}, eng = M.engine || {}, hist = M.history || {}, reqs = M.requests || [];
   const total = (live.slots || {}).total || 1, slots = M.slots || [];
   const models = M.models || [];
@@ -591,12 +611,13 @@ function draw() {
   if (none && !$("#ss")) html($("#none"), `<canvas id="ss" aria-hidden="true"></canvas>`);
   saver(none);
   drawHero(live, hist, reqs, M.best || {}, slots, total);
-  if (!none) drawExperts(eng, reqs[0], Math.max(0, ((M.hardware || {}).gpus || []).length - 1));
-  drawTabs(live, listed, slots, total, (M.hardware || {}).gpus || []);
+  const gpus = M.hardware?.gpus || [], pool = !!M.replicas?.length;
+  if (!none) drawExperts(eng, reqs[0], pool ? 0 : Math.max(0, gpus.length - 1));
+  drawTabs(live, listed, slots, total, gpus);
   // only the open pane is drawn; the others are drawn when opened
   if (tab === "req") drawReq(live, listed, total);
   else if (tab === "stats") drawStats(live, reqs);
-  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total);
+  else if (tab === "slots") drawSlots(slots, slots.map(s => tail((hist.slot_tok_s || [])[s.id])), reqs, total, pool);
   else if (tab === "hw") drawHw(M.hardware || {}, M.hardware_static || {}, hist, eng);
 }
 
@@ -800,20 +821,39 @@ BTI18N.onChange(() => {
   }
 });
 
+// hiding drops the map's transitions so a background tab cannot pile up unfinished ones; returning snaps to the latest state and re-eases
+function onVisibility() {
+  if (!active) return;
+  if (document.hidden) {
+    snapMap();
+    if (XA.raf) { cancelAnimationFrame(XA.raf); XA.raf = 0; }
+    return;
+  }
+  snapMap();
+  draw();
+  if (tab === "logs" && follow) logEl.scrollTop = logEl.scrollHeight;
+  if (mapKey) easeMap();
+}
 /* ---- the shell's three calls ---- */
 // shown: draw what the bar already holds and open the log stream (it resumes after the last line it took)
 function start() {
   active = true;
   document.addEventListener("keydown", onKey);
+  document.addEventListener("visibilitychange", onVisibility);
   M = BTBar.snapshot();
-  drawPanes(); draw(); connectLogs();
+  snapMap();
+  drawPanes(); draw();
+  if (mapKey) easeMap();
+  connectLogs();
 }
 // hidden: close the stream, stop the frames and the saver; the DOM and the log lines stay as they are
 function stop() {
   active = false;
   document.removeEventListener("keydown", onKey);
+  document.removeEventListener("visibilitychange", onVisibility);
+  snapMap();
   connectLogs.stop();
-  cancelAnimationFrame(XA.raf); XA.raf = 0;
+  if (XA.raf) { cancelAnimationFrame(XA.raf); XA.raf = 0; }
   saver(false);
 }
 // the shell's state stream, while shown: null when the server is locked or offline

@@ -12,11 +12,11 @@ architecture is Blackwell-only.
 | --- | --- | --- | --- | --- |
 | OS | x86-64, AVX2 (AVX-512 used when present) | Windows 10 1903+ x64 | Armv8.2 with the dot product, an integrated sm_121 GPU | Windows 11 Arm64, the same integrated sm_121 GPU |
 | Compiler, build | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+ | GCC 13+, CMake 3.30+, Ninja | MSVC 19.44+ (VS 2022 or newer), CMake 3.30+ |
-| CUDA, Python | 13, 3.12+ | 13, 3.12+ | 13, 3.12+ | 13.4+, 3.12+ |
+| CUDA, Python | 13, 3.12-3.14 | 13, 3.12-3.14 | 13, 3.12-3.14 | 13.4+, 3.12-3.14 |
 
 CMake 3.30 is what `CMakePresets.json` needs; a configure by hand takes 3.24. The configure checks the CUDA version, the
 compiler and the generator before anything compiles ([building](building.md#what-a-build-needs)). uv makes the Python
-environment and installs a Python 3.12+ where there is none.
+environment and installs a Python 3.12-3.14 where there is none.
 
 ## Release archives
 
@@ -32,13 +32,19 @@ They hold no CUDA libraries and no Python environment. Needs:
   CUDA support for RTX Spark devices.
   On Linux, 615 builds before 615.71.09 make every reply loop endlessly: if output loops or looks garbled,
   update the driver before anything else.
-- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), from the
-  CUDA 13 toolkit or its cuBLAS package, where the system finds it: the loader's path on Linux (`ldconfig` or
-  `LD_LIBRARY_PATH`; a source build also looks in the folder of the toolkit it was built with), a `PATH` directory on Windows (a Windows-on-Arm toolkit keeps it in its `bin\arm64`, a CUDA 13.5 x64
-  toolkit in its `bin\x64`). The CUDA runtime is linked into the programs. Without cuBLAS the programs still start;
-  `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
+- cuBLAS 13 (`libcublas.so.13` and `libcublasLt.so.13`; `cublas64_13.dll` and `cublasLt64_13.dll` on Windows), where the
+  system finds it: on Linux, the loader's path (`ldconfig` or `LD_LIBRARY_PATH`; a source build also looks in the folder
+  of the toolkit it was built with); on Windows, download a CUDA 13 `libcublas` zip from
+  `https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/` (`windows-arm64/` on Arm64) and
+  copy `bin\x64\cublas64_13.dll` and `bin\x64\cublasLt64_13.dll` (`bin\arm64\` on Arm64) beside `basalt.exe` (or put
+  that folder on `PATH`), or install the CUDA 13 toolkit. The CUDA runtime is linked into the programs. Without cuBLAS
+  the programs still start; `bin/basalt doctor` and `bin/basalt serve` say that it is missing and how to install it.
   On a Windows-on-Arm machine the x64 archive cannot load the Arm64 cuBLAS (an x64 process cannot load Arm64 DLLs)
   and refuses the sm_121 GPU: use `windows-arm64` there.
+- For v0.9.0 Windows archives and builds using the dynamic MSVC runtime, install the
+  [Visual C++ v14 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+  for the archive's architecture. Those executables need it before `doctor` can run. Current source builds
+  link the MSVC runtime statically by default.
 - glibc 2.38 and a libstdc++ that provides `GLIBCXX_3.4.32` (GCC 13's), on the Linux archives. Both are built on
   Ubuntu 24.04, so they will not start on Ubuntu 22.04 (glibc 2.35) and fail with
   `version 'GLIBC_2.38' not found` and `version 'GLIBCXX_3.4.32' not found`. Build from source on such a host, or use a
@@ -46,7 +52,7 @@ They hold no CUDA libraries and no Python environment. Needs:
   which that release does not ship (it has GCC 11.4 and CMake 3.22), so the toolchain has to be raised first.
 - The server's Python environment in a `.venv` at the archive's top directory, which `bin/basalt serve` uses when it is
   there. [uv](https://docs.astral.sh/uv/getting-started/installation/) makes it with the versions `uv.lock` pins, and
-  installs a Python 3.12+ when the machine has none:
+  installs a Python 3.12-3.14 when the machine has none:
 
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
@@ -74,6 +80,26 @@ tier. A pack is read where it lies, so the packs go on `/models` and the config 
 (`/models/<pack>.basalt`); paths in the config are relative to the config file. The entrypoint is
 `basalt serve --config /data/basalt_config.json --host 0.0.0.0` and arguments after the image name follow it (`--api-key KEY`).
 The served port is `server.port` (8080) and the mapped host port has to match it; `--gpu` names the cards the container sees.
+
+The server runs as `basalt` (uid and gid 1000), which owns `/data` and nothing else, and writes only to `/data` and `/tmp`, so the
+image runs with a read-only root. `/data` has to be writable by uid 1000 in the container, a folder Docker created or an older
+image wrote included: `sudo chown -R 1000:1000 appdata/basalt` once. A daemon with `userns-remap` runs uid 1000 as the remap
+range's start plus 1000 on the host (`grep dockremap /etc/subuid`), so chown to that uid instead. With rootless Docker or Podman,
+run the chown in the container:
+`docker run --rm --user 0 --entrypoint chown -v "$PWD/appdata/basalt:/data" basalt -R 1000:1000 /data`. With Podman,
+`--userns=keep-id:uid=1000,gid=1000` instead keeps a folder its user owns writable.
+A hardened run adds a read-only root, no capabilities, a process limit, one card, read-only models and the key from a file:
+
+```sh
+docker run -d --name basalt --runtime=nvidia -e NVIDIA_VISIBLE_DEVICES=0 \
+    --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048 \
+    -v "$PWD/appdata/basalt:/data" -v "$PWD/models:/models:ro" -v "$PWD/secrets:/run/secrets:ro" \
+    -p 127.0.0.1:8080:8080 basalt --api-key-file /run/secrets/api_key
+```
+
+The key is in `secrets/api_key`, readable by uid 1000. The folder is mounted rather than the file, since a runtime may not
+create a file's mount point in a read-only root. `--pids-limit` counts threads, and the CPU expert pool runs one per physical
+core: raise it on a machine with very many cores.
 
 Benchmark and quality numbers describe native runs, not the container.
 
@@ -105,8 +131,20 @@ under `/usr/lib/wsl/drivers/`).
 export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_*/libnvidia-ptxjitcompiler.so.1 | head -1)"):$LD_LIBRARY_PATH"
 ```
 
+- If startup spends most of its time on `placed   ram`, check where the `.basalt` file lives. A pack under `/mnt/c`
+  is read through the Windows mount even when the executable is on Linux. Try the same pack on the
+  [distribution's Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems), for example under
+  `~/models`. Check free space both inside the distribution and on the Windows drive holding its virtual disk before
+  copying. Keep the build and flags fixed and compare cold starts. A warm file cache can hide the difference.
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
+- WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications)
+  (`cudaHostAlloc` and `cudaHostRegister` refusals, with `hv_vmbus: Failed to establish GPADL` in the kernel log), far below
+  the guest's RAM. Basalt falls back to pageable host memory for resident experts and the image encoder's weights; if the GPU
+  sidecar or the default pools hit mapped or pinned allocation errors (such as `verify: mapped staging allocation failed`
+  after a failed `cudaHostRegister`), lower `--conversation-cache-mib` / `--checkpoint-pool-mib` (keeping room for at least
+  two checkpoints) or try `--vision cpu` (slower, no weight pinning). Under systemd, make sure `/usr/lib/wsl/lib` is on
+  `PATH` so `nvidia-smi` is found.
 
 ## Windows limitations
 
@@ -117,6 +155,10 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was
   free; when that is near zero, a larger page file lets it load.
+- A layer split's stage or a tier with peer cards whose RAM tier is sized automatically refills file experts around the
+  file cache, so the cache does not grow into the RAM reserve between requests (NTFS runs those reads one at a time,
+  since the pack is also mapped). A failed direct read falls back to the file cache. With `--resident-budget-gib` the
+  refills stay cached and concurrent: leave room for the file cache when choosing the budget.
 - Large pages need "Lock pages in memory" (Administrators). Without it the engine uses 4 KiB pages and says so at start.
 - No shared arena files and no cgroup limits. `--ple-io direct` reads through the file cache.
 - `basalt serve` runs the Python server as a child.
@@ -145,9 +187,16 @@ installed after it:
 cmake --workflow --preset release
 ```
 
-The preset uses the newest Visual Studio installed and the CUDA toolkit `CUDA_PATH` names (the toolset's `cuda=`), so it
-needs no Developer prompt; the configure stops with one line when the toolkit lacks its Visual Studio integration. A Ninja
-build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
+The preset uses the newest installed Visual Studio and needs no Developer prompt. Basalt checks the CUDA toolkit
+named by `CUDA_PATH` for Visual Studio integration. To select a specific toolkit, start with a fresh build directory
+and run the configure and build steps separately. Replace `<path>` with the toolkit directory.
+
+```bat
+cmake --preset release -T "cuda=<path>"
+cmake --build --preset release
+```
+
+A Ninja build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
 `vcvarsall.bat arm64` on an Arm64 machine):
 
 ```bat
@@ -155,6 +204,10 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build build
 ctest --test-dir build -L cpu -j 8 --output-on-failure
 ```
+
+Run configure and build with the same console code page and compiler language. If a previous build printed
+`/showIncludes` lines and `ninja -C build -t deps` shows zero dependencies for C++ objects, reconfigure and run
+`cmake --build build --clean-first` once to replace those objects and their missing header records.
 
 On Arm64 the CUDA architecture defaults to 121 and CUDA 13.4 or newer is needed, the first with Windows-on-Arm support
 ([arm64](arm64.md)). An x64 prompt on an Arm64 machine builds an x86-64 binary, which then refuses that GPU at start.
@@ -165,6 +218,25 @@ The executables land in `bin/` whatever the generator is (a Visual Studio genera
 
 If tests fail to create fixtures, point `TEMP` and `TMP` into the build tree. CUDA 13.2+ headers need `/Zc:preprocessor`; the CMakeLists
 passes it to nvcc's host compiler.
+
+### Checking incremental builds with Ninja
+
+If MSVC's `/showIncludes` prefix differs from the one CMake recorded for Ninja, a header edit can leave objects built
+against different layouts. With `-DBUILD_TESTING=ON`, check that Ninja recorded a known C++ header before a full build:
+
+```bat
+cmake --build build --target platform_compiler_test
+ctest --test-dir build -R "^ninja_header_deps$" --no-tests=error --output-on-failure
+```
+
+For Ninja Multi-Config, add `--config Release` to the build and `-C Release` to CTest. A `STALE` entry means the dependency
+log no longer matches the object. Rebuild the test target first.
+
+If Ninja reports `#deps 0` or omits `basalt/platform/compiler.hpp`, configure in a fresh build folder and build from the
+same Developer command prompt, keeping the compiler language and code page unchanged. With the English MSVC language
+pack installed, you can run `set VSLANG=1033` before both steps. If using a compiler cache, retry without it. Repeat
+the check in the new folder, then rebuild all targets there. Until the check passes, use `cmake --build build --clean-first`
+after each header change.
 
 ## Numerics across the two builds
 

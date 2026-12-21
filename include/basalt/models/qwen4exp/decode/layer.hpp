@@ -46,6 +46,10 @@
 #include <vector>
 #include "basalt/log.hpp"
 
+namespace basalt::kernels {
+class KvDiskBacking;
+}
+
 namespace basalt::core {
 
 class KvArena;
@@ -205,7 +209,7 @@ struct QsaState {
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;
     uint16_t* v_scale = nullptr;
-    /// Q4_0 / NVFP4 KV with Walsh-Hadamard rotation (qsa_set_kv_q4 / qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head
+    /// NVFP4 KV with Walsh-Hadamard rotation (qsa_set_kv_fp4, kv_q4.hpp): 144 B per cell and head
     bool kv_q4 = false;
     bool kv_fp4 = false;
     uint8_t* k_q4 = nullptr;
@@ -220,7 +224,7 @@ struct QsaState {
     uint8_t* k_q80 = nullptr;        ///< Q8_0 K blocks [page][kv_head][page_size][head_dim / 32 * 34]
     uint8_t* v_q51 = nullptr;        ///< Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
-    /// back: for Q4_0, and for k8v5
+    /// back: for NVFP4, and for k8v5
     bool kv_rot = false;
     int32_t* page_table = nullptr;   ///< (n_pages,) logical page -> physical page (-1: not resident, streamed)
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
@@ -273,13 +277,15 @@ struct QsaState {
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< non-owning; shared per SessionState when --kv-disk is active
+    int kv_disk_layer = -1;
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
-/// `kv_mode_of`): 0 FP16, 1 INT8, 5 Q4_0, 6 NVFP4, 7 K8V5. Q4_0 reports 5 so a caller can name it in a refusal.
+/// `kv_mode_of`): 0 FP16, 1 INT8, 6 NVFP4, 7 K8V5.
 inline int qsa_kv_mode_code(const QsaState& st) {
     if (st.kv_k8v5) return 7;
-    if (st.kv_q4) return st.kv_fp4 ? 6 : 5;
+    if (st.kv_q4) return 6;
     return st.kv_int8 ? 1 : 0;
 }
 
@@ -287,22 +293,41 @@ inline int qsa_kv_mode_code(const QsaState& st) {
 /// state that borrows it; `share_rope` points `st` at another state's table instead of building a copy (the session
 /// builds it once, in the first QSA layer).
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+/// The same with the elastic KV on (`elastic_kv`, where the state's layout allows it) or off, whatever is set now.
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells, bool elastic_kv);
+/// The page-locked host memory such a state takes, in the format set now: every cell's K/V when the state streams it or
+/// keeps a ring, else 0.
+uint64_t qsa_state_host_bytes(const ModelGeometry& g, int64_t max_cells, int64_t ring_cells = 0);
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
-/// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
-/// resident state).
+/// An explicit `ring_cells` to qsa_state_bytes/init instead takes precedence (-1 forces a fully resident state).
 void qsa_set_kv_resident(int64_t cells);
+int64_t qsa_kv_resident();
+/// Disk-backed INT8 KV streaming directory (empty: disabled).
+void qsa_set_kv_disk_dir(const std::string& dir);
+const std::string& qsa_kv_disk_dir();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// What the elastic K/V of `states` QSA layers of a session of `max_cells` cells maps to back `cells` cells, as their
+/// arenas lay it out in the format set now (its pool arrays, pooled keys and, for the session that owns it, the rope
+/// table; whole pages and granules of `gran` bytes): a pure function of the geometry, for the KV floor. 0 when such a
+/// state is not elastic. `draft`: the MTP drafter's one state (its format, its own ranges); `ring_cells` as in
+/// qsa_state_bytes.
+uint64_t qsa_kv_floor_bytes(const ModelGeometry& g, int64_t max_cells, int64_t states, bool owns_rope, uint64_t gran, int64_t cells,
+                            bool draft = false, int64_t ring_cells = 0);
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);
 /// The elastic KV: states initialized while `floor_cells` > 0 (and not streamed, not a ring) put their K/V pools in a
 /// KvArena with the first `floor_cells` cells backed, instead of in the session arena; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);
+/// While set, a whole (not streamed, not elastic) state's K/V pool arrays are the caller's: qsa_state_bytes leaves them out
+/// and qsa_state_init leaves their pointers null for the caller to set.
+void qsa_set_kv_external(bool external);
+bool qsa_kv_external();
 /// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
 /// that holds no conversation costs no VRAM).
 void qsa_set_kv_lazy(bool lazy);
@@ -329,10 +354,9 @@ int64_t qsa_kv_elastic();
 /// Frees a state's elastic KV (no-op without one).
 void qsa_state_release(QsaState& st);
 bool qsa_kv_int8();
-/// Store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
-void qsa_set_kv_q4(bool enabled);
 /// Store K/V as NVFP4 (E2M1 + E4M3/16) after a Hadamard rotation (`--kv nvfp4`): 576 B per cell.
 void qsa_set_kv_fp4(bool enabled);
+bool qsa_kv_fp4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell. Not with --kv-resident.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
@@ -353,7 +377,8 @@ inline int qsa_kv_format(const QsaState& st) {
                       : basalt::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
+                        const QsaState* share_rope = nullptr, int64_t ring_cells = 0,
+                        basalt::kernels::KvDiskBacking* kv_disk = nullptr, int kv_disk_layer = -1);
 /// KV streaming: the pools a reader sees (the VRAM slots) and, when streamed, make the selection's blocks resident.
 basalt::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,

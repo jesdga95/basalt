@@ -52,7 +52,7 @@ if(BUILD_TESTING AND NOT WIN32)
   target_include_directories(vram_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_cpu_test(NAME vram_reserve_test COMMAND vram_reserve_test ${CMAKE_CURRENT_SOURCE_DIR}/docs/configuration/index.md)
   basalt_cpu_test(NAME version_flag_test COMMAND basalt --version)
-  set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}\r?\n$")
+  set_tests_properties(version_flag_test PROPERTIES PASS_REGULAR_EXPRESSION "^v${_version_regex}( \\([0-9a-f]+(-dirty)?\\))?\r?\n$")
   # the server asks the binary for its flags; the list is one flag a line, with its own name among them
   basalt_cpu_test(NAME list_flags_test COMMAND basalt --list-flags)
   set_tests_properties(list_flags_test PROPERTIES PASS_REGULAR_EXPRESSION "(^|\n)--list-flags\r?\n")
@@ -90,7 +90,7 @@ target_include_directories(trace_recorder PUBLIC include)
 target_link_libraries(trace_recorder PRIVATE warnings platform Threads::Threads)
 # the GBNF grammar engine and the JSON-schema and tool-call grammar builders (CPU only, no engine dependency)
 add_library(grammar STATIC src/program/grammar/grammar.cpp src/program/grammar/grammar_mask.cpp src/program/grammar/grammar_parse.cpp
-            src/program/grammar/schema.cpp src/program/grammar/json_schema.cpp
+            src/program/grammar/schema.cpp src/program/grammar/schema_free_text.cpp src/program/grammar/json_schema.cpp
             src/program/grammar/schema_convert.cpp src/program/grammar/schema_convert_rules.cpp
             src/program/grammar/schema_convert_pattern.cpp src/program/grammar/schema_convert_visit.cpp
             src/program/grammar/guard.cpp src/program/script_guard.cpp)
@@ -100,14 +100,14 @@ target_link_libraries(grammar PRIVATE warnings)
 # the C++ byte-level BPE tokenizer the engine runs on request text (CPU only)
 add_library(tokenizer STATIC src/program/tokenizer/bpe.cpp
             src/program/tokenizer/unicode_flags.cpp src/program/tokenizer/pretok_qwen35.cpp
-            src/program/tokenizer/pretok_glm4.cpp)
+            src/program/tokenizer/pretok_glm4.cpp src/program/tokenizer/pretok_cased.cpp)
 target_include_directories(tokenizer PUBLIC include PRIVATE src/program/tokenizer)
 target_link_libraries(tokenizer PRIVATE warnings)
 if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
                  src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_glm4.cpp
-                 src/program/tokenizer/unicode_flags.cpp)
+                 src/program/tokenizer/pretok_cased.cpp src/program/tokenizer/unicode_flags.cpp)
   if(BASALT_MODEL_DEEPSEEK41)
     target_sources(tokenizer_test PRIVATE src/models/deepseek41/tokenizer/pretok_joyai.cpp)
     target_compile_definitions(tokenizer_test PRIVATE BASALT_MODEL_DEEPSEEK41)
@@ -147,6 +147,7 @@ if(BUILD_TESTING)
   basalt_cpu_test(NAME vision_preprocess_test COMMAND vision_preprocess_test)
   # the image grid and canvas against the reference processor's sizes and Pillow's pixels (host only)
   add_executable(vision_resize_test tests/vision/preprocess_test.cpp)
+  target_include_directories(vision_resize_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/vision)
   target_link_libraries(vision_resize_test PRIVATE vision_core warnings)
   basalt_cpu_test(NAME vision_resize_test COMMAND vision_resize_test)
   # the CPU vision encoder GEMM (bf16 and fp32 weights): bit-exact 8-lane reference, edge shapes, and invariants
@@ -187,6 +188,8 @@ add_dependencies(basalt-bench basalt basalt-device)
 add_dependencies(basalt_bench_objects git_stamp)
 add_dependencies(serve_shared git_stamp)   # the engine's INFO commit=
 target_include_directories(serve_shared PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
+add_dependencies(basalt git_stamp)          # `basalt --version` names the commit
+target_include_directories(basalt PRIVATE ${CMAKE_BINARY_DIR}/stamp)
 target_include_directories(basalt_bench_objects PRIVATE ${CMAKE_BINARY_DIR}/stamp ${CMAKE_BINARY_DIR}/generated)
 target_link_libraries(basalt_bench_objects PUBLIC engine_session platform warnings ${CMAKE_DL_LIBS})
 basalt_embed_manifest(basalt-bench)

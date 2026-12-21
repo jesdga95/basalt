@@ -7,12 +7,14 @@
 #include "basalt/core/device.hpp"
 #include "models/inkling2/caches.hpp"
 #include "models/inkling2/model.hpp"
+#include "models/inkling2/sizing.hpp"
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
@@ -133,9 +135,17 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             host_at[(size_t) l] = host;
             host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
         }
-        if (cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess)
-            return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card" +
-                        platform::commit_headroom_note());
+        const auto status = cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable);
+        if (status != cudaSuccess) {
+            std::string why = "cannot pin " + std::to_string(host >> 20) +
+                              " MiB of RAM for the experts that leave the card: " + cudaGetErrorString(status);
+            uint64_t limit = 0;
+            std::string note;
+            if (core::host_pin_budget(limit, note))
+                why += ". Estimated pin budget " + std::to_string(limit >> 20) + " MiB (" + note + ")";
+            return fail(why + ". All spilled experts need page-locked RAM. Free VRAM to reduce the spill or "
+                        "use a smaller pack. Page file space cannot back pinned pages" + platform::commit_headroom_note());
+        }
         std::memset(spill_host_, 0, host);
         for (uint64_t at = 0; at < spill_.staging; at += gran) {
             const unsigned long long h = core::vmm::create(gran);
@@ -269,43 +279,8 @@ model::Result InklingModel::plan_cards(const model::LoadRequest& req) {
     return {};
 }
 
-bool InklingModel::pack_trunk_bf16() const {
-    const TensorRef* probe = pack_.find("blk.0.attn_q.weight");
-    return probe != nullptr && probe->type == kTypeBF16;
-}
-
 model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
-    const model::LoadRequest& req = *req_;
-    const Geometry& g = pack_.geo;
-    // the bytes the share divides: per layer its experts (a split card holds every expert of its layers), its dense rows and
-    // every slot's caches of its visits at the context; per card what it holds whatever its layers (the head is on the main
-    // card already, so its room is what is free now)
-    const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
-    const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const bool fp8 = req.kv == "fp8", int8 = req.kv == "int8", nvfp4 = req.kv == "nvfp4";
-    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 1;
-    std::vector<int> visits((size_t) g.n_layers, 0);
-    for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
-    model::SplitSpec s;
-    for (int l = 0; l < g.n_layers; ++l) {
-        const ExpertLayer& el = pack_.experts[(size_t) l];
-        const uint64_t dense = (uint64_t) kProj * kQ8Row + (uint64_t) g.n_embd * (3072 / 32 * 34) +
-                               prefill::q8::scale_plane_bytes(kProjQ, (int64_t) g.n_embd) +
-                               2 * prefill::q8::scale_plane_bytes(kProjKV, (int64_t) g.n_embd) +
-                               prefill::q8::scale_plane_bytes((int64_t) g.n_embd, 3072) +
-                               (pack_trunk_bf16() ? (uint64_t) kProj * (uint64_t) g.n_embd * 2 : 0);   // the trunk's BF16 copy
-        // a sliding-window visit's rings in every slot; a full visit's cells in the card's KV pool, at least one slot at the
-        // whole context or every slot at one granule
-        const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
-        const uint64_t full = (cells + gran - 1) / gran * gran;
-        const uint64_t kv = g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8, nvfp4) * n_sess
-                                              : 2 * std::max(full, n_sess * gran);
-        s.layer.push_back((uint64_t) g.n_expert * expert_stride(el.gu_type, el.d_type, el.blob_bytes) + dense + (uint64_t) visits[(size_t) l] * kv);
-    }
-    const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
-    s.fixed = {kCardSpare + shared_bytes(g, req.spec >= 2, true, n_sess) + batch_graphs_bytes(n_sess) + slot_rest * n_sess +
-                   (req.spec >= 2 ? 1000ull << 20 : 0),
-               kCardSpare + shared_bytes(g, false, false, n_sess) + slot_rest * n_sess};
+    model::SplitSpec s = split_bytes(pack_, *req_, core::vmm::supported() ? core::vmm::granularity() : 1);
     for (const model::GpuCards::Card& card : c.cards) {
         cudaSetDevice(card.device);
         size_t free_b = 0, total_b = 0;
@@ -349,11 +324,6 @@ bool InklingModel::peer_card(size_t, int device, std::string& err) {
     return true;
 }
 
-namespace {
-// What the second card keeps beyond the experts: the prompt path's buffers (a lane like the main card's), its kernels'
-// modules and the driver's own rounding.
-constexpr uint64_t kPeerSpare = 1ull << 30;
-}  // namespace
 
 uint64_t InklingModel::peer_room(size_t) const { return peer_->room(); }
 

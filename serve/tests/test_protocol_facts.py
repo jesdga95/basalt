@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine import process
-from serve.engine.errors import EngineError, split_err
+from serve.engine.errors import EngineError, KvRoomRefused, split_err
 from serve.engine.process import ProcessEngine, request_err
 from serve.prompt import PromptText
 from serve.util.text import ByteTokenizer
@@ -53,7 +53,8 @@ class CodedErr(unittest.TestCase):
     def test_a_prompt_the_kv_pool_cannot_back_is_a_400_with_the_pools_reason(self):
         self.assertEqual(split_err(KV_ROOM)[:2], ("context_kv_room", {"prompt": 700000}))
         e = request_err(KV_ROOM)                      # a slot's admission: no text prompt explains it
-        self.assertIs(type(e), ValueError)
+        self.assertIs(type(e), KvRoomRefused)        # a 400 (a ValueError), counted as a KV refusal
+        self.assertIsInstance(e, ValueError)
         self.assertTrue(str(e).startswith("request exceeds the context window: prompt (700000 tokens) exceeds the context "
                                           "the KV pool has room for (elastic KV: 700416 cells"), str(e))
         self.assertIn(KV_WHY, str(e))
@@ -61,6 +62,7 @@ class CodedErr(unittest.TestCase):
         self.assertEqual(p.explain(KV_ROOM), str(e))
         self.assertEqual(p.n, 700000)
         self.assertEqual(str(request_err(KV_ROOM, p.explain(KV_ROOM))), str(e))
+        self.assertIs(type(request_err(KV_ROOM, p.explain(KV_ROOM))), KvRoomRefused)
 
     def test_a_refusal_without_the_code_is_the_engines_failure(self):
         """The pool's sentence alone (no code) is not a request error: only the coded line is the protocol."""
@@ -100,8 +102,10 @@ class RequestLines(unittest.TestCase):
             with contextlib.redirect_stdout(out), mock.patch.object(
                     subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:], done], **kw)):
                 engine = ProcessEngine("basalt", [], log=str(Path(d) / "engine.log"))
-                self.addCleanup(engine.close)
-                list(engine.generate([1, 2, 3], 4, {}, threading.Event()))
+                try:
+                    list(engine.generate([1, 2, 3], 4, {}, threading.Event()))
+                finally:
+                    engine.close()
             return out.getvalue()
 
     def test_the_done_line_makes_the_request_line_without_a_log(self):

@@ -72,6 +72,8 @@ class ServiceLoad:
             self._ensure_loaded()
             if self.on_loaded is not None:
                 self.on_loaded()
+            # A cold load can outlast the idle timeout. Refresh it before releasing the fifo.
+            self.last_request_at = time.time()
         except (EngineDied, EngineStuck, GpuBusy) as e:
             if self.booting:                            # the requests queued behind it get this, not a second try
                 self.boot_error = e if isinstance(e, EngineStartError) else EngineStartError(str(e))
@@ -269,6 +271,17 @@ class ServiceLoad:
             raise ValueError("this engine cannot dump a trace")
         return self.engine.trace()
 
+    def clear_cache(self) -> dict:
+        """POST /v1/cache/clear: the running engine empties its conversation cache (RAM and disk tier). ValueError when
+        there is no engine to ask: not loaded, asleep, or one that cannot."""
+        if not self.loaded():
+            raise ValueError("the model is not loaded: the cache is emptied in the running engine")
+        if getattr(self.engine, "asleep", False) is True:
+            raise ValueError("the model is asleep: wake it first")
+        if not hasattr(self.engine, "clear_cache"):
+            raise ValueError("this engine has no conversation cache")
+        return self.engine.clear_cache()
+
     def _say_died(self, e: Exception) -> None:
         """Print the server-window line for an engine that ended mid-request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -291,11 +304,11 @@ class ServiceLoad:
             raise ValueError("response_format json_schema and json_object (structured output) need grammar enabled "
                              "on this server; start it without --no-grammar, or send strict: true")
 
-    def grammar_for(self, tools, tool_choice, raw_tools, response_format) -> dict | None:
+    def grammar_for(self, tools, tool_choice, raw_tools, response_format, parallel: bool = True) -> dict | None:
         """The engine request's `grammar` value (api.grammar.grammar_spec); None when the engine cannot take it."""
         if not self.grammar_engine:
             return None
-        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
+        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format, parallel)
 
     def load(self):
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
@@ -436,8 +449,13 @@ class ServiceLoad:
             except ValueError as e:
                 if idle_for is not None:
                     self.sleep_refused_at = self.last_request_at or self.started_at
-                print(f"[server] warning: the model stays awake ({e})", flush=True)
-                if isinstance(e, RamShort) or "RAM" in str(e):
+                no_ram = isinstance(e, RamShort) or "RAM" in str(e)
+                hint = ""
+                if idle_for is not None and no_ram:
+                    hint = (f". Idle unload is configured for {self.idle_unload_s:g} s of inactivity"
+                            if self.idle_unload_s else ". Set --idle-unload to release VRAM without keeping the model in RAM")
+                print(f"[server] warning: the model stays awake ({e}){hint}", flush=True)
+                if no_ram:
                     return Outcome("no ram", "the GPU state would not fit in RAM" if isinstance(e, RamShort) else str(e),
                                    **getattr(e, "fields", {}))
                 return Outcome("unsupported", str(e))

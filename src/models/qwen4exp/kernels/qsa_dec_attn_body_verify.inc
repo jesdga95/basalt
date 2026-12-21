@@ -466,9 +466,9 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
 
 bool a16(const void* p) { return ((uintptr_t) p & 15) == 0; }
 int kv_mode_of(const QsaAttnPools& p) {
-    if (p.k_q4 != nullptr || p.v_q4 != nullptr)   // --kv q4_0 / nvfp4: packed blocks, staged into the int8 rows (mode 5/6)
-        return (p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4) &&
-                ((uintptr_t) p.k_q4 & 7) == 0) ? (p.kv_fp4 ? 6 : 5) : -1;
+    if (p.k_q4 != nullptr || p.v_q4 != nullptr)   // NVFP4 packed blocks, staged into the int8 rows
+        return (p.k_q4 != nullptr && p.v_q4 != nullptr && p.kv_fp4 && a16(p.k_q4) && a16(p.v_q4) &&
+                ((uintptr_t) p.k_q4 & 7) == 0) ? 6 : -1;
     if (p.k_q != nullptr)
         return (p.v_q != nullptr && p.k_scale != nullptr && p.v_scale != nullptr && a16(p.k_q) && a16(p.v_q) &&
                 ((uintptr_t) p.k_scale & 7) == 0 && ((uintptr_t) p.v_scale & 7) == 0) ? 1 : -1;

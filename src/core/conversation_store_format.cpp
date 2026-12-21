@@ -8,25 +8,101 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
 #include <new>
+#include <system_error>
+#include <thread>
 
 
 namespace basalt::core {
 
 namespace {
 
-constexpr uint64_t P1 = 11400714785074694791ull, P2 = 14029467366897019727ull, P3 = 1609587929392839161ull,
-                   P4 = 9650029242287828579ull, P5 = 2870177450012600261ull;
-inline uint64_t rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
-inline uint64_t round1(uint64_t acc, uint64_t in) { return rotl(acc + in * P2, 31) * P1; }
-inline uint64_t merge(uint64_t acc, uint64_t v) { return (acc ^ round1(0, v)) * P1 + P4; }
-inline uint64_t load64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
-inline uint32_t load32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
+constexpr uint64_t P1 = 11400714785074694791ull;
+constexpr uint64_t P2 = 14029467366897019727ull;
+constexpr uint64_t P3 = 1609587929392839161ull;
+constexpr uint64_t P4 = 9650029242287828579ull;
+constexpr uint64_t P5 = 2870177450012600261ull;
+
+inline uint64_t load64(const uint8_t* p) noexcept {
+    uint64_t v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+}
+inline uint32_t load32(const uint8_t* p) noexcept {
+    uint32_t v;
+    std::memcpy(&v, p, sizeof v);
+    return v;
+}
+inline uint64_t round1(uint64_t acc, uint64_t in) noexcept {
+    return std::rotl(acc + in * P2, 31) * P1;
+}
+inline uint64_t merge(uint64_t acc, uint64_t v) noexcept {
+    return (acc ^ round1(0, v)) * P1 + P4;
+}
+inline uint64_t finalize(uint64_t h, const uint8_t* p, size_t rem) noexcept {
+    while (rem >= 8) {
+        h = std::rotl(h ^ round1(0, load64(p)), 27) * P1 + P4;
+        p += 8;
+        rem -= 8;
+    }
+    if (rem >= 4) {
+        h = std::rotl(h ^ static_cast<uint64_t>(load32(p)) * P1, 23) * P2 + P3;
+        p += 4;
+        rem -= 4;
+    }
+    while (rem > 0) {
+        h = std::rotl(h ^ static_cast<uint64_t>(*p) * P5, 11) * P1;
+        ++p;
+        --rem;
+    }
+    h ^= h >> 33;
+    h *= P2;
+    h ^= h >> 29;
+    h *= P3;
+    h ^= h >> 32;
+    return h;
+}
+
+// Consumes full 32-byte XXH64 stripes (2x unrolled for 64-byte iterations), advancing `p` and `rem`.
+inline const uint8_t* consume_stripes(const uint8_t* p, size_t& rem,
+                                      uint64_t& a, uint64_t& b, uint64_t& c, uint64_t& d) noexcept {
+    uint64_t v1 = a, v2 = b, v3 = c, v4 = d;
+    const uint8_t* const end = p + rem;
+    if (rem >= 64) {
+        const uint8_t* const limit64 = end - 64;
+        do {
+            v1 = round1(v1, load64(p));
+            v2 = round1(v2, load64(p + 8));
+            v3 = round1(v3, load64(p + 16));
+            v4 = round1(v4, load64(p + 24));
+            v1 = round1(v1, load64(p + 32));
+            v2 = round1(v2, load64(p + 40));
+            v3 = round1(v3, load64(p + 48));
+            v4 = round1(v4, load64(p + 56));
+            p += 64;
+        } while (p <= limit64);
+        rem = static_cast<size_t>(end - p);
+    }
+    if (rem >= 32) {
+        v1 = round1(v1, load64(p));
+        v2 = round1(v2, load64(p + 8));
+        v3 = round1(v3, load64(p + 16));
+        v4 = round1(v4, load64(p + 24));
+        p += 32;
+        rem -= 32;
+    }
+    a = v1;
+    b = v2;
+    c = v3;
+    d = v4;
+    return p;
+}
 
 // a segmented buffer's bytes: in place where a piece lies in one segment
 ConversationBytes buffer_bytes(const ConversationBuffer& buf) {
@@ -52,14 +128,70 @@ bool read_exact(int fd, void* dst, uint64_t n, uint64_t off) {
 
 namespace conversation_store_format {
 
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec) {
-    uint64_t h = conversation_store_hash(ids, n * sizeof(int32_t), cvec ? 1 : 2);
+void Xxh64Stream::reset(uint64_t seed) noexcept {
+    total_len_ = 0;
+    seed_ = seed;
+    v1_ = seed + P1 + P2;
+    v2_ = seed + P2;
+    v3_ = seed;
+    v4_ = seed - P1;
+    buf_len_ = 0;
+}
+
+void Xxh64Stream::update(const void* data, size_t n) noexcept {
+    if (n == 0) return;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    total_len_ += static_cast<uint64_t>(n);
+    if (n < 32 - buf_len_) {
+        std::memcpy(buf_ + buf_len_, p, n);
+        buf_len_ += static_cast<uint32_t>(n);
+        return;
+    }
+    if (buf_len_ > 0) {
+        const size_t fill = 32 - buf_len_;
+        std::memcpy(buf_ + buf_len_, p, fill);
+        v1_ = round1(v1_, load64(buf_));
+        v2_ = round1(v2_, load64(buf_ + 8));
+        v3_ = round1(v3_, load64(buf_ + 16));
+        v4_ = round1(v4_, load64(buf_ + 24));
+        p += fill;
+        n -= fill;
+        buf_len_ = 0;
+    }
+    p = consume_stripes(p, n, v1_, v2_, v3_, v4_);
+    if (n > 0) {
+        std::memcpy(buf_, p, n);
+        buf_len_ = static_cast<uint32_t>(n);
+    }
+}
+
+uint64_t Xxh64Stream::digest() const noexcept {
+    uint64_t h;
+    if (total_len_ >= 32) {
+        h = std::rotl(v1_, 1) + std::rotl(v2_, 7) + std::rotl(v3_, 12) + std::rotl(v4_, 18);
+        h = merge(h, v1_);
+        h = merge(h, v2_);
+        h = merge(h, v3_);
+        h = merge(h, v4_);
+    } else {
+        h = seed_ + P5;
+    }
+    h += total_len_;
+    return finalize(h, buf_, buf_len_);
+}
+
+uint64_t key_from_ids_hash(uint64_t ids_hash, size_t n, const std::vector<ConversationImageKey>& imgs) {
+    uint64_t h = ids_hash;
     for (const auto& k : imgs) {
         if (k.start >= (int64_t) n) continue;
         h = conversation_store_hash(&k.start, sizeof k.start, h);
         h = conversation_store_hash(&k.hash, sizeof k.hash, h);
     }
     return h;
+}
+
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, bool cvec) {
+    return key_from_ids_hash(conversation_store_hash(ids, n * sizeof(int32_t), cvec ? 1 : 2), n, imgs);
 }
 
 uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
@@ -172,21 +304,77 @@ std::vector<Section> table_of(const Srcs& srcs) {
 }
 
 // the block hashes of `srcs` (numbered): read in place where the source is contiguous, else copied to `stage`; false
-// when a copy failed
+// when a copy failed. Independent contiguous blocks above the parallel threshold are hashed across worker threads.
 bool hash_srcs(const Srcs& srcs, Aligned& stage, std::vector<uint64_t>& hashes) {
     uint64_t n_hashes = 0;
     for (const auto& s : srcs) n_hashes += blocks_of(s.s.bytes);
     hashes.assign(n_hashes, 0);
-    for (const auto& s : srcs)
+    if (n_hashes == 0) return true;
+
+    struct ViewJob {
+        const uint8_t* p;
+        size_t n;
+        uint64_t seed;
+        uint64_t dst;
+    };
+    std::vector<ViewJob> jobs;
+    uint64_t view_bytes = 0;
+
+    for (const auto& s : srcs) {
+        const uint64_t seed = s.s.kind * 131u + s.s.index;
         for (uint64_t from = 0; from < s.s.bytes; from += kBlock) {
             const uint64_t n = std::min(kBlock, s.s.bytes - from);
+            const uint64_t dst = s.s.first_hash + from / kBlock;
             const uint8_t* p = s.view(from, n);
-            if (p == nullptr) {
+            if (p != nullptr) {
+                if (jobs.empty()) jobs.reserve(static_cast<size_t>(n_hashes));
+                jobs.push_back({p, static_cast<size_t>(n), seed, dst});
+                view_bytes += n;
+            } else {
                 if (!s.copy(from, stage.data(), n)) return false;
-                p = stage.data();
+                hashes[dst] = conversation_store_hash(stage.data(), static_cast<size_t>(n), seed);
             }
-            hashes[s.s.first_hash + from / kBlock] = conversation_store_hash(p, n, s.s.kind * 131 + s.s.index);
         }
+    }
+
+    if (jobs.empty()) return true;
+
+    constexpr uint64_t kBytesPerThread = 2ull << 20;
+    constexpr size_t kMaxHashThreads = 8;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t cap = hw > 1u ? std::min<size_t>(hw, kMaxHashThreads) : 1;
+    const size_t by_bytes = static_cast<size_t>(std::min<uint64_t>(view_bytes / kBytesPerThread, kMaxHashThreads));
+    const size_t n_threads =
+        (jobs.size() >= 2 && by_bytes >= 2 && cap > 1) ? std::min<size_t>({jobs.size(), cap, by_bytes}) : 1;
+
+    if (n_threads <= 1) {
+        for (const ViewJob& j : jobs) hashes[j.dst] = conversation_store_hash(j.p, j.n, j.seed);
+        return true;
+    }
+
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (;;) {
+            const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= jobs.size()) break;
+            const ViewJob& j = jobs[i];
+            hashes[j.dst] = conversation_store_hash(j.p, j.n, j.seed);
+        }
+    };
+    struct Pool {
+        std::vector<std::thread> threads;
+        ~Pool() {
+            for (std::thread& t : threads)
+                if (t.joinable()) t.join();
+        }
+    } pool;
+    try {
+        pool.threads.reserve(n_threads - 1);
+        for (size_t t = 1; t < n_threads; ++t) pool.threads.emplace_back(work);
+    } catch (const std::system_error&) {
+    } catch (const std::bad_alloc&) {
+    }
+    work();
     return true;
 }
 
@@ -409,27 +597,24 @@ NameKind name_kind(const std::string& name, const std::string& prefix) {
 
 uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
-    const uint8_t* const end = p + n;
+    size_t rem = n;
     uint64_t h;
-    if (n >= 32) {
-        uint64_t a = seed + P1 + P2, b = seed + P2, c = seed, d = seed - P1;
-        const uint8_t* const limit = end - 32;
-        do {
-            a = round1(a, load64(p)); b = round1(b, load64(p + 8));
-            c = round1(c, load64(p + 16)); d = round1(d, load64(p + 24));
-            p += 32;
-        } while (p <= limit);
-        h = rotl(a, 1) + rotl(b, 7) + rotl(c, 12) + rotl(d, 18);
-        h = merge(h, a); h = merge(h, b); h = merge(h, c); h = merge(h, d);
+    if (rem >= 32) {
+        uint64_t a = seed + P1 + P2;
+        uint64_t b = seed + P2;
+        uint64_t c = seed;
+        uint64_t d = seed - P1;
+        p = consume_stripes(p, rem, a, b, c, d);
+        h = std::rotl(a, 1) + std::rotl(b, 7) + std::rotl(c, 12) + std::rotl(d, 18);
+        h = merge(h, a);
+        h = merge(h, b);
+        h = merge(h, c);
+        h = merge(h, d);
     } else {
         h = seed + P5;
     }
-    h += (uint64_t) n;
-    for (; p + 8 <= end; p += 8) h = rotl(h ^ round1(0, load64(p)), 27) * P1 + P4;
-    if (p + 4 <= end) { h = rotl(h ^ (uint64_t) load32(p) * P1, 23) * P2 + P3; p += 4; }
-    for (; p < end; ++p) h = rotl(h ^ (uint64_t) *p * P5, 11) * P1;
-    h ^= h >> 33; h *= P2; h ^= h >> 29; h *= P3; h ^= h >> 32;
-    return h;
+    h += static_cast<uint64_t>(n);
+    return finalize(h, p, rem);
 }
 
 }  // namespace basalt::core

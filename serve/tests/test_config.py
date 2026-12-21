@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import itertools
 import json
 import os
 import subprocess
@@ -20,6 +21,7 @@ from serve.config import (  # noqa: E402
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
     SAMPLING_KEYS,
+    bench_args,
     budget_count,
     build_parser,
     cost_rate,
@@ -42,6 +44,7 @@ from serve import flag_table  # noqa: E402
 from serve.engine.flags import flag_value  # noqa: E402
 from serve.security import exposed_without_key  # noqa: E402
 from serve.tests.support import free_port  # noqa: E402
+from tools.flags.table import built_in_models  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TMP = tempfile.TemporaryDirectory()
@@ -83,13 +86,90 @@ def engine_parser_flags() -> dict:
     return {flag_table.spelling(key): flag_table.takes_value(entry) for key, entry in flag_table.load()["engine"].items()}
 
 
+def engine_flags_for_models(models: set[str]) -> set[str]:
+    """The long flags `basalt --list-flags` emits when built with `models`."""
+    out = set()
+    for key, entry in flag_table.load()["engine"].items():
+        facts = flag_table.facts(entry)
+        if facts.get("command"):
+            accepts = True
+        elif "models" in facts:
+            accepts = bool(models & set(facts["models"]))
+        else:
+            accepts = bool(models - set(facts.get("except", [])))
+        if accepts:
+            out.add(flag_table.spelling(key))
+    return out
+
+
+def built_flag_mismatch(listed: set[str]) -> tuple[set[str], set[str]] | None:
+    """None when `listed` matches a non-empty subset of built-in models; else (missing, extra) for the closest subset."""
+    models = built_in_models(ROOT)
+    best: tuple[int, set[str], set[str]] | None = None
+    for size in range(1, len(models) + 1):
+        for subset in itertools.combinations(models, size):
+            expected = engine_flags_for_models(set(subset))
+            if listed == expected:
+                return None
+            missing, extra = expected - listed, listed - expected
+            score = len(missing) + len(extra)
+            if best is None or score < best[0]:
+                best = (score, missing, extra)
+    declared = set(engine_parser_flags())
+    return (best[1], best[2]) if best else (declared - listed, listed - declared)
+
+
 class ConfigFile(unittest.TestCase):
+    def test_bench_takes_only_engine_settings_and_gpu_selection(self):
+        path = conf({"server": {"port": 9000, "open": True},
+                     "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
+                                "resident-experts": True, "control-vector-layer-range": [3, 9]},
+                     "models": [{"model": "my pack.basalt", "alias": "demo", "seed": 7, "vision": "cpu",
+                                 "max-running": 2, "kv-pool": "full", "resident-experts": False, "kv": "fp16"}]})
+        flags = {"--control-vector-layer-range", "--kv", "--max-running", "--kv-pool"}
+        with mock.patch("serve.config.engine_flags_of", return_value=flags):
+            self.assertEqual(bench_args(path, "basalt"),
+                             ["--model", str(Path(path).parent / "my pack.basalt"), "--gpu", "0,1", "--gpu-mode",
+                              "split", "--gpu-share", "3,1", "--control-vector-layer-range", "3", "9",
+                              "--kv", "fp16", "--max-running", "2", "--kv-pool", "full"])
+
+    def test_bench_requires_a_working_flag_check(self):
+        path = conf({"models": [{"model": "m.basalt", "typo": 42}]})
+        with mock.patch("serve.config.engine_flags_of", return_value=None):
+            with self.assertRaisesRegex(ValueError, "--list-flags"):
+                bench_args(path, "basalt")
+        with mock.patch("serve.config.engine_flags_of", return_value={"--spec"}):
+            with self.assertRaisesRegex(ValueError, "--typo is not an engine flag"):
+                bench_args(path, "basalt")
+
     def test_line_comments_in_the_config(self):
         alias = 'https://example.test/a"//b\\'
         entry = json.dumps({"model": "m.basalt", "alias": alias})
         path = write('// whole line\n{"models": [\n  ' + entry + ' // "unfinished\n]} // end')
         (a, _, _, _), = model_settings(build_parser(), ["--config", path])
         self.assertEqual(a.alias, alias)
+
+    def test_utf8_bom_in_the_config(self):
+        cases = (
+            ("bom-plain.json", b'\xef\xbb\xbf{"version": 2, "models": [{"model": "m.basalt", "alias": "a"}]}', "a"),
+            ("bom-comment.json", b'\xef\xbb\xbf// header\n{"version": 2, "models": [{"model": "m.basalt", "alias": "b"}]}', "b"),
+        )
+        for name, raw, expected in cases:
+            with self.subTest(name=name):
+                path = Path(TMP.name) / name
+                path.write_bytes(raw)
+                (a, _, _, _), = model_settings(build_parser(), ["--config", str(path)])
+                self.assertEqual(a.alias, expected)
+        bad = '{"models": [// models\n@]}'
+        plain_path = Path(TMP.name) / "plain-bad.json"
+        bom_path = Path(TMP.name) / "bom-bad.json"
+        plain_path.write_bytes(bad.encode("utf-8"))
+        bom_path.write_bytes(b"\xef\xbb\xbf" + bad.encode("utf-8"))
+        with self.assertRaises(ValueError) as plain_err:
+            load_config_file(str(plain_path), build_parser())
+        with self.assertRaises(ValueError) as bom_err:
+            load_config_file(str(bom_path), build_parser())
+        self.assertEqual(str(bom_err.exception), str(plain_err.exception))
 
     def test_error_positions_after_comments(self):
         prefix, comment = '{"models": [', '// models'
@@ -153,6 +233,36 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(qfile, "--max-running"), "4")
         self.assertEqual(flag_value(qfile, "--max-context"), "262144")     # every slot reaches the whole context
         self.assertEqual(flag_value(dfile, "--max-context"), "1048576")
+
+    def test_disk_write_queue_is_independent_of_disk_budget(self):
+        p = conf({"engine": {"conversation-cache-disk-mib": 32768, "conversation-cache-disk-queue-mib": 16384},
+                  "models": [{"model": "a.basalt"}, {"model": "b.basalt", "conversation-cache-disk-queue-mib": 0}]})
+        (_, _, inherited, _), (_, _, overridden, _) = model_settings(build_parser(), ["--config", p])
+        for words in (inherited, overridden):
+            self.assertEqual(flag_value(words, "--conversation-cache-disk-mib"), "32768")
+        self.assertEqual(flag_value(inherited, "--conversation-cache-disk-queue-mib"), "16384")
+        self.assertEqual(flag_value(overridden, "--conversation-cache-disk-queue-mib"), "0")
+
+    def test_pool_max_running_per_card(self):
+        # "16,8": one slot count per pool card; the rest of the server sees the largest, the replicas each their own
+        p = conf({"models": [{"model": "a.basalt", "gpu": "1,0", "gpu-mode": "pool", "max-running": "16,8"}]})
+        ((a, _, words, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual((a.max_running, a.max_running_cards), (16, [16, 8]))
+        self.assertEqual(flag_value(words, "--max-running"), "16")
+        # one number is unchanged: an int, no per-card list
+        p = conf({"models": [{"model": "a.basalt", "max-running": 4}]})
+        ((a, _, _, _),) = model_settings(build_parser(), ["--config", p])
+        self.assertEqual((a.max_running, a.max_running_cards), (4, None))
+
+    def test_pool_replicas_take_their_own_max_running(self):
+        from serve.server import replica_configs
+        plans = [{"devices": "1", "cards": [{"smi": 1, "visible": 1}]}, {"devices": "0", "cards": [{"smi": 0, "visible": 0}]}]
+        cfg = {"args": ["--kv", "int8", "--max-running", "16"], "log": "engine.log", "items": [],
+               "pool_plans": plans, "max_running_cards": [16, 8]}
+        first, second = replica_configs(cfg)
+        self.assertEqual(flag_value(first["args"], "--max-running"), "16")
+        self.assertEqual(flag_value(second["args"], "--max-running"), "8")
+        self.assertEqual(cfg["args"], ["--kv", "int8", "--max-running", "16"])   # the shared words are left as they were
 
     def test_model_entry_boolean_false_overrides_engine_true(self):
         p = conf({
@@ -257,6 +367,9 @@ class ConfigFile(unittest.TestCase):
                          ({"models": [entry], "server": {"model": "m"}}, "a model setting"),
                          ({"models": [entry], "server": {"port": [1]}}, "one value"),
                          ({"models": [entry], "server": {"config": "x"}}, "not a server option"),
+                         ({"models": [entry], "server": {"grammar": False}}, 'server.grammar: a model setting, set it under "engine"'),
+                         ({"models": [entry], "server": {"no-grammar": True}}, '^server.no-grammar: not a server option \\(engine flags go under "engine"\\)$'),
+                         ({"models": [entry], "server": {"no-kv-pool": True}}, '^server.no-kv-pool: not a server option \\(engine flags go under "engine"\\)$'),
                          ({"models": [entry], "engine": {"port": 1}}, "a server option"),
                          ({"models": [entry], "engine": {"model": "x"}}, "in a model entry"),
                          ({"models": [entry], "engine": {"spec": None}}, "expected a string or number"),
@@ -289,6 +402,10 @@ class ConfigFile(unittest.TestCase):
         check_engine_flags(["--anything", "1"], None, "x")      # no readable binary: unchecked
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
+        # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, which this engine "
+                                                "build left out"):
+            check_engine_flags(["--kv-resident", "40960"], known, "x")
 
     def test_list_values_become_words(self):
         engine = load_config_file(conf({"models": [{"model": "m"}], "engine": {
@@ -408,6 +525,14 @@ class Precedence(unittest.TestCase):
 class SamplingOptions(unittest.TestCase):
     """The sampling keys are server options: consumed here, never passed to the engine."""
 
+    def test_unfiltered_penalty(self):
+        from serve.config import unfiltered_penalty
+        defaults = {"temperature": 1, "repetition_penalty": 1.1, "penalty_last_n": 128, "top_k": -1}
+        self.assertTrue(unfiltered_penalty(defaults))
+        for change in (dict(top_k=40), dict(top_p=.95), dict(min_p=.1), dict(temperature=0),
+                       dict(repetition_penalty=1), dict(penalty_last_n=0)):
+            self.assertFalse(unfiltered_penalty({**defaults, **change}))
+
     def test_command_line_values(self):
         a, _, _, cli_words = parse(["--temperature", "0.8", "--top-k", "20", "--top-p=0.95", "--min-p", "0.05",
                                     "--presence-penalty", "0.5", "--frequency-penalty", "0.1",
@@ -493,6 +618,18 @@ class ThinkingBudget(unittest.TestCase):
             with self.subTest(value=bad), self.assertRaises(SystemExit):
                 parse(["--reasoning-budget-tokens", bad])
 
+    def test_reasoning_wrap_up_defaults_to_model_and_command_line_wins(self):
+        self.assertEqual(parse([])[0].reasoning_wrap_up, "model")
+        path = conf({"version": CONFIG_VERSION, "engine": {"reasoning-wrap-up": "bare"}, "models": [
+            {"model": "a.basalt"}, {"model": "b.basalt", "reasoning-wrap-up": "model"},
+        ]})
+        cli = ["--config", path]
+        self.assertEqual([a.reasoning_wrap_up for a, *_ in model_settings(build_parser(), cli)], ["bare", "model"])
+        self.assertEqual([a.reasoning_wrap_up for a, *_ in model_settings(build_parser(), cli + ["--reasoning-wrap-up", "model"])],
+                         ["model", "model"])
+        with self.assertRaises(SystemExit):
+            parse(["--reasoning-wrap-up", "unknown"])
+
 
 class SlotContext(unittest.TestCase):
     """Every slot reaches the whole --max-context."""
@@ -539,32 +676,38 @@ class SlotContext(unittest.TestCase):
         self.assertIn("--slot-full-context", file_words)
 
     def test_kv_pool_setting(self):
-        """On by default (no engine word); --no-kv-pool, "kv-pool": false and --kv-pool off are the old word for full and go to
-        the engine as off; full and a count of tokens (300000, 300k, 1M) go through as given and are validated here."""
+        """On by default (no engine word); full and a count of tokens (300000, 300k, 1M) go through as given and are validated
+        here."""
         _, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536"])
         self.assertNotIn("--kv-pool", file_words + cli_words)
-        a, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536", "--no-kv-pool"])
-        self.assertEqual(a.kv_pool, "off")
-        self.assertEqual(flag_value(cli_words, "--kv-pool"), "off")
-        self.assertEqual(flag_value(cli_words, "--max-running"), "4")
-        self.assertEqual(flag_value(cli_words, "--max-context"), "65536")
         for given in ("full", "300000", "300k", "1M"):
             a, _, _, cli_words = parse(["--kv-pool", given])
             self.assertEqual(a.kv_pool, given)
             self.assertEqual(flag_value(cli_words, "--kv-pool"), given)
         a, _, file_words, cli_words = parse(["--kv-pool", "on"])
         self.assertNotIn("--kv-pool", file_words + cli_words)
-        for bad in ("0", "-5", "12x", "fulll", "1.5M", ""):
+        for bad in ("0", "-5", "12x", "fulll", "1.5M", "", "off"):
+            err = io.StringIO()
             with self.assertRaises(SystemExit):
-                with contextlib.redirect_stderr(io.StringIO()):
+                with contextlib.redirect_stderr(err):
                     parse(["--kv-pool", bad])
-        for given, word in ((False, "off"), (True, "on"), ("full", "full"), (300000, "300000"), ("300k", "300k"), ("1M", "1M")):
+            self.assertIn(f"argument --kv-pool: expected on, full or a count of tokens (300000, 300k, 1M; k is x1000, M is "
+                          f"x1000000), not {bad!r}", err.getvalue())
+        for given, word in ((True, "on"), ("full", "full"), (300000, "300000"), ("300k", "300k"), ("1M", "1M")):
             (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "max-running": 2, "kv-pool": given}]})])
             self.assertEqual(a.kv_pool, word)
             self.assertEqual(flag_value(file_words, "--kv-pool"), None if word == "on" else word)
-        for bad in ("fulll", 0, -3, 1.5, [1], None):
+        for bad in ("fulll", "off", 0, -3, 1.5, [1], None):
             with self.assertRaises(ValueError):
                 model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": bad}]})])
+        with self.assertRaisesRegex(ValueError, r'^models\[0\]\.kv-pool: true, "full" or a count of tokens \(300000, "300k", '
+                                    r'"1M"\), not False$'):
+            model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": False}]})])
+        # --no-kv-pool is no server option: an engine word, which the engine refuses
+        _, _, _, cli_words = parse(["--no-kv-pool"])
+        self.assertIn("--no-kv-pool", cli_words)
+        with self.assertRaisesRegex(ValueError, "--no-kv-pool is not an engine flag"):
+            check_engine_flags(cli_words, {"--kv-pool"}, "command line")
         # the command line wins over the file: on beats the entry's full
         (a, _, file_words, cli_words), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "kv-pool": "full"}]}), "--kv-pool", "on"])
         self.assertEqual(a.kv_pool, "on")
@@ -573,7 +716,6 @@ class SlotContext(unittest.TestCase):
         self.assertEqual(slots_text(4, 65536, "on"), "slots 4 \u00d7 up to 65536 ctx")
         self.assertEqual(slots_text(4, 65536, "300000"), "slots 4 \u00d7 up to 65536 ctx")
         self.assertEqual(slots_text(4, 65536, "full"), "slots 4 \u00d7 65536 ctx")
-        self.assertEqual(slots_text(4, 65536, "off"), "slots 4 \u00d7 65536 ctx")
 
     def test_answer_room_setting(self):
         """auto by default; auto or a whole number of tokens by the command line or the config; anything else is refused."""
@@ -622,7 +764,7 @@ class EveryOption(unittest.TestCase):
         ap = build_parser()
         for name, act in server_options(ap).items():
             # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "no-kv-pool"):
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):
@@ -669,8 +811,19 @@ class EveryOption(unittest.TestCase):
         engine_bin = ROOT / "bin/basalt"
         if not engine_bin.exists():
             self.skipTest("no built bin/basalt")
-        missing = set(engine_parser_flags()) - (engine_flags_of(str(engine_bin)) or set())
-        self.assertEqual(missing, set())
+        listed = engine_flags_of(str(engine_bin)) or set()
+        self.assertIsNone(built_flag_mismatch(listed))
+
+    def test_built_flag_mismatch_supports_partial_model_builds(self):
+        all_models = set(built_in_models(ROOT))
+        qwen4 = engine_flags_for_models({"qwen4exp"})
+        ernie = engine_flags_for_models({"ernie55"})
+        self.assertIsNone(built_flag_mismatch(engine_flags_for_models(all_models)))
+        self.assertIsNone(built_flag_mismatch(qwen4))
+        self.assertIsNone(built_flag_mismatch(ernie))
+        self.assertNotIn("--max-running", ernie)
+        self.assertEqual(built_flag_mismatch(qwen4 - {"--kv"}), ({"--kv"}, set()))
+        self.assertEqual(built_flag_mismatch(qwen4 | {"--no-such-flag"}), (set(), {"--no-such-flag"}))
 
 
 class ApiKey(unittest.TestCase):
@@ -770,13 +923,24 @@ class Startup(unittest.TestCase):
     def test_script_filter(self):
         from serve.config import checked_sampling
         from serve.engine.process import ProcessEngine
-        for mode in ("off", "auto", "ban-cjk"):
+        for mode in ("off", "auto", "ban-cjk", "ban-latin"):
             checked_sampling({"script_filter": mode})
             self.assertIn(f"script_filter={mode}", ProcessEngine.sampling_keys({"script_filter": mode}))
         checked_sampling({"script_filter": None})
         self.assertNotIn("script_filter=", ProcessEngine.sampling_keys({}))
         with self.assertRaisesRegex(ValueError, "script_filter"):
             checked_sampling({"script_filter": "invalid"})
+
+    def test_peer_reserve_mib_list_and_scalar(self):
+        from serve.config import engine_words
+        self.assertEqual(engine_words("peer-reserve-mib", 450), ["--peer-reserve-mib", "450"])
+        self.assertEqual(engine_words("peer-reserve-mib", [450]), ["--peer-reserve-mib", "450"])
+        self.assertEqual(engine_words("peer-reserve-mib", [0, 0]), ["--peer-reserve-mib", "0,0"])
+        self.assertEqual(engine_words("peer-reserve-mib", "450,2600"), ["--peer-reserve-mib", "450,2600"])
+        self.assertEqual(engine_words("peer-reserve-mib", [450, 2600]), ["--peer-reserve-mib", "450,2600"])
+        for bad in ([], [-1, 450], [True, 450], ["450", 2600], [450.5, 2600]):
+            with self.assertRaises(ValueError):
+                engine_words("peer-reserve-mib", bad)
 
 
 if __name__ == "__main__":

@@ -92,22 +92,20 @@ struct WindowScratch {
     float* rq = nullptr;
     float* gab = nullptr;                        // its GDN gates (dec_gdn_gates): alpha [rows][h_v], then beta
     // a window's GDN rows per layer until each session's commit ([layer][Model::rows][...]): a session's rows start at its
-    // SessionState::rec_row (a window commits before the next one runs, so no session holds rows of its own)
+    // SessionState::rec_row (committed at ModelSession::decode_kept, before any other window runs)
     float *rec_qkv = nullptr, *rec_h = nullptr, *rec_gate = nullptr, *rec_beta = nullptr;
     BatchTable* btab = nullptr;
     kernels::AttnSegKv* attn_kv = nullptr;       // [Model::rows][n_attn]: per-segment KV cache addresses uploaded in stage_batch
     // the block drafter's: its rows' q, k, v, attention and convolution coefficients, the selector's projection
     float *bq = nullptr, *bk = nullptr, *bv = nullptr, *bqo = nullptr, *bao = nullptr, *dyn = nullptr, *bh = nullptr;
     float *battn = nullptr, *blp = nullptr, *bsel = nullptr;
+    float* bpairs = nullptr;                     // the draft tree's selector dots of every candidate pair
     int32_t* bpos = nullptr;
 };
 
 /// A routed-expert layer's scratch for up to kMoeTile rows at a time (a prompt chunk's) or Model::rows (a decode window's).
 /// The rows' class picks the experts' arithmetic, never their count: a prompt chunk's rows always run as grouped FP4
 /// products, a decode window's always as W4A16 tensor-core products, so a row's bits do not depend on what shares its step.
-/// With the KV pool: the device memory a slot's own window graphs take while it runs (one per window length it runs
-/// alone, a few MiB each), counted in the pool's budget (core::PooledKv::set_unmapped).
-constexpr uint64_t kSessionGraphs = 32ull << 20;
 constexpr int kMoeTile = 4096;   // one prompt chunk: about 128 rows an expert, so the grouped products take a wide tile
 constexpr int kTypeNvfp4Blocks = 40;          // ggml NVFP4: 64 values in 36 bytes (the routed experts' matrices)
 struct MoeScratch {
@@ -252,7 +250,7 @@ struct PeerStateDeleter {
 /// planes head the first kMtpVocab rows do (the drafter's logits row keeps -inf beyond them).
 inline int64_t mtp_vocab(const Model& m) {
     const Linear& hd = m.w.head;
-    return (hd.type == kTypeF8 || hd.type == kTypeNvfp4Planes) && hd.rows > kMtpVocab ? kMtpVocab : m.g.n_vocab;
+    return mtp_head_rows(hd.type, hd.rows, m.g.n_vocab);
 }
 
 struct SessionState {

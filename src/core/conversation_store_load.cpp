@@ -161,6 +161,20 @@ void ConversationStore::drop_read(const std::string& name, uint64_t entry_id, co
 
 bool ConversationStore::load(const Match& m, SavedConversation& out, std::string& error,
                              std::unique_ptr<ConversationKvRead>* kv_read) {
+    try {
+        return load_checked(m, out, error, kv_read);
+    } catch (const std::bad_alloc&) {
+        // Windows refuses an allocation once the commit limit is reached, whatever RAM is free: the image is not
+        // read, its files stay, and the request reads its prompt.
+        out = SavedConversation{};
+        if (kv_read) kv_read->reset();
+        error = "conversation store: allocation failed";
+        return false;
+    }
+}
+
+bool ConversationStore::load_checked(const Match& m, SavedConversation& out, std::string& error,
+                                     std::unique_ptr<ConversationKvRead>* kv_read) {
     std::shared_lock<std::shared_mutex> publication(publish_mu_);   // the files are the indexed ones while they open
     std::shared_ptr<Job> job;
     std::string name;
@@ -531,6 +545,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         }
     }
     std::lock_guard<std::mutex> lk(mu_);
+    if (Entry* e = find_entry_locked(m)) e->mtime = basalt::platform::file_time_now();   // touched above
     ++stats_.restored;
     if (kv_read && *kv_read) ++stats_.kv_in_files;   // its K/V came to no image: a ConversationKvRead hands it over
     stats_.read_bytes += read;

@@ -36,7 +36,7 @@ ElasticArray::~ElasticArray() {
             vmm::unmap(base_ + e.off, e.bytes, e.handle);
         }
     }
-    vmm::release_range(base_, reserved_);
+    if (!borrowed_) vmm::release_range(base_, reserved_);
 }
 
 bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules) {
@@ -53,7 +53,7 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
             const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
             const uint64_t step = g <= kMax / mult ? g * mult : g;
             const uint64_t res = (bytes + g - 1) / g * g;
-            if (uint8_t* va = vmm::reserve(res); va != nullptr) {
+            if (uint8_t* va = vmm::reserve(res, g); va != nullptr) {   // on a granule, so a segment can be another array's
                 device_ = dev;
                 gran_ = g;
                 step_ = step;
@@ -83,11 +83,37 @@ bool ElasticArray::open(uint64_t bytes, std::string& err, uint32_t step_granules
     return true;
 }
 
-uint64_t ElasticArray::growth(uint64_t bytes) const {
-    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes <= backed_ || bytes > reserved_) return 0;
+bool ElasticArray::open_at(uint8_t* base, uint64_t bytes, std::string& err, uint32_t step_granules) {
+    const uint64_t g = vmm::supported() ? vmm::granularity() : 0;
+    if (base_ != nullptr || g == 0 || base == nullptr || (uint64_t) (uintptr_t) base % g != 0 || bytes == 0 || bytes % g != 0) {
+        err = "a borrowed range takes virtual memory management and whole granules from a granule";
+        return false;
+    }
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = -1;
+    }
+    const uint64_t mult = step_granules > 0 ? (uint64_t) step_granules : 1;
+    device_ = dev;
+    gran_ = g;
+    step_ = g <= std::numeric_limits<uint64_t>::max() / mult ? g * mult : g;
+    reserved_ = bytes;
+    base_ = base;
+    borrowed_ = true;
+    return true;
+}
+
+uint64_t ElasticArray::span(uint64_t bytes) const {
+    if (!base_ || plain_ || gran_ == 0 || step_ == 0 || bytes == 0 || bytes > reserved_) return 0;
     constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
     const uint64_t rounded = bytes <= kMax - (step_ - 1) ? (bytes + step_ - 1) / step_ * step_ : reserved_;
-    const uint64_t target = std::min(reserved_, rounded);
+    return std::min(reserved_, rounded);
+}
+
+uint64_t ElasticArray::growth(uint64_t bytes) const {
+    if (bytes <= backed_) return 0;
+    const uint64_t target = span(bytes);
     return target > backed_ ? target - backed_ : 0;
 }
 
@@ -122,20 +148,41 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
             return false;
         }
     }
-    const unsigned long long h = vmm::map(base_ + backed_, n, &out_of_memory_);
-    if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
-        unusable_ = !out_of_memory_;
-        err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be mapped";
-        return false;
+    // Cap each VMM extent so trim() can always reclaim unused tail VRAM even after a large single-shot grow.
+    constexpr uint64_t kMaxExtentBytes = 8ull << 20;
+    const uint64_t max_chunk = step_ >= kMaxExtentBytes ? step_ : ((kMaxExtentBytes + step_ - 1) / step_) * step_;
+    const uint64_t start = backed_;
+    const size_t first = extents_.size();
+    const auto undo = [&] {
+        while (extents_.size() > first) {
+            const Extent& e = extents_.back();
+            if (!vmm::unmap(base_ + e.off, e.bytes, e.handle)) {
+                unusable_ = true;
+                return;
+            }
+            extents_.pop_back();
+        }
+    };
+    uint64_t done = 0;
+    while (done < n) {
+        const uint64_t chunk = std::min(n - done, max_chunk);
+        const unsigned long long h = vmm::map(base_ + start + done, chunk, &out_of_memory_);
+        if (!h) {   // any failure but a clean out-of-memory may leave the range mapped untracked
+            undo();
+            if (!unusable_) unusable_ = !out_of_memory_;
+            err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be mapped";
+            return false;
+        }
+        extents_.push_back({start + done, chunk, h});
+        done += chunk;
     }
     bool idle = false;
-    if (!clear_extent(base_ + backed_, n, idle, (cudaStream_t) stream)) {
-        if (!idle) extents_.push_back({backed_, n, h});
-        unusable_ = !idle || !vmm::unmap(base_ + backed_, n, h);
+    if (!clear_extent(base_ + start, n, idle, (cudaStream_t) stream)) {
+        if (!idle) unusable_ = true;
+        else undo();
         err = "cannot initialize the array's new backing";
         return false;
     }
-    extents_.push_back({backed_, n, h});
     backed_ = want;
     return true;
 }
@@ -162,7 +209,10 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
     const auto undo = [&] {   // the pages mapped so far go back; the extents past `first` are this call's
         while (extents_.size() > first) {
             const Extent& e = extents_.back();
-            if (!vmm::unmap_only(base_ + e.off, e.bytes)) unusable_ = true;
+            if (!vmm::unmap_only(base_ + e.off, e.bytes)) {   // still mapped: its record stays and its page is not given back
+                unusable_ = true;
+                return;
+            }
             res.give(e.handle);
             extents_.pop_back();
         }
@@ -192,6 +242,13 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
     }
     backed_ = start + n;
     return true;
+}
+
+uint64_t ElasticArray::reclaimable(uint64_t bytes) const {
+    if (unusable_ || plain_ || !base_) return 0;
+    uint64_t freed = 0;
+    for (auto it = extents_.rbegin(); it != extents_.rend() && it->off >= bytes; ++it) freed += it->bytes;
+    return freed;
 }
 
 void ElasticArray::trim(uint64_t bytes, KvReservoir*) {

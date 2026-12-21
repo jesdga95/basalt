@@ -381,6 +381,12 @@ class GpuChoice(unittest.TestCase):
             e.lines.put(line)
         self.assertEqual(e.encode_images([("/a", "/a.sve"), ("/b", "/b.sve")]), ["OK 64 8 8 12", "OK 16 4 4 3"])
         self.assertEqual(sent, ["ENC /a /a.sve /b /b.sve"])
+        e.lines.put("ENC OK 32 4 8 8\n")
+        self.assertEqual(e.encode_images([(r"C:\Program Files\in.png", r"C:\Program Files\out.sve")], register=True), ["OK 32 4 8 8"])
+        self.assertEqual(sent[-1], r'ENCM "C:\\Program Files\\in.png" "C:\\Program Files\\out.sve"')
+        e.lines.put("ENC OK 2 4 8 8 0.5,1.5\n")
+        self.assertEqual(e.encode_video(r"C:\Program Files\in.vid", r"C:\Program Files\out.part", "fps=4"), "OK 2 4 8 8 0.5,1.5")
+        self.assertEqual(sent[-1], r'ENCV "C:\\Program Files\\in.vid" "C:\\Program Files\\out.part" fps=4')
         e.lines.put("ENC ERR cannot read the image /x\n")
         with self.assertRaisesRegex(ValueError, "cannot read the image /x"):
             e.encode_images([("/x", "/x.sve")])
@@ -404,6 +410,20 @@ class GpuChoice(unittest.TestCase):
         self.assertIs(vision_env(env, "dynamic"), env)
         self.assertIsNone(vision_card("off"))
         self.assertEqual(vision_card("3"), 3)
+
+    def test_inherited_flag_probe_stops_before_gpu_planning(self):
+        from serve.engine.vision import flag_refused
+
+        group = ["--kv-resident", "65536"]
+        supported = mock.Mock(returncode=0, stderr="usage: basalt\n")
+        refused = mock.Mock(returncode=2, stderr="basalt: error: unknown argument: --kv-resident\n")
+        with mock.patch("subprocess.run", side_effect=[supported, refused]) as run:
+            self.assertFalse(flag_refused("/x/basalt", "/qwen.basalt", group))
+            self.assertTrue(flag_refused("/x/basalt", "/gemma.basalt", group))
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["/x/basalt", "--model", "/qwen.basalt", "--gpu-plan", *group, "--help"],
+            ["/x/basalt", "--model", "/gemma.basalt", "--gpu-plan", *group, "--help"],
+        ])
 
     def test_model_plan(self):
         from serve.engine.vision import check_gpu, gpu_text, model_plan

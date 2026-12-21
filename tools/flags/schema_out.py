@@ -20,7 +20,7 @@ OWN_FORMS = {
     "answer-room": {"type": ["string", "integer"]},
     "gpu": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
     "gpu-share": {"anyOf": [SCALAR, {"type": "array", "items": {"type": "number"}}]},
-    "kv-pool": {"type": ["boolean", "string", "integer"]},
+    "kv-pool": {"anyOf": [{"const": True}, {"type": ["string", "integer"]}]},
 }
 
 
@@ -47,13 +47,16 @@ def server_value(key: str, flag: dict) -> dict:
 
 
 def engine_value(flag: dict) -> dict:
-    """A switch is true or false; a value is a string or a number; several values are a list of that many."""
+    """A switch is true or false; a value is a string or a number; several values are a list of that many; a list form
+    is one value or a list of nonnegative integers."""
     if "value" not in flag:
         return {"type": "boolean"}
     if flag.get("form") == "two":
         return {"type": "array", "items": SCALAR, "minItems": 2, "maxItems": 2}
     if flag.get("form") == "optional":
         return {"type": ["boolean", "string", "number"]}
+    if flag.get("form") == "list":   # one value, or a list the server joins with commas (serve/config.py engine_words)
+        return {"anyOf": [SCALAR, {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 1}]}
     return {"enum": flag["choices"]} if flag.get("type") == "choice" else SCALAR
 
 

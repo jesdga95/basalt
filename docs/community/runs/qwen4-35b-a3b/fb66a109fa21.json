@@ -1,0 +1,39 @@
+{
+  "submitter": "ubuntus",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX PRO 5000 Blackwell",
+      "vram_gib": 48,
+      "power_w": 300,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 56.6,
+      "sm_mhz": 2587,
+      "mem_mhz": 13365
+    }
+  ],
+  "ram_gib": 93,
+  "cpu": "AMD Ryzen 9 7950X, 16 cores",
+  "ram_gbps": 64.8,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 21798.7,
+  "prefill_64k_tps": 22861.0,
+  "decode_tps": 854.0,
+  "decode_conv_tps": 619.5,
+  "decode_struct_tps": 1131.3,
+  "decode_prose_tps": 407.0,
+  "accept_conv_pct": 66.3,
+  "accept_struct_pct": 92.4,
+  "accept_prose_pct": 52.0,
+  "draft_len_conv": 3.5,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.8,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Qwen4-35B-A3B Unbound NVFP4 pack."
+}

@@ -33,9 +33,53 @@ void prefer_oom_victim();
 /// such knob.
 bool keep_full_speed();
 
+/// Lifts this process out of the priorities Windows' Task Scheduler gives a task's program by default: a below-normal
+/// CPU priority class goes to normal, and a memory priority below normal goes to normal. Under memory pressure the low
+/// memory priority makes the engine's pages the first ones moved to the page file, and decode then waits on the disk.
+/// An idle priority class is left as it is, memory priority included: no task default gives it, so a start that asked
+/// for it (`start /low`) keeps it. Returns whether anything was raised; false on every other OS.
+bool leave_background_priority();
+
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.
 bool gpu_memory_pages();
+
+/// Holds a host wake request while alive, keeping the system and display awake so display sleep (Modern Standby) does
+/// not move an integrated GPU's memory out to system memory and the page file while serving. On platforms without such
+/// a request, `acquire` is a no-op returning an inactive guard; on Windows, `acquire` returns an active guard on
+/// success and an inactive guard if the OS refused.
+class StayAwake {
+public:
+    StayAwake() = default;
+    StayAwake(StayAwake&& o) noexcept : handle_(o.handle_) { o.handle_ = nullptr; }
+    StayAwake& operator=(StayAwake&& o) noexcept {
+        if (this != &o) {
+            release();
+            handle_ = o.handle_;
+            o.handle_ = nullptr;
+        }
+        return *this;
+    }
+    StayAwake(const StayAwake&) = delete;
+    StayAwake& operator=(const StayAwake&) = delete;
+    ~StayAwake() { release(); }
+
+    /// Whether this platform implements host wake requests.
+    static bool supported() noexcept;
+
+    /// Acquires a system and display wake request with a short diagnostic `reason` (null or empty uses a default).
+    static StayAwake acquire(const char* reason);
+
+    bool active() const noexcept { return handle_ != nullptr; }
+    explicit operator bool() const noexcept { return active(); }
+
+    /// Releases the wake request early; safe when inactive or called more than once.
+    void release() noexcept;
+
+private:
+    explicit StayAwake(void* handle) noexcept : handle_(handle) {}
+    void* handle_ = nullptr;
+};
 
 /// Puts the three standard streams in binary mode where the C runtime defaults them to text, which would turn each
 /// "\n" the serve protocol writes into "\r\n" and fold a "\r\n" in a request to "\n". For a process whose standard
@@ -59,6 +103,8 @@ struct ProcessMemory {
     unsigned long long rss_mib = 0;      ///< resident set
     unsigned long long avail_mib = 0;    ///< RAM the system can hand out
     unsigned long long commit_mib = 0;   ///< what is swapped out
+    unsigned long long footprint_mib = 0; ///< private commit or resident set for tracking own growth
+    unsigned long long file_cache_mib = 0; ///< system file cache resident (Windows); the pack's buffered reads land here
 };
 ProcessMemory process_memory();
 

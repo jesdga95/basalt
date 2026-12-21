@@ -36,12 +36,23 @@
 namespace basalt::program::serve {
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
+constexpr int32_t kMediaMagic = 0x31495653;
+
+/// What a request's embeddings file has ahead of a picture's record or a video's `parts` records: its identity, which
+/// stands for the rows in the conversation's picture keys. With `rows` > 0 no records follow: each part is `rows` rows
+/// that a conversation held here has read (rows_needed names the media it does not).
+struct MediaHead {
+    int32_t magic = 0, parts = 0, rows = 0, zero = 0;
+    uint64_t id = 0;
+};
 
 class SessionRuntime;
 
-/// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid.
+/// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid. No rows: the request
+/// named the picture only (MediaHead); `item` is its place among the request's pictures and videos.
 struct Block {
     int64_t at = 0;
+    int item = 0;
     std::shared_ptr<const std::vector<float>> rows;
     uint64_t hash = 0;
     int n_rows = 0;
@@ -73,12 +84,12 @@ public:
     basalt::model::Result preempt_for(int b, int64_t positions, basalt::model::Result refused);
     void sched_note();
     int sched_running_ = -1, sched_swapped_ = -1;
-    int64_t preempted_total_ = 0;
+    int64_t preempted_total_ = 0, sched_preemptions_ = 0;   // preemptions since the start; as the last INFO line said
+    std::string sched_which_;                                // the preempted slots the last INFO line named
     bool slot_ready(int b) override { return (size_t) b >= pool_ready_.size() || pool_ready_[(size_t) b]; }
     basalt::model::ModelSession& slot_session(int b) override { return *sessions_[(size_t) b]; }
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override;
     void sleep_command(bool down, std::string& e, std::string& reply) override;
-    void between_requests(const std::string&) override {}
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
     MediaCache<Block> media_cache;
@@ -91,6 +102,7 @@ public:
     bool park_idle_slot(int b);
     void park_idle_for(int exclude_session, int64_t kv_need);
     bool park_idle_engine(std::string&) override;
+    double next_park_due() const override;
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;
     void kv_ceiling_note() override;
@@ -107,6 +119,7 @@ public:
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e,
                  basalt::core::ConversationSegmentPool* pool = nullptr, bool reuse_restored = false);
+    bool slot_park_fits(size_t bytes, std::vector<ConvCheckpoint>& cks, bool merge_solo, size_t warm_credit = 0);
     bool write_from_session(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                             const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool* failed = nullptr);
     bool writes_beside(const basalt::core::ConversationSource& src) const;
@@ -115,16 +128,20 @@ public:
     static constexpr const char* kBesideFailed = "a batch window beside a disk-tier write failed";
     bool write_beside(basalt::core::ConversationSource& src, std::string& e, bool& failed);
     /// The least such a write puts on disk, for the disk tier's checks before anything makes room for it: the running
-    /// state and the cells, the checkpoints' states counted out (the store keeps only some of them).
+    /// state and the cells, before adding any checkpoint states.
     size_t least_written(int64_t positions) { return session().running_bytes() + session().cells_bytes(positions); }
+    /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
+    /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
-                        bool say = true, bool* failed = nullptr);
+                        const std::vector<ConvCheckpoint>& cks, bool cvec, basalt::core::ConversationFloor floor,
+                        const char* what, std::string& e,
+                        bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(size_t held, int64_t kept) override;
     bool park_untiered();
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
+    int64_t idle_copy_limit() const override { return sessions_[0]->idle_copy_limit(); }
     bool slots_copy_checkpoints() const override { return sessions_[0]->copies_cells(); }
     bool slot_copy_possible(int b, int64_t positions) override {
         return !bs[(size_t) b].swapped && session().can_copy_cells_from(*sessions_[(size_t) b], positions);
@@ -133,7 +150,7 @@ public:
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
-    size_t running_bytes_at(int64_t pos);
+    bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
@@ -147,6 +164,7 @@ public:
     bool pool_park(int b, bool yield, bool* failed = nullptr);
     basalt::model::Result pool_back(int b, int64_t positions, bool solo);
     bool pool_yield(int b, int64_t positions, bool solo, bool& failed);
+    bool expire_idle_conversations() override;
     bool pool_yield_read(int b, int64_t tokens);
     int pool_waiting() const;
     bool batch_running() const;
@@ -200,6 +218,7 @@ public:
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return rt_.session().max_window(); }
+    int max_lookup_window() const { return rt_.session().max_lookup_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
     int64_t most_rows() const;
@@ -240,10 +259,14 @@ public:
     void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int e0, int, bool, bool, bool grammar_window, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, int e0, bool series, bool grammar_window, bool will_draft, bool seed_slot, After& after_launch) {
         n_draft_ = 0;
         hybrid_drafts_ = false;
-        if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
+        drafter_before_ = drafter_after_;
+        drafter_after_ = false;
+        if (max_window() < 2 || ppl != nullptr) return true;
+        if (!will_draft && !(seed_slot && rt_.session().draft_on_admission())) return true;
+        if (!rt_.policy->draft_next()) return true;   // drafting does not pay now: a plain round
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
         // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
         // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
@@ -259,18 +282,31 @@ public:
                 return true;
             }
         }
-        const int n = drafts_ahead(T, max_window());
         bool hooked = false;
-        const std::function<void()> hook = [&] { hooked = true; after_launch(); };
+        const std::function<void()> hook = [&] {
+            if (!hooked) after_launch();
+            hooked = true;
+        };
+        if (seed_slot) hook();   // emit the first token before starting the slot's drafts
+        // Append the accepted tokens before looking for the next series, as the slot path already does.
+        if (series && rt_.sfx && !grammar_window && e0 == 0 && a + 1 == T && rt_.session().skip_draft_for_series(T)) {
+            hook();
+            const int64_t pos = p + T;
+            if (runtime_.series_continues(rt_.session(), *rt_.sfx, (size_t) produced_n, T, pos,
+                                          std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
+                return true;
+        }
+        const int n = drafts_ahead(T, max_window());
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
+        drafter_after_ = dr.ok();
         if (!dr.ok()) {
             if (dr.status == basalt::model::Status::NotImplemented) return true;
             runtime_.err = dr.message;
             return false;
         }
-        if (!hooked) after_launch();
+        hook();
         // room for every draft the session makes (a block drafter may make more than asked, the policy picks); a draft
         // no window can hold need not be made, but a lookup proposal is matched against the first
         const auto need = [this](const float* c, int j, int m) { return (j == 0 && rt_.sfx) || rt_.policy->may_verify(c, j, m); };
@@ -314,6 +350,8 @@ public:
 
 private:
     Flow prepare_image() override;
+    int64_t held_tokens();
+    std::string rows_needed(int64_t from) const;
     Flow admit_room() override;
     Flow decode() override;
     Flow complete_begin() override;
@@ -351,6 +389,7 @@ private:
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;

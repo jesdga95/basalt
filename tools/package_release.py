@@ -19,7 +19,7 @@ import tarfile
 import zipfile
 from pathlib import Path
 
-EXECUTABLES = ("basalt", "basalt-bench", "basalt-vision")
+EXECUTABLES = ("basalt", "basalt-bench", "basalt-device", "basalt-vision")
 TOOLS = ("tools/tokenizer.py", "tools/model_file.py", "tools/migrations/config_v1_to_v2.py")
 FILES = ("pyproject.toml", "uv.lock", "LICENSE", "THIRD_PARTY_LICENSES", "README.md", "data/flags.toml")
 TREES = ("serve", "data/profiles", "data/draft-vocab", "data/bench", "docs")

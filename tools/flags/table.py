@@ -19,14 +19,14 @@ TYPES = {
 FLAG_KEYS = {
     "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
                "models", "except", "label", "short", "command"},
-    "bench": {"value", "form", "type", "choices", "default", "error", "forward", "section"},
+    "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
-    "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "dest", "scope", "path",
+    "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
                "hidden", "forward"},
 }
-FORMS = {"optional", "two"}
+FORMS = {"optional", "two", "list"}
 SCOPES = {"server", "entry", "model-entry", "command-line"}
-ACTIONS = {"switch", "append", "const", "on-off", "optional"}
+ACTIONS = {"switch", "append", "on-off", "optional"}
 DOC_KEYS = {"where", "binary", "type", "default", "text"}
 
 

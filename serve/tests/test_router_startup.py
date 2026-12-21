@@ -65,7 +65,9 @@ class Startup(unittest.TestCase):
             # port 0: the start's port probe never meets a server already running on the box
             args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--lazy", "--port", "0", *argv]
             tok = {"vocab.json": b"{}", "merges.txt": b"", "token_type.json": b"[]"}
+            # Later converter tests fork pool workers that must not inherit the server's SIGTERM handler.
             with mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", sys.stdout), \
+                    mock.patch.object(server, "signal"), \
                     mock.patch("serve.engine.modelfile.model_config", side_effect=lambda spec, binary: {
                         "args": [], "engine_bin": str(eng), "log": None, "tokenizer": tok, "model_name": spec.alias or Path(spec.path).name}), \
                     mock.patch.object(server, "model_plan", side_effect=plan or (lambda *a: {"devices": "0", "cards": [{"smi": 0}]})) as p, \
@@ -103,12 +105,31 @@ class Startup(unittest.TestCase):
         self.assertEqual([s.state for s in reg.slots], ["ready", "failed"])
         self.assertIn("unknown argument: --spec", reg.slots[1].error)
 
+    def test_the_kv_formats_in_the_engines_plan_reach_the_models_row(self):
+        kv = {"supported": ["fp16", "int8", "k8v5"], "default": "fp16", "experimental": ["k8v5"]}
+
+        def plan(engine_bin, path, gpu, words, mode=None, share=None):
+            return {"devices": "0", "cards": [], **({"kv": kv} if path.endswith("a.basalt") else {})}
+        code, _, _, reg = self.run_main({"models": [{"model": "a.basalt"}, {"model": "b.basalt"}]}, plan)
+        self.assertEqual(code, 0)
+        self.assertEqual(reg.slots[0].svc.model_entry()["kv"], kv)
+        self.assertNotIn("kv", reg.slots[1].svc.model_entry())      # a model that takes no --kv: the plan names none
+
     def test_every_model_failing_stops_the_start(self):
         def plan(engine_bin, path, gpu, words, mode=None, share=None):
             raise ValueError("unknown argument: --spec")
         code, err, _, reg = self.run_main({"models": [{"model": "a.basalt", "spec": 7}, {"model": "b.basalt", "spec": 7}]}, plan)
         self.assertEqual(code, 2)
-        self.assertIn("no model passed its checks", err)
+        self.assertRegex(err, "no model passed its checks: .*a.basalt: unknown argument: --spec")
+
+    def test_removed_kv_in_final_error(self):
+        def plan(*args, **kwargs):
+            raise ValueError("bad format")
+        code, err, _, _ = self.run_main({"models": [{"model": "a.basalt", "kv": "q4_0"}]}, plan)
+        self.assertEqual(code, 2)
+        self.assertIn("requested --kv q4_0", err.split("no model passed its checks")[-1])
+        from serve.config import slots_text
+        self.assertIn("requested --max-running 2", slots_text(1, 786432, "full", 2))
 
     def test_a_kv_the_entry_cannot_take_fails_it_and_a_top_level_one_is_skipped(self):
         def plan(engine_bin, path, gpu, words, mode=None, share=None):

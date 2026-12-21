@@ -1,6 +1,7 @@
 """Model discovery, on-demand loading and safe unloading over the actual HTTP API."""
 import json
 import io
+import os
 import subprocess
 import tempfile
 import threading
@@ -412,6 +413,58 @@ class Lifecycle(unittest.TestCase):
                         self.assertIsNone(engine.proc)
                         self.assertFalse(engine.starting)
 
+    def test_start_oserror_without_filename_includes_engine_path(self):
+        # On Windows, CreateProcess raises OSError subclasses with filename=None; the 503 reason
+        # must name the executable (or missing cwd) without altering POSIX errors that already carry filename.
+        chat = {"model": "basalt", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32, "reasoning_effort": "none"}
+        with tempfile.TemporaryDirectory() as d:
+            existing_bin = Path(d) / "existing-basalt.exe"
+            existing_bin.write_bytes(b"")
+            path_dir = Path(d) / "bin"
+            path_dir.mkdir()
+            bare_bin = path_dir / ("custom-basalt.exe" if os.name == "nt" else "custom-basalt")
+            bare_bin.write_bytes(b"")
+            if os.name != "nt":
+                os.chmod(bare_bin, 0o700)
+            missing_cwd = str(Path(d) / "no-such-cwd")
+            cases = [
+                ("missing_bin", str(Path(d) / "missing-basalt.exe"), None, None,
+                 FileNotFoundError(2, "The system cannot find the file specified"), ["missing-basalt.exe"], []),
+                ("substring_bin", "file", None, None,
+                 FileNotFoundError(2, "The system cannot find the file specified"), [": 'file'"], []),
+                ("missing_cwd", str(existing_bin), missing_cwd, None,
+                 NotADirectoryError(20, "The directory name is invalid"), ["no-such-cwd"], ["existing-basalt.exe"]),
+                ("dir_bin_with_missing_cwd", d, missing_cwd, None,
+                 PermissionError(13, "Access is denied"), [repr(d)], ["no-such-cwd"]),
+                ("custom_env_path_missing_cwd", bare_bin.name, missing_cwd, {"PATH": str(path_dir)},
+                 NotADirectoryError(20, "The directory name is invalid"), ["no-such-cwd"], [bare_bin.name]),
+                ("custom_env_empty_path", bare_bin.name, missing_cwd, {"PATH": ""},
+                 FileNotFoundError(2, "The system cannot find the file specified"), [bare_bin.name], ["no-such-cwd"]),
+                ("posix_filename_kept", str(Path(d) / "ignored-bin"), None, None,
+                 FileNotFoundError(2, "No such file or directory", "/custom/posix-bin"), ["/custom/posix-bin"], ["ignored-bin"]),
+                ("empty_filename_kept", str(Path(d) / "ignored-empty"), None, None,
+                 FileNotFoundError(2, "No such file or directory", ""), [": ''"], ["ignored-empty"]),
+                ("nul_byte_bin", "bad\x00bin", missing_cwd, None,
+                 OSError(22, "Invalid argument"), ["bad\\x00bin"], ["no-such-cwd"]),
+            ]
+            for name, bin_path, cwd, env, err, must_have, must_not in cases:
+                with self.subTest(case=name):
+                    engine = ProcessEngine(bin_path, [], cwd=cwd, env=env, log=str(Path(d) / f"{name}.log"), lazy=True)
+                    self.svc.engine = engine
+                    with (
+                        mock.patch("serve.engine.lifeline.popen", side_effect=err),
+                        mock.patch("serve.engine.process.narrate_start", lambda *a, **k: None),
+                    ):
+                        code, body = self.request("/v1/chat/completions", chat)
+                    msg = body["error"]["message"]
+                    self.assertEqual(code, 503, body)
+                    for piece in must_have:
+                        self.assertIn(piece, msg)
+                    for piece in must_not:
+                        self.assertNotIn(piece, msg)
+                    self.assertIsNone(engine.proc)
+                    self.assertFalse(engine.starting)
+
     def test_busy_auth_and_foreign_origin_cannot_unload(self):
         self.engine.loaded = True
         with self.svc.fifo:
@@ -432,6 +485,31 @@ class Lifecycle(unittest.TestCase):
         code, body = self.request("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "Hello"}]})
         self.assertEqual(code, 503)
         self.assertIn("the next request restarts it", body["error"]["message"])
+
+    def test_idle_timeout_starts_after_load_completes(self):
+        idle_timeout = 8.0
+        tick = 0.125
+        template = ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja")
+        for duration in (0.0, tick, idle_timeout, 2 * idle_timeout):
+            with self.subTest(load_duration=duration):
+                tok = ByteTokenizer()
+                engine = ResidentEngine(tok)
+                svc = Service(engine, tok, template)
+                restart = engine.restart
+
+                with mock.patch.object(time, "time", return_value=100.0) as clock:
+                    def timed_restart():
+                        restart()
+                        clock.return_value += duration
+
+                    engine.restart = timed_restart
+                    svc.load()
+                    ready = clock.return_value
+                    self.assertEqual(svc.unload(idle_for=idle_timeout), "busy")
+                    clock.return_value = ready + idle_timeout - tick
+                    self.assertEqual(svc.unload(idle_for=idle_timeout), "busy")
+                    clock.return_value = ready + idle_timeout
+                    self.assertEqual(svc.unload(idle_for=idle_timeout), "unloaded")
 
     def test_explicit_load_and_model_matching(self):
         self.assertEqual(self.request("/v1/load", {"model": "other-model"})[0], 404)

@@ -10,7 +10,9 @@
 #include <string>
 
 #include "basalt/program/glm_forms.hpp"
+#include "basalt/program/json_scan.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "pretok_cased.hpp"
 #include "unicode_flags.hpp"
 
 // The Qwen pre-tokenizer is shared (the tokenizer library); the others belong to the models this build contains.
@@ -111,6 +113,19 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
     CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, {}, ids, err));
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
+    // A literal can cross into a plain span. A skipped span is still part of the BPE run.
+    CHECK(t.encode("ab<usr><usr>", true, {{0, 1}, {3, 7}}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 262, 262}));
+    // An ignored control literal still consumes its overlapping user literal when controls are enabled.
+    {
+        Tokenizer overlap;
+        overlap.set_pretokenize(kQwen35);
+        CHECK(overlap.load(R"({"!":0,"<":1,"x":2,">":3,"!<x>":4,"<x>":5})", "", "[1,1,1,1,3,4]", err));
+        CHECK(overlap.encode("!<x><x>", true, {{0, 1}}, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{0, 1, 2, 3, 5}));
+        CHECK(overlap.encode("!<x><x>", false, {{0, 1}}, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{0, 5, 5}));
+    }
     // plain-span edge cases: unsorted, overlapping, adjacent, empty and reversed spans match brute-force skip
     {
         const std::string ptxt = "<|ctl|>a<|ctl|>b<usr>c<|ctl|>d<usr>";
@@ -169,7 +184,7 @@ void synthetic() {
     // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
     auto pieces = [](std::string_view s) {
         std::vector<size_t> ends;
-        kQwen35(s.data(), s.size(), ends);
+        basalt::program::tokenizer::pretok_qwen35(s.data(), s.size(), ends);
         std::vector<std::string> out;
         size_t start = 0;
         for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
@@ -190,6 +205,17 @@ void synthetic() {
         const uint16_t* tbl = basalt::program::tokenizer::cpt_flag_table();
         for (uint32_t c = 0; c < 128; ++c) CHECK(basalt::program::tokenizer::kAsciiFlags[c] == tbl[c]);
     }
+}
+
+void cased_digits() {
+    using basalt::program::tokenizer::pretok_cased;
+    // Count digits by code point, emit byte offsets and restart after punctuation.
+    const std::string text = "12\xD9\xA3" "4567.12345";
+    std::vector<size_t> ends;
+    pretok_cased(text.data(), text.size(), ends, {false, true});
+    CHECK((ends == std::vector<size_t>{1, 5, 8, 9, 11, 14}));
+    pretok_cased(text.data(), text.size(), ends, {true, false});
+    CHECK((ends == std::vector<size_t>{4, 7, 8, 9, 12, 14}));
 }
 
 void sentencepiece() {
@@ -553,7 +579,9 @@ int parity(const std::string& dir, const std::string& golden) {
         return 1;
     }
     t.set_pretokenize(pre);
-    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
+    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm5\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
@@ -629,12 +657,189 @@ int parity(const std::string& dir, const std::string& golden) {
     return bad == 0 ? 0 : 1;
 }
 
+void json_scan_edges() {
+    using basalt::program::json::Scan;
+    auto check_ok = [](std::string_view src, std::string_view want) {
+        Scan s1{src};
+        std::string got = "stale";
+        CHECK(s1.str(got) && got == want && s1.i == src.size());
+        Scan s2{src};
+        std::string_view gv;
+        std::string scratch = "stale";
+        CHECK(s2.str_view(gv, scratch) && gv == want && s2.i == src.size());
+    };
+    auto check_bad = [](std::string_view src) {
+        Scan s1{src};
+        std::string got;
+        CHECK(!s1.str(got));
+        Scan s2{src};
+        std::string_view gv;
+        std::string scratch;
+        CHECK(!s2.str_view(gv, scratch));
+    };
+
+    check_ok("\"\"", "");
+    check_ok("  \t\r\n  \"ok\"", "ok");
+    // Unescaped lengths crossing every 8-byte SWAR lane boundary
+    for (size_t len = 0; len <= 35; ++len) {
+        std::string plain(len, 'a');
+        for (size_t k = 0; k < len; ++k) plain[k] = (char) ('a' + (k % 26));
+        check_ok("\"" + plain + "\"", plain);
+    }
+    // Escapes at every alignment offset modulo 8
+    for (size_t pre = 0; pre <= 16; ++pre) {
+        const std::string p(pre, 'x');
+        check_ok("\"" + p + "\\n\\t\\r\\b\\f\\\"\\\\\\/tail\"", p + "\n\t\r\b\f\"\\/tail");
+        check_ok("\"" + p + "\\u0041\\u00e9\\u4E2D\\uD83D\\uDE00end\"", p + "A\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80" "end");
+    }
+    // Lone high surrogate and adjacent escapes
+    check_ok("\"\\uD83Dabc\"", "\xED\xA0\xBD" "abc");
+    check_ok("\"\\\\\\\\\\\"\\\"\"", "\\\\\"\"");
+    // Embedded NUL byte inside JSON string
+    {
+        const std::string with_nul = std::string("\"ab", 3) + std::string(1, '\0') + std::string("cd\"", 3);
+        const std::string want_nul = std::string("ab", 2) + std::string(1, '\0') + std::string("cd", 2);
+        check_ok(with_nul, want_nul);
+    }
+    // Malformed inputs
+    check_bad("");
+    check_bad("abc");
+    check_bad("\"");
+    check_bad("\"unterminated");
+    check_bad("\"trailing\\");
+    check_bad("\"bad\\u12\"");
+    check_bad("\"bad\\u123G\"");
+    check_bad("\"bad\\uD83D\\u12\"");
+    check_bad("\"bad\\uD83D\\uZZZZ\"");
+}
+
+void memo_and_map_edges() {
+    auto pretok_whole = [](const char*, size_t size, std::vector<size_t>& ends) {
+        ends.clear();
+        if (size > 0) ends.push_back(size);
+    };
+
+    // Vocabulary with all 256 bytes, merged tokens, impure duplicate collision, empty token, and specials.
+    std::vector<std::string> toks;
+    std::vector<int> tys;
+    for (int b = 0; b < 256; ++b) {
+        toks.push_back(spell(std::string(1, (char) b)));
+        tys.push_back(1);
+    }
+    toks.push_back("ab"); tys.push_back(1);                     // 256
+    toks.push_back("cd"); tys.push_back(1);                     // 257
+    toks.push_back("abcd"); tys.push_back(1);                   // 258
+    toks.push_back("abcdefgh"); tys.push_back(1);               // 259 (len 8, unmerged -> ignore_merges only)
+    toks.push_back("abcdefghi"); tys.push_back(1);              // 260 (len 9, unmerged -> ignore_merges only)
+    toks.push_back(""); tys.push_back(1);                       // 261 (empty token in vocab)
+    toks.push_back("<|s3|>"); tys.push_back(3);                 // 262 (control special)
+    toks.push_back("<|s4|>"); tys.push_back(4);                 // 263 (user special)
+    // Impure vs pure collision: id 264 is impure ("a" + U+4E2D), id 265 is pure spell of same UTF-8 bytes
+    toks.push_back("a\xE4\xB8\xAD"); tys.push_back(1);          // 264 (impure)
+    toks.push_back(spell("a\xE4\xB8\xAD")); tys.push_back(1);   // 265 (pure: must win collision)
+
+    std::string vocab = "{", types = "[";
+    for (size_t i = 0; i < toks.size(); ++i) {
+        std::string key;
+        for (char c : toks[i]) {
+            if (c == '"' || c == '\\') key += '\\';
+            key += c;
+        }
+        if (i) { vocab += ','; types += ','; }
+        vocab += "\"" + key + "\":" + std::to_string(i);
+        types += std::to_string(tys[i]);
+    }
+    vocab += '}';
+    types += ']';
+    const std::string merges = "a b\nc d\nab cd";
+
+    // Build with ignore_merges, verify pure wins collision and specials/impure are excluded from whole_.
+    Tokenizer t;
+    std::string err;
+    t.set_pretokenize(pretok_whole);
+    t.set_ignore_merges(true);
+    CHECK(t.load(vocab, merges, types, err));
+    std::vector<int32_t> ids;
+    CHECK(t.encode("abcdefgh", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{259}));
+    CHECK(t.encode("abcdefghi", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{260}));
+    CHECK(t.encode("a\xE4\xB8\xAD", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{265}));
+    // Special type-3 token with parse_special=false must NOT be matched as a whole_ token
+    CHECK(t.encode("<|s3|>", false, {}, {}, ids, err) && ids.size() > 1);
+    CHECK(t.encode("<|s3|>", true, {}, {}, ids, err) && (ids == std::vector<int32_t>{262}));
+
+    // Embedded NUL bytes across inline (1..8) and out-of-line (9..64) memo keys must never collide
+    const std::string nul_cases[] = {
+        std::string("\0", 1),
+        std::string("\0\0", 2),
+        std::string("a\0", 2),
+        std::string("a\0b", 3),
+        std::string("ab\0cd", 5),
+        std::string("0123456\0", 8),
+        std::string("01234567\0", 9),
+        std::string("01234567\0a", 10),
+    };
+    for (const std::string& s : nul_cases) {
+        std::vector<int32_t> cold, warm;
+        CHECK(t.encode(s, false, {}, {}, cold, err));
+        CHECK(t.encode(s, false, {}, {}, warm, err));
+        CHECK(cold == warm);
+        std::string back;
+        for (int32_t id : warm) back += t.token_bytes(id);
+        CHECK(back == s);
+    }
+
+    // Trigger memo_grow() past initial 4096 capacity with mix of <=8 and >8 keys, 1-token and multi-token values
+    std::vector<std::string> many_pieces;
+    std::vector<std::vector<int32_t>> expected_ids;
+    many_pieces.reserve(2600);
+    expected_ids.reserve(2600);
+    for (int i = 0; i < 2600; ++i) {
+        std::string p;
+        if (i % 3 == 0) {
+            p = "ab" + std::to_string(i);          // 3..6 bytes (inline key), multi-token
+        } else if (i % 3 == 1) {
+            p = "abcd_long_" + std::to_string(i);  // 11..14 bytes (out-of-line key), multi-token
+        } else {
+            p = std::string(1, (char) ('a' + (i % 26))) + std::to_string(i);
+        }
+        many_pieces.push_back(p);
+        std::vector<int32_t> cur;
+        CHECK(t.encode(p, false, {}, {}, cur, err));
+        expected_ids.push_back(std::move(cur));
+    }
+    // Re-verify all 2600 entries after memo_grow() rehashed the table
+    for (size_t i = 0; i < many_pieces.size(); ++i) {
+        CHECK(t.encode(many_pieces[i], false, {}, {}, ids, err));
+        CHECK(ids == expected_ids[i]);
+    }
+
+    // Copy and move semantics: copies/moves own independent tables with no dangling pointers into raw_
+    {
+        Tokenizer copy_tok = t;
+        Tokenizer move_tok = std::move(copy_tok);
+        CHECK(move_tok.encode("abcdefgh", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{259}));
+        CHECK(move_tok.encode("abcdefghi", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{260}));
+        CHECK(move_tok.encode(many_pieces[1234], false, {}, {}, ids, err) && ids == expected_ids[1234]);
+    }
+
+    // Reloading with sparse/out-of-order ids and empty types resets whole_ and memo_ cleanly
+    t.set_ignore_merges(false);
+    CHECK(t.load("{\"z\":10,\"a\":0,\"b\":1,\"ab\":2}", "a b", "[]", err));
+    CHECK(t.vocab_size() == 11);
+    CHECK(t.encode("ab", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{2}));
+    CHECK(t.encode("z", false, {}, {}, ids, err) && (ids == std::vector<int32_t>{10}));
+    CHECK(!t.encode("x", false, {}, {}, ids, err));   // missing single byte returns false cleanly
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     synthetic();
+    cased_digits();
     sentencepiece();
     glm4_pieces();
+    json_scan_edges();
+    memo_and_map_edges();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);
     std::printf("tokenizer_test: synthetic checks passed\n");

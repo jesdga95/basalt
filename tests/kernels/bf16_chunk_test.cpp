@@ -10,6 +10,7 @@
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -277,6 +278,25 @@ int main() {
         const auto yn1h = host(yn1, (size_t) T * VD * 4), yn2h = host(yn2, (size_t) T * VD * 2);
         ok &= report("gdn_recurrence_bf16 (BF16 out) row amax as stored",
                      all_finite_f32(yn1h) && all_finite_bf16(yn2h) && row_amax(yn2h, T, VD) == host(ymax, T * 4));
+        // The native product receives the rounded BF16 rows as saturated FP16, with no rowmax.
+        // Compare the whole chunk and its prefix with a conversion of the original norm's output.
+        const uint16_t* z2 = dev(zb);
+        auto* yh = dev_n<uint16_t>((size_t) T * VD);
+        std::vector<uint16_t> expected((size_t) T * VD);
+        for (size_t i = 0; i < expected.size(); ++i) {
+            uint16_t b;
+            std::memcpy(&b, yn2h.data() + 2 * i, 2);
+            const double v = from_bf(b);
+            const __half h = __double2half(std::min(65504., std::max(-65504., v)));
+            std::memcpy(&expected[i], &h, 2);
+        }
+        for (int64_t rows : {T, T - 7}) {
+            k::gdn_recurrence_bf16(dev(st0), dev(hist), q2, dcw, dg, db, z2, gm, 1e-6f, work, y, rows, nullptr,
+                                   k::GdnGate::Silu, nullptr, nullptr, nullptr, nullptr, (int) HV, nullptr, nullptr, yh);
+            const auto got = host(yh, (size_t) rows * VD * 2);
+            ok &= report("gdn_recurrence_bf16 (BF16 rounded to FP16)",
+                         std::memcmp(got.data(), expected.data(), got.size()) == 0);
+        }
         std::vector<uint8_t> yn2w(yn1h.size());
         for (size_t i = 0; i < yn2h.size() / 2; ++i) {
             uint16_t bb;

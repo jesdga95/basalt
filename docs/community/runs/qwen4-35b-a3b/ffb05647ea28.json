@@ -1,0 +1,39 @@
+{
+  "submitter": "BenJoang",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x4",
+      "h2d_gbps": 13.3,
+      "sm_mhz": 2932,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 44,
+  "cpu": "Intel Core Ultra 9 285K, 24 cores",
+  "ram_gbps": 62.9,
+  "os": "WSL2",
+  "quant": "MXFP8",
+  "kv": "int8",
+  "prefill_16k_tps": 10262.2,
+  "prefill_64k_tps": 16252.0,
+  "decode_tps": 606.3,
+  "decode_conv_tps": 358.2,
+  "decode_struct_tps": 815.6,
+  "decode_prose_tps": 325.0,
+  "accept_conv_pct": 62.8,
+  "accept_struct_pct": 93.0,
+  "accept_prose_pct": 52.7,
+  "draft_len_conv": 3.2,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.3,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "WSL2 on Windows 11; PCIe width read at idle (max x16)"
+}

@@ -3,6 +3,8 @@
 // The bytes are read into it by the loader (loader.hpp).  Lookup of a placed blob stays with the model.
 #pragma once
 
+#include "basalt/platform/memory.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -48,17 +50,22 @@ public:
     RamAllocation(const RamAllocation&) = delete;
     RamAllocation& operator=(const RamAllocation&) = delete;
     /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
-    /// ordinary memory with transparent huge pages (see pin_reaches_cma).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true);
+    /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `all_devices`: map host VMM on all cards
+    /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
     uint64_t capacity() const { return capacity_; }
     bool allocation_pinned() const { return allocation_pinned_; }
+    bool vmm_capped() const { return vmm_capped_; }
 private:
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0, capacity_ = 0;
     bool allocation_pinned_ = false;
+    bool vmm_capped_ = false;
+    bool vmm_shared_ = false;
+    int vmm_device_ = -1;
 };
 
 RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
@@ -79,6 +86,12 @@ const uint8_t* held_ram_device(const void* base);
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
+/// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
+/// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance.
+bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false);
+/// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
+/// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
+uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
 const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vector<const uint8_t*>& devices, uint64_t off);
@@ -101,6 +114,18 @@ inline constexpr uint64_t kPostPlanHostBytes = 2ull << 30;
 /// allowance for what the engine takes after the sizing.  0 (the guard off) leaves nothing, as asked.
 inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + kPostPlanHostBytes : 0; }
 
+/// The reserve a RAM top-up is sized against.  Under the Windows driver model (`platform::kBoundHostRegistration`) a
+/// top-up past the pin allowance is locked as ordinary memory and copied through CUDA staging while the start warms
+/// up: leave the plan's reserve plus the guard's line again and the loading watchdog's floor (`platform::kRamHardFloor`;
+/// the floor alone with the guard off).  Other platforms keep plan_reserve(): they have no such staging path.
+inline uint64_t top_up_reserve(uint64_t reserve) {
+    const uint64_t planned = plan_reserve(reserve);
+    if constexpr (!platform::kBoundHostRegistration) return planned;
+    if (reserve == 0) return platform::kRamHardFloor;
+    constexpr uint64_t extra = kPostPlanHostBytes + platform::kRamHardFloor;
+    return reserve > (UINT64_MAX - extra) / 2 ? UINT64_MAX : 2 * reserve + extra;
+}
+
 /// The bytes a RAM tier or copy of experts may take with `avail` bytes available: everything above `reserve`, less the
 /// driver's tracking of its pages when it is `pinned`.  Every model sizes its tier with this, after it has allocated
 /// (or held the RAM of) the host buffers it takes later, and with the file cache's keep (file_cache_keep) in `reserve`
@@ -108,6 +133,12 @@ inline uint64_t plan_reserve(uint64_t reserve) { return reserve > 0 ? reserve + 
 inline uint64_t ram_tier_room(uint64_t avail, uint64_t reserve, bool pinned) {
     const uint64_t above = avail > reserve ? avail - reserve : 0;
     return pinned ? above - (above + 36) / 37 : above;
+}
+
+/// Applies the full reserve to shared RAM and the capped reserve to the leaf, then deducts process-local
+/// `extra` (file cache keep, planned allocations) from both.
+inline uint64_t ram_tier_room(const platform::HostMemory& m, uint64_t reserve, bool pinned, uint64_t extra = 0) {
+    return ram_tier_room(platform::ram_usable(m, reserve, pinned), extra, pinned);
 }
 
 /// The bytes of experts a tier or copy of experts may pack into `room_bytes` when `spare_bytes` of free places, none

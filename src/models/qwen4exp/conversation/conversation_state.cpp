@@ -204,12 +204,32 @@ void size_parts(ConversationCheckpoint& c, const SessionState& ss, const Convers
 }
 } // namespace
 
+namespace {
+// a checkpoint's bytes: the session's GDN rows (z.gdn), its PLE history when it holds one, each owned QSA layer's indexer parts
+size_t checkpoint_parts_bytes(const ConversationStateSizes& z, bool ple, size_t qsa_layers) {
+    return z.gdn + (ple ? z.ple : 0) + qsa_layers * (z.tail + z.dead + z.block_pos);
+}
+}  // namespace
+
 size_t conversation_checkpoint_bytes(const SessionState& ss, const ModelGeometry& g) {
     ConversationStateSizes z;
     std::string error;
     if (!conversation_session_sizes(g, ss, z, error)) return 0;
-    const size_t layers = owned_qsa(ss);
-    return z.gdn + (ss.ple_hist ? z.ple : 0) + layers * (z.tail + z.dead + z.block_pos);
+    return checkpoint_parts_bytes(z, ss.ple_hist != nullptr, owned_qsa(ss));
+}
+
+size_t conversation_checkpoint_bytes(const ModelGeometry& g, int64_t layer_lo, int64_t layer_hi) {
+    ConversationStateSizes z;
+    std::string error;
+    if (!conversation_state_sizes(g, z, error)) return 0;
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    // session_init's carve: the range's QSA ordinals (at least one, which owns the RoPE table) and its GDN rows
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1), q_n = layer_hi / I - layer_lo / I;
+    const int64_t qsa = std::max<int64_t>(q_n, g.n_qsa_layers() > 0 ? 1 : 0), gdn = std::max<int64_t>((layer_hi - layer_lo) - q_n, 0);
+    const int64_t n_gdn = g.n_gdn_layers();
+    z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) gdn : 0;
+    return checkpoint_parts_bytes(z, true, (size_t) qsa);
 }
 
 bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState& ss,

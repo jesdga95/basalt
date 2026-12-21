@@ -16,15 +16,18 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/weights.hpp"
 
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <algorithm>
 #include <vector>
 
 namespace basalt::core { class PeerExperts; }
+namespace basalt::kernels { struct TpSync; }
 namespace basalt::kernels::cpu { class ExpertPool; }
 
 namespace basalt::prefill {
@@ -46,6 +49,23 @@ struct PrefillStats {
 namespace basalt::core { class MtpDrafter; }
 namespace basalt::prefill {
 
+/// Host-side double-buffered PLE row handoff from TP=2 Rank 0 to Rank 1 so only Rank 0 reads the SSD.
+struct TpPleShare {
+    std::mutex mu;
+    std::condition_variable cv;
+    const float* r0_ptr[2] = {nullptr, nullptr};
+    int64_t r0_ready_c0[2] = {-1, -1};
+    int64_t r1_done_c0[2] = {-1, -1};
+    bool r0_ok[2] = {false, false};
+    bool aborted = false;
+
+    void abort() {
+        std::lock_guard<std::mutex> lk(mu);
+        aborted = true;
+        cv.notify_all();
+    }
+};
+
 class Prefill {
 public:
     /// The draft layer's K/V for prompt cells [cell0, cell0 + n) from their final residual rows `R_rows`
@@ -53,8 +73,8 @@ public:
     /// scratch - call it from on_chunk.  false with `err` empty: not applicable here (a hybrid K/V, another
     /// device, too little scratch), the caller runs the drafter's own pass.  Not bit-identical to that pass: the
     /// drafts may differ, never the target's tokens' logits.
-    bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
-                  std::string& err);
+    bool draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed, const float* R_rows,
+                  const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err);
     Prefill();
     ~Prefill();
     Prefill(const Prefill&) = delete;
@@ -82,11 +102,23 @@ public:
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
     void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ring_.clear();
+        df_tap_slot_ = 0;
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
     }
+    /// Layer split: a ring of mapped tap buffers rotated per chunk on the first stage and handed down to later stages.
+    void set_dflash2_taps_ring(std::vector<float*> ring, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ring_ = std::move(ring);
+        df_taps_ = df_taps_ring_.empty() ? nullptr : df_taps_ring_[0];
+        df_ld_ = ld;
+        df_rows_ = rows;
+        df_layers_ = std::move(layers);
+        df_tap_slot_ = 0;
+    }
+    float* last_dflash2_taps() const { return df_taps_; }
     /// The DMTP drafter's taps: the same rows for its target layers, in place of the dflash2 drafter's.
     void set_dmtp_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
         set_dflash2_taps(taps, ld, rows, std::move(layers));
@@ -96,6 +128,15 @@ public:
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
+
+    /// Tensor mode: this rank's half of every layer, its FP32 partials summed with the other rank's over `sync`.
+    void set_tp(const kernels::TpSync* sync);
+    /// Share Rank 0's gathered PLE host rows with Rank 1 so TP=2 never double-reads the PLE table from SSD.
+    void set_tp_ple_share(TpPleShare* share);
+
+    /// Host-to-device copy rate in GB/s for pricing streamed KV history staging. When unset (or <= 0), `init` uses
+    /// the card's fixed driver link estimate (`device_rates`).
+    void set_link_gbps(double gbps);
 
     /// The share of the streamed experts' bytes DMA-able straight from pinned RAM (1 = all); sizes the prompt path's
     /// lend cap.
@@ -120,14 +161,16 @@ public:
     static double pinned_share();
 
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).
-    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk);
+    /// `tp`: use the TP=2 shared scratch layout and omit the staging ring for resident experts.
+    static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                                 bool tp = false);
 
     /// Lays every buffer of a chunk of `chunk` tokens out over a region of exactly `bytes_needed` bytes without
     /// touching device memory (the pointers are never dereferenced) and reports the bytes the layout took; false when
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity);
+                            uint64_t* used, uint64_t* capacity, bool tp = false);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
@@ -153,9 +196,9 @@ public:
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
     /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.
     bool set_peer(core::PeerExperts* peer, std::string& err);
-    /// The bytes `set_peer` takes on peer card `peer_dev` for chunks of up to `chunk` tokens (0: no peer share); the
-    /// peer tier leaves them free when it sizes itself.
-    static uint64_t peer_bytes(int64_t chunk, int peer_dev);
+    /// The bytes `set_peer` needs on both cards (including the host-memory mappings), and in pinned host memory.
+    struct PeerMemory { uint64_t main = 0, peer = 0, host = 0; };
+    static PeerMemory peer_memory(const core::ModelGeometry& g, int64_t chunk, int peer_dev);
     /// --peer-exclusive: experts only `peer` holds have no host copy; the prompt path copies them from its memory
     /// through host staging into the ring.  Independent of set_peer.
     void set_ring_peer(core::PeerExperts* peer);
@@ -228,6 +271,8 @@ public:
 
 private:
     struct Run;
+    friend struct PrefillFusedRefusalTest;   // drives Run, Chunk and Experts directly, for the refusal test
+    friend struct PrefillCancelStreamSyncTest;   // inspects history_copy directly for deterministic drain tests
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
@@ -237,6 +282,8 @@ private:
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    std::vector<float*> df_taps_ring_;
+    size_t df_tap_slot_ = 0;
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
     Prefill* next_ = nullptr;

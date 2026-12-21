@@ -24,7 +24,8 @@ from serve.engine.errors import EngineDied, EngineStartError  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.progress import start_failure_hint  # noqa: E402
 from serve.handler import serve  # noqa: E402
-from serve.service import Service, prompt_tokens_seen  # noqa: E402
+from serve.service_core import prompt_tokens_seen  # noqa: E402
+from serve.service import Service  # noqa: E402
 from serve.tests.support import Tty  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
@@ -505,6 +506,28 @@ class LoadProgress(unittest.TestCase):
         slots.set_kv_room("cuda0", 10 << 30, 962560)
         self.assertEqual(slots.kv_lines(), ["[server] kv       1.0/11.0GiB cuda0 elastic slots=16 ceiling=962560"])
 
+    def test_a_held_kv_floor_reads_held_over_the_ceiling(self):
+        """--kv-pool holds a floor from the start: the kv line reads that floor over the ceiling and says elastic only
+        when the ceiling is above the floor, so a full floor does not read as an elastic pool with nothing held."""
+        from serve.engine.process import info_kv_floors
+        from serve.engine.progress import LoadBars
+        self.assertEqual(info_kv_floors("INFO kv=int8 kv_room=cuda0:100:150000 kv_floor=cuda0:4294967296"),
+                         [("cuda0", 4294967296)])
+        self.assertEqual(info_kv_floors("INFO kv_floor=cuda0:1 kv_floor=cuda1:2"), [("cuda0", 1), ("cuda1", 2)])
+        self.assertEqual(info_kv_floors("INFO kv_floor=cuda0:x kv_floor=cuda0:1:2 kv_floor=:1 kv_floor=cuda0:"), [])
+        full = LoadBars(io.StringIO())
+        full.set_kv("cuda0", 1 << 28, 262144)
+        full.set_kv("cuda0", 1 << 28, 262144, "slot")
+        full.set_kv("cuda0", 1 << 28, 262144, "slot")
+        full.set_kv_room("cuda0", (4 << 30) - (3 << 28), 1310720)
+        full.set_kv_floor("cuda0", 4 << 30)
+        self.assertEqual(full.kv_lines(), ["[server] kv       held 4.0/4.0GiB cuda0 solo=262144 slots=2 ceiling=1310720"])
+        part = LoadBars(io.StringIO())
+        part.set_kv("cuda0", 1 << 28, 262144)
+        part.set_kv_room("cuda0", (10 << 30) + (1 << 28), 1310720)
+        part.set_kv_floor("cuda0", 4 << 30)
+        self.assertEqual(part.kv_lines(), ["[server] kv       held 4.0/10.5GiB cuda0 elastic ceiling=1310720"])
+
     def test_a_kv_room_marks_only_its_own_device(self):
         from serve.engine.progress import LoadBars
         bars = LoadBars(io.StringIO())
@@ -533,6 +556,20 @@ class LoadProgress(unittest.TestCase):
             narrate_start(log, 0, done, out=plain)
         self.assertEqual(out.getvalue().splitlines(), ["[server] kv       0.1/10.6GiB cuda0 elastic slots=2 ceiling=936960"])
         self.assertEqual(plain.getvalue().splitlines(), ["[server] kv       0.1GiB cuda0 slots=2x1048576"])
+
+    def test_the_kv_floor_said_before_ready_reaches_the_kv_line(self):
+        from serve.engine.progress import narrate_start
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "engine.log")
+            with open(log, "w") as f:
+                f.write("basalt load: kv slot cuda0 120712704 1048576\nbasalt load: kv slot cuda0 0 1048576\n")
+            done = threading.Event()
+            rooms = [("cuda0", (4 << 30) - 120712704, 1310720)]
+            floors = [("cuda0", 4 << 30)]
+            done.set()
+            out = io.StringIO()
+            narrate_start(log, 0, done, out=out, kv_rooms=rooms, kv_floors=floors)
+        self.assertEqual(out.getvalue().splitlines(), ["[server] kv       held 4.0/4.0GiB cuda0 slots=2 ceiling=1310720"])
 
     def test_names_follow_the_picked_cards(self):
         from serve.engine.progress import LoadBars

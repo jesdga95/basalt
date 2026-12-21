@@ -67,7 +67,17 @@ struct NativeExpertLayout {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     /// The gated activation is GELU in its tanh form, h = gelu_tanh(g) up, instead of SiLU (not with the limit or the caps).
     bool gelu = false;
+    /// > 0: no gate rows (native_expert_gateless): the blob is [up rows | down rows] and h = relu(c tanh(u / c))^2 with
+    /// c = relu2_cap (not with the other activations).
+    float relu2_cap = 0.0f;
+    /// With relu2_cap and MXFP4 down rows: the down matrix is in the column-major layout of
+    /// cpu::mxfp4_permute_down_colmajor (the same bytes at down_off), and native_expert_grouped reads only the columns
+    /// some entry's squared-ReLU value needs (n_embd a multiple of 64; not with the v1 or old kernels).
+    bool colmajor_down = false;
 };
+/// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
+/// relu(cap tanh(u / cap))^2.
+void native_expert_gateless(NativeExpertLayout& L, float cap);
 /// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
 /// the peer card, the remote tier) applies it without a signature change.
 /// `up_type`: the up rows' type (-1: gu_type).
@@ -129,6 +139,13 @@ void native_grouped_set_mma_hint(bool on);
 /// DEC_GU2: 1 the grid formats' gate/up rows on native_gu2_kernel, 2 also the SwiGLU pass inside the down
 /// kernel (bitwise the same; not with v1).  Set before graph capture.
 void native_grouped_set_gu2(int mode);
+/// This thread's grouped calls launch SwiGLU/down plain (no programmatic dependents) while off; the bits are the
+/// same. The peer stream turns it off: there, a dependent launch never completes while the main graph runs.
+bool native_grouped_set_dependents(bool on);   // returns the previous value, for save/restore
+/// This thread's grouped calls run a gateless MXFP4 expert's up rows (latent 768), squared ReLU and q8_1 blocks in one
+/// kernel while on (the default) and as the gate/up kernel then the squared ReLU while off; the bits are the same. For
+/// tests that compare the two.
+bool native_grouped_set_relu2_fused(bool on);   // returns the previous value, for save/restore
 
 /// The bench only: the kernel layout (EXP_MODE values; -1 = the environment's) and the phase
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).

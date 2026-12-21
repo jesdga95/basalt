@@ -29,7 +29,29 @@ env:
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
+  # A release whose changelog entry is not complete (tools/check_changelog.py) stops here, before anything is built: the
+  # Summary line and the required sections, and against the history since the previous release tag, a `## Contributors`
+  # that names every pull request author and an `## Upgrading` that names every removed flag. The entry is read at the
+  # tag; the checker is the workflow's own, so rebuilding an older release (workflow_dispatch from main) checks it by
+  # today's rules, which exempt the entries written before the Summary line.
+  changelog:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0   # every tag and the commits between them
+          persist-credentials: false
+      - name: Changelog entry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir "$RUNNER_TEMP/at-tag"
+          git archive "$TAG" docs/changelog | tar -x -C "$RUNNER_TEMP/at-tag"
+          python3 tools/check_changelog.py --release "$TAG" --history --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/at-tag/docs/changelog"
+
   build:
+    needs: changelog
     strategy:
       fail-fast: false
       matrix:
@@ -85,11 +107,36 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 
+      # a release archive holds every model: the registrations the configure wrote are cmake/models.cmake's whole list
+      - name: Every model is in the build
+        run: |
+          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake | tr ' ' '\n' | sort)
+          have=$(tr -d '\r' < build/generated/builtin_models.inc | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            echo "the build registers [${have//$'\n'/ }], not every model [${want//$'\n'/ }]" >&2
+            exit 1
+          fi
+
       - name: Build
         run: cmake --build build -j "$(nproc)"
 
       - name: Package
         run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+
+      # the toolkit this archive was built with, for release.json
+      - name: Toolkit sidecar
+        env:
+          CUDA: ${{ matrix.cuda_version || env.CUDA_VERSION }}
+        run: |
+          mkdir meta
+          printf '{"cuda_version": "%s"}\n' "$CUDA" > "meta/${{ matrix.platform }}.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: meta-${{ matrix.platform }}
+          path: meta/*
+          if-no-files-found: error
+          retention-days: 7
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -106,17 +153,48 @@ jobs:
       contents: write
       actions: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: archive-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: meta-*
+          path: meta
+          merge-multiple: true
+      # release.json lists the archives (name, size, SHA-256), the commit, the CUDA toolkit and the lowest driver; release.json.minisig
+      # is its minisign signature (docs/release-manifest.md). The signing key is the secret BASALT_SIGN_KEY, the contents of a
+      # minisign secret key file made without a password. Without it a v* tag fails here, so no release goes out unsigned; any other
+      # ref (a test run on a branch) skips the signature and publishes no manifest.
+      # TODO: add the secret BASALT_SIGN_KEY, and pin the matching public key in docs/release-manifest.md.
+      - name: Manifest
+        env:
+          SIGN_KEY: ${{ secrets.BASALT_SIGN_KEY }}
+        run: |
+          if [ -z "$SIGN_KEY" ]; then
+            if [[ "$TAG" == v* ]]; then echo "::error::the secret BASALT_SIGN_KEY is not set: release.json cannot be signed"; exit 1; fi
+            echo "BASALT_SIGN_KEY is not set; no manifest for $TAG"; exit 0
+          fi
+          commit=$(git rev-parse HEAD)
+          python tools/release_manifest.py --tag "$TAG" --commit "$commit" --assets dist --meta meta --out release.json
+          sudo apt-get install -y minisign
+          printf '%s\n' "$SIGN_KEY" > "$RUNNER_TEMP/sign.key"
+          minisign -S -s "$RUNNER_TEMP/sign.key" -m release.json -x release.json.minisig -t "basalt $TAG"
+          rm -f "$RUNNER_TEMP/sign.key"
+          cat release.json
+          echo "MANIFEST=1" >> "$GITHUB_ENV"
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           ls -l dist
           gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          if [ -n "$MANIFEST" ]; then gh release upload "$TAG" release.json release.json.minisig --clobber --repo "$GITHUB_REPOSITORY"; fi
       - name: Publish a draft and announce it
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -99,20 +99,32 @@ public:
     uint64_t id() const { return id_; }
     /// Longest token in the trie matching a prefix of `text`, writing its byte length to `len`; -1 if none.
     int32_t longest_match(std::string_view text, size_t& len) const;
+    /// All tokens in the trie whose bytes are a non-empty prefix of `text`.
+    void prefix_matches(std::string_view text, std::vector<int32_t>& out) const;
 
 private:
     friend class GrammarState;
     uint64_t id_ = 0;
-    // Compact DFS-preorder trie node (12 bytes): living subtrees scan sequentially; pruned subtrees jump to `skip`.
+    // Compact DFS-preorder trie node (16 bytes): living subtrees scan sequentially; pruned or bulk-accepted subtrees
+    // jump to `skip`. A trailing sentinel node gives `nodes_[i + 1].tok_begin` and `nodes_[skip].tok_begin` unconditionally.
     struct Node {
-        uint32_t skip = 0;          ///< index of the first node after this subtree
-        int32_t first_token = -1;   ///< tokens whose bytes end here, chained through next_token_
-        uint32_t depth_byte = 0;    ///< (depth << 8) | incoming byte
+        uint32_t skip = 0;        ///< index of the first node after this subtree
+        uint32_t tok_begin = 0;   ///< start index in trie_tokens_ of tokens ending here
+        uint32_t depth_byte = 0;  ///< (depth << 8) | incoming byte
+        // Subtree bulk-accept metadata (0 when ineligible: leaf, small subtree, or invalid UTF-8 descendant).
+        // When non-zero: bits 28..31 = canonical UTF-8 state + 1 (1..8), bit 27 = needs wide self-loop,
+        // bits 20..26 = 7-bit coarse ASCII bucket mask, bits 0..19 = index in sub_masks_ (0 = empty, 0xFFFFF = none).
+        uint32_t sub_meta = 0;
+    };
+    struct SubtreeMask {
+        uint64_t ascii_lo = 0;    ///< ASCII bytes 0x00..0x3F on strict-descendant edges from UTF-8 state 0
+        uint64_t ascii_hi = 0;    ///< ASCII bytes 0x40..0x7F on strict-descendant edges from UTF-8 state 0
     };
     std::vector<std::string> bytes_;
     std::vector<int32_t> end_ids_;
     std::vector<Node> nodes_;
-    std::vector<int32_t> next_token_;
+    std::vector<uint32_t> trie_tokens_;
+    std::vector<SubtreeMask> sub_masks_;
     uint32_t max_depth_ = 0;
 };
 
@@ -123,6 +135,8 @@ struct Triggers {
     /// ECMAScript regexes over the output so far; the grammar starts at the first non-empty capture group, else at the
     /// match. A pattern wrapped in ^...$ is first matched against the whole output.
     std::vector<std::string> patterns;
+    /// The grammar fires once: when its root completes, nothing but an end token follows (no second trigger).
+    bool once = false;
     bool lazy() const { return !words.empty() || !tokens.empty() || !patterns.empty(); }
     /// False, with `err` set, if a pattern is not a valid regex.
     bool valid(std::string& err) const;

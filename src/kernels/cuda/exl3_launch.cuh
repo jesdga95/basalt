@@ -2,6 +2,7 @@
 // launches, the multi-rate PAIR1 launch and the dequantizer launch.
 #pragma once
 
+#include "exl3_band_pair.cuh"
 #include "exl3_dequant.cuh"
 #include "exl3_rows.cuh"
 
@@ -55,44 +56,105 @@ void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     else launch_pair_rows_w<8>(n, grid, s, a);
 }
 
+template<int NWARP>
+void launch_pair_v8_w(const dim3& grid, cudaStream_t s, const PairV8Args& a, bool use_band_pair, bool low_rate) {
+    if (use_band_pair) {
+        if (low_rate) launch_pdl(exl3_pair_bands_v8_kernel<NWARP, true>, grid, dim3(32 * NWARP), 0, s, a);
+        else launch_pdl(exl3_pair_bands_v8_kernel<NWARP, false>, grid, dim3(32 * NWARP), 0, s, a);
+    } else {
+        launch_pdl(exl3_pair_rows_v8_kernel<NWARP>, grid, dim3(32 * NWARP), 0, s, a);
+    }
+}
+
+void dispatch_pair_v8(const PairV8Args& a, bool low_rate, cudaStream_t s) {
+    // Use the zero-spill band-pair cp.async kernel whenever the band-pair grid stays well-populated (>= 512 blocks).
+    const int gy = a.total_groups > 65535 ? 65535 : a.total_groups;
+    const bool use_band_pair = (a.n_out % 32 == 0) && ((long long) a.n_mat * (a.n_out / 32) * gy >= 512);
+    const dim3 grid((unsigned) (a.n_mat * (a.n_out / (use_band_pair ? 32 : 16))), (unsigned) gy);
+    const int nb = a.n_in / kHad;
+    if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair, low_rate);
+    else if (nb % 5 == 0) launch_pair_v8_w<5>(grid, s, a, use_band_pair, low_rate);
+    else launch_pair_v8_w<8>(grid, s, a, use_band_pair, low_rate);
+}
+
 bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* grp_idx,
                         const uint32_t* grp_mat_off, const Exl3RateBucket* buckets, int n_buckets, const ActRef& x,
                         float* out, long long cap, int n_mat, int n_in, int n_out, cudaStream_t s) {
-    int n_active = 0, total = 0;
+    int n_active = 0, low_groups = 0, high_groups = 0;
     for (int bi = 0; bi < n_buckets; ++bi) {
         if (buckets[bi].count <= 0) continue;
         if (!cpu::stq_pair_supported(buckets[bi].type)) return false;
         ++n_active;
-        total += buckets[bi].count;
+        if (cpu::stq_pair_n(buckets[bi].type) <= 42) low_groups += buckets[bi].count;
+        else high_groups += buckets[bi].count;
     }
+    const int total = low_groups + high_groups;
     if (n_active < 1 || n_active > kMaxPairV8Buckets || total <= 0) return false;
-    PairV8Args a{};
-    a.grp_ptr = grp_ptr;
-    a.grp_start = grp_start;
-    a.grp_idx = grp_idx;
-    a.grp_mat_off = grp_mat_off;
-    a.x = x;
-    a.out = out;
-    a.cap = cap;
-    a.n_mat = n_mat;
-    a.n_in = n_in;
-    a.n_out = n_out;
+
+    auto init_args = [&]() {
+        PairV8Args a{};
+        a.grp_ptr = grp_ptr;
+        a.grp_start = grp_start;
+        a.grp_idx = grp_idx;
+        a.grp_mat_off = grp_mat_off;
+        a.x = x;
+        a.out = out;
+        a.cap = cap;
+        a.n_mat = n_mat;
+        a.n_in = n_in;
+        a.n_out = n_out;
+        return a;
+    };
+
+    // In mixed KIND=1/KIND=2 batches, partition into a LOW_RATE launch and a FULL/rows launch whenever the KIND=1
+    // subset alone populates the band-pair grid (>= 512 blocks), avoiding a full-batch fallback on a few high-rate
+    // experts.
+    const int low_gy = low_groups > 65535 ? 65535 : low_groups;
+    const bool split_mixed =
+        (low_groups > 0 && high_groups > 0) && (n_out % 32 == 0) && ((long long) n_mat * (n_out / 32) * low_gy >= 512);
+    if (split_mixed) {
+        PairV8Args a_low = init_args();
+        PairV8Args a_high = init_args();
+        int lpos = 0, hpos = 0, lbi = 0, hbi = 0;
+        for (int bi = 0; bi < n_buckets; ++bi) {
+            const Exl3RateBucket& b = buckets[bi];
+            if (b.count <= 0) continue;
+            const int n = cpu::stq_pair_n(b.type);
+            const int ki = (n - 24) / 2;
+            if (ki < 0 || ki >= kMaxPairV8Buckets) return false;
+            const PairRow pr = kPairRows[ki];
+            if (n <= 42) {
+                a_low.buckets[lbi++] = {lpos, lpos + b.count, b.off, n, b.up_off, pr.mult, pr.mask0, pair_mask1_rot3(pr)};
+                lpos += b.count;
+            } else {
+                a_high.buckets[hbi++] = {hpos, hpos + b.count, b.off, n, b.up_off, pr.mult, pr.mask0, pair_mask1_rot3(pr)};
+                hpos += b.count;
+            }
+        }
+        a_low.total_groups = lpos;
+        a_low.n_buckets = lbi;
+        a_high.total_groups = hpos;
+        a_high.n_buckets = hbi;
+        dispatch_pair_v8(a_low, true, s);
+        dispatch_pair_v8(a_high, false, s);
+        return true;
+    }
+
+    PairV8Args a = init_args();
     a.total_groups = total;
     int pos = 0, out_bi = 0;
     for (int bi = 0; bi < n_buckets; ++bi) {
         const Exl3RateBucket& b = buckets[bi];
         if (b.count <= 0) continue;
         const int n = cpu::stq_pair_n(b.type);
-        const PairRow pr = kPairRows[(n - 24) / 2];
+        const int ki = (n - 24) / 2;
+        if (ki < 0 || ki >= kMaxPairV8Buckets) return false;
+        const PairRow pr = kPairRows[ki];
         a.buckets[out_bi++] = {pos, pos + b.count, b.off, n, b.up_off, pr.mult, pr.mask0, pair_mask1_rot3(pr)};
         pos += b.count;
     }
     a.n_buckets = out_bi;
-    const dim3 grid((unsigned) (n_mat * (n_out / 16)), (unsigned) (total > 65535 ? 65535 : total));
-    const int nb = n_in / kHad;
-    if (nb % 4 == 0) launch_pdl(exl3_pair_rows_v8_kernel<4>, grid, dim3(32 * 4), 0, s, a);
-    else if (nb % 5 == 0) launch_pdl(exl3_pair_rows_v8_kernel<5>, grid, dim3(32 * 5), 0, s, a);
-    else launch_pdl(exl3_pair_rows_v8_kernel<8>, grid, dim3(32 * 8), 0, s, a);
+    dispatch_pair_v8(a, high_groups == 0, s);
     return true;
 }
 

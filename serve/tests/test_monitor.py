@@ -277,6 +277,40 @@ class MonitorTest(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_a_refusal_with_a_body_keeps_its_answer(self):
+        # A refusal answered without reading the request's body leaves unread bytes in the receive buffer;
+        # a connection closed that way is reset on Windows and the client can lose the answer (the flake
+        # behind the tests above). Every refusal must arrive.
+        from pathlib import Path
+
+        from serve.engine.mock import MockEngine
+        from serve.frontend import ChatTemplate
+        from serve.handler import serve
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+        tok = ByteTokenizer()
+        root = Path(__file__).resolve().parents[2]
+        svc = Service(MockEngine(tok, "ok", max_context=4096), tok, ChatTemplate.from_file(root / "serve/chat_template.jinja"))
+        svc.api_key = "k3y"
+        httpd = serve(svc, port=0)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/api/monitor/clear"
+        try:
+            for headers, want in (({"Content-Type": "application/json"}, 401),
+                                  ({"Content-Type": "text/plain"}, 401),
+                                  ({"Content-Type": "text/plain", "Authorization": "Bearer k3y"}, 415),
+                                  ({"Content-Type": "application/json", "Authorization": "Bearer k3y",
+                                    "Origin": "http://evil.example.com"}, 403)):
+                for _ in range(25):
+                    req = urllib.request.Request(url, data=b"{}", method="POST", headers=headers)
+                    with self.assertRaises(urllib.error.HTTPError) as e:
+                        urllib.request.urlopen(req, timeout=10)
+                    self.assertEqual(e.exception.code, want, headers)
+                    e.exception.read()
+                    e.exception.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
     def test_stream_truncation_boundaries_output_and_reasoning(self):
         from unittest.mock import patch
 

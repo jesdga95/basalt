@@ -148,6 +148,36 @@ struct CardScratch {
     }
 };
 
+// The card's expert staging (made with its tier, once for every session): its buffers' bytes, by the pack's layer kinds.
+struct Staging {
+    bool exl3 = false, gguf = false, v8 = false;
+    size_t xq = 0, xf32 = 0, scr = 0, rows = 0, plan = 0;
+};
+inline Staging expert_staging(const DsModel& m) {
+    const Geometry& g = m.geo();
+    const int rows = m.batch_rows();
+    const int routed = rows * g.n_used;
+    Staging st;
+    for (const ExpertLayer& el : m.pack().experts) {
+        const bool ex = layer_is_exl3(el);
+        st.exl3 = st.exl3 || ex;
+        st.gguf = st.gguf || !ex;
+        st.v8 = st.v8 || el.has_per_expert();
+    }
+    st.plan = (size_t) (st.v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;
+    st.scr = kernels::native_expert_scratch_bytes(routed, g.n_ff_exp);
+    if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g.n_embd, g.n_ff_exp));
+    st.xq = st.gguf ? kernels::native_q8_1_bytes(g.n_embd, rows) : 0;
+    st.xf32 = st.exl3 ? (size_t) rows * (size_t) g.n_embd * sizeof(float) : 0;
+    st.rows = (size_t) routed * g.n_embd * 4;
+    return st;
+}
+// The staging's device bytes, each buffer at the driver's 2 MiB rounding.
+inline uint64_t staged_bytes(const Staging& st) {
+    const auto up = [](size_t b) { return (uint64_t) (b + (2u << 20) - 1) / (2u << 20) * (2u << 20); };
+    return up(st.xq) + up(st.xf32) + up(st.scr) + up(st.rows) + 2 * up(st.plan);
+}
+
 }  // namespace ops_kernels_detail
 using namespace ops_kernels_detail;
 
@@ -160,6 +190,9 @@ public:
     ~KernelOps() override;
     bool init(uint64_t extra_fixed, std::string& err);
     bool shared_scratch();
+    /// The device bytes of a session's fixed region of card `card`'s pool (init): the layers' positions, each of the card's
+    /// layers' window ring, its kv-source layers' compressor state, and `extra_fixed` bytes of the session's own rows.
+    static uint64_t fixed_bytes(const DsModel& m, int card, uint64_t extra_fixed);
 
     // each kv-source layer's latents and index keys, in layer order
     template <class Fn>
@@ -205,11 +238,12 @@ public:
     bool graph_capable() const override { return true; }
     bool ensure_positions(int64_t positions, std::string& err) override;
     bool kv_pool_short() const override { return pool_short_; }
-    uint64_t kv_floor_bytes(int64_t positions) const override;
 
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
     void trim_to(int64_t keep) override;
     uint64_t kv_backing() const override;
+    uint64_t kv_pool_held() const override;
+    uint64_t kv_growth(int64_t positions) const override;
     bool stage_positions(int64_t pos0, int T, void* stream);
     bool attention(int il, int64_t pos, int32_t token, const float* x, float* out, void* stream,
                    std::string& err) override;
@@ -223,58 +257,9 @@ public:
     void* fixed_extra() const override { return extra_; }
     bool attn_rows(int il, int n_segs, KernelOps* const* seg, const int* row0, const int* nr, int R, const int32_t* qpos,
                    const float* x, float* out, void* stream, std::string& err);
-    // The card's expert staging (made with its tier, once for every session): its buffers' bytes, by the pack's layer kinds.
-    struct Staging {
-        bool exl3 = false, gguf = false, v8 = false;
-        size_t xq = 0, xf32 = 0, scr = 0, rows = 0, plan = 0;
-    };
-    Staging staging() const {
-        const int rows = m_.batch_rows();
-        const int routed = rows * g_.n_used;
-        Staging st;
-        for (const ExpertLayer& el : m_.pack().experts) {
-            const bool ex = layer_is_exl3(el);
-            st.exl3 = st.exl3 || ex;
-            st.gguf = st.gguf || !ex;
-            st.v8 = st.v8 || el.has_per_expert();
-        }
-        st.plan = (size_t) (st.v8 ? kMaxPlanBuckets : 1) * kPlanSlotBytes;
-        st.scr = kernels::native_expert_scratch_bytes(routed, g_.n_ff_exp);
-        if (st.exl3) st.scr = std::max(st.scr, kernels::exl3_expert_scratch_bytes(routed, g_.n_embd, g_.n_ff_exp));
-        st.xq = st.gguf ? kernels::native_q8_1_bytes(g_.n_embd, rows) : 0;
-        st.xf32 = st.exl3 ? (size_t) rows * (size_t) g_.n_embd * sizeof(float) : 0;
-        st.rows = (size_t) routed * g_.n_embd * 4;
-        return st;
-    }
-    // What the card's expert tier leaves free beside its slots.
-    core::ExpertTier::Reserve tier_reserve() const {
-        const prefillp::Dims d = m_.prompt_dims();
-        const uint64_t mod_room = d.stq_dq_bytes > 0 ? kStqModuleRoom : kModuleRoom;
-        core::ExpertTier::Reserve r;
-        // the caches of one full-context conversation grow into the reserve beside the copies (the slots' caches beside it
-        // come from the KV pool as they grow, the tier giving its copies way); a prompt borrows the copies; a card of a
-        // split counts only its own layers' caches, and the image encoder opens with the first card's tier alone
-        r.copies = m_.context_bytes(card_) + mod_room;
-        // beside the homes a prompt keeps the full context's caches and a kHomeChunk chunk, and a shorter prompt (whose
-        // caches are small) the largest chunk the context allows
-        const uint64_t prompt_room = std::max(m_.context_bytes(card_) + prefillp::workspace_bytes(d, prefillp::kHomeChunk),
-                                              prefillp::workspace_bytes(d, std::min(prefillp::kMaxChunk, ctx_)));
-        r.homes = prompt_room + prefillp::ahead_bytes(d) + prefillp::kMargin + mod_room +
-                  (card_ == 0 && m_.pack().vision.bytes ? kVisionRoom : 0);
-        r.beside_homes = prefillp::workspace_bytes(d, prefillp::kShortChunk) + prefillp::kShortMargin;
-        r.modules = mod_room;
-        return r;
-    }
-    // the tier's least placement and the staging made before it (each buffer counted at the driver's 2 MiB rounding)
-    uint64_t kv_floor_after() const override {
-        const auto up = [](size_t b) { return (uint64_t) (b + (2u << 20) - 1) / (2u << 20) * (2u << 20); };
-        uint64_t staged = 0;
-        if (!sc_->experts) {
-            const Staging st = staging();
-            staged = up(st.xq) + up(st.xf32) + up(st.scr) + up(st.rows) + 2 * up(st.plan);
-        }
-        return staged + core::ExpertTier::least_free(m_.tier_spec(card_), tier_reserve());
-    }
+    Staging staging() const { return expert_staging(m_); }
+    core::ExpertTier::Reserve tier_reserve() const { return m_.tier_reserve(card_); }
+    bool ensure_staging(std::string& err) override;
     bool ensure_tier(std::string& err);
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
@@ -292,6 +277,10 @@ public:
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
+    void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
+        overlap_fn_ = fn;
+        overlap_ctx_ = ctx;
+    }
     void await_ids(cudaStream_t st, int n_ids);
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
@@ -356,6 +345,8 @@ private:
     int win_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
+    bool (*overlap_fn_)(void*) = nullptr;
+    void* overlap_ctx_ = nullptr;
 };
 
 }  // namespace basalt::models::deepseek41

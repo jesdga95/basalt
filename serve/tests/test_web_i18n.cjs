@@ -12,7 +12,7 @@ const codes = fs.readdirSync(webDir)
   .filter(Boolean)
   .map(m => m[1])
   .sort();
-assert.deepEqual(codes, ["en", "es", "it", "ru", "tr", "zh"]);
+assert.deepEqual(codes, ["ar", "en", "es", "fr", "hu", "it", "ko", "ru", "tr", "zh"]);
 
 const locales = {};
 for (const code of codes) {
@@ -32,7 +32,7 @@ for (const [key, value] of Object.entries(en.strings)) {
 
 // Other locales have exactly the English keys, no empty values, and the same {placeholders} per key.
 const placeholders = v => [...v.matchAll(/\{(\w+)\}/g)].map(m => m[1]).sort();
-for (const code of ["es", "it", "ru", "tr", "zh"]) {
+for (const code of ["ar", "es", "fr", "hu", "it", "ko", "ru", "tr", "zh"]) {
   const dict = locales[code];
   for (const part of ["strings", "states"]) {
     assert.deepEqual(Object.keys(dict[part]).sort(), Object.keys(en[part]).sort(), `${code}.${part} keys differ from en`);
@@ -111,7 +111,7 @@ function loadLoader({ stored, language } = {}) {
   ctx.titleEl = titleEl;
   return ctx;
 }
-const { BTI18N } = loadLoader({ language: "fr-FR" });   // no dictionary for the browser language: English
+const { BTI18N } = loadLoader({ language: "de-DE" });   // no dictionary for the browser language: English
 assert.equal(BTI18N.lang, "en");
 assert.equal(BTI18N.tag, "en-US");
 assert.equal(BTI18N.t("hero.decode"), "Decode");
@@ -134,7 +134,7 @@ assert.equal(ctx2.titleEl.attrs.title, "Pricing and totals");
 for (const f of ["index.html"]) {
   const src = fs.readFileSync(path.join(webDir, f), "utf8");
   const at = c => src.indexOf(`<script src="web/${c}.js"></script>`);
-  assert.ok(at("i18n-en") >= 0 && at("i18n-es") > at("i18n-en") && at("i18n-it") > at("i18n-es") && at("i18n-ru") > at("i18n-it") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
+  assert.ok(at("i18n-en") >= 0 && at("i18n-ar") > at("i18n-en") && at("i18n-es") > at("i18n-ar") && at("i18n-fr") > at("i18n-es") && at("i18n-hu") > at("i18n-fr") && at("i18n-it") > at("i18n-hu") && at("i18n-ko") > at("i18n-it") && at("i18n-ru") > at("i18n-ko") && at("i18n-tr") > at("i18n-ru") && at("i18n-zh") > at("i18n-tr") && at("i18n") > at("i18n-zh"), `${f}: dictionary scripts must precede i18n.js`);
   assert.ok(src.includes('<header class="top" id="top">'), `${f}: the top bar (topbar.js fills it, language menu included) is missing`);
   assert.ok(!src.includes("<select"), `${f}: the language list is the "..." menu, not a native select`);
   assert.ok(src.indexOf('<script defer src="web/topbar.js"></script>') > at("i18n"), `${f}: topbar.js must follow the loader`);
@@ -143,7 +143,14 @@ for (const f of ["index.html"]) {
 // selection order: stored choice, else browser language with a dictionary, else English
 for (const [opts, lang, tag] of [
   [{ stored: "es", language: "en-US" }, "es", "es-ES"],
+  [{ stored: "ar", language: "en-US" }, "ar", "ar-u-nu-latn"],
+  [{ language: "ar-SA" }, "ar", "ar-u-nu-latn"],
+  [{ language: "ar" }, "ar", "ar-u-nu-latn"],
+  [{ stored: "fr", language: "en-US" }, "fr", "fr-FR"],
+  [{ stored: "hu", language: "en-US" }, "hu", "hu-HU"],
+  [{ language: "hu-HU" }, "hu", "hu-HU"],
   [{ stored: "it", language: "en-US" }, "it", "it-IT"],
+  [{ stored: "ko", language: "en-US" }, "ko", "ko-KR"],
   [{ stored: "ru", language: "en-US" }, "ru", "ru-RU"],
   [{ stored: "zh", language: "en-US" }, "zh", "zh-CN"],
   [{ stored: "tr", language: "en-US" }, "tr", "tr-TR"],
@@ -154,9 +161,14 @@ for (const [opts, lang, tag] of [
   [{ stored: "en", language: "es-ES" }, "en", "en-US"],
   [{ language: "es-MX" }, "es", "es-ES"],
   [{ language: "es" }, "es", "es-ES"],
+  [{ language: "fr-FR" }, "fr", "fr-FR"],
+  [{ language: "fr-CA" }, "fr", "fr-FR"],
+  [{ language: "fr" }, "fr", "fr-FR"],
   [{ language: "it-IT" }, "it", "it-IT"],
   [{ language: "it-CH" }, "it", "it-IT"],
   [{ language: "it" }, "it", "it-IT"],
+  [{ language: "ko-KR" }, "ko", "ko-KR"],
+  [{ language: "ko" }, "ko", "ko-KR"],
   [{ language: "ru-RU" }, "ru", "ru-RU"],
   [{ language: "ru" }, "ru", "ru-RU"],
   [{ language: "en-GB" }, "en", "en-US"],
@@ -168,6 +180,7 @@ for (const [opts, lang, tag] of [
   assert.equal(picked.BTI18N.lang, lang, JSON.stringify(opts));
   assert.equal(picked.BTI18N.tag, tag, JSON.stringify(opts));
   assert.equal(picked.document.documentElement.lang, lang);
+  assert.equal(picked.document.documentElement.dir, lang === "ar" ? "rtl" : "ltr", `dir for ${lang}`);
 }
 const spanish = loadLoader({ language: "es-MX" });
 assert.equal(spanish.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
@@ -196,6 +209,27 @@ assert.equal(turkish.BTI18N.stateLabel("queued"), "Kuyrukta");
 assert.equal(turkish.titleEl.attrs.title, "Fiyatlandırma ve toplamlar");
 assert.equal(turkish.BTI18N.t("roles.user"), "Kullanıcı");
 assert.equal(turkish.BTI18N.t("roles.assistant"), "Asistan");
+const korean = loadLoader({ language: "ko-KR" });
+assert.equal(korean.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "S부터: 프롬프트 P 토큰 (캐시 재사용 U), 읽기 R, 생성 G");
+assert.equal(korean.BTI18N.stateLabel("queued"), "대기 중");
+assert.equal(korean.titleEl.attrs.title, "가격 및 누계");
+assert.equal(korean.BTI18N.t("roles.user"), "사용자");
+assert.equal(korean.BTI18N.t("roles.assistant"), "어시스턴트");
+const arabic = loadLoader({ language: "ar-SA" });
+assert.equal(arabic.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "منذ S: P توكن برومبت (U منها من الكاش)، R قراءة، G توليد");
+assert.equal(arabic.BTI18N.stateLabel("queued"), "في الانتظار");
+assert.equal(arabic.titleEl.attrs.title, "الأسعار والإجماليات");
+assert.equal(arabic.BTI18N.t("roles.user"), "المستخدم");
+assert.equal(arabic.BTI18N.num(1234567), "1,234,567");   // Latin digits, so figures read the same as the English console
+const french = loadLoader({ language: "fr-FR" });
+assert.equal(french.BTI18N.t("totals.tip", { generating: "G", reading: "R", reused: "U", prompt: "P", since: "S" }),
+  "Depuis S : P tokens de prompt (U réutilisés), R de lecture, G de génération");
+assert.equal(french.BTI18N.stateLabel("queued"), "En attente");
+assert.equal(french.titleEl.attrs.title, "Tarifs et totaux");
+assert.equal(french.BTI18N.t("roles.user"), "Utilisateur");
+assert.equal(french.BTI18N.t("roles.assistant"), "Assistant");
 
 console.log("Web i18n dictionaries and loader: passed");
 
@@ -253,6 +287,25 @@ for (const f of ["index.html"]) {
   assert.ok(reached);
 }
 
+// A right-to-left language switches <html dir> in place, and a left-to-right one switches it back.
+{
+  const ctx = loadLoader({ language: "en-US" });
+  assert.equal(ctx.document.documentElement.dir, "ltr");
+  ctx.BTI18N.setLang("ar");
+  assert.equal(ctx.document.documentElement.dir, "rtl");
+  assert.equal(ctx.document.documentElement.lang, "ar");
+  assert.equal(ctx.BTI18N.stateLabel("queued"), "في الانتظار");
+  ctx.BTI18N.setLang("ko");
+  assert.equal(ctx.document.documentElement.dir, "ltr");
+  ctx.BTI18N.setLang("ar");
+  ctx.BTI18N.setLang("hu");
+  assert.equal(ctx.document.documentElement.dir, "ltr");
+  assert.equal(ctx.document.documentElement.lang, "hu");
+  assert.equal(ctx.BTI18N.t("roles.user"), "Felhasználó");
+  assert.equal(ctx.BTI18N.t("roles.assistant"), "Asszisztens");
+  assert.equal(ctx.reloads, 0);
+}
+
 // A module that draws from its own state redraws in the new language on the signal: the top bar, over the real loader.
 {
   const ctx = loadLoader({ language: "en-US" });
@@ -265,6 +318,15 @@ for (const f of ["index.html"]) {
   ctx.BTBar.init(bar, "console");
   ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [] });
   assert.ok(bar.innerHTML.includes(">Console<") && bar.innerHTML.includes(">Requests<"), bar.innerHTML);
+  assert.ok(!bar.innerHTML.includes('class="ver'));
+  // the build tag: from the state's build, idle with no engine facts; the version, the commit beside it for the hover
+  ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: {}, models: [], build: { version: "0.8.0", commit: "4503d9a78a" } });
+  assert.ok(bar.innerHTML.includes('aria-label="v0.8.0 (4503d9a78a), Copy version and commit"'), bar.innerHTML);
+  assert.ok(bar.innerHTML.includes('>v0.8.0<span class="vtip" aria-hidden="true">4503d9a78a</span></button>'), bar.innerHTML);
+  ctx.BTBar.update({ live: { state: "starting" }, engine: {}, models: [], build: { version: "0.8.0", commit: null } });
+  assert.ok(bar.innerHTML.includes('>v0.8.0</button>'), bar.innerHTML);   // no commit: no tip
+  ctx.BTBar.update({ live: { state: "idle", slots: {} }, engine: { version: "0.8.0" }, models: [], build: null });
+  assert.ok(!bar.innerHTML.includes('class="ver'), "the engine's facts are not the build");
   ctx.BTI18N.setLang("es");
   assert.ok(!bar.innerHTML.includes(">Console<"), "the bar redrew on the language signal");
   assert.ok(bar.innerHTML.includes(`>${ctx.BTI18N.t("topbar.console")}<`) && bar.innerHTML.includes(`aria-label="${ctx.BTI18N.t("topbar.menu")}"`), bar.innerHTML);

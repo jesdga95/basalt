@@ -59,6 +59,11 @@ class EngineSilent(EngineDied):
     """The engine was silent too long (or ignored a STOP) and the server ended it; the next request restarts it."""
 
 
+class KvRoomRefused(ValueError):
+    """A prompt the KV pool cannot back while nothing running could give room back (`ERR context_kv_room`): a 400,
+    worded as a prompt over the context, and counted apart from other refusals (basalt_kv_refused_total)."""
+
+
 class EngineError(ValueError):
     """The engine failed a request for a reason of its own (a CUDA error, a timed-out device wait): a 500, not the
     request's fault. A ValueError, so every path that ends a request on the engine's ERR line still does."""
@@ -78,6 +83,10 @@ class WakeBlocked(RuntimeError):
 
 class GpuBusy(RuntimeError):
     """The model is unloaded and free VRAM is below min_free_vram_mib, so the engine is not started."""
+
+
+class ServerPaused(RuntimeError):
+    """The server is paused (POST /pause), so this request is refused until POST /wake (a 503 with Retry-After)."""
 
 
 class QueueFull(RuntimeError):

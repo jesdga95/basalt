@@ -48,7 +48,7 @@ void plan(const int32_t* bounds, int n, int32_t* tile_off, void* stream) {
 }
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream, int32_t* blk_gate) {
-    if (n <= 0 || n > 1024) { basalt::log::error("basalt", "prefill fp4: %d experts to plan", n); std::exit(1); }
+    if (n <= 0 || n > 1024) { basalt::log::error("basalt", "prefill fp4: %d experts to plan", n); core::end_engine(1); }
     plan_blocks_kernel<<<1, (n + 31) / 32 * 32, 0, (cudaStream_t) stream>>>(bounds, n, tile_off, blk_off, blk_gate, tma::kGateTiles);
     ck(cudaGetLastError(), "plan blocks");
 }
@@ -70,6 +70,7 @@ void quantize(const float* x, const int32_t* ids, const int32_t* bounds, const i
     } else if (cols == 2560) quantize_kernel<5, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 2048) quantize_kernel<4, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 512) quantize_kernel<1, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+    else if (cols == 256) quantize_kernel<1, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 640) quantize_kernel<2, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 5120) quantize_kernel<10, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 17408) quantize_kernel<34, false><<<grid, 256, 0, s>>>(x, ids, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
@@ -84,6 +85,7 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
     const cudaStream_t s = (cudaStream_t) stream;
     if (cols == 1152 || cols == 1536) quantize_f16_kernel<3><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else if (cols == 512) quantize_f16_kernel<1><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
+    else if (cols == 256) quantize_f16_kernel<1><<<grid, 256, 0, s>>>(x, bounds, tile_off, n, (uint8_t*) a4, gs, (int) cols, ld, rows);
     else { basalt::log::error("basalt", "prefill fp4: %lld fp16 columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize_f16");
 }
@@ -114,6 +116,7 @@ void quantize_tokens(const float* x, int64_t tokens, int64_t cols, int64_t ld, v
     } else if (cols == 2560) quantize_kernel<5, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 2048) quantize_kernel<4, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 512) quantize_kernel<1, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
+    else if (cols == 256) quantize_kernel<1, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else if (cols == 640) quantize_kernel<2, true><<<grid, 256, 0, s>>>(x, nullptr, nullptr, nullptr, 0, (uint8_t*) a4, gs, (int) cols, ld, tokens);
     else { basalt::log::error("basalt", "prefill fp4: %lld columns", (long long) cols); std::exit(1); }
     ck(cudaGetLastError(), "quantize tokens");
@@ -251,7 +254,11 @@ int run_group(const Group& g, int64_t row_cap, void* stream) {
     return runs;
 }
 
-void run_batch(const Batch& b, void* stream) {
+namespace {
+
+// phase 0: the whole batch; 1: gate/up and the down input's amax per row into amax_out (grouped rows); 2: the down
+// input quantized with the amax of amax_in, and the down product (run_batches_tp)
+void run_batch_phase(const Batch& b, void* stream, int phase, float* amax_out, const float* amax_in) {
     if (b.n <= 0 || b.total_rows <= 0) return;
     if (b.n > kMaxBatch) {
         basalt::log::error("basalt", "prefill fp4: batch of %d experts exceeds %d", b.n, kMaxBatch);
@@ -262,6 +269,13 @@ void run_batch(const Batch& b, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
     const int64_t blocks = max_blocks(b.total_rows, b.n);
     const unsigned qblocks = (unsigned) std::min<int64_t>(1024, (b.total_rows + 7) / 8);
+    const auto quantize = [&] {
+        uint8_t* const a4 = (uint8_t*) b.a4h;
+        if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, a4, b.gsh, amax_out, amax_in);
+        else if (kFF == 256) quantize_bf16_kernel<256><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, a4, b.gsh, amax_out, amax_in);
+        else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, a4, b.gsh, amax_out, amax_in);
+        ck(cudaGetLastError(), "quantize_bf16");
+    };
 
     if (tma_fits(kN, kFF)) {
         tma::Args a{};
@@ -271,10 +285,9 @@ void run_batch(const Batch& b, void* stream) {
         a.a4 = (const uint8_t*) b.a4x;
         a.a4s = (const uint8_t*) b.a4x + (size_t) b.tokens * (size_t) (kN / 2);
         a.gs = b.gsx; a.h = b.h_bf16; a.ld = kFF; a.tail_off = b.tail_off;
-        tma::launch<true>(a, 2 * kFF, 0, b.total_rows, s);
-        if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-        else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-        ck(cudaGetLastError(), "quantize_bf16");
+        if (phase != 2) tma::launch<true>(a, 2 * kFF, 0, b.total_rows, s);
+        quantize();
+        if (phase == 1) return;
         a.rows = kN; a.half = 0; a.k = kFF;
         a.a4 = (const uint8_t*) b.a4h; a.a4s = nullptr; a.gs = b.gsh; a.h = nullptr; a.dm = b.dm; a.ld = kN;
         a.dm16 = b.dm16;
@@ -291,11 +304,9 @@ void run_batch(const Batch& b, void* stream) {
     gu.bounds = b.bounds; gu.tile_off = b.tile_off; gu.blk_off = b.blk_off;
     gu.ids = b.ids;
     gu.dst_bf16 = b.h_bf16; gu.ld_dst = kFF; gu.tail_off = b.tail_off;
-    launch_batch<true, true>(gu, dim3((unsigned) (2 * kFF / kRowsPerBlock), (unsigned) blocks, 1), s);
-
-    if (kFF == 512) quantize_bf16_kernel<512><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-    else quantize_bf16_kernel<640><<<qblocks, 256, 0, s>>>(b.h_bf16, b.bounds, b.tile_off, b.n, (uint8_t*) b.a4h, b.gsh);
-    ck(cudaGetLastError(), "quantize_bf16");
+    if (phase != 2) launch_batch<true, true>(gu, dim3((unsigned) (2 * kFF / kRowsPerBlock), (unsigned) blocks, 1), s);
+    quantize();
+    if (phase == 1) return;
 
     BatchGemmArgs dn{};
     for (int j = 0; j < b.n; ++j) dn.blob[j] = b.blob[j];
@@ -304,6 +315,41 @@ void run_batch(const Batch& b, void* stream) {
     dn.bounds = b.bounds; dn.tile_off = b.tile_off; dn.blk_off = b.blk_off;
     dn.dst = b.dm; dn.ld_dst = kN;
     launch_batch<false, false>(dn, dim3((unsigned) (kN / kRowsPerBlock), (unsigned) blocks, 1), s);
+}
+
+// the grouped rows' amax (G, in the rank's own row order: the grouping's atomics order each rank's rows its own way)
+// to and from the pick order (t * k + j, the same on both ranks) through slot
+__global__ void tp_amax_scatter_kernel(const float* __restrict__ G, const int32_t* __restrict__ slot,
+                                       float* __restrict__ out, int64_t rows) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= rows) return;
+    const int32_t r = slot[j];
+    out[j] = r >= 0 ? G[r] : 0.0f;
+}
+__global__ void tp_amax_gather_kernel(const float* __restrict__ buf, const int32_t* __restrict__ slot,
+                                      float* __restrict__ G, int64_t rows) {
+    const int64_t j = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= rows) return;
+    const int32_t r = slot[j];
+    if (r >= 0) G[r] = fmaxf(buf[j], buf[rows + j]);
+}
+
+}  // namespace
+
+void run_batch(const Batch& b, void* stream) { run_batch_phase(b, stream, 0, nullptr, nullptr); }
+
+void run_batches_tp(const Batch* bs, int nb, const TpAmax& h, void* stream) {
+    if (nb <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int64_t rows = bs[0].total_rows;
+    float* G = h.buf + 2 * rows + 4;   // the grouped rows' amax
+    cudaMemsetAsync(h.buf, 0, (size_t) (3 * rows + 4) * sizeof(float), s);
+    for (int i = 0; i < nb; ++i) run_batch_phase(bs[i], stream, 1, G, nullptr);
+    const unsigned nbk = (unsigned) ((rows + 255) / 256);
+    tp_amax_scatter_kernel<<<nbk, 256, 0, s>>>(G, h.slot, h.buf + (size_t) h.rank * rows, rows);
+    h.exchange(h.user, h.buf, 2 * rows, stream);
+    tp_amax_gather_kernel<<<nbk, 256, 0, s>>>(h.buf, h.slot, G, rows);
+    for (int i = 0; i < nb; ++i) run_batch_phase(bs[i], stream, 2, nullptr, G);
 }
 
 void warm() {

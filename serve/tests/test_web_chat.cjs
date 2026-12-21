@@ -178,7 +178,7 @@ assert.equal(chatLiveState("S", { command_line: ["--model", "/m/a b.gguf", "--kv
 assert.match(chatLiveState("S", { error: "HTTP 401" }), /not available \(HTTP 401\)/);
 
 const BAD = /undefined|null|NaN|Infinity|\[object/;
-const state = { engine: { model: "qwen4", version: "0.7.2", commit: "abc1234", quant: "NVFP4", max_context: 8192, cards: "x/1/-/2/-;y/1/-/2/-" },
+const state = { build: { version: "0.7.2", commit: "abc1234" }, engine: { model: "qwen4", quant: "NVFP4", max_context: 8192, cards: "x/1/-/2/-;y/1/-/2/-" },
   live: { state: "idle", slots: { total: 2, active: 1 }, tok_s: null },
   slots: [{ is_processing: true }, { is_processing: false }],
   hardware: { gpus: [{ index: 0, mem_used: 10 * 1073741824, mem_total: 32 * 1073741824, vram_parts: { experts: 3 * 1073741824, kv: 2 * 1073741824, other: 0 } },
@@ -193,7 +193,10 @@ for (const want of ["Live server state (as of 12:00:00)", "v0.7.2, commit abc123
   "Last prompt: 2000 tokens, 25% cached", "VRAM 60%, peer card 25%, CPU/RAM 15%", "Last Bench (thinking off, qwen4): conv 150.2 tok/s, struct 170.4 tok/s, prose 140.0 tok/s, prefill 4000 tok/s"])
   assert.ok(full.includes(want), `${want}\n---\n${full}`);
 assert.ok(!BAD.test(full), full);
-for (const empty of [null, undefined, {}, { engine: {} }, { engine: { model: "m", version: null, commit: "unknown", max_context: NaN }, live: { slots: {} }, hardware: { gpus: [{}] },
+const pooled = chatSnapshot(chatSnapshotInput({ ...state, replicas: [{ gpu: 0 }, { gpu: 1 }] }, null, "12:00:00"));
+assert.doesNotMatch(pooled, /peer card/i);
+assert.match(pooled, /VRAM 60%, over PCIe 25%, CPU\/RAM 15%/);
+for (const empty of [null, undefined, {}, { engine: {} }, { build: { version: null, commit: null }, engine: { model: "m", max_context: NaN }, live: { slots: {} }, hardware: { gpus: [{}] },
     requests: [{ prompt_tokens: 0 }, null].slice(0, 1), best: { decode: { tok_s: NaN } } }]) {
   const txt = chatSnapshot(chatSnapshotInput(empty, "{not json", "12:00"));
   assert.ok(txt.startsWith("Live server state") && !BAD.test(txt) && !/: -|\bnull\b/.test(txt), txt);
@@ -394,6 +397,31 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     await new Promise(r => setImmediate(r));
     assert.ok(seenAuth.some(([u, a]) => u.startsWith("api/docs/search") && a === "Bearer private-chat-key"), "probeDocs sends BTLock key");
     assert.ok(seenAuth.some(([u, a]) => u === "v1/chat/completions" && a === "Bearer private-chat-key"), "chat completion sends BTLock key");
+  }
+
+  // split ports: when the server gives the page an API origin (--web-port), the chat call goes there, not to this port
+  {
+    const seenUrls = [];
+    const enc = new TextEncoder();
+    const h = bootChat({
+      btLock: { key: () => "k" },
+      onFetch: async (url) => {
+        seenUrls.push(url);
+        if (url.startsWith("api/docs/search")) return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        let sent = false;
+        return { ok: true, status: 200, body: { getReader: () => ({ async read() {
+          if (sent) return { value: undefined, done: true };
+          sent = true;
+          return { value: enc.encode('data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'), done: false };
+        } }) } };
+      },
+    });
+    h.ctx.window = { BT_API_ORIGIN: "http://127.0.0.1:9080/" };
+    h.ctx.BTChat.toggle();
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    await new Promise(r => setImmediate(r));
+    assert.ok(seenUrls.some(u => u === "http://127.0.0.1:9080/v1/chat/completions"), seenUrls.join(","));
   }
 
   // Bug 5b: minimal harness without BTLock falls back to sessionStorage.getItem("basalt.key")
