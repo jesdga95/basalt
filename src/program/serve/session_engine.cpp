@@ -15,7 +15,7 @@ int SessionRuntime::init_before_input() {
     const bool wide = session().max_window() == 4 && session().max_lookup_window() >= WideVerify::kRows && session().copy_drafts();
     policy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, wide);
     bpolicy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card, wide);
-    if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+    if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);
