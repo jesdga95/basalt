@@ -262,6 +262,15 @@ void test_gdp() {
     expect(host(d_o1, oref.size()) == out, "gdp_scan row by row is bitwise the call");
     expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan state row by row is bitwise the call");
 
+    // Alternate the multi-row launch and its single-row tail on the same state.
+    cudaMemcpy(d_S1, S0.data(), S0.size() * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemset(d_o1, 0, oref.size() * sizeof(float));
+    for (int r = 0; r < R; r += 4)
+        gdp_scan(d_conv + (size_t) r * C, d_ab + (size_t) r * ABW, ABW, d_S1, d_S1, std::min(R - r, 4), s,
+                 d_o1 + (size_t) r * H * kGdpV, nullptr);
+    expect(host(d_o1, oref.size()) == out, "gdp_scan four-row windows and tail match the full scan");
+    expect(host(d_S1, S.size()) == host(d_S, S.size()), "gdp_scan four-row windows and tail preserve state");
+
     {   // the prompt scan: the inner products of gdp_gram and one reduction a row, the same recurrence (the sums associate differently)
         const int LW = ABW + H * s.rec_n();
         float* d_abw = zeros<float>((size_t) R * LW);

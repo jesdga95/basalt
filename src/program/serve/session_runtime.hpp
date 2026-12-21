@@ -134,7 +134,8 @@ public:
     /// `refused_before`, when asked for, says whether the write was refused before it began - nothing written, no
     /// admission spent - which is what lets a park ask the route it did not take (park_asks_other_route).
     bool write_streamed(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<ConvCheckpoint>& cks, bool cvec, uint64_t floor, const char* what, std::string& e,
+                        const std::vector<ConvCheckpoint>& cks, bool cvec, basalt::core::ConversationFloor floor,
+                        const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(basalt::core::ConversationCharge held, int64_t kept) override;
     bool park_untiered(int64_t kept, bool exchanging);

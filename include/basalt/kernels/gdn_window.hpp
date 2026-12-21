@@ -63,8 +63,8 @@ struct DecRecArgs {
 };
 /// The block widths dec_gdn_rec is built for.
 bool dec_gdn_rec_supported(int n_embd);
-/// The recurrence of tokens [0, n_tok) from the untouched state; one cluster of four blocks per value head (of the
-/// head map's value heads when a.nk > 0).
+/// The recurrence of tokens [0, n_tok) from the untouched state; a four-block cluster handles one or two
+/// value heads (of the head map's value heads when a.nk > 0).
 void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
 
 /// A window of several sequences ("segments"): each segment is n consecutive rows with its own GDN state.  The table
