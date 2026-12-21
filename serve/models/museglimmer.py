@@ -253,7 +253,9 @@ class GlimmerParser:
         """Where the current message ends: (index, marker length), or (-1, 0) while it goes on."""
         ends = [(i, len(m)) for m in (M_EOM, M_EOT, M_START) if (i := self.buf.find(m)) >= 0]
         if self.state == "call":
-            after = self.buf.find(CALLS_END)
+            # A bare header follows the block's end; once that end is consumed (after_calls), the next
+            # CALLS_END in buf belongs to a later block, so the search must start at 0.
+            after = 0 if self.after_calls else self.buf.find(CALLS_END)
         else:
             after = 1 if (self._prev_word and self.buf and not self.buf[0].isspace()) else 0
         if after >= 0 and (h := _find_bare_header(self.buf, after)) >= 0:
