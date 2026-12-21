@@ -7,6 +7,7 @@
 #include "sdsa_index.cuh"
 #include "sdsa_topk.cuh"
 
+#include <cub/block/block_radix_sort.cuh>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -302,27 +303,62 @@ __global__ void idx_query_panels_kernel(const float4* __restrict__ src, uint4* _
     }
 }
 
+enum class PanelMode { Full, Sample, Filter, Retry };
+constexpr int kStripes = 16;
+constexpr int kSampleKeys = 8192;
+constexpr int kPanelTop = 2048;
+static_assert(kPanelTop == 2 * kTopThreads && kSampleKeys == 8 * kTopThreads);
+
+struct TopCut {
+    uint32_t key;
+    int equal_end;
+};
+struct PanelScreen {
+    const TopCut* cuts;
+    uint32_t* counts;
+    uint64_t* kept;
+    const uint32_t* retry;
+};
+
 // The dot products use the original order. Fold head pairs in registers
 // and split adjacent key stripes evenly between the two lane groups.
+template <PanelMode Mode>
 __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
     const uint4* __restrict__ query, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
-    const uint32_t* __restrict__ panel, float* __restrict__ scores, int ld) {
+    const uint32_t* __restrict__ panel, float* __restrict__ scores, int ld, PanelScreen screen) {
     bk::pdl_wait();
+    if constexpr (Mode == PanelMode::Retry) {
+        if (!*screen.retry) return;
+    }
+    const unsigned tile = blockIdx.x;
     const int r0 = blockIdx.y * 32;
-    const int k0 = blockIdx.x * kKeyPanel;
+    const int k0 = tile * kKeyPanel;
     const int last = pos[r0 + 31] + 1;
     if (k0 >= last || last <= top_k) return;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int g = lane >> 2, t = lane & 3;
-    const auto* keys = panel + blockIdx.x * kPanelWords;
+    unsigned source = tile;
+    unsigned column = threadIdx.x % kKeyPanel;
+    if constexpr (Mode == PanelMode::Sample) {
+        // Here ld is the live bound. Take eight adjacent keys per stratum
+        // from the prefix visible to all 32 queries. Neighboring positions
+        // can be strongly correlated within one 128-key panel.
+        const unsigned group = tile * 16 + column / 8;
+        const unsigned tick = group * 64 + ((group * 2654435761u + 980026789u) >> 26);
+        const unsigned band = unsigned((uint64_t(tick) * (unsigned(ld - 31) >> 3)) >> 16);
+        source = band / 16;
+        column = (band % 16) * 8 + column % 8;
+    }
+    const auto* keys = panel + source * kPanelWords;
     __shared__ __align__(16) uint32_t key[4096];
     __shared__ float scale[kKeyPanel];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int j = i * 256 + threadIdx.x;
-        reinterpret_cast<uint4*>(key)[j] = reinterpret_cast<const uint4*>(keys)[j];
+        const int k = Mode == PanelMode::Sample ? (j & -kKeyPanel) + int(column) : j;
+        reinterpret_cast<uint4*>(key)[j] = reinterpret_cast<const uint4*>(keys)[k];
     }
-    if (threadIdx.x < kKeyPanel) scale[threadIdx.x] = __uint_as_float(keys[4096 + threadIdx.x]);
+    if (threadIdx.x < kKeyPanel) scale[threadIdx.x] = __uint_as_float(keys[4096 + column]);
     uint4 packed[4];
 #pragma unroll
     for (int step = 0; step < 4; ++step)
@@ -343,6 +379,8 @@ __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
     const int h = (g & 1) * 2;
     const int r = r0 + warp * 4 + (g >> 1);
     const int n = pos[r] + 1;
+    const TopCut cut = Mode == PanelMode::Filter ? screen.cuts[r] : TopCut{};
+    const unsigned bin = r * kStripes + (tile & (kStripes - 1));
     const float w0 = qw[r * 4 + h], w1 = qw[r * 4 + h + 1];
 #pragma unroll
     for (int j = 0; j < 16; j += 2) {
@@ -357,12 +395,159 @@ __global__ void __launch_bounds__(256) idx_panel_scores_kernel(
             const float other = __shfl_xor_sync(0xffffffffu, h ? first : next, 4);
             v[e] = ((h ? next : first) + other) * scale[kk + e];
         }
-        if (n > top_k && k0 + kk < n) {
+        if constexpr (Mode == PanelMode::Sample) {
+            auto* dest = scores + r * kSampleKeys + blockIdx.x * kKeyPanel + kk;
+            *reinterpret_cast<float2*>(dest) = make_float2(v[0], v[1]);
+        } else if constexpr (Mode == PanelMode::Filter) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int i = k0 + kk + e;
+                const uint32_t keybits = order_key(v[e]);
+                if (i < n && (keybits > cut.key || (keybits == cut.key && i < cut.equal_end))) {
+                    const unsigned at = atomicAdd(screen.counts + bin, 1u);
+                    if (at < kTopThreads)
+                        screen.kept[bin * kTopThreads + at] = (uint64_t(keybits) << 32) | uint32_t(i);
+                }
+            }
+        } else if (n > top_k && k0 + kk < n) {
             float* dest = scores + r * ld + k0 + kk;
             if (k0 + kk + 1 < n) *reinterpret_cast<float2*>(dest) = make_float2(v[0], v[1]);
             else *dest = v[0];
         }
     }
+}
+
+// Select the high bits first. If a bin fills the remaining places exactly,
+// lower bits cannot change membership. Only the final tie needs a position.
+template <int N>
+__device__ __forceinline__ uint32_t screen_cut(TopRadixShared& sm, const uint32_t (&key)[N], unsigned valid,
+                                                uint32_t& need, uint32_t& equal, uint32_t& mask) {
+    const int t = threadIdx.x;
+    uint32_t cut = 0;
+    mask = 0;
+    for (int pass = 0; pass < 3; ++pass) {
+        const unsigned bins = pass < 2 ? 2047u : 1023u;
+        const int shift = pass == 0 ? 21 : pass == 1 ? 10 : 0;
+        sm.hist[t] = sm.hist[t + kTopThreads] = 0;
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+            hist_add_warp(sm.hist, ((valid >> j) & 1) && (key[j] & mask) == cut, (key[j] >> shift) & bins, t & 31);
+        __syncthreads();
+        if (pass < 2) find_thr_bin_2048(sm, need);
+        else find_thr_bin_1024(sm, need);
+        cut |= sm.thr_bin << shift;
+        mask |= bins << shift;
+        need = sm.need;
+        equal = sm.eq_total;
+        __syncthreads();
+        if (need == equal) break;
+    }
+    return cut;
+}
+
+__global__ void __launch_bounds__(kTopThreads) idx_screen_cut(const float* samples, int live, TopCut* cuts, uint32_t* counts, uint32_t* retry) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    __shared__ TopRadixShared sm;
+    const int n = live - 31 + r;
+    const auto* row = reinterpret_cast<const float4*>(samples + kSampleKeys * r);
+    uint32_t key[8];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const float4 q = row[threadIdx.x * 2 + j];
+        key[j * 4] = order_key(q.x);
+        key[j * 4 + 1] = order_key(q.y);
+        key[j * 4 + 2] = order_key(q.z);
+        key[j * 4 + 3] = order_key(q.w);
+    }
+    // Aim for 4,800 survivors to leave room for sampling error. For ties,
+    // use the same fraction of the full row as of the sampled boundary bin.
+    uint32_t need = (4800u * kSampleKeys + n / 2) / n, equal = 0, mask = 0;
+    const uint32_t cut = screen_cut(sm, key, 0xff, need, equal, mask);
+    if (!threadIdx.x) cuts[r] = {cut, need < equal ? int(uint64_t(need) * n / equal) : n};
+    if (threadIdx.x < kStripes) counts[r * kStripes + threadIdx.x] = 0;
+    if (!r && !threadIdx.x) *retry = 0;
+}
+
+// Count every survivor, including any beyond a stripe's capacity. Only use the
+// short list when it is a complete prefix of the desired order with at least K
+// entries. Its physical order is arbitrary, so break ties explicitly by index.
+__global__ void __launch_bounds__(kTopThreads) idx_finish_screen(const uint64_t* __restrict__ kept,
+                                                               const uint32_t* __restrict__ counts,
+                                                               uint32_t* __restrict__ retry,
+                                                               int32_t* __restrict__ sel) {
+    bk::pdl_wait();
+    constexpr int K = kPanelTop;
+    constexpr uint32_t index_mask = (1u << 20) - 1;
+    const int t = threadIdx.x, lane = t & 31, r = blockIdx.x;
+    const uint32_t size = lane < kStripes ? counts[r * kStripes + lane] : 0;
+    const uint32_t total = __reduce_add_sync(0xffffffffu, size);
+    const uint32_t most = __reduce_max_sync(0xffffffffu, size);
+    if (total < K || most > kTopThreads) {
+        if (!t) atomicOr(retry, 1u << r);
+        return;
+    }
+    const auto* base = kept + r * kStripes * kTopThreads;
+    uint32_t k[kStripes];
+    unsigned live = 0;
+#pragma unroll
+    for (int j = 0; j < kStripes; ++j) {
+        const bool valid = unsigned(t) < __shfl_sync(0xffffffffu, size, j);
+        live |= unsigned(valid) << j;
+        k[j] = valid ? uint32_t(base[j * kTopThreads + t] >> 32) : 0u;
+    }
+
+    __shared__ TopRadixShared sm;
+    uint32_t mask = 0, need = K, equal = 0;
+    const uint32_t cut = screen_cut(sm, k, live, need, equal, mask);
+    // Only a tie straddling the cutoff needs the low-index preference.
+    // The complement of a position has the desired order in its low 20 bits.
+    uint32_t boundary = 0, prefix = 0;
+    if (need < equal) {
+        for (int shift = 10; shift >= 0; shift -= 10) {
+            sm.hist[t] = 0;
+            __syncthreads();
+#pragma unroll
+            for (int j = 0; j < kStripes; ++j) {
+                const bool tie = ((live >> j) & 1) && k[j] == cut;
+                const uint32_t pos = tie ? ~uint32_t(base[j * kTopThreads + t]) : 0;
+                hist_add_warp(sm.hist, tie && (pos & prefix) == boundary, (pos >> shift) & 1023u, lane);
+            }
+            __syncthreads();
+            find_thr_bin_1024(sm, need);
+            boundary |= sm.thr_bin << shift;
+            prefix |= 1023u << shift;
+            need = sm.need;
+            equal = sm.eq_total;
+            __syncthreads();
+            if (need == equal) break;
+        }
+    }
+    unsigned take = 0;
+#pragma unroll
+    for (int j = 0; j < kStripes; ++j) {
+        const uint32_t key = k[j] & mask;
+        if (((live >> j) & 1) && (key > cut || (key == cut &&
+            (!boundary || (~uint32_t(base[j * kTopThreads + t]) & index_mask) >= boundary))))
+            take |= 1u << j;
+    }
+    int n = 0;
+    int rank = block_excl_scan(sm.wsum, __popc(take), n);
+    if (n != K) {
+        if (!t) atomicOr(retry, 1u << r);
+        return;
+    }
+#pragma unroll
+    for (int j = 0; j < kStripes; ++j)
+        if ((take >> j) & 1) sm.hist[rank++] = uint32_t(base[j * kTopThreads + t]);
+    __syncthreads();
+    using Sort = cub::BlockRadixSort<uint32_t, kTopThreads, 2>;
+    __shared__ typename Sort::TempStorage order;
+    uint32_t ids[2] = {sm.hist[t], sm.hist[t + kTopThreads]};
+    Sort(order).SortBlockedToStriped(ids, 0, 20);
+    sel[r * K + t] = int32_t(ids[0]);
+    sel[r * K + t + kTopThreads] = int32_t(ids[1]);
 }
 
 template <bool Fragments>
@@ -417,12 +602,15 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_narrowed_kernel(const fl
                               [&](int rank, int64_t i, uint32_t) { sel[(size_t) r * top_k + rank] = (int32_t) i; });
 }
 
-template <bool REG8K, bool FILTER = false>
+template <bool REG8K, bool FILTER = false, bool Retry = false>
 __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                      const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, uint64_t* __restrict__ cand,
                                                                      int* __restrict__ count) {
     bk::pdl_wait();
+    if constexpr (Retry) {
+        if (!(uint32_t(count[chunks * gridDim.y]) & (1u << blockIdx.y))) return;
+    }
     const int c = blockIdx.x, r = blockIdx.y;
     const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * chunk;
     if (n <= top_k || c0 >= n) return;
@@ -450,12 +638,15 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float
     } else top_select_f32_stage(sm, s, m, take, emit);
 }
 
-template <bool Cached>
+template <bool Cached, bool Retry = false>
 __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, const uint64_t* __restrict__ cand,
                                                                      const int* __restrict__ count,
                                                                      int32_t* __restrict__ sel) {
     bk::pdl_wait();
+    if constexpr (Retry) {
+        if (!(uint32_t(count[chunks * gridDim.x]) & (1u << blockIdx.x))) return;
+    }
     const int r = blockIdx.x;
     const int64_t n = (int64_t) pos[r] + 1;
     if (n <= top_k) return;
@@ -682,9 +873,46 @@ void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
                       const uint32_t* keys, int live, float* scores, int ld, void* stream) {
     const dim3 grid((live + kKeyPanel - 1) / kKeyPanel, rows / 32);
-    bk::launch_pdl(idx_panel_scores_kernel, grid, dim3(256), 0, (cudaStream_t) stream,
-                   reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld);
+    bk::launch_pdl(idx_panel_scores_kernel<PanelMode::Full>, grid, dim3(256), 0, (cudaStream_t) stream,
+                   reinterpret_cast<const uint4*>(queries), qw, pos, top_k, keys, scores, ld, PanelScreen{});
     check("idx_panel_scores");
+}
+
+// Full 32-row score panels in the 1M bucket. The transient sample, cuts,
+// counters and candidates fit in the score workspace. The retry mask is
+// separate and uses four bytes of the selector's 512-byte alignment margin.
+bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int live,
+                      float* scores, int ld, int32_t* sel, void* scratch, void* stream) {
+    const auto st = (cudaStream_t) stream;
+    constexpr int rows = 32, K = kPanelTop, chunks = 5;
+    if (ld != (1 << 20) || live <= ld / 2 || live > ld || !scratch ||
+        (((uintptr_t) scores | (uintptr_t) scratch) & 15u) || top_chunks(rows, K, live, st) != chunks) return false;
+    const auto* q = reinterpret_cast<const uint4*>(queries);
+    auto* cuts = reinterpret_cast<TopCut*>(scores + rows * kSampleKeys);
+    auto* counts = reinterpret_cast<uint32_t*>(cuts + rows);
+    auto* kept = reinterpret_cast<uint64_t*>(counts + rows * kStripes);
+    auto* cand = static_cast<uint64_t*>(scratch);
+    auto* count = reinterpret_cast<int*>(cand + rows * chunks * K);
+    auto* retry = reinterpret_cast<uint32_t*>(count + rows * chunks);
+    const PanelScreen buffers{cuts, counts, kept, retry};
+    const dim3 grid((live + kKeyPanel - 1) / kKeyPanel);
+    bk::launch_pdl(idx_panel_scores_kernel<PanelMode::Sample>, dim3(kSampleKeys / kKeyPanel), dim3(256), 0, st,
+                   q, qw, pos, K, keys, scores, live, buffers);
+    bk::launch_pdl(idx_screen_cut, dim3(rows), dim3(kTopThreads), 0, st, scores, live, cuts, counts, retry);
+    bk::launch_pdl(idx_panel_scores_kernel<PanelMode::Filter>, grid, dim3(256), 0, st,
+                   q, qw, pos, K, keys, scores, live, buffers);
+    bk::launch_pdl(idx_finish_screen, dim3(rows), dim3(kTopThreads), 0, st, kept, counts, retry, sel);
+    // Retry entirely on the device. The full selector is unchanged for all
+    // other calls. Only the marked rows can replace a finished selection.
+    const int chunk = ((live + chunks - 1) / chunks + 1023) / 1024 * 1024;
+    bk::launch_pdl(idx_panel_scores_kernel<PanelMode::Retry>, grid, dim3(256), 0, st,
+                   q, qw, pos, K, keys, scores, ld, buffers);
+    bk::launch_pdl(idx_topk_chunk_kernel<false, true, true>, dim3(chunks, rows), dim3(kTopThreads), 0, st,
+                   scores, int64_t(ld), pos, K, chunk, chunks, cand, count);
+    bk::launch_pdl(idx_topk_merge_kernel<false, true>, dim3(rows), dim3(kTopThreads), 0, st,
+                   pos, K, chunk, chunks, cand, count, sel);
+    check("idx_panel_select");
+    return true;
 }
 
 void idx_scores_packed(const float* qf, const float* qw, const int32_t* pos, int top_k, const SdsaCache& c,
