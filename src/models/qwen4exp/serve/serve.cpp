@@ -40,6 +40,7 @@ private:
 
 int Engine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+    if (tp.active) tp_rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     // stage_evicted is sized in init_verify; kv_side() hands out pointers into it, so keep it here
     if (stage_evicted.size() != stages.size()) stage_evicted.assign(stages.size(), {});
@@ -54,6 +55,7 @@ int Engine::init_slots() {
     bt_dr_acc = 0;
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
+    reset_solo_rule(-1);
     solo_rule_on_ = basalt::core::exp_flag("mtp_rule", 0) != 0;
     solo_skip_on_ = solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
     solo_rule_.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;

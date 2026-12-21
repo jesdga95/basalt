@@ -90,7 +90,11 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME bench_selectors_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
                           BenchFlags.test_empty_workload_selectors_are_rejected)
-  set_tests_properties(bench_selectors_test PROPERTIES
+  basalt_cpu_test(NAME bench_integers_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
+                          BenchFlags.test_integer_options_reject_trailing_text_and_overflow
+                          BenchFlags.test_scaled_prefill_depth_must_fit_the_prompt)
+  set_tests_properties(bench_selectors_test bench_integers_test PROPERTIES
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
 endif()
 
@@ -104,7 +108,10 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME bench_windows_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_windows_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
-  set_tests_properties(bench_windows_test PROPERTIES TIMEOUT 60)
+  basalt_cpu_test(NAME bench_power_label_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_power_label_test.py
+                          $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
+  set_tests_properties(bench_windows_test bench_power_label_test PROPERTIES TIMEOUT 60)
 endif()
 
 # the idle wait's length: when it stays open for a conversation to ripen for parking (CPU only)
@@ -168,6 +175,14 @@ target_link_libraries(expert_tier_v8_homes_test PRIVATE expert_tier ${_gpu_runti
 basalt_embed_manifest(expert_tier_v8_homes_test)
 basalt_gpu_test(NAME expert_tier_v8_homes_test COMMAND expert_tier_v8_homes_test)
 set_tests_properties(expert_tier_v8_homes_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# unified-memory direct file->VRAM streaming tier (skips with 77 on discrete GPUs)
+add_executable(expert_tier_uma_test tests/core/expert_tier_uma_test.cpp)
+target_include_directories(expert_tier_uma_test PRIVATE include ${_gpu_include_directories})
+target_compile_definitions(expert_tier_uma_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+target_link_libraries(expert_tier_uma_test PRIVATE expert_tier ${_gpu_runtime_target})
+basalt_embed_manifest(expert_tier_uma_test)
+basalt_gpu_test(NAME expert_tier_uma_test COMMAND expert_tier_uma_test)
+set_tests_properties(expert_tier_uma_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # async ExpertCache zeroing, whole-expert bulk restore/seed above kMaxPending, and overlapped two-card grow (needs a GPU)
 add_executable(expert_tier_grow_test tests/core/expert_tier_grow_test.cpp)
 target_include_directories(expert_tier_grow_test PRIVATE include ${_gpu_include_directories})

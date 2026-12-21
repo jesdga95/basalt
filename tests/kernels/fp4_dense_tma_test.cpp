@@ -119,6 +119,44 @@ Ref reference(const std::vector<float>& w, const std::vector<float>& x, int64_t 
     return r;
 }
 
+// A partial final scale tile, a padded BF16 stride and more than one group of
+// 16-value blocks per thread. Compare the entire activation, including padding.
+bool amax_strided() {
+    constexpr int rows = 33, cols = 17408, ld = cols + 4;
+    std::mt19937 rng(71);
+    std::vector<uint16_t> x((size_t) rows * ld, 0);
+    for (int r = 1; r < rows; ++r)
+        for (int i = 0; i < cols; ++i) {
+            const auto bits = rng();
+            x[r * ld + i] = (uint16_t) ((0x3a00 + (bits & 0x7ff)) | (bits & 0x8000));
+        }
+    const auto xf = from_bf16(x);
+    std::vector<float> mx(rows, 0.0f);
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < cols; ++i) mx[r] = std::max(mx[r], std::fabs(xf[r * ld + i]));
+    auto* bf = dev_copy(x);
+    auto* fp = dev_copy(xf);
+    auto* dm = dev_copy(mx);
+    const size_t bytes = fd::act_bytes(rows, cols);
+    auto* a = dev_copy(std::vector<uint8_t>(bytes, 0xaa));
+    auto* b = dev_copy(std::vector<uint8_t>(bytes, 0x55));
+    auto* ga = dev_copy(std::vector<float>(rows, -1.0f));
+    auto* gb = dev_copy(std::vector<float>(rows, -2.0f));
+    fd::quantize(fp, rows, cols, ld, a, ga, nullptr);
+    fd::quantize_amax(bf, dm, rows, cols, ld, b, gb, nullptr);
+    ck(cudaDeviceSynchronize(), "sync strided quantize_amax");
+    const bool same = host_copy(a, bytes) == host_copy(b, bytes) && host_copy(ga, rows) == host_copy(gb, rows);
+    cudaFree(bf);
+    cudaFree(fp);
+    cudaFree(dm);
+    cudaFree(a);
+    cudaFree(b);
+    cudaFree(ga);
+    cudaFree(gb);
+    std::printf("fp4 dense strided amax: %s\n", same ? "bitwise" : "DIFFER");
+    return same;
+}
+
 int bench();
 
 }  // namespace
@@ -128,6 +166,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
+    if (!amax_strided()) return 1;
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
     std::mt19937 rng(11);
     const Planes wg = make_planes(R, K, rng), wu = make_planes(R, K, rng);

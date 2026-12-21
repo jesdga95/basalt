@@ -14,6 +14,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/cpu_rows.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
 #include <atomic>
 #include <vector>
@@ -22,6 +23,13 @@
 
 namespace basalt::prefill {
 using namespace detail;
+
+/// TP=2: the amax exchange of the full-row activation scales, a sum all-reduce over the pair (`user`) of the n floats
+/// each rank filled its half of (the buffer has room past n for the round up to 4)
+inline void tp_amax_exchange(void* user, float* buf, int64_t n, void* stream) {
+    basalt::kernels::tp_allreduce_f32(buf, buf, (int) ((n + 3) & ~3LL), *static_cast<const basalt::kernels::TpSync*>(user),
+                                      stream);
+}
 
 struct Prefill::Impl {
     const core::WeightTable* wt = nullptr;
@@ -35,7 +43,21 @@ struct Prefill::Impl {
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
-    cudaStream_t cs = nullptr, copy = nullptr;
+    cudaStream_t cs = nullptr, copy = nullptr, history_copy = nullptr;
+    cudaEvent_t stage_available = nullptr, stage_append_done = nullptr, history_done = nullptr;
+    bool history_busy = false;
+    double link_gbps = 0.0;                           // host-to-device rate (GB/s) from startup plan or device_rates
+    double card_bw_gbps = 0.0;                        // device memory bandwidth (GB/s) from device_rates
+    bool sync_history_copy(std::string& err) {
+        if (history_copy == nullptr) return true;
+        const cudaError_t st = cudaStreamSynchronize(history_copy);
+        history_busy = false;
+        if (st != cudaSuccess) {
+            err = std::string("prefill: history copy stream: ") + cudaGetErrorString(st);
+            return false;
+        }
+        return true;
+    }
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
@@ -168,6 +190,20 @@ struct Prefill::Impl {
     const core::ExpertCache* remote_cache = nullptr;
     int remote_dev = -1;
     PeerStage peer_stage;                    // the asynchronous host-staged copy of those experts
+    // 2-GPU Tensor Parallelism (FP32 all-reduce).  Each rank's half of a half-layer's output
+    // in FP32 (tp_bo32; shared_expert stages its FP32 rows there and tp_moe_combine32 folds routed experts in place),
+    // summed across the ranks and rounded to BF16 once into bo; the
+    // int8 and FP4 activation scales of a product whose input rows are split come from the full row's amax, exchanged
+    // through tp_amax (3 T K + 4 floats); tp_comb: the MoE half's combine, left to the all-reduce's per-slice producer
+    const kernels::TpSync* tp_sync = nullptr;
+    float* tp_bo32 = nullptr;
+    float* tp_amax = nullptr;
+    struct TpComb {
+        const float* Dm = nullptr;        ///< FP32 slot rows, or
+        const uint16_t* Dm16 = nullptr;   ///< BF16 slot rows (the fused FP4 path)
+        int k = 0;                        ///< 0: none pending
+    } tp_comb;
+    TpPleShare* tp_ple = nullptr;
     // row-cache warm-up of the prompt's later parts (set_ple_warm)
     struct PleWarm {
         std::vector<int64_t> tok;            // tokens[from - 2, to)
