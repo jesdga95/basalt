@@ -413,11 +413,22 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
     lreq.expert_profile = o.expert_profile;
+    if (o.serve && !o.expert_profile_save.empty()) {
+        if (o.expert_profile_save == o.model || o.expert_profile_save + ".tmp" == o.model) {
+            err = "--expert-profile-save must not overwrite the model";
+            return false;
+        }
+        lreq.expert_profile_save = o.expert_profile_save;
+        lreq.expert_profile_save_min = o.expert_profile_save_min;
+        uint64_t bytes = 0;
+        if (lreq.expert_profile.empty() && basalt::platform::file_size(o.expert_profile_save, bytes) && bytes > 0)
+            lreq.expert_profile = o.expert_profile_save;
+    }
     const std::string key = profile_key(model_file.meta());
     {   // what the engine ships for this pack must be there; --expert-profile stands in for the main one
         std::vector<std::string> need;
         for (const std::string& name : adapter.shipped_profiles(key)) {
-            if (!(name == key + ".prof" && !o.expert_profile.empty())) need.push_back(name);
+            if (!(name == key + ".prof" && !lreq.expert_profile.empty())) need.push_back(name);
         }
         const std::string miss = basalt::core::missing_shipped_profile(basalt::platform::install_root() + "/data/profiles", need);
         if (!miss.empty()) {

@@ -2,6 +2,7 @@
 // the profile the engine started from) and write_expert_profile's file, byte for byte the profile format,
 // read back by read_expert_profile.  CPU only: no device is touched.
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/profile_learning.hpp"
 #include "tier_profile.hpp"
 
 #include <chrono>
@@ -23,6 +24,19 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    {
+        const std::vector<int32_t> prior_order = {4, 3, 0, 2, 1, 5};
+        const uint64_t bytes[] = {16, 16, 32, 32, 16, 32};
+        const uint64_t counts[] = {2, 9, 6, 0, 2, 6};
+        auto order = prior_order;
+        basalt::core::rank_by_lookups(order, counts, [&](int e) { return bytes[e]; });
+        check(order == std::vector<int32_t>{1, 2, 4, 5, 0, 3}, "equal-size experts by lookups, prior order on ties");
+        for (size_t i = 0; i < order.size(); ++i)
+            check(bytes[order[i]] == bytes[prior_order[i]], "prefix budgets preserved");
+        const uint64_t cold[6] = {};
+        basalt::core::rank_by_lookups(order, cold, [](int) { return 16; });
+        check(order == std::vector<int32_t>{1, 2, 4, 5, 0, 3}, "cold restart preserves the saved ranking");
+    }
     using Pair = std::pair<int32_t, int32_t>;
     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
     std::vector<uint8_t> resident(12, 0);
