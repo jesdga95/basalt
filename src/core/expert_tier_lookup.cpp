@@ -49,17 +49,11 @@ void ExpertTier::apply(const PeerMove& m) {
     ram_idx_[base + m.out] = m.place;
     spare_[(size_t) m.layer] = ram_idx_[base + m.in];
     ram_idx_[base + m.in] = -1;
-    // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer;
-    // prime repeat-miss tracking for the displaced peer home so a hot displaced expert promotes cleanly onto main.
+    // A rebalanced expert moving from a main-card copy into the peer clears its main copy once resident on the peer.
     const int32_t ms = res_[base + m.in];
     if (ms >= 0) {
         res_[base + m.in] = -1;
         if (!busy_[(size_t) ms] && owner_[(size_t) ms] == m.in) owner_[(size_t) ms] = -1;
-        if (m.out >= 0) {
-            last_miss_[base + m.out] = token_ + 1;
-            if (s_.admit_uses > 0 && !uses_.empty())
-                uses_[base + m.out] = (uint16_t) std::max(s_.admit_uses - 1, 0);
-        }
     }
 }
 

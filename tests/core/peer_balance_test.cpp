@@ -113,15 +113,21 @@ int main() {
     CHECK(prefer_peer_promotion(0, std::numeric_limits<uint64_t>::max() - 10, true, 1000.0, 1000.0, 10.0f, 10.0f));
     CHECK(!prefer_peer_promotion(std::numeric_limits<uint64_t>::max() - 10, 0, true, 1000.0, 1000.0, 10.0f, 10.0f));
 
-    // 4. peer_rebalance_dir: hysteresis deadband and bandwidth normalization
+    // 4. peer_rebalance_dir: scale-invariant main-overload offload only (never evicts hot peer experts to RAM)
     CHECK(peer_rebalance_dir(0.0, 1000.0, 20.0f, 0.0f) == 0);
     CHECK(peer_rebalance_dir(1000.0, 1000.0, 10.0f, 11.5f) == 0);
     CHECK(peer_rebalance_dir(1000.0, 1000.0, 14.0f, 10.0f) == 1);
-    CHECK(peer_rebalance_dir(1000.0, 1000.0, 8.0f, 13.0f) == -1);
+    // Wide decode windows (e.g. T=16, nu~90): balanced/peer-heavy layers stay quiet instead of thrashing peer -> RAM.
+    CHECK(peer_rebalance_dir(1000.0, 1000.0, 30.0f, 60.0f) == 0);
+    CHECK(peer_rebalance_dir(1000.0, 1000.0, 44.0f, 46.0f) == 0);
+    CHECK(peer_rebalance_dir(1000.0, 1000.0, 50.0f, 40.0f) == 1);
+    CHECK(peer_rebalance_dir(1000.0, 1000.0, 8.0f, 13.0f) == 0);
     // Asymmetric 2:1 (ratio = 0.5): 6 peer experts count as 12 main-equivalent experts.
     CHECK(peer_rebalance_dir(1000.0, 500.0, 10.0f, 6.0f) == 0);
-    CHECK(peer_rebalance_dir(1000.0, 500.0, 10.0f, 8.0f) == -1);
+    CHECK(peer_rebalance_dir(1000.0, 500.0, 10.0f, 8.0f) == 0);
     CHECK(peer_rebalance_dir(1000.0, 500.0, 14.0f, 4.0f) == 1);
+    CHECK(peer_rebalance_dir(1000.0, 500.0, 62.0f, 28.0f) == 1);
+    CHECK(peer_rebalance_dir(1000.0, 500.0, 55.0f, 35.0f) == 0);
 
     // 5. peer_groups: preserves legacy 2*T+1 when peer_share <= 0 (banded/slow peers) and scales up to 24 when striped
     CHECK(peer_groups(0) == 1);
