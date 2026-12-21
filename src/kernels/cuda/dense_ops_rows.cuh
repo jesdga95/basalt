@@ -85,8 +85,9 @@ __global__ void swiglu_bf16_kernel(const float* g, const float* u, uint16_t* h, 
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * width) return;
-    const int64_t r = i / width, c = i % width;
-    const float gv = g[r * ld + c] * 1.0f, uv = u[r * ld + c] * 1.0f;
+    int64_t src = i;
+    if (ld != width) src += (i / width) * (ld - width);
+    const float gv = g[src] * 1.0f, uv = u[src] * 1.0f;
     h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(gv / (1.0f + expf(-gv)) * uv));
 }
 

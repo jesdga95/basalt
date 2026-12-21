@@ -92,6 +92,29 @@ int main() {
         }
         report("rms_norm_rows", got, want, 1e-4);
     }
+    for (int width : {6144, 6151}) {
+        const int ld = width == 6144 ? width : width + 9;
+        auto g = randn(T * ld), u = randn(T * ld);
+        auto *dg = up(g), *du = up(u);
+        auto* dh = up(std::vector<uint16_t>(T * width));
+        basalt::kernels::swiglu_bf16(dg, du, dh, T, width, ld, S);
+        const auto h = down(dh, T * width);
+        std::vector<float> got;
+        std::vector<double> want;
+        for (int t = 0; t < T; ++t) {
+            basalt::kernels::swiglu_bf16(dg + t * ld, du + t * ld, dh + t * width, 1, width, width, S);
+            for (int i = t * ld; i < t * ld + width; ++i) {
+                const double v = g[i];
+                want.push_back(v / (1 + std::exp(-v)) * u[i]);
+                got.push_back(fb(h[got.size()]));
+            }
+        }
+        if (down(dh, T * width) != h) ++fails;
+        report("swiglu_bf16", got, want, 0.032);
+        cudaFree(dg);
+        cudaFree(du);
+        cudaFree(dh);
+    }
     {   // swiglu_scaled with NVFP4 tensor scales
         auto g = randn((size_t) T * FF, 3.f), u = randn((size_t) T * FF, 3.f);
         std::vector<float> sg = {0.37f}, su = {1.9f};
