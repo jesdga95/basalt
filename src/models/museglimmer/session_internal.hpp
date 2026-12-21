@@ -155,8 +155,12 @@ public:
     bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
     bool skip_draft_for_series(int rows) const override { return rows == kLookupRows && rows == max_lookup_window(); }
     int window_limit(int64_t pos) const override {
-        // Extra guesses must fit in the mapped pages. A normal window takes care of growth.
-        return max_lookup_window() > kRows && pooled_[0].growth(pos + kLookupRows) != 0 ? kRows : 0;
+        if (max_lookup_window() <= kRows) return 0;
+        // The next neural window already needs its pages. Check the same budget before that
+        // reservation, when deciding whether a full lookup can replace the draft pass.
+        const auto& kv = pooled_[0];
+        const uint64_t wide = kv.growth(pos + kLookupRows);
+        return wide && wide > kv.growth(pos + kRows) ? kRows : 0;
     }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
