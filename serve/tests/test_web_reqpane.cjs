@@ -110,4 +110,23 @@ ctx.reqTable(host, IDLE, REQS.slice(0, 3), false);      // generation ends: the 
 assert.equal(rowsOf(host).length, 3, "generation ended: no row left behind");
 assert.ok(keyed(host) && unique(host), "generation ended: rows keyed and unique");
 
+// The pane survives language changes. Apply the real locale switch to the headings drawReq created.
+const pane = makeEl("div"), queue = makeEl("div"), recent = makeEl("div");
+pane.querySelector = sel => pane.innerHTML ? ({ ".req-q": queue, ".req-t": recent })[sel] : null;
+ctx.document.querySelector = sel => sel === "#p-req" ? pane : null;
+ctx.drawReq(IDLE, REQS, 1);
+const headings = Array.from(pane.innerHTML.matchAll(/<h3([^>]*)>([^<]*)<\/h3>/g), ([, attrs, textContent]) => ({
+  textContent, childNodes: [], getAttribute: name => attr(attrs, name), key: attr(attrs, "data-i18n"),
+}));
+assert.deepEqual(headings.map(h => h.textContent), ["Queue", "Recent requests"]);
+vm.runInNewContext(web("i18n-es.js"), enCtx);
+ctx.window.BASALT_LOCALES = enCtx.window.BASALT_LOCALES;
+ctx.navigator = { language: "en" };
+ctx.localStorage = { getItem() {}, setItem() {} };
+ctx.document.documentElement = {};
+ctx.document.querySelectorAll = sel => sel === "[data-i18n]" ? headings.filter(h => h.key) : [];
+vm.runInContext(web("i18n.js"), ctx);
+ctx.window.BTI18N.setLang("es");
+assert.deepEqual(headings.map(h => h.textContent), ["Cola", "Peticiones recientes"]);
+
 console.log("Requests pane reconciliation (keyed rows, no duplicates): passed");

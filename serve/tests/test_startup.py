@@ -267,6 +267,12 @@ class BackgroundChecks(unittest.TestCase):
             sys.modules.pop("tokenizer", None)
             server.build_model(self.a(), cfg, None, False, set())
 
+    def test_a_tree_without_tools_tokenizer_names_the_file_not_a_package(self):
+        cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
+        with mock.patch.dict(sys.modules, {"tokenizer": None}), \
+                self.assertRaisesRegex(server.ModelError, r"tools[/\\]tokenizer\.py is missing"):
+            server.build_model(self.a(), cfg, None, False, set())
+
     def test_no_model_plan_without_an_engine_to_ask(self):
         self.assertIsNone(server.plan_of(self.a(mock_engine=True), [], []))
 
@@ -318,18 +324,17 @@ class Probes(unittest.TestCase):
             conf.write_text(json.dumps({"version": 2, "engine": {"kv": "int8", "spec": 3}, "models": [
                 {"model": "a.basalt", "alias": "A"}, {"model": "a.basalt", "alias": "A2"}, {"model": "b.basalt", "alias": "B"}]}))
             calls, lock = [], threading.Lock()
+            pair = threading.Barrier(2, timeout=30)       # a probe waits for another one to be under way: one at a time cannot pass
 
             def refused(path, group):
                 with lock:
                     calls.append((Path(path).name, tuple(group)))
-                time.sleep(0.05)
+                pair.wait()
                 return group[0] == "--spec" and path.endswith("b.basalt")
-            started = time.monotonic()
-            out = config.model_settings(config.build_parser(), ["--config", str(conf)], refused)
-            elapsed = time.monotonic() - started
+            with mock.patch("os.cpu_count", return_value=4):
+                out = config.model_settings(config.build_parser(), ["--config", str(conf)], refused)
         self.assertEqual(sorted(calls), sorted({("a.basalt", ("--kv", "int8")), ("a.basalt", ("--spec", "3")),
                                                 ("b.basalt", ("--kv", "int8")), ("b.basalt", ("--spec", "3"))}))
-        self.assertLess(elapsed, 0.19)
         self.assertEqual([m[0].skipped for m in out], [[], [], ["--spec"]])
         self.assertEqual(out[2][2], ["--kv", "int8"])
         self.assertEqual(out[0][2], ["--kv", "int8", "--spec", "3"])

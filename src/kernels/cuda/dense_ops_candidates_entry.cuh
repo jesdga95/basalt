@@ -56,6 +56,13 @@ void candidate_path_slots(const float* lp_rows, int stride, int top, const float
     check("candidate_path_slots");
 }
 
+// A candidate's edge score in the tree, us * logprob + cs * dot: the anchor's expansion as fma(cs, dot, us * logprob),
+// every later one as fma(logprob, us, cs * dot). Both tree kernels round it here, with explicit intrinsics, so their
+// trees agree bit for bit whatever the compiler contracts.
+__device__ __forceinline__ float tree_edge(int p, float us, float lp, float cs, float v) {
+    return p == 0 ? __fmaf_rn(cs, v, __fmul_rn(us, lp)) : __fmaf_rn(lp, us, __fmul_rn(cs, v));
+}
+
 __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
                                       const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
                                       const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
@@ -109,7 +116,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
             if (lane == 0) {
                 const float us = u_scale ? u_scale[p] : 1.0f;
                 const float cs = c_scale ? c_scale[p] : 1.0f;
-                edge_s[k] = cand >= 0 ? us * row[3 + 2 * k] + cs * v : -INFINITY;
+                edge_s[k] = cand >= 0 ? tree_edge(p, us, row[3 + 2 * k], cs, v) : -INFINITY;
             }
         }
         __syncthreads();
@@ -218,12 +225,6 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
 // argmax over the whole pool picks. An entry that can never be picked (-inf: inactive, picked, or under a node that
 // found nothing) stands in for the inactive one.
 constexpr int kTreeWarps = 8;
-// A candidate's edge score, us * logprob + cs * dot, rounded as candidate_tree_kernel rounds it: its anchor's expansion
-// as fma(cs, dot, us * logprob), every later one as fma(logprob, us, cs * dot) (the compiler's contractions in the two
-// copies of its expansion), so the two trees agree bit for bit.
-__device__ __forceinline__ float tree_edge(int p, float us, float lp, float cs, float v) {
-    return p == 0 ? __fmaf_rn(cs, v, __fmul_rn(us, lp)) : __fmaf_rn(lp, us, __fmul_rn(cs, v));
-}
 __global__ void __launch_bounds__(kTreeWarps * 32) candidate_tree_pairs_kernel(
     const float* __restrict__ lp_rows, int stride, int top, const int32_t* __restrict__ anchor, int max_depth, int n_nodes,
     DraftTree* __restrict__ out, const float* __restrict__ u_scale, const float* __restrict__ c_scale, float* __restrict__ pairs) {

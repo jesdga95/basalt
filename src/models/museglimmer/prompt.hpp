@@ -8,6 +8,7 @@
 #pragma once
 
 #include "basalt/models/museglimmer/kernels.hpp"
+#include "basalt/models/museglimmer/stq_dense.hpp"
 #include "models/museglimmer/split_blas.hpp"
 
 #include <cuda_runtime.h>
@@ -29,8 +30,8 @@ class PromptPath {
 public:
     ~PromptPath();
     bool init(const MuseGlimmerModel& m, std::string& err);
-    /// The device bytes init takes for a model of geometry `g`.
-    static uint64_t bytes(const Geometry& g);
+    /// The device bytes init takes for a model of geometry `g` (with `drafter` when the drafter runs, plus STQ prompt scratch when `has_stq`).
+    static uint64_t bytes(const Geometry& g, bool drafter, bool has_stq = false);
     /// One chunk: `rows` (at most kChunk) tokens at positions pos0.. through every layer, their keys and values written to
     /// `caches` ([layer]); no head. Queued on `st`; `tokens` are host memory, staged before the call returns. `paced`: decode
     /// windows run beside it (PrefillRequest::beside): its layers go out a slice at a time against the step budget
@@ -51,9 +52,9 @@ public:
     cudaStream_t beside_stream() const { return beside_; }
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
     /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
-    /// On a split's later card the tap's rows go to the main card's path (taps_to) and its block runs there, in j order.
+    /// On a split's later card the tap's packed rows go to the main card's path (taps_to) and its block runs there, in j order.
     void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
-    /// [split] A later card's taps: into the main card's path `main` (its x_rows() as their staging) on `main_st`.
+    /// [split] A later card's taps: into the main card's activation buffer on `main_st`.
     void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
@@ -63,12 +64,15 @@ public:
     void forward(int l0, int l1, int rows, int64_t pos0, const int32_t* pos, const std::vector<SegKv>& caches, cudaStream_t st,
                  bool paced);
     float* x_rows() const { return x_; }       ///< the residual rows [kChunk][E] (fp32)
+    float* xn_rows() const { return tmp_; }    ///< the next STQ layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
 private:
+    /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
+    void project_tap(int j, int rows, cudaStream_t st);
     struct Carve;
-    void layout(Carve& c, const Geometry& g);
+    void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
     /// cores.
     void product(const Mat& w, float* y, int64_t ld, const void* act, int rows, cudaStream_t st);
@@ -84,6 +88,7 @@ private:
     float* gs_ = nullptr;                                       // and its token scales [C]
     void* a4d_ = nullptr;                                       // the SwiGLU as the down product's FP4 input [C][n_ff]
     float* gsd_ = nullptr;                                      // and its token scales [C]
+    StqPromptScratch stq_;                                      // dense STQ prompt scratch (carved from base_ when has_stq)
     uint16_t* wb_ = nullptr;                                    // product's (the drafter's matrices)
     static constexpr size_t kBlasWorkspace = 32u << 20;
     void* blas_ = nullptr;                                      // cublasHandle_t
