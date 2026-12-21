@@ -20,6 +20,7 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 using namespace basalt;
 
@@ -35,6 +36,40 @@ void need(const model::Result& e, const char* what) {
     if (!e.ok()) {
         std::fprintf(stderr, "%s: %s\n", what, e.message.c_str());
         std::exit(1);
+    }
+}
+
+// With the same causal prefix each row must have exactly the same logits in either width, across the attention groups.
+void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
+    req.sessions = 1;
+    req.kv = "int8";
+    model::Started solo;
+    need(adapter.start(req, solo), "start solo");
+    model::ModelSession& s = *solo.sessions.front();
+    need(s.prepare(), "prepare solo");
+    need(s.kv_back(256), "kv_back solo");
+    check(s.max_lookup_window() == 32 && s.max_window() == 16, "solo lookup leaves the neural block unchanged");
+    const int vocab = solo.model->desc().n_vocab;
+    std::vector<float> ref((size_t) vocab * 32), row(vocab);
+    int32_t tokens[32], picks[32];
+    for (int i = 0; i < 32; ++i) tokens[i] = 1 + (i * 3967) % vocab;
+    const auto read = [&](int pos, int n) {
+        model::DecodeRequest r;
+        r.tokens = tokens + pos, r.n_tokens = n, r.pos = pos, r.row_tokens = picks + pos;
+        need(s.decode_window(r), "verify lookup");
+    };
+    for (int pos : {0, 16}) {
+        read(pos, 16);
+        for (int i = 0; i < 16; ++i) need(s.copy_logits(i, ref.data() + (size_t) (pos + i) * vocab), "copy block logits");
+    }
+    for (int n : {17, 31, 32, 32}) {
+        read(0, n);
+        bool exact = true;
+        for (int i = 0; i < n; ++i) {
+            need(s.copy_logits(i, row.data()), "copy lookup logits");
+            exact &= std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+        }
+        check(exact, "every logit matches the two blocks at lookup width " + std::to_string(n));
     }
 }
 
@@ -69,6 +104,7 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
+    if (!is_stq) check_lookup(*a, req);
     model::Started started;
     need(a->start(req, started), "start");
     check(started.sessions.size() == 2, "two sessions start");

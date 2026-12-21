@@ -64,7 +64,7 @@ struct Shared {
     wg::Workspace ws;                                                    // the products' split-K sums
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
-    float* hraw = nullptr;                                               // the head's rows [R][vocab rows]
+    float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
@@ -149,6 +149,11 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    int window_limit(int64_t pos) const override {
+        // Extra guesses must fit in the mapped pages. A normal window takes care of growth.
+        return max_lookup_window() > kRows && pooled_[0].growth(pos + kLookupRows) != 0 ? kRows : 0;
+    }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`

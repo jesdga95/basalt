@@ -99,7 +99,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;
-            c.m[0] = {hm.w, hm.rows, hm.scale, d.hraw, hm.rows};
+            c.m[0] = {hm.w, hm.rows, hm.scale, sh.hraw, hm.rows};
             wg::gemm(c, d.act, Rh, sh.ws, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
@@ -115,7 +115,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             DraftState& ds = *ss[act[a0 + (size_t) k]]->ds_;
             const int64_t row = h0[k];
             const int depth = h0[k + 1] - h0[k];
-            bk::row_logprobs(d.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
+            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + r0[k] + 1, dg.top_k, d.lp,
                              d.lp_scratch, s, m_.head().rows);
             if (tree) {
                 // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.

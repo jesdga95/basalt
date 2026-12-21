@@ -12,8 +12,9 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        const int n = std::min(kRows, r.n_tokens - t0);
+    const int cap = m_.verify_rows();
+    for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
+        const int n = std::min(cap, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
@@ -182,7 +183,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     int32_t t = 0;
-    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e))
+    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
     token = t;
     return {};
@@ -191,7 +192,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
     return {};
 }

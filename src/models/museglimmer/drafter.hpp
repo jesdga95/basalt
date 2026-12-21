@@ -65,7 +65,6 @@ struct DraftScratch {
     float *x = nullptr, *xn = nullptr, *dyn = nullptr, *bh = nullptr, *bq = nullptr, *bk = nullptr, *bv = nullptr;
     float *bqo = nullptr, *battn = nullptr, *bao = nullptr, *tmp = nullptr, *h = nullptr;
     void *act = nullptr, *act_h = nullptr;   ///< bf16 rows of the products' inputs [kRows][max(E, qd, ff)]
-    float* hraw = nullptr;                   ///< the head's rows [kRows][vocab rows]
     float *sel = nullptr, *lp = nullptr, *lp_scratch = nullptr;
     float* pairs = nullptr;                  ///< a block's selector dots of every candidate pair (candidate_path_pair_floats)
     int32_t *tok = nullptr, *bpos = nullptr;
@@ -209,10 +208,10 @@ inline void note_commit(DraftState& ds, int64_t pos, int n) {
 
 /// The scratch for a forward of R rows, one allocation each through `a` (bytes -> pointer; a counting `a` sizes it).
 template <class A>
-void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
+void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, int64_t B, A&& a) {
     const DraftGeometry& d = g.draft;
-    // a pass's blocks side by side (batch_draft.cpp): R rows; a block's draft path at a time: kRows
-    const int64_t E = g.n_embd, B = R, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
+    // The taps consume R target rows. A pass through the drafter takes B rows, one block for a lone session.
+    const int64_t E = g.n_embd, qd = (int64_t) d.n_head * d.hd, kd = (int64_t) d.n_kv * d.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     auto i = [&](int64_t n) { return (int32_t*) a((size_t) n * 4); };
     s.dacc = f(R * E), s.dtmp = f(R * E);
@@ -225,7 +224,6 @@ void lay_draft(DraftScratch& s, const Geometry& g, int64_t R, A&& a) {
     s.battn = f((int64_t) kernels::gqa_decode_scratch_floats(s.att_cells, (int) B, d.n_head, d.hd));
     s.act = a((size_t) B * std::max<int64_t>({E, qd, d.n_ff}) * 2);
     s.act_h = a((size_t) B * d.n_ff * 2);
-    s.hraw = f(B * g.vocab_rows());
     s.sel = f(B * d.rank);
     s.lp = f(kRows * kernels::kLogprobStride);
     s.lp_scratch = f((int64_t) kernels::row_logprobs_scratch_floats(kRows, g.n_vocab));

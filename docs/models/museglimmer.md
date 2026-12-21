@@ -117,7 +117,9 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token.
+so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
+`--spec 16` can verify up to 32 rows when the generated text repeats or follows a series and the KV pages are already
+mapped. The target checks every proposal. Sampling and grammars keep the regular window.
 
 ## Images and video
 
