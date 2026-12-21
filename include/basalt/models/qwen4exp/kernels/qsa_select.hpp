@@ -12,7 +12,7 @@
 //   qsa_block_topk   : one block per query; a 4-pass radix select over the query's n_bid + 1 blocks, each
 //                      weighted by its cell count, then the cells emitted in ascending order with ties to the
 //                      lowest index - the same selection as topk_kernel, over a quarter of the elements.  On devices with
-//                      thread-block clusters a call of up to 16 queries runs it on a cluster of 8 CTAs per query: the same ids.
+//                      thread-block clusters a call that fits in one wave runs on a cluster of 8, 4 or 2 CTAs per query: the same ids.
 //
 // Queries carry their own step record (pos, n_kv, n_bid, width) as everywhere else in QSA.
 #pragma once
@@ -70,11 +70,14 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
                                                    ///< chosen by this, not by the capacity max_blocks (a long
                                                    ///< --max-context otherwise sends every short prompt to the slow one).
                                                                                                       ///< Omit it for captured graphs whose context can grow after capture.
-/// The same ids on a thread-block cluster of 8 CTAs per query (needs thread-block clusters). qsa_block_topk takes it for calls
-/// of up to 16 queries. False (nothing launched) where it cannot run: a device without
-/// thread-block clusters, or a capacity of more than 65,535 blocks a CTA (16-bit counts between the CTAs). Capturable.
+/// The same ids on a thread-block cluster of 8, 4 or 2 CTAs per query (needs thread-block clusters). qsa_block_topk
+/// picks the widest cluster size that fits `nq` in one active wave on the current device (from
+/// cudaOccupancyMaxActiveClusters), falling back to one CTA per query above that. `cluster_size` 0 chooses the
+/// one-wave cluster size automatically (clamping to the smallest supported cluster for larger direct calls); 8, 4 or 2
+/// forces that size. False (nothing launched) where it cannot run: a device without thread-block clusters, an invalid
+/// `cluster_size`, or a capacity past the cluster's block reach (~2M cells). Capturable.
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                            const QsaShapes& s, int32_t* ids, void* stream);
+                            const QsaShapes& s, int32_t* ids, void* stream, int cluster_size = 0);
 /// The original kernel (256 threads, one shared histogram, keys read from memory on every radix pass), for tests and
 /// The same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

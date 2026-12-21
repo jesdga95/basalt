@@ -27,7 +27,7 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? std::max<int64_t>(b.max_window(), b.max_verify_window()) : (int64_t) b.max_window();
+    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);
@@ -299,7 +299,10 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-        drafted = b.draft_next(T, a, e0, TB, from_sfx || from_grammar, hold, gguard != nullptr && gguard->on(), will_draft, after_launch);
+            const bool grammar_window = gguard != nullptr && gguard->on();
+            const bool seed_slot = first_win && !grammar_dead && !grammar_window && a == e0 && runtime_.admit_slot == 0 &&
+                                   runtime_.o.batch == 1 && rr.can_seed_slot(runtime_.admit_max_new);
+            drafted = b.draft_next(T, a, e0, from_sfx && sfx_match == 0, grammar_window, will_draft, seed_slot, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();

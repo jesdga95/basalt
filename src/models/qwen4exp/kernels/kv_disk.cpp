@@ -21,6 +21,7 @@ namespace {
 
 constexpr int64_t kFlushBatchBlocks = kKvDiskFlushBatchBlocks;   // 1 MiB contiguous aligned DirectFile writes
 constexpr uint32_t kMaxReadInFlight = kKvDiskMaxReadInFlight;    // bounded async DirectFile read queue depth
+constexpr uint32_t kMaxCoalesceBlocks = 64;                      // 256 KiB cap per contiguous DirectFile read
 constexpr int kDirectWorkers = 4;
 
 template <typename T>
@@ -49,6 +50,42 @@ template <typename T>
 void free_mapped(T*& h, T*& d) {
     if (h != nullptr) {
         cudaFreeHost(h);
+        h = nullptr;
+    }
+    d = nullptr;
+}
+
+bool alloc_direct_mapped(size_t bytes, uint8_t** out_h, uint8_t** out_d, std::string& err, const char* label) {
+    void* h = platform::DirectFile::alloc_aligned(bytes);
+    if (h == nullptr) {
+        err = std::string(label) + ": aligned allocation failed";
+        return false;
+    }
+    std::memset(h, 0, bytes);
+    const cudaError_t e1 = cudaHostRegister(h, bytes, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    if (e1 != cudaSuccess) {
+        (void) cudaGetLastError();
+        platform::DirectFile::free_aligned(h);
+        err = std::string(label) + ": cudaHostRegister: " + cudaGetErrorString(e1);
+        return false;
+    }
+    void* d = nullptr;
+    const cudaError_t e2 = cudaHostGetDevicePointer(&d, h, 0);
+    if (e2 != cudaSuccess) {
+        if (cudaHostUnregister(h) != cudaSuccess) (void) cudaGetLastError();
+        platform::DirectFile::free_aligned(h);
+        err = std::string(label) + ": cudaHostGetDevicePointer: " + cudaGetErrorString(e2);
+        return false;
+    }
+    *out_h = static_cast<uint8_t*>(h);
+    *out_d = static_cast<uint8_t*>(d);
+    return true;
+}
+
+void free_direct_mapped(uint8_t*& h, uint8_t*& d) {
+    if (h != nullptr) {
+        if (cudaHostUnregister(h) != cudaSuccess) (void) cudaGetLastError();
+        platform::DirectFile::free_aligned(h);
         h = nullptr;
     }
     d = nullptr;
@@ -119,16 +156,21 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
         return true;
     };
 
+    const size_t stage_code_bytes = (size_t) staging_blocks_ * kKvDiskPageBytes;
     if (!alloc_pin(1, &h_doorbell_, &d_doorbell_, "kv_disk doorbell") ||
         !alloc_pin(staging_blocks_, &h_miss_blocks_, &d_miss_blocks_, "kv_disk miss_blocks") ||
         !alloc_pin(staging_blocks_, &h_miss_slots_, &d_miss_slots_, "kv_disk miss_slots") ||
-        !alloc_pin((size_t) staging_blocks_ * kKvDiskPageBytes, &h_stage_codes_, &d_stage_codes_, "kv_disk stage_codes") ||
         !alloc_pin((size_t) staging_blocks_ * 2 * (size_t) half_scale_elems_, &h_stage_scales_, &d_stage_scales_,
                    "kv_disk stage_scales") ||
         !alloc_pin(n_layers_, &h_flushed_blocks_, &d_flushed_blocks_, "kv_disk flushed_blocks")) {
         cleanup_on_fail();
         return false;
     }
+    if (!alloc_direct_mapped(stage_code_bytes, &h_stage_codes_, &d_stage_codes_, err, "kv_disk stage_codes")) {
+        cleanup_on_fail();
+        return false;
+    }
+    actual_bytes_.pinned += stage_code_bytes;
     wait_abort_init();
 
     const size_t ring_idx_bytes = (size_t) staging_blocks_ * sizeof(int32_t);
@@ -152,17 +194,17 @@ bool KvDiskBacking::init(const std::string& dir, int n_layers, int64_t max_block
     }
     actual_bytes_.vram += sizeof(KvDiskDevCtl);
 
-    const size_t io_buf_bytes = (size_t) staging_blocks_ * kKvDiskPageBytes;
     const size_t flush_buf_bytes = (size_t) kFlushBatchBlocks * kKvDiskPageBytes;
-    h_io_buf_ = static_cast<uint8_t*>(platform::DirectFile::alloc_aligned(io_buf_bytes));
-    if (h_io_buf_ != nullptr) actual_bytes_.pageable += io_buf_bytes;
     h_flush_buf_ = static_cast<uint8_t*>(platform::DirectFile::alloc_aligned(flush_buf_bytes));
     if (h_flush_buf_ != nullptr) actual_bytes_.pageable += flush_buf_bytes;
-    if (h_io_buf_ == nullptr || h_flush_buf_ == nullptr) {
+    if (h_flush_buf_ == nullptr) {
         err = "kv_disk: aligned I/O buffer allocation failed";
         cleanup_on_fail();
         return false;
     }
+
+    miss_scratch_.reserve((size_t) staging_blocks_);
+    run_scratch_.reserve((size_t) staging_blocks_);
 
     layers_.assign((size_t) n_layers_, LayerState{});
     error_latched_.store(false, std::memory_order_relaxed);
@@ -185,8 +227,6 @@ void KvDiskBacking::release() {
     file_.close();
     file_path_.clear();
 
-    platform::DirectFile::free_aligned(h_io_buf_);
-    h_io_buf_ = nullptr;
     platform::DirectFile::free_aligned(h_flush_buf_);
     h_flush_buf_ = nullptr;
 
@@ -206,11 +246,15 @@ void KvDiskBacking::release() {
     free_mapped(h_doorbell_, d_doorbell_);
     free_mapped(h_miss_blocks_, d_miss_blocks_);
     free_mapped(h_miss_slots_, d_miss_slots_);
-    free_mapped(h_stage_codes_, d_stage_codes_);
+    free_direct_mapped(h_stage_codes_, d_stage_codes_);
     free_mapped(h_stage_scales_, d_stage_scales_);
     free_mapped(h_flushed_blocks_, d_flushed_blocks_);
 
     layers_.clear();
+    miss_scratch_.clear();
+    miss_scratch_.shrink_to_fit();
+    run_scratch_.clear();
+    run_scratch_.shrink_to_fit();
     actual_bytes_ = KvDiskBytes{};
     registered_ring_bytes_ = 0;
     n_layers_ = 0;
@@ -348,7 +392,6 @@ bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64
             return false;
         }
 
-        std::memcpy(h_io_buf_, h_stage_codes_, (size_t) n * kKvDiskPageBytes);
         for (int64_t i = 0; i < n; ++i) {
             const int64_t blk = b0 + off + i;
             std::memcpy(L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_,
@@ -357,7 +400,7 @@ bool KvDiskBacking::flush_from_stage(int layer, const QsaAttnPools& stage, int64
                         h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
         }
 
-        if (!file_.write_all(file_offset(layer, b0 + off), h_io_buf_, (uint32_t) (n * kKvDiskPageBytes), err)) {
+        if (!file_.write_all(file_offset(layer, b0 + off), h_stage_codes_, (uint32_t) (n * kKvDiskPageBytes), err)) {
             latch_error(err);
             return false;
         }
@@ -393,11 +436,10 @@ bool KvDiskBacking::stage_to_device(int layer, const QsaAttnPools& stage, int64_
     int64_t off = 0;
     while (off < disk_end) {
         const int64_t n = std::min<int64_t>(staging_blocks_, disk_end - off);
-        if (!file_.read_all(file_offset(layer, off), h_io_buf_, (uint32_t) (n * kKvDiskPageBytes), err)) {
+        if (!file_.read_all(file_offset(layer, off), h_stage_codes_, (uint32_t) (n * kKvDiskPageBytes), err)) {
             latch_error(err);
             return false;
         }
-        std::memcpy(h_stage_codes_, h_io_buf_, (size_t) n * kKvDiskPageBytes);
         for (int64_t i = 0; i < n; ++i) {
             const int64_t blk = off + i;
             std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
@@ -486,13 +528,13 @@ bool KvDiskBacking::prepare_decode_pos(int64_t pos, int64_t page_size, bool& rew
         if (!L.registered || blk >= L.flushed_blocks) continue;
         rewound = true;
         if (partial) {
-            if (!file_.read_all(file_offset(l, blk), h_io_buf_, (uint32_t) kKvDiskPageBytes, err)) {
+            if (!file_.read_all(file_offset(l, blk), h_flush_buf_, (uint32_t) kKvDiskPageBytes, err)) {
                 latch_error(err);
                 return false;
             }
             const int64_t slot = blk % ring_blocks_;
-            std::memcpy(L.ring_k + (size_t) slot * (size_t) half_code_bytes_, h_io_buf_, (size_t) half_code_bytes_);
-            std::memcpy(L.ring_v + (size_t) slot * (size_t) half_code_bytes_, h_io_buf_ + half_code_bytes_,
+            std::memcpy(L.ring_k + (size_t) slot * (size_t) half_code_bytes_, h_flush_buf_, (size_t) half_code_bytes_);
+            std::memcpy(L.ring_v + (size_t) slot * (size_t) half_code_bytes_, h_flush_buf_ + half_code_bytes_,
                         (size_t) half_code_bytes_);
             std::memcpy(L.ring_ks + (size_t) slot * (size_t) half_scale_elems_,
                         L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
@@ -654,32 +696,82 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
 
     bool read_ok = true;
     std::string first_err;
-    uint32_t next_submit = 0;
-    uint32_t completed = 0;
+    uint32_t next_run = 0;
+    uint32_t scales_done = 0;
+    uint32_t completed_runs = 0;
     std::string err;
 
-    while (completed < count) {
-        while (read_ok && next_submit < count && (next_submit - completed) < kMaxReadInFlight) {
-            const int32_t blk = h_miss_blocks_[next_submit];
-            if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
-                read_ok = false;
-                first_err = "kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk);
-                break;
+    miss_scratch_.resize(count);
+    int32_t prev_blk = -1;
+    bool sorted = true;
+    for (uint32_t i = 0; i < count; ++i) {
+        const int32_t blk = h_miss_blocks_[i];
+        if (blk < 0 || (int64_t) blk >= L.flushed_blocks) {
+            latch_error("kv_disk: read requested for out-of-range or un-flushed block " + std::to_string(blk));
+            return;
+        }
+        if (blk < prev_blk) sorted = false;
+        prev_blk = blk;
+        miss_scratch_[i] = ((uint64_t) (uint32_t) blk << 32) | (uint64_t) (uint32_t) h_miss_slots_[i];
+    }
+    if (!sorted) std::sort(miss_scratch_.begin(), miss_scratch_.end());
+
+    run_scratch_.clear();
+    for (uint32_t r = 0; r < count;) {
+        const int32_t start_blk = (int32_t) (miss_scratch_[r] >> 32);
+        uint32_t len = 1;
+        while (r + len < count && len < kMaxCoalesceBlocks &&
+               (int32_t) (miss_scratch_[r + len] >> 32) == start_blk + (int32_t) len) {
+            ++len;
+        }
+        run_scratch_.push_back(((uint64_t) r << 32) | (uint64_t) len);
+        r += len;
+    }
+    const uint32_t n_runs = (uint32_t) run_scratch_.size();
+
+    platform::ReadRequest reqs[kMaxReadInFlight];
+    platform::Completion comps[128];
+
+    while (completed_runs < n_runs) {
+        if (read_ok && next_run < n_runs && (next_run - completed_runs) < kMaxReadInFlight) {
+            const uint32_t room = kMaxReadInFlight - (next_run - completed_runs);
+            const uint32_t want = std::min<uint32_t>(n_runs - next_run, room);
+            for (uint32_t i = 0; i < want; ++i) {
+                const uint32_t r_idx = next_run + i;
+                const uint32_t start = (uint32_t) (run_scratch_[r_idx] >> 32);
+                const uint32_t n_blks = (uint32_t) (run_scratch_[r_idx] & 0xFFFFFFFFull);
+                const int32_t blk0 = (int32_t) (miss_scratch_[start] >> 32);
+                reqs[i] = platform::ReadRequest{
+                    file_offset((int) layer, blk0),
+                    h_stage_codes_ + (size_t) start * kKvDiskPageBytes,
+                    n_blks * (uint32_t) kKvDiskPageBytes,
+                    (uint64_t) r_idx,
+                };
             }
-            uint8_t* dst = h_io_buf_ + (size_t) next_submit * kKvDiskPageBytes;
-            if (!file_.submit(file_offset((int) layer, blk), dst, (uint32_t) kKvDiskPageBytes, (uint64_t) next_submit,
-                              err)) {
+            const size_t n_acc = file_.submit_batch(reqs, want, err);
+            next_run += (uint32_t) n_acc;
+            if (n_acc < want) {
                 read_ok = false;
-                first_err = "kv_disk: DirectFile::submit failed: " + err;
-                break;
+                if (first_err.empty()) first_err = "kv_disk: DirectFile::submit_batch failed: " + err;
             }
-            ++next_submit;
         }
 
-        if (completed == next_submit && !read_ok) break;
+        const uint32_t scales_target = (next_run < n_runs) ? (uint32_t) (run_scratch_[next_run] >> 32) : count;
+        if (scales_done < scales_target) {
+            for (; scales_done < scales_target; ++scales_done) {
+                const uint64_t packed = miss_scratch_[scales_done];
+                const int32_t blk = (int32_t) (packed >> 32);
+                if (!sorted) h_miss_slots_[scales_done] = (int32_t) (packed & 0xFFFFFFFFull);
+                std::memcpy(h_stage_scales_ + (size_t) scales_done * 2 * (size_t) half_scale_elems_,
+                            L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+                std::memcpy(h_stage_scales_ + ((size_t) scales_done * 2 + 1) * (size_t) half_scale_elems_,
+                            L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
+            }
+        }
 
-        platform::Completion comps[64];
-        const int n = file_.wait(comps, 64, 5000);
+        if (completed_runs == next_run && !read_ok) break;
+
+        const int n = file_.wait(comps, 128, 5000);
         if (n < 0) {
             read_ok = false;
             if (first_err.empty()) first_err = "kv_disk: DirectFile::wait failed";
@@ -695,29 +787,25 @@ void KvDiskBacking::handle_read_batch(uint32_t layer, uint32_t count) {
         }
         for (int j = 0; j < n; ++j) {
             if (comps[j].tag == platform::DirectFile::WAKE_TAG) continue;
-            if (!comps[j].ok || comps[j].bytes != (uint32_t) kKvDiskPageBytes) {
+            const uint64_t r_idx = comps[j].tag;
+            const uint32_t expect = (r_idx < (uint64_t) n_runs)
+                                        ? (uint32_t) (run_scratch_[(size_t) r_idx] & 0xFFFFFFFFull) *
+                                              (uint32_t) kKvDiskPageBytes
+                                        : 0u;
+            if (!comps[j].ok || expect == 0 || comps[j].bytes != expect) {
                 read_ok = false;
                 if (first_err.empty()) {
                     first_err = "kv_disk: short or failed disk read (bytes=" + std::to_string(comps[j].bytes) +
                                 ", " + platform::os_error_text(comps[j].os_error) + ")";
                 }
             }
-            ++completed;
+            ++completed_runs;
         }
     }
 
     if (!read_ok) {
         latch_error(first_err);
         return;
-    }
-
-    std::memcpy(h_stage_codes_, h_io_buf_, (size_t) count * kKvDiskPageBytes);
-    for (uint32_t i = 0; i < count; ++i) {
-        const int32_t blk = h_miss_blocks_[i];
-        std::memcpy(h_stage_scales_ + (size_t) i * 2 * (size_t) half_scale_elems_,
-                    L.h_k_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
-        std::memcpy(h_stage_scales_ + ((size_t) i * 2 + 1) * (size_t) half_scale_elems_,
-                    L.h_v_scale.data() + (size_t) blk * (size_t) half_scale_elems_, (size_t) half_scale_bytes_);
     }
 
     {

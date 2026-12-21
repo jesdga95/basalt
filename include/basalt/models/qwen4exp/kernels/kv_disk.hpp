@@ -29,7 +29,7 @@ inline constexpr int64_t kKvDiskMaxWindowBlocks = 4112;
 inline constexpr uint64_t kKvDiskWaitTimeoutNs = 30000000000ull;
 /// Contiguous aligned DirectFile write batch (1 MiB) and the bounded async read queue depth (kv_disk.cpp).
 inline constexpr int64_t kKvDiskFlushBatchBlocks = 256;
-inline constexpr uint32_t kKvDiskMaxReadInFlight = 64;
+inline constexpr uint32_t kKvDiskMaxReadInFlight = 256;
 
 /// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
 /// Padded so req_seq and done_seq sit on separate 64-byte cache lines.
@@ -74,7 +74,6 @@ inline KvDiskBytes kv_disk_bytes(const QsaShapes& s, int n_layers, int64_t max_b
                (uint64_t) staging_blocks * kKvDiskPageBytes +
                (uint64_t) staging_blocks * 2 * half_scale_bytes + (uint64_t) n_layers * sizeof(int64_t);
     b.pageable = (uint64_t) n_layers * (uint64_t) max_blocks * 2 * half_scale_bytes +   // per-layer scale tables
-                 (uint64_t) staging_blocks * kKvDiskPageBytes +                          // h_io_buf_
                  (uint64_t) kKvDiskFlushBatchBlocks * kKvDiskPageBytes;                  // h_flush_buf_
     b.vram = (uint64_t) staging_blocks * 2 * sizeof(int32_t) + sizeof(KvDiskDevCtl);     // ring index buffers + dev ctl
     return b;
@@ -226,9 +225,10 @@ private:
     int32_t* d_ring_slots_ = nullptr;
     KvDiskDevCtl* d_dev_ctl_ = nullptr;
 
-    // 4KB-aligned host buffers for DirectFile I/O (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
-    uint8_t* h_io_buf_ = nullptr;
+    // 4KB-aligned host buffer for DirectFile write batching (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
     uint8_t* h_flush_buf_ = nullptr;
+    std::vector<uint64_t> miss_scratch_;   ///< pre-reserved (blk, slot) pairs for worker_loop sorting
+    std::vector<uint64_t> run_scratch_;    ///< pre-reserved (start, n_blocks) runs for worker_loop coalescing
 
     std::vector<LayerState> layers_;
 
