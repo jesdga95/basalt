@@ -5,7 +5,7 @@ import queue
 import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
-from serve.engine.errors import EngineDied
+from serve.engine.errors import EngineDied, EngineError
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
 from serve.prompt import PromptText, room_error
 
@@ -113,7 +113,7 @@ class EngineBatch:
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
-        slot, slot_gen, gen0, reserved, reserved_gen = None, None, None, None, None
+        slot, slot_gen, reserved, reserved_gen = None, None, None, None
         solo_slot, run0, admit0, run_size, ctl_epoch = None, 0, 0, 0, 0
         phase = "none"            # solo -> admit -> slot; "none" once the engine is done with it
         stop_sent = False
@@ -416,8 +416,6 @@ class EngineBatch:
                     self._carry_run(carry, first, last0, True)
                     stamp_eff()
                     return
-                notok = bool(self._ctl_result and len(self._ctl_result) > 2 and self._ctl_result[2])
-                gen0 = len(out) if notok else len(out) - 1  # the admission's token, if any; the slot feeds it first
                 going_solo = False
                 slot_lp: list = []                       # BP lines waiting for their BT line
                 proc, q = self.proc, self.slot_q[slot]
@@ -473,12 +471,21 @@ class EngineBatch:
                         f = line.split()
                         self._note_bdone(slot, f)
                         self._bdone_last(f)
+                        # BDONE includes the admission's token, if any. The control channel may already
+                        # belong to another request, so count from this BGEN, including any T before BADM.
+                        received = len(out) - admit0
+                        if len(f) < 4 or not f[2].isdigit():
+                            raise EngineError(f"slot {slot} sent an invalid BDONE")
+                        if not cancel.is_set() and f[3] not in ("error", "room"):
+                            if int(f[2]) != received:
+                                raise EngineError(f"slot {slot} ended with {f[3]} after {f[2]} tokens, received {received}")
+                            if f[3] == "cancel" and not (stop_sent or going_solo):
+                                raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
                         # the slot holds the prompt and every token fed (all but the last)
-                        self._hold(slot, size() + len(out) - gen0 - 1 if len(out) > gen0 else 0,
-                                   cancelled=cancel.is_set())
+                        self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
                         note(slot)
                         self.stamp_slot(stamps, slot)       # this request's next pass looks for its conversation here
-                        again = (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < cap_limit
+                        again = (going_solo and f[3] == "cancel" and not cancel.is_set() and len(out) < cap_limit
                                  and not (out and out[-1] in self.eos_ids())
                                  and not (stop_soon is not None and stop_soon.is_set()))
                         self._carry_run(carry, first, last0, not again)
@@ -491,7 +498,7 @@ class EngineBatch:
                                 with self.slot_cv:
                                     self.slot_busy[slot] = False
                                     self.slot_cv.notify_all()
-                            slot, slot_gen, gen0 = None, None, None
+                            slot, slot_gen = None, None
                             extra, left = list(out), cap_limit - len(out)
                             solo_again += 1
                             break
