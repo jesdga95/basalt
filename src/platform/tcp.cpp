@@ -42,7 +42,7 @@ bool init(std::string& err) {
     return false;
 }
 bool nonblocking(Socket s) { u_long on = 1; return ioctlsocket(s, FIONBIO, &on) == 0; }
-Socket make_socket() { return WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_NO_HANDLE_INHERIT); }
+Socket make_socket() { return WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT); }
 #else
 using Socket = int;
 using SockLen = socklen_t;
@@ -78,15 +78,19 @@ bool configure(Socket s, std::string& err) {
     if (nonblocking(s) && setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*) &on, sizeof(on)) == 0) return true;
     return fail(err, "configure", error_code());
 }
-bool wait(Socket s, bool writing, TcpDeadline deadline, std::string& err) {
+bool wait(Socket s, bool writing, TcpDeadline deadline, std::string& err,
+          const std::atomic<bool>* stopped = nullptr) {
     for (;;) {
+        if (stopped && stopped->load()) { err = "TCP stream shut down"; return false; }
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) { err = "TCP deadline expired"; return false; }
         const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
         const int timeout = (int) std::min<int64_t>(left + 1, INT_MAX);
 #if defined(_WIN32)
         WSAPOLLFD item{s, (SHORT) (writing ? POLLWRNORM : POLLRDNORM), 0};
-        const int n = WSAPoll(&item, 1, timeout);
+        // Winsock need not wake a pending poll on local shutdown. Bound cancellation latency
+        // without shortening the caller's deadline for quiet, healthy connections.
+        const int n = WSAPoll(&item, 1, stopped ? std::min(timeout, 20) : timeout);
 #else
         pollfd item{s, (short) (writing ? POLLOUT : POLLIN), 0};
         const int n = poll(&item, 1, timeout);
@@ -117,16 +121,22 @@ bool parse_tcp_endpoint(const std::string& text, TcpEndpoint& out, std::string& 
 }
 
 TcpStream::~TcpStream() { close(); }
-TcpStream::TcpStream(TcpStream&& other) noexcept : handle_(std::exchange(other.handle_, kInvalid)) {}
+TcpStream::TcpStream(TcpStream&& other) noexcept
+    : handle_(std::exchange(other.handle_, kInvalid)), stopped_(other.stopped_.load()) {}
 TcpStream& TcpStream::operator=(TcpStream&& other) noexcept {
-    if (this != &other) { close(); handle_ = std::exchange(other.handle_, kInvalid); }
+    if (this != &other) {
+        close();
+        handle_ = std::exchange(other.handle_, kInvalid);
+        stopped_.store(other.stopped_.load());
+    }
     return *this;
 }
 void TcpStream::close() noexcept {
     if (valid()) close_socket(socket_of(std::exchange(handle_, kInvalid)));
+    stopped_.store(false);
 }
 void TcpStream::shutdown() noexcept {
-    if (!valid()) return;
+    if (!valid() || stopped_.exchange(true)) return;
 #if defined(_WIN32)
     ::shutdown(socket_of(handle_), SD_BOTH);
 #else
@@ -160,9 +170,9 @@ bool TcpStream::read_exact(void* data, size_t bytes, TcpDeadline deadline, std::
     if (!valid() || (bytes && !data)) { err = "invalid TCP read"; return false; }
     auto* dst = (char*) data;
     while (bytes) {
-        if (!wait(socket_of(handle_), false, deadline, err)) return false;
+        if (!wait(socket_of(handle_), false, deadline, err, &stopped_)) return false;
         const int n = (int) recv(socket_of(handle_), dst, (int) std::min<size_t>(bytes, INT_MAX), 0);
-        if (n == 0) { err = "TCP peer closed"; return false; }
+        if (n == 0) { shutdown(); err = "TCP peer closed"; return false; }
         if (n < 0) { const int code = error_code(); if (retry(code)) continue; return fail(err, "read", code); }
         dst += n;
         bytes -= (size_t) n;
@@ -174,6 +184,7 @@ bool TcpStream::probe_input(bool& ready,std::string& err) {
     if(!valid()) {err="TCP stream is closed";return false;}
     char byte=0;
     const int n=(int)::recv(socket_of(handle_),&byte,1,MSG_PEEK);
+    if(n==0) shutdown();
     if(n>=0) {ready=true;return true;}
     const int code=error_code();
     if(retry(code)) return true;
@@ -183,7 +194,7 @@ bool TcpStream::write_all(const void* data, size_t bytes, TcpDeadline deadline, 
     if (!valid() || (bytes && !data)) { err = "invalid TCP write"; return false; }
     const auto* src = (const char*) data;
     while (bytes) {
-        if (!wait(socket_of(handle_), true, deadline, err)) return false;
+        if (!wait(socket_of(handle_), true, deadline, err, &stopped_)) return false;
 #if defined(_WIN32)
         const int flags = 0;
 #else

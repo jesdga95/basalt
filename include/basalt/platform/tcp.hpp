@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,8 @@ private:
     friend class TcpListener;
     static constexpr uintptr_t kInvalid = ~(uintptr_t) 0;
     uintptr_t handle_ = kInvalid;
+    // The worker protocol has no half-close. EOF and local shutdown both end the session.
+    std::atomic<bool> stopped_{false};
 };
 
 class TcpListener {
