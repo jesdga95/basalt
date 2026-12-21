@@ -788,8 +788,9 @@ void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps,
+    // Four independent token warps per block for FP32 normalization.
+    const unsigned grid = (unsigned) (padded(rows) / 4);
+    quantize_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps,
                                                                    (float*) nullptr, nullptr, input_scale);
     ck(cudaGetLastError(), "rms_norm_quantize_static");
 }
@@ -818,8 +819,9 @@ void rms_norm_quantize(const float* x, const float* w, float eps, int64_t rows, 
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
-    quantize_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);
+    // Four independent token warps per block for FP32 normalization.
+    const unsigned grid = (unsigned) (padded(rows) / 4);
+    quantize_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(x, codes, scales, gs, (int) cols, cols, rows, w, eps, xn);
     ck(cudaGetLastError(), "rms_norm_quantize");
 }
 

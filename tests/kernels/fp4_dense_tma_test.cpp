@@ -233,6 +233,14 @@ int main(int argc, char** argv) {
         for (float v : gs_h) gs_fin &= std::isfinite(v);
         norm_same = gs_fin && host_copy((const uint8_t*) act, fd::act_bytes(T, K)) == host_copy((const uint8_t*) act2, fd::act_bytes(T, K)) &&
                     gs_h == gs2_h;
+        float* fixed = dev_copy(std::vector<float>{0.0007f});
+        fd::rms_norm_quantize_static(dx, dnw, 1e-6f, T, K, fixed, act, gs, nullptr);
+        fd::quantize_static(dxn, T, K, K, fixed, act2, gs2, nullptr);
+        ck(cudaDeviceSynchronize(), "sync static norm_quantize");
+        norm_same &= host_copy((const uint8_t*) act, fd::act_bytes(T, K)) ==
+                         host_copy((const uint8_t*) act2, fd::act_bytes(T, K)) &&
+                     host_copy(gs, T) == host_copy(gs2, T);
+        cudaFree(fixed);
         std::printf("fp4 dense rms_norm_quantize: codes and scales %s\n", norm_same ? "bitwise quantize's of its normed rows" : "DIFFER");
     }
     // SwiGLU's per-token amax: quantize_amax of its output gives quantize's codes and scales, reading the rows once
