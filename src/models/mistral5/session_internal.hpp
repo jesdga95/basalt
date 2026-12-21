@@ -181,7 +181,7 @@ public:
         if (m_.drafts() != 3 || rows < 2) return fallback;
         return accepted == 0 ? 2 : 3;
     }
-    std::pair<int, int> routed_experts() const override { return {g_.n_used, g_.n_expert}; }
+    std::pair<int, int> routed_experts() const override { return {g_.n_expert, g_.n_used}; }
     // the rounds shaped by what they measured: a draft row runs where the round's cost model says it pays (the drafter's
     // history follows every kept row, drafted or not)
     bool measured_rounds() const override { return true; }

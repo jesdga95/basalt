@@ -29,6 +29,8 @@ namespace cpu = kernels::cpu;
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
+// A new window wakes the thread. Keep polling for device writes, but less often after a quiet second.
+constexpr std::chrono::milliseconds kIdleAfter{1000}, kIdleNap{20};
 }  // namespace
 
 struct TierExperts::Impl {
@@ -294,7 +296,8 @@ struct TierExperts::Impl {
             if (now - busy < kSpin) continue;
             std::unique_lock<std::mutex> lk(nap_mu);
             napping.store(true, std::memory_order_seq_cst);
-            nap_cv.wait_for(lk, kNap, [&] {
+            const auto nap = now - busy < kIdleAfter ? kNap : kIdleNap;
+            nap_cv.wait_for(lk, nap, [&] {
                 return wakes.load(std::memory_order_seq_cst) != seen || stop.load(std::memory_order_relaxed) ||
                        ring.load(std::memory_order_acquire) != 0;
             });

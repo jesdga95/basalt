@@ -300,7 +300,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    w.T = std::max(1, std::min(is_tree || w.cost_planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
@@ -332,7 +332,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
                 const auto pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
                     : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
-                if (pk.lookup) {
+                if (pk.lookup && (!(w.cost_planned && own > 0) || pk.t >= w.T)) {
                     w.T = std::min(pk.t, lookup);
                     w.from_sfx = true;
                     if (sampled && w.T == 4 && w.match >= 24 && got >= 15 && bpolicy->lookup_rate(w.match) >= 0.90)
