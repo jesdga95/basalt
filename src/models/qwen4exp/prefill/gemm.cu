@@ -239,7 +239,7 @@ cublasLtHandle_t g_pin_lt = nullptr;   // made on the main card (CUDA 0): the he
 // 13.11 on sm_120: five of the eight 640 x 2560 candidates do).  RowCheck runs a candidate on random operands at
 // ROW_T rows, then again with row r moved to (r + 7) % ROW_T, and compares the bits row by row.  Its buffers live
 // on the main card for the whole candidate scan; when they cannot be had, the check passes every candidate and the
-// first split-K 1 candidate valid at every width is pinned.
+// first split-K 1 candidate valid at every width is pinned, with a warning.
 constexpr int64_t ROW_T = 64;
 
 struct RowCheck {
@@ -359,6 +359,9 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
         return true;
     };
     RowCheck rows(dt, N, K, ldy, ws);
+    if (!rows.usable)
+        basalt::log::warn("basalt", "prefill gemm: no memory for the row check of a %lld x %lld product: its pinned "
+                                    "algorithm is not checked for row-place invariance", (long long) N, (long long) K);
     for (int i = 0; ok && i < got && !found; i++) {    // the best that keeps the K reduction in one pass
         int sp = 0;
         size_t ret = 0;
