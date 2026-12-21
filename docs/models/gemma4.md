@@ -97,7 +97,7 @@ between the windows). One request runs at a time unless `--max-running N` asks f
 | 12B | 32 GB | 11.5 GiB | 262,144 (15.2 GiB left free) | 262,144 (16.4 GiB left free) |
 | 12B | 16 GB | 11.5 GiB | about 73,700 | about 192,500 |
 
-The 31B's weights do not fit a 16 GB card.
+The 31B's weights do not fit a 16 GB card. Two 16 GB cards run it (next section).
 
 ## Two cards
 
@@ -114,6 +114,8 @@ its own expert tier. Both tiers share one CPU worker pool. The split does not ac
 Both cards back the same token positions. `--kv-pool full` reserves the whole context for every requested slot. A numeric
 floor reserves whole conversations and one partial conversation. The card that can hold fewer positions sets the limit for both.
 `--gpu-plan` reports the selected cards and split mode without a split memory estimate.
+On two 16 GB cards with `--kv fp8` and the drafter loaded, the 31B starts at `--max-context 114688`. At 122,880 the
+second card is 0.1 GiB short.
 
 With `--vision dynamic` the image encoder keeps no card memory beside the caches: its kernels' few MiB come out of the
 card's spare, and vision on or off give the same context.
