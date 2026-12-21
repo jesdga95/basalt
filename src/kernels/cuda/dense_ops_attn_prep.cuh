@@ -179,19 +179,21 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
 // (bitwise window_gemm's pack after mode 0)
 template <int Mode>
 __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
-                                 uint16_t* out16, int64_t T, int64_t H, int group, WindowSegs segs) {
+                                 uint16_t* out16, int64_t T, int64_t H, int group, int64_t groups, WindowSegs segs) {
     pdl_launch_dependents();
     pdl_wait();
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * H) return;
-    const int64_t t = i / H, c = i % H;
-    const int64_t groups = H / group;
-    const float* dr = dyn + t * ld_dyn;
-    float acc = (base[c] + dr[c / group]) * x[i];
-    if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
-    if constexpr (Mode == 0) out[i] = acc;
-    else if constexpr (Mode == 1) out[i] += acc;
-    else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
+    const int64_t c = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= H) return;
+    const int64_t g = group == 16 ? c >> 4 : c / group;
+    for (int64_t t = blockIdx.y; t < T; t += gridDim.y) {
+        const int64_t i = t * H + c;
+        const float* dr = dyn + t * ld_dyn;
+        float acc = (base[c] + dr[g]) * x[i];
+        if (t > seg_first(segs, (int) t)) acc += (base[H + c] + dr[groups + g]) * x[i - H];
+        if constexpr (Mode == 0) out[i] = acc;
+        else if constexpr (Mode == 1) out[i] += acc;
+        else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
+    }
 }
 
 }  // namespace

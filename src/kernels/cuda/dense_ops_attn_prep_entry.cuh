@@ -124,27 +124,32 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
     check("attn_qk_prepare_bf16");
 }
 
+// A block never spans rows. Loop only when T exceeds the grid y limit.
+static dim3 dyn_conv2_grid(int64_t T, int64_t H) {
+    return dim3(blocks_for(H), (unsigned) (T < 65535 ? T : 65535));
+}
+
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_kernel<0>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
-               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{});
+    launch_pdl(dyn_conv2_kernel<0>, dyn_conv2_grid(T, H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
+               (uint16_t*) nullptr, T, H, group, H / group, segs ? *segs : WindowSegs{});
     check("dyn_conv2");
 }
 
 void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                    int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_kernel<1>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
-               (uint16_t*) nullptr, T, H, group, segs ? *segs : WindowSegs{});
+    launch_pdl(dyn_conv2_kernel<1>, dyn_conv2_grid(T, H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out,
+               (uint16_t*) nullptr, T, H, group, H / group, segs ? *segs : WindowSegs{});
     check("dyn_conv2_add");
 }
 
 void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const float* base, void* out, int64_t T, int64_t H,
                     int group, void* stream, const WindowSegs* segs) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv2_kernel<2>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
-               (float*) nullptr, (uint16_t*) out, T, H, group, segs ? *segs : WindowSegs{});
+    launch_pdl(dyn_conv2_kernel<2>, dyn_conv2_grid(T, H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base,
+               (float*) nullptr, (uint16_t*) out, T, H, group, H / group, segs ? *segs : WindowSegs{});
     check("dyn_conv2_bf16");
 }
 

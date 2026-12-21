@@ -260,6 +260,47 @@ int main() {
             }
         report("dyn_conv2", y, want, 1e-5);
     }
+    for (const int group : {7, 16}) {
+        // Padded controls, partial blocks and a new sequence starting in the middle.
+        const int cols = group == 7 ? 546 : 6656, groups = cols / group, ld = 2 * groups + 3;
+        const size_t n = (size_t) T * cols;
+        auto x = randn(n), dyn = randn(T * ld), base = randn(2 * cols);
+        auto *dx = up(x), *dd = up(dyn), *db = up(base), *dy = up(x), *da = up(x);
+        auto* dz = up(std::vector<uint16_t>(n));
+        basalt::kernels::WindowSegs segs{};
+        segs.n = 3;
+        segs.row0[1] = 1;
+        segs.row0[2] = 5;
+        segs.row0[3] = T;
+        basalt::kernels::dyn_conv2(dx, dd, ld, db, dy, T, cols, group, S, &segs);
+        basalt::kernels::dyn_conv2_add(dx, dd, ld, db, da, T, cols, group, S, &segs);
+        basalt::kernels::dyn_conv2_bf16(dx, dd, ld, db, dz, T, cols, group, S, &segs);
+        auto y = down(dy, n), a = down(da, n);
+        auto z = down(dz, n);
+        for (int j = 0; j < segs.n; ++j) {
+            const int t = segs.row0[j], len = segs.row0[j + 1] - t;
+            const int i = t * cols;
+            basalt::kernels::dyn_conv2(dx + i, dd + t * ld, ld, db, dy + i, len, cols, group, S);
+        }
+        if (down(dy, n) != y) ++fails;
+        std::vector<double> want(n);
+        for (int t = 0; t < T; ++t) {
+            for (int c = 0; c < cols; ++c) {
+                const int i = t * cols + c, j = t * ld + c / group;
+                double v = ((double) base[c] + dyn[j]) * x[i];
+                if (t != 0 && t != 1 && t != 5) v += ((double) base[c + cols] + dyn[j + groups]) * x[i - cols];
+                want[i] = v;
+                if (z[i] != bf(y[i]) || a[i] != x[i] + y[i]) ++fails;
+            }
+        }
+        report("dyn_conv2 segments", y, want, 1e-5);
+        cudaFree(dx);
+        cudaFree(dd);
+        cudaFree(db);
+        cudaFree(dy);
+        cudaFree(da);
+        cudaFree(dz);
+    }
     {   // candidate_path against the same walk on the CPU
         const int V = 4096, R = 256, K = 64, P = 7;
         std::vector<uint16_t> pred((size_t) V * R), succ((size_t) V * R);
