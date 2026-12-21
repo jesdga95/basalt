@@ -31,6 +31,9 @@
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/prefill_index.hpp"
 
+#include "../../../kernels/cuda/mx_mma.cuh"
+
+#include <cstring>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <mma.h>
@@ -124,6 +127,62 @@ __global__ void __launch_bounds__(128) gemm_bf16_kernel(const uint16_t* __restri
         for (int c = lane; c < kGemmN; c += 32)
             if (n0 + c < out) y[(size_t) m * out + n0 + c] = cs[(16 * warp + r) * kGemmCLd + c];
     }
+}
+
+// The 32-column index projection uses two warps per 16 tokens.
+// Form the three bf16 operands in m16n8k16 lane order and keep them resident across columns.
+__global__ void __launch_bounds__(32) index_weights_kernel(const uint16_t* __restrict__ w, const float* __restrict__ x,
+                                                          int T, int in, float* __restrict__ y) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    using basalt::kernels::mxmma::mma_bf16_k16;
+    const int lane = threadIdx.x, group = lane >> 2, pair = (lane & 3) * 2;
+    const int m0 = blockIdx.y * 16;
+    const int n0 = blockIdx.x * 16;
+    float acc[2][4] = {};
+#pragma unroll 2
+    for (int k = 0; k < in; k += 16) {
+        uint32_t hi[4], mid[4], lo[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int m = m0 + group + 8 * (j & 1);
+            const int c = k + pair + 8 * (j >> 1);
+            // Repeat the last valid input row for a tail. Only live rows are stored.
+            float2 v = *reinterpret_cast<const float2*>(x + (size_t) min(m, T - 1) * in + c);
+            const __nv_bfloat162 h = __floats2bfloat162_rn(v.x, v.y);
+            const float2 h2 = __bfloat1622float2(h);
+            v.x -= h2.x;
+            v.y -= h2.y;
+            const __nv_bfloat162 b = __floats2bfloat162_rn(v.x, v.y);
+            const float2 b2 = __bfloat1622float2(b);
+            const __nv_bfloat162 l = __floats2bfloat162_rn(v.x - b2.x, v.y - b2.y);
+            memcpy(&hi[j], &h, sizeof(uint32_t));
+            memcpy(&mid[j], &b, sizeof(uint32_t));
+            memcpy(&lo[j], &l, sizeof(uint32_t));
+        }
+#pragma unroll
+        for (int u = 0; u < 2; ++u) {
+            const int n = n0 + 8 * u + group;
+            const uint16_t* row = w + (size_t) n * in + k + pair;
+            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(row);
+            const uint32_t b1 = *reinterpret_cast<const uint32_t*>(row + 8);
+            // Start each k16 step at zero, low part first, then add in fp32.
+            float part[4] = {};
+            mma_bf16_k16(part, lo, b0, b1, part);
+            mma_bf16_k16(part, mid, b0, b1, part);
+            mma_bf16_k16(part, hi, b0, b1, part);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) acc[u][i] += part[i];
+        }
+    }
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int m = m0 + group + 8 * (i >> 1), n = n0 + 8 * u + pair + (i & 1);
+            if (m < T) y[(size_t) m * 32 + n] = acc[u][i];
+        }
+    }
+#endif
 }
 
 // A row of blockDim.x 16-byte words per block.

@@ -75,7 +75,8 @@ std::vector<uint8_t> key_rows(int n, uint32_t seed) {
 
 void test_gemm(Verdict& v) {
     struct Shape { int in, out, T; };
-    for (const Shape s : {Shape{D, 512, 1}, Shape{D, 512, 70}, Shape{1280, 4096, 133}, Shape{D, 32, 64}, Shape{512, 128, 1000}}) {
+    for (const Shape s : {Shape{D, 512, 1}, Shape{D, 512, 70}, Shape{1280, 4096, 133}, Shape{D, 32, 64},
+                          Shape{D, 32, 1}, Shape{D, 32, 71}, Shape{D, 32, 1024}, Shape{512, 128, 1000}}) {
         const auto w = rand_bf16((size_t) s.out * s.in, 11, 0.03f);
         const auto x = randn((size_t) s.T * s.in, 12, 1.f);
         Dev<uint16_t> dw(w);
@@ -91,7 +92,26 @@ void test_gemm(Verdict& v) {
                 ref[(size_t) t * s.out + o] = a;
             }
         const Err e = compare(got, ref);
-        std::printf("gemm_bf16 in=%d out=%d T=%d: rms_rel %.2e\n", s.in, s.out, s.T, e.rms_rel);
+        std::printf("gemm_bf16 in=%d out=%d T=%d: rms_rel %.2e max_abs %.2e max_rel %.2e\n",
+                    s.in, s.out, s.T, e.rms_rel, e.max_abs, e.max_rel);
+        if (s.out == kIdxHeads) {
+            // Append one unused output to exercise the original wide tile and shift
+            // the token rows by one to check position independence at the same time.
+            auto ww = w;
+            ww.resize(w.size() + s.in);
+            std::vector<float> xx(s.in);
+            xx.insert(xx.end(), x.begin(), x.end());
+            Dev<uint16_t> dw2(ww);
+            Dev<float> dx2(xx), dy2((size_t) (s.T + 1) * (s.out + 1));
+            gemm_bf16(dw2.p, dx2.p, s.T + 1, s.in, s.out + 1, dy2.p, nullptr);
+            check(cudaDeviceSynchronize(), "index projection reference");
+            const auto wide = dy2.down();
+            bool same = true;
+            for (int t = 0; t < s.T; ++t)
+                same &= std::memcmp(got.data() + (size_t) t * s.out, wide.data() + (size_t) (t + 1) * (s.out + 1),
+                                    s.out * sizeof(float)) == 0;
+            v.expect(same, "index projection bitwise vs shifted wide tile");
+        }
         v.expect(e.rms_rel < 1e-5, "gemm_bf16 vs double reference");
     }
 }
