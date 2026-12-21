@@ -370,7 +370,8 @@ Flow SessionRequest::read_to(int64_t to) {
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
-                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows());
+                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows(),
+                rt_.session().prefill_running_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             pr.tokens = ids32.data() + at;

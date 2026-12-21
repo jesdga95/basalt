@@ -206,6 +206,9 @@ public:
     /// The fewest rows a chunk of that grid holds; a shorter first or last one is read with its neighbor (a model whose
     /// prompt path computes a short chunk in another precision). 0: the first and last chunks are what the grid leaves.
     virtual int prefill_alone_min_rows() const { return 0; }
+    /// The fewest rows a chunk of a longer read holds while other slots decode; with one, the cuts lie multiples of 256 rows
+    /// from the read's start, off the grid. Under half of prefill_window_rows. 0: the first and last chunks are what the grid leaves.
+    virtual int prefill_running_min_rows() const { return 0; }
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }

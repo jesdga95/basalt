@@ -93,6 +93,10 @@ bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready rea
     return true;
 }
 
+/// A prompt path's products and attention may share work between the rows of a tile, counted from the chunk's first row.
+/// Cut at whole tiles, a read keeps the tiles it has in one part.
+constexpr int64_t kPromptTileRows = 256;
+
 /// Chunk grid boundary and optional next-chunk lookahead span for a gridded text read in [at, text_end).
 struct PromptGridSlice {
     int grid = 0;
@@ -112,15 +116,26 @@ inline bool admission_can_yield(int admit_slot, size_t n_slots, bool has_ppl, in
 
 /// `one_part`: a read beside running slots shorter than the model's prefill_between_min_rows, read whole.
 /// `alone_min_rows`: the fewest rows a chunk holds with no slot running (prefill_alone_min_rows).
+/// `running_min_rows`: the same beside running slots (prefill_running_min_rows, under half the grid): the cuts lie whole tiles
+/// (kPromptTileRows) from `at`, none leaves a shorter chunk, and no chunk grows past `window_rows`.
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
                                         int window_rows, int alone_rows, int beside_rows, bool one_part = false,
-                                        int alone_min_rows = 0) {
+                                        int alone_min_rows = 0, int running_min_rows = 0) {
     PromptGridSlice s;
     s.grid = gridded ? (batch_running ? (one_part ? 0 : window_rows) : alone_rows) : 0;
     s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
     if (s.grid > 0 && !batch_running) {
         if (s.end - at < alone_min_rows) s.end = std::min(text_end, s.end + s.grid);
         if (text_end - s.end < alone_min_rows) s.end = text_end;
+    }
+    if (s.grid > 0 && batch_running && running_min_rows > 0 && s.end < text_end) {
+        const auto tiled = [at](int64_t end) { return at + (end - at) / kPromptTileRows * kPromptTileRows; };
+        s.end = tiled(s.end);
+        if (s.end - at < running_min_rows) s.end = std::min(text_end, at + s.grid);
+        if (s.end < text_end && text_end - s.end < running_min_rows) {
+            s.end = tiled(text_end - running_min_rows);
+            if (s.end - at < running_min_rows) s.end = text_end;
+        }
     }
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;

@@ -143,6 +143,29 @@ void prompt_windows() {
         check(b.end == 16384 && b.between, "the least chunk leaves a read beside running slots on its grid");
     }
     {
+        // Beside running slots with a least chunk: every read is covered, no chunk is short unless the read is, none grows.
+        bool covered = true, least = true, bounded = true, tiled = true;
+        for (int64_t from : {0, 1, 100, 6143, 6144, 6145, 8000, 8191, 8192, 12000})
+            for (int64_t n = 1; n <= 30000; n += n < 5000 ? 1 : 37) {
+                const int64_t to = from + n;
+                int64_t at = from;
+                while (at < to) {
+                    const PromptGridSlice s = plan_prompt_grid(at, to, true, true, 8192, 65536, 1, false, 16384, 2048);
+                    if (s.end <= at || s.end > to) { covered = false; break; }
+                    least = least && (s.end - at >= 2048 || n < 2048);
+                    bounded = bounded && s.end - at <= 8192;
+                    tiled = tiled && (s.end == to || (s.end - from) % 256 == 0);
+                    at = s.end;
+                }
+            }
+        check(covered, "a least chunk beside running slots covers every read");
+        check(least, "no chunk of a longer read is under the least one");
+        check(bounded, "no chunk grows past the window grid");
+        check(tiled, "every cut beside running slots is whole tiles from the read's start");
+        const PromptGridSlice t = plan_prompt_grid(0, 8192 + 100, true, true, 8192, 65536, 1, false, 16384, 2048);
+        check(t.end == 6144 && t.beside, "the cut before a short rest moves back");
+    }
+    {
         // Peer between-chunks model (window_rows=4096, alone_rows=0): chunks only when another slot decodes and span >= 2*4096.
         const PromptGridSlice bp = plan_prompt_grid(0, 20000, true, true, 4096, 0, kInf, false);
         check(bp.grid == 4096 && bp.end == 4096 && bp.between && !bp.beside && bp.next_n == 0,
