@@ -1,13 +1,10 @@
 // src/core/expert_tier_plan.cpp - the routed-expert tiers' sizing: the base and extra slots, what a prompt borrows and
-// gives back, the regrowth, and the report.
+// gives back, and the regrowth.
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
-#include "basalt/core/device_copy.hpp"
 #include "basalt/core/exact_slots.hpp"
-#include "basalt/core/route_report.hpp"
 #include "basalt/core/vmm.hpp"
-#include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/log.hpp"
 
 #include <algorithm>
@@ -987,29 +984,5 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
 }
 
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
-
-void ExpertTier::report(const char* tag) const {
-    const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
-    if (n == 0) return;
-    basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%", tag,
-                 (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
-                 100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_,
-                 100.0 * (double) bus_share_[0].load(std::memory_order_relaxed),
-                 100.0 * (double) bus_share_[1].load(std::memory_order_relaxed));
-    if (const kernels::cpu::ExpertPool* pl = pool(); pl && pl->multi_bytes > 0) {
-        const double ms = pl->ms_multi_gu + pl->ms_multi_down;
-        basalt::log::info(s_.area.c_str(), "TIER %s: the CPU pool's batches: %.0f MB in %.1f ms, %.1f GB/s", tag,
-                          (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
-    }
-    if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
-                          reads_.unbuffered() ? "unbuffered" : "through the file cache");
-    unsigned long long c[8] = {};
-    if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
-        for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))
-            basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, line.c_str());
-    else
-        cudaGetLastError();
-}
 
 }  // namespace basalt::core
