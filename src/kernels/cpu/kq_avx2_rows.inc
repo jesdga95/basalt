@@ -7,6 +7,10 @@
 // unpacked weight and scale vectors stay resident in YMM registers across all tokens without spilling, while dual/quad
 // int32 accumulators keep the AVX-VNNI latency chain short and preserve every integer sum and float FMA order.
 
+#ifndef BASALT_KQ_AVX2_VNNI_INT8
+#define BASALT_KQ_AVX2_VNNI_INT8 0
+#endif
+
 namespace basalt::kernels::cpu {
 namespace {
 
@@ -52,6 +56,7 @@ inline __m256i bytes_from_nibbles_32(const uint8_t* rsi) {
     return _mm256_and_si256(lowMask, bytes);
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 // Signed int16 dot-add into int32: exact non-saturating accumulation for K-quant sub-block sums.
 // Keep `sc` as the second multiplicand (r/m256 operand) so spilled scales fold directly into vpdpwssd/vpmaddwd.
 inline __m256i kq_acc_i16(const __m256i acc, const __m256i p16, const __m256i sc) {
@@ -314,6 +319,7 @@ void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
     for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc.load(t));
     }
 }
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 // ---- Q5_0 x Q8_0 (ggml_vec_dot_q5_0_q8_0, __AVX2__)
 // Pre-packed 32-byte-aligned Q8_0/Q8_1 activation payloads eliminate 34/36-byte cache-line splits and free token GPRs.
@@ -328,14 +334,19 @@ void q5_0_dot_r(const block_q5_0* const* x, int nb, const void* const* act, cons
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
         float xd[R];
-        __m256i qx[R], ax[R];
+        __m256i qx[R];
+#if !BASALT_KQ_AVX2_VNNI_INT8
+        __m256i ax[R];
+#endif
         for (int k = 0; k < R; ++k) {
             xd[k] = h2f(x[k][ib].d);
             __m256i q = bytes_from_nibbles_32(x[k][ib].qs);
             const __m256i bxhi = _mm256_andnot_si256(bytes_from_bits_32(x[k][ib].qh), mhi);
             q = _mm256_or_si256(q, bxhi);
             qx[k] = q;
+#if !BASALT_KQ_AVX2_VNNI_INT8
             ax[k] = _mm256_sign_epi8(q, q);
+#endif
         }
         const float* yd_ib = yd + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
@@ -348,8 +359,12 @@ void q5_0_dot_r(const block_q5_0* const* x, int nb, const void* const* act, cons
             const float dy = yd_ib[t];
             for (int k = 0; k < R; ++k) {
                 const __m256 d = _mm256_set1_ps(xd[k] * dy);
+#if BASALT_KQ_AVX2_VNNI_INT8
+                const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbssd_epi32(_mm256_setzero_si256(), qx[k], qy));
+#else
                 const __m256i sy = _mm256_sign_epi8(qy, qx[k]);
                 const __m256 q = mul_sum_us8_pairs_float(ax[k], sy);
+#endif
                 acc[k][t] = _mm256_fmadd_ps(d, q, acc[k][t]);
             }
         }
@@ -358,6 +373,7 @@ void q5_0_dot_r(const block_q5_0* const* x, int nb, const void* const* act, cons
         for (int t = 0; t < NT; ++t) res[k][t] = hsum_float_8(acc[k][t]);
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 // ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX2__)
 template<int R, int NT, bool Packed>
 void q5_1_dot_r(const block_q5_1* const* x, int nb, const void* const* act, const __m256i* yq, const float* yd,
@@ -403,6 +419,7 @@ void q5_1_dot_r(const block_q5_1* const* x, int nb, const void* const* act, cons
     for (int k = 0; k < R; ++k)
         for (int t = 0; t < NT; ++t) res[k][t] = hsum_float_8(acc[k][t]) + summs[k][t];
 }
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 // ---- Q8_0 x Q8_0 (ggml_vec_dot_q8_0_q8_0, __AVX2__)
 template<int R, int NT, bool Packed>
@@ -415,11 +432,16 @@ void q8_0_dot_r(const block_q8_0* const* x, int nb, const void* const* act, cons
         for (int t = 0; t < NT; ++t) acc[k][t] = _mm256_setzero_ps();
     for (int ib = 0; ib < nb; ++ib) {
         float xd[R];
-        __m256i qx[R], ax[R];
+        __m256i qx[R];
+#if !BASALT_KQ_AVX2_VNNI_INT8
+        __m256i ax[R];
+#endif
         for (int k = 0; k < R; ++k) {
             xd[k] = h2f(x[k][ib].d);
             qx[k] = _mm256_loadu_si256((const __m256i*) x[k][ib].qs);
+#if !BASALT_KQ_AVX2_VNNI_INT8
             ax[k] = _mm256_sign_epi8(qx[k], qx[k]);
+#endif
         }
         const float* yd_ib = yd + (size_t) ib * NT;
         for (int t = 0; t < NT; ++t) {
@@ -432,8 +454,12 @@ void q8_0_dot_r(const block_q8_0* const* x, int nb, const void* const* act, cons
             const float dy = yd_ib[t];
             for (int k = 0; k < R; ++k) {
                 const __m256 d = _mm256_set1_ps(xd[k] * dy);
+#if BASALT_KQ_AVX2_VNNI_INT8
+                const __m256 q = _mm256_cvtepi32_ps(_mm256_dpbssd_epi32(_mm256_setzero_si256(), qx[k], qy));
+#else
                 const __m256i sy = _mm256_sign_epi8(qy, qx[k]);
                 const __m256 q = mul_sum_us8_pairs_float(ax[k], sy);
+#endif
                 acc[k][t] = _mm256_fmadd_ps(d, q, acc[k][t]);
             }
         }
@@ -442,6 +468,7 @@ void q8_0_dot_r(const block_q8_0* const* x, int nb, const void* const* act, cons
         for (int t = 0; t < NT; ++t) res[k][t] = hsum_float_8(acc[k][t]);
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 template<int NT, typename DotFn>
 void rows_loop(DotFn dot, const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0,
                int r1) {
@@ -451,6 +478,7 @@ void rows_loop(DotFn dot, const uint8_t* w, size_t row_bytes, int nb, const void
         for (int t = 0; t < NT; ++t) out[t][r] = s[t];
     }
 }
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 template<int NT, bool PackQ>
 void prep_q8_0(const void* const* act, int nb, __m256i* yq, float* yd) {
@@ -467,6 +495,7 @@ void prep_q8_0(const void* const* act, int nb, __m256i* yq, float* yd) {
     }
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 template<int NT, bool PackQ>
 void prep_q8_1(const void* const* act, int nb, __m256i* yq, float* yd, float* ys) {
     (void) yq;
@@ -482,6 +511,7 @@ void prep_q8_1(const void* const* act, int nb, __m256i* yq, float* yd, float* ys
         }
     }
 }
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 template<int NT>
 void rows_q5_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
@@ -520,6 +550,7 @@ void rows_q5_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* ac
     }
 }
 
+#if !BASALT_KQ_AVX2_VNNI_INT8
 template<int NT>
 void rows_q5_1(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
     alignas(32) float yd_stack[kStackBlocks * NT];
@@ -560,6 +591,7 @@ void rows_q5_1(const uint8_t* w, size_t row_bytes, int nb, const void* const* ac
         for (int t = 0; t < NT; ++t) out[t][r] = s1[0][t];
     }
 }
+#endif  // !BASALT_KQ_AVX2_VNNI_INT8
 
 template<int NT>
 void rows_q8_0(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
@@ -602,13 +634,15 @@ template<int NT>
 void rows_nt(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
              int r1) {
     switch (type) {
+#if !BASALT_KQ_AVX2_VNNI_INT8
         case GGML_TYPE_Q2_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q2k_dot<NT>((const block_q2_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q3_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q3k_dot<NT>((const block_q3_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q4_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q4k_dot<NT>((const block_q4_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q5_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q5k_dot<NT>((const block_q5_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
         case GGML_TYPE_Q6_K: rows_loop<NT>([](const uint8_t* p, int nb, const void* const* a, float* s) { q6k_dot<NT>((const block_q6_K*) p, nb, a, s); }, w, row_bytes, n / QK_K, act, out, r0, r1); break;
-        case GGML_TYPE_Q5_0: rows_q5_0<NT>(w, row_bytes, n / QK5_0, act, out, r0, r1); break;
         case GGML_TYPE_Q5_1: rows_q5_1<NT>(w, row_bytes, n / QK5_1, act, out, r0, r1); break;
+#endif
+        case GGML_TYPE_Q5_0: rows_q5_0<NT>(w, row_bytes, n / QK5_0, act, out, r0, r1); break;
         case GGML_TYPE_Q8_0: rows_q8_0<NT>(w, row_bytes, n / QK8_0, act, out, r0, r1); break;
         default: break;
     }
