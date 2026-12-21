@@ -180,6 +180,16 @@ class EngineSlots:
     BDONE_WAIT_S = 2.0   # a leaving consumer waits this long for its slot's BDONE (the request's draft counts)
 
     YIELDS_MAX = 2   # times one prompt read may give way to a shorter waiting one
+    CONTINUES_SLACK = 8192   # a turn sent back without its thinking is shorter than what its slot holds, by at most this
+
+    def _to_read(self, size: int) -> int:
+        """About how many tokens a waiting prompt of `size` still has to read: what the idle slot conversation it seems to
+        continue does not cover. An estimate for the order of the line only (PMATCH, the exact answer, needs the control
+        lines this request waits for): a wrong guess changes who goes first, never what a slot reuses."""
+        with self.slot_cv:
+            held = max((h for h, busy in zip(self.slot_held, self.slot_busy)
+                        if not busy and h <= size + self.CONTINUES_SLACK), default=0)
+        return max(1, size - held)
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Wait for the control lines, yielding None heartbeats; False when cancelled. `after_epoch`: this read gave

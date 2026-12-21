@@ -62,7 +62,8 @@ newest-first preemption with preempted requests resuming before new ones) with t
   and their memory gives way to a request the pool cannot otherwise hold (preemption), never the reverse.
 - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
   [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
-  request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
+  request with at most half its length left to read (a turn whose conversation an idle slot holds counts its new tokens
+  only). A read may give way twice. Longer requests wait for a read that gave way to finish.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
   conversation, which the KV pool and `--conversation-idle-seconds` can move out like any other.
 

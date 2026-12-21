@@ -109,7 +109,7 @@ class EngineBatch:
                     self.last["effective_cap"] = cap_limit
                 if eff_prompt is not None:
                     self.last["effective_prompt"] = eff_prompt
-        ok = yield from self._take_control(cancel, size())
+        ok = yield from self._take_control(cancel, self._to_read(size()))
         if not ok:
             return
         holding, born = True, self.gen                  # born: engine generation holding the control lines
@@ -127,7 +127,7 @@ class EngineBatch:
             attach()
             while True:   # loops when a request alone in a slot returns to solo
                 if not holding:
-                    ok = yield from self._take_control(cancel, size())
+                    ok = yield from self._take_control(cancel, self._to_read(size()))
                     if not ok:
                         return
                     holding, born = True, self.gen
@@ -275,14 +275,14 @@ class EngineBatch:
                                         return
                             if refresh:
                                 if not holding:
-                                    ok = yield from self._take_control(cancel, size())
+                                    ok = yield from self._take_control(cancel, self._to_read(size()))
                                     if not ok:
                                         return
                                     holding, born = True, self.gen
                                 attach()
                                 continue
                         if not holding:                         # waited for the slot: take the control lines again
-                            ok = yield from self._take_control(cancel, size())
+                            ok = yield from self._take_control(cancel, self._to_read(size()))
                             if not ok:
                                 return
                             holding, born = True, self.gen
