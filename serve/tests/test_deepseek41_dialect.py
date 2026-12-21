@@ -175,6 +175,42 @@ class Parse(unittest.TestCase):
     def test_empty_reasoning(self):
         self.all_splits("</think>answer", True, ("", "answer", []))
 
+    def test_empty_close_before_reasoning(self):
+        self.all_splits("</think>draft</think>answer", True, ("draft", "answer", []))
+        self.all_splits("</think></think>answer", True, ("", "answer", []))
+        self.all_splits("</think>answer</thi", True, ("", "answer</thi", []))
+        p = DeepseekParser()
+        for ch in "</think>draft":
+            self.assertEqual(p.feed(ch), [])
+        self.assertEqual([(e.kind, e.text) for e in p.feed("</think>answer")],
+                         [("reasoning", "draft"), ("content", "answer")])
+
+    def test_empty_close_does_not_publish_a_long_ambiguous_prefix(self):
+        p = DeepseekParser()
+        self.assertEqual(p.feed("</think>"), [])
+        for _ in range(1024):
+            self.assertEqual(p.feed("word "), [])
+        self.assertEqual([(e.kind, e.text) for e in p.feed("end</think>answer")],
+                         [("reasoning", "word " * 1024 + "end"), ("content", "answer")])
+
+    def test_empty_close_with_calls(self):
+        call = CALLS + invoke("f", x="</think>") + CALLS_END
+        for prefix, reason in (("", ""), ("draft</think>", "draft")):
+            self.all_splits("</think>" + prefix + "answer\n\n" + call, True,
+                            (reason, "answer", [("f", {"x": "</think>"})]))
+
+    def test_empty_close_literals_and_normal_streaming(self):
+        for answer in ('Use `</think>` here', 'Print "</think>"', 'Example: <think>x</think>',
+                       'The tag </think> closes thinking.', 'Use "</think>." to close'):
+            self.all_splits("</think>" + answer, True, ("", answer, []))
+        self.all_splits("text</think>answer", False, ("", "text</think>answer", []))
+        for thinking in (True, False):
+            p = DeepseekParser(thinking=thinking)
+            if thinking:
+                self.assertEqual(p.feed("draft")[0].kind, "reasoning")
+                self.assertEqual(p.feed("</think>"), [])
+            self.assertEqual(p.feed("answer")[0].text, "answer")
+
     def test_single_call_after_reasoning(self):
         text = "Let me check</think>\n\n" + CALLS + invoke("get_time", city="Tokyo") + CALLS_END
         self.all_splits(text, True, ("Let me check", "", [("get_time", {"city": "Tokyo"})]))
@@ -381,6 +417,42 @@ class Seam(unittest.TestCase):
         tok = ST.Tokenizer(["a", lit, "b"], [], token_types=[1, 4, 1])
         self.assertEqual(tok.token_bytes(1), lit.encode("utf-8"))
         self.assertEqual(tok.decode([0, 1, 2]), "a" + lit + "b")
+
+    def test_empty_close_on_messages_stream(self):
+        import threading
+        from serve.api.anthropic import anthropic_events
+        from serve.engine.mock import MockEngine
+        from serve.frontend import anthropic_to_messages
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        class DsTok(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + [EOS]
+
+        for reply, want in (("</think>draft</think>answer", [("thinking", "draft"), ("text", "answer")]),
+                            ("</think>answer", [("text", "answer")])):
+            tok, d = DsTok(), DeepSeek41()
+            eng = MockEngine(tok, reply, max_context=4096)
+            eng.scripts = [tok.encode(reply + EOS, parse_special=True)]
+            eng.script = eng.scripts[0]
+            svc = Service(eng, tok, d.template(""), dialect=d)
+            svc.reasoning_effort = "none"
+            req = {"messages": [{"role": "user", "content": "hi"}], "output_config": {"effort": "high"},
+                   "stream": True, "max_tokens": 256}
+            messages, tools, kw = anthropic_to_messages(req)
+            ids, thinking, cap = svc.prepare(messages, tools, kw, req["max_tokens"])
+            self.assertTrue(thinking)
+            blocks = []
+            for item in anthropic_events(svc, req, ids, thinking, tools, cap, threading.Event()):
+                if not item:
+                    continue
+                event, data = item
+                if event == "content_block_start":
+                    blocks.append((data["content_block"]["type"], ""))
+                elif event == "content_block_delta":
+                    kind, text = blocks[data["index"]]
+                    blocks[data["index"]] = (kind, text + data["delta"][kind])
+            self.assertEqual(blocks, want)
 
     def test_text_prompt_forced_call_includes_nothink_lead(self):
         from serve.engine.mock import MockEngine
