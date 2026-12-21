@@ -493,6 +493,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     return {};
 }
 
+bool Mistral5Model::resident_sectors(const model::LoadRequest& req) const {
+    const auto& geo = pack_.geo;
+    return slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && geo.n_moe == 28 &&
+           pack_.experts.size() == 29 && geo.n_expert == 512 && geo.n_used == 10 &&
+           (req.expert_cache <= 0 || req.diag_tier_frozen);
+}
+
 // The tier: copies of the experts on the card beside what the context needs (every expert in RAM where it holds them),
 // which a long prompt and SLEEP give back.
 bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizing, core::LoadPlan& reads, std::string& err) {
@@ -503,6 +510,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     core::ExpertTierSpec s;
     s.area = "basalt mistral5";
     s.name = "mistral5";
+    s.mxfp4_read_layers = resident_sectors(req) ? g.n_moe : 0;
     s.n_layers = layers;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
@@ -572,9 +580,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     const auto& geo = pack_.geo;
-    const bool sectors = slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && geo.n_moe == 28 &&
-                         pack_.experts.size() == 29 && geo.n_expert == 512 && geo.n_used == 10 &&
-                         (req.expert_cache <= 0 || req.diag_tier_frozen);
+    const bool sectors = resident_sectors(req);
     if (!tier_->attach(err) || (sectors && !tier_->resident_mxfp4(geo.n_moe, err)) ||
         !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, req.expert_cache <= 0, err)))
         return {model::Status::Error, "mistral5: " + err};

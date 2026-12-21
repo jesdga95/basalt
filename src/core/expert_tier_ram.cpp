@@ -6,6 +6,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +17,7 @@
 #include <vector>
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
-#include "../kernels/cpu/sectors/async.hpp"
+#include "../kernels/cpu/sectors/landing.hpp"
 #include <functional>
 
 namespace basalt::core {
@@ -160,8 +161,28 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // share is not read)
     const int experts_file = plan.file_fd(s_.fd);
     int main_device = 0;
-    if (cudaGetDevice(&main_device) != cudaSuccess) main_device = 0;
+    const bool device_known = cudaGetDevice(&main_device) == cudaSuccess;
+    // Bounded registrations need the whole tier's ordered budget. Otherwise register each
+    // completed layer while the other workers are already reading the following layers.
+    if (!device_known) main_device = 0;
+    std::function<void(int)> on_layer;
+    if (s_.mxfp4_read_layers > 0 && device_known && !platform::kBoundHostRegistration && huge &&
+        std::none_of(ram_allocations_.begin(), ram_allocations_.end(),
+                     [](const auto& a) { return a.allocation_pinned() || a.vmm_capped(); })) {
+        if (!plan_mxfp4(s_.mxfp4_read_layers, err, &plan, on_layer)) return false;
+        if (on_layer) ram_pins_.resize(ram_allocations_.size());
+    }
     for (int l = 0; l < n_layers_; ++l) {
+        core::LoadItem::Completion ready;
+        if (on_layer) {
+            ready = std::make_shared<std::function<void()>>([this, l, main_device, on_layer] {
+                // Keep the loader's device. If it differs, land_ram registers this span at attach.
+                int current = -1;
+                if (cudaGetDevice(&current) != cudaSuccess) (void) cudaGetLastError();
+                else if (current == main_device) ram_pins_[(size_t) l] = core::pin_ram(ram_allocations_[(size_t) l], {}, false);
+                on_layer(l);
+            });
+        }
         for (int e = 0; e < n_expert_; ++e) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
             core::LoadItem it;
@@ -170,7 +191,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             it.bytes = blob_bytes_at(l, e);
             if (ram_idx_[idx] >= 0) {
                 it.host = ram_ptr(l, e);
+                it.ready = ready;
                 plan.add(it);
+                it.ready.reset();
                 it.host = nullptr;
             }
             if (!device_home.empty() && device_home[idx] >= 0) {
@@ -189,11 +212,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     return true;
 }
 
-// The only writer of the new representation. Called at attach, after the load
-// owns private RAM and VRAM allocations and before the doorbell or sessions exist.
-// Every resident and duplicate in a target layer uses the same bytes, so a
-// promotion, eviction, prompt handoff or wake still moves an ordinary blob.
+// Each private plane has one writer, either during the load or at attach.
 bool ExpertTier::resident_mxfp4(int target_layers, std::string& err) {
+    if (read_layout_settled_) return true;
+    std::function<void(int)> none;
+    return plan_mxfp4(target_layers, err, nullptr, none);
+}
+
+bool ExpertTier::plan_mxfp4(int target_layers, std::string& err, core::LoadPlan* reads,
+                            std::function<void(int)>& on_layer) {
     using namespace kernels::cpu::sectors;
     if (target_layers < 1 || target_layers >= n_layers_ || s_.n_embd != 768 || s_.n_ff != 4096 ||
         homes_.file || !homes_.main || !cover_ || homes_.peer || !peers_.empty() || split_stage() || s_.shared_pool ||
@@ -207,12 +234,14 @@ bool ExpertTier::resident_mxfp4(int target_layers, std::string& err) {
         return false;
     }
     if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return true;
-    settle();
+    if (!reads) settle();   // open has only assigned private homes, before any transfers
     if (tier_failed_) {
         err = "settling expert placement";
         return false;
     }
-    Placement plan;
+    Placement fallback;
+    auto landing = reads ? std::make_shared<Landing>((size_t) target_layers) : nullptr;
+    auto& plan = landing ? landing->all : fallback;
     for (int l = 0; l < target_layers; ++l) {
         const auto& f = fmt_[(size_t) l];
         if (f.down_sectors || f.bytes != 2 * kPlane || f.gu_type != 39 || f.d_type != 39 || f.up_type != 39 ||
@@ -221,8 +250,18 @@ bool ExpertTier::resident_mxfp4(int target_layers, std::string& err) {
         for (int e = 0; e < n_expert_; ++e) {
             const int32_t slot = res_[(size_t) l * n_expert_ + e];
             if (slot < 0 && !pinned(l, e)) return true;
-            if (slot >= 0) plan.device.push_back(const_cast<uint8_t*>(slot_ptr(slot)) + kPlane);
-            if (pinned(l, e)) plan.host.push_back(ram_ptr(l, e) + kPlane);
+            if (landing && slot >= 0 && pinned(l, e)) return true;   // copies need the attach path
+            if (slot >= 0) {
+                const auto* p = slot_ptr(slot);
+                if (!p) return true;
+                plan.device.push_back(const_cast<uint8_t*>(p) + kPlane);
+            }
+            if (pinned(l, e)) {
+                auto* p = ram_ptr(l, e);
+                if (!p) return true;
+                if (landing) landing->add(l, p + kPlane);
+                else plan.host.push_back(p + kPlane);
+            }
         }
     }
     auto distinct = [](std::vector<uint8_t*>& planes) {
@@ -236,6 +275,35 @@ bool ExpertTier::resident_mxfp4(int target_layers, std::string& err) {
         return true;
     };
     if (!distinct(plan.host) || !distinct(plan.device)) return true;
+    if (landing) {
+        if (plan.host.size() != (size_t) target_layers * cover_ ||
+            plan.device.size() != (size_t) target_layers * homes_.main) return true;
+        on_layer = [this, landing](int l) { landing->landed(*pool_, l); };
+        // The loader has joined the readers and synchronized the device streams.
+        // Publish the format only on success, before plan_ext duplicates homes.
+        reads->after_reads([this, landing, device, target_layers](std::string& why) {
+            int current = -1;
+            if (cudaGetDevice(&current) != cudaSuccess || current != device) {
+                why = "unexpected device for the resident layout";
+                return false;
+            }
+            const auto result = landing->finish(*pool_, kernels::resident_mxfp4);
+            if (result == Landing::Result::Failed) {
+                why = "incomplete MXFP4 placement during the model read";
+                return false;
+            }
+            if (result == Landing::Result::Packed) {
+                for (int l = 0; l < target_layers; ++l) fmt_[(size_t) l].down_sectors = true;
+                basalt::log::info(s_.area.c_str(), "MXFP4 sectors during load in %d target layers, %zu RAM, %zu GPU homes",
+                                  target_layers, landing->all.host.size(), landing->all.device.size());
+            } else {
+                basalt::log::info(s_.area.c_str(), "restored ordinary MXFP4 layout for extended exponent range");
+            }
+            read_layout_settled_ = true;
+            return true;
+        });
+        return true;
+    }
     const auto t0 = std::chrono::steady_clock::now();
     if (!plan.apply(*pool_, false)) {
         err = "arranging resident MXFP4 experts";
@@ -419,7 +487,13 @@ bool ExpertTier::land_ram(std::string& err) {
         uint64_t host_pinned = 0;
         for (const auto& a : ram_allocations_)
             if (a.allocation_pinned()) host_pinned += a.capacity();
-        ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        if (ram_pins_.empty()) {
+            ram_pins_ = core::pin_ram_spans(ram_allocations_, /*mapped=*/false);
+        } else {
+            for (size_t i = 0; i < ram_pins_.size(); ++i)
+                if (!ram_pins_[i].registered_bytes && ram_pins_[i].refused.empty())
+                    ram_pins_[i] = core::pin_ram(ram_allocations_[i], {}, false);
+        }
         if (host_pinned)
             basalt::log::info(s_.area.c_str(), "RAM expert tier: %.2f GiB CUDA-pinned through host VMM", host_pinned / 1073741824.0);
         int unpinned = 0;

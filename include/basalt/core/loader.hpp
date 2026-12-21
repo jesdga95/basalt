@@ -48,6 +48,9 @@ void quantize_bf16_q8_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks);
 
 struct LoadItem {
+    // Host file reads sharing a completion run it once on the worker landing their last piece.
+    // Distinct groups can finish concurrently. A thrown exception fails this run.
+    using Completion = std::shared_ptr<const std::function<void()>>;
     static constexpr uint64_t kOut = ~0ull;   ///< `count`: what the item adds to the bar is its destination bytes
 
     int file = 0;                    ///< LoadPlan::file()
@@ -62,6 +65,7 @@ struct LoadItem {
     uint64_t count = kOut;           ///< bytes the bar counts for the item (0: counted elsewhere)
     const char* part = nullptr;      ///< a part of the start's total of its own, by this name (a string that outlives
                                      ///< the plan), instead of its destination's: `n-gram table`
+    Completion ready{};
 };
 
 /// An ordered list of items over a set of files.
@@ -78,13 +82,13 @@ public:
     /// The index of the open descriptor `fd`, added when new.
     int file_fd(int fd);
     /// Appends an item; a host item adjacent to the last in the file and in memory, with the same conversion and
-    /// part, extends it.
+    /// part and completion group, extends it.
     void add(LoadItem item);
     /// Appends every item of `other`, its files taken into this plan's.
     void append(const LoadPlan& other);
     /// Appends every item of `other` as append() does, except that one whose file range and conversion a device item of
     /// this plan already reads becomes a copy of that item's destination (made after the reads, counted once): the
-    /// file is read once for both.
+    /// file is read once for both. Host reads with a completion stay in the read round.
     void append_reusing(const LoadPlan& other);
     /// Every device item whose destination lies in [dev_base, dev_base + bytes) lands at the same offset of `host`
     /// instead: a host image of that device region, laid out as the region would be.

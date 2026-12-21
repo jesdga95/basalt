@@ -90,6 +90,9 @@ tier can give some experts a permanent home on the card.
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
+- **Startup** can prepare the resident MXFP4 layout one layer at a time while later weights load. This
+  requires one slot, MTP, an SM 120 device, compatible CPU workers and independent RAM and GPU homes.
+  The draft layer keeps its original layout. An unsupported exponent restores the original target layout.
 - **Decode** runs the resident experts on the card while the worker pool handles the remaining rows.
   With one slot, one GPU and automatic placement, spare VRAM can hold extra copies of draft experts and
   frequently missed routed experts. The main table changes only after the transfers complete. A prompt or

@@ -173,7 +173,7 @@ void LoadPlan::add(LoadItem it) {
         // only host items join: two device allocations that happen to touch are still two (one copy cannot span them)
         const bool same_dst = p.host != nullptr && it.host != nullptr && p.host + out == it.host;
         const bool same_src = p.from == nullptr && it.from == nullptr && p.file == it.file && p.off + p.bytes == it.off;
-        if (same_src && same_dst && p.conv == it.conv && p.part == it.part) {
+        if (same_src && same_dst && p.conv == it.conv && p.part == it.part && p.ready == it.ready) {
             p.bytes += it.bytes;
             p.count += it.count;
             return;
@@ -206,7 +206,9 @@ void LoadPlan::append_reusing(const LoadPlan& other) {
     for (const LoadItem& it : items_)
         if (it.from == nullptr && it.dev != nullptr) on_device.emplace(key(files_[(size_t) it.file], it), std::make_pair(it.dev, it.device));
     for (LoadItem it : other.items_) {
-        const auto found = it.from == nullptr ? on_device.find(key(other.files_[(size_t) it.file], it)) : on_device.end();
+        // Completion groups must finish before the second round copies from devices.
+        const bool reuse = it.from == nullptr && !(it.host && it.ready);
+        const auto found = reuse ? on_device.find(key(other.files_[(size_t) it.file], it)) : on_device.end();
         if (found == on_device.end()) {
             if (it.from == nullptr) {
                 const File& f = other.files_[(size_t) it.file];
@@ -288,6 +290,7 @@ struct Worker {
 struct Task {
     uint32_t item;
     uint64_t off, len;   // the piece of the item's file bytes
+    std::atomic<size_t>* remaining = nullptr;
 };
 
 // A worker's copy stream on one device, and the events that guard its two staging slots.
@@ -601,6 +604,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the
     // model queued its items in, and a RAM tier's pages are taken only after the cards' bytes are read.
     std::vector<Task> rounds[2], host_reads;
+    std::map<const std::function<void()>*, std::atomic<size_t>> remaining;
     uint64_t piece = 0, out_piece = 0, device_bytes = 0;
     size_t last_card_item = 0;   // the plan's last card read: RAM reads queued before it may run beside the card reads
     for (size_t i = 0; i < items.size(); ++i)
@@ -610,10 +614,15 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
         const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
         const bool from_file = items[i].from == nullptr;
+        // Construct an explicit zero even on standard libraries predating C++20.
+        std::atomic<size_t>* pending = nullptr;
+        if (items[i].ready && from_file && items[i].host)
+            pending = &remaining.try_emplace(items[i].ready.get(), 0).first->second;
         if (from_file && items[i].dev != nullptr) device_bytes += items[i].bytes;
         std::vector<Task>& tasks = !from_file ? rounds[1] : items[i].dev != nullptr ? rounds[0] : host_reads;
         for (uint64_t off = 0; off < items[i].bytes; off += step) {
-            tasks.push_back(Task{(uint32_t) i, off, std::min<uint64_t>(step, items[i].bytes - off)});
+            tasks.push_back(Task{(uint32_t) i, off, std::min<uint64_t>(step, items[i].bytes - off), pending});
+            if (pending) ++*pending;
             if (&tasks == &host_reads && i < last_card_item) early_ram = host_reads.size();
             piece = std::max(piece, tasks.back().len);
             if (items[i].conv != Conv::Copy) out_piece = std::max(out_piece, conv_out_bytes(items[i].conv, tasks.back().len));
@@ -798,6 +807,15 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                     const uint8_t* src = read_staged(f, w.slot[s].raw, pos, t.len, m.buffered_bytes);
                     if (src == nullptr) { fail("short read at file offset " + std::to_string(pos)); break; }
                     convert(it.conv, src, t.len, dst);
+                }
+                // Each piece publishes its stores. Only the last worker observes the completed group.
+                if (t.remaining && t.remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    try {
+                        (*it.ready)();
+                    } catch (...) {
+                        fail("host read completion failed");
+                        break;
+                    }
                 }
             } else {
                 DevState* ds = dev_state(it.device);
