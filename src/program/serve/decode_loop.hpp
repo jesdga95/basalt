@@ -299,7 +299,10 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point tw2 = Clock::now();
         bool drafted = true;
         if constexpr (kSpec) {
-        drafted = b.draft_next(T, a, e0, TB, from_sfx && sfx_match == 0, hold, gguard != nullptr && gguard->on(), will_draft, after_launch);
+            const bool grammar_window = gguard != nullptr && gguard->on();
+            const bool seed_slot = first_win && !grammar_dead && !grammar_window && a == e0 && runtime_.admit_slot == 0 &&
+                                   runtime_.o.batch == 1 && rr.can_seed_slot(runtime_.admit_max_new);
+            drafted = b.draft_next(T, a, e0, from_sfx && sfx_match == 0, grammar_window, will_draft, seed_slot, after_launch);
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
