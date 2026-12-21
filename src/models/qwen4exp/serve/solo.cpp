@@ -42,7 +42,10 @@ bool Engine::solo_enter(int b, int64_t pos) {
         constexpr int kSoloSets = 4;
         constexpr int64_t kSoloSpareBytes = 208ll << 20;
         const int sets = ver.solo_set_count();
-        bool fresh = sets < kSoloSets;
+        // Single-GPU DFlash reuses the first slot's graphs. Retarget every width
+        // in warm_session so a width change during decode never has to update it.
+        const bool reuse = df_on && !mtp_on && !multi_gpu && ver.zero_doorbell() && sets > 0;
+        bool fresh = !reuse && sets < kSoloSets;
         if (fresh) {
             size_t fb = 0, tb = 0;
             basalt::core::gpu_mem_info(&fb, &tb);
