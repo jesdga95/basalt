@@ -76,15 +76,9 @@ struct Cfg {
     }
 };
 
-// a kernel's raw stages: kFrag (a one-row block over an E4M3 or int8 cache) keeps raw rows alone, padded
-template <int RG, int KF, int kKeys>
-struct RawLayout {
-    using C = Cfg<RG, kKeys>;
-    static constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
-    static constexpr int kRow = kFrag ? C::kRowF : HD;   // a raw row's bytes
-    static constexpr int kStage = kFrag ? C::kRawF : C::kRaw;
-    static constexpr int kOff = kFrag ? 0 : 2 * C::kTile;   // the raw stages' offset
-};
+// A one-row block over an E4M3 or int8 cache reads its fragments from padded raw rows.
+template <int RG, int KF>
+constexpr bool kFrag = RG == 1 && KF != (int) KvType::F16 && KF != (int) KvType::N4;
 
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm_x4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, const void* p) {
@@ -110,7 +104,10 @@ __device__ __forceinline__ void cp8(void* dst, const void* src, bool ok) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;\n" ::"r"(smem_u32(dst)), "l"(src), "r"(ok ? 8 : 0));
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
-__device__ __forceinline__ void cp_wait_all() { asm volatile("cp.async.wait_group 0;\n" ::); }
+template <int Pending>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(Pending));
+}
 __device__ __forceinline__ unsigned pack_h2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const unsigned*>(&h);
@@ -132,7 +129,7 @@ __device__ __forceinline__ float quad_sum(float v) {
 template <int RG, int KF, int kKeys = kDecKeys>
 __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(MmaArgs a, int rows) {
     using C = Cfg<RG, kKeys>;
-    using R = RawLayout<RG, KF, kKeys>;
+    constexpr bool frag = kFrag<RG, KF>;
     constexpr int KS = HD / 16, NT = HD / 8;   // 16-dim steps and 8-dim output tiles
     extern __shared__ __align__(16) uint8_t sm[];
     bk::pdl_wait();
@@ -152,14 +149,11 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, w0_min = INT_MAX;
     for (int j = 0; j < rn; ++j) {
         const Split sp = split_of(a.pos[r0 + j], W);
-        const bool ok = ch < sp.chunks;
-        const int lo = ok ? (int) (sp.lo + ch * sp.len) : 0;
-        const int hi = ok ? (int) min(sp.lo + (ch + 1) * sp.len, sp.lo + sp.n) - 1 : -1;
-        if (ok) {
-            kmin = min(kmin, lo);
-            kmax = max(kmax, hi);
-            if (a.tree) w0_min = min(w0_min, a.tree[(size_t) (r0 + j) * kTreeSlots]);
-        }
+        const int64_t start = ch * sp.len;
+        if (start >= sp.n) continue;
+        const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + sp.len, sp.n) - 1);
+        kmin = min(kmin, lo), kmax = max(kmax, hi);
+        if (a.tree) w0_min = min(w0_min, a.tree[(size_t) (r0 + j) * kTreeSlots]);
         if (j == rg) wlo = lo, whi = hi;
     }
     if (kmax < 0) return;
@@ -182,76 +176,80 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // the queries as A fragments: 8 steps of 16 dims, as two fp16 terms (the rounding and what it leaves), so the scores
     // keep the fp32 queries' precision
     unsigned qf[KS][4], ql[KS][4];
-#pragma unroll
-    for (int ks = 0; ks < KS; ++ks)
-#pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
-            const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
-            const __half2 hi = __floats2half2_rn(v.x, v.y);
-            qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
-            const float2 hv = __half22float2(hi);
-            ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
-        }
 
     constexpr bool kDirect = KF == (int) KvType::F16;
-    const int32_t* tt_single = (RG == 1 && a.tree) ? a.tree + (size_t) r0 * kTreeSlots : nullptr;
-    const auto cell_of = [&](const int32_t* tt, int key) { return tree_cell(tt, key) % cache.cap; };
-    const auto stage_tiles = [&](int tile, int buf, int lo_b, int hi_b, const int32_t* tt) {   // fp16: rows into tiles
-        constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
-        __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
-        for (int i = tid; i < n; i += C::kThreads) {
-            const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
-            const int key = tile * kKeys + j;
-            const bool ok = key >= lo_b && key <= hi_b;
-            const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
-                                kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt, key) : 0, sh.n_kv, h, HD, 2) + 8 * c;
-            cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
-        }
-    };
-    // E4M3, int8, NVFP4: the codes (and scales) of a tile's key and value rows as stored
-    const auto stage_raw = [&](int tile, int buf, int lo_b, int hi_b, const int32_t* tt) {
-        if constexpr (KF == (int) KvType::N4) {   // NVFP4: a row's 64 code bytes of head h, then its 8 scale bytes, in a 128-byte raw row
-            constexpr int per_row = HD / 32, n = 2 * kKeys * per_row;
-            constexpr int64_t head_bytes = HD / 2;
-            uint8_t* raw = sm + R::kOff + buf * R::kStage;
-            for (int i = tid; i < n; i += C::kThreads) {
+    // A block shares prefix tiles. A warp loads its own tree tail into a private tile.
+    const auto stage = [&]<bool kPrivate>(int tile, int buf) {
+        constexpr int threads = kPrivate ? 32 : C::kThreads;
+        const int first = kPrivate ? lane : tid;
+        const int lo = kPrivate ? wlo : kmin, hi = kPrivate ? whi : kmax;
+        const bool needs_tree = kPrivate || (RG == 1 && a.tree && kmax >= w0_min);
+        const int32_t* tt = needs_tree ? a.tree + (size_t) r * kTreeSlots : nullptr;
+        const auto cell_of = [&](int key) {
+            const int64_t cell = tree_cell(tt, key);
+            // A wrap implies that cap fits in the position's 32 bits too.
+            return cell < cache.cap ? cell : (int64_t) ((unsigned) cell % (unsigned) cache.cap);
+        };
+        if constexpr (kDirect) {
+            constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
+            __half* kt = reinterpret_cast<__half*>(sm + buf * C::kTile);
+            for (int i = first; i < n; i += threads) {
                 const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
                 const int key = tile * kKeys + j;
-                const bool ok = key >= lo_b && key <= hi_b;
-                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt, key) : 0, sh.n_kv, h, (int) head_bytes, 1) + 16 * c;
-                cp16(raw + (isv * kKeys + j) * R::kRow + 16 * c, src, ok);
+                const bool ok = key >= lo && key <= hi;
+                const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
+                                    kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, HD, 2) + 8 * c;
+                cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
             }
-            for (int i = tid; i < 2 * kKeys; i += C::kThreads) {
-                const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
-                const bool ok = key >= lo_b && key <= hi_b;
-                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt, key) : 0, sh.n_kv, 0, (int) head_bytes, 1) +
-                                     (int64_t) sh.n_kv * head_bytes + h * (HD / kKvGroup4);
-                cp8(raw + i * R::kRow + (int) head_bytes, src, ok);
+        } else {
+            constexpr bool padded = kPrivate || frag;
+            constexpr int row = padded ? C::kRowF : HD;
+            uint8_t* raw = padded ? sm + buf * C::kRawF : sm + 2 * C::kTile + buf * C::kRaw;
+            if constexpr (KF == (int) KvType::N4) {   // NVFP4: a row's 64 code bytes of head h, then its 8 scale bytes, in a raw row
+                constexpr int per_row = HD / 32, n = 2 * kKeys * per_row;
+                constexpr int64_t head_bytes = HD / 2;
+                for (int i = first; i < n; i += threads) {
+                    const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
+                    const int key = tile * kKeys + j;
+                    const bool ok = key >= lo && key <= hi;
+                    const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
+                                         kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, h, (int) head_bytes, 1) + 16 * c;
+                    cp16(raw + (isv * kKeys + j) * row + 16 * c, src, ok);
+                }
+                for (int i = first; i < 2 * kKeys; i += threads) {
+                    const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
+                    const bool ok = key >= lo && key <= hi;
+                    const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
+                                         kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(key) : 0, sh.n_kv, 0, (int) head_bytes, 1) +
+                                         (int64_t) sh.n_kv * head_bytes + h * (HD / kKvGroup4);
+                    cp8(raw + i * row + (int) head_bytes, src, ok);
+                }
+                return;
             }
-            return;
-        }
-        constexpr int per_row = HD / 16, n = 2 * kKeys * per_row, ng = HD / kKvGroup;
-        uint8_t* raw = sm + R::kOff + buf * R::kStage;
-        for (int i = tid; i < n; i += C::kThreads) {
-            const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
-            const int key = tile * kKeys + j;
-            const bool ok = key >= lo_b && key <= hi_b;
-            const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                 kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt, key) : 0, sh.n_kv, h, HD, 1) + 16 * c;
-            cp16(raw + (isv * kKeys + j) * R::kRow + 16 * c, src, ok);
-        }
-        if constexpr (KF == (int) KvType::I8) {   // each row's ng scales of head h: 4 bytes a row (ng = 2)
-            static_assert(HD / kKvGroup == 2, "a row's scales in one 4-byte copy");
-            for (int i = tid; i < 2 * kKeys; i += C::kThreads) {
-                const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
-                const bool ok = key >= lo_b && key <= hi_b;
-                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt, key) : 0, sh.n_kv, 0, HD, 1) +
-                                     (int64_t) sh.n_kv * HD + h * ng * 2;
-                cp4(raw + (R::kFrag ? C::kRawCodesF : C::kRawCodes) + i * ng * 2, src, ok);
+            constexpr int per_row = HD / 16, n = kKeys * per_row;
+            // K and V use the same cell, but their byte strides may differ. A zero stride means packed rows.
+            const int64_t span = (int64_t) sh.n_kv * HD;
+            const int64_t k_stride = cache.cs ? cache.cs : span, v_stride = cache.vcs ? cache.vcs : span;
+            for (int i = first; i < n; i += threads) {
+                const int j = i / per_row, c = i - j * per_row;
+                const int key = tile * kKeys + j;
+                const bool ok = key >= lo && key <= hi;
+                const int64_t cell = ok ? cell_of(key) : 0;
+                const uint8_t* k = static_cast<const uint8_t*>(cache.k) + cell * k_stride + (int64_t) h * HD;
+                const uint8_t* v = static_cast<const uint8_t*>(cache.v) + cell * v_stride + (int64_t) h * HD;
+                cp16(raw + j * row + 16 * c, k + 16 * c, ok);
+                cp16(raw + (kKeys + j) * row + 16 * c, v + 16 * c, ok);
+            }
+            if constexpr (KF == (int) KvType::I8) {   // each row's ng scales of head h: 4 bytes a row (ng = 2)
+                constexpr int codes = padded ? C::kRawCodesF : C::kRawCodes, ng = HD / kKvGroup;
+                static_assert(ng == 2, "a row's scales in one 4-byte copy");
+                for (int i = first; i < 2 * kKeys; i += threads) {
+                    const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
+                    const bool ok = key >= lo && key <= hi;
+                    const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
+                                         (ok ? cell_of(key) : 0) * (isv ? v_stride : k_stride) + span + h * ng * 2;
+                    cp4(raw + codes + i * ng * 2, src, ok);
+                }
             }
         }
     };
@@ -297,7 +295,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     };
 
     // raw row r's (keys, then values) codes at channel d and d + 1 as two fp16 values, as convert makes them; a
-    // value row pair (r, r + 1) at channel d likewise (used by R::kFrag and multi-row parallel tree-tail warps)
+    // value row pair (r, r + 1) at channel d likewise (used by frag and multi-row parallel tree-tail warps)
     const auto conv2 = [&](const uint8_t* raw, int r0, int d0, int r1, int d1) -> unsigned {
         if constexpr (KF == (int) KvType::N4) {
             const uint32_t c0 = (raw[r0 * C::kRowF + (d0 >> 1)] >> ((d0 & 1) * 4)) & 15u;
@@ -400,39 +398,49 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
     };
 
-    const int t_shared_end = (RG > 1 && a.tree) ? min(t1, w0_min > 0 ? (w0_min / kKeys) - 1 : -1) : t1;
+    const int t_shared_end = (RG > 1 && a.tree) ? min(t1, w0_min / kKeys - 1) : t1;
     if (t0 <= t_shared_end) {
-        if constexpr (kDirect) {
-            stage_tiles(t0, 0, kmin, kmax, tt_single);
-        } else if constexpr (R::kFrag) {
-            stage_raw(t0, 0, kmin, kmax, tt_single);
-        } else {   // tile t0 converted, t0 + 1 staged
-            stage_raw(t0, 0, kmin, kmax, tt_single);
+        stage.template operator()<false>(t0, 0);
+        if constexpr (!kDirect && !frag) {
             cp_commit();
-            cp_wait_all();
-            __syncthreads();
-            convert(0, 0);
-            if (t0 < t_shared_end) stage_raw(t0 + 1, 1, kmin, kmax, tt_single);
+            if (t0 < t_shared_end) stage.template operator()<false>(t0 + 1, 1);
         }
         cp_commit();
+    }
+    // Form the query fragments while the cache tiles load.
+#pragma unroll
+    for (int ks = 0; ks < KS; ++ks)
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int e = r & 1, d = ks * 16 + 2 * t + (r >> 1) * 8;
+            const float2 v = *reinterpret_cast<const float2*>(a.q + ((size_t) rrow[e] * sh.n_head + rhead[e]) * HD + d);
+            const __half2 hi = __floats2half2_rn(v.x, v.y);
+            qf[ks][r] = rok[e] ? *reinterpret_cast<const unsigned*>(&hi) : 0u;
+            const float2 hv = __half22float2(hi);
+            ql[ks][r] = rok[e] ? pack_h2(v.x - hv.x, v.y - hv.y) : 0u;
+        }
+    if (t0 <= t_shared_end) {
+        if constexpr (!kDirect && !frag) {
+            // The second group is committed even when there is only one tile.
+            cp_wait<1>();
+            __syncthreads();
+            convert(0, 0);
+        }
         for (int tile = t0; tile <= t_shared_end; ++tile) {
-            const int buf = (int) ((tile - t0) & 1);
-            cp_wait_all();
-            __syncthreads();   // the tile is in (fp16: its rows; else converted, and the next one's raw rows); every warp is
-                               // done with the last tile
-            if constexpr (kDirect) {
-                if (tile < t_shared_end) stage_tiles(tile + 1, buf ^ 1, kmin, kmax, tt_single);
-            } else if constexpr (R::kFrag) {
-                if (tile < t_shared_end) stage_raw(tile + 1, buf ^ 1, kmin, kmax, tt_single);
+            const int buf = (tile - t0) & 1;
+            cp_wait<0>();
+            __syncthreads();   // the tile is ready and every warp is done with the last tile
+            if constexpr (kDirect || frag) {
+                if (tile < t_shared_end) stage.template operator()<false>(tile + 1, buf ^ 1);
             } else if (tile < t_shared_end) {
+                if (tile + 1 < t_shared_end) stage.template operator()<false>(tile + 2, buf);
                 convert(buf ^ 1, buf ^ 1);
-                if (tile + 1 < t_shared_end) stage_raw(tile + 2, buf, kmin, kmax, tt_single);
             }
             cp_commit();
             if (!wact || tile < wt0 || tile > wt1) continue;   // another row's tile
             float s[kKeys / 8][4] = {};
-            if constexpr (R::kFrag) {
-                const __half* Rt = reinterpret_cast<const __half*>(sm + buf * R::kStage);
+            if constexpr (frag) {
+                const __half* Rt = reinterpret_cast<const __half*>(sm + buf * C::kRawF);
                 qk.template operator()<true>(Rt, s);
                 soft_pv.template operator()<true>(tile, s, Rt);
             } else {
@@ -446,77 +454,24 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         const int t_tree0 = max(t0, t_shared_end + 1);
         if (t_tree0 <= t1) {
             if (t0 <= t_shared_end) {
-                cp_wait_all();
+                cp_wait<0>();
                 __syncthreads();   // all warps finished reading shared tiles before repurposing sm per warp
             }
             if (wact && max(wt0, t_tree0) <= wt1) {
-                const int32_t* tt_w = a.tree + (size_t) r * kTreeSlots;
                 for (int tile = max(wt0, t_tree0); tile <= wt1; ++tile) {
+                    stage.template operator()<true>(tile, rg);
+                    cp_commit();
+                    cp_wait<0>();
+                    __syncwarp();
                     float s[kKeys / 8][4] = {};
                     if constexpr (kDirect) {
-                        constexpr int per_row = HD / 8, n = 2 * kKeys * per_row;
-                        __half* kt = reinterpret_cast<__half*>(sm + (size_t) rg * C::kTile);
-                        for (int i = lane; i < n; i += 32) {
-                            const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
-                            const int key = tile * kKeys + j;
-                            const bool ok = key >= wlo && key <= whi;
-                            const __half* src = static_cast<const __half*>(isv ? cache.v : cache.k) +
-                                                kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt_w, key) : 0, sh.n_kv, h, HD, 2) + 8 * c;
-                            cp16(kt + (isv ? kKeys * C::kLd : 0) + j * C::kLd + 8 * c, src, ok);
-                        }
-                        cp_commit();
-                        cp_wait_all();
-                        __syncwarp();
+                        const __half* kt = reinterpret_cast<const __half*>(sm + rg * C::kTile);
                         qk.template operator()<false>(kt, s);
                         soft_pv.template operator()<false>(tile, s, kt + kKeys * C::kLd);
                     } else {
-                        uint8_t* raw = sm + (size_t) rg * C::kRawF;
-                        if constexpr (KF == (int) KvType::N4) {
-                            constexpr int per_row = HD / 32, n = 2 * kKeys * per_row;
-                            constexpr int64_t head_bytes = HD / 2;
-                            for (int i = lane; i < n; i += 32) {
-                                const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
-                                const int key = tile * kKeys + j;
-                                const bool ok = key >= wlo && key <= whi;
-                                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt_w, key) : 0, sh.n_kv, h, (int) head_bytes, 1) + 16 * c;
-                                cp16(raw + (isv * kKeys + j) * C::kRowF + 16 * c, src, ok);
-                            }
-                            for (int i = lane; i < 2 * kKeys; i += 32) {
-                                const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
-                                const bool ok = key >= wlo && key <= whi;
-                                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt_w, key) : 0, sh.n_kv, 0, (int) head_bytes, 1) +
-                                                     (int64_t) sh.n_kv * head_bytes + h * (HD / kKvGroup4);
-                                cp8(raw + i * C::kRowF + (int) head_bytes, src, ok);
-                            }
-                        } else {
-                            constexpr int per_row = HD / 16, n = 2 * kKeys * per_row, ng = HD / kKvGroup;
-                            for (int i = lane; i < n; i += 32) {
-                                const int isv = i >= kKeys * per_row, rem = isv ? i - kKeys * per_row : i, j = rem / per_row, c = rem - j * per_row;
-                                const int key = tile * kKeys + j;
-                                const bool ok = key >= wlo && key <= whi;
-                                const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                                     kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt_w, key) : 0, sh.n_kv, h, HD, 1) + 16 * c;
-                                cp16(raw + (isv * kKeys + j) * C::kRowF + 16 * c, src, ok);
-                            }
-                            if constexpr (KF == (int) KvType::I8) {
-                                for (int i = lane; i < 2 * kKeys; i += 32) {
-                                    const int isv = i >= kKeys, j = isv ? i - kKeys : i, key = tile * kKeys + j;
-                                    const bool ok = key >= wlo && key <= whi;
-                                    const uint8_t* src = static_cast<const uint8_t*>(isv ? cache.v : cache.k) +
-                                                         kv_elem(isv ? cache.vcs : cache.cs, ok ? cell_of(tt_w, key) : 0, sh.n_kv, 0, HD, 1) +
-                                                         (int64_t) sh.n_kv * HD + h * ng * 2;
-                                    cp4(raw + C::kRawCodesF + i * ng * 2, src, ok);
-                                }
-                            }
-                        }
-                        cp_commit();
-                        cp_wait_all();
-                        __syncwarp();
-                        const __half* Rt = reinterpret_cast<const __half*>(raw);
-                        qk.template operator()<true>(Rt, s);
-                        soft_pv.template operator()<true>(tile, s, Rt);
+                        const __half* rt = reinterpret_cast<const __half*>(sm + rg * C::kRawF);
+                        qk.template operator()<true>(rt, s);
+                        soft_pv.template operator()<true>(tile, s, rt);
                     }
                     __syncwarp();
                 }
@@ -541,11 +496,11 @@ template <int RG, int KF>
 void launch_kf(const MmaArgs& a, int rows, dim3 grid, cudaStream_t st) {
     using C = Cfg<RG, kDecKeys>;
     constexpr bool kDirect = KF == (int) KvType::F16;
-    constexpr bool kFrag = RawLayout<RG, KF, kDecKeys>::kFrag;
-    constexpr size_t kMaxSmem = C::smem(kDirect, kFrag, true);
+    constexpr bool frag = kFrag<RG, KF>;
+    constexpr size_t kMaxSmem = C::smem(kDirect, frag, true);
     static_assert(kMaxSmem <= 99 * 1024, "decode attention block fits within dynamic shared memory");
     const auto kernel = attn_mma_kernel<RG, KF>;
-    const size_t smem = C::smem(kDirect, kFrag, a.tree != nullptr);
+    const size_t smem = C::smem(kDirect, frag, a.tree != nullptr);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMaxSmem);
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), smem, st, a, rows);
 }
