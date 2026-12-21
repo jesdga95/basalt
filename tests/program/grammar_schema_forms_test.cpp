@@ -103,6 +103,45 @@ void test_ernie55_tool_form() {
     CHECK(!pre(g, "<ernie:tool_call>\n<invoke name=\"bash\"><parameter name=\"command\">ls</parameter>\n</invoke>\n</ernie:tool_call>"));
 }
 
+// A model that writes each call as a message of its own (Muse Glimmer): the join closes one message and opens the next
+// to the tool that call names, and the reply ends on the last call.
+void test_message_per_call_form() {
+    const ToolForm saved = tool_form();
+    ToolForm f;
+    f.call_open = "<fc>\n";
+    f.call_close = "</fc>";
+    f.fn_open = "<inv name=\"";
+    f.fn_mid = "\">\n";
+    f.fn_close = "</inv>\n";
+    f.param_open = "<p name=\"";
+    f.param_mid_text = f.param_mid_value = "\">";
+    f.param_close = "</p>\n";
+    f.text_end = "</p>";
+    f.trigger = "<fc>";
+    f.call_join = "<eom><start>to=";
+    f.call_join_end = "<msg>";
+    set_tool_form(f);
+    std::string err;
+    const char* tools = R"([{"name":"fact","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}},{"name":"ping"}])";
+    auto g = Grammar::parse(tool_call_gbnf(tools, ToolGrammarOptions{}, err), err);
+    ToolGrammarOptions single;
+    single.multiple_calls = false;
+    auto one = Grammar::parse(tool_call_gbnf(tools, single, err), err);
+    set_tool_form(saved);
+    CHECK(g && one);
+    if (!g || !one) return;
+    const std::string fact5 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">5</p>\n</inv>\n</fc>";
+    const std::string fact7 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">7</p>\n</inv>\n</fc>";
+    const std::string ping = "<fc>\n<inv name=\"ping\">\n</inv>\n</fc>";
+    CHECK(ok(g, fact5));
+    CHECK(ok(g, fact5 + "<eom><start>to=fact<msg>" + fact7));
+    CHECK(ok(g, fact5 + "<eom><start>to=fact<msg>" + fact7 + "<eom><start>to=ping<msg>" + ping));
+    CHECK(!pre(g, fact5 + fact7));                                   // a call is a message of its own
+    CHECK(!pre(g, fact5 + "<eom><start>to=ping<msg>" + fact7));      // the header names the call's tool
+    CHECK(!pre(g, fact5 + "<eom><start>to=other"));                  // a tool of the request
+    CHECK(ok(one, fact5) && !pre(one, fact5 + "<eom>"));              // parallel calls off: one call
+}
+
 void test_shared_block_tool_form() {
     // calls_share_block = true accepts adjacent and newline-separated calls inside one block
     const ToolForm saved = tool_form();
@@ -189,6 +228,13 @@ void test_open_parameters() {
     CHECK(closed && !pre(closed, head + par("mode", "x") + par("extra", "1")));
     auto declared = tool(R"({"type":"object","properties":{"mode":{"type":"string"}},"required":["mode"]})");
     CHECK(declared && !pre(declared, head + par("mode", "x") + par("extra", "1")));
+    // a parameter whose value is an object with "properties": {} is how generators write "any object" (#3492): it takes
+    // keys, while an object with declared properties stays closed
+    auto free_obj = tool(R"({"type":"object","properties":{"cfg":{"type":"object","properties":{},"required":[]},
+        "fixed":{"type":"object","properties":{"a":{"type":"integer"}}}},"required":["cfg"]})");
+    CHECK(free_obj && call_ok(free_obj, head + par("cfg", R"({"values": ["Car", "Truck"]})") + tail));
+    CHECK(free_obj && call_ok(free_obj, head + par("cfg", "{}") + tail));
+    CHECK(free_obj && !pre(free_obj, head + par("cfg", "{}") + "<parameter=fixed>\n" + R"({"b")"));
 }
 
 // DeepSeek-V4.1's template writes a call with no parameter as `invoke name="N">\n` + no parameter line + `\n</invoke>`.
@@ -614,5 +660,60 @@ void test_mixed_union_and_param_close_exclusion() {
     }
 
     set_tool_form(saved);
+
+    // Object-form tool_choice sets must_call / returns empty grammar for none, matching string forms.
+    {
+        const char* tools = R"("tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})";
+        auto req = [&](const char* choice) {
+            err.clear();
+            return grammar_from_request(std::string(R"({"kind":"tools","tool_choice":)") + choice + "," + tools, err);
+        };
+        auto s_auto = req(R"("auto")");
+        CHECK(s_auto.grammar && err.empty() && !s_auto.must_call);
+        auto o_auto = req(R"({"type":"auto"})");
+        CHECK(o_auto.grammar && err.empty() && !o_auto.must_call);
+        auto s_none = req(R"("none")");
+        CHECK(!s_none.grammar && err.empty());
+        auto o_none = req(R"({"type":"none"})");
+        CHECK(!o_none.grammar && err.empty());
+        auto s_req = req(R"("required")");
+        CHECK(s_req.grammar && err.empty() && s_req.must_call);
+        auto o_any = req(R"({"type":"any"})");
+        CHECK(o_any.grammar && err.empty() && o_any.must_call);
+        auto o_req = req(R"({"type":"required"})");
+        CHECK(o_req.grammar && err.empty() && o_req.must_call);
+        auto o_tool = req(R"({"type":"tool","name":"pong"})");
+        CHECK(o_tool.grammar && err.empty() && o_tool.must_call);
+        if (o_tool.grammar) {
+            GrammarState st(o_tool.grammar, o_tool.triggers);
+            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
+        }
+        auto o_fn = req(R"({"type":"function","function":{"name":"pong"}})");
+        CHECK(o_fn.grammar && err.empty() && o_fn.must_call);
+        if (o_fn.grammar) {
+            GrammarState st(o_fn.grammar, o_fn.triggers);
+            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
+        }
+    }
+
+    // Negative maximum-only integer schemas forbid JSON leading zeros.
+    {
+        auto ok = [&](const char* schema, const char* text) {
+            err.clear();
+            auto g = Grammar::parse(json_schema_to_gbnf(schema, err), err);
+            if (!g) return false;
+            GrammarState st(g);
+            return st.accept(text) && st.accepting();
+        };
+        const char* max_neg5 = R"({"type":"integer","maximum":-5})";
+        for (const char* v : {"-5", "-10", "-999"}) CHECK(ok(max_neg5, v));
+        for (const char* v : {"-0", "-00", "-01", "-04", "-05", "-4", "5"}) CHECK(!ok(max_neg5, v));
+        const char* max_neg1 = R"({"type":"integer","maximum":-1})";
+        for (const char* v : {"-1", "-10"}) CHECK(ok(max_neg1, v));
+        for (const char* v : {"-0", "-01", "0"}) CHECK(!ok(max_neg1, v));
+        const char* max_neg25 = R"({"type":"integer","maximum":-25})";
+        for (const char* v : {"-25", "-100"}) CHECK(ok(max_neg25, v));
+        for (const char* v : {"-000", "-025", "-24"}) CHECK(!ok(max_neg25, v));
+    }
 }
 }  // namespace grammar_schema_test

@@ -224,6 +224,11 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_eviction:
         o.conversation_cache_eviction = text == "lru" ? CommonOptions::ConversationEviction::Lru : CommonOptions::ConversationEviction::Value;
         break;
+    case Flag::conversation_cache_park_mode:
+        o.conversation_cache_park_mode = text == "stream" ? CommonOptions::ConversationParkMode::Stream
+                                        : text == "image" ? CommonOptions::ConversationParkMode::Image
+                                                          : CommonOptions::ConversationParkMode::Auto;
+        break;
     case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
     case Flag::turn_token: o.turn_token = v.number; o.turn_token_given = true; break;
@@ -278,7 +283,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
     case Flag::kv_resident: o.kv_resident = v.number; break;
-    case Flag::ple_io: o.ple_io = text; break;
+    case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;

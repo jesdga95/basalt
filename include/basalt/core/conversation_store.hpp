@@ -119,6 +119,7 @@ public:
     /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it),
     /// and so does one whose read stopped for want of a read buffer.  False when the entry matched has left the index
     /// since (an eviction or a rewrite of the same snapshot); one that only moved in it is read where it is.
+    /// A host allocation that fails also returns false (the file stays): the caller reads the prompt instead.
     /// With `kv`, the K/V is not copied: `out.kv` holds the layers' shapes with empty buffers and `*kv` reads their
     /// bytes later (the store outlives it; one load or K/V read runs at a time).
     bool load(const Match& m, SavedConversation& out, std::string& error,
@@ -180,6 +181,25 @@ public:
     /// stays in RAM.  Each refusal is said once, until it ends.
     bool fits(uint64_t bytes, uint64_t queue_cap) const;
 
+    /// Which check of fits() and put() would refuse an image of `bytes`, first one failing.  Asking it counts no
+    /// refusal and says no line: a caller that drops a conversation for want of room asks it so the line it says
+    /// names the check the store said nothing about.
+    enum class PutRoom {
+        Ok,          ///< every check passes: the image would be written
+        Closed,      ///< the store is not open
+        Budget,      ///< larger than the whole disk budget (--conversation-cache-disk-mib)
+        QueueCap,    ///< larger than the RAM one write may hold (--conversation-cache-disk-queue-mib)
+        Volume,      ///< its files would leave less than the volume's floor free
+        QueueFull,   ///< the images already waiting for the writer fill that RAM
+    };
+    /// Which check would refuse an image of `bytes` behind `queue_cap`: the questions fits() and put() ask between
+    /// them, asked without a counter or a log line.
+    PutRoom put_room(uint64_t bytes, uint64_t queue_cap) const;
+    /// A PutRoom as the phrase to name it by in a log line.
+    static const char* room_text(PutRoom room);
+    /// Bytes free on the volume the folder is on, before the floor fits() keeps out of it.
+    uint64_t volume_free() const;
+
 private:
     friend struct ConversationStoreFixture;   // loses the read buffers for the test of a read that has none
     struct Entry;
@@ -209,6 +229,8 @@ private:
     void evict_locked(uint64_t need = 0);   ///< evicts least recently used jobless entries until counted bytes plus `need` fit `budget_`
     void drop_locked(size_t index, bool keep_file = false);
     void drop_read(const std::string& name, uint64_t entry_id, const std::string& part, std::string& error);
+    bool load_checked(const Match& m, SavedConversation& out, std::string& error,
+                      std::unique_ptr<ConversationKvRead>* kv_read);
     void unlink_unread_locked();             ///< removes the dropped files no read holds open any more
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
@@ -225,6 +247,9 @@ private:
     /// Whether `queue_cap` holds an image of `bytes` at all.  One larger is not written, which is said once until a
     /// conversation is written again.
     bool within_queue(uint64_t bytes, uint64_t queue_cap) const;
+    /// Whether a volume with `free_bytes` free takes an image of `bytes` behind `queued` bytes of images and still
+    /// keeps the floor free.  The term fits() counts a refusal at, asked here without the counting.
+    static bool within_volume(uint64_t bytes, uint64_t queued, uint64_t free_bytes);
 
     std::string dir_;
     mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
