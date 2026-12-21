@@ -388,11 +388,11 @@ def request_tools(req: dict):
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
     declared = [(tool, f"tools[{i}]") for i, tool in enumerate(given)]
-    if not declared:
+    if "tools" not in req:
         # Some clients (Codex with use_responses_lite) send the live tool set only inside an
-        # additional_tools input item and no top-level `tools` array. With nothing else declared,
-        # those declarations are the live set; when a top-level array exists they stay replayed
-        # history, skipped like any other input item. Exact replays are deduplicated.
+        # additional_tools input item and no top-level `tools` array. With the field omitted,
+        # those declarations are the live set; when a top-level array exists (even an empty one)
+        # they stay replayed history, skipped like any other input item. Exact replays are deduplicated.
         seen = set()
         input_items = req.get("input")
         if isinstance(input_items, list):
