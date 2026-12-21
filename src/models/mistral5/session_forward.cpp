@@ -131,11 +131,11 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y, boo
         const size_t n = (size_t) m.K * 36;
         void* spare = nullptr;
         if (2 * n <= w.xq_bytes) spare = static_cast<uint8_t*>(w.xq) + n;
-        else if (!quantize && m.pairs && x == w.ffh && y != w.ffh && n <= w.xq_bytes) spare = w.ffh;
-        if (spare && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.pairs, spare, n, stream_))
+        else if (!quantize && m.paired && x == w.ffh && y != w.ffh && n <= w.xq_bytes) spare = w.ffh;
+        if (spare && bk::native_mxfp8_full32(m.w, w.xq, y, (int) m.K, (int) m.rows, m.paired, spare, n, stream_))
             return;
     }
-    if (m.pairs) bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, rows, stream_);
+    if (m.paired) bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, rows, stream_);
     else bk::native_mxfp8_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
 }
 
@@ -359,7 +359,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             if (!screened) {
                 if (panels && n % 32 == 0)
                     idx_panel_scores(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, n, g_.top_k,
-                                     panels, (int) live, w.scores, (int) kb, stream_);
+                                     panels, (int) live, w.scores, kb, stream_);
                 else if (n == 32 && H == 4 && prompt_end && kb >= 524288 && segs_.empty())
                     idx_scores_packed(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, g_.top_k,
                                       index, kb, w.scores, w.iq, stream_);
@@ -463,7 +463,7 @@ const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x,
     ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
     TierExperts& ex = *m_.experts();
     int32_t* ids = ring && ex.off_card() ? ex.choices(mw.layer, rows) : w.ids;
-    if (((rows >= 1 && rows <= 4) || rows == 6 || rows == 8 || rows == 12 || rows == 16 || rows == 32) &&
+    if (bk::router_select_latent_rows(rows) &&
         k == 10 && LT == 768 && E == 3072 && g_.n_expert == 512 &&
         !(reinterpret_cast<uintptr_t>(x) & 7u) && !(reinterpret_cast<uintptr_t>(mw.lat_down.w) & 3u)) {
         if (ring && rows <= 4 && m_.slots() == 1 && m_.batch_rows() == 0 &&
@@ -502,6 +502,7 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     }
     bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
+    L.colmajor_down = m_.tier()->sparse_down();
     L.down_sectors = m_.tier()->fmt(mw.layer).down_sectors;
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,
@@ -510,13 +511,12 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
 
 void Session::feed_window(Work& w, const Mx8& up, const Mx8& down, const float* x, int rows, float* y, bool xq) {
     if (!xq) bk::native_quantize_q8_1(x, w.xq, (int) up.K, rows, stream_);
-    // w.xq stays live as the input throughout the projection. Its result fits in the separate
-    // FP32 activation scratch, leaving the concurrent routed branch and its w.exq untouched.
-    // Larger windows overlap more routed work and keep the smaller independent CTAs.
-    if (rows <= 2 && m_.slots() == 1 && !m_.batch_rows() && !m_.experts()->peer() && !up.pairs &&
-        up.K == 3072 && down.K == up.rows && down.rows == 3072 && y != w.ffh &&
-        bk::native_mxfp8_relu_q8_1(up.w, w.xq, w.ffh, (int) up.rows, rows, g_.clamp, stream_)) {
-        if (down.pairs) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, y, (int) down.K, rows, stream_);
+    // Use the separate activation scratch while the routed branch owns w.exq.
+    if (!up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 32 == 0 &&
+        y != w.ffh && w.xq != w.ffh && !(reinterpret_cast<uintptr_t>(up.w) & 7u) &&
+        !(reinterpret_cast<uintptr_t>(w.ffh) & 7u) && !(reinterpret_cast<uintptr_t>(w.xq) & 3u)) {
+        bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
+        if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, y, (int) down.K, rows, stream_);
         else bk::native_mxfp8_mmvq(down.w, w.ffh, y, (int) down.K, (int) down.rows, rows, stream_);
         return;
     }

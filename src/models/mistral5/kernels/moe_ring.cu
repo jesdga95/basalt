@@ -4,10 +4,11 @@
 
 #include "basalt/kernels/doorbell.cuh"
 #include "basalt/kernels/pdl.hpp"
-#include "q8_1_put.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include "peer_flags.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -24,9 +25,16 @@ void check(const char* what) {
         throw std::runtime_error(std::string("mistral5 ") + what + ": " + cudaGetErrorString(e));
 }
 
+constexpr int kRingThreads = 256;
+constexpr int kWarmBlocks = 64;   // a merge's L2-warming blocks
+
+struct Q81 {
+    __half2 ds;
+    int8_t qs[32];
+};
+
 __device__ __forceinline__ void quantize_latent(const float* lat, Q81* q8, int i) {
-    // native_mmvq.cu is compiled with --use_fast_math, unlike this translation unit.
-    // Match its FTZ butterfly and div.approx scale/code operations, including at half ties.
+    // Match native_mmvq.cu (--use_fast_math) FTZ butterfly and div.approx scale/code bits exactly.
     const float x = lat[i];
     float amax = fabsf(x), sum = x;
 #pragma unroll
@@ -44,11 +52,10 @@ __device__ __forceinline__ void quantize_latent(const float* lat, Q81* q8, int i
     if (i % 32 == 0) q8[i / 32].ds = bk::q8_1_ds(d, sum);
 }
 
-// Block zero forms the stable plan, with a lane per pair. The other blocks quantize independent
-// latent warps in parallel. No output is consumed before the following kernel's PDL wait.
+// Block 0 forms the stable on-card expert plan (9-bit ballot radix count); other blocks quantize latent rows to q8_1.
 __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pairs, const unsigned long long* tab,
-                                                      const float* lat, Q81* q8, unsigned long long* ptr,
-                                                      int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok) {
+                                                     const float* lat, Q81* q8, unsigned long long* ptr,
+                                                     int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
@@ -57,15 +64,18 @@ __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pai
         quantize_latent(lat, q8, i);
         return;
     }
-
     const int lane = t & 31, warp = t >> 5;
-    const int a = lane < pairs ? ids[lane] : 0;
-    const int b = lane + 32 < pairs ? ids[lane + 32] : 0;
+    const int a_raw = lane < pairs ? ids[lane] : -1;
+    const int b_raw = lane + 32 < pairs ? ids[lane + 32] : -1;
+    const bool a_ok = a_raw >= 0 && a_raw < 512;
+    const bool b_ok = b_raw >= 0 && b_raw < 512;
+    const int a = a_ok ? a_raw : 0;
+    const int b = b_ok ? b_raw : 0;
+    const int raw = warp ? b_raw : a_raw;
     const int id = warp ? b : a;
-    const unsigned long long blob = t < pairs ? tab[id] : 0;
-    // Process the nine bits from most to least significant. lt and eq compare each half's
-    // IDs with this lane's ID. Padding matches ID zero only after all valid entries.
-    unsigned lt0 = 0, lt1 = 0, eq0 = ~0u, eq1 = ~0u;
+    const unsigned long long blob = (t < pairs && raw >= 0 && raw < 512) ? tab[id] : 0;
+    unsigned lt0 = 0, lt1 = 0;
+    unsigned eq0 = __ballot_sync(~0u, a_ok), eq1 = __ballot_sync(~0u, b_ok);
 #pragma unroll
     for (int bit = 256; bit; bit >>= 1) {
         const unsigned u = __ballot_sync(~0u, a & bit), v = __ballot_sync(~0u, b & bit);
@@ -103,27 +113,25 @@ __global__ void __launch_bounds__(64) plan_q8_kernel(const int32_t* ids, int pai
     }
 }
 
-// 65-320 routes. Publish the resident mask and nine bit planes once per warp.
-// Each lane counts its smaller resident IDs and its earlier equal IDs. Selecting
-// the first lane per ID gives a compact group index in the same stable order.
+// 65-320 routes (rows 7..32): publish resident masks and 9 bit planes per warp, then ballot-count in stable order.
 template <int W>
 __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids, int pairs,
-                                                               const unsigned long long* tab, const float* lat, Q81* q8,
-                                                               unsigned long long* ptr, int32_t* start, int32_t* ng,
-                                                               int32_t* dst, int32_t* tok) {
+                                                              const unsigned long long* tab, const float* lat, Q81* q8,
+                                                              unsigned long long* ptr, int32_t* start, int32_t* ng,
+                                                              int32_t* dst, int32_t* tok) {
     bk::pdl_launch_dependents();
     bk::pdl_wait();
     const int t = threadIdx.x;
     if (blockIdx.x != 0) {
         const int i = (blockIdx.x - 1) * (32 * W) + t;
-        // The last block can have spare whole warps. Each live warp handles one full Q8 group.
         if (i < (pairs / 10) * 768) quantize_latent(lat, q8, i);
         return;
     }
-
     const int lane = t & 31, warp = t >> 5;
-    const int id = t < pairs ? ids[t] : 0;
-    const unsigned long long blob = t < pairs ? tab[id] : 0;
+    const int raw = t < pairs ? ids[t] : -1;
+    const bool ok = raw >= 0 && raw < 512;
+    const int id = ok ? raw : 0;
+    const unsigned long long blob = ok ? tab[id] : 0;
     __shared__ unsigned bits[W][9], active[W], leaders[W];
 #pragma unroll
     for (int bit = 0; bit < 9; ++bit) {
@@ -133,15 +141,15 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
     const unsigned live = __ballot_sync(~0u, blob != 0);
     if (!lane) active[warp] = live;
     __syncthreads();
-
     unsigned lt[W];
-    int rank = 0, first = 0;
+    int first = 0, rank = 0;
 #pragma unroll
     for (int w = 0; w < W; ++w) {
-        unsigned eq = active[w], smaller = 0;
+        unsigned smaller = 0, eq = active[w];
 #pragma unroll
-        for (int bit = 8; bit >= 0; --bit) {
-            const unsigned u = bits[w][bit], mask = 0u - ((unsigned(id) >> bit) & 1u);
+        for (int b = 8; b >= 0; --b) {
+            const unsigned u = bits[w][b];
+            const unsigned mask = 0u - unsigned((id & (1 << b)) != 0);
             smaller |= eq & ~u & mask;
             eq &= ~(u ^ mask);
         }
@@ -175,9 +183,6 @@ __global__ void __launch_bounds__(32 * W) plan_q8_wide_kernel(const int32_t* ids
         tok[first + rank] = t / 10;
     }
 }
-
-constexpr int kRingThreads = 256;
-constexpr int kWarmBlocks = 64;   // a merge's L2-warming blocks
 
 __global__ void __launch_bounds__(kRingThreads) moe_ring_kernel(const int32_t* __restrict__ ids, int rows, int k,
                                                                 const unsigned long long* __restrict__ tab,
@@ -272,10 +277,12 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
 
 void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream) {
+    if (rows <= 0) return;
+    if (rows > 32) throw std::runtime_error("mistral5 moe_plan_q8: rows > 32");
     const auto launch = [&](auto kernel, int warps) {
         const int blocks = 1 + (rows * 24 + warps - 1) / warps;
-        bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream,
-                       ids, rows * 10, tab, lat, static_cast<Q81*>(q8), ptr, start, ng, dst, tok);
+        bk::launch_pdl(kernel, dim3(blocks), dim3(32 * warps), 0, (cudaStream_t) stream, ids, rows * 10, tab, lat,
+                       static_cast<Q81*>(q8), ptr, start, ng, dst, tok);
     };
     if (rows <= 6) launch(plan_q8_kernel, 2);
     else if (rows <= 9) launch(plan_q8_wide_kernel<3>, 3);

@@ -1,4 +1,4 @@
-// src/kernels/cuda/sampler_compact.cuh - filter before sorting for Mistral5 solo windows.
+// src/kernels/cuda/sampler_compact.cuh - filter before sorting for solo windows.
 #pragma once
 #include "sampler_wide.cuh"
 #include "basalt/kernels/sampler_compact.hpp"
@@ -64,7 +64,7 @@ compact_peaks(const float* __restrict__ logits, const SamplerParams p, CompactRo
     __shared__ unsigned peak[4];
     if ((i & 31) == 0) peak[i / 32] = v;
     __syncthreads();
-    if (i == 0) rows[t].peak[b] = min(min(peak[0],peak[1]),min(peak[2],peak[3]));
+    if (i == 0) rows[t].peak[b] = min(min(peak[0], peak[1]), min(peak[2], peak[3]));
 }
 
 template <bool bounded, bool nucleus = false>
@@ -277,18 +277,18 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
             for (int j = 0; j < p.top_k; ++j) {
                 v += plain[j];
                 if (v >= (double) p.top_p) {
-                    keep = min(keep, max(j+1, p.min_keep));
+                    keep = min(keep, max(j + 1, p.min_keep));
                     break;
                 }
             }
         }
         __syncthreads();
-        if (i < keep) scaled[i] = scaled[i] / prefix[keep-1];
+        if (i < keep) scaled[i] = scaled[i] / prefix[keep - 1];
         __syncthreads();
         if (i == 0) {
             const double u = (double) philox_uniform(p.seed, row_counter(p, t));
             double v = 0.;
-            result = max(0, keep-1);
+            result = max(0, keep - 1);
 #pragma unroll 8
             for (int j = 0; j < keep; ++j) {
                 v += scaled[j];
@@ -338,7 +338,7 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
             warp_incl[lane] = z;
         }
         __syncthreads();
-        const double prefix = (w > 0 ? warp_incl[w-1] : 0.) + (lane > 0 ? lane_excl : 0.);
+        const double prefix = (w > 0 ? warp_incl[w - 1] : 0.) + (lane > 0 ? lane_excl : 0.);
         const double u = (double) philox_uniform(p.seed, row_counter(p, t));
         const double total = warp_incl[31];
         bool hit = i < n && u * total < prefix + term;
@@ -387,7 +387,7 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
             }
         }
         const unsigned hits = __ballot_sync(kFullMask, hit);
-        if (lane == 0 && hits) atomicMin(&pi, w*32 + __ffs(hits) - 1);
+        if (lane == 0 && hits) atomicMin(&pi, w * 32 + __ffs(hits) - 1);
         __syncthreads();
         if (i == pi && (!drawn || i < n)) out[t] = (int) item;
         if constexpr (drawn) {

@@ -61,7 +61,7 @@ __device__ __forceinline__ Split<39>::W mxfp4_load_smem(const uint8_t* __restric
     const uint32_t* wp = reinterpret_cast<const uint32_t*>(s_base + (p_off & ~3));
     int q0, q1;
     if constexpr (Staged) {
-        // Every pair takes the same two shifts. Avoid reading past an aligned final pair.
+        // Every pair takes the same two shifts; guard wp[2] so an aligned final pair never reads past the row.
         const uint32_t sh = rem * 8u;
         const uint32_t w0 = wp[0], w1 = wp[1], w2 = rem ? wp[2] : 0u;
         q0 = static_cast<int>(__funnelshift_r(w0, w1, sh));
@@ -77,8 +77,8 @@ __device__ __forceinline__ Split<39>::W mxfp4_load_smem(const uint8_t* __restric
     }
     Split<39>::W r;
     if constexpr (Paired) {
-        r.v[0] = mx4_signed_pair(q0);
-        r.v[1] = mx4_signed_pair(q1);
+        r.v[0] = mx4_signed_pair(static_cast<uint32_t>(q0));
+        r.v[1] = mx4_signed_pair(static_cast<uint32_t>(q1));
     } else {
         r.v[0] = get_int_from_table_16(q0, kvalues_mxfp4);
         r.v[1] = get_int_from_table_16(q1, kvalues_mxfp4);

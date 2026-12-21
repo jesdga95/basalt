@@ -111,11 +111,12 @@ __global__ void __launch_bounds__(256) sort_count_kernel(const int32_t* __restri
     for (int e = threadIdx.x; e < n_expert; e += blockDim.x) counts[(size_t) blockIdx.x * n_expert + e] = hist[e];
 }
 
-// One block: each expert's first entry (bounds) and each counting block's relative offset within each expert (counts, in place).
+// One block: each expert's first entry (bounds) and each counting block's first entry of each expert (counts, in place).
 __global__ void __launch_bounds__(kMaxExpert) sort_scan_kernel(int32_t* __restrict__ counts, int n_blocks, int n_expert,
-                                                               int32_t* __restrict__ bounds) {
+                                                               int pairs, int32_t* __restrict__ bounds) {
     constexpr int kWarps = kMaxExpert / 32;
     __shared__ int32_t wsum[kWarps];
+    __shared__ int32_t all;
     const int e = threadIdx.x;
     const int lane = e & 31, warp = e >> 5;
     int run = 0;
@@ -125,7 +126,8 @@ __global__ void __launch_bounds__(kMaxExpert) sort_scan_kernel(int32_t* __restri
             counts[(size_t) b * n_expert + e] = run;
             run += c;
         }
-    int inc = run;
+    const int t = e < n_expert ? run : 0;
+    int inc = t;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const int v = __shfl_up_sync(0xffffffffu, inc, o);
@@ -141,24 +143,30 @@ __global__ void __launch_bounds__(kMaxExpert) sort_scan_kernel(int32_t* __restri
             if (lane >= o) ws += v;
         }
         if (lane < kWarps) wsum[lane] = ws;
+        if (lane == kWarps - 1) all = ws;
     }
     __syncthreads();
-    // The scatter adds these bases to each counting block's relative offsets.
-    if (e < n_expert) bounds[e] = (warp > 0 ? wsum[warp - 1] : 0) + (inc - run);
-    if (e == 0) bounds[n_expert] = wsum[kWarps - 1];
+    const int exc = (warp > 0 ? wsum[warp - 1] : 0) + (inc - t);
+    if (e < n_expert) {
+        bounds[e] = exc;
+        for (int b = 0; b < n_blocks; ++b) counts[(size_t) b * n_expert + e] += exc;
+    }
+    if (e == 0) bounds[n_expert] = all;
 }
 
-// Each warp ranks its contiguous slice in order. Exclusive prefixes of the eight
-// warp counts per expert let the warps scatter together in stable pair order.
-constexpr int kScatterWarps = 8;
-__global__ void __launch_bounds__(kScatterWarps * 32)
+// 8 warps a counting block: each warp counts its contiguous slice of pairs in order (saving each pair's local rank in
+// registers), then a coalesced cross-warp prefix scan computes each warp's exact starting offset per expert so all 8
+// warps scatter in parallel with zero atomics and exact pair-order stability.
+constexpr int kScatWarps = 8;
+template <int kWarps>
+__global__ void __launch_bounds__(kWarps * 32)
 sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_expert,
                     const int32_t* __restrict__ counts, int32_t* __restrict__ tok, int32_t* __restrict__ dst,
-                    int32_t* __restrict__ exp, const int32_t* __restrict__ bounds) {
-    constexpr int kChunk = kSortPairs / kScatterWarps;
+                    int32_t* __restrict__ exp) {
+    constexpr int kChunk = kSortPairs / kWarps;
     constexpr int kIters = kChunk / 32;
-    static_assert(kChunk * kScatterWarps == kSortPairs && kIters * 32 == kChunk, "scatter tiling");
-    __shared__ int32_t s_wcnt[kScatterWarps * kMaxExpert];
+    static_assert(kChunk * kWarps == kSortPairs && kIters * 32 == kChunk, "scatter tiling");
+    __shared__ int32_t s_wcnt[kWarps * kMaxExpert];
     const int tid = threadIdx.x;
     const int w = tid >> 5, lane = tid & 31;
     for (int e = lane; e < n_expert; e += 32) s_wcnt[w * kMaxExpert + e] = 0;
@@ -179,10 +187,10 @@ sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_exp
         __syncwarp();
     }
     __syncthreads();
-    for (int e = tid; e < n_expert; e += kScatterWarps * 32) {
-        int acc = counts[(size_t) blockIdx.x * n_expert + e] + bounds[e];
+    for (int e = tid; e < n_expert; e += kWarps * 32) {
+        int acc = counts[(size_t) blockIdx.x * n_expert + e];
 #pragma unroll
-        for (int ww = 0; ww < kScatterWarps; ++ww) {
+        for (int ww = 0; ww < kWarps; ++ww) {
             const int c = s_wcnt[ww * kMaxExpert + e];
             s_wcnt[ww * kMaxExpert + e] = acc;
             acc += c;
@@ -204,6 +212,26 @@ sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_exp
 
 }  // namespace
 
+void moe_plan_warm(int n_expert) {
+    if (n_expert <= 256 || n_expert > 512) return;
+    // The shared-memory limit belongs to the card the kernel runs on: each card sets its own, once (setting it again
+    // is harmless, so two threads racing on one card need no lock).
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        dev = -1;
+    }
+    static std::atomic<uint64_t> set_on{0};
+    const uint64_t bit = dev >= 0 && dev < 64 ? uint64_t(1) << dev : 0;
+    if (bit != 0 && (set_on.load(std::memory_order_acquire) & bit)) return;
+    const size_t max_smem = (size_t) 512 * (2 * sizeof(unsigned long long) + (2 + 512 / 32) * sizeof(int32_t)) +
+                            (size_t) kPlanMaxPairs * sizeof(int32_t);
+    if (cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) max_smem) !=
+        cudaSuccess)
+        throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
+    if (bit != 0) set_on.fetch_or(bit, std::memory_order_release);
+}
+
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally,
               unsigned long long* rec_blobs, int32_t* rec_n) {
@@ -218,19 +246,7 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
         launch_pdl(moe_plan_kernel<256>, dim3(1), dim3(256), smem(256), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
                    start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     else {
-        // The shared-memory limit belongs to the card the kernel runs on: each card sets its own, once (setting it again is
-        // harmless, so two threads racing on one card need no lock).
-        int dev = 0;
-        cudaGetDevice(&dev);
-        static std::atomic<uint64_t> set_on{0};
-        const uint64_t bit = dev >= 0 && dev < 64 ? uint64_t(1) << dev : 0;
-        if (bit == 0 || !(set_on.load() & bit)) {
-            if (cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                     (int) smem(512) - (int) ((size_t) n * sizeof(int32_t)) + kPlanMaxPairs * (int) sizeof(int32_t)) !=
-                cudaSuccess)
-                throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
-            set_on.fetch_or(bit);
-        }
+        moe_plan_warm(n_expert);
         launch_pdl(moe_plan_kernel<512>, dim3(1), dim3(512), smem(512), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr,
                    start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
     }
@@ -249,9 +265,9 @@ void moe_sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, 
     const int nb = sort_blocks(pairs);
     sort_count_kernel<<<nb, 256, 0, s>>>(ids, pairs, n_expert, counts);
     check("moe_sort/count");
-    sort_scan_kernel<<<1, kMaxExpert, 0, s>>>(counts, nb, n_expert, bounds);
+    sort_scan_kernel<<<1, kMaxExpert, 0, s>>>(counts, nb, n_expert, pairs, bounds);
     check("moe_sort/scan");
-    sort_scatter_kernel<<<nb, kScatterWarps * 32, 0, s>>>(ids, pairs, k, n_expert, counts, tok, dst, exp, bounds);
+    sort_scatter_kernel<kScatWarps><<<nb, kScatWarps * 32, 0, s>>>(ids, pairs, k, n_expert, counts, tok, dst, exp);
     check("moe_sort/scatter");
 }
 

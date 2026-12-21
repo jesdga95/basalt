@@ -276,14 +276,24 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
                  void* stream, bool fragments = false);
 /// Gather the indexer keys and their scales without changing their representation.
 void idx_gather(const SdsaCache& c, int count, uint8_t* dest, void* stream);
-/// A contiguous chunk of four-head queries and its causal index keys. The key buffer holds
-/// ceil(count/128)*128 rows of kIdxRowBytes. The query buffer holds rows*4*128 bytes.
-/// Both are 16-byte aligned. Rows are a positive multiple of 32.
+/// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
+constexpr size_t idx_panel_key_bytes(int count) {
+    return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
+}
+/// Bytes of query panels for `rows` prompt rows (rows * 4 * 128 bytes; caller passes a multiple of 32 rows).
+constexpr size_t idx_panel_query_bytes(int rows) {
+    return rows > 0 ? (size_t) (rows / 32) * 8u * 4u * 32u * 16u : 0u;
+}
+/// Pack a contiguous chunk of four-head queries (`rows`, positive multiple of 32) and causal indexer keys (`0..count`)
+/// into MMA-order panels. `keys` holds at least idx_panel_key_bytes(count) bytes and `queries` at least
+/// idx_panel_query_bytes(rows) bytes; both must be 16-byte aligned.
 void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream);
-/// Score a 32-aligned subrange of the prepared queries. The dense stride ld is even and live bounds pos[r]+1.
+/// Score a 32-aligned subrange of prepared query panels (`rows`, positive multiple of 32) against key panels bounded
+/// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
 void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
-                      const uint32_t* keys, int live, float* scores, int ld, void* stream);
+                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
 /// Screen one full 32-row, four-head prompt slice in the 1M bucket. Select 2,048 positions in ascending order.
+/// Positions must be consecutive and end at live - 1.
 /// Uses the ordinary score and selector buffers. False leaves selection to the caller's regular path.
 bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos, const uint32_t* keys, int live,
                       float* scores, int ld, int32_t* sel, void* scratch, void* stream);

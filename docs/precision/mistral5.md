@@ -21,9 +21,10 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
-  scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations in
-  the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
-  experts sit where.
+  scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations for
+  their up projection and, when the column-major sparse `W_down` layout is active on an AVX-512 host (all experts resident in
+  RAM), accumulate the down projection directly from the FP32 squared-ReLU hidden rows instead of rounding to q8_1 first. The
+  card and the CPU sum the same product in a different order, so a greedy reply can depend on which experts sit where.
 - **Prompt chunks** run the MXFP8 projections (W8A8) and grouped MXFP4 experts (W4A8) on the FP8 block-scaled tensor
   cores. Both round activations to E4M3 per 32 values. A [shared pass](../models/mistral5.md#prompt-and-decode)
   can include a final chunk as short as 81 rows. A separate single-slot text read of up to 400 rows

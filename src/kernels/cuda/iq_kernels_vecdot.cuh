@@ -63,11 +63,7 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
     return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
 }
 
-// E2M1 values doubled to signed bytes. Generic prmt sign-extends the
-// selected table byte if the selector's sign bit is set. Flip that bit
-// for the second table. For a nonzero magnitude m the two bytes sum to
-// (127+m)+0 or 255+(128-m). For either zero the sum is 127.
-// After subtracting 127 every byte fits independently in [0,255].
+// E2M1 values doubled to signed bytes via register prmt.b32 (zero LUT/constant loads).
 __device__ __forceinline__ uint32_t mx4_four(uint32_t x) {
     uint32_t a, b;
     asm("prmt.b32 %0, %1, %2, %3;" : "=r"(a) : "r"(0x8281807fu), "r"(0x8b878583u), "r"(x));

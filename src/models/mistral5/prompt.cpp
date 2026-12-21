@@ -12,6 +12,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/core/on_device.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt_pass.hpp"
@@ -736,7 +737,7 @@ void PromptPath::start(cudaStream_t st, int solo_rows, bool last) {
         }
         selective_rows_ = solo_rows;
         const auto& pack = m_.pack().experts;
-        if (solo_rows <= PromptHost::kLimit && g.n_latent == PromptHost::kWidth && g.n_ff_exp == 4096 &&
+        if (!tier->sparse_down() && solo_rows <= PromptHost::kLimit && g.n_latent == PromptHost::kWidth && g.n_ff_exp == 4096 &&
             g.clamp == 16.f && 2 * kMaxChunk >= 4 * 513 &&
             std::all_of(pack.begin(), pack.end(), [](const ExpertLayer& e) {
                 return e.blob_bytes == 3342336 && e.gu_type == kTypeMxfp4 && e.d_type == kTypeMxfp4;
@@ -781,16 +782,30 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
 }
 
 void PromptPath::mx8(const Mx8& m, const float* x, int rows, float* y, cudaStream_t st) {
-    plan_rows(rows, st);
     if (x) mx::quantize_tokens(x, rows, m.K, m.K, xq_, st);
-    mx::Product p = one(m, xq_, rows);
+    mx8_planes(m, xq_, rows, y, st);
+}
+
+void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st) {
+    const mx::DenseOut d{m.w, m.rows, y, m.rows};
+    if (m.paired) {
+        if (!mx::dense_paired_fits(m.K, d))
+            throw std::runtime_error("mistral5 prompt: paired MXFP8 weight did not fit dense_paired");
+        mx::dense_paired(d, m.K, planes, rows, false, st);
+        return;
+    }
+    if (mx::dense_fits(m.K, &d, 1)) {
+        mx::dense(&d, 1, m.K, planes, rows, false, st);
+        return;
+    }
+    plan_rows(rows, st);
+    mx::Product p = one(m, planes, rows);
     p.dst = y;
     p.ld_dst = m.rows;
     mx::run(p, st);
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, float* y, cudaStream_t st) {
-    plan_rows(rows, st);
     mx::quantize_tokens(x, rows, up.K, up.K, xq_, st);
     mlp_ready(up, down, rows, y, st);
 }
@@ -798,23 +813,23 @@ void PromptPath::mlp(const Mx8& up, const Mx8& down, const float* x, int rows, f
 void PromptPath::feed(const Mx8& up, const Mx8& down, float* streams, const float* update, const float* update2,
                       const float* write, const float* retain, const float* logit, const float* norm, int rows,
                       float* y, cudaStream_t st) {
-    plan_rows(rows, st);
     stream_feed(streams, update, update2, write, retain, m_.geo().max_forget, logit, norm, m_.geo().rms_eps,
                 rows, xq_, st);
     mlp_ready(up, down, rows, y, st);
 }
 
 void PromptPath::mlp_ready(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
-    mx::Product u = one(up, xq_, rows);
-    u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
-    u.relu2_rows = rows;
-    u.relu2_cap = m_.geo().clamp;
-    mx::run(u, st);
-    mx::Product d = one(down, eb_.xq_h, rows);
-    d.pairs = down.pairs;
-    d.dst = y;
-    d.ld_dst = down.rows;
-    mx::run(d, st);
+    if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {
+        mx::dense_relu2_mxfp8(up.w, up.rows, up.K, xq_, rows, m_.geo().clamp, eb_.xq_h, st);
+    } else {
+        plan_rows(rows, st);
+        mx::Product u = one(up, xq_, rows);
+        u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
+        u.relu2_rows = rows;
+        u.relu2_cap = m_.geo().clamp;
+        mx::run(u, st);
+    }
+    mx8_planes(down, eb_.xq_h, rows, y, st);
 }
 
 void PromptPath::bf16(const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y,
@@ -862,47 +877,6 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
     bk::router_select(rlog, bias, rows, ra, ids, rw, st);
 }
 
-size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
-    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
-}
-
-void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
-                     const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st, int blocks, bool down_sectors) {
-    const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
-    if (ids) bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
-    if (blocks < 0) mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
-    up.blobs = up_blobs;
-    up.w_rows = F;
-    up.w_cols = LT;
-    up.n = NE;
-    up.act = xq_lat;
-    up.act_rows = lat_rows;
-    up.bounds = b.bounds;
-    up.blk_off = b.blk;
-    up.blocks = blocks < 0 ? mx::max_blocks_w4(max_pairs, NE) : blocks;
-    up.ids = b.tok;
-    up.w_mxfp4 = true;
-    up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
-    up.relu2_rows = max_pairs;
-    up.relu2_cap = g.clamp;
-    mx::run(up, st);
-    mx::Product dn = up;
-    dn.relu2_act = nullptr;
-    dn.down_sectors = down_sectors;
-    dn.blobs = dn_blobs;
-    dn.w_rows = LT;
-    dn.w_cols = F;
-    dn.act = b.xq_h;
-    dn.act_rows = max_pairs;
-    dn.ids = nullptr;
-    dn.dst_ids = b.dst;
-    dn.dst = out;
-    dn.ld_dst = LT;
-    mx::run(dn, st);
-}
-
 float* PromptPath::scan_destination(int rows) const {
     // After the routing and GDP projections, the router plane can hold the gate. The scan
     // still owns conv, so a joined chunk cannot send the expert outputs to ex_rows there.
@@ -939,7 +913,7 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     }
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, -1, m_.tier()->fmt(l).down_sectors);
+                    (int64_t) rows * g.n_used, out, st, -1, m_.tier()->fmt(l).down_sectors, m_.tier()->sparse_down());
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
         require_stage(cudaEventRecord(done_[l & 1], st));
         if (l + 2 < g.n_moe) issue(l + 2);
@@ -955,7 +929,7 @@ void PromptPath::run_group(int l, int rows, float* out, int32_t* plan, int block
     group.blk = plan;
     expert_products(g, group, reinterpret_cast<const unsigned long long*>(up_ptrs_ + offset),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + offset), xq_lat_, rows, nullptr, rows,
-                    (int64_t) rows * g.n_used, out, st, blocks, m_.tier()->fmt(l).down_sectors);
+                    (int64_t) rows * g.n_used, out, st, blocks, m_.tier()->fmt(l).down_sectors, m_.tier()->sparse_down());
 }
 
 void PromptPath::finish_experts(int l, int rows, float* out, cudaStream_t st) {

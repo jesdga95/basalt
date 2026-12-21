@@ -23,6 +23,7 @@ namespace {
 constexpr int kSortSpan = 32;                         // entries per sorted list (one per lane)
 constexpr int kSortPer = 8;                           // logits per lane
 constexpr int kSortWarps = 16;
+static_assert(kSortWarps * 4 == kSplitMaxBlocks, "sampler_sort merge tree expects four split blocks per sort warp");
 constexpr int kSortBlockSpan = kSortWarps * 32 * kSortPer;   // 4,096: the split's block span
 
 struct Cand {

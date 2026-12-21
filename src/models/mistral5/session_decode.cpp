@@ -87,7 +87,7 @@ model::Result Session::decode_window(const model::DecodeRequest& original) {
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
         // Invalid or overfull rows request a complete resample before any
         // token reaches the caller. The original parameters include the counter.
-        if (compact && std::find(p, p + head, -1) != p + head) {
+        if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
             p = draw(r, t0, head, stream_, err);
             if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
                 return {model::Status::Error, "mistral5: full sampler retry failed"};

@@ -1,9 +1,9 @@
 // include/basalt/prefill/moe_mxfp8.hpp - the prompt path's native MXFP8 experts on the Blackwell FP8 block-scaled
 // tensor cores (mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32).
-// Ordinary weights use the pack's block_mxfp8 blocks (128 values = 4 UE8M0 scales + 128 E4M3 codes = 132 bytes, read in
+// Weights stay in the pack's block_mxfp8 blocks (128 values = 4 UE8M0 scales + 128 E4M3 codes = 132 bytes, read in
 // place from each expert's blob), or its MXFP4 blocks (32 values = a UE8M0 scale + 16 bytes of E2M1 pairs, fed to the
 // tensor cores as E2M1 against E4M3 activations: W4A8); activations are rounded per 32-value block to E4M3 codes + UE8M0
-// scales. A paired MXFP8 down projection reads these same codes and scales from 16-row tiles.
+// scales.
 #pragma once
 
 #include <cstddef>
@@ -73,9 +73,12 @@ struct Product {
     bool gelu = false;                  ///< with swiglu: the GELU (tanh form) gate, h = gelu(g) u (not with the softcaps)
     float gate_softcap = 0.0f;          ///< > 0: cg * tanh(g / cg) * sigmoid(g) * cu * tanh(u / cu)
     float up_softcap = 0.0f;
-    bool pairs = false;                  ///< Paired native MXFP8 codes, plain product only.
-    bool down_sectors = false;           ///< 768 x 4096 MXFP4 down projection in resident sectors.
     bool w_mxfp4 = false;               ///< the weights in MXFP4 blocks (17 bytes a 32 values), the plain product only
+    /// With w_mxfp4: the matrix in the column-major layout of kernels::cpu::mxfp4_permute_down_colmajor (groups of 32
+    /// columns: the w_rows scales, then 32 columns of w_rows / 2 bytes of row nibble pairs) instead of block rows; the
+    /// same bytes, 16-byte aligned (base, stride, w_off, each blob), and the same results bit for bit.
+    bool colmajor_w4 = false;
+    bool down_sectors = false;          ///< resident 768 x 4096 MXFP4 down weights, mutually exclusive with colmajor_w4
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.

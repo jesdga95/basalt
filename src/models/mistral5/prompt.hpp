@@ -51,7 +51,8 @@ struct ExpertBufs {
 /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st, int blocks = -1, bool down_sectors = false);
+                     int64_t max_pairs, float* out, cudaStream_t st, int blocks = -1, bool down_sectors = false,
+                     bool colmajor_down = false);
 
 class PromptPath {
 public:
@@ -135,6 +136,7 @@ public:
 private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
+    void mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st);
     void mlp_ready(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
