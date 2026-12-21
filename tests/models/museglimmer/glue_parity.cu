@@ -1,7 +1,8 @@
 // tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (add_norm, add_norm_pack, ffn_end with and without
 // the control vector) and the decode attention's merge against plain references (a thread per value walking the row in a
 // loop, thread 0 walking the chunks): the same bits, at window widths and at a prompt chunk's rows. The vector's
-// projection is also checked against a double-precision CPU one.
+// projection is also checked against a double-precision CPU one. --bench times ffn_end without a vector, with it
+// switched off and with it projecting.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -332,9 +333,48 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
 }
 
+// ffn_end at decode and prompt widths: us per call and GB/s over the rows it reads and writes
+void bench() {
+    constexpr int E = 6656, kIters = 500;
+    std::mt19937 g(11);
+    std::printf("\n=== ffn_end microbenchmark (E %d, bf16 act out) ===\n", E);
+    std::printf("%6s  %-12s %9s %8s\n", "rows", "vector", "us/call", "GB/s");
+    for (int rows : {1, 16, 512, 2048}) {
+        const size_t n = (size_t) rows * E;
+        float *x = up(rnd(n, g, 3.f)), *m = up(rnd(n, g, 5.f)), *w = up(rnd(E, g, 0.3f, 1.f)), *w3 = up(rnd(E, g, 0.2f, 0.9f));
+        float* d = up(rnd(E, g, 0.01f));
+        uint16_t* act = zeros<uint16_t>(n);
+        int* on = zeros<int>(1);
+        cudaEvent_t a, b;
+        cudaEventCreate(&a);
+        cudaEventCreate(&b);
+        for (int v = 0; v < 3; ++v) {
+            const int one = v == 2 ? 1 : 0;
+            cudaMemcpy(on, &one, 4, cudaMemcpyHostToDevice);
+            mg::FfnEnd f;
+            f.x = x, f.mlp = m, f.n_post = w, f.eps_post = 1e-8f, f.eps = 1e-5f, f.next_w = w3, f.act = act;
+            if (v > 0) f.cv_dir = d, f.cv_on = on, f.cv_s = 0.5f, f.cv_project = true;
+            for (int i = 0; i < 20; ++i) mg::ffn_end(f, rows, E, nullptr);
+            cudaEventRecord(a);
+            for (int i = 0; i < kIters; ++i) mg::ffn_end(f, rows, E, nullptr);
+            cudaEventRecord(b);
+            cudaEventSynchronize(b);
+            float ms = 0.f;
+            cudaEventElapsedTime(&ms, a, b);
+            const double us = 1e3 * ms / kIters;
+            const double bytes = (double) n * (4 + 4 + 4 + 2) + (double) E * 4 * (v > 0 ? 3 : 2);
+            std::printf("%6d  %-12s %9.2f %8.1f\n", rows, v == 0 ? "none" : v == 1 ? "project off" : "project on", us,
+                        bytes / (us * 1e3));
+        }
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
+        for (void* p : {(void*) x, (void*) m, (void*) w, (void*) w3, (void*) d, (void*) act, (void*) on}) cudaFree(p);
+    }
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no GPU: skipped\n");
@@ -352,5 +392,6 @@ int main() {
         return 1;
     }
     std::printf(fails ? "museglimmer glue parity: %d FAILED\n" : "museglimmer glue parity: ok\n", fails);
+    if (!fails && argc > 1 && std::strcmp(argv[1], "--bench") == 0) bench();
     return fails ? 1 : 0;
 }
