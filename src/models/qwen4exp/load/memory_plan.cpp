@@ -30,7 +30,6 @@
 #include "ple_auto.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
-#include "basalt/platform/memory.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "split_budget.hpp"
 #include "window_rows.hpp"
@@ -734,7 +733,7 @@ std::string auto_ple_mode(const Options& o) {
     ask.req.ple_io = "auto";
     ask.kv = o.kv.empty() ? model::kv_default(kv_formats()) : o.kv;
     ask.context = o.max_context;
-    ask.host_available = platform::available_memory();
+    ask.sample_host();
     for (const auto& card : o.gpus.cards) {
         const core::OnDevice on(card.device);
         size_t free_b = 0, total_b = 0;

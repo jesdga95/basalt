@@ -259,7 +259,7 @@ static void auto_ple_test() {
     MemoryAsk ask;
     ask.cards.resize(1);
     ask.req.ple_io = "auto";
-    ask.host_available = 100;
+    ask.host_available = ask.optional_pin_room = 100;
     MemoryPlan gpu, ram;
     gpu.cards.resize(1);
     gpu.cards[0].ple = 60;
@@ -281,6 +281,11 @@ static void auto_ple_test() {
     CHECK(mode(true) == "direct");
     gpu.cards[0].experts_full = 7;
     CHECK(mode() == "ram");   // exact fit including the reserve
+    ask.optional_pin_room = 99;
+    CHECK(mode() == "direct");
+    ask.optional_pin_room = 0;
+    CHECK(mode() == "direct");
+    ask.optional_pin_room = 100;
     ask.host_available = 99;
     CHECK(mode() == "direct");
     ask.host_available = 5;

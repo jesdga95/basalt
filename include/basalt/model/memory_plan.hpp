@@ -69,6 +69,8 @@ struct MemoryAsk {
     int64_t context = 0;
     /// The planner's reads of the pack, shared by this ask's copies (the driver's alternatives).
     std::shared_ptr<PackReads> reads = std::make_shared<PackReads>();
+    uint64_t optional_pin_room = 0;  ///< conservative budget before the reserve, zero if unknown
+    void sample_host();
 };
 
 /// One card's part of the start.

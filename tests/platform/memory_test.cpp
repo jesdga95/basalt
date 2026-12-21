@@ -89,6 +89,16 @@ int ram_reserve_cases() {
         std::printf("ram guard %-62s -> %s%s\n", c.what, got ? "stop" : "run", got == c.low ? "" : "   <-- WRONG");
         fail |= got != c.low;
     }
+    HostMemory m;
+    m.pinnable = gib(60);
+    m.set_commitment(gib(64), gib(20));
+    check("committed but not resident", m.optional_pin_room() / G, 44);
+    m.pinnable = gib(44);
+    check("resident commitment counted once", m.optional_pin_room() / G, 44);
+    m.pinnable = gib(32);
+    check("pin limit below remaining commitment", m.optional_pin_room() / G, 32);
+    m.set_commitment(gib(64), gib(70));
+    check("overcommitted", m.optional_pin_room() / G, 0);
     // A successful reading with no headroom must still reach the hard floor.
     fail |= capped_commit_available(gib(20), gib(4)) != gib(4);
     fail |= capped_commit_available(gib(4), gib(20)) != gib(4);

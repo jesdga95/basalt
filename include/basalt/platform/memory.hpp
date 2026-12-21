@@ -195,6 +195,13 @@ struct HostMemory {
     uint64_t pinnable = 0;
     uint64_t free = 0, cma_free = 0, cma_total = 0;
     uint64_t cgroup_free = ~uint64_t{0};
+    // Optional long-lived pins must leave room for commitments that have not faulted in.
+    // Resident commitments overlap the pages already missing from pinnable.
+    uint64_t uncommitted = 0;
+    uint64_t optional_pin_room() const { return pinnable < uncommitted ? pinnable : uncommitted; }
+    void set_commitment(uint64_t physical, uint64_t committed) {
+        uncommitted = physical > committed ? physical - committed : 0;
+    }
 };
 
 /// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an

@@ -28,7 +28,8 @@ model::MemoryPlan plan_auto_ple(const model::MemoryAsk& ask, uint64_t reserve, b
         }
     }
     auto ram = run("ram");
-    if (ram.host.ple && fits(ram)) return ram;
+    if (ram.host.ple && fits(ram) && reserve <= ask.optional_pin_room &&
+        ram.host.total() <= ask.optional_pin_room - reserve) return ram;
     return run("direct");
 }
 

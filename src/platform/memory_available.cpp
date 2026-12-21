@@ -3,6 +3,10 @@
 // RAM guard.
 #include "memory_internal.hpp"
 
+#if defined(_WIN32)
+#include <psapi.h>
+#endif
+
 namespace basalt::platform {
 
 namespace {
@@ -15,12 +19,17 @@ uint64_t less_cma(uint64_t avail, uint64_t cma_free, uint64_t cma_total) {
 #if defined(_WIN32)
 namespace {
 /// Available memory after the commit cap and total physical RAM in bytes. A failed query returns two zeros.
-void memory_status(uint64_t& avail, uint64_t& total) {
+void memory_status(uint64_t& avail, uint64_t& total, HostMemory* snapshot = nullptr) {
     MEMORYSTATUSEX ms{};
     ms.dwLength = sizeof ms;
     if (!GlobalMemoryStatusEx(&ms)) { avail = 0; total = 0; return; }
     avail = capped_commit_available((uint64_t) ms.ullAvailPhys, (uint64_t) ms.ullAvailPageFile);
     total = (uint64_t) ms.ullTotalPhys;
+    if (snapshot) {
+        PERFORMANCE_INFORMATION pi{};
+        if (K32GetPerformanceInfo(&pi, sizeof pi))
+            snapshot->set_commitment(total, (uint64_t) pi.CommitTotal * pi.PageSize);
+    }
 }
 
 // The OS's own reading, before a container limit lowers it (available_memory).
@@ -160,7 +169,12 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     if (meminfo.empty()) {
         // No memory accounting files and no cgroup hierarchy here: the OS reading is the whole answer, and there is
         // no container limit tighter than it.
+#if defined(_WIN32)
+        uint64_t avail = 0, total = 0;
+        memory_status(avail, total, &m);
+#else
         const uint64_t avail = os_available_memory();
+#endif
         if (avail == 0) return false;
         m.available = m.pinnable = avail;
         m.cgroup_limit = ~0ull;
@@ -171,12 +185,15 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
     std::ifstream info(meminfo);
     std::string line;
     uint64_t bytes = 0, cma_free = 0, cma_total = 0, mem_free = 0;
+    uint64_t physical = 0, committed = ~uint64_t{0};
     while (std::getline(info, line)) {
         std::istringstream fields(line);
         std::string key, unit;
         uint64_t value = 0;
         if (fields >> key >> value >> unit && unit == "kB" && value <= std::numeric_limits<uint64_t>::max() / 1024) {
             if (key == "MemAvailable:") bytes = value * 1024;
+            else if (key == "MemTotal:") physical = value * 1024;
+            else if (key == "Committed_AS:") committed = value * 1024;
             else if (key == "CmaFree:") cma_free = value * 1024;
             else if (key == "CmaTotal:") cma_total = value * 1024;
             else if (key == "MemFree:") mem_free = value * 1024;
@@ -187,6 +204,7 @@ bool read_host_available_memory(HostMemory& m, const std::string& meminfo_arg, c
         sample->source = "MemAvailable";
         sample->host_available = bytes;
     }
+    m.set_commitment(physical, committed);
     // A long-term pin moves its pages out of CMA pageblocks, so neither their free pages nor the cache MemAvailable
     // counts in them is pinnable: the CMA area is left out, or CmaFree where that is the larger (a CmaTotal of 0
     // beside free CMA pages is reported too).

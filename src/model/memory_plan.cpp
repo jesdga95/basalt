@@ -4,10 +4,18 @@
 #include <algorithm>
 
 #include "basalt/core/ram_load.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include <cstdio>
 
 namespace basalt::model {
+
+void MemoryAsk::sample_host() {
+    platform::HostMemory m;
+    const bool known = platform::host_available_memory(m);
+    host_available = known ? m.available : platform::available_memory();
+    optional_pin_room = known ? m.optional_pin_room() : 0;
+}
 
 void ModelAdapter::plan_memory(const MemoryAsk& ask, MemoryPlan& out) const {
     (void) ask;
