@@ -44,11 +44,16 @@ bool device_pci_bus_id(int ordinal, std::string& id);
 // Whether the device is an integrated GPU (`cudaDevAttrIntegrated`); false when the runtime cannot say.
 bool device_is_integrated(int ordinal);
 
+// Memory bandwidth of `ordinal` from its driver attributes, in bytes per second; 0 when unknown.
+double device_mem_bytes(int ordinal);
+
 // Fixed facts of the device for splitting work between cards: its PCIe link's byte rate in one direction (the generation
-// the card and the system reach, the width it runs at, the per-lane rate of that generation) and its SM count times its
-// highest SM clock. Read from the driver, never timed, so a placement prices the same on every start; 0 when unknown.
+// the card and the system reach, the width it runs at, the per-lane rate of that generation), its memory bandwidth,
+// and its SM count times its highest SM clock. Read from the driver, never timed, so a placement prices the same on
+// every start; 0 when unknown.
 struct DeviceRates {
     double link_bytes = 0;    // bytes per second
+    double mem_bytes = 0;     // memory bandwidth in bytes per second
     double sm_hz = 0;         // SMs x clock (cycles per second summed over SMs)
 };
 DeviceRates device_rates(int ordinal);

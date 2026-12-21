@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -234,6 +235,32 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     }
     std::snprintf(what, sizeof what, "rows alone kv %d window %d pos %d", (int) kt, window, pos0);
     ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
+    if (window > 0 && pos0 >= window - 1) {
+        // Shift one turn of the ring and store the new keys in reverse order. A tree path through
+        // those cells must see exactly the original keys, including tiles shared with the prefix.
+        std::vector<int32_t> path((size_t) rows * mg::kTreeSlots);
+        for (int r = 0; r < rows; ++r) {
+            pos[r] += cap;
+            int32_t* t = path.data() + r * mg::kTreeSlots;
+            t[0] = pos0 + cap;
+            for (int j = 0; j <= r; ++j) t[1 + j] = t[0] + rows - 1 - j;
+        }
+        for (int j = 0; j < rows / 2; ++j) {
+            uint8_t* first = kv.data() + ((pos0 + j) % cap) * cb;
+            uint8_t* last = kv.data() + ((pos0 + rows - 1 - j) % cap) * cb;
+            std::swap_ranges(first, first + cb, last);
+        }
+        cudaMemcpy(dk, kv.data(), kv.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dv, kv.data(), kv.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dp, pos.data(), pos.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        int32_t* tree = up(path);
+        a.tree = tree, a.act = aa;
+        cudaMemset(aa, 0xff, (size_t) rows * H * hd * 2);
+        mg::attn_decode(a, rows, nullptr);
+        std::snprintf(what, sizeof what, "wrapped path kv %d pos %d", (int) kt, pos0);
+        ok(what, rows, aa, ab, (size_t) rows * H * hd * 2);
+        cudaFree(tree);
+    }
     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
 }
 
@@ -251,6 +278,7 @@ int main() {
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000})
                 for (mg::KvType kt : {mg::KvType::F16, mg::KvType::I8}) merge(rows, window, pos0, kt, g);
+    merge(16, 2048, 8184, mg::KvType::I8, g);   // the path straddles the end of the ring
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;
