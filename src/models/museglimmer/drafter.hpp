@@ -47,8 +47,8 @@ struct DraftWeights {
     uint64_t bytes = 0;
 };
 
-/// A ring's cells: the window and a block past it (a block's own cells never cover a position the window still reads).
-inline int64_t draft_ring_cells(const DraftGeometry& d) { return (int64_t) d.window + 64; }
+/// Keep a full target window past the visible context so rejected lookup rows cannot overwrite live keys.
+inline int64_t draft_ring_cells(const DraftGeometry& d) { return (int64_t) d.window + kBatchRows; }
 /// One session's rings, in bytes (fp16 keys and values of every drafter layer).
 inline uint64_t draft_ring_bytes(const DraftGeometry& d) {
     return (uint64_t) d.layers * 2 * draft_ring_cells(d) * d.n_kv * d.hd * 2;
