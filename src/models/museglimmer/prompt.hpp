@@ -52,9 +52,9 @@ public:
     cudaStream_t beside_stream() const { return beside_; }
     /// The drafter's view of a chunk: tap j is the residual after layer kTapLayers[j] (Session::drafter_tap), through its
     /// block of fc into the chunk's tap sum (drafter.cpp). A no-op without a drafter.
-    /// On a split's later card the tap's rows go to the main card's path (taps_to) and its block runs there, in j order.
+    /// On a split's later card the tap's packed rows go to the main card's path (taps_to) and its block runs there, in j order.
     void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
-    /// [split] A later card's taps: into the main card's path `main` (its x_rows() as their staging) on `main_st`.
+    /// [split] A later card's taps: into the main card's activation buffer on `main_st`.
     void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
     void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
@@ -69,6 +69,8 @@ public:
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
 
 private:
+    /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
+    void project_tap(int j, int rows, cudaStream_t st);
     size_t stage_bytes_ = 0;
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0);

@@ -45,8 +45,8 @@ KvType kv_type_of(const std::string& kv) {
 uint64_t cell_bytes(const Geometry& g, KvType kv, bool window) { return (uint64_t) kv_cell_bytes(layer_kv(kv, window), g.n_kv, g.hd); }
 
 // One conversation's caches and fixed region at `context` positions.
-uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter) {
-    uint64_t n = pool_fixed_bytes(g, drafter);
+uint64_t conv_bytes(const Geometry& g, int64_t context, KvType kv, bool drafter, int rows) {
+    uint64_t n = pool_fixed_bytes(g, drafter, rows);
     for (int l = 0; l < g.n_layers; ++l)
         n += 2 * cell_bytes(g, kv, g.swa[(size_t) l]) * (g.swa[(size_t) l] ? (uint64_t) ring_cells(g) : (uint64_t) context);
     return n;
@@ -66,17 +66,17 @@ void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::
 }
 
 namespace {
-uint64_t logits_bytes(const Geometry& g) { return (uint64_t) kRows * g.n_vocab * 4 + 1024; }
+uint64_t logits_bytes(const Geometry& g, int rows) { return (uint64_t) rows * g.n_vocab * 4 + 1024; }
 uint64_t ring_stride(const DraftGeometry& d) { return ((uint64_t) draft_ring_cells(d) * d.n_kv * d.hd * 2 + 255) & ~(uint64_t) 255; }
 }  // namespace
 
-uint64_t pool_fixed_bytes(const Geometry& g, bool drafter) {
-    return logits_bytes(g) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
+uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows) {
+    return logits_bytes(g, rows) + (drafter && g.draft.layers > 0 ? 2 * (uint64_t) g.draft.layers * ring_stride(g.draft) : 0);
 }
 
-void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
+void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv) {
     const uint64_t st = ring_stride(g.draft);
-    uint8_t* p = at + logits_bytes(g);
+    uint8_t* p = at + logits_bytes(g, rows);
     dk.assign((size_t) g.draft.layers, nullptr);
     dv.assign((size_t) g.draft.layers, nullptr);
     for (int l = 0; l < g.draft.layers; ++l) {
@@ -85,7 +85,7 @@ void pool_draft_rings(const Geometry& g, uint8_t* at, std::vector<uint16_t*>& dk
     }
 }
 
-core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, uint64_t gran, int l0, int l1,
+core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran, int l0, int l1,
                                   bool main) {
     const Geometry& g = pack.geo;
     std::vector<uint64_t> full, ring;
@@ -96,7 +96,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
         for (const uint64_t c : v) n += (c + 15) & ~(uint64_t) 15;
         return n;
     };
-    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter) : 0, full_b = stride(full), ring_b = stride(ring);
+    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter, rows) : 0, full_b = stride(full), ring_b = stride(ring);
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;
@@ -281,13 +281,11 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
     return mat(name, rows, K, reads, file, nv, err);
 }
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter);
-
-uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq) {
+uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool drafter, bool has_stq, int rows) {
     Pack p;
     p.geo = g;
     p.has_stq = has_stq;
-    return attach_bytes(p, context, kv, sessions, drafter) + 256 * kMiB;
+    return attach_bytes(p, context, kv, sessions, drafter, rows) + 256 * kMiB;
 }
 
 model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>&) {
@@ -427,11 +425,12 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
     const uint64_t one_conv =
-        shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq) + spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter());
+        shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, verify_rows()) + spare + vision_extra + kSessionOwn +
+        conv_bytes(g, want, kv_, has_drafter(), verify_rows());
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), gran);
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
@@ -584,15 +583,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const bool drafter = req.draft && g.draft.layers > 0;
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, kv != KvType::F16 ? want : 0);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq);
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter);
+    const int rows = verify_rows(pack, req, false);
+    const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, rows);
+    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, core::vmm::supported() ? core::vmm::granularity() : 0);
+    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
@@ -609,7 +609,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         c.kv_full = std::max(c.kv_full, c.kv);
     }
     if (p.why.empty()) {
-        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, drafter) + c.reserve;
+        const uint64_t placed = attach_bytes(pack, want, kv, (int) n_sess, drafter, rows) + c.reserve;
         const uint64_t budget = free_b > placed ? free_b - placed : 0;
         const core::KvFloorPlan one{1, want, [&](int64_t q) { return shape.plan.conv(q) + kSessionGraphs; }};
         p.why = core::kv_pool_context_refusal("", one, budget);

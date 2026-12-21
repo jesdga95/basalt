@@ -91,15 +91,18 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
   When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
   the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and
-  elastic KV growth leaves that room free above `--vram-reserve-mib`, less what an open prompt's buffers already hold;
+  elastic KV growth tries to leave that room free above `--vram-reserve-mib` (less what an open prompt's buffers already
+  hold), shrinking cached copies first, and uses that room down to `--vram-reserve-mib` rather than refusing a
+  conversation when no borrowable copies remain;
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. What the cells take comes out
-  of the copies: at 16,384 positions the card holds 270 of 512 experts a layer, at 1,048,576 positions 209.
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card, automatic expert
+  copies can use the space for cells beyond the default context until the conversation needs it. The engine checks
+  that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.
@@ -117,7 +120,10 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   model always reasons first; `none` asks for `low`.
 - Tool calls: one `[TOOL_CALLS]name[ARGS]{json}` per call, several in one reply; the reply's thinking comes back as
   `reasoning_content` and the calls as `tool_calls`, whole or streamed. `tool_choice` `required` or a named function opens the
-  call for the model; `none` leaves the tools out of the prompt.
+  call for the model; `none` leaves the tools out of the prompt. In a stream, each call is sent when the next call
+  starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
+  to answer text. The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
+  While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,
   and `json_object` the schema of any object or array, as the release's tokenizer does. The grammar holds the reply to the
   format as before.
@@ -165,7 +171,10 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
 
 - `--max-context N`: default 32,768, 1,024 up to 1,048,576 (the model's training length; there is no scaling to go past it).
 - `--spec N`: the verify window with the MTP drafter (default 4: the anchor and three drafts); below 2 the drafter is off
-  and not loaded.
+  and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
+  already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
+  the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
+  keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 
 ## Speed

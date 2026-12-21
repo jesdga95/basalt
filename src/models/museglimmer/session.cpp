@@ -28,7 +28,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);
-    if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, a);   // (the drafter runs on the main card)
+    if (head && drafter && g.draft.layers > 0) lay_draft(s.draft, g, R, blog ? R : kRows, a);   // (the drafter runs on the main card)
     window_workspace(g, s.ws.partial_floats, s.ws.tickets_n);
     const int64_t groups = (R + wg::kRows - 1) / wg::kRows;   // a call's groups each take their own part
     s.ws.partial_floats *= (size_t) groups;
@@ -48,9 +48,9 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
 // A session's own buffers beside the pool: the picks and the logprobs' rows; with a drafter, its drafts (its rings are in
 // the session's fixed region of the pool).
 template <class A>
-void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& a) {
-    pick = (int32_t*) a(4 * 32);
-    lp = (float*) a((bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride) * 4);
+void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int rows, A&& a) {
+    pick = (int32_t*) a(4 * kBatchRows);   // the leader can draw the whole batch
+    lp = (float*) a((bk::row_logprobs_scratch_floats(rows, g.n_vocab) + (size_t) rows * bk::kLogprobStride) * 4);
     const DraftGeometry& d = g.draft;
     if (!ds || d.layers == 0) return;
     ds->cells = draft_ring_cells(d);
@@ -63,7 +63,7 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, A&& 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter) {
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
     uint64_t sum = 0;
@@ -74,14 +74,14 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     };
     {
         Shared s;
-        lay_shared(s, g, window_rows(sessions), sessions > 1, count, true, use_draft, pack.has_stq);
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq);
         if (sessions > 1) lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq);   // the side scratch
     }
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, kv != KvType::F16 ? context : 0));
     int32_t* pick = nullptr;
     float* lp = nullptr;
     DraftState ds;
-    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, g, count);
+    for (int i = 0; i < std::max(sessions, 1); ++i) lay_own(pick, lp, use_draft ? &ds : nullptr, g, rows, count);
     return sum;
 }
 
@@ -150,7 +150,7 @@ bool Session::init(std::string& err) {
     // while the session holds a conversation. On a split each card's layers from its own pool.
     pooled_.clear();
     pooled_.resize((size_t) m_.cut().cards());
-    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter()), err);
+    uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
     if (!fixed) return false;
     for (int card = 0; card < m_.cut().cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
@@ -183,19 +183,14 @@ bool Session::init(std::string& err) {
     logits_ = (float*) fixed;
     m_.set_least(pooled_[0].least_backing());
     if (m_.has_drafter()) ds_ = std::make_unique<DraftState>();
-    lay_own(pick_, lp_, ds_.get(), g_, [&](size_t bytes) { return alloc(bytes, ok); });
-    if (ds_ && ok &&
-        (cudaStreamCreateWithFlags(&ds_->tree_stream, cudaStreamNonBlocking) != cudaSuccess ||
-         cudaEventCreateWithFlags(&ds_->tree_go, cudaEventDisableTiming) != cudaSuccess ||
-         cudaEventCreateWithFlags(&ds_->tree_done, cudaEventDisableTiming) != cudaSuccess))
-        ok = false;
+    lay_own(pick_, lp_, ds_.get(), g_, m_.verify_rows(), [&](size_t bytes) { return alloc(bytes, ok); });
     if (ds_ && ok) {
         float sc[2 * kTreeNodes];
         std::fill(sc, sc + 2 * kTreeNodes, 1.0f / kTreeTemp);
         if (cudaMemcpy(ds_->tree_scale, sc, sizeof sc, cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
     }
     if (ds_ && ok) {   // the rings in the fixed region (new pages come cleared); the drafts' and the commits' pinned staging
-        pool_draft_rings(g_, fixed, ds_->dk, ds_->dv);
+        pool_draft_rings(g_, m_.verify_rows(), fixed, ds_->dk, ds_->dv);
         for (auto [p, n] : {std::pair<void**, size_t>{(void**) &ds_->ids_h, kRows * 4}, {(void**) &ds_->conf_h, kRows * 4},
                             {(void**) &ds_->tok_h, kRows * 4}, {(void**) &ds_->pos_h, kRows * 12}, {(void**) &ds_->cpos_h, kBatchRows * 12},
                             {(void**) &ds_->tree_h, sizeof(bk::DraftTree)}}) {
@@ -209,7 +204,7 @@ bool Session::init(std::string& err) {
         if (!took) cudaGetLastError();
         return p;
     });
-    if (ok && cudaMallocHost((void**) &pick_h_, 4 * 32) != cudaSuccess) ok = false;
+    if (ok && cudaMallocHost((void**) &pick_h_, 4 * kBatchRows) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(pick_h_);
     if (ok && cudaMallocHost((void**) &io_h_, (size_t) kStage * 2 * kBatchRows * 4) != cudaSuccess) ok = false;
     else if (ok) pinned_.push_back(io_h_);

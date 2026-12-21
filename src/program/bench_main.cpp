@@ -70,9 +70,9 @@ int main(int argc, char** argv) {
     const bool aux_only = (o.quality || o.kld) && !o.sel_decode && !o.sel_prefill;
     if (!o.sel_decode && !o.sel_prefill && !aux_only) {   // one of -t / -p runs only what it names
         o.decode = {"conv", "struct", "prose"};
-        o.depths = {kPrefillBase};
+        o.depths = {{kPrefillBase}};
     }
-    if (o.community) o.depths = {kCommunityPrefillShort, kCommunityPrefillLong};
+    if (o.community) o.depths = {{kCommunityPrefillShort}, {kCommunityPrefillLong}};
     auto wants = [&](const std::string& s) { return std::find(o.decode.begin(), o.decode.end(), s) != o.decode.end(); };
     const bool do_quality = o.quality;
     const bool do_kld = o.kld;
@@ -205,10 +205,22 @@ int main(int argc, char** argv) {
             }
             for (auto& l : lines) decode_ids[i].insert(decode_ids[i].end(), l.begin(), l.end());
         }
+    long long need = basalt::program::kDefaultContext;
     if (do_prefill) {
         if (!read_id_lines((fs::path(o.fixtures) / "prefill.ids").string(), prefill_parts, err) || prefill_parts.size() != 3) {
             basalt::log::error("basalt-bench", "%s", err.empty() ? "prefill.ids needs three lines (before, body, after)" : err.c_str());
             return 2;
+        }
+        const auto& body = prefill_parts[1];
+        const size_t extra = prefill_parts[0].size() + prefill_parts[2].size() + kPrefillBaseDecode + 16;
+        for (auto& d : o.depths) {
+            const double scaled = (double) body.size() * (double) d.tokens / kPrefillBase;
+            if (extra >= body.max_size() || scaled >= (double) (body.max_size() - extra)) {
+                basalt::log::error("basalt-bench", "-p: bad depth %lld", d.tokens);
+                return 2;
+            }
+            d.body_tokens = std::max<size_t>(1, (size_t) std::llround(scaled));
+            need = std::max(need, (long long) scaled + (long long) extra);
         }
     }
 
@@ -217,15 +229,8 @@ int main(int argc, char** argv) {
     // the context the fixtures need, unless the command line gives one
     if (!user_max_context) {
         if (do_perf) {
-            long long need = basalt::program::kDefaultContext;
             for (size_t i = 0; i < kDecodeCount; ++i)
                 if (!decode_ids[i].empty()) need = std::max(need, (long long) decode_ids[i].size() + kDecode[i].max_new + 16);
-            if (do_prefill)
-                for (long long depth : o.depths) {
-                    const double scale = (double) depth / (double) kPrefillBase;
-                    need = std::max(need, (long long) ((double) prefill_parts[1].size() * scale) + (long long) prefill_parts[0].size() +
-                                              (long long) prefill_parts[2].size() + kPrefillBaseDecode + 16);
-                }
             set_arg(args, "--max-context", std::to_string(need));
         } else if (do_quality) {
             set_arg(args, "--max-context", std::to_string(o.quality_max_context));
