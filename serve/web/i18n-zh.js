@@ -227,6 +227,8 @@ window.BASALT_LOCALES.zh = {
   "chat.send": "发送",
   "chat.stop": "停止",
   "chat.newChat": "新对话",
+  "chat.expand": "展开聊天",
+  "chat.collapse": "收起聊天",
   "chat.thinking": "思考",
   "chat.thinkOn": "思考已开启",
   "chat.thinkOff": "思考已关闭",

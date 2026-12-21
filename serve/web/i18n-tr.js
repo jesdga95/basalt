@@ -227,6 +227,8 @@ window.BASALT_LOCALES.tr = {
   "chat.send": "Gönder",
   "chat.stop": "Durdur",
   "chat.newChat": "Yeni sohbet",
+  "chat.expand": "Sohbeti genişlet",
+  "chat.collapse": "Sohbeti daralt",
   "chat.thinking": "Düşünüyor",
   "chat.thinkOn": "Düşünme açık",
   "chat.thinkOff": "Düşünme kapalı",

@@ -799,12 +799,13 @@ a.tot { color: inherit; text-decoration: none; }
 .top .nav .chatnav { font: 500 14px/1 var(--font-sans); color: var(--fg-3); padding: 8px 0; }
 .top .nav .chatnav:hover, .top .nav .chatnav[aria-expanded="true"] { color: var(--fg); }
 #chat { position: fixed; z-index: 15; top: 60px; right: 0; bottom: var(--foot); width: 420px; max-width: calc(100 * var(--vw)); display: flex; flex-direction: column; background: var(--bg); border-left: 1px solid var(--line); box-shadow: -18px 0 36px -14px rgba(0, 0, 0, .85); }
-#chat { transform: translateX(100%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
-#chat.open { transform: none; visibility: visible; transition: transform .2s ease; }
+#chat { transform: translateX(100%); visibility: hidden; transition: transform .2s ease, width .2s ease, visibility 0s linear .2s; }
+#chat.open { transform: none; visibility: visible; transition: transform .2s ease, width .2s ease; }
+#chat.wide { z-index: 25; inset: 0; width: auto; border-left: 0; box-shadow: none; }
 @media (prefers-reduced-motion: reduce) { #chat, #chat.open { transition: none; } }
 #chat .x { display: grid; place-items: center; width: 28px; height: 28px; margin-right: -6px; border-radius: 4px; color: var(--fg-3); }
 #chat .x:hover { color: var(--fg); background: var(--surface); }
-#chat .x.nw { margin-right: -8px; }
+#chat .x.nw, #chat .x.wd { margin-right: -8px; }
 #chat .x.nw .ic { width: 18px; height: 18px; }
 /* the composer: one box holding the thinking brain and the field */
 #chat .cbox { flex: 1; min-width: 0; display: flex; align-items: flex-end; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
@@ -989,8 +990,9 @@ html[dir="rtl"] .mon-caret { margin-left: 0; margin-right: 2px; }
 html[dir="rtl"] .mon-tools dl { padding-left: 0; padding-right: 18px; border-left: 0; border-right: 1px solid var(--line-soft); }
 html[dir="rtl"] #chat { right: auto; left: 0; border-left: 0; border-right: 1px solid var(--line); box-shadow: 18px 0 36px -14px rgba(0, 0, 0, .85); transform: translateX(-100%); }
 html[dir="rtl"] #chat.open { transform: none; }
+html[dir="rtl"] #chat.wide { inset: 0; border-right: 0; box-shadow: none; }
 html[dir="rtl"] #chat .x, html[dir="rtl"] .bnp .xb { margin-right: 0; margin-left: -6px; }
-html[dir="rtl"] #chat .x.nw { margin-right: 0; margin-left: -8px; }
+html[dir="rtl"] #chat .x.nw, html[dir="rtl"] #chat .x.wd { margin-right: 0; margin-left: -8px; }
 html[dir="rtl"] #chat .pk .pp { left: auto; right: -12px; }
 html[dir="rtl"] #chat .buddy { right: auto; left: 12px; }
 html[dir="rtl"] #chat .bb ul, html[dir="rtl"] #chat .bb ol { padding-left: 0; padding-right: 20px; }
