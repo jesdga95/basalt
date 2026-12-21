@@ -25,8 +25,8 @@ benchmark run as the way to help without money. It never opens by itself.
 ## The chat
 
 Chat in the top bar opens a drawer on the right, a test bench for the loaded model: one conversation, streamed from
-`POST /v1/chat/completions`. Enter sends, Shift+Enter starts a new line, Stop ends a reply, `+` starts a new chat and Escape
-closes the drawer. The conversation and both toggles are kept for the browser tab, so a reload keeps them and a new tab starts
+`POST /v1/chat/completions`. Enter sends, Shift+Enter starts a new line, Stop ends a reply, `+` starts a new chat, the button
+beside it expands the drawer to the full window and back, and Escape closes the drawer. The conversation and both toggles are kept for the browser tab, so a reload keeps them and a new tab starts
 fresh.
 
 - **Thinking on or off:** sends `enable_thinking` to the chat template; off also sends `reasoning_effort: "none"`. A reply's
