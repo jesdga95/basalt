@@ -103,7 +103,7 @@ struct RecSmemCore {
 template<int NJ, int M = 8, bool SPLIT = false>
 struct RecSmem : RecSmemCore<M> {
     float oc[M][32];
-    float wsum[M][4];       // every rank's sum of squares per token, pushed by the ranks
+    float wsum[M];           // this rank's sum of squares per token
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
 };
 
@@ -463,7 +463,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #if !DM_REC_NO_CLUSTERS
         // this rank's sums of squares stay in its own shared memory; after one cluster barrier every rank reads the
         // four partials from the cluster's shared memory (the destination rank is uniform per load)
-        if (rg == 0 && lane < T) sm.wsum[lane][rank] = wsum_t;
+        if (rg == 0 && lane < T) sm.wsum[lane] = wsum_t;
         cluster->sync();
         stamp(a, 7);
 
@@ -471,11 +471,11 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
         if (rg == 0) {
             const float* wsum[4];
 #pragma unroll
-            for (int q = 0; q < 4; ++q) wsum[q] = cluster->map_shared_rank(&sm.wsum[0][0], q);
+            for (int q = 0; q < 4; ++q) wsum[q] = cluster->map_shared_rank(sm.wsum, q);
 #pragma unroll
             for (int t = 0; t < MAXT; ++t) {
                 if (t >= T) break;
-                const float ss = wsum[0][4 * t] + wsum[1][4 * t + 1] + wsum[2][4 * t + 2] + wsum[3][4 * t + 3];
+                const float ss = wsum[0][t] + wsum[1][t] + wsum[2][t] + wsum[3][t];
                 norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, zz[t]);
             }
         }
