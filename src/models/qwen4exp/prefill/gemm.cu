@@ -203,8 +203,9 @@ cublasHandle_t g_prepared[16] = {};
 // A token's output must not depend on how many rows share its launch (#132).  cuBLAS picks the kernel, its tiles and
 // its K split from the whole problem shape, T included, so the same token row got different bits from a 37-row chunk
 // than from a 512-row one.  One algorithm is therefore chosen per weight shape (types, N, K, ldy) at the width a full
-// window is read with, with split-K 1 so the K reduction stays one pass, and every width of that shape runs it through
-// cublasLt.  A shape whose algorithm is not valid at every probed width takes cublasGemmEx at every width instead:
+// window is read with, with split-K 1 so the K reduction stays one pass and with a row's bits independent of its place
+// in the chunk (RowCheck below), and every width of that shape runs it through cublasLt.  A shape whose algorithm is
+// not valid at every probed width takes cublasGemmEx at every width instead:
 // never one width the pinned algorithm and another the heuristic.  A width the probe did not cover can still reject the
 // algorithm at run time; that width alone falls back to cublasGemmEx and says so once per shape, because its bits can
 // then differ from a pinned width's.  The plan is shared by every stage's Gemm, so a peer prompt stage that
@@ -234,6 +235,89 @@ std::mutex g_pin_mu;
 std::map<std::tuple<int, int64_t, int64_t, int64_t>, Pinned> g_pinned;
 cublasLtHandle_t g_pin_lt = nullptr;   // made on the main card (CUDA 0): the heuristic runs there
 
+// A split-K 1 algorithm can still give a row different bits when the row sits at another place in the chunk (cuBLAS
+// 13.11 on sm_120: five of the eight 640 x 2560 candidates do).  RowCheck runs a candidate on random operands at
+// ROW_T rows, then again with row r moved to (r + 7) % ROW_T, and compares the bits row by row.  Its buffers live
+// on the main card for the whole candidate scan; when they cannot be had, the check passes every candidate and the
+// first split-K 1 candidate valid at every width is pinned.
+constexpr int64_t ROW_T = 64;
+
+struct RowCheck {
+    cudaDataType_t dt;
+    int64_t N, K, ldy;
+    size_t ws;
+    void* w = nullptr;
+    void* x = nullptr;
+    void* x_moved = nullptr;
+    float* y = nullptr;
+    void* work = nullptr;
+    bool usable = false;
+
+    RowCheck(cudaDataType_t dt_, int64_t N_, int64_t K_, int64_t ldy_, size_t ws_)
+        : dt(dt_), N(N_), K(K_), ldy(ldy_), ws(ws_) {
+        const size_t wn = (size_t) K * N, xn = (size_t) K * ROW_T;
+        usable = cudaMalloc(&w, wn * 2) == cudaSuccess && cudaMalloc(&x, xn * 2) == cudaSuccess &&
+                 cudaMalloc(&x_moved, xn * 2) == cudaSuccess &&
+                 cudaMalloc(&y, (size_t) ldy * ROW_T * 2 * sizeof(float)) == cudaSuccess &&
+                 (ws == 0 || cudaMalloc(&work, ws) == cudaSuccess);
+        if (!usable) {
+            (void) cudaGetLastError();
+            return;
+        }
+        // Values in +-[2^-7, 1) as FP16 or BF16 bits, the same operands every run.  The spread of exponents makes the
+        // FP32 sums round, so a changed summation order shows in the bits.
+        uint32_t s = 12345u;
+        auto next = [&]() -> uint16_t {
+            s = s * 1664525u + 1013904223u;
+            const uint32_t sign = (s >> 31) << 15, e = (s >> 20) & 7;
+            return dt == CUDA_R_16F ? (uint16_t) (sign | ((8 + e) << 10) | ((s >> 8) & 0x3FF))
+                                    : (uint16_t) (sign | ((120 + e) << 7) | ((s >> 8) & 0x7F));
+        };
+        std::vector<uint16_t> hw(wn), hx(xn), hm(xn);
+        for (auto& v : hw) v = next();
+        for (auto& v : hx) v = next();
+        for (int64_t r = 0; r < ROW_T; r++)
+            std::memcpy(hm.data() + (size_t) ((r + 7) % ROW_T) * K, hx.data() + (size_t) r * K, (size_t) K * 2);
+        usable = cudaMemcpy(w, hw.data(), wn * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemcpy(x, hx.data(), xn * 2, cudaMemcpyHostToDevice) == cudaSuccess &&
+                 cudaMemcpy(x_moved, hm.data(), xn * 2, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+
+    ~RowCheck() {
+        cudaFree(w);
+        cudaFree(x);
+        cudaFree(x_moved);
+        cudaFree(y);
+        cudaFree(work);
+        (void) cudaGetLastError();
+    }
+
+    bool same_bits(cublasLtHandle_t lt, cublasLtMatmulDesc_t op, cublasLtMatrixLayout_t a,
+                   const cublasLtMatmulAlgo_t& algo) {
+        if (!usable) return true;
+        cublasLtMatrixLayout_t b = nullptr, c = nullptr;
+        bool ran = cublasLtMatrixLayoutCreate(&b, dt, (uint64_t) K, (uint64_t) ROW_T, K) == CUBLAS_STATUS_SUCCESS &&
+                   cublasLtMatrixLayoutCreate(&c, CUDA_R_32F, (uint64_t) N, (uint64_t) ROW_T, ldy) == CUBLAS_STATUS_SUCCESS;
+        const float one = 1.0f, zero = 0.0f;
+        float* y2 = y + (size_t) ldy * ROW_T;
+        ran = ran && cublasLtMatmul(lt, op, &one, w, a, x, b, &zero, y, c, y, c, &algo, work, ws, 0) == CUBLAS_STATUS_SUCCESS &&
+              cublasLtMatmul(lt, op, &one, w, a, x_moved, b, &zero, y2, c, y2, c, &algo, work, ws, 0) == CUBLAS_STATUS_SUCCESS;
+        if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
+        if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
+        std::vector<float> h((size_t) ldy * ROW_T * 2);
+        ran = ran && cudaMemcpy(h.data(), y, h.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+        if (!ran) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const float* h2 = h.data() + (size_t) ldy * ROW_T;
+        for (int64_t r = 0; r < ROW_T; r++)
+            if (std::memcmp(h.data() + (size_t) r * ldy, h2 + (size_t) ((r + 7) % ROW_T) * ldy, (size_t) N * sizeof(float)))
+                return false;
+        return true;
+    }
+};
+
 Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     std::lock_guard<std::mutex> lk(g_pin_mu);
     Pinned& p = g_pinned[std::make_tuple(type, N, K, ldy)];
@@ -261,13 +345,27 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     int got = 0;
     bool found = false;
     if (ok) ok = cublasLtMatmulAlgoGetHeuristic(g_pin_lt, p.op, p.a, b, c, c, pref, 16, rs, &got) == CUBLAS_STATUS_SUCCESS;
+    auto every_width = [&](const cublasLtMatmulAlgo_t& algo) {   // the same algorithm has to be valid at every width
+        for (int64_t t : PIN_PROBE) {
+            cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
+            bool valid = cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) == CUBLAS_STATUS_SUCCESS &&
+                         cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) == CUBLAS_STATUS_SUCCESS;
+            cublasLtMatmulHeuristicResult_t chk{};
+            valid = valid && cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, bt, ct, ct, &algo, &chk) == CUBLAS_STATUS_SUCCESS;
+            if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
+            if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
+            if (!valid) return false;
+        }
+        return true;
+    };
+    RowCheck rows(dt, N, K, ldy, ws);
     for (int i = 0; ok && i < got && !found; i++) {    // the best that keeps the K reduction in one pass
         int sp = 0;
         size_t ret = 0;
         if (rs[i].state == CUBLAS_STATUS_SUCCESS && rs[i].workspaceSize <= ws &&
             cublasLtMatmulAlgoConfigGetAttribute(&rs[i].algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sp, sizeof sp, &ret) ==
                 CUBLAS_STATUS_SUCCESS &&
-            sp == 1) {
+            sp == 1 && every_width(rs[i].algo) && rows.same_bits(g_pin_lt, p.op, p.a, rs[i].algo)) {
             p.algo = rs[i].algo;
             p.need_ws = rs[i].workspaceSize;
             found = true;
@@ -276,20 +374,7 @@ Pinned& pinned(int type, int64_t N, int64_t K, int64_t ldy, size_t ws) {
     if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
     if (b != nullptr) cublasLtMatrixLayoutDestroy(b);
     if (c != nullptr) cublasLtMatrixLayoutDestroy(c);
-    ok = ok && found;                       // no split-K 1 candidate: every width takes cublasGemmEx
-    for (int64_t t : PIN_PROBE) {           // the same algorithm has to be valid at every width
-        if (!ok) break;
-        cublasLtMatrixLayout_t bt = nullptr, ct = nullptr;
-        if (cublasLtMatrixLayoutCreate(&bt, dt, (uint64_t) K, (uint64_t) t, K) != CUBLAS_STATUS_SUCCESS ||
-            cublasLtMatrixLayoutCreate(&ct, CUDA_R_32F, (uint64_t) N, (uint64_t) t, ldy) != CUBLAS_STATUS_SUCCESS) {
-            ok = false;
-        } else {
-            cublasLtMatmulHeuristicResult_t chk{};
-            ok = cublasLtMatmulAlgoCheck(g_pin_lt, p.op, p.a, bt, ct, ct, &p.algo, &chk) == CUBLAS_STATUS_SUCCESS;
-        }
-        if (bt != nullptr) cublasLtMatrixLayoutDestroy(bt);
-        if (ct != nullptr) cublasLtMatrixLayoutDestroy(ct);
-    }
+    ok = ok && found;                       // no candidate passes: every width takes cublasGemmEx
     p.ok = ok;
     if (!ok)
         basalt::log::warn("basalt", "prefill gemm: no one algorithm for a %lld x %lld product at every window width: "
