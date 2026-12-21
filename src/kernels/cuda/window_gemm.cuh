@@ -478,17 +478,28 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         if (ks > 1) {
             float* const gpart = a.partial + (int64_t) grp * ks * kRows * a.part_rows;
             int32_t* const gtick = a.tickets + (int64_t) grp * a.tiles;
-            float* part = gpart + (int64_t) slice * kRows * a.part_rows + a.row_off[mat];
+            // A tensor copy fills a whole row tile. Store every 16 x 8 fragment, including
+            // its padding columns, as four contiguous runs of one float per lane.
+            constexpr int width = NT * CS * 8;
+            const auto fragment = [&](int mt, int t, int j) {
+                const int64_t row = row0 + tile_row(mt) - g + (kPair && mt >= kTiles ? rows : 0);
+                return row * width + (ct0 + t * 8) * 16 + j * 32 + lane;
+            };
+            float* part = gpart + (int64_t) slice * kRows * a.part_rows + a.row_off[mat] * (TM ? width : 1);
 #pragma unroll
             for (int mt = 0; mt < MW; ++mt)
 #pragma unroll
                 for (int t = 0; t < NT; ++t)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                        const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
-                        if (col < T && (TM || r < rows))
-                            part[col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0)] = acc[mt][t][j];
+                        if constexpr (TM) {
+                            part[fragment(mt, t, j)] = acc[mt][t][j];
+                        } else {
+                            const int col = ct0 + t * 8 + 2 * c + (j & 1);
+                            const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
+                            if (col < T && r < rows)
+                                part[col * a.part_rows + r] = acc[mt][t][j];
+                        }
                     }
             // The first barrier hands the slice to the ticket writer. Device-scope release publishes it,
             // and the last ticket acquires every preceding slice before the second barrier.
@@ -498,7 +509,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             __syncthreads();
             final_block = last;
             if (final_block) {
-                const float* base = gpart + a.row_off[mat];
+                const float* base = gpart + a.row_off[mat] * (TM ? width : 1);
                 // slice by slice, every element's load of a slice issued together (each element still sums its
                 // slices in order from 0)
 #pragma unroll
@@ -515,10 +526,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         for (int t = 0; t < NT; ++t)
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
-                                const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                                const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
-                                if (col < T && (TM || r < rows))
-                                    acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0));
+                                if constexpr (TM) {
+                                    acc[mt][t][j] += __ldcg(bk + fragment(mt, t, j));
+                                } else {
+                                    const int col = ct0 + t * 8 + 2 * c + (j & 1);
+                                    const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
+                                    if (col < T && r < rows)
+                                        acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r);
+                                }
                             }
                 }
                 if (threadIdx.x == 0) gtick[tile] = 0;
