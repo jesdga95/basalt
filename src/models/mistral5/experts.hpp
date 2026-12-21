@@ -72,6 +72,8 @@ public:
     /// A session settled at a position: of the last window's rows, the `kept` from `row0` are tokens it kept. Only kept rows are learned (the tier's recency is a function of the accepted tokens, not of the window shapes);
     /// the rows of a window nobody settles are never learned.
     void settle_rows(int row0, int kept);
+    /// Apply the prompt's recent routing choices [layer][stride] once the expert arena is back.
+    bool learn_prompt(const int32_t* ids, int stride, int rows, std::string& err);
     /// Before a prompt: every queued copy lands, the tables follow (the prompt reads the places as they are) and the last
     /// window's choices go through the lookups.
     bool prompt_begin(cudaStream_t stream, std::string& err);

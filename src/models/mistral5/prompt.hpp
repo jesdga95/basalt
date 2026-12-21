@@ -92,10 +92,11 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
-    bool restore_tier(cudaStream_t st, std::string& err);
-    /// Return a cancelled tile loan.
+    bool restore_tier(cudaStream_t st, std::string& err, int recent = 0);
+    /// Return a cancelled tile loan without training the tier on abandoned rows.
     bool cancel_tiles(cudaStream_t st, std::string& err) {
         if (!tile_) return true;
+        recent_rows_.clear();
         return end(st, err);
     }
     bool began() const { return began_; }
@@ -175,6 +176,9 @@ private:
         int rows = 0;
     };
     std::vector<Group> groups_;
+    static constexpr int kRecentRows = 1536;
+    std::vector<int32_t> recent_;   // tiled peer reads only: the most recent choices [layer][kRecentRows][n_used]
+    std::vector<int> recent_rows_;
     std::vector<int32_t> offsets_;   // nonempty only for tiles: absolute pair offsets by expert
     struct Staged {
         int k, expert;

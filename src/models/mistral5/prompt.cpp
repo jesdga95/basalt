@@ -20,6 +20,7 @@
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cstring>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -228,6 +229,7 @@ void PromptPath::free_all() {
     staging_ = nullptr;
     stage_n_ = 0;
     offsets_.clear();
+    recent_rows_.clear();
     tile_ = current_ = 0;
     extra_pass_bytes_ = 0;
     groups_.clear();
@@ -368,6 +370,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                     tile_ = plan.experts;
                     extra_pass_bytes_ = plan.extra;
                     offsets_.resize((size_t) pass * (NE + 1));
+                    if (tier->peer_homes() && !tier->frozen()) {
+                        recent_rows_.assign(NL, 0);
+                        recent_.resize((size_t) kRecentRows * g.n_used * NL);
+                    }
                     basalt::log::info("basalt mistral5", "prompt path: %d x %d rows, two banks of %d experts, %llu MiB staging",
                                       pass, rows_, tile_, (unsigned long long) (plan.staging >> 20));
                     break;
@@ -522,8 +528,9 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
     began_ = false;
     cudaStreamSynchronize(st);
+    const int recent = recent_rows_.empty() ? 0 : *std::min_element(recent_rows_.begin(), recent_rows_.end());
     free_all();
-    return restore_tier(st, err);
+    return restore_tier(st, err, recent);
 }
 
 uint64_t PromptPath::held_bytes() const {
@@ -531,7 +538,7 @@ uint64_t PromptPath::held_bytes() const {
     return work_bytes(rows_) + extra_pass_bytes_ + (staging_ ? staging_bytes() : 0);
 }
 
-bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
+bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int recent) {
     core::ExpertTier* tier = m_.tier();
     // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
     bool no_room = false;
@@ -541,6 +548,10 @@ bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
         err.clear();
     }
     tier->grow();
+    if (recent) {
+        tier->settle();
+        if (!m_.experts()->learn_prompt(recent_.data(), kRecentRows * m_.geo().n_used, recent, err)) return false;
+    }
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
     err = "cannot restore the expert tables after the prompt";
@@ -838,6 +849,20 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
     };
     if (tile_) {
         sort();
+        if (!recent_rows_.empty()) {
+            // Windows train the peer tier as they read. Save a bounded tail alongside the
+            // bounds readback so that a tiled read can do the same after returning the loan.
+            int& seen = recent_rows_[l];
+            const int keep = std::min(rows, kRecentRows);
+            const int prev = std::min(seen, kRecentRows - keep);
+            const size_t stride = (size_t) kRecentRows * g.n_used;
+            int32_t* dst = recent_.data() + stride * l;
+            if (prev) std::memmove(dst, dst + (seen - prev) * g.n_used, prev * g.n_used * sizeof(int32_t));
+            seen = prev + keep;
+            if (cudaMemcpyAsync(dst + prev * g.n_used, ids + (rows - keep) * g.n_used,
+                                keep * g.n_used * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess)
+                throw std::runtime_error("cannot read the prompt's recent choices");
+        }
         groups_[current_].rows = rows;
         const auto bounds = [&](int s) { return offsets_.data() + (size_t) s * (NE + 1); };
         if (cudaMemcpyAsync(bounds(current_), eb_.bounds, (NE + 1) * sizeof(int32_t),

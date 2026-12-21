@@ -10,6 +10,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/peer_direct.hpp"
+#include "models/mistral5/prompt_replay.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -293,10 +294,17 @@ struct TierExperts::Impl {
             err = std::string("choice log fence: ") + cudaGetErrorString(ce);
             return false;
         }
-        const int n = log_rows * k;
-        tier->begin_token(log_rows);
+        if (!learn_rows(h_log, log_stride(log_rows), log_rows, row_kept.data(), err)) return false;
+        log_rows = 0;
+        return true;
+    }
+
+    bool learn_rows(const int32_t* log, size_t stride, int rows, const uint8_t* kept, std::string& err,
+                    const uint8_t* candidates = nullptr) {
+        const int n = rows * k;
+        tier->begin_token(rows);
         for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
-            const int32_t* ids = h_log + (size_t) l * log_stride(log_rows);
+            const int32_t* ids = log + (size_t) l * stride;
             int nu = 0;
             for (int i = 0; i < n; ++i) {
                 const int32_t e = ids[i];
@@ -309,10 +317,14 @@ struct TierExperts::Impl {
             tier->stamps_of(l, uniq.data(), nu, before.data());
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
+            if (candidates) {
+                const uint8_t* hot = candidates + (size_t) l * n_expert;
+                for (int j = 0; j < nu; ++j)
+                    if (!hot[uniq[j]]) lk.again[j] = false;
+            }
             tier->promote(l, lk);
-            tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
+            tier->stamp_rows(l, ids, rows, k, kept, uniq.data(), nu, before.data());
         }
-        log_rows = 0;
         return true;
     }
 };
@@ -501,6 +513,16 @@ void TierExperts::settle_rows(int row0, int kept) {
     Impl& p = *impl_;
     if (!p.off || p.log_rows <= 0) return;
     for (int r = row0; r < row0 + kept && r < p.log_rows; ++r) p.row_kept[(size_t) r] = 1;
+}
+
+bool TierExperts::learn_prompt(const int32_t* ids, int stride, int rows, std::string& err) {
+    Impl& p = *impl_;
+    const auto candidates = replay_candidates(ids, stride, rows * p.k, p.learn_layers, p.n_expert);
+    uint8_t kept[kRows];
+    std::fill_n(kept, kRows, uint8_t(1));
+    for (int r = 0; r < rows; r += kRows)
+        if (!p.learn_rows(ids + r * p.k, stride, std::min(kRows, rows - r), kept, err, candidates.data())) return false;
+    return true;
 }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {

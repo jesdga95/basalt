@@ -90,7 +90,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   cached copies until decode starts. Expert homes stay in place. If a peer configuration cannot fit even a 512-row chunk beside two layers of staging,
   the engine tries two smaller banks of experts. Multiple chunks can share a pass. For each layer the
   router selects experts for all chunks first, so each selected expert is staged at most once per pass.
-  It sizes the tiles from free memory and the loan at the start of the read. If even the tiles cannot fit, the engine
+  It sizes the tiles from free memory and the loan at the start of the read. With a peer card, after the loan
+  returns the tier learns from up to 1,536 recent rows. Only the 48 most frequently selected experts per layer
+  are eligible for promotion during replay. Decode keeps its usual policy. If even the tiles cannot fit, the engine
   returns the borrowed memory and reads the remaining rows in smaller decode windows. This is slower and logs a warning.
   When experts keep homes on the main card, the tier reserves room for at least an 8,192-row chunk plus the staging of
   the experts off the card (two layers' copies ahead), as DeepSeek41 and ERNIE55 do for their homes, and

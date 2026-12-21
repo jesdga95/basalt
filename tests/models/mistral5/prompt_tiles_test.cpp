@@ -1,5 +1,6 @@
 // CPU checks for the bounded prompt staging planner.
 #include "models/mistral5/prompt_tiles.hpp"
+#include "models/mistral5/prompt_replay.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -64,5 +65,20 @@ int main() {
             w = next;
         }
     }
+    // Each layer has 50 valid rows and a padded stride. On the first, one
+    // repeat outranks the tied singletons. On the second, ignore a dropped ID.
+    int32_t ids[2 * 64] = {};
+    for (int i = 0; i < 49; ++i) ids[i] = i;
+    ids[49] = 48;
+    std::fill_n(ids + 50, 14, 47);
+    std::fill_n(ids + 64, 50, 49);
+    ids[64] = -1;
+    const auto hot = basalt::models::mistral5::replay_candidates(ids, 64, 50, 2, 50);
+    check(hot.size() == 100 && std::count(hot.begin(), hot.begin() + 50, 1) == 48, "bounded replay");
+    check(hot[46] && !hot[47] && hot[48] && !hot[49], "rank by use, then ID, excluding padding");
+    check(hot[99] && std::count(hot.begin() + 50, hot.end(), 1) == 1, "independent layers");
+    const int32_t one[] = {1, -1};
+    const auto small = basalt::models::mistral5::replay_candidates(one, 2, 2, 1, 2);
+    check(!small[0] && small[1], "short replay");
     std::puts("mistral5 prompt tiles: PASS");
 }
