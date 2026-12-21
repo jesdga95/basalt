@@ -344,7 +344,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             err = "cannot query free memory for prompt passes";
             return false;
         }
-        const uint64_t need = tier->free_floor() + own + 2 * (uint64_t) most * slot;
+        // the buffers share storage, and the lend above credited that saving: count it here too
+        const uint64_t saved = savings();
+        const uint64_t need = tier->free_floor() + (own > saved ? own - saved : 0) + 2 * (uint64_t) most * slot;
         free_b += tier->lent_bytes();
         const uint64_t spare = free_b > need ? free_b - need : 0;
         pass = (int) std::min<uint64_t>({(uint64_t) kMaxPass, 1 + spare / (rows_ * pass_row_bytes(g)),
