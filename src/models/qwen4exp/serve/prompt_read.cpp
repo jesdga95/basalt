@@ -613,9 +613,22 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
         basalt::core::progress_beat();
         return true;
     };
-    head.on_chunk = on_chunk;
-    const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
-    bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    // beside the windows the drafters' prompt lane and the progress run on the serving thread, after the chunk's stream
+    if (rt_.mail_.on()) {
+        head.on_chunk = [this, &on_chunk](const float* R_rows, int64_t T, int64_t p0, std::string& ce) {
+            bool ok = false;
+            rt_.mail_.run([&] { ok = on_chunk(R_rows, T, p0, ce); });
+            return ok;
+        };
+    } else {
+        head.on_chunk = on_chunk;
+    }
+    SplitPlan split;
+    bool ok = false;
+    rt_.mail_.run([&] {   // the loan, or the region of its own, is laid out on the serving thread
+        split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+        ok = lend(b0 - a0, e, split.chunk, split.head);
+    });
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
@@ -688,6 +701,21 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
                 return true;
             },
             e);
+    }
+    if (rt_.mail_.on()) {
+        // beside the windows: the layers run on this thread over buffers of the read's own, with no CPU pool (the windows'
+        // own). A read that had to lend cache slots runs on the serving thread instead, the windows waiting for it.
+        bool lent = false;
+        for (const PfPart& p : rt_.pf_parts) lent = lent || !p.lent.empty();
+        if (lent) {
+            bool ok = false;
+            rt_.mail_.run([&] { ok = rt_.sp.run(ids + a0, b0 - a0, a0, e); });
+            return ok;
+        }
+        rt_.beside_busy_.store(true, std::memory_order_release);
+        const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
+        rt_.beside_busy_.store(false, std::memory_order_release);
+        return ok;
     }
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;

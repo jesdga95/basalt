@@ -380,7 +380,19 @@ int Engine::batch_check(basalt::model::Started& started) {
         return 1;
     }
     std::printf("%s", bc.summary().c_str());
-    return bc.failed() ? 1 : 0;
+    if (bc.failed()) return 1;
+    // a prompt read beside decode windows: neither changes the other's bits
+    if (ss.size() < 3 || ss[0]->prefill_window_rows() <= 0 || ss[0]->prefill_beside_rows() > ss[0]->prefill_window_rows()) return 0;
+    basalt::model::BatchCheck mc;
+    r = basalt::model::check_mixed(ss.data(), (int) ss.size(), prompt, n_vocab, mc);
+    if (std::string ce; r.ok() && !commit_settle(ce)) r = {basalt::model::Status::Error, ce};
+    std::printf("%s", mc.report.c_str());
+    if (!r.ok()) {
+        basalt::log::error("basalt batch", "%s", r.message.c_str());
+        return 1;
+    }
+    std::printf("mixed-step check: %d windows compared, %d differ: %s\n", mc.compared, mc.differ, mc.differ ? "FAILED" : "PASSED");
+    return mc.differ ? 1 : 0;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

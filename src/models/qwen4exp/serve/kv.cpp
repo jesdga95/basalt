@@ -570,6 +570,13 @@ bool Engine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string& e
 }
 
 bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_t cells, std::string& e, bool shrink, int64_t min_cells) {
+    // a chunk read beside the windows reads every expert where it lies: the cells come out of free memory, else the cache
+    // shrinks only once the chunk's layers are done
+    if (shrink && mail_.on()) {
+        if (kv_fit_side(sd, s, cells, e, false, min_cells)) return true;
+        if (!e.empty()) return false;
+        mail_.drain(beside_busy_);
+    }
     basalt::core::ExpertCache& xc = *sd.cache;
     kv_short = false;
     if (kv_floor <= 0) return true;

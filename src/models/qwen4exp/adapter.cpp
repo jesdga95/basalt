@@ -55,8 +55,9 @@ public:
                              o.max_context > core::kElasticKvBaseBatch;
         return elastic;
     }
-    // the prompt path lends the expert cache's tail and the CPU pool, which the windows use: a read owns the card
-    bool reads_beside(const program::CommonOptions&) const override { return false; }
+    // on one card a read goes beside the windows while every expert is on the card (Engine::read_beside_ok); else the prompt
+    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them
+    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK

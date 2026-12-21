@@ -10,6 +10,7 @@
 #include "loan_moves.hpp"
 #include "pipe_gate.hpp"
 #include "reading_claims.hpp"
+#include "beside_mail.hpp"
 #include "tier_rank.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
@@ -784,6 +785,18 @@ private:
     std::string info_words();
     std::vector<int64_t> read_ids_{};   ///< the prompt being read (the PLE warm-up thread reads it)
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
+    // ---- a prompt chunk read beside the windows
+    BesideMail mail_{};                  ///< the chunk's work that runs on the serving thread (beside_mail.hpp)
+    std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers
+    std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
+    /// Whether a chunk of a read beside running slots may read beside their windows: one card, every expert of every layer
+    /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter
+    /// and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
+    /// b: the reading slot (-1: none in hand), reading from `from` (its pictures at or past it are dropped)
+    bool read_beside_ok(std::string& why, int b = -1, int64_t from = INT64_MAX);
+    /// A chunk read beside the windows (session.cpp's prefill_chunk with `r.beside`, on the worker): only the prompt
+    /// path's layers run on this thread. 0: read; else an error in `e`.
+    int64_t slot_read_beside(int b, const basalt::model::PrefillRequest& r, bool first_part, std::string& e);
     std::string vram_line_;            ///< the last VRAM, SLEEP or WAKE reply line, for the session to write once
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     // Retry a single card's incomplete cache regrow periodically while evicted experts wait for slots.
