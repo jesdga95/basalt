@@ -33,25 +33,25 @@ drafter. Precision figures: [precision](../precision/hy4-flash.md#hybrid-k-quant
 | [25L-Q5_K / 16L-Q4_K-Q5_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q5_K-Q4_K-Basalt) | Q5_K / Q4_K gate+up, Q5_K down | 159.7 GiB | 91.0 GiB (98.2 tot.) | 128 to 192 GB |
 | Official [Hy4-flash-NVFP4](https://huggingface.co/jesdga/Hy4-flash-Basalt) | NVFP4 / NVFP4 | 147.8 GiB | 77.8 GiB (85.4 tot.) | 128 GB (96 GB tight) |
 | [25L-Q4_K / 16L-Q3_K](https://huggingface.co/florian862-art/Hy4-flash-Hybrid-Q4_K-Q3_K-Basalt) | Q4_K / Q3_K | 139.7 GiB | 71.0 GiB (78.2 tot.) | 96 GB (64 GB with SSD spill or 2-GPU `--peer-exclusive`) |
-| [STQ-Trellis 4.000 bpw](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | STQ `PAIR1` v8 (per-expert) | 138.6 GiB | 69.6 GiB (77.1 tot.; `peer`: 56.8 GiB RAM) | 96 to 128 GB (0 % spill) |
+| [STQ-Trellis 4.000 bpw (`v2`)](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | STQ `PAIR1` v8 (per-expert) | 138.6 GiB | 69.6 GiB (79.6 tot.; `split`: 71.2 GiB RAM) | 96 to 128 GB (0 % spill) |
 
 ### Community STQ packs
 
 STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each of the 41 × 512 routed experts individually —
 Hessian-calibrated trellis coding over Hadamard-rotated tiles with activation-error compensation — directly from
 Tencent's BF16 checkpoint. The dense trunk (Q8_0 / BF16), the Engram table (59.01 GiB E4M3, kept in the file and read
-by row) and the DFly2 drafter stay as the hybrid packs keep them. Published on
+by row), the SigLIP2 vision tower and the DFly2 drafter stay as the hybrid packs keep them. Published on
 [Hugging Face](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt)
 ([precision](../precision/hy4-flash.md#stq-trellis-pair1-v8-pack)):
 
-| Pack | Routed experts avg bpw | Disk | Loaded RAM / VRAM | System RAM |
+| Pack | Routed experts avg bpw | Disk | Active RAM + VRAM | System RAM |
 |---|---:|---:|---|---|
-| `Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` | 4.000 (69.55 GiB experts) | 138.59 GiB | 77.1 GiB total (1-GPU: 1,476 VRAM slots; `split`: 5,945 slots; `peer`: 5,740 slots, 56.8 GiB RAM) | 96 to 128 GB (0 % disk spill) |
+| `Hy4-Flash-STQ-4.000bpw-v2.basalt` | 4.000 (69.55 GiB experts) | 138.59 GiB | 79.6 GiB total (`split` 2× 16 GB: 5,945 VRAM slots, 71.2 GiB RAM; `peer`: compact slots) | 96 to 128 GB (0 % disk spill) |
 
-SHA-256: `661502dec5796a5e90532a8a0bc8903ca27c797ce164b37eb0a08daad54906f0`
+SHA-256: `f0ab6e8d9929df6c2cc9a32eea3d679359deb81abfd7ce0eeed274ddbfd53be8` *(previous `v1` pack archived under Git tag `v1`)*
 
 ```sh
-hf download florian862-art/Hy4-flash-STQ-Basalt Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt --local-dir models
+hf download florian862-art/Hy4-flash-STQ-Basalt Hy4-Flash-STQ-4.000bpw-v2.basalt --local-dir models
 ```
 
 Runs on one GPU, two GPUs in `split` mode, or multi-GPU `peer` mode — on `peer`, compact per-expert slots hold each
@@ -59,9 +59,9 @@ expert at its own size, and prompt chunks of 64 rows or more run through `StqPee
 ([cards](#cards)):
 
 ```sh
-bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt
-bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt --gpu 0,1 --gpu-mode split
-bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt --gpu 0,1 --gpu-mode peer
+bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-v2.basalt
+bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-v2.basalt --gpu 0,1 --gpu-mode split
+bin/basalt serve models/Hy4-Flash-STQ-4.000bpw-v2.basalt --gpu 0,1 --gpu-mode peer
 ```
 
 ## Architecture

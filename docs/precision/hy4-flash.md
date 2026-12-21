@@ -120,7 +120,7 @@ dual 16 GB Blackwell split):
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 25L-Q6_K / 16L-NVFP4 | 169.6 GiB | 100.0 GiB (107.2) | 0.13973 | 0.01590 | 2.4752 | 89.29% | 0.21104 |
 | 25L-Q5_K / 16L-Q4_K-Q5_K | 159.7 GiB | 91.0 GiB (98.2) | 0.14435 | 0.01673 | 2.4083 | 88.86% | 0.21779 |
-| [STQ-Trellis 4.000 bpw](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | 138.6 GiB | 69.6 GiB (77.1; `peer`: 56.8) | 0.17409 | 0.02405 | 2.8696 | 87.05% | - |
+| [STQ-Trellis 4.000 bpw (`v2`)](https://huggingface.co/florian862-art/Hy4-flash-STQ-Basalt) | 138.6 GiB | 69.6 GiB (79.6) | 0.16009 | 0.02198 | 2.5586 | 87.82% | - |
 | Official NVFP4 (above) | 147.8 GiB | 77.8 GiB (85.4) | 0.209 | - | ~3.21 | 86.14% | - |
 | 25L-Q4_K / 16L-Q3_K | 139.7 GiB | 71.0 GiB (78.2) | 0.23735 | 0.03671 | 3.7949 | 85.08% | 0.32346 |
 
@@ -155,24 +155,28 @@ alone moves more: the same 50 chunks with the BF16 head score 0.21549 at 133 cop
 
 ## STQ-Trellis (`PAIR1` v8) pack
 
-`Hy4-Flash-STQ-4.000bpw-FullLDLQ.basalt` (138.59 GiB, 69.55 GiB routed experts) quantizes all 41 × 512 routed experts
-directly from `tencent/Hy4-flash`'s BF16 weights with Hessian-calibrated STQ-Trellis coding (per-expert rates, 4.000 bpw
-average, activation-error compensation), keeping the Q8_0 / BF16 dense trunk, the E4M3 Engram table and the DFly2 drafter
-as published. SHA-256 `661502dec5796a5e90532a8a0bc8903ca27c797ce164b37eb0a08daad54906f0`.
+`Hy4-Flash-STQ-4.000bpw-v2.basalt` (138.59 GiB, 69.55 GiB routed experts, 79.58 GiB active RAM + VRAM beside the 59.01 GiB
+E4M3 Engram streamed from NVMe) quantizes all 41 × 512 routed experts directly from `tencent/Hy4-flash`'s BF16 weights with
+multi-domain Hessian-calibrated STQ-Trellis coding (uniform 4.000 bpw, activation-error compensation), keeping the Q8_0 /
+BF16 dense trunk, SigLIP2 vision tower, E4M3 Engram table and DFly2 drafter as published.
+SHA-256 `f0ab6e8d9929df6c2cc9a32eea3d679359deb81abfd7ce0eeed274ddbfd53be8` *(superseded `v1` archived under tag `v1`)*.
 
-Measured against the BF16 reference (`hy4flash-bf16-base.kld`) on 2× RTX 5070 Ti 16 GB, `--kv fp8`, DFly2 on:
+Measured against the BF16 reference (`hy4flash-bf16-base.kld`, 25,500 rows, `--kv fp16`, DFly2 on) and the 36-conversation
+multi-domain suite (13,334 assistant rows vs. `Q5_K/Q4_K` reference):
 
-| Pack / Mode | Chunks | Mean KLD | Median KLD | Top-1 | PPL (BF16) |
-|---|---:|---:|---:|---:|---:|
-| STQ `4.000 bpw` (`split`) | 100 | 0.1741 | 0.0241 | 87.05% | 19.66 (18.42) |
-| STQ `4.000 bpw` (`peer`) | 20 | 0.1830 | 0.0228 | 88.10% | 19.38 (17.60) |
+| Pack / Gate | Chunks / Rows | Mean KLD | Median KLD | p99 KLD | Top-1 | PPL (Ref) |
+|---|---:|---:|---:|---:|---:|---:|
+| STQ `4.000 bpw` `v2` (WikiText-2 vs. BF16) | 100 / 25,500 | 0.1601 | 0.0220 | 2.559 | 87.82% | 19.83 (18.42) |
+| STQ `4.000 bpw` `v2` (Multi-Domain vs. `Q5_K/Q4_K`) | 36 / 13,334 | 0.0135 | 0.000047 | - | 97.05% | 1.0098x |
+| STQ `4.000 bpw` `v1` (WikiText-2 vs. BF16, archived) | 100 / 25,500 | 0.1741 | 0.0241 | 2.870 | 87.05% | 19.66 (18.42) |
 
-Live `--vision dynamic`, continuous batching (`--max-running 2`), and a 26K-token needle-in-a-haystack pass (0 loops)
-all pass. The prompt path's arithmetic: experts of 24 rows or fewer run fused over the compressed blob (fp32 activations,
-fp32 sums); larger experts dequantize to FP16 and run the gate/up GEMM, the clamped SwiGLU (limit 10) and the down GEMM in
-FP16 with fp32 sums; a `peer` chunk may take the activations in FP16 for the second card's copies. Throughput on 2× RTX
-5070 Ti 16 GB (`-p 8192 -t conv,struct,prose --seed 1 --kv fp8`): single-GPU `1,431.1` / `33.9` / `52.0` / `33.3` tok/s,
-`split` `1,464.7` / `59.5` / `115.3` / `61.1` tok/s, `peer` `1,518.0` / `43.0` / `59.8` / `44.2` tok/s.
+16K loop stability (0 severe loops across 8/8 tests with loop-guard off, including greedy `temp=0.0`), live `--vision dynamic`,
+parallel tool calls (2/2), and an 18.3K-token needle-in-a-haystack pass (`temp=0.0`) all pass. The prompt path's arithmetic:
+experts of 24 rows or fewer run fused over the compressed blob (fp32 activations, fp32 sums); larger experts dequantize to
+FP16 and run the gate/up GEMM, the clamped SwiGLU (limit 10) and the down GEMM in FP16 with fp32 sums; a `peer` chunk may
+take the activations in FP16 for the second card's copies. Throughput on dual 16 GB Blackwell split (`--kv fp16`, DFly2 on,
+5,945 VRAM expert slots, 0% disk spill): `pp8192` `1,441` tok/s, `pp16384` `1,801` tok/s, decode `conv / struct / prose`
+`52.0` / `95.9` / `51.9` tok/s (DFly2 acceptance `73.5%` / `98.2%` / `59.8%`).
 
 ## Lossy routing flags
 
