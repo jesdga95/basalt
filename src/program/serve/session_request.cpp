@@ -109,7 +109,8 @@ int SessionRequest::before_window(int T, int64_t at) {
 }
 
 int32_t* SessionRequest::history_stage() {
-    history_.resize((size_t) std::max<int64_t>({(int64_t) max_verify_window(), (int64_t) rt_.session().prompt_fold_window(), n - fold_p0}) * hist_n);
+    // A greedy lookup can feed more rows than a neural window. Each input row needs its own penalty history.
+    history_.resize(window.size() * hist_n);
     return history_.data();
 }
 
