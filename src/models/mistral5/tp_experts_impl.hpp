@@ -234,6 +234,8 @@ struct TpExpertStore::Impl {
         auto copy_rank = [&](int r, cudaStream_t st) {
             if (!bg_copy && wait_copy[r] && copy_done_ev[r])
                 ok[r] = cuda_ok(cudaStreamWaitEvent(st, copy_done_ev[r], 0), "copy wait", e[r]);
+            else if (bg_copy && !done_ev[r].empty() && done_ev[r].back())
+                ok[r] = cuda_ok(cudaStreamWaitEvent(st, done_ev[r].back(), 0), "bg layer wait", e[r]);
             if (!ok[r]) return;
             if (full) {
                 const size_t tb = full_n * sizeof(unsigned long long);
