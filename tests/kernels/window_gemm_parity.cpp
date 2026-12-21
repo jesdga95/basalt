@@ -99,6 +99,7 @@ void parity(const Shape& sh) {
 
 // gate and up as one SwiGLU call against the two products and the formula; rows bitwise across T
 void parity_swiglu(int64_t rows, int64_t K) {
+    std::printf("SwiGLU %lld x %lld\n", (long long) rows, (long long) K);
     const Mat g = make_mat(wg::Format::Nvfp4, rows, K), u = make_mat(wg::Format::Nvfp4, rows, K);
     const auto x = make_x(K);
     uint8_t *d_g = up(g.bytes), *d_u = up(u.bytes);
@@ -134,7 +135,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
     }
     const auto hx = bf16_rows(act, (size_t) R * K);
     const std::vector<float> fac(R, 1.0f);
-    double worst = 0;
+    double worst = 0, max_abs = 0, max_rel = 0;
     for (int t = 0; t < R; ++t)
         for (int64_t r = 0; r < rows; r += 29) {
             double sg = 0, su = 0, ag = 0, au = 0;
@@ -148,17 +149,27 @@ void parity_swiglu(int64_t rows, int64_t K) {
             const double gv = sg * fac[t] * 0.02, uv = su * fac[t] * 0.05;
             const double ref = gv / (1.0 + std::exp(-gv)) * uv;
             const double tol = (ag * fac[t] * 0.02 * std::fabs(uv) + au * fac[t] * 0.05 * std::max(std::fabs(gv), 1.0)) + 1e-30;
-            worst = std::max(worst, std::fabs(h16[(size_t) t * rows + r] - ref) / tol);
+            const double error = std::fabs(h16[(size_t) t * rows + r] - ref);
+            max_abs = std::max(max_abs, error);
+            if (ref != 0) max_rel = std::max(max_rel, error / std::fabs(ref));
+            worst = std::max(worst, error / tol);
         }
     const bool ok = worst < 5e-5;
-    std::printf("%-24s SwiGLU vs double: %.3g%s\n", "FP4 gate+up", worst, ok ? "" : "  FAIL");
+    std::printf("%-24s SwiGLU vs double: max abs %.3g, rel %.3g, scaled %.3g%s\n",
+                "FP4 gate+up", max_abs, max_rel, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
     for (int T : {1, 3, 8, 9, 16, 17, 32}) {
-        cudaMemset(d_h, 0xFF, (size_t) R * rows * 4);
+        // Keep the last input at the end of each window, moving it to a different column each time.
+        wg::pack(d_x + (R - T) * K, K, K, T, act, nullptr);
+        const float* expected = h16.data() + (R - T) * rows;
+        cudaMemset(d_h, 0xFF, (size_t) T * rows * 4);
+        cudaMemset(d_h16, 0xFF, (size_t) T * rows * 2);
         wg::gemm(c, act, T, ws, nullptr);
-        const auto ht = down(d_h, (size_t) R * rows);
-        diff += std::memcmp(ht.data(), h16.data(), (size_t) T * rows * 4) != 0;
+        const auto ht = down(d_h, (size_t) T * rows);
+        diff += std::memcmp(ht.data(), expected, (size_t) T * rows * 4) != 0;
+        const auto packed = down((const uint16_t*) d_h16, (size_t) T * rows);
+        for (size_t i = 0; i < packed.size(); ++i) diff += packed[i] != bf16_of(expected[i]);
     }
     std::printf("%-24s SwiGLU rows bitwise across T: %s\n", "FP4 gate+up", diff ? "DIFFER  FAIL" : "yes");
     if (diff) ++fails;
@@ -862,6 +873,7 @@ int main(int argc, char** argv) {
     }
     for (const Shape& sh : kShapes) parity(sh);
     parity_swiglu(17408, 5120);
+    parity_swiglu(19968, 6656);   // Glimmer
     parity_multi();
     parity_row_scales(8192, 5120);
     parity_q8(5120, 5120);

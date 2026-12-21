@@ -1,10 +1,11 @@
 // src/kernels/cuda/window_gemm.cuh - the decode window products' kernel for NVFP4, BF16 and Q8 matrices (see
 // include/basalt/kernels/window_gemm.hpp; FP8 runs window_gemm_sliced.cuh).  No kernel is instantiated here.
 //
-// A work item is RS rows of each of NM matrices (NM 2: a SwiGLU pair, gate rows in the first warps, up rows in the
-// others) over one slice of K; a warp owns 16 MW rows.  The grid is at most one wave of blocks, each taking items
-// blockIdx.x, + gridDim.x, ...: their chunks of CH values stream in order through shared memory as one sequence (cp.async,
-// ST stages, the first ones issued before the PDL wait since weights are constant), and each warp runs its rows over them on mma m16n8k16 with the window's rows as the columns, NT tiles of 8.  Thread (g, c) holds weight rows
+// A work item is RS rows of each of NM matrices over one slice of K. Each warp owns MW tiles of 16 rows.
+// For SwiGLU it owns either gate or up rows, or matching tiles of both. The grid is at most one wave of blocks,
+// each taking items blockIdx.x, + gridDim.x, ...: their chunks of CH values stream through shared memory in order.
+// The first copies issue before the PDL wait since weights are constant. Each warp runs its rows on mma m16n8k16
+// with the window's rows as the columns, NT tiles of 8. Thread (g, c) holds weight rows
 // g and g + 8 of its warp and activation column g of each tile; in every 64-value block of K it takes values
 // 16c .. 16c + 15 (for NVFP4 exactly one UE4M3 group per row), step s's k-slots {2c, 2c+1} values 16c + 4s, +1 and
 // {2c+8, 2c+9} values 16c + 4s + 2, +3, and multiplies the same values of its activation column, so the sums are plain
@@ -166,8 +167,17 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     constexpr int KB = CH / 64;                       // 64-value blocks per chunk
     static_assert(!TM || (F == (int) Format::Nvfp4 && RS % 32 == 0 && RS <= 128), "window gemm: tensor-copied stages");
     constexpr int MBP = RS * C::CB + (TM ? KB * 512 : C::SB);   // a matrix's bytes in a stage (TM: whole 128-row scale lines)
-    constexpr int kStage = NM * MBP;
-    __shared__ unsigned long long full[TM ? ST : 1];   // TM: a stage's copies have landed
+    // One warp owns matching gate and up rows in a 128-row SwiGLU tile. Each activation load
+    // feeds both products, and their results meet in registers.
+    constexpr bool kPair = TM && NM == 2 && RS == 128;
+    static_assert(!kPair || MW % 2 == 0, "paired SwiGLU warps need as many gate tiles as up tiles");
+    // A paired chunk uses the usual storage for both matrices, with an independent barrier for each
+    // half. The even stages hold gate rows, the odd ones up rows. A full turn still covers ST chunks.
+    constexpr int kTiles = kPair ? MW / 2 : MW;
+    constexpr int kCopies = kPair ? 1 : NM;
+    constexpr int kStages = kPair ? 2 * ST : ST;
+    constexpr int kStage = kCopies * MBP;
+    __shared__ unsigned long long full[TM ? kStages : 1];   // TM: a stage's copies have landed
     constexpr int kWarpsPerM = RS / (16 * MW);        // warps per matrix
     constexpr int kThreads = 32 * NM * kWarpsPerM * CS;
     extern __shared__ __align__(16) uint8_t smem_raw[];
@@ -175,7 +185,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     // (an offset from smem_raw, not a rounded integer cast back: the reads stay shared loads, not generic ones)
     uint8_t* const smem = TM ? smem_raw + ((1024u - (smem_u32(smem_raw) & 1023u)) & 1023u) : smem_raw;
     __shared__ int last;
-    __shared__ float xchg[NM == 2 ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
+    __shared__ float xchg[NM == 2 && !kPair ? RS * kRows : 1];   // SwiGLU: the up rows for the gate warps
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     // an item of the grid is (row tile, K slice, row group), the group fastest: the blocks that run together read the
     // same weights, so a call of several groups reads each weight tile once from memory
@@ -199,11 +209,11 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         uint8_t* st = smem + stage * kStage;
         if constexpr (TM) {
             if (threadIdx.x == 0) {
-                mbar_expect(&full[stage], NM * MBP);
+                mbar_expect(&full[stage], kStage);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // the stage's earlier reads before the copies
 #pragma unroll
-                for (int m = 0; m < NM; ++m) {
-                    const int mat = NM == 1 ? mi : m;
+                for (int m = 0; m < kCopies; ++m) {
+                    const int mat = kPair ? (stage & 1) : NM == 1 ? mi : m;
                     uint8_t* sm = st + m * MBP;
                     // (constant indices: the maps stay in the parameter space, as the copy needs)
                     const WMap* map = mat == 0 ? wmap : mat == 1 ? wmap + 1 : wmap + 2;
@@ -247,9 +257,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     int iss_n = iss_item < items ? chunks_of(iss_item) : 0;
     auto issue_next = [&]() {
         if (iss_item < items) {
-            issue(iss_item, iss_c, iss_q % ST);
+            issue(iss_item, iss_c, iss_q % kStages);
             ++iss_q;
-            if (++iss_c == iss_n) {
+            if ((!kPair || (iss_q & 1) == 0) && ++iss_c == iss_n) {
                 iss_c = 0;
                 iss_item += G;
                 if (iss_item < items) iss_n = chunks_of(iss_item);
@@ -260,22 +270,23 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     if constexpr (TM) {
         if (threadIdx.x == 0) {
 #pragma unroll
-            for (int j = 0; j < ST; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
+            for (int j = 0; j < kStages; ++j) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(smem_u32(&full[j])) : "memory");
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
         __syncthreads();
     }
 
 #pragma unroll
-    for (int i = 0; i < ST - 1; ++i) issue_next();
+    for (int i = 0; i < kStages - 1; ++i) issue_next();
     pdl_wait();   // the activations and the workspace come from the kernels before this one
     // the next kernel may take SM room as blocks finish and stage its weights meanwhile; only after the wait, since a
     // dependent may read what the kernel before this one wrote before its own wait
     pdl_launch_dependents();
 
     const int wl = warp % (NM * kWarpsPerM), ct0 = (warp / (NM * kWarpsPerM)) * NT * 8;   // ct0: the warp's first column
-    const int wm = NM == 1 ? 0 : wl / kWarpsPerM;   // this warp's matrix slot in the stage
-    const int rw = wl % kWarpsPerM;
+    const int wm = NM == 1 || kPair ? 0 : wl / kWarpsPerM;   // this warp's matrix slot in the stage
+    const int rw = kPair ? wl : wl % kWarpsPerM;
+    const auto tile_row = [&](int mt) { return (rw * kTiles + mt % kTiles) * 16 + g; };
     int q = 0;   // chunks consumed
     for (int item = blockIdx.x; item < items; item += G) {
         const int grp = item % groups, wi = item / groups;
@@ -325,15 +336,23 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     }
             }
             if (kAhead && i + 1 < n) load_x(i + 1);
-            if constexpr (TM) mbar_wait(&full[q % ST], (unsigned) (q / ST) & 1u);
+            const int first = (q % ST) * (kPair ? 2 : 1);
+            if constexpr (TM) mbar_wait(&full[first], (unsigned) (q / ST) & 1u);
             else {
                 cp_wait<ST - 1>();
                 __syncthreads();
             }
-            const uint8_t* sm = smem + (q % ST) * kStage + wm * MBP;
+            const uint8_t* stage = smem + first * kStage;
 #pragma unroll
             for (int mt = 0; mt < MW; ++mt) {
-                const int r0l = (rw * MW + mt) * 16 + g, r1l = r0l + 8;
+                // Release the gate stage before starting the up tiles, so a new gate can load meanwhile.
+                if (kPair && mt == kTiles) {
+                    __syncthreads();
+                    issue_next();
+                    mbar_wait(&full[first + 1], (unsigned) (q / ST) & 1u);
+                }
+                const uint8_t* sm = stage + (kPair ? mt / kTiles : wm) * MBP;
+                const int r0l = tile_row(mt), r1l = r0l + 8;
                 const uint8_t* q0 = sm + r0l * C::CB;
                 const uint8_t* q1 = sm + r1l * C::CB;
 #pragma unroll
@@ -437,8 +456,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                        const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                        if (col < T && r < rows) part[col * a.part_rows + r] = acc[mt][t][j];
+                        const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
+                        if (col < T && r < rows) part[col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0)] = acc[mt][t][j];
                     }
             __threadfence();
             __syncthreads();
@@ -465,8 +484,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
                             for (int j = 0; j < 4; ++j) {
                                 const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                                const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
-                                if (col < T && r < rows) acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r);
+                                const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
+                                if (col < T && r < rows) acc[mt][t][j] += __ldcg(bk + (int64_t) col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0));
                             }
                 }
                 if (threadIdx.x == 0) gtick[tile] = 0;
@@ -474,9 +493,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         }
         if (!final_block) continue;
         if constexpr (NM == 2) {
-            // SwiGLU: the up warps hand their rows to the gate warps
+            // Separate up warps hand off through xchg. Paired warps already have both accumulators.
             const float su = a.scale[1] ? *a.scale[1] : 1.0f, sg = a.scale[0] ? *a.scale[0] : 1.0f;
-            if (wm == 1)
+            if (!kPair && wm == 1)
 #pragma unroll
                 for (int mt = 0; mt < MW; ++mt)
 #pragma unroll
@@ -484,27 +503,28 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                            const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
+                            const int rl = tile_row(mt) + 8 * (j >> 1);
                             if (col < T) xchg[rl * kRows + col] = acc[mt][t][j] * su;
                         }
-            __syncthreads();
+            if constexpr (!kPair) __syncthreads();
             if (wm == 0)
 #pragma unroll
-                for (int mt = 0; mt < MW; ++mt)
+                for (int mt = 0; mt < kTiles; ++mt)
 #pragma unroll
                     for (int t = 0; t < NT; ++t)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                            const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
+                            const int rl = tile_row(mt) + 8 * (j >> 1);
                             if (col >= T || row0 + rl >= rows) continue;
-                            const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kRows + col];
+                            const float gv = acc[mt][t][j] * sg;
+                            const float uv = kPair ? acc[mt + kTiles][t][j] * su : xchg[rl * kRows + col];
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
                             const int64_t cg = c0 + col;
                             if (a.y[0]) a.y[0][cg * a.ld_y[0] + row0 + rl] = hv;
                             if (a.act_out) a.act_out[cg * rows + row0 + rl] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));
                         }
-            __syncthreads();   // xchg is free for the next item
+            if constexpr (!kPair) __syncthreads();   // xchg is free for the next item
         } else {
             const float sc = a.scale[mat] ? *a.scale[mat] : 1.0f;
             float* y = a.y[mat];
@@ -516,7 +536,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const int col = ct0 + t * 8 + 2 * c + (j & 1);
-                        const int64_t r = row0 + (rw * MW + mt) * 16 + g + 8 * (j >> 1);
+                        const int64_t r = row0 + tile_row(mt) + 8 * (j >> 1);
                         if (col >= T || r >= rows) continue;
                         const float v = acc[mt][t][j] * sc;
                         const int64_t cg = c0 + col;
