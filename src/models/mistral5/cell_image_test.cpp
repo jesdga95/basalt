@@ -1,6 +1,7 @@
 // A cut of a parked split cache must restore the same cells as a save at the shorter position.
 #include "models/mistral5/cell_image.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/kv_stage.hpp"
 
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/platform/system.hpp"
@@ -102,6 +103,32 @@ void sizing() {
     check(plan(63).host_tail == 35ull * kKvPage * 5248, "separate partial pages");
 }
 
+void staging() {
+    Cache src(true, 63);
+    src.fill(false);
+    const size_t row = kv_row_bytes(KvFmt::Fp8), offset = 7 * kKvPage * row;
+    std::vector<uint8_t*> pages;
+    for (auto* page : src.pages) {
+        uint8_t* dev = nullptr;
+        gpu(cudaHostGetDevicePointer((void**) &dev, page, 0));
+        pages.push_back(dev);
+    }
+    // Start and end inside pages and cross more than one boundary. Poison the old source after staging.
+    constexpr int first = kKvPage - 63, end = 3 * kKvPage + 17;
+    std::vector<uint8_t> expected(end * row), got(end * row);
+    for (int i = 0; i < end; ++i)
+        std::memcpy(expected.data() + i * row, src.pages[i / kKvPage] + offset + (i % kKvPage) * row, row);
+    uint8_t* dst = nullptr;
+    gpu(cudaMalloc(&dst, got.size()));
+    stage_kv_rows(dst, pages, offset, row, 0, first, nullptr);
+    gpu(cudaDeviceSynchronize());
+    std::memset(src.pages.front() + offset, 0, first * row);
+    stage_kv_rows(dst, pages, offset, row, first, end, nullptr);
+    gpu(cudaMemcpy(got.data(), dst, got.size(), cudaMemcpyDeviceToHost));
+    gpu(cudaFree(dst));
+    check(got == expected, "incremental mapped page staging");
+}
+
 void resident_image() {
     Cache src(false, 128);
     src.fill(false);
@@ -180,6 +207,7 @@ void test(bool mtp) {
 int main() {
     try {
         sizing();
+        staging();
         resident_image();
         test(false);
         test(true);

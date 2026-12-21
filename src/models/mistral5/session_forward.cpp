@@ -13,6 +13,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/sampler_compact.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_stage.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <cmath>
@@ -217,13 +218,11 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         // Each chunk of a block-by-block prompt sees only its own past, including its stores on this stream.
         const int64_t tail = w.prompt_end - sc.resident;
         if (!use_q8 && state >= 0 && sc.pages && w.kv_stage && tail > 0 && tail <= (int64_t) nrows * g_.top_k) {
-            const size_t rb = kv_row_bytes(sc.fmt);
-            for (int64_t i = 0; i < tail; i += kKvPage) {
-                const auto* src = mapped_.at((size_t) i / kKvPage) + layer_offset(state);
-                const size_t bytes = (size_t) std::min<int64_t>(tail - i, kKvPage) * rb;
-                if (cudaMemcpyAsync(w.kv_stage + i * rb, src, bytes, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
-                    throw std::runtime_error("cannot stage the mapped KV rows");
-            }
+            // Chunks in a pass visit the same layer in position order. Keep the part already staged.
+            const int64_t first = w.kv_stage_layer == state ? w.kv_stage_end : 0;
+            stage_kv_rows(w.kv_stage, mapped_dev_, layer_offset(state), kv_row_bytes(sc.fmt), first, tail, stream_);
+            w.kv_stage_layer = state;
+            w.kv_stage_end = tail;
             sc.staged = w.kv_stage;
         }
         uint32_t* k_panels = nullptr;

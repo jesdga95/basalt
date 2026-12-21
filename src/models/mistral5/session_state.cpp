@@ -39,6 +39,7 @@ bool Session::grow_tail(int64_t positions, std::string& err) {
             mapped_.push_back(page);
             std::memset(page, 0, page_bytes_);
             e = cudaHostGetDevicePointer((void**) &dev, page, 0);
+            mapped_dev_.push_back(dev);
         }
         for (size_t i = 0; e == cudaSuccess && i < layers; ++i) {
             auto& c = i == caches_.size() ? mtp_cache_ : caches_[i];
@@ -57,6 +58,7 @@ void Session::trim_tail(int64_t positions) {
     while (mapped_.size() > pages_for(positions)) {
         cudaFreeHost(mapped_.back());
         mapped_.pop_back();
+        mapped_dev_.pop_back();
     }
 }
 

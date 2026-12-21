@@ -52,6 +52,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             }
         }
         prompt_->start(stream_);
+        w.kv_stage_layer = -1;   // a new pass can reuse the scratch for a different slot or position
         w.prompt_end = pos0 + rows;
         if (S == 1) body(w, rows, 0, keys_of(pos0 + rows - 1), false);
         bool stopped = false;

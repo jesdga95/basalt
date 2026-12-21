@@ -39,7 +39,8 @@ struct CellImage;
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
     uint8_t* kv_stage = nullptr;   // one sparse layer's mapped rows during prompt processing
-    int64_t prompt_end = 0;
+    int64_t prompt_end = 0, kv_stage_end = 0;
+    int kv_stage_layer = -1;
     int R = 0;
     bool prompt = false;
     // Only a prompt chunk owns the prompt products. Wide verification always uses decode kernels.
@@ -283,7 +284,7 @@ private:
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
     // Index rows always stay on the card. Mapped pages hold the layers' packed K/V rows side by side.
-    std::vector<uint8_t*> mapped_;
+    std::vector<uint8_t*> mapped_, mapped_dev_;
     size_t page_bytes_ = 0;
     bool init_cells(bool mtp, std::string& err);
     bool grow_tail(int64_t positions, std::string& err);
