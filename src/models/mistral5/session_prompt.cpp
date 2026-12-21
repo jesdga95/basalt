@@ -70,8 +70,11 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // The second free plane in window scratch is independent of the three late checkpoints.
     // It is usable only during a complete solo staged pass, and may not exist at shorter contexts.
     const int64_t plane_floats = (int64_t) gs_floats_ + hist;
-    model::PrefillCheckpoint* middle = near && prior.chunk >= 0 && cp->interior &&
-        cp->interior->pos < extra->pos && w_.score_cap >= 2 * plane_floats ? cp->interior : nullptr;
+    // A separate document end uses the main view for its nearest point,
+    // leaving the first score plane unused. The second stays independent.
+    model::PrefillCheckpoint* middle = extra && prior.chunk >= 0 && cp->interior &&
+        (!cp->nearby || near) && cp->interior->pos < extra->pos && w_.R == kSoloRows && w_.scores &&
+        w_.score_cap >= 2 * plane_floats ? cp->interior : nullptr;
     const PromptCapture interior = middle ? prompt_capture(middle->pos, request->pos + request->n_tokens, pos0, rows,
                                                            R, g_.gdp.conv - 1, kRows) : PromptCapture{};
     const auto cuts = [&](int s) {

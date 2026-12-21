@@ -312,6 +312,16 @@ constexpr int64_t interior_document_point(int64_t end, int64_t prior, size_t hel
     return mid + 1024 <= prior ? mid : -1;
 }
 
+// A long document may already have a separate aligned beginning. Put
+// the middle of its remaining gap on a chunk boundary. Leave room for
+// two later captures, the document end and the end of this turn.
+constexpr int64_t final_document_point(int64_t from, int64_t end, int64_t prior, size_t held, int capacity) {
+    if (from < 32768 || from % 16384 || end <= from || end > 262144 || end - from > 49152 ||
+        prior >= end || prior < from + 16384 || capacity < 6 || held > (size_t) capacity - 5) return -1;
+    const int64_t point = from + (prior - from + 8192) / 16384 * 8192;
+    return point + 8192 <= prior ? point : -1;
+}
+
 // An unsplit first message can also save the last complete line on a
 // smaller staged read. Require a real line ending, a substantial prefix
 // and a single turn. The next request still compares every token.

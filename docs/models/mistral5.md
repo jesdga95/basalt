@@ -69,7 +69,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. An in-memory
   conversation can share complete KV segments with its matching prefix. Before a write or unmap, the engine
   preserves any bytes the parked conversation still needs. With enough cache slots and scratch space,
-  a staged read can save a midpoint for later edits. An early edit may require a full read.
+  a staged read can save a midpoint for later edits, including one in the last pass of a long document.
+  An early edit may require a full read.
 - **Verification** can use 32 positions for a single text session at `--spec 4`. A long suffix match or a
   repeating record supplies up to 31 history proposals after the anchor. Repeated fields can also supply
   tokens when nearby records have the same structure. The neural draft limit stays at
