@@ -6,6 +6,7 @@
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/qwen4exp/decode/gdn_split_plan.hpp"
 #include "peer_keep.hpp"
+#include "basalt/core/expert_source.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -520,9 +521,8 @@ int main() {
         constexpr uint64_t kGiB = 1024ull * kMiB;
         constexpr uint64_t kTotalExperts = 180 * kGiB;       // e.g. large MoE total expert bytes
         constexpr uint64_t kComplementEst = 32 * kGiB;       // RAM complement after main + peer VRAM tiers
-        using basalt::models::qwen4exp::engine_local::peer_arena_estimate;
         const auto arena = [&](uint64_t budget) {
-            return peer_arena_estimate(37 * kGiB, budget, kComplementEst, 4 * kGiB, kGiB);
+            return basalt::core::detail::complement_bound(budget, kComplementEst, 4 * kGiB, kGiB);
         };
         CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, true, false, true, arena(0)}, map_fn) == 74 * kMiB);
         CHECK(peer_pin_map_bytes(PeerPinMapAsk{0, true, true, true, arena(0)}, map_fn) == 0);

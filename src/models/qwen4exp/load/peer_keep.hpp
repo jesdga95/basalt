@@ -4,7 +4,6 @@
 // after its tier loads, so the tier's term is 0 there; the dry run (memory_plan) reads the card idle, so its tier term
 // carries the tier's own loads.  Both sides sum through this one sizing: the plan's room and the start's room leave the
 // same terms out.
-#include <algorithm>
 #include <cstdint>
 
 namespace basalt::models::qwen4exp::engine_local {
@@ -19,14 +18,6 @@ struct PeerKeep {
 inline uint64_t peer_keep_bytes(const PeerKeep& k, bool first) {
     const uint64_t sum = k.tier + k.pin_map + (first ? k.split + k.prompt : 0);
     return (sum + ((uint64_t) 1 << 20) - 1) >> 20 << 20;   // whole MiB
-}
-
-// The automatic plan already includes backed prompt slots and swap places. A smaller explicit
-// budget packs experts first, with swap places beside them when physical RAM allows.
-inline uint64_t peer_arena_estimate(uint64_t planned, uint64_t budget, uint64_t experts, uint64_t lend, uint64_t spares) {
-    if (!budget) return planned;
-    if (budget < experts + spares) return (std::min)(budget, experts) + spares;
-    return (std::min)(budget, experts + spares + lend);
 }
 
 /// Inputs for estimating the page-table VRAM (`pin_mapping_bytes`) a peer card must reserve before its expert tier fills:

@@ -124,7 +124,6 @@ int resident_plan(Context& context) {
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
-    uint64_t peer_arena = 0;
     auto open_peer = [&](uint64_t planned_arena) -> int {
         // the GDN mixer split loads the first peer's key heads after its tier is filled, beside its prompt buffers
         int d0 = 0;
@@ -311,8 +310,6 @@ int resident_plan(Context& context) {
         }
         const bp::AutoPlan plan = bp::choose_auto(in);
         auto_resident_bytes = plan.resident_bytes;
-        peer_arena = engine_local::peer_arena_estimate(auto_resident_bytes, o.resident_budget, in.complement_peer_excl,
-                                                       lent_bytes, spares_excl);
         if (plan.peer_exclusive_src == bp::AutoSource::Auto) o.peer_exclusive = plan.peer_exclusive;
         const cpu::PoolAffinity affinity = plan.pool_affinity == bp::AutoAffinity::All    ? cpu::PoolAffinity::All
                                            : plan.pool_affinity == bp::AutoAffinity::PCores ? cpu::PoolAffinity::PCores
@@ -341,7 +338,11 @@ int resident_plan(Context& context) {
     std::vector<std::pair<int32_t, int32_t>> peer_only;   // experts only the peer holds (--peer-exclusive)
     uint64_t peer_only_bytes = 0;
     if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
-        if (const int rc = open_peer(peer_arena)) return rc;
+        // The peer deal itself spends the mapping reserve. Crediting its estimated free bytes as experts here
+        // understates the RAM copy when the peer takes fewer slots or the registered rows need page padding.
+        const int64_t spares = adapt_fast_on ? o.adapt_swaps * kSatBoost + std::max(o.peer_adapt_swaps, o.adapt_swaps) : 0;
+        const uint64_t bound = o.resident_pin ? context.src->pinned_complement_bound(xcache, lend_from, spares, o.resident_budget) : 0;
+        if (const int rc = open_peer(bound)) return rc;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)
                 if (peer.has(l, e)) {
