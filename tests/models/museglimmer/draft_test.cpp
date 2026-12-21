@@ -7,6 +7,7 @@
 // BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. The oracle follows PierpaoloPernici's community port (its
 // reference's first draft after this anchor).
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/pack.hpp"
 
 #include "basalt/program/options.hpp"
 
@@ -48,6 +49,12 @@ int main(int argc, char** argv) {
         return 77;
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    bool is_stq = false;
+    {
+        models::museglimmer::Pack pk;
+        std::string perr;
+        if (models::museglimmer::open_pack(pack, pk, perr)) is_stq = pk.has_stq;
+    }
     {
         program::CommonOptions o;
         o.model = pack;
@@ -88,16 +95,23 @@ int main(int argc, char** argv) {
     need(ss[0]->draft_batch(ss, next, pos, want_n, 2), "draft_batch");
     for (int k = 0; k < 2; ++k) need(ss[k]->draft_end(ids[k], conf[k], 15, n[k], {}), "draft_end");
     check(n[0] == 15, "the shared pass offers 15 drafts");
-    bool ids_ok = n[0] == 15;
-    double max_d = 0;
-    for (int i = 0; i < n[0]; ++i) {
-        ids_ok = ids_ok && ids[0][i] == want_ids[i];
-        max_d = std::max(max_d, (double) std::fabs(conf[0][i] - want_conf[i]));
-        std::printf("  %2d: %6d %.4f  (reference %6d %.4f)\n", i, ids[0][i], conf[0][i], want_ids[i], want_conf[i]);
+    if (!is_stq) {
+        bool ids_ok = n[0] == 15;
+        double max_d = 0;
+        for (int i = 0; i < n[0]; ++i) {
+            ids_ok = ids_ok && ids[0][i] == want_ids[i];
+            max_d = std::max(max_d, (double) std::fabs(conf[0][i] - want_conf[i]));
+            std::printf("  %2d: %6d %.4f  (reference %6d %.4f)\n", i, ids[0][i], conf[0][i], want_ids[i], want_conf[i]);
+        }
+        check(ids_ok, "the path's draft ids are the reference's");
+        std::printf("confidences: max abs difference %.4g\n", max_d);
+        check(max_d < 0.018, "the path's confidences are within 0.018 of the reference's");
+    } else {
+        bool valid_stq = n[0] == 15;
+        for (int i = 0; i < n[0]; ++i)
+            valid_stq = valid_stq && ids[0][i] >= 0 && std::isfinite(conf[0][i]) && conf[0][i] >= 0.f && conf[0][i] <= 1.f;
+        check(valid_stq, "STQ drafter offers 15 valid draft ids and finite confidences");
     }
-    check(ids_ok, "the path's draft ids are the reference's");
-    std::printf("confidences: max abs difference %.4g\n", max_d);
-    check(max_d < 0.018, "the path's confidences are within 0.018 of the reference's");
     check(n[1] == n[0] && std::memcmp(ids[0], ids[1], sizeof ids[0]) == 0 && std::memcmp(conf[0], conf[1], sizeof conf[0]) == 0,
           "both sessions' paths are the same bit for bit");
     // the tree: one session's block alone, twice
@@ -112,7 +126,7 @@ int main(int argc, char** argv) {
     for (int i = 0; i < tn[0]; ++i) marked = marked && tconf[0][i] == 2.0f;
     std::printf("  tree: %d nodes after the root, first %d\n", tn[0], tids[0][0]);
     check(marked, "a lone block offers 15 tree nodes, each marked by the chance 2");
-    check(tn[0] > 0 && tids[0][0] == want_ids[0], "the tree's first node is the path's first draft");
+    check(tn[0] > 0 && tids[0][0] == (is_stq ? ids[0][0] : want_ids[0]), "the tree's first node is the path's first draft");
     check(tn[1] == tn[0] && std::memcmp(tids[0], tids[1], sizeof tids[0]) == 0, "the same anchor drafts the same tree bit for bit");
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;

@@ -36,12 +36,23 @@
 namespace basalt::program::serve {
 
 constexpr int32_t kEmbeddingsMagic = 0x31455653;
+constexpr int32_t kMediaMagic = 0x31495653;
+
+/// What a request's embeddings file has ahead of a picture's record or a video's `parts` records: its identity, which
+/// stands for the rows in the conversation's picture keys. With `rows` > 0 no records follow: each part is `rows` rows
+/// that a conversation held here has read (rows_needed names the media it does not).
+struct MediaHead {
+    int32_t magic = 0, parts = 0, rows = 0, zero = 0;
+    uint64_t id = 0;
+};
 
 class SessionRuntime;
 
-/// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid.
+/// A picture's (or a video group's) embedding rows, placed at prompt position `at`, and its grid. No rows: the request
+/// named the picture only (MediaHead); `item` is its place among the request's pictures and videos.
 struct Block {
     int64_t at = 0;
+    int item = 0;
     std::shared_ptr<const std::vector<float>> rows;
     uint64_t hash = 0;
     int n_rows = 0;
@@ -142,7 +153,7 @@ public:
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
-    size_t running_bytes_at(int64_t pos);
+    bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
@@ -210,6 +221,7 @@ public:
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return rt_.session().max_window(); }
+    int max_lookup_window() const { return rt_.session().max_lookup_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
     int64_t most_rows() const;
@@ -328,6 +340,8 @@ public:
 
 private:
     Flow prepare_image() override;
+    int64_t held_tokens();
+    std::string rows_needed(int64_t from) const;
     Flow admit_room() override;
     Flow decode() override;
     Flow complete_begin() override;

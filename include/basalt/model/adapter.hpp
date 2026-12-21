@@ -321,8 +321,10 @@ public:
     /// (`(n_vocab + 31) / 32` words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the
     /// session's active logit bias for this draw; pass `nullptr` to keep it).
     virtual Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) { (void) row; (void) allow_mask; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
-    /// The rows a decode window may hold; 1 when the session drafts nothing.
+    /// The rows of a neural draft window, including the anchor. One when drafting is off.
     virtual int max_window() const { return 1; }
+    /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
+    virtual int max_lookup_window() const { return max_window(); }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }
@@ -339,6 +341,10 @@ public:
     virtual int prompt_fold_window() const { return 1; }
     /// With prompt folding on, how many rows before a fresh turn checkpoint already use the same verify windows.
     virtual int64_t prompt_fold_turn_limit() const { return 0; }
+    /// The most rows a prompt read may run past a checkpoint position before the checkpoint is saved there: the model's
+    /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
+    /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
+    virtual int64_t checkpoint_lag_rows() const { return 0; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }

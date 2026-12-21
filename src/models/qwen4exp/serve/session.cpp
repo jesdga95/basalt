@@ -666,6 +666,21 @@ size_t Session::cells_capture_bytes(int64_t positions, const basalt::core::Conve
             bytes += extra;
         }
     }
+    if (e_.tp.active) {
+        const auto& u = e_.tp_slot_state(b_);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+            if (i >= reuse->kv.size()) return SIZE_MAX;
+            const auto& st = u.qsa_states[u.qsa_ord0 + j];
+            size_t peak = 0;
+            std::string err;
+            if (!basalt::core::conversation_kv_capture_bytes(reuse->kv[i], st, e_.g, positions, true, peak, err, reuse->unchanged_tokens > 0))
+                return SIZE_MAX;
+            const size_t fresh = basalt::core::conversation_kv_bytes(st, e_.g, positions, true);
+            const size_t extra = peak > fresh ? peak - fresh : 0;
+            if (extra > SIZE_MAX - bytes) return SIZE_MAX;
+            bytes += extra;
+        }
+    }
     return bytes;
 }
 
@@ -725,7 +740,7 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
 }
 
 int64_t Session::idle_copy_limit() const {
-    if (!copies_cells() || e_.multi_gpu || !e_.stages.empty() || e_.df_on || e_.dm_on || e_.peer.valid() ||
+    if (!copies_cells() || e_.multi_gpu || e_.tp.active || !e_.stages.empty() || e_.df_on || e_.dm_on || e_.peer.valid() ||
         !e_.xpeers.empty() || !e_.batch_spec || !e_.mtp_on || e_.o.kv != "int8") return 0;
     return e_.o.short_read;
 }
@@ -758,8 +773,8 @@ Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positio
     return r;
 }
 
-// a layer split's later stages hold cells these do not reach
-bool Session::streams_cells() const { return e_.n_stages <= 1; }
+// a layer split's later stages or TP=2 rank 1 hold cells these do not reach
+bool Session::streams_cells() const { return e_.n_stages <= 1 && !e_.tp.active; }
 
 Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
     std::string err;
