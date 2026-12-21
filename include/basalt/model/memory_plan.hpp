@@ -99,8 +99,9 @@ struct HostMemory {
     std::string ple_mode;          ///< --ple-io for a model with an n-gram table: "direct" (read from the file per token) or "ram"
     uint64_t ple = 0;              ///< the table in RAM mode, or direct mode's planned row-cache metadata
     uint64_t pinned = 0;           ///< other page-locked buffers: the token embedding, codebooks, checkpoints
+    uint64_t pageable = 0;         ///< ordinary (non page-locked) host RAM the start takes, counted apart from `pinned`
     uint64_t available = 0;        ///< RAM available before the start
-    uint64_t total() const { return expert_bytes + ple + pinned; }
+    uint64_t total() const { return expert_bytes + ple + pinned + pageable; }
 };
 
 /// The dry run's answer. An empty `reason` holds a plan; otherwise `reason` says why the model has none.
@@ -149,6 +150,7 @@ struct TierAsk {
     int n_expert = 0, top_k = 1;
     uint64_t free = 0;              ///< the card's free memory when the tier opens
     uint64_t copies = 0, homes = 0, beside_homes = 0, modules = 0, caches = 0;
+    uint64_t per_off = 0;           ///< more kept free beside the homes for each expert a layer leaves off the card (a prompt's staging of it)
     uint64_t vram_floor = 0;        ///< --vram-reserve-mib (the model's default)
     uint64_t kv_floor = 0, kv_floor_one_conv = 0;   ///< a KV floor held before the tier, and one whole-context conversation of it
     int peer_slots = 0;             ///< homes per layer on the second cards

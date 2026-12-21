@@ -38,6 +38,7 @@ using basalt::program::CommonOptions;
 [[maybe_unused]] void put(const char* name, basalt::kernels::cpu::PoolAffinity v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, CommonOptions::ScriptFilter v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, CommonOptions::ConversationEviction v) { put(name, (int) v); }
+[[maybe_unused]] void put(const char* name, CommonOptions::ConversationParkMode v) { put(name, (int) v); }
 [[maybe_unused]] void put(const char* name, const std::pair<std::string, float>& v) {
     put((std::string(name) + ".file").c_str(), v.first);
     put((std::string(name) + ".scale").c_str(), v.second);
@@ -60,7 +61,7 @@ void dump_common(const CommonOptions& o) {
     put("pool_affinity", o.pool_affinity); put("resident_budget", o.resident_budget); put("expert_cache", o.expert_cache);
     put("peer_reserve_mib", o.peer_reserve_mib); put("no_prompt_skip", o.no_prompt_skip); put("kv", o.kv);
     put("peer_reserve_given", o.peer_reserve_given);
-    put("kv_resident", o.kv_resident); put("ple_io", o.ple_io); put("diag_rows", o.diag_rows);
+    put("kv_resident", o.kv_resident); put("ple_io", o.ple_io); put("ple_io_given", o.ple_io_given); put("diag_rows", o.diag_rows);
     put("engram_cache_rows", o.engram_cache_rows);
     put("diag_gpu_cut", o.diag_gpu_cut); put("expert_profile", o.expert_profile); put("vram_reserve_mib", o.vram_reserve_mib);
     put("vram_reserve_given", o.vram_reserve_given); put("grammar", o.grammar); put("script_filter", o.script_filter);
@@ -84,7 +85,7 @@ void dump_common(const CommonOptions& o) {
     put("conversation_cache_prefault_mib", o.conversation_cache_prefault_mib); put("conversation_cache_mib", o.conversation_cache_mib); put("conversation_cache_slots", o.conversation_cache_slots);
     put("conversation_cache_min_free_mib", o.conversation_cache_min_free_mib); put("conversation_cache_min_tokens", o.conversation_cache_min_tokens); put("conversation_cache_disk_min_tokens", o.conversation_cache_disk_min_tokens);
     put("conversation_cache_dir", o.conversation_cache_dir); put("conversation_cache_disk_mib", o.conversation_cache_disk_mib); put("conversation_cache_disk_queue_mib", o.conversation_cache_disk_queue_mib);
-    put("conversation_cache_eviction", o.conversation_cache_eviction); put("prompt_cache_root", o.prompt_cache_root); put("turn_token", o.turn_token);
+    put("conversation_cache_eviction", o.conversation_cache_eviction); put("conversation_cache_park_mode", o.conversation_cache_park_mode); put("prompt_cache_root", o.prompt_cache_root); put("turn_token", o.turn_token);
     put("turn_token_given", o.turn_token_given); put("reply_role_token", o.reply_role_token); put("system_role_token", o.system_role_token);
     put("tail_role_token", o.tail_role_token);
     put("rope.type", o.rope.type); put("rope.scale", o.rope.scale); put("rope.freq_base", o.rope.freq_base);

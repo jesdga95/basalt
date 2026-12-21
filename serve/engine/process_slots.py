@@ -46,11 +46,12 @@ class EngineSlots:
                 step = 0.2 if stop_ev is not None else 5.0
                 wait = min(step, end - time.monotonic())
                 if silence:
-                    wait = min(wait, heard + silence - time.monotonic())
+                    deadline = max(heard, getattr(self, "batch_progress", 0.0)) + silence
+                    wait = min(wait, deadline - time.monotonic())
                 try:
                     line = q.get(timeout=max(0.0, wait))
                 except queue.Empty:
-                    if silence and time.monotonic() >= heard + silence:
+                    if silence and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + silence:
                         self._batch_timeout(proc, f"the engine stopped answering BSTOP for slot {slot}")
                         return "gone", None
                     if stop_ev is not None and not self.alive():
@@ -429,14 +430,14 @@ class EngineSlots:
         from there, so the server log says which rule moved it."""
         if not meet:
             return None
-        best = max(range(len(meet)), key=lambda b: meet[b])
+        eligible = [b for b in range(len(meet)) if self.slot_owner.get(b) in (None, session)]
+        if not eligible:
+            return None
+        best = max(eligible, key=lambda b: meet[b])
         m = meet[best]
         if best == slot or m < SHARED_HEAD_MIN or m <= meet[slot]:
             return None
         held = self.slot_held[best]
-        owner = self.slot_owner.get(best)
-        if owner is not None and owner != session:
-            return None   # another session's conversation: kept, by design
         if self.slot_busy[best]:
             why = "it is busy"
         elif m < held and best not in turns:

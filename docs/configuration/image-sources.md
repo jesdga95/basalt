@@ -12,6 +12,10 @@ from this machine. A [document](documents.md) named by URL or path follows the s
 Limits for every source: 32 MiB and 64 megapixels per image, 60 s per read, regular files only, 1 GiB of files per request.
 Videos follow the same rules, with 1 GiB per video and per request.
 
+**Earlier pictures:** a picture from the last user message on, which the model has not replied after, is refused when it cannot be read.
+An earlier one that no longer reads (a file gone, a link expired, bytes the encoder refuses) becomes `[image omitted: it could not be
+read]` in the prompt, with a warning in the log, so the conversation goes on. A source the policy below refuses is refused in any turn.
+
 **This machine** means a loopback peer with no forwarding header, no non-local `Host`, and no `Origin` or `Sec-Fetch-Site` other than
 `none` (any web page counts as remote, including the server's own page). `--image-remote-only` makes every request remote.
 

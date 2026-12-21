@@ -81,6 +81,7 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::entry_of(const Conv
 ConversationStore::Entry& ConversationStore::place_locked(std::unique_ptr<Entry> e) {
     ++revision_;
     e->used = ++clock_;
+    e->mtime = basalt::platform::file_time_now();
     e->id = ++next_id_;
     entries_.push_back(std::move(e));
     return *entries_.back();
@@ -266,6 +267,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
                 st.unlink_unread_locked();
             } catch (const std::bad_alloc&) {
             }
+            basalt::platform::unlock_file(st.writer_lock_);
             st.cv_.notify_all();
         }
     } end{*this, job, staged};
@@ -292,6 +294,7 @@ bool ConversationStore::write(const ConversationSource& src, std::string& error,
     }
     std::unique_lock<std::shared_mutex> publication(publish_mu_);
     std::lock_guard<std::mutex> lk(mu_);
+    DirLock dl(*this);
     stats_.written_bytes += wrote;
     if (ok && revision != revision_) {
         ok = false;
@@ -369,9 +372,16 @@ void ConversationStore::writer() {
             busy_ = true;
         }
         std::string why;
+        const char* oom = nullptr;
         uint64_t wrote = 0, whole = 0;
-        const bool ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
-        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", why.c_str());
+        bool ok = false;
+        try {
+            ok = write_now(*job, image_source(job->image), wrote, whole, why, nullptr);
+        } catch (const std::bad_alloc&) {
+            ok = false;
+            oom = "conversation store: allocation failed";
+        }
+        if (!ok) basalt::log::warn("basalt serve", "conversation cache: %s", oom ? oom : why.c_str());
         std::unique_lock<std::mutex> lk(mu_);
         writing_bytes_ = 0;
         active_write_ = nullptr;
@@ -380,7 +390,9 @@ void ConversationStore::writer() {
         for (auto& e : entries_) if (e->job == job) mine = e.get();
         if (mine == nullptr) {
             // dropped while it was being written: the file is nobody's
-            if (ok) basalt::platform::remove_file(dir_ + "/" + job->name);
+            if (ok) {
+                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
+            }
             release_locked(job->held);
         } else if (!ok) {
             for (size_t i = 0; i < entries_.size(); ++i)
@@ -389,33 +401,42 @@ void ConversationStore::writer() {
             ++stats_.dropped;
         } else {
             // the index switches to the file: header and table as written
-            std::string why2;
-            ReadFd rf(dir_ + "/" + job->name);
-            uint64_t file_bytes = 0;
-            std::vector<uint64_t> hashes;
-            if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
-                read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
-                mine->bytes = file_bytes;
-                mine->blocks = job->blocks;
-                mine->check_keys = job->check_keys;
-                mine->refs = std::move(job->held);
-                mine->job.reset();
-                ++stats_.written;
-                over_said_ = false;
-                queue_said_ = false;
-                stats_.whole_bytes += whole;
-            } else {
+            bool indexed = false;
+            try {
+                std::string why2;
+                ReadFd rf(dir_ + "/" + job->name);
+                uint64_t file_bytes = 0;
+                std::vector<uint64_t> hashes;
+                if (rf.fd >= 0 && basalt::platform::file_size(dir_ + "/" + job->name, file_bytes) &&
+                    read_index(rf.fd, file_bytes, mine->head, mine->table, hashes, why2)) {
+                    mine->bytes = file_bytes;
+                    mine->blocks = std::move(job->blocks);
+                    mine->check_keys = std::move(job->check_keys);
+                    mine->refs = std::move(job->held);
+                    mine->job.reset();
+                    ++stats_.written;
+                    over_said_ = false;
+                    queue_said_ = false;
+                    stats_.whole_bytes += whole;
+                    indexed = true;
+                }
+            } catch (const std::bad_alloc&) {
+                indexed = false;
+            }
+            if (!indexed) {
                 for (size_t i = 0; i < entries_.size(); ++i)
                     if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
-                rf.close();
-                basalt::platform::remove_file(dir_ + "/" + job->name);
+                try { basalt::platform::remove_file(dir_ + "/" + job->name); } catch (const std::bad_alloc&) {}
                 release_locked(job->held);
                 ++stats_.dropped;
             }
         }
-        if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
-        evict_locked();
-        unlink_unread_locked();
+        try {
+            if (queue_.empty()) gc_locked(0);   // between bursts: the files the writes left behind
+            evict_locked();
+            unlink_unread_locked();
+        } catch (const std::bad_alloc&) {}
+        basalt::platform::unlock_file(writer_lock_);
         lk.unlock();
         job.reset();   // its image's RAM is free before a flush returns
         lk.lock();
@@ -472,6 +493,19 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     const int64_t tail_from = nb * kBlockCells;
     Aligned stage(kStage);
     if (!stage.p) { error = "no write buffer"; return false; }
+    // One process writes at a time: from here until the index has the conversation (the caller then lets go), no other
+    // removes a file this one finds there.
+    {
+        basalt::platform::FileLock taken;
+        if (!basalt::platform::lock_file(dir_ + "/" + kWriterName, taken)) {
+            error = "cannot lock the conversation store for writing";
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        writer_lock_ = taken;
+        DirLock dl(*this);
+        refresh_locked();
+    }
     // A part file (block or state): named by its prefix and bytes; written unless it is there already.
     auto part = [&](char kind, Srcs& srcs, Header h, uint64_t& key) -> bool {
         number_blocks(srcs);
@@ -631,8 +665,13 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     uint64_t conv_bytes = 0;
     const std::string path = dir_ + "/" + job.name, tmp = temp_path(path);
     if (!write_container(tmp, h, srcs, nullptr, stage, conv_bytes, error)) return false;
-    if (staged) *staged = tmp;
-    else if (!place(tmp, path, error)) return false;
+    if (staged) {
+        *staged = tmp;
+    } else {   // placed under the directory's lock: another process's removal sees it or does not run meanwhile
+        std::lock_guard<std::mutex> lk(mu_);
+        DirLock dl(*this);
+        if (!place(tmp, path, error)) return false;
+    }
     wrote += conv_bytes;
     whole += conv_bytes;
     return true;

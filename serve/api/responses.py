@@ -12,7 +12,7 @@ typed SSE events.
     Codex serves itself (its calls leave as dedicated `tool_search_call` items); `additional_tools` items,
     the tool declarations Codex replays from a session's history, are skipped.
   * Replayed agent messages retain explicit input text as assistant history. Encrypted parts are unavailable.
-  * Foreign compaction items are skipped. Visible history before and after them is retained.
+  * Foreign compaction items leave one unavailable-context notice. Visible history is retained.
     If no readable conversation remains, the request is refused.
   * Thinking returns on exactly one channel. A request that asks for a summary (`reasoning.summary` `auto`,
     `concise` or `detailed`, as Codex sends) gets it on the summary channel (the `response.reasoning_summary_*`
@@ -35,7 +35,7 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
+from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system, stable_tool_order
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 COMPACTION_ITEMS = ("compaction", "context_compaction")
@@ -216,8 +216,8 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict) -> list[dict]:
-    """`instructions` + `input` -> the chat template's messages."""
+def input_messages(req: dict, late_system: bool = False) -> list[dict]:
+    """`instructions` + `input` -> the chat template's messages. `late_system`: as in frontend.openai_to_messages."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -344,13 +344,17 @@ def input_messages(req: dict) -> list[dict]:
         raise ResponsesError(f"no conversation remains after skipping unreadable {omitted}; "
                              "resend readable history or send a new message", "input", "unsupported_parameter")
     _order_tool_results(messages)
-    # leading system/developer messages merge into one system message; later ones become user messages
+    # leading system/developer messages merge into one system message; later ones stay in their place
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
         lead += 1
+    if skipped_compaction:
+        # A single static notice cannot separate a tool call from its results or count as readable history.
+        messages.insert(lead, {"role": "system", "content": "[Compacted context unavailable]"})
+        lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
-    return _late_system_to_user(messages)
+    return place_late_system(messages, late_system)
 
 
 def _order_tool_results(messages):
@@ -403,6 +407,9 @@ def request_tools(req: dict):
             if params is not None and not isinstance(params, dict):
                 raise ResponsesError(f'tool "{name}": "parameters" must be an object (its JSON schema)',
                                      param + ".parameters")
+            if isinstance(params, dict) and params.get("properties") is not None and not isinstance(params["properties"], dict):
+                raise ResponsesError(f'tool "{name}": "parameters.properties" must be an object',
+                                     param + ".parameters.properties")
             params = params or {"type": "object", "properties": {}}
         else:                                        # custom: free-form text, maybe in a grammar the model reads
             fmt = tool.get("format") or {}
@@ -690,7 +697,7 @@ class Assembler:
         self.item = item
         self._chunks.clear()
         self._call_idx = None
-        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call"):
+        if self.want_lp and item["type"] in ("reasoning", "function_call", "custom_tool_call", "tool_search_call"):
             item["logprobs"] = []
             if item["type"] != "reasoning":
                 self._call_idx = len(self.calls)

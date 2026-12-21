@@ -78,6 +78,39 @@ class ThinkingTemperatureKeys(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "engine sampling keys"):
                     ProcessEngine.sampling_keys({})
 
+    def test_engine_without_soft_stop_resumes_at_answer_temperature(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, ["plan</think>wrong", "answer"])
+        svc = Service(engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] /
+                      "chat_template.jinja"))
+        request = {"temperature": 0.2, "thinking_temperature": 0.9}
+        events = list(svc.run(tok.encode("prompt"), True, None, 64, request, threading.Event()))
+        self.assertEqual([s["temperature"] for _, s in engine.requests], [0.9, 0.2])
+        self.assertNotIn("thinking_temperature", engine.requests[1][1])
+        self.assertEqual("".join(e.text for k, e in events if k == "event" and e.kind == "content"), "answer")
+
+    def test_a_reply_of_messages_thinks_at_its_own_temperature(self):
+        # Muse Glimmer opens its thinking itself, as a message to "self" after the header
+        from serve.models.museglimmer import EOM, EOT, MESSAGE, OWN_TOKENS, ROLE, START, MuseGlimmer
+
+        class Tok(ByteTokenizer):
+            SPECIALS = list(OWN_TOKENS)
+
+        class Plain:
+            source = ""
+
+            def render(self, messages, **kwargs):
+                return "prompt"
+        tok = Tok()
+        engine = MockEngine(tok, [" to=self" + MESSAGE + "plan" + EOM + "x" * 40, START + ROLE + " to=user" + MESSAGE + "answer" + EOT])
+        svc = Service(engine, tok, Plain(), dialect=MuseGlimmer())
+        request = {"temperature": 0.2, "thinking_temperature": 0.9}
+        events = list(svc.run(tok.encode("prompt"), True, None, 256, request, threading.Event()))
+        self.assertEqual([s["temperature"] for _, s in engine.requests], [0.9, 0.2])
+        self.assertNotIn("thinking_temperature", engine.requests[1][1])
+        text = {kind: "".join(e.text for k, e in events if k == "event" and e.kind == kind) for kind in ("reasoning", "content")}
+        self.assertEqual(text, {"reasoning": "plan", "content": "answer"})
+
     def test_request_and_default_temperature_get_closing_ids(self):
         for defaults, request, expected in (
             ({}, {"thinking_temperature": 0.9}, (0.9, 37, "12,34")),
@@ -101,6 +134,33 @@ class ThinkingTemperatureKeys(unittest.TestCase):
                 self.assertEqual(tuple(sampling[k] for k in ("thinking_temperature", "think_close", "think_close_seq")),
                                  expected)
                 self.assertEqual(request, original)
+
+    def test_non_default_dialects_use_their_own_reasoning_close_tag(self):
+        from serve.models.ernie55 import Ernie55
+        from serve.models.gemma4 import Gemma4
+        from serve.models.hy4flash import Hy4Flash
+        from serve.models.inkling2 import Inkling2
+        from serve.models.mistral5 import Mistral5
+        from serve.models.qwen import Qwen
+
+        template = ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja")
+        for dialect in (Gemma4(), Ernie55(), Hy4Flash(), Inkling2(), Mistral5(), Qwen()):
+            tag = dialect.reasoning_close.strip()
+            with self.subTest(dialect=dialect.name, tag=tag):
+                class DialectTok(ByteTokenizer):
+                    SPECIALS = [tag]
+
+                tok = DialectTok()
+                want_id = tok.encode(tag, parse_special=True)[-1]
+                want_seq = list(tok.encode(tag, parse_special=False))
+                engine = MockEngine(tok, "plan" + tag + "answer")
+                svc = Service(engine, tok, template, dialect=dialect)
+                self.assertEqual(svc.think_close_id(), want_id)
+                self.assertNotEqual(want_id, ord(">"))
+                self.assertEqual(svc.think_close_seq(), want_seq)
+                if dialect.name != "mistral5":   # Mistral5 starts in content state until [THINK], so phase_sampling omits think_close on pass 0
+                    list(svc.run(tok.encode("prompt"), True, None, 64, {"thinking_temperature": 0.9}, threading.Event()))
+                    self.assertEqual(engine.requests[0][1]["think_close"], want_id)
 
 
 if __name__ == "__main__":
