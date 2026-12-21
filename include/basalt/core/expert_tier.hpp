@@ -330,7 +330,8 @@ public:
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
-    /// makes `main` wait for them.
+    /// makes `main` wait for them. A direct file fetch also marks cold CPU misses in `reading`: wait
+    /// with await_reads() and finish the CPU batch before the next lookup reuses the staging ring.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
@@ -690,7 +691,7 @@ private:
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
-    int64_t read_ = 0;                      ///< experts read into the RAM tier
+    int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card

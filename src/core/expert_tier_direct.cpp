@@ -80,7 +80,8 @@ void ExpertTier::wait_stage_all() {
 }
 
 void ExpertTier::drain_direct_pending() {
-    if (direct_pending_.empty()) return;
+    // An interrupted CPU-only batch has no pending VRAM slots, but still owns the reader and ring.
+    if (direct_pending_.empty() && !(direct_vram_ssd_ && reads_.busy())) return;
     std::string rerr;
     (void) reads_.wait(rerr);
     for (const DirectPending& p : direct_pending_) {

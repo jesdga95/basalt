@@ -202,6 +202,11 @@ int main() {
         }
         const int32_t ids[] = {kExperts - 1, kExperts - 2};
         core::ExpertTier::Lookup lk;
+        // Abandon a CPU-only batch before await_reads(). The next lookup must drain it.
+        const int32_t abandoned = kExperts - 3;
+        tier.begin_token(1);
+        CHECK(tier.lookup(0, &abandoned, 1, lk, err));
+        CHECK(tier.fetch(0, lk) == 0 && lk.reading[0]);
         for (int n : {1, 2}) {
             tier.begin_token(1);
             CHECK(tier.lookup(0, ids, n, lk, err));
