@@ -160,6 +160,16 @@ A peer trades activations with the main card over PCIe on every token, so its li
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
 
+`--gpu 0,1 --gpu-mode tensor` splits every layer between two cards ([tensor mode](../configuration/gpus.md#tensor-mode)): half
+the DeltaProduct heads and half the sparse attention's query heads on each (the KV and indexer rows whole on both), half the
+MLP and shared-expert rows, the latent up-projection by its inner dimension, and the output head in 128-row stripes. The
+draft head is split the same way, its spare context rows on the second card. Each routed expert lives whole on one card or
+the other (the hot ones, half the drafter's layer on each), every expert stays in pinned RAM, and the first card's CPU pool
+computes the ones neither card holds. Both cards read every token; the sums cross over P2P, or pinned host memory when CUDA
+reports no peer access (`--diag-tensor-link host|p2p` picks one). It runs one slot (`--max-running 1`), no batch windows,
+no `--vision` and no `--kv-pool`; with the drafter it needs the subset draft vocabulary (not `--draft-vocab none`).
+`mistral5_tp2_parity <pack>` checks it against one card (it skips without two GPUs).
+
 On Windows the RAM experts are pinned through host VMM, and the shared mapping's limit follows the cards' free memory
 (`(free - 512 MiB) x 24`). A peer filled to its reserve leaves room for only part of the RAM tier, and the layers left pageable
 are copied to the main card at about half the rate in every prompt chunk and keep their experts on the CPU in decode. So with
@@ -176,6 +186,8 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
   the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
   keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
+  have peer access, else host memory).
 
 ## Speed
 

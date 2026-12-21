@@ -20,6 +20,10 @@ model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (m_.tp2()) {   // a tensor pair runs one slot: its windows are the session's own (decode_window)
+        err = "--gpu-mode tensor runs no batch windows";
+        return false;
+    }
     if (stale_ && r.pos > 0) {
         err = "a failed read left the conversation's state unknown: start it over";
         return false;
