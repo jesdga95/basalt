@@ -96,7 +96,22 @@ int Session::batch_capacity() const {
     if (e_.solo() || e_.turns) return 0;
     return std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t());
 }
+// A one-card DFlash start can reserve more verifier rows than the block supplies.
+// Ordinary decoding keeps its block width. The shared lookup policy uses the extra
+// rows only for greedy, unconstrained proposals.
 int Session::max_window() const {
+    const int capacity = max_lookup_window();
+    if (e_.df_on && e_.o.batch <= 1 && e_.o.suffix_draft > 0 && e_.o.gpus.mode == basalt::program::GpuMode::One &&
+        e_.o.kv_disk.empty() && !e_.o.kv_resident)
+        return std::min(capacity, e_.dflash2.config().block);
+    return capacity;
+}
+
+bool Session::skip_draft_for_series(int rows) const {
+    return rows > max_window() && rows == max_lookup_window();
+}
+
+int Session::max_lookup_window() const {
     // a batch of several slots is a segment a slot: the segmented kernels hold kSegMaxT rows.  One slot is the window
     // its own verifier takes (--spec, up to kVerifySegMaxT), as the one-slot verifier always did.
     return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1)

@@ -49,6 +49,8 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int max_lookup_window() const override;
+    bool skip_draft_for_series(int rows) const override;
     int prompt_fold_window() const override;
     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
     int own_window(const float* chance, int n) const override;
