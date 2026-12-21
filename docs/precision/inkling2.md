@@ -133,18 +133,9 @@ PPL 7.0714. transformers' implementation on the CPU agrees with it (chunks 0 and
 | MX8 pack, 100 chunks, `--kv nvfp4`, pinned `--expert-cache 900` (RTX 5070, 250 W; 52.4% VRAM hits) | 0.00673 | 96.30% | 7.0823 (base 7.0633) |
 | MX8 pack, 100 chunks, T 1, base rebuilt with llama.cpp b12777 (RTX 5090, 600 W) | 0.00285 | 97.65% | 7.0734 (base 7.0617) |
 | GSQ-RCO IQ3_S pack (ISTA-DASLab's GGUF, converted by `tools/convert/inkling2_gguf.py`), the same run | 0.04001 | 91.84% | 7.2764 (base 7.0617) |
-| UD-IQ2_XXS pack (Unsloth's GGUF, converted by `tools/convert/inkling2_gguf.py`, down IQ4_NL), 100 chunks, T 1, the whole model on the card (RTX 5060 Ti, 180 W) | 0.08572 | 87.93% | 7.5356 (base 7.0633) |
-| The same GGUF through `llama-perplexity` (llama.cpp b12649, `-b 8192 -ub 8192`), the same chunks and card | 0.08596 ± 0.00100 | 87.89% | 7.5386 |
-| UD-IQ2_XXS pack with its down as Q8_0 instead of IQ4_NL, the same run | 0.08531 | 87.78% | 7.5256 (base 7.0633) |
 
 The GSQ-RCO pack keeps ISTA-DASLab's IQ1_S to IQ3_S gate/up and Q2_0/IQ4_NL down experts as stored, so its cost is the
 quantization's own: it is an opt-in pack for cards the release pack does not fit, not a default.
-
-The UD-IQ2_XXS pack keeps Unsloth's i-quant gate/up codes as stored and folds each expert's FP32 `.scale` into the fp16 `d`
-of its blocks (one rounding to fp16); each NVFP4 down, times its scale, is rounded once to IQ4_NL, because the engine runs an
-NVFP4 down only beside an NVFP4 gate/up. llama.cpp scores the same file within the error, so the cost is the GGUF's own.
-Q8_0 for that down scored the same within the error for 89% more down bytes, so IQ4_NL is the only form the converter
-writes. Like the GSQ-RCO pack, it is an opt-in pack for cards the release pack does not fit.
 
 Which RAM experts have a card copy changes their arithmetic (the card's q8_1 activations against the CPU's Q8_0), so
 placement is part of the result. With copies ranked by lookups per token and
