@@ -9,6 +9,7 @@
 
 #include "basalt/kernels/pdl.hpp"
 
+#include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -83,7 +85,7 @@ __device__ __forceinline__ void ue8m0_from_amax(float amax, uint8_t& sb, float& 
 // Quantizes 128 contiguous floats held by a 128-thread group (4 warps = 4 MXFP8 32-element blocks) into coalesced
 // E4M3 codes (32 x uint32_t stores) and 4 UE8M0 scales (1 x uint32_t store). `sbuf` holds 128 bytes + 4 bytes/group.
 __device__ __forceinline__ void quant128_mxfp8(float v, uint8_t* sbuf, uint8_t* codes, uint8_t* scales,
-                                               size_t row, int K, int blk, int i128) {
+                                               size_t row, int K, int blk, int i128, int all_rows) {
     const int w = i128 >> 5, lane = i128 & 31;
     float amax = fabsf(v);
 #pragma unroll
@@ -100,7 +102,7 @@ __device__ __forceinline__ void quant128_mxfp8(float v, uint8_t* sbuf, uint8_t* 
             reinterpret_cast<const uint32_t*>(sbuf)[i128];
     }
     if (i128 == 0) {
-        *reinterpret_cast<uint32_t*>(scales + row * (size_t) (K >> 5) + (size_t) blk * 4) =
+        reinterpret_cast<uint32_t*>(scales)[(size_t) blk * (size_t) all_rows + row] =
             *reinterpret_cast<const uint32_t*>(sbuf + 128);
     }
     __syncthreads();
@@ -110,7 +112,7 @@ __device__ __forceinline__ void quant128_mxfp8(float v, uint8_t* sbuf, uint8_t* 
 
 __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_in_kernel(const void* x, bool x_bf16, const uint16_t* suh0,
                                                                    const uint16_t* suh1, uint8_t* codes,
-                                                                   uint8_t* scales, int K, int M) {
+                                                                   uint8_t* scales, int K, int M, int n_mat) {
     __shared__ float sm[kHad];
     alignas(16) __shared__ uint8_t sbuf[132];
     bk::pdl_launch_dependents();
@@ -123,7 +125,7 @@ __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_in_kernel(const void* x
     const float xv = load_act(x, x_bf16, (size_t) t * (size_t) K + (size_t) i);
     const float sv = __half2float(__ushort_as_half(suh[i]));
     const float v = fwht128(xv * sv, sm, i128);
-    quant128_mxfp8(v, sbuf, codes, scales, (size_t) m * (size_t) M + (size_t) t, K, b, i128);
+    quant128_mxfp8(v, sbuf, codes, scales, (size_t) m * (size_t) M + (size_t) t, K, b, i128, n_mat * M);
 }
 
 // ---- Stage 1b (Stage-3 fusion): FP32 RMS norm + gate/up Hadamard-128 + MXFP8 quantize in ONE pass --------------------
@@ -202,7 +204,7 @@ __global__ void __launch_bounds__(kNormMxThreads) stq_prompt_norm_mxfp8_in_kerne
                         reinterpret_cast<const uint32_t*>(sbuf[grp])[i128];
                 }
                 if (i128 == 0) {
-                    *reinterpret_cast<uint32_t*>(scales + row * (size_t) (K >> 5) + (size_t) blk * 4) =
+                    reinterpret_cast<uint32_t*>(scales)[(size_t) blk * (size_t) (n_mat * M) + row] =
                         *reinterpret_cast<const uint32_t*>(sbuf[grp] + 128);
                 }
             }
@@ -314,7 +316,7 @@ __global__ void __launch_bounds__(128) stq_dequant_pair1_mxfp8_kernel(DequantArg
     __syncthreads();
     if (tx < 32) {
         const size_t dst_row = (size_t) m * (size_t) a.strip_rows + (size_t) (32 * pb_local + tx);
-        *reinterpret_cast<uint32_t*>(a.w_scales + dst_row * (size_t) (a.K >> 5) + (size_t) blockIdx.y * 4) =
+        reinterpret_cast<uint32_t*>(a.w_scales)[(size_t) blockIdx.y * (size_t) (a.n_mat * a.strip_rows) + dst_row] =
             *reinterpret_cast<const uint32_t*>(smem_s[tx]);
     }
     bk::pdl_launch_dependents();
@@ -332,6 +334,7 @@ struct MxGemmArgs {
     float* out;
     int64_t ld_y;
     int K, M, row0, strip_rows, n_mat;
+    int act_row0, act_rows;   // the first matrix's first activation row, the activation planes' rows
 };
 
 __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxGemmArgs a) {
@@ -351,12 +354,11 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
     const int block_n = (int) blockIdx.x % n_tiles;
     const int block_m = (int) blockIdx.y;
     const int nkt = a.K / kMxBK;
-    const int ks_stride = a.K >> 5;
 
-    const uint8_t* a_codes_m = a.a_codes + (size_t) m * (size_t) a.M * (size_t) a.K;
-    const uint8_t* a_scales_m = a.a_scales + (size_t) m * (size_t) a.M * (size_t) ks_stride;
+    const uint8_t* a_codes_m = a.a_codes + ((size_t) a.act_row0 + (size_t) m * (size_t) a.M) * (size_t) a.K;
+    const uint8_t* a_scales_m = a.a_scales + ((size_t) a.act_row0 + (size_t) m * (size_t) a.M) * 4;
     const uint8_t* w_codes_m = a.w_codes + ((size_t) m * (size_t) a.strip_rows + (size_t) block_n * kMxBR) * (size_t) a.K;
-    const uint8_t* w_scales_m = a.w_scales + ((size_t) m * (size_t) a.strip_rows + (size_t) block_n * kMxBR) * (size_t) ks_stride;
+    const uint8_t* w_scales_m = a.w_scales + ((size_t) m * (size_t) a.strip_rows + (size_t) block_n * kMxBR) * 4;
 
     auto load_stage = [&](int stage, int kt) {
         uint8_t* as = smem + stage * kMxStageBytes;
@@ -371,10 +373,10 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
         }
         if (tid < kMxBT) {
             const int tok = min(block_m * kMxBT + tid, a.M - 1);
-            cp_async_ca_4(as + kMxStageCodes + tid * 4, a_scales_m + (size_t) tok * (size_t) ks_stride + (size_t) kt * 4);
+            cp_async_ca_4(as + kMxStageCodes + tid * 4, a_scales_m + (size_t) tok * 4 + (size_t) kt * (size_t) a.act_rows * 4);
         } else {
             const int r = tid - kMxBT;
-            cp_async_ca_4(bs + kMxStageCodes + r * 4, w_scales_m + (size_t) r * (size_t) ks_stride + (size_t) kt * 4);
+            cp_async_ca_4(bs + kMxStageCodes + r * 4, w_scales_m + (size_t) r * 4 + (size_t) kt * (size_t) (a.n_mat * a.strip_rows) * 4);
         }
     };
 
@@ -469,6 +471,204 @@ __global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_gemm_kernel(const MxG
     }
 }
 
+// ---- Stage 2b, TMA tiles: 128 tokens x 256 weight rows x 128 K ---------------------------------------------------------
+// The schedule of prefill/fp8_gemm.cu (128-byte-swizzled TMA tiles through a two-stage mbarrier ring, eight warps of 64
+// tokens x 64 rows, one CTA per SM) with the MXFP8 block scales in the mma: each output is the same FP32 chain over K, in
+// K order from zero, as a tile of any other size gives. The codes fill the shared memory one CTA may take, so the scale
+// words (one per 128 K of a row) are read straight into registers a stage ahead. There is no producer warp: the first
+// lane issues the copies between its own products, which leaves the eight warps 255 registers.
+constexpr int kTmBT = 128, kTmBR = 256, kTmBK = 128;
+constexpr int kTmAct = 2 * kTmBT * kTmBK, kTmWgt = 2 * kTmBR * kTmBK;
+constexpr int kTmSmem = kTmAct + kTmWgt + 4 * 8;               // the stages, the ring's barriers
+constexpr int kTmMinRows = 512;                                // up to here the 128 x 128 tiles fill the card better
+constexpr int kTmHalf = 64, kTmFwht = 8;                       // epilogue: tokens at a time in shared memory, in a transform
+static_assert(kTmHalf * kTmBR * 4 + 2 * kTmFwht * kHad * 4 <= kTmAct + kTmWgt, "the epilogue must fit in the stages");
+
+struct alignas(64) TmaDesc {
+    unsigned long long w[16];
+};
+static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is the descriptor's size");
+
+struct TmaGemmArgs {
+    TmaDesc act, wgt;   // [n_mat * M][K] and [n_mat * strip_rows][K] E4M3 codes
+    MxGemmArgs g;
+};
+
+__device__ __forceinline__ void mb_init(uint64_t* b, unsigned n) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(smem_u32(b)), "r"(n) : "memory");
+}
+__device__ __forceinline__ void mb_wait(uint64_t* b, unsigned phase) {
+    asm volatile("{\n.reg .pred d;\nw_%=:\nmbarrier.try_wait.parity.shared::cta.b64 d, [%0], %1, %2;\n@d bra e_%=;\nbra w_%=;\ne_%=:\n}\n"
+                 ::"r"(smem_u32(b)), "r"(phase), "r"(0x989680u) : "memory");
+}
+__device__ __forceinline__ void mb_arrive(uint64_t* b) {
+    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(smem_u32(b)) : "memory");
+}
+__device__ __forceinline__ void mb_expect(uint64_t* b, unsigned bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(smem_u32(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int row, uint64_t* bar) {
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];"
+                 ::"r"(smem_u32(dst)), "l"(map), "r"(k), "r"(row), "r"(smem_u32(bar)) : "memory");
+}
+
+__global__ void __launch_bounds__(kMxThreads, 1) stq_mxfp8_tma_kernel(const __grid_constant__ TmaGemmArgs p) {
+    extern __shared__ __align__(1024) uint8_t smem[];
+    uint8_t* act = smem;
+    uint8_t* wgt = smem + kTmAct;
+    uint64_t* full = reinterpret_cast<uint64_t*>(smem + kTmAct + kTmWgt);
+    uint64_t* empty = full + 2;
+    const MxGemmArgs& a = p.g;
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int warp_m = warp >> 2, warp_n = warp & 3;   // 2 x 64 tokens, 4 x 64 rows
+    const int group = lane >> 2, tig = lane & 3;
+    const int a_row = (lane & 7) + (((lane >> 3) & 1) << 3), a_col = ((lane >> 4) & 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;   // two row tiles a load
+    const int sfa_row = ((lane & 1) << 3) | group;
+
+    const int n_tiles = (a.strip_rows + kTmBR - 1) / kTmBR;
+    const int m = (int) blockIdx.y / n_tiles, row_l = ((int) blockIdx.y % n_tiles) * kTmBR;   // the matrix, its first row
+    const int tok0 = (int) blockIdx.x * kTmBT;
+    const int nkt = a.K / kTmBK, act0 = a.act_row0 + m * a.M + tok0, wgt0 = m * a.strip_rows + row_l;
+
+    if (tid == 0) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) mb_init(full + s, 1), mb_init(empty + s, kMxThreads / 32);
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+    bk::pdl_wait();
+
+    const auto issue = [&](int kt) {
+        const int st = kt & 1;
+        mb_expect(full + st, (kTmBT + kTmBR) * kTmBK);   // a box past the tensor counts whole (zero filled)
+        tma2d(act + st * kTmBT * kTmBK, &p.act, kt * kTmBK, act0, full + st);
+        tma2d(wgt + st * kTmBR * kTmBK, &p.wgt, kt * kTmBK, wgt0, full + st);
+    };
+    if (tid == 0) {
+        issue(0);
+        if (nkt > 1) issue(1);
+    }
+
+    // the thread's scale words: tokens warp_m * 64 + 16 mt + sfa_row, rows warp_n * 64 + 8 r + group (past the tile: zero)
+    const uint32_t* sa = reinterpret_cast<const uint32_t*>(a.a_scales) + act0 + warp_m * 64 + sfa_row;
+    const uint32_t* sb = reinterpret_cast<const uint32_t*>(a.w_scales) + wgt0 + warp_n * 64 + group;
+    const int64_t sa_ld = a.act_rows, sb_ld = (int64_t) a.n_mat * a.strip_rows;
+    const int a_live = a.M - (tok0 + warp_m * 64 + sfa_row), b_live = a.strip_rows - (row_l + warp_n * 64 + group);
+    unsigned sfa_n[4], sfb_n[8];
+    const auto scales = [&](int kt) {
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) sfa_n[mt] = mt * 16 < a_live ? __ldg(sa + mt * 16 + kt * sa_ld) : 0u;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) sfb_n[r] = r * 8 < b_live ? __ldg(sb + r * 8 + kt * sb_ld) : 0u;
+    };
+    scales(0);
+
+    float acc[4][8][4] = {};
+#pragma unroll 1
+    for (int kt = 0; kt < nkt; ++kt) {
+        const int st = kt & 1;
+        unsigned sfa[4], sfb[8];
+#pragma unroll
+        for (int mt = 0; mt < 4; ++mt) sfa[mt] = sfa_n[mt];
+#pragma unroll
+        for (int r = 0; r < 8; ++r) sfb[r] = sfb_n[r];
+        if (kt + 1 < nkt) scales(kt + 1);
+        mb_wait(full + st, (unsigned) (kt >> 1) & 1u);
+        const uint8_t* as = act + st * kTmBT * kTmBK;
+        const uint8_t* bs = wgt + st * kTmBR * kTmBK;
+
+        unsigned af[2][4][4], bf[2][4][4];
+        const auto load = [&](int ks, unsigned (&af)[4][4], unsigned (&bf)[4][4]) {
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt)
+                ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                      smem_u32(as + sw128(warp_m * 64 + mt * 16 + a_row, ks * 32 + a_col)));
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                ldsm4(bf[r][0], bf[r][1], bf[r][2], bf[r][3],
+                      smem_u32(bs + sw128(warp_n * 64 + r * 16 + b_row, ks * 32 + b_col)));
+        };
+        auto step = [&]<int KS>() {
+            constexpr int S = KS & 1;
+            if constexpr (KS < 3) load(KS + 1, af[S ^ 1], bf[S ^ 1]);   // the next step's fragments under this one's products
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+                for (int r = 0; r < 8; ++r)
+                    mma_mxfp8<KS>(acc[mt][r], af[S][mt], bf[S][r >> 1][2 * (r & 1)], bf[S][r >> 1][2 * (r & 1) + 1], sfa[mt], sfb[r]);
+        };
+        load(0, af[0], bf[0]);
+        step.template operator()<0>();
+        // the stage before this one is free once every warp has left it: its next tile comes in under this one's products
+        if (tid == 0 && kt > 0 && kt + 1 < nkt) {
+            mb_wait(empty + (st ^ 1), (unsigned) ((kt - 1) >> 1) & 1u);
+            issue(kt + 1);
+        }
+        step.template operator()<1>();
+        step.template operator()<2>();
+        step.template operator()<3>();
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");   // the reads before the stage's refill
+        __syncwarp();
+        if (lane == 0) mb_arrive(empty + st);
+    }
+    bk::pdl_launch_dependents();   // after the K loop, as stq_mxfp8_gemm_kernel
+    __syncthreads();
+
+    // Output Hadamard-128 * svh: 64 tokens x 256 rows at a time in the stages' memory, eight tokens a transform.
+    float* out_sm = reinterpret_cast<float*>(smem);
+    const int grp = tid >> 7, i128 = tid & 127, col = row_l + grp * 128 + i128;
+    float* fw = out_sm + kTmHalf * kTmBR + grp * kTmFwht * kHad;
+    const uint16_t* svh = m == 0 ? a.svh0 : a.svh1;
+    const bool live = col < a.strip_rows;
+    const float sv = live ? __half2float(__ushort_as_half(svh[a.row0 + col])) : 0.0f;
+    float* om = a.out + (size_t) m * (size_t) a.M * (size_t) a.ld_y + col;
+    for (int h = 0; h < 2; ++h) {
+        const int t0 = tok0 + h * kTmHalf;
+        if (t0 >= a.M) break;
+        if (warp_m == h) {
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    float* o = out_sm + (mt * 16 + group) * kTmBR + warp_n * 64 + r * 8 + 2 * tig;
+                    *reinterpret_cast<float2*>(o) = make_float2(acc[mt][r][0], acc[mt][r][1]);
+                    *reinterpret_cast<float2*>(o + 8 * kTmBR) = make_float2(acc[mt][r][2], acc[mt][r][3]);
+                }
+        }
+        __syncthreads();
+        for (int b = 0; b < kTmHalf && t0 + b < a.M; b += kTmFwht) {
+            float v[kTmFwht];
+#pragma unroll
+            for (int j = 0; j < kTmFwht; ++j) {
+                float x = out_sm[(b + j) * kTmBR + grp * 128 + i128];
+#pragma unroll
+                for (int len = 1; len < 32; len <<= 1) {   // fwht128's steps
+                    const float o = __shfl_xor_sync(0xffffffffu, x, len);
+                    x = (i128 & len) ? o - x : x + o;
+                }
+                v[j] = x;
+            }
+#pragma unroll
+            for (int len = 32; len < kHad; len <<= 1) {
+#pragma unroll
+                for (int j = 0; j < kTmFwht; ++j) fw[j * kHad + i128] = v[j];
+                __syncthreads();
+#pragma unroll
+                for (int j = 0; j < kTmFwht; ++j) {
+                    const float o = fw[j * kHad + (i128 ^ len)];
+                    v[j] = (i128 & len) ? o - v[j] : v[j] + o;
+                }
+                __syncthreads();
+            }
+#pragma unroll
+            for (int j = 0; j < kTmFwht; ++j)
+                if (live && t0 + b + j < a.M) om[(size_t) (t0 + b + j) * (size_t) a.ld_y] = v[j] * 0.08838834764831845f * sv;
+        }
+    }
+}
+
 // ---- Stage 3: SwiGLU (inputs already Hadamard*svh from GEMM epilogue) + fused down Hadamard-128 + MXFP8 quant --------
 
 __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
@@ -490,7 +690,7 @@ __global__ void __launch_bounds__(kHad) stq_prompt_mxfp8_swiglu_strip_kernel(
     if (down_suh) {
         const float dv = fwht128(h * __half2float(__ushort_as_half(down_suh[r])), sm, (int) threadIdx.x);
         quant128_mxfp8(dv, sbuf, down_codes, down_scales, (size_t) t, total_rows, (row0 / kHad) + (int) blockIdx.x,
-                       (int) threadIdx.x);
+                       (int) threadIdx.x, M);
     }
 }
 
@@ -503,6 +703,8 @@ void ensure_mxfp8_smem() {
     if (cudaGetDevice(&dev) != cudaSuccess) return;
     if (dev >= 0 && dev < 64 && (g_mxfp8_smem_mask.load(std::memory_order_acquire) & (1ULL << dev))) return;
     const cudaError_t e = cudaFuncSetAttribute(stq_mxfp8_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMxSmemBytes);
+    const cudaError_t e2 = cudaFuncSetAttribute(stq_mxfp8_tma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kTmSmem);
+    if (e2 != cudaSuccess) throw std::runtime_error(std::string("museglimmer stq_mxfp8 tma smem attr: ") + cudaGetErrorString(e2));
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer stq_mxfp8 smem attr: ") + cudaGetErrorString(e));
     if (dev >= 0 && dev < 64) g_mxfp8_smem_mask.fetch_or(1ULL << dev, std::memory_order_release);
@@ -541,11 +743,45 @@ void launch_dequant(const StqDenseMat& m0, const StqDenseMat* m1, uint8_t* w_cod
     check_cuda_mx("stq_dequant_pair1_mxfp8");
 }
 
+using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*, const cuuint64_t*,
+                              const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave, CUtensorMapSwizzle,
+                              CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+// A row-major [rows][K] code matrix as a 128-byte-swizzled map with boxes of 128 bytes x box_rows.
+void code_map(TmaDesc* out, const uint8_t* base, int64_t rows, int64_t K, int box_rows) {
+    static const EncodeFn encode = [] {
+        void* fp = nullptr;
+        cudaDriverEntryPointQueryResult q{};
+        if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &fp, 12000, cudaEnableDefault, &q) != cudaSuccess ||
+            q != cudaDriverEntryPointSuccess)
+            fp = nullptr;
+        return reinterpret_cast<EncodeFn>(fp);
+    }();
+    CUtensorMap map{};
+    const cuuint64_t dim[2] = {(cuuint64_t) K, (cuuint64_t) rows}, stride[1] = {(cuuint64_t) K};
+    const cuuint32_t box[2] = {(cuuint32_t) kTmBK, (cuuint32_t) box_rows}, es[2] = {1, 1};
+    if (!encode || encode(&map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<uint8_t*>(base), dim, stride, box, es,
+                          CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B,
+                          CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
+        throw std::runtime_error("museglimmer stq_mxfp8: cannot encode a tensor map");
+    std::memcpy(out, &map, sizeof map);
+}
+
 void launch_mx_gemm(const uint8_t* a_codes, const uint8_t* a_scales, const uint8_t* w_codes, const uint8_t* w_scales,
                     const uint16_t* svh0, const uint16_t* svh1, float* out, int64_t ld_y,
-                    int K, int M, int row0, int strip_rows, int n_mat, cudaStream_t st) {
+                    int K, int M, int row0, int strip_rows, int n_mat, int act_row0, int act_rows, cudaStream_t st) {
     ensure_mxfp8_smem();
-    MxGemmArgs a{a_codes, a_scales, w_codes, w_scales, svh0, svh1, out, ld_y, K, M, row0, strip_rows, n_mat};
+    MxGemmArgs a{a_codes, a_scales, w_codes, w_scales, svh0, svh1, out, ld_y, K, M, row0, strip_rows, n_mat, act_row0, act_rows};
+    if (M > kTmMinRows) {
+        TmaGemmArgs t{};
+        code_map(&t.act, a_codes, act_rows, K, kTmBT);
+        code_map(&t.wgt, w_codes, (int64_t) n_mat * strip_rows, K, kTmBR);
+        t.g = a;
+        bk::launch_pdl(stq_mxfp8_tma_kernel,
+                       dim3((unsigned) ((M + kTmBT - 1) / kTmBT), (unsigned) (n_mat * ((strip_rows + kTmBR - 1) / kTmBR))),
+                       dim3(kMxThreads), kTmSmem, st, t);
+        check_cuda_mx("stq_mxfp8_tma");
+        return;
+    }
     const dim3 grd((unsigned) (n_mat * (strip_rows / kMxBR)), (unsigned) ((M + kMxBT - 1) / kMxBT));
     const dim3 blk(kMxThreads);
     bk::launch_pdl(stq_mxfp8_gemm_kernel, grd, blk, kMxSmemBytes, st, a);
@@ -560,9 +796,29 @@ int max_strip_rows_for(size_t free_bytes, int K, int n_mat, int cap_rows) {
     return std::min(cap_rows, aligned);
 }
 
+// The strip width of a [total][K] matrix for M tokens: of those that fit, the one whose launches take the fewest rounds of
+// one tile per SM (a strip of 8 tiles x 16 token tiles on 70 SMs is two rounds, the second 58 tiles full).
+int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
+    const int fit = max_strip_rows_for(free_bytes, K, 1, total);
+    if (M <= kTmMinRows || fit < 2 * kTmBR) return std::min(fit, StqPromptScratch::kStripRows);
+    static const int sms = [] {
+        int dev = 0, n = 0;
+        cudaGetDevice(&dev);
+        return cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0 ? n : 1;
+    }();
+    const int tok = (M + kTmBT - 1) / kTmBT, all = (total + kTmBR - 1) / kTmBR;
+    const auto rounds = [&](int t) { return (t * tok + sms - 1) / sms; };
+    int best = 1, best_rounds = all * rounds(1);
+    for (int t = 2; t <= std::min(fit / kTmBR, all); ++t) {
+        const int n = all / t * rounds(t) + (all % t ? rounds(all % t) : 0);
+        if (n <= best_rounds) best = t, best_rounds = n;
+    }
+    return best * kTmBR;
+}
+
 void run_single_mxfp8_strips(const StqDenseMat& m, const uint8_t* a_codes, const uint8_t* a_scales,
                              uint8_t* w_pool, size_t w_pool_bytes, float* y, int64_t ld_y, int M, cudaStream_t st) {
-    const int strip_max = max_strip_rows_for(w_pool_bytes, (int) m.K, 1, StqPromptScratch::kStripRows);
+    const int strip_max = pick_strip_rows(w_pool_bytes, (int) m.K, (int) m.rows, M);
     if (strip_max < 128) throw std::runtime_error("stq_prompt_mxfp8: weight strip pool too small");
     const int total = (int) m.rows;
     for (int r0 = 0; r0 < total; r0 += strip_max) {
@@ -570,7 +826,7 @@ void run_single_mxfp8_strips(const StqDenseMat& m, const uint8_t* a_codes, const
         uint8_t* w_codes = w_pool;
         uint8_t* w_scales = w_pool + align256((size_t) strip * (size_t) m.K);
         launch_dequant(m, nullptr, w_codes, w_scales, r0, strip, st);
-        launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, m.svh, nullptr, y + r0, ld_y, (int) m.K, M, r0, strip, 1, st);
+        launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, m.svh, nullptr, y + r0, ld_y, (int) m.K, M, r0, strip, 1, 0, M, st);
     }
 }
 
@@ -586,7 +842,7 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
         check_cuda_mx("stq_prompt_norm_mxfp8_in");
     } else {
         bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (2 * (K / kHad)), (unsigned) M), dim3(kHad), 0, st,
-                       x, x_bf16, gate.suh, up.suh, a_codes, a_scales, K, M);
+                       x, x_bf16, gate.suh, up.suh, a_codes, a_scales, K, M, 2);
         check_cuda_mx("stq_prompt_mxfp8_in_gu");
     }
     const int n_mat = (gate.rate_n == up.rate_n) ? 2 : 1;
@@ -601,15 +857,14 @@ void run_swiglu_mxfp8_impl(const StqDenseMat& gate, const StqDenseMat& up, const
             uint8_t* w_codes = w_pool;
             uint8_t* w_scales = w_pool + align256(2u * (size_t) strip * (size_t) K);
             launch_dequant(gate, &up, w_codes, w_scales, f0, strip, st);
-            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, sc.u_gu, strip, K, M, f0, strip, 2, st);
+            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, up.svh, sc.u_gu, strip, K, M, f0, strip, 2, 0, 2 * M, st);
         } else {
             uint8_t* w_codes = w_pool;
             uint8_t* w_scales = w_pool + align256((size_t) strip * (size_t) K);
             launch_dequant(gate, nullptr, w_codes, w_scales, f0, strip, st);
-            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, nullptr, g_out, strip, K, M, f0, strip, 1, st);
+            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, gate.svh, nullptr, g_out, strip, K, M, f0, strip, 1, 0, 2 * M, st);
             launch_dequant(up, nullptr, w_codes, w_scales, f0, strip, st);
-            launch_mx_gemm(a_codes + (size_t) M * (size_t) K, a_scales + (size_t) M * (size_t) (K >> 5),
-                           w_codes, w_scales, up.svh, nullptr, u_out, strip, K, M, f0, strip, 1, st);
+            launch_mx_gemm(a_codes, a_scales, w_codes, w_scales, up.svh, nullptr, u_out, strip, K, M, f0, strip, 1, M, 2 * M, st);
         }
         bk::launch_pdl(stq_prompt_mxfp8_swiglu_strip_kernel, dim3((unsigned) (strip / kHad), (unsigned) M), dim3(kHad),
                        0, st, g_out, u_out, f0, strip, F, M, y_f32, act_h, down_suh, down_codes, down_scales);
@@ -631,9 +886,10 @@ void stq_prompt_mxfp8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, flo
     uint8_t* a_codes = pool;
     uint8_t* a_scales = pool + a_codes_b;
     uint8_t* w_pool = a_scales + a_scales_b;
-    const size_t w_pool_bytes = pool_bytes - (a_codes_b + a_scales_b);
+    size_t w_pool_bytes = pool_bytes - (a_codes_b + a_scales_b);
+    if (sc.spare_bytes > w_pool_bytes) w_pool = sc.spare, w_pool_bytes = sc.spare_bytes;
     bk::launch_pdl(stq_prompt_mxfp8_in_kernel, dim3((unsigned) (m.K / kHad), (unsigned) M), dim3(kHad), 0, st,
-                   x, x_bf16, m.suh, m.suh, a_codes, a_scales, (int) m.K, M);
+                   x, x_bf16, m.suh, m.suh, a_codes, a_scales, (int) m.K, M, 1);
     check_cuda_mx("stq_prompt_mxfp8_in");
     run_single_mxfp8_strips(m, a_codes, a_scales, w_pool, w_pool_bytes, y, ld_y, M, st);
 }
@@ -664,18 +920,17 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
     const size_t a_dn_s = align256((size_t) M * (size_t) (down.K >> 5));
     const size_t act_total = a_in_c + a_in_s + a_dn_c + a_dn_s;
     if (act_total >= pool_bytes) throw std::runtime_error("stq_prompt_mxfp8_mlp: scratch pool too small");
-    uint8_t* a_in_codes = pool;
-    uint8_t* a_in_scales = a_in_codes + a_in_c;
-    uint8_t* a_dn_codes = a_in_scales + a_in_s;
+    uint8_t* a_dn_codes = pool;
     uint8_t* a_dn_scales = a_dn_codes + a_dn_c;
-    uint8_t* w_pool = a_dn_scales + a_dn_s;
+    uint8_t* a_in_codes = a_dn_scales + a_dn_s;
+    uint8_t* a_in_scales = a_in_codes + a_in_c;
+    uint8_t* w_pool = a_in_scales + a_in_s;
     const size_t w_pool_bytes = pool_bytes - act_total;
 
     run_swiglu_mxfp8_impl(gate, up, x, x_bf16, norm_w, eps, M, nullptr, nullptr, down.suh, a_dn_codes, a_dn_scales,
                           a_in_codes, a_in_scales, w_pool, w_pool_bytes, sc, st);
-    // After gate+up finishes, a_in_codes/a_in_scales are dead; w_pool after a_dn_scales still holds >= 64 MiB on 30B
-    // (enough for a full 2048 x 19968 down strip = 40.2 MiB without moving a_dn).
-    run_single_mxfp8_strips(down, a_dn_codes, a_dn_scales, w_pool, w_pool_bytes, y, ld_y, M, st);
+    // After gate+up finishes, a_in_codes/a_in_scales are dead: down's strips take their memory too.
+    run_single_mxfp8_strips(down, a_dn_codes, a_dn_scales, a_in_codes, w_pool_bytes + a_in_c + a_in_s, y, ld_y, M, st);
 }
 
 }  // namespace basalt::models::museglimmer::stq_detail
