@@ -139,7 +139,7 @@ function drawCatalog() {
       p.alias ? badge(BTI18N.t("manage.registeredAs", { alias: p.alias }), true) : "",
       partsNote(p) ? badge(partsNote(p)) : ""].join("");
     const pulls = job && job.state === "downloading";
-    const jobFor = pulls && job.files.some(f => packs.packs.some(q => q.repo === p.repo && q.files.some(x => x.name === f.name)));
+    const jobFor = pulls && job.files.some(f => (p.files || []).some(x => x.name === f.name));
     const name = `<div class="mgr-name"><b>${esc(packName(p))}</b>` +
       (p.max_context ? `<span>${esc(BTI18N.num(p.max_context))}</span>` : "") + "</div>";
     const facts = `<div class="mgr-facts"><span>${esc(size)}</span>` +
@@ -152,8 +152,10 @@ function drawCatalog() {
       ? `${p.alias ? `<button type="button" class="btn q sm${armed ? " danger" : ""}" data-do="unreg" data-alias="${esc(p.alias)}">${esc(armed ? BTI18N.t("manage.unregisterSure") : BTI18N.t("manage.unregister"))}</button>`
                     : `<button type="button" class="btn q sm" data-do="reg" data-file="${esc(p.file)}">${esc(BTI18N.t("manage.register"))}</button>`}`
         + `<button type="button" class="btn q sm danger" data-do="del" data-file="${esc(p.file)}"${restarting ? " disabled" : ""}>${esc(BTI18N.t("manage.delete"))}</button>`
+      : jobFor
+      ? `<button type="button" class="btn q sm danger" data-do="cancel">Cancel</button>`
       : `<button type="button" class="btn sm" data-do="pull" data-repo="${esc(p.repo)}" data-file="${esc(p.file)}"` +
-        (pulls ? " disabled" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
+        (pulls ? " aria-disabled=\"true\"" : "") + `>${esc(BTI18N.t("manage.download"))}</button>`;
     return `<div class="mgr-row">${name}<div class="mgr-mid">${facts}<div class="mgr-tags">${tags}</div></div>${prog}<div class="mgr-acts">${acts}</div></div>`;
   };
   for (const [repo, list] of byRepo) {
@@ -515,6 +517,11 @@ document.addEventListener("click", async e => {
   else if (act === "del") delPlan(t.dataset.file);
   else if (act === "del-yes") { if (deleting) delGo(deleting.file, deleting.step); }
   else if (act === "del-no") { deleting = null; drawCatalog(); drawInstalled(); }
+  else if (act === "cancel") {
+    await post("api/manage/pull/cancel", {}).catch(() => {});
+    await refreshJob();
+    pollJob();
+  }
   else if (act === "restart") restartNow();
   else if (act === "rm-setting") {
     const key = t.dataset.key;
