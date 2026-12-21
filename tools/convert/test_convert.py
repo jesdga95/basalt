@@ -120,7 +120,7 @@ class ConvertTest(unittest.TestCase):
         for k in m.names():
             self.assertTrue(m.verify(k), k)
         with open(m.path, "rb") as f:
-            self.assertEqual(f.read(12)[8:], struct.pack("<I", 3))
+            self.assertEqual(f.read(12)[8:], struct.pack("<I", 2))   # a one-file pack is version 2 (#2872)
         self.assertEqual(m.read("vision/mmproj"), self.mmproj)
         for k, v in self.tok.items():
             self.assertEqual(m.read("tokenizer/" + k), v)
@@ -256,7 +256,7 @@ class ConvertTest(unittest.TestCase):
     def test_vision_sections(self):
         src = self.t / "extra.bin"
         src.write_bytes(b"0123456789")
-        self.vision = lambda mm, nat: [("vision/a", b"inline", None, 0, 6), ("vision/b", None, str(src), 2, 5)]
+        self.vision = lambda mm, nat, **kw: [("vision/a", b"inline", None, 0, 6), ("vision/b", None, str(src), 2, 5)]
         convert.convert(self.args())
         m = self.model()
         self.assertEqual(m.read("vision/a"), b"inline")

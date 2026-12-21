@@ -22,12 +22,22 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
         p.reason = "ernie55: the dry run covers one card and gpu-mode peer";
         return;
     }
-    ErnieModel m;
-    std::string err;
-    if (req.paths.empty() || !open_pack(req.paths.front(), m.pack_, err)) {
-        p.reason = "ernie55: " + (req.paths.empty() ? std::string("no model path") : err);
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "ernie55: " + read.err;
         return;
     }
+    ErnieModel m;
+    m.pack_ = read.pack;
+    std::string err;
     if (!ctxp::cache_format(ask.kv, m.cache_fmt_)) {
         p.reason = "ernie55: unsupported --kv '" + ask.kv + "' (use fp8 or fp16)";
         return;
@@ -116,14 +126,22 @@ void ErnieModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) 
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / n_moe : -1;
     platform::HostMemory hm;
-    t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
-    t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
+    if (platform::host_available_memory(hm)) {
+        t.host_available = hm.shared_room(true);
+        t.cgroup_available = hm.cgroup_available;
+        t.cgroup_limit = hm.cgroup_limit;
+    } else {
+        t.host_available = ask.host_available;
+    }
+    const uint64_t phys = platform::total_physical_memory();
+    t.host_total = hm.capacity(phys).shared_room(true);
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;
     peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
+    for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
     model::plan_tier_card(c, t, n_moe, "ernie55: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
 }
 

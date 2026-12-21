@@ -15,6 +15,8 @@ namespace basalt::program::serve {
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
 struct SlotWin {
     int T = 1;
+    bool block = false;
+    bool corrected = false;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
     bool from_grammar = false;   // the drafts were pruned or extended by the request's grammar
     int n_neural = 0;            // leading drafts in win[1..n_neural] that came from the neural drafter

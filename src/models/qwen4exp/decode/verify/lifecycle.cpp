@@ -141,7 +141,6 @@ Verifier::~Verifier() {
     for (auto& kv : commit_gm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     if (arena_b_) cudaFree(arena_b_);
-    if (logit_bias_device_) cudaFree(logit_bias_device_);
     if (row_bias_device_) cudaFree(row_bias_device_);
     if (row_mask_device_) cudaFree(row_mask_device_);
     if (lp_buf_) cudaFree(lp_buf_);
@@ -276,7 +275,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
     sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
     sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
-    head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
+    if (tp_rank_ != 1) head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
     if (head_on_ && head_form_.vproxy_bytes > 0) {
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::q6k_vhead_scratch_bytes());
         head_from_d_ = b.take<int32_t>(4);
@@ -284,6 +283,9 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     if (head_on_ && head_form_.screened()) {
         vhead_scratch_ = b.take<uint8_t>(head_form_.i8 ? basalt::kernels::i8p_vhead_scratch_bytes()
                                                                    : basalt::kernels::q80p_vhead_scratch_bytes());
+        head_keep_d_ = b.take<int32_t>(1);
+    } else if (tp_sync_ != nullptr) {
+        vhead_scratch_ = b.take<uint8_t>(basalt::kernels::i8p_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     }
     hist_snap_ = b.take<float>(T * HS);
@@ -511,6 +513,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                          ? basalt::kernels::kMidChainMaxT : 4;
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
+        // the mid chain's kernels for this stage's GDN projection types, loaded here: outside any capture, and only those
+        for (int64_t l = lb_; l < le_; ++l) {
+            if (is_qsa_layer(g, l)) continue;
+            const LayerView v(wt, l);
+            const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"), *wout = v.get("ssm_out.weight");
+            if (wqkv != nullptr && wg != nullptr && wout != nullptr && wqkv->native_data && wg->native_data && wout->native_data)
+                basalt::kernels::mid_chain_ready((int) g.n_embd, wqkv->native_type, wg->native_type, wout->native_type);
+        }
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         cudaStreamCreateWithFlags(&lz_s_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -540,7 +550,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     all_resident_ = false;
     ar_off_ = false;
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
-    if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
+    if (tp_sync_ != nullptr) {
+        all_resident_ = true;
+    } else if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
         {
             bool all_ok = true;
             for (int64_t l = lb_; l < le_ && all_ok; ++l) {
@@ -581,10 +593,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             tally_ = nullptr;
         }
     }
-    if (!dm_init(err)) return false;
+    if (tp_sync_ == nullptr && !dm_init(err)) return false;
     basalt::log::info("basalt verify", "window up to %d tokens, %.1f MiB of device buffers%s", max_t,
                  (double) arena_b / 1048576.0,
-                 all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : "");
+                 tp_sync_ != nullptr ? (tp_rank_ == 0 ? " (TP=2 rank 0: zero-doorbell graph)" : " (TP=2 rank 1: zero-doorbell graph)")
+                                     : (all_resident_ ? " (100% VRAM resident: zero-doorbell graph)" : ""));
     return true;
 }
 

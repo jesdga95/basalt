@@ -21,12 +21,22 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "deepseek41: the dry run covers one card and gpu-mode peer";
         return;
     }
-    DsModel m;
-    std::string err;
-    if (req.paths.empty() || !open_pack(req.paths.front(), m.pack_, err)) {
-        p.reason = "deepseek41: " + (req.paths.empty() ? std::string("no model path") : err);
+    struct Read {
+        Pack pack;
+        std::string err;
+        bool ok = false;
+    };
+    const Read& read = ask.reads->get<Read>([&](Read& r) {
+        r.ok = !req.paths.empty() && open_pack(req.paths.front(), r.pack, r.err);
+        if (req.paths.empty()) r.err = "no model path";
+    });
+    if (!read.ok) {
+        p.reason = "deepseek41: " + read.err;
         return;
     }
+    DsModel m;
+    m.pack_ = read.pack;
+    std::string err;
     const Geometry& g = m.pack_.geo;
     CacheFormat fmt = CacheFormat::Fp8;
     if (!ask.kv.empty() && !ctxp::cache_format(ask.kv, fmt)) {
@@ -92,7 +102,11 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         const uint64_t keep = c.reserve + prefillp::chunk_bytes(m.prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
         std::vector<model::KvFloorLaid> laid;
         const uint64_t slots = (uint64_t) (std::max(req.sessions, 1) - 1) * m.slot_buffer_bytes(0);   // out of the budget, as the start takes them
-        p.why = model::plan_kv_floor(req.kv_floor, {{m.kv_floor_shape(0), free_now > c.kv ? free_now - c.kv : 0, free_now > keep ? free_now - keep : 0,
+        const auto shape = m.kv_floor_shape(0);
+        const uint64_t budget = free_now > keep ? free_now - keep : 0;
+        if (!req.kv_floor) p.why = ctxp::pool_refusal(budget > slots ? budget - slots : 0, shape.plan.conv(1), c.device);
+        if (!p.why.empty()) return;
+        p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_now > c.kv ? free_now - c.kv : 0, budget,
                                                      slots, c.kv}},
                                      laid);
         model::lay_kv_floor(c, laid[0], &t);
@@ -108,8 +122,15 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / g.n_layers : -1;
     platform::HostMemory hm;
-    t.host_available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
-    t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
+    if (platform::host_available_memory(hm)) {
+        t.host_available = hm.shared_room(true);
+        t.cgroup_available = hm.cgroup_available;
+        t.cgroup_limit = hm.cgroup_limit;
+    } else {
+        t.host_available = ask.host_available;
+    }
+    const uint64_t phys = platform::total_physical_memory();
+    t.host_total = hm.capacity(phys).shared_room(true);
     t.host_buffers = p.host.ple;
     t.ram_reserve = platform::ram_reserve();
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
@@ -117,6 +138,7 @@ void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     peers.rooms = ask.cards;
     peers.keep = core::PeerExperts::device_overhead_bytes(spec.n_embd, spec.n_ff);
     peers.reserve = (uint64_t) spec.peer_reserve_mib << 20;
+    for (size_t i = 0; i < spec.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) spec.peer_reserve_for(i) << 20);
     model::plan_tier_card(c, t, g.n_layers, "deepseek41: not enough device memory for the expert tier", p, req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
 }
 

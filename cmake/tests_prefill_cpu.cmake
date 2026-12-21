@@ -42,6 +42,11 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_ple_warm_race_test PRIVATE model_qwen4exp_prefill platform ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_ple_warm_race_test COMMAND prefill_ple_warm_race_test)
   set_tests_properties(prefill_ple_warm_race_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+  add_executable(prefill_cancel_stream_sync_test tests/models/qwen4exp/prefill/prefill_cancel_stream_sync_test.cpp)
+  target_include_directories(prefill_cancel_stream_sync_test PRIVATE src)
+  target_link_libraries(prefill_cancel_stream_sync_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_cancel_stream_sync_test COMMAND prefill_cancel_stream_sync_test)
+  set_tests_properties(prefill_cancel_stream_sync_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the prompt path's routed-entry histogram against a host count
   add_executable(prefill_route_count_test tests/models/qwen4exp/prefill/prefill_route_count_test.cpp)
   target_link_libraries(prefill_route_count_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
@@ -105,6 +110,11 @@ endif()
 if(BASALT_MODEL_QWEN4EXP)
 if(BUILD_TESTING)
   # the hc up product fused with the mix against cuBLAS + gr_mix_r (bitwise) and a double-precision reference
+  add_executable(prefill_native_bf16_test tests/models/qwen4exp/prefill/prefill_native_bf16_test.cpp)
+  target_link_libraries(prefill_native_bf16_test PRIVATE model_qwen4exp_prefill artifact ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_native_bf16_test COMMAND prefill_native_bf16_test)
+  set_tests_properties(prefill_native_bf16_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
   add_executable(prefill_hc_up_mix_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_test.cpp)
   target_link_libraries(prefill_hc_up_mix_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_hc_up_mix_test COMMAND prefill_hc_up_mix_test --no-bench)
@@ -142,7 +152,8 @@ if(BUILD_TESTING)
     tests/kernels/native_expert_parity.cpp
     tests/kernels/native_expert_parity_cpu.cpp
     tests/kernels/native_expert_parity_gpu_pair.cpp
-    tests/kernels/native_expert_parity_mxfp4.cpp)
+    tests/kernels/native_expert_parity_mxfp4.cpp
+    tests/kernels/native_expert_parity_gateless.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   if(BASALT_BUILD_BENCH)
@@ -179,6 +190,12 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_gpu_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_gpu_parity COMMAND exl3_gpu_parity)
   set_tests_properties(exl3_gpu_parity PROPERTIES TIMEOUT 300)
+  # multi-rate PAIR1 band-pair kernels (LOW_RATE / FULL, NWARP=4/5/6/8, NARROW/WIDE/multi-chunk, extreme scales)
+  add_executable(exl3_band_pair_parity tests/kernels/exl3_band_pair_parity.cpp)
+  target_include_directories(exl3_band_pair_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_band_pair_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_band_pair_parity COMMAND exl3_band_pair_parity)
+  set_tests_properties(exl3_band_pair_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity
@@ -207,6 +224,13 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic ${_pair})
     set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
   endforeach()
+  # Check both scale-tail layouts at the two expert geometries, including the guard on streamed down.
+  foreach(_pair nvfp4/q8_0 q8_0/nvfp4)
+    string(REPLACE "/" "_" _name "${_pair}")
+    basalt_gpu_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic
+                    ${_pair}@2560:640 ${_pair}@2304:1152)
+    set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
+  endforeach()
   # GLM-5.3-Flash's own expert geometry: IQ1_S gate/up and IQ3_XXS down at 4096x2048 with the SwiGLU clamp 10.
   # The tier sends a routed expert either to these device kernels or to the CPU pool's vec_dots, each over the
   # activation its own quantizer makes, so this pair's spread is how far the tier's choice can move a window.
@@ -219,6 +243,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
   # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
   basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
+  basalt_gpu_test(NAME native_expert_parity_gateless COMMAND native_expert_parity --gateless)   # gateless squared-ReLU MXFP4 experts, CPU tier and GPU
   # the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
   basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
   # MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert
@@ -232,6 +257,11 @@ if(BUILD_TESTING)
   # NVFP4 on the CPU tier: AVX2/AVX-512 dots vs plain C, the expert with its tail scales vs a double reference
   basalt_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
+  add_executable(exl3_rows_parity tests/kernels/exl3_rows_parity.cpp)
+  target_include_directories(exl3_rows_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_rows_parity COMMAND exl3_rows_parity)
+  set_tests_properties(exl3_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # real-weight checks: test programs, not part of a release
 if(BUILD_TESTING)

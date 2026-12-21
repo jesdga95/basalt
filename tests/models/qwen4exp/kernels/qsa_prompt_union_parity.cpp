@@ -5,12 +5,11 @@
 // Qwen4-35B-A3B geometry (16 query heads over 2 KV heads, head dim 256, 4-cell blocks, 2,051-cell selections), random
 // int8 pools behind a shuffled page table, random queries. Tiles of eight queries alternate two selection shapes: a
 // shared older set that drifts per query plus a recent window (a narrow union: the union kernel), and independent
-// blocks plus the window (a union past the cap: split-D). A tile whose last query reads more than 32,768 cells takes
-// split-D whatever its union; one case's queries cross that depth inside the call. Checks:
+// blocks plus the window (a union past the cap: split-D). Checks:
 //   1. against FP64, the error is at most 1.5e-3 of the output scale, on sampled queries of both kernels;
 //   2. a call over a tile-aligned part of the queries gives those queries' bits of the whole call: FP32 rows, and the
-//      BF16 gated entry's rows with their int8 image (one part straddles the depth);
-//   3. coverage: the tiles take the kernels the case expects (both by union size, both by depth, or split-D only).
+//      BF16 gated entry's rows with their int8 image;
+//   3. coverage: the tiles take the kernels the case expects (both by union size, or split-D only).
 // Each case also times the gated entry over its call (median of 5, after an L2 flush).
 // --dump PATH [--layers L,...]: the records of a BASALT_QSA_DUMP file (qsa layer, p0, T, cap, then T x cap ids) with
 // random K/V and queries. --bench times them on the BF16 gated entry with its int8 image, as the prompt path calls it,
@@ -42,9 +41,6 @@ namespace k = basalt::kernels;
 
 namespace {
 constexpr int64_t UQ = 8, NH = 16, HD = 256;
-
-// the deepest context a tile walks its union at (qsa_prompt_union.cu's UDEPTH)
-constexpr int64_t UDEPTH = 32768;
 
 // the union kernel's cap in blocks, read as qsa_prompt_union.cu reads it
 int64_t union_cap() {
@@ -361,7 +357,7 @@ double reference(const Call& c, const Pools& p, const std::vector<float>& q, int
     return big;
 }
 
-enum class Expect { Both, Depth, SplitOnly, Any };
+enum class Expect { Both, SplitOnly, Any };
 
 // checks 1-3 on one synthetic call
 bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expect, int samples, bool fp4 = false) {
@@ -377,12 +373,8 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
     const std::vector<int64_t> U = tile_unions(c, stamp, gen);
     const int64_t cap = union_cap();
     std::vector<int64_t> on_union, on_split;
-    int64_t deep = 0;
-    for (int64_t t = 0; t < (int64_t) U.size(); ++t) {
-        const bool too_deep = c.pos[std::min(nq, (t + 1) * UQ) - 1] + 1 > UDEPTH;
-        deep += too_deep;
-        (U[t] > cap || too_deep ? on_split : on_union).push_back(t);
-    }
+    for (int64_t t = 0; t < (int64_t) U.size(); ++t)
+        (U[t] > cap ? on_split : on_union).push_back(t);
     // 1. FP64 on sampled queries, alternating the two kernels' tiles, a different lane of the tile each time
     double err[2] = {0, 0}, scale = 0;
     std::vector<double> r;
@@ -425,15 +417,14 @@ bool check(const char* name, int64_t ctx, int64_t nq, bool aligned, Expect expec
         bad += std::isfinite(h2f(h)) ? 0 : 1;
     }
     const bool both = !on_union.empty() && !on_split.empty();
-    const bool covered = expect == Expect::Any || (expect == Expect::Both && both && deep == 0) ||
-                         (expect == Expect::Depth && both && deep > 0 && deep < (int64_t) U.size()) ||
+    const bool covered = expect == Expect::Any || (expect == Expect::Both && both) ||
                          (expect == Expect::SplitOnly && on_union.empty());
     const double us = d.time_gated(p, nq, 5);
     const bool ok = err[0] <= 1.5e-3 * scale && err[1] <= 1.5e-3 * scale && same_parts && covered && bad == 0;
     std::printf("%s %s: %lld queries at %lld, cap %lld; vs FP64 union tiles %.3g, split-D tiles %.3g (output scale %.3g); "
-                "parts %s; %zu of %zu tiles split-D (%lld past the depth)%s; gated %.1f us\n",
+                "parts %s; %zu of %zu tiles split-D%s; gated %.1f us\n",
                 ok ? "PASS" : "FAIL", name, (long long) nq, (long long) (ctx - nq), (long long) cap, err[0], err[1], scale,
-                aligned ? (same_parts ? "bitwise" : "DIFFER") : "-", on_split.size(), U.size(), (long long) deep,
+                aligned ? (same_parts ? "bitwise" : "DIFFER") : "-", on_split.size(), U.size(),
                 bad ? " NON-FINITE OUTPUT" : "", us);
     return ok;
 }
@@ -608,8 +599,8 @@ int main(int argc, char** argv) {
         const bool sweep = std::getenv("BASALT_QSA_UNION_CAP") != nullptr;   // a swept cap: coverage is not checked
         const Case cases[] = {{"16K", 16384, 1024, true, Expect::Both},
                               {"tail", 16000, 203, true, Expect::Both},                       // a partial last tile
-                              {"across the depth", UDEPTH + 1024, 2048, true, Expect::Depth},   // tiles either side
-                              {"deep", 65536, 512, true, Expect::SplitOnly},
+                              {"across the depth", 33792, 2048, true, Expect::Any},   // past the old depth gate
+                              {"deep", 65536, 512, true, Expect::Any},
                               {"identity edge", 2100, 120, false, Expect::Any}};             // every cell, then sparse
         for (const Case& cs : cases)
             if (!check(cs.name, cs.ctx, cs.nq, cs.aligned, sweep ? Expect::Any : cs.expect, 16)) ++fails;

@@ -13,7 +13,7 @@
 namespace basalt::program::grammar {
 
 uint32_t GrammarState::find_trie_node(const Vocab& v, std::string_view prefix) {
-    if (v.nodes_.size() <= 1 || prefix.empty()) return 0;
+    if (v.nodes_.size() <= 2 || prefix.empty()) return 0;
     const Vocab::Node* nodes = v.nodes_.data();
     uint32_t cur = 0;
     for (unsigned char target : prefix) {
@@ -36,18 +36,37 @@ uint32_t GrammarState::find_trie_node(const Vocab& v, std::string_view prefix) {
 template <bool ClearOnPrune>
 void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_set_id, const Utf8& u,
                               std::vector<uint32_t>& out) const {
-    const size_t n_nodes = v.nodes_.size();
+    const size_t n_nodes = v.nodes_.size() > 1 ? v.nodes_.size() - 1 : 0;
     if (start_node >= n_nodes) return;
     const Vocab::Node* nodes = v.nodes_.data();
-    const int32_t* next_tok = v.next_token_.data();
+    const uint32_t* trie_tokens = v.trie_tokens_.data();
+    const Vocab::SubtreeMask* sub_masks = v.sub_masks_.data();
     const uint32_t end_node = nodes[start_node].skip;
     uint32_t* out_data = out.data();
 
+    auto set_token_range = [&](uint32_t p, uint32_t p_end) {
+        for (; p + 4u <= p_end; p += 4u) {
+            const uint32_t t0 = trie_tokens[p];
+            const uint32_t t1 = trie_tokens[p + 1u];
+            const uint32_t t2 = trie_tokens[p + 2u];
+            const uint32_t t3 = trie_tokens[p + 3u];
+            out_data[t0 >> 5] |= 1u << (t0 & 31u);
+            out_data[t1 >> 5] |= 1u << (t1 & 31u);
+            out_data[t2 >> 5] |= 1u << (t2 & 31u);
+            out_data[t3 >> 5] |= 1u << (t3 & 31u);
+        }
+        for (; p < p_end; ++p) {
+            const uint32_t t = trie_tokens[p];
+            out_data[t >> 5] |= 1u << (t & 31u);
+        }
+    };
+
     auto clear_range = [&](uint32_t from_idx, uint32_t to_idx) {
         if constexpr (ClearOnPrune) {
-            for (uint32_t j = from_idx; j < to_idx; ++j) {
-                for (int32_t t = nodes[j].first_token; t >= 0; t = next_tok[(size_t) t])
-                    out_data[(size_t) t >> 5] &= ~(1u << ((uint32_t) t & 31u));
+            const uint32_t p_end = nodes[to_idx].tok_begin;
+            for (uint32_t p = nodes[from_idx].tok_begin; p < p_end; ++p) {
+                const uint32_t t = trie_tokens[p];
+                out_data[t >> 5] &= ~(1u << (t & 31u));
             }
         } else {
             (void) from_idx;
@@ -60,8 +79,7 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
         return;
     }
     if constexpr (ClearOnPrune) {
-        for (int32_t t = nodes[start_node].first_token; t >= 0; t = next_tok[(size_t) t])
-            out_data[(size_t) t >> 5] |= 1u << ((uint32_t) t & 31u);
+        set_token_range(nodes[start_node].tok_begin, nodes[start_node + 1].tok_begin);
     }
     if (start_node + 1 >= end_node) return;
 
@@ -111,42 +129,49 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
     const bool wide_uniform = g.wide_uniform();
     const uint32_t wide_cls = g.wide_base();
     const int32_t* trans_base = a.set_trans.data();
+    const uint32_t* loop_coarse = a.self_loop_coarse.data();
 
     auto row_of = [&](int32_t s) -> const int32_t* {
         if ((size_t) s < max_flat) return trans_base + (size_t) s * n_cls;
         return max_flat > 0 ? kMissRow : nullptr;
     };
-    auto step_cls_slow = [&](int32_t s, uint32_t cls, uint32_t max_d) -> int32_t {
-        const int32_t res = a.set_step_cls(s, cls);
+    auto sync_arena = [&](uint32_t max_d) {
         const int32_t* new_base = a.set_trans.data();
         if (new_base != trans_base) {
             trans_base = new_base;
             for (uint32_t k = d_start; k <= max_d; ++k) stk[k].row = row_of(stk[k].set_id);
         }
+        loop_coarse = a.self_loop_coarse.data();
+    };
+    auto step_cls_slow = [&](int32_t s, uint32_t cls, uint32_t max_d) -> int32_t {
+        const int32_t res = a.set_step_cls(s, cls);
+        sync_arena(max_d);
         return res;
+    };
+    auto can_bulk_accept = [&](uint32_t sm, int32_t set_id, bool allow_compute, uint32_t max_d) -> bool {
+        const uint8_t req = (uint8_t) ((sm >> 20) & 0xFFu);
+        uint32_t lc = loop_coarse[(size_t) set_id];
+        if ((req & ~(uint8_t) lc) == 0) return true;
+        if ((lc & (1u << 16)) == 0) {
+            if (!allow_compute) return false;
+            a.compute_self_loop(set_id);
+            sync_arena(max_d);
+            lc = loop_coarse[(size_t) set_id];
+            if ((req & ~(uint8_t) lc) == 0) return true;
+        }
+        if ((req & ~(uint8_t) (lc >> 8)) != 0) return false;
+        const uint32_t mask_idx = sm & 0x000FFFFFu;
+        if (mask_idx == 0x000FFFFFu) return false;
+        const Vocab::SubtreeMask& sub = sub_masks[mask_idx];
+        const Arena::SelfLoopMask& lp = a.self_loops[(size_t) set_id];
+        return ((sub.ascii_lo & ~lp.ascii_lo) | (sub.ascii_hi & ~lp.ascii_hi)) == 0;
     };
 
     const uint32_t init_u = u.n_remain > 0 ? ((u.value << 2) | (uint32_t) u.n_remain) : 0u;
     stk[d_start] = {row_of(root_set_id), root_set_id, init_u};
 
     // Fast path: flat transition table (n_cls <= 256) and uniform non-ASCII equivalence class.
-    // Valid multi-byte UTF-8 continuation states:
-    //   0: between code points
-    //   1: 1 byte left [80..BF] -> 0      2: 2 bytes left [80..BF] -> 1
-    //   3: E0 2nd byte [A0..BF] -> 1      4: ED 2nd byte [80..9F] -> 1
-    //   5: F0 2nd byte [90..BF] -> 2      6: F1..F3 2nd  [80..BF] -> 2
-    //   7: F4 2nd byte [80..8F] -> 2
     if (wide_uniform && max_flat > 0) {
-        static constexpr uint8_t kUtf8Lead[128] = {
-            0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,  // 80..9F
-            0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0, 0,0,0,0,0,0,0,0,  // A0..BF
-            0,0,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1, 1,1,1,1,1,1,1,1,  // C0..DF
-            3,2,2,2,2,2,2,2, 2,2,2,2,2,4,2,2, 5,6,6,6,7,0,0,0, 0,0,0,0,0,0,0,0,  // E0..FF
-        };
-        static constexpr uint8_t kUtf8Lo[8]   = {0, 0x80, 0x80, 0xA0, 0x80, 0x90, 0x80, 0x80};
-        static constexpr uint8_t kUtf8Span[8] = {0, 0x3F, 0x3F, 0x1F, 0x1F, 0x2F, 0x3F, 0x0F};
-        static constexpr uint8_t kUtf8Next[8] = {0, 0, 1, 1, 1, 2, 2, 2};
-
         uint32_t init_st = 0;
         if (u.n_remain == 1) init_st = 1;
         else if (u.n_remain == 2) init_st = (u.value == 0) ? 3u : (u.value == 0x0D ? 4u : 2u);
@@ -163,13 +188,18 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
             stk[d_start].set_id = wnext;
             stk[d_start].row = row_of(wnext);
         }
+        const uint32_t start_sm = nodes[start_node].sub_meta;
+        if ((start_sm >> 28) == stk[d_start].u_packed + 1u &&
+            can_bulk_accept(start_sm, stk[d_start].set_id, true, d_start)) {
+            set_token_range(nodes[start_node + 1].tok_begin, nodes[end_node].tok_begin);
+            return;
+        }
         for (uint32_t i = start_node + 1; i < end_node;) {
             const Vocab::Node& nd = nodes[i];
             const uint32_t d = nd.depth_byte >> 8;
             const unsigned char b = (unsigned char) (nd.depth_byte & 0xFFu);
-            Frame pf = stk[d - 1];
+            const Frame pf = stk[d - 1];
             int32_t next_set = pf.set_id;
-            const int32_t* next_row = pf.row;
             uint32_t nu_st = 0;
             if (pf.u_packed == 0 && b < 0x80) {
                 const uint32_t cls = ascii_cls[b];
@@ -180,9 +210,7 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
                         i = nd.skip;
                         continue;
                     }
-                    next_row = stk[d - 1].row;
                 }
-                if (next_set != pf.set_id) next_row = row_of(next_set);
             } else if (pf.u_packed == 0) {
                 nu_st = kUtf8Lead[b - 0x80];
                 if (nu_st == 0) {
@@ -197,9 +225,7 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
                         i = nd.skip;
                         continue;
                     }
-                    next_row = stk[d - 1].row;
                 }
-                if (next_set != pf.set_id) next_row = row_of(next_set);
             } else {
                 const uint32_t st = pf.u_packed;
                 if ((uint32_t) b - (uint32_t) kUtf8Lo[st] > (uint32_t) kUtf8Span[st]) {
@@ -209,9 +235,24 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
                 }
                 nu_st = kUtf8Next[st];
             }
-            for (int32_t t = nd.first_token; t >= 0; t = next_tok[(size_t) t])
-                out_data[(size_t) t >> 5] |= 1u << ((uint32_t) t & 31u);
-            stk[d] = {next_row, next_set, nu_st};
+            const uint32_t sm = nd.sub_meta;
+            if ((sm >> 28) == nu_st + 1u) {
+                const bool compute_ok = (pf.u_packed == 0 && next_set == pf.set_id);
+                if (can_bulk_accept(sm, next_set, compute_ok, d - 1)) {
+                    set_token_range(nd.tok_begin, nodes[nd.skip].tok_begin);
+                    i = nd.skip;
+                    continue;
+                }
+            }
+            const uint32_t t_end = nodes[i + 1].tok_begin;
+            for (uint32_t p = nd.tok_begin; p < t_end; ++p) {
+                const uint32_t t = trie_tokens[p];
+                out_data[t >> 5] |= 1u << (t & 31u);
+            }
+            if (nd.skip > i + 1) {
+                const int32_t* next_row = (next_set == pf.set_id) ? stk[d - 1].row : row_of(next_set);
+                stk[d] = {next_row, next_set, nu_st};
+            }
             ++i;
         }
         return;
@@ -228,6 +269,14 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
         }
         stk[d_start].set_id = wnext;
         stk[d_start].row = row_of(wnext);
+    }
+    {
+        const uint32_t start_sm = nodes[start_node].sub_meta;
+        if (stk[d_start].u_packed == 0 && (start_sm >> 28) == 1u && (start_sm & (1u << 27)) == 0 &&
+            can_bulk_accept(start_sm, stk[d_start].set_id, true, d_start)) {
+            set_token_range(nodes[start_node + 1].tok_begin, nodes[end_node].tok_begin);
+            return;
+        }
     }
 
     for (uint32_t i = start_node + 1; i < end_node;) {
@@ -343,10 +392,24 @@ void GrammarState::walk_range(const Vocab& v, uint32_t start_node, int32_t root_
                 continue;
             }
         }
-        for (int32_t t = nd.first_token; t >= 0; t = next_tok[(size_t) t])
-            out_data[(size_t) t >> 5] |= 1u << ((uint32_t) t & 31u);
-        const int32_t* next_row = (next_set == pf.set_id) ? stk[d - 1].row : row_of(next_set);
-        stk[d] = {next_row, next_set, nu_packed};
+        const uint32_t sm = nd.sub_meta;
+        if (nu_packed == 0 && (sm >> 28) == 1u && (sm & (1u << 27)) == 0) {
+            const bool compute_ok = (pf.u_packed == 0 && next_set == pf.set_id);
+            if (can_bulk_accept(sm, next_set, compute_ok, d - 1)) {
+                set_token_range(nd.tok_begin, nodes[nd.skip].tok_begin);
+                i = nd.skip;
+                continue;
+            }
+        }
+        const uint32_t t_end = nodes[i + 1].tok_begin;
+        for (uint32_t p = nd.tok_begin; p < t_end; ++p) {
+            const uint32_t t = trie_tokens[p];
+            out_data[t >> 5] |= 1u << (t & 31u);
+        }
+        if (nd.skip > i + 1) {
+            const int32_t* next_row = (next_set == pf.set_id) ? stk[d - 1].row : row_of(next_set);
+            stk[d] = {next_row, next_set, nu_packed};
+        }
         ++i;
     }
 }
@@ -638,13 +701,12 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
     std::vector<uint32_t>& dst = *target;
     dst.assign(n_words, 0u);
     if (set_id_ != 0) walk(vocab, set_id_, utf8_, dst);
-    if (utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_)) {
+    const bool has_token = utf8_.n_remain == 0 && set_id_ != 0 && a.set_has_token(set_id_);
+    if (has_token) {
         for (uint32_t s : a.sets[(size_t) set_id_]) {
             if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
             const Element& t = a.el(a.nodes[s].elem);
-            if (t.type == ElemType::Token) {
-                if (t.value < n) dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
-            } else {
+            if (t.type == ElemType::TokenNot) {
                 for (size_t id = 0; id < n; ++id) {
                     if (id != t.value && !vocab.bytes((int32_t) id).empty())
                         dst[id >> 5] |= 1u << (unsigned) (id & 31u);
@@ -658,6 +720,14 @@ const uint32_t* GrammarState::fill_bitmask_view(const Vocab& vocab, std::vector<
         const uint32_t bit = 1u << (unsigned) ((uint32_t) e & 31u);
         if (end_ok) dst[(size_t) e >> 5] |= bit;
         else dst[(size_t) e >> 5] &= ~bit;
+    }
+    if (has_token) {
+        for (uint32_t s : a.sets[(size_t) set_id_]) {
+            if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
+            const Element& t = a.el(a.nodes[s].elem);
+            if (t.type == ElemType::Token && t.value < n)
+                dst[(size_t) t.value >> 5] |= 1u << (unsigned) (t.value & 31u);
+        }
     }
     return dst.data();
 }

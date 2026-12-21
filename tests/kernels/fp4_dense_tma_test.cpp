@@ -119,6 +119,44 @@ Ref reference(const std::vector<float>& w, const std::vector<float>& x, int64_t 
     return r;
 }
 
+// A partial final scale tile, a padded BF16 stride and more than one group of
+// 16-value blocks per thread. Compare the entire activation, including padding.
+bool amax_strided() {
+    constexpr int rows = 33, cols = 17408, ld = cols + 4;
+    std::mt19937 rng(71);
+    std::vector<uint16_t> x((size_t) rows * ld, 0);
+    for (int r = 1; r < rows; ++r)
+        for (int i = 0; i < cols; ++i) {
+            const auto bits = rng();
+            x[r * ld + i] = (uint16_t) ((0x3a00 + (bits & 0x7ff)) | (bits & 0x8000));
+        }
+    const auto xf = from_bf16(x);
+    std::vector<float> mx(rows, 0.0f);
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < cols; ++i) mx[r] = std::max(mx[r], std::fabs(xf[r * ld + i]));
+    auto* bf = dev_copy(x);
+    auto* fp = dev_copy(xf);
+    auto* dm = dev_copy(mx);
+    const size_t bytes = fd::act_bytes(rows, cols);
+    auto* a = dev_copy(std::vector<uint8_t>(bytes, 0xaa));
+    auto* b = dev_copy(std::vector<uint8_t>(bytes, 0x55));
+    auto* ga = dev_copy(std::vector<float>(rows, -1.0f));
+    auto* gb = dev_copy(std::vector<float>(rows, -2.0f));
+    fd::quantize(fp, rows, cols, ld, a, ga, nullptr);
+    fd::quantize_amax(bf, dm, rows, cols, ld, b, gb, nullptr);
+    ck(cudaDeviceSynchronize(), "sync strided quantize_amax");
+    const bool same = host_copy(a, bytes) == host_copy(b, bytes) && host_copy(ga, rows) == host_copy(gb, rows);
+    cudaFree(bf);
+    cudaFree(fp);
+    cudaFree(dm);
+    cudaFree(a);
+    cudaFree(b);
+    cudaFree(ga);
+    cudaFree(gb);
+    std::printf("fp4 dense strided amax: %s\n", same ? "bitwise" : "DIFFER");
+    return same;
+}
+
 int bench();
 
 }  // namespace
@@ -128,6 +166,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
+    if (!amax_strided()) return 1;
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
     std::mt19937 rng(11);
     const Planes wg = make_planes(R, K, rng), wu = make_planes(R, K, rng);
@@ -259,10 +298,46 @@ int main(int argc, char** argv) {
                     gs3_h == gs4_h;
         std::printf("fp4 dense swiglu amax + quantize_amax: %s\n", amax_same ? "bitwise quantize's" : "DIFFER");
     }
+    // swiglu_f32: swiglu's values unrounded, so rounded to BF16 they are swiglu's rows bitwise
+    bool f32_same = false, q_same = false;
+    {
+        float* yf;
+        ck(cudaMalloc(&yf, (size_t) T * R * 4), "malloc yf");
+        fd::swiglu(dwg, dwu, dsc, dsc + 1, R, K, act, gs, T, yh, R, nullptr);
+        fd::swiglu_f32(dwg, dwu, dsc, dsc + 1, R, K, act, gs, T, yf, R, nullptr);
+        ck(cudaDeviceSynchronize(), "sync swiglu_f32");
+        const auto hf = host_copy(yf, (size_t) T * R);
+        const auto hh = host_copy(yh, (size_t) T * R);
+        f32_same = true;
+        for (size_t i = 0; i < hf.size() && f32_same; ++i) {
+            uint32_t b;
+            std::memcpy(&b, &hf[i], 4);
+            f32_same = (uint16_t) ((b + 0x7fffu + ((b >> 16) & 1u)) >> 16) == hh[i];
+        }
+        std::printf("fp4 dense swiglu_f32: %s\n", f32_same ? "swiglu's values, bitwise once rounded" : "DIFFER");
+        // swiglu_quantize_static: quantize_static's codes, scales and token scales of swiglu_f32's rows, the largest
+        // values past the static scale's range (saturating)
+        float amax = 0.0f;
+        for (float v : hf) amax = std::max(amax, std::fabs(v));
+        float* in_scale = dev_copy(std::vector<float>{0.7f * amax / (6.0f * 448.0f)});
+        float *gs5, *gs6;
+        void *a5, *a6;
+        ck(cudaMalloc(&gs5, T * 4), "malloc gs5");
+        ck(cudaMalloc(&gs6, T * 4), "malloc gs6");
+        ck(cudaMalloc(&a5, fd::act_bytes(T, R)), "malloc a5");
+        ck(cudaMalloc(&a6, fd::act_bytes(T, R)), "malloc a6");
+        ck(cudaMemset(a6, 0xff, fd::act_bytes(T, R)), "memset a6");
+        fd::quantize_static(yf, T, R, R, in_scale, a5, gs5, nullptr);
+        fd::swiglu_quantize_static(dwg, dwu, dsc, dsc + 1, R, K, act, gs, T, in_scale, a6, gs6, nullptr);
+        ck(cudaDeviceSynchronize(), "sync swiglu_quantize_static");
+        q_same = host_copy((const uint8_t*) a5, fd::act_bytes(T, R)) == host_copy((const uint8_t*) a6, fd::act_bytes(T, R)) &&
+                 host_copy(gs5, T) == host_copy(gs6, T);
+        std::printf("fp4 dense swiglu_quantize_static: %s\n", q_same ? "bitwise quantize_static's of swiglu_f32" : "DIFFER");
+    }
     const bool same = std::memcmp(hy.data(), hy2.data(), (size_t) T2 * R * 4) == 0;
     const bool same1 = std::memcmp(hy.data(), hy1.data(), (size_t) R * 4) == 0;
     const bool cuda_ok = cudaGetLastError() == cudaSuccess;
-    const bool ok = !launch_err && cuda_ok && all_finite && worst_plain < 1e-5 && worst_add < 1e-5 && worst_sw < 1.0 && worst_q < 1.0 && same && same1 && norm_same && amax_same;
+    const bool ok = !launch_err && cuda_ok && all_finite && worst_plain < 1e-5 && worst_add < 1e-5 && worst_sw < 1.0 && worst_q < 1.0 && same && same1 && norm_same && amax_same && f32_same && q_same;
     std::printf("fp4 dense tma [%lld x %lld] x %lld tokens: plain max err %.3g, add %.3g, swiglu %.3g (x sum|wx|), quantizer %.3g; "
                 "rows bitwise at 1, 1000, 1100 tokens: %s%s\n",
                 (long long) R, (long long) K, (long long) T, worst_plain, worst_add, worst_sw, worst_q,

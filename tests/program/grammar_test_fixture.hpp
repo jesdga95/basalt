@@ -83,4 +83,5 @@ inline void unpack_mask(const GrammarState& s, const Vocab& voc, std::vector<uin
 void test_partial_utf8();
 void test_utf8_walk_parity();
 void test_lazy_word_bitmask_parity();
+void test_self_loop_subtree_parity();
 }  // namespace grammar_test

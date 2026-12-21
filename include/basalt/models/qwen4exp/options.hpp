@@ -55,6 +55,8 @@ struct Options : CommonOptions {
     int peer_adapt_swaps = model::flag_default::peer_adapt_swaps;
     /// The peer's experts are held only on the peer, not also in the RAM complement (needs --resident-experts).
     bool peer_exclusive = false;
+    /// The peer takes no prompt layers: long prompts are read entirely on the main card (--no-prompt-split).
+    bool no_prompt_split = false;
     /// --serve (opt-in): where to save what the adaptive tier learned, as a profile (the resident experts first,
     /// then the routing counted since the start; the format of data/profiles); on QUIT and every
     /// `expert_profile_save_min` minutes between requests.  Empty (the default): nothing is counted or written.
@@ -100,6 +102,8 @@ struct Options : CommonOptions {
     std::string dmtp;             ///< the pack whose `dmtp` section drafts T2..T7 behind the MTP's T1 (set beside `mtp`)
     std::string drafter;          ///< --drafter: mtp, dflash2 or dmtp (empty: the dmtp drafter on one card when the pack has it, else the block drafter, else the MTP)
     std::string dmtp_weights = "nvfp4";   ///< --dmtp-weights (A/B): bf16 or nvfp4, the DMTP drafter's projections
+    std::string draft_vocab;      ///< --draft-vocab FILE: the drafters' token list in place of the pack's mtp/draft_vocab
+    std::string tensor_link;   ///< --diag-tensor-link: host or p2p (gpu-mode tensor; empty: p2p when both ways, else host)
     int64_t mtp_window = model::flag_default::mtp_window;   ///< the draft layer attends to the last N cells (0 = every cell)
     /// The finite draft window with the prompt split's 64-cell slack; zero when there is no finite window.
     int64_t prompt_split_finite_draft_rows() const {
@@ -142,6 +146,8 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = model::flag_default::prompt_cache_every;
+    /// --kv-disk DIR: back streamed INT8 K/V blocks on disk in this directory (empty = off).
+    std::string kv_disk;
 };
 
 /// The verifier's window rows (Options::window_rows once decided).

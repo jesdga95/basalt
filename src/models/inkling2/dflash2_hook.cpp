@@ -1,7 +1,6 @@
 // src/models/inkling2/dflash2_hook.cpp - the DFlash 2 drafter's per-session hook and its batch.
 #include "models/inkling2/dflash2.hpp"
 #include "models/inkling2/dflash2_internal.hpp"
-#include "models/inkling2/draft_vocab.hpp"
 
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/device_take.hpp"
@@ -19,6 +18,7 @@
 #include "basalt/models/inkling2/dspark_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/spec/draft_vocab.hpp"
 
 #include <cuda_runtime.h>
 
@@ -457,6 +457,13 @@ void Dflash2Hook::trim(int64_t positions) {
 uint64_t Dflash2Hook::backing_bytes() const {
     uint64_t n = 0;
     for (const auto& a : rings_) n += a->backed();
+    return n;
+}
+
+uint64_t Dflash2Hook::pool_held_bytes() const {
+    const uint64_t keep = (uint64_t) ring_cells_for(1) * kDf2KV * 2;
+    uint64_t n = 0;
+    for (const auto& a : rings_) n += a->reclaimable(keep);
     return n;
 }
 

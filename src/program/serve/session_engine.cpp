@@ -2,6 +2,8 @@
 // commands, and run_session.
 #include "session_runtime.hpp"
 
+#include "basalt/core/diag.hpp"
+
 namespace basalt::program::serve {
 
 int SessionRuntime::init_before_input() {
@@ -11,9 +13,14 @@ int SessionRuntime::init_before_input() {
     }
     // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
     // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
+    const double mode = basalt::core::exp_flag("offload_window");
+    block_windows = (mode == 1 || mode == 2) && !o.reproducible && session().offloaded_block_drafter();
+    remember_rejects = block_windows && mode == 2;
+    if (block_windows)
+        basalt::log::info("basalt serve", "offloaded block windows, request-local corrections %s", remember_rejects ? "on" : "off");
     const double off_card = session().off_card_expert_share();
-    policy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    bpolicy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+    policy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+    bpolicy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
@@ -42,9 +49,11 @@ int SessionRuntime::init_before_input() {
             conversations->set_spill(true);
             const auto st = disk.stats();
             basalt::log::info("basalt serve", "conversation cache on disk: %s, %zu conversations of this model "
-                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, indexed in "
-                              "%.0f ms", o.conversation_cache_dir.c_str(), st.files, (double) st.bytes / 1073741824.0,
+                              "(%.2f GiB), budget %lld MiB, at most %lld MiB of RAM on their way to it, parks %s, "
+                              "indexed in %.0f ms", o.conversation_cache_dir.c_str(), st.files,
+                              (double) st.bytes / 1073741824.0,
                               (long long) o.conversation_cache_disk_mib, (long long) o.conversation_cache_disk_queue_mib,
+                              park_mode_text(),
                               std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         }
     }
@@ -108,8 +117,8 @@ int SessionRuntime::init_after_input() {
         }
     note_free_vram();
     start_guard();
-    // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
-    if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
+    // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches or its own
+    if (o.vision_in_engine && (sessions_[0]->reads_patches() || sessions_[0]->reads_video())) std::printf("%s\n", basalt::vision::video_line().c_str());
     std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                 sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1 media_cache=1" : " media_cache=1");
     kv_ceiling_note();

@@ -42,16 +42,28 @@ model::Result Session::set_low_memory(bool low, int64_t& expert_slots) {
     for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
     release_short_prompt();
     expert_slots = 0;
-    for (int c = 0; c < nc_; ++c) {
-        core::OnDevice here(cs_[(size_t) c].dev);
-        if (low) {
+    if (low) {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
             t[c]->lend_all();
-        } else {
-            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
-            t[c]->grow();
         }
-        expert_slots += t[c]->gpu_slots();
+    } else {
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (!t[c]->reclaim(e)) return {model::Status::Error, e};
+        }
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            t[c]->grow_start();
+        }
+        bool grew = true;
+        for (int c = 0; c < nc_; ++c) {
+            core::OnDevice here(cs_[(size_t) c].dev);
+            if (!t[c]->grow_finish()) grew = false;
+        }
+        if (!grew) return {model::Status::Error, "failed to grow the VRAM expert tiers"};
     }
+    for (int c = 0; c < nc_; ++c) expert_slots += t[c]->gpu_slots();
     return {};
 }
 
@@ -172,6 +184,21 @@ std::string Session::kv_pool_line() const {
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) backed / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    std::array<core::KvCardNeed, 2> cards{};
+    size_t n = 0;
+    for (int c = 0; c < nc_; ++c) {
+        if (!op_[(size_t) c] || !other->op_[(size_t) c]) continue;
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards[n++] = {op_[(size_t) c]->kv_growth(positions), shared.pool.free(), other->op_[(size_t) c]->kv_pool_held()};
+    }
+    return core::kv_pool_fits_after(cards.data(), n);
 }
 
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).

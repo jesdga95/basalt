@@ -242,6 +242,8 @@ public:
     void trim_positions() override { trim_to(m_.keep_positions(backed_positions_, card_)); }
     void trim_to(int64_t keep) override;
     uint64_t kv_backing() const override;
+    uint64_t kv_pool_held() const override;
+    uint64_t kv_growth(int64_t positions) const override;
     bool stage_positions(int64_t pos0, int T, void* stream);
     bool attention(int il, int64_t pos, int32_t token, const float* x, float* out, void* stream,
                    std::string& err) override;
@@ -257,6 +259,7 @@ public:
                    const float* x, float* out, void* stream, std::string& err);
     Staging staging() const { return expert_staging(m_); }
     core::ExpertTier::Reserve tier_reserve() const { return m_.tier_reserve(card_); }
+    bool ensure_staging(std::string& err) override;
     bool ensure_tier(std::string& err);
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
@@ -274,6 +277,10 @@ public:
     // ops_kernels_routed.cpp
     bool routed_shared_window(int il, int T, const float* w, float* out, float* shared_out, void* stream,
                               std::string& err) override;
+    void set_routed_overlap(bool (*fn)(void*), void* ctx) override {
+        overlap_fn_ = fn;
+        overlap_ctx_ = ctx;
+    }
     void await_ids(cudaStream_t st, int n_ids);
     bool routed_run(int il, const float* w, float* out, float* shared_out, void* stream,
                     std::string& err);
@@ -338,6 +345,8 @@ private:
     int win_n_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
+    bool (*overlap_fn_)(void*) = nullptr;
+    void* overlap_ctx_ = nullptr;
 };
 
 }  // namespace basalt::models::deepseek41

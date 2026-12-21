@@ -48,7 +48,8 @@ def page_routes(router, shared):
                      "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
-            version = getattr(svc.engine, "info", {}).get("version")
+            build = router.build()
+            version = build["version"] if build else None
             if version:
                 props["build_info"] = "basalt " + str(version)
             # "video" only where a video can be read: image input on, a model that reads video, FFmpeg found

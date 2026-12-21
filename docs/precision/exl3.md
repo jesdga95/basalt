@@ -21,7 +21,7 @@ The converter and kernels support integer K from 1 through 8 and half-integer K 
 trellis bits per weight. Gate and up share a K. Down may use a different K. Each pair applies to every expert in
 the layer. [File layout](../model-file/qwen38-flash-next.md#flash-next-exl3-pack)
 
-Basalt refuses EXL3 experts on Arm64 builds and with a second GPU in peer or split mode.
+EXL3 experts run on Arm64 with NEON kernels and on x86-64 with AVX kernels. Basalt refuses EXL3 experts with a second GPU in peer or split mode.
 
 | Path | Weights | Activations and accumulation |
 |---|---|---|
@@ -44,13 +44,13 @@ Both decode paths treat a transformed block of 128 inputs with `amax < 2^-100` a
 
 ## N-gram table
 
-A checkpoint's `ngram_embedding.safetensors` holds the table as EXL3 ring rows: an fp16 scale and 160 steps of K bits
-(K = 1 to 8, `2 + 20K` bytes), type `180 + K`, and a vector of 160 fp16 biases per hash head, 16 heads
-(`per_layer_token_embd.head_bias`). The converter copies the rows byte for byte after checking the file's byte ranges, its
-row count and its hash constants against the base pack; the table may end in padding rows past the last head's
-vocabulary, which take the last head's bias and which no hash reaches. `meta.exl3.n_gram_table` records which table the
-pack has, and the conversion prints it. A table of another row width is refused; `--ngram-from-base` takes the base pack's
-instead.
+A checkpoint's `ngram_embedding.safetensors` holds the table as EXL3 ring rows: an fp16 scale and `row_dim` steps of K bits
+(K = 1 to 8; `row_dim` = `n_embd` / 16, 160 for Flash-Next and 128 for Qwen4-35B-A3B; `2 + row_dim K / 8` bytes), type
+`180 + K`, and a vector of `row_dim` fp16 biases per hash head, 16 heads (`per_layer_token_embd.head_bias`). The converter copies
+the rows byte for byte after checking the file's byte ranges, its row count and its hash constants against the base pack; the
+table may end in padding rows past the last head's vocabulary, which take the last head's bias and which no hash reaches.
+`meta.exl3.n_gram_table` records which table the pack has, and the conversion prints it. A table whose row width is not the
+base pack's is refused; `--ngram-from-base` takes the base pack's instead.
 
 The CPU decodes a row as the mul1 codebook value at the step's state, times the scale, plus the head's bias, in fp32.
 Rows are read like any other table type.
