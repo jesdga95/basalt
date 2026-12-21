@@ -64,7 +64,9 @@ void Session::reset() {
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int Session::round_rows(int slots) const {
     if (e_.ver.zero_doorbell()) {
-        const int b = batch_rows(), want = slots * max_window();
+        // Budget for lookup proposals up to the per-segment limit. The planner packs only the
+        // rows actually proposed, so a neural-only round still uses the drafter's block width.
+        const int b = batch_rows(), want = slots * std::min(max_lookup_window(), basalt::kernels::kSegMaxT);
         return b > 0 && want >= 2 * b ? want / b * b : b;
     }
     const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyHostPlanRows;
