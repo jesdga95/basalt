@@ -377,6 +377,9 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 // sum formed before the K loop is one more value held through it.  The offset into y is an int with the K step's
 // added (y holds fewer than 2^31 ints, 8 GiB of activations a launch).
 template <ggml_type type, int J, bool fallback>
+static constexpr bool mmq_pair_y = !fallback && J == 128 && (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_Q8_0);
+
+template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y, const int offset_y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, const int offset_dst, float * __restrict__ tmp_fixup,
@@ -391,7 +394,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, J, fallback>();
 
-    extern __shared__ int data_mul_mat_q[];
+    extern __shared__ __align__(8) int data_mul_mat_q[];
     int * tile_y = data_mul_mat_q + J;
     int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
 
@@ -399,6 +402,22 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback);
     constexpr int blocks_per_iter = ITER_K / qk;
+
+    // A 128-column tile has 4,608 words, nine pairs per thread. The stride and
+    // every row offset are multiples of 36 words, so alignment holds for every step.
+    const auto copy_y = [&](const int * src) {
+        const int tid = threadIdx.y*warp_size + threadIdx.x;
+        constexpr int nt = nwarps * warp_size;
+        if constexpr (mmq_pair_y<type, J, fallback>) {
+            static_assert(J * MMQ_TILE_Y_K % (2 * nt) == 0);
+#pragma unroll
+            for (int l = 0; l < J * MMQ_TILE_Y_K / 2; l += nt)
+                reinterpret_cast<int2 *>(tile_y)[l + tid] = reinterpret_cast<const int2 *>(src)[l + tid];
+        } else {
+#pragma unroll
+            for (int l = 0; l < J * MMQ_TILE_Y_K; l += nt) tile_y[l + tid] = src[l + tid];
+        }
+    };
 
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
@@ -408,12 +427,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
         {
             const int * by0 = y + (offset_y + ncols_y * (kb0 * qk / ne_block) * sz);
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
-            }
+            copy_y(by0);
         }
 
         __syncthreads();
@@ -424,12 +438,7 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
         {
             const int * by0 = y + (offset_y + ncols_y * ((kb0 * qk / ne_block) * sz + sz));
-#pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
-
-                tile_y[l] = by0[l];
-            }
+            copy_y(by0);
         }
 
         __syncthreads();
@@ -946,6 +955,15 @@ static void launch_mul_mat_q_impl(ggml_backend_cuda_context & ctx, const mmq_arg
 
 template <ggml_type type, int J, bool fallback>
 static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {
+    // A word-offset activation plane uses the existing scalar, bounds-checked
+    // specialization for the same tile. Select it once, outside the K loop.
+    if constexpr (mmq_pair_y<type, J, fallback>) {
+        static_assert(ggml_cuda_mmq_get_I(type, J, true) == ggml_cuda_mmq_get_I(type, J, false));
+        if ((reinterpret_cast<uintptr_t>(args.y) & (alignof(int2) - 1)) != 0) {
+            launch_mul_mat_q<type, J, true>(ctx, args, stream);
+            return;
+        }
+    }
     // A tile size without a config (half of them) has no kernel and no launch code: mul_mat_q_switch_J never picks it.
     if constexpr (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
         GGML_ABORT("mul_mat_q: no config for J=%d", J);
