@@ -180,18 +180,39 @@ def _expert_nvfp4_passthrough_job(args):
 FP16_MIN_NORMAL = 6.103515625e-05
 
 
+def _iq1_m_d(arr: np.ndarray) -> np.ndarray:
+    """IQ1_M blocks (qs[32] qh[16] scales[8]) keep no leading `d`: its 16 fp16 bits are the high nibbles of the four
+    little-endian uint16 sub-scale words at bytes 48..55, word k holding bits 4k..4k+3 (ggml's `iq1m_scale_t`)."""
+    w = arr[:, 48:56].copy().view("<u2")
+    bits = (w[:, 0] >> 12) | ((w[:, 1] >> 12) << 4) | ((w[:, 2] >> 12) << 8) | ((w[:, 3] >> 12) << 12)
+    return bits.astype("<u2").view("<f2")
+
+
+def _set_iq1_m_d(arr: np.ndarray, d16: np.ndarray) -> None:
+    """Write fp16 `d16` back into the four high nibbles, keeping each word's low 12 bits (the 3-bit sub-scales)."""
+    w = arr[:, 48:56].copy().view("<u2")
+    bits = d16.astype("<f2").view("<u2").astype(np.uint16)
+    for k in range(4):
+        w[:, k] = (w[:, k] & np.uint16(0x0FFF)) | (((bits >> np.uint16(4 * k)) & np.uint16(0xF)) << np.uint16(12))
+    arr[:, 48:56] = w.view(np.uint8).reshape(-1, 8)
+
+
 def _fold_scale(buf: bytes, type_name: str, s: float) -> tuple[bytes, int]:
-    """Multiply every block's leading fp16 `d` by the expert's FP32 scale `s` (every stored expert type here starts its
-    block with `ggml_half d`, and the value is linear in d). Returns the blocks and how many d fell below fp16's normal
-    range (they keep fewer bits; reported, not refused)."""
+    """Multiply every block's fp16 `d` by the expert's FP32 scale `s` (the value is linear in d). Every stored expert
+    type here starts its block with `ggml_half d` except IQ1_M, whose d is split over its sub-scale words. Returns the
+    blocks and how many d fell below fp16's normal range (they keep fewer bits; reported, not refused)."""
     bb = BLOCK_GEOMETRY[type_name][1]
     arr = np.frombuffer(buf, dtype=np.uint8).reshape(-1, bb).copy()
-    d = arr[:, :2].copy().view("<f2").astype(np.float32).reshape(-1) * np.float32(s)
-    d16 = d.astype("<f2")
+    iq1_m = type_name == "IQ1_M"
+    d0 = _iq1_m_d(arr) if iq1_m else arr[:, :2].copy().view("<f2").reshape(-1)
+    d16 = (d0.astype(np.float32) * np.float32(s)).astype("<f2")
     if not np.isfinite(d16).all():
         raise S.ConvertError(f"{type_name}: a block scale times {s} is not finite in fp16")
     sub = int(np.count_nonzero((np.abs(d16) < FP16_MIN_NORMAL) & (d16 != 0)))
-    arr[:, :2] = d16.view(np.uint8).reshape(-1, 2)
+    if iq1_m:
+        _set_iq1_m_d(arr, d16)
+    else:
+        arr[:, :2] = d16.view(np.uint8).reshape(-1, 2)
     return arr.tobytes(), sub
 
 
