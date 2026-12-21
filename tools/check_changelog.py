@@ -1,15 +1,33 @@
 #!/usr/bin/env python3
-"""Every release entry in docs/changelog opens with a one-line summary, and the index row carries the same text.
+"""Every release entry in docs/changelog has a one-line summary and the required sections, and its index row the
+same summary.
 
     python3 tools/check_changelog.py                                        # every entry in scope, and its index row
-    python3 tools/check_changelog.py --release TAG [--dir D]                # one release's entry and row (release.yml)
+    python3 tools/check_changelog.py --release TAG [--dir D]                # one release's entry and row
+    python3 tools/check_changelog.py --release TAG --history --repo O/N [--dir D]  # and its history (release.yml)
     python3 tools/check_changelog.py --summary vX.Y.Z --repo O/N [--dir D]  # its summary (release-discord.yml)
     python3 tools/check_changelog.py --body vX.Y.Z --repo O/N [--dir D]     # its GitHub Release body
 
-An entry docs/changelog/X.Y.Z.md starts with the title `# X.Y.Z`, a blank line, then `Summary: <text>` on one line,
-then a blank line. The text is plain sentences (inline code and links count toward the limit) of at most
-SUMMARY_LIMIT characters, and the index row's Summary cell is the same text (a `|` written `\\|` there). The summary
-is what the Discord announcement posts, and the opening line of the GitHub Release body.
+An entry docs/changelog/X.Y.Z.md has these parts, in this order:
+
+    # X.Y.Z
+    (blank)
+    Summary: <text>
+    (blank)
+    an intro paragraph
+    ## Highlights        3 to 6 bullets
+    ## ...               any other sections, named and ordered freely
+    ## Upgrading         not empty ("Nothing to change." when there is nothing)
+    ## Contributors      the last section: @login for each pull request author since the previous release
+
+The summary is plain sentences (inline code and links count toward the limit) of at most SUMMARY_LIMIT characters,
+and the index row's Summary cell is the same text (a `|` written `\\|` there). The summary is what the Discord
+announcement posts, and the opening line of the GitHub Release body.
+
+--history (release.yml, with the repository's history and GitHub's API) also checks that `## Contributors` names as
+`@login` every author of a pull request merged between the previous release tag and this one (a commit subject
+ending in `(#N)`), bots and the repository's owner aside, and that `## Upgrading` names every flag of the previous
+tag's data/flags.toml that no program has any more (as `--name`, `-x`, or the config key `name` in backticks).
 
 --summary and --body point relative links at the files at the tag on GitHub. --dir reads the changelog from another
 folder, such as one taken from the release's tag.
@@ -18,7 +36,9 @@ import argparse
 import pathlib
 import posixpath
 import re
+import subprocess
 import sys
+import tomllib
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CHANGELOG = ROOT / "docs" / "changelog"
@@ -29,6 +49,8 @@ CUTOFF = (0, 10, 0)
 VERSION = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 TAG = re.compile(r"v(\d+\.\d+\.\d+)")
 PREFIX = "Summary: "
+REQUIRED = ("Highlights", "Upgrading", "Contributors")
+HIGHLIGHTS = (3, 6)   # bullets in `## Highlights`
 
 
 class ChangelogError(Exception):
@@ -62,6 +84,48 @@ def summary_of(version: str, entry: str) -> str:
     return text
 
 
+def sections(entry: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    """The lines between the Summary line and the first `## ` heading, and each `## ` section as (name, lines).
+    Lines inside a fenced code block are never headings."""
+    intro, out, fenced = [], [], False
+    for line in entry.split("\n")[3:]:
+        if line.startswith("```"):
+            fenced = not fenced
+        if not fenced and line.startswith("## "):
+            out.append((line[3:].strip(), []))
+        else:
+            (out[-1][1] if out else intro).append(line)
+    return intro, out
+
+
+def structure_problems(version: str, entry: str) -> list[str]:
+    """The required parts of an entry after its Summary line: an intro paragraph, `## Highlights` first with
+    HIGHLIGHTS bullets, any other sections, then `## Upgrading` and `## Contributors` last, neither empty."""
+    where = f"{version}.md"
+    intro, found = sections(entry)
+    names = [name for name, _ in found]
+    out = []
+    if not any(line.strip() for line in intro):
+        out.append(f"{where}: no intro paragraph between the Summary line and the first section")
+    for name in REQUIRED:
+        if names.count(name) != 1:
+            out.append(f"{where}: needs exactly one `## {name}` section (found {names.count(name)})")
+    if out:
+        return out
+    if names[0] != "Highlights":
+        out.append(f"{where}: `## Highlights` must be the first section")
+    if names[-2:] != ["Upgrading", "Contributors"]:
+        out.append(f"{where}: `## Upgrading` and then `## Contributors` must be the last two sections")
+    body = dict(found)
+    bullets = sum(1 for line in body["Highlights"] if line.startswith("- "))
+    if not HIGHLIGHTS[0] <= bullets <= HIGHLIGHTS[1]:
+        out.append(f"{where}: `## Highlights` has {bullets} bullets (it takes {HIGHLIGHTS[0]} to {HIGHLIGHTS[1]})")
+    for name in ("Upgrading", "Contributors"):
+        if not any(line.strip() for line in body[name]):
+            out.append(f"{where}: `## {name}` is empty")
+    return out
+
+
 def index_rows(index: str) -> dict[str, str]:
     """Version -> Summary cell (with `\\|` read as `|`) of every release row in the index."""
     rows = {}
@@ -77,16 +141,18 @@ def release_problems(folder: pathlib.Path, version: str) -> list[str]:
     path = folder / f"{version}.md"
     if not path.is_file():
         return [f"{version}.md: no such entry in {folder}"]
+    entry = path.read_text(encoding="utf-8")
     try:
-        text = summary_of(version, path.read_text(encoding="utf-8"))
+        text = summary_of(version, entry)
     except ChangelogError as e:
         return [str(e)]
+    out = structure_problems(version, entry)
     row = index_rows((folder / "index.md").read_text(encoding="utf-8")).get(version)
     if row is None:
-        return [f"index.md: no row for {version}"]
-    if row != text:
-        return [f"index.md: the Summary cell of {version} is not the entry's summary"]
-    return []
+        out.append(f"index.md: no row for {version}")
+    elif row != text:
+        out.append(f"index.md: the Summary cell of {version} is not the entry's summary")
+    return out
 
 
 def problems(folder: pathlib.Path) -> list[str]:
@@ -144,6 +210,97 @@ def body(folder: pathlib.Path, tag: str, repo: str) -> str:
     return "\n".join(absolute_links(line, tag, repo) for line in lines)
 
 
+# --- history checks (release.yml only: they need the tags, the commits between them and GitHub's pull requests) ---
+
+def previous_tag(tags: list[str], tag: str) -> str:
+    """The highest release tag vX.Y.Z below `tag`."""
+    mine = version_of(release_version(tag))
+    older = [t for t in tags if TAG.fullmatch(t) and version_of(t[1:]) < mine]
+    if not older:
+        raise ChangelogError(f"{tag}: no earlier release tag")
+    return max(older, key=lambda t: version_of(t[1:]))
+
+
+def pr_numbers(subjects: list[str]) -> list[int]:
+    """The pull requests that landed as these commits: a subject ending in `(#N)`, as a squash merge writes it."""
+    return sorted({int(m.group(1)) for s in subjects if (m := re.search(r"\(#(\d+)\)$", s.strip()))})
+
+
+def is_bot(login: str, kind: str) -> bool:
+    return kind == "Bot" or login.endswith("[bot]")
+
+
+def missing_contributors(section: str, authors: list[tuple[str, str]], owner: str) -> list[str]:
+    """The pull request authors, as (login, account type), that `## Contributors` does not name as `@login`.
+    Bots and the repository's owner are not listed."""
+    want = {login for login, kind in authors if not is_bot(login, kind) and login.lower() != owner.lower()}
+    return sorted((x for x in want if not re.search(rf"@{re.escape(x)}(?![\w-])", section, re.IGNORECASE)),
+                  key=str.lower)
+
+
+def flag_spellings(toml_text: str) -> set[str]:
+    """Every flag of data/flags.toml, as it is typed (`--name`, or `-x` for a short option), over all programs."""
+    out = set()
+    for program in tomllib.loads(toml_text).values():
+        for name, entry in program.items():
+            if isinstance(entry, dict) and "flag" in entry:
+                out.add(name if name.startswith("-") else "--" + name)
+                if isinstance(entry["flag"], dict) and "short" in entry["flag"]:
+                    out.add(entry["flag"]["short"])
+    return out
+
+
+def unnamed_removed_flags(section: str, old_toml: str, new_toml: str) -> list[str]:
+    """Flags in the previous release's data/flags.toml and in no program of this one's that `## Upgrading` does not
+    name (as `--name`, or as the config key `name` in backticks)."""
+    gone = flag_spellings(old_toml) - flag_spellings(new_toml)
+    return sorted(f for f in gone
+                  if not re.search(rf"(?<![\w-])({re.escape(f)}|`{re.escape(f.lstrip('-'))}`)(?![\w-])", section))
+
+
+def history_problems(version: str, entry: str, old_toml: str, new_toml: str, authors: list[tuple[str, str]],
+                     owner: str, previous: str) -> list[str]:
+    body = dict(sections(entry)[1])
+    out = []
+    missing = missing_contributors("\n".join(body["Contributors"]), authors, owner)
+    if missing:
+        out.append(f"{version}.md: `## Contributors` does not name these authors of pull requests merged since "
+                   f"{previous}: " + ", ".join("@" + m for m in missing))
+    gone = unnamed_removed_flags("\n".join(body["Upgrading"]), old_toml, new_toml)
+    if gone:
+        out.append(f"{version}.md: `## Upgrading` does not name these flags removed since {previous}: "
+                   + ", ".join(gone))
+    return out
+
+
+def run(*cmd: str) -> str:
+    return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+
+
+def pr_author(repo: str, number: int) -> tuple[str, str] | None:
+    """(login, account type) of pull request `number`, or None when the number is an issue."""
+    r = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}", "--jq", "[.user.login, .user.type] | @tsv"],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        if "HTTP 404" in r.stderr:
+            return None
+        raise ChangelogError(f"gh api repos/{repo}/pulls/{number}: {r.stderr.strip()}")
+    login, kind = r.stdout.strip().split("\t")
+    return login, kind
+
+
+def release_history_problems(folder: pathlib.Path, tag: str, repo: str) -> list[str]:
+    """history_problems for `tag`, from the git repository in the working directory and GitHub."""
+    version = release_version(tag)
+    previous = previous_tag(run("git", "tag", "--list", "v*").split(), tag)
+    subjects = run("git", "log", "--format=%s", f"{previous}..{tag}").splitlines()
+    authors = [a for n in pr_numbers(subjects) if (a := pr_author(repo, n))]
+    return history_problems(version, (folder / f"{version}.md").read_text(encoding="utf-8"),
+                            run("git", "show", f"{previous}:data/flags.toml"),
+                            run("git", "show", f"{tag}:data/flags.toml"),
+                            authors, repo.split("/")[0], previous)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--dir", type=pathlib.Path, default=CHANGELOG, help="the changelog folder (docs/changelog)")
@@ -151,11 +308,15 @@ def main() -> int:
     mode.add_argument("--release", metavar="TAG", help="check one release's entry and index row")
     mode.add_argument("--summary", metavar="TAG", help="print one release's summary")
     mode.add_argument("--body", metavar="TAG", help="print one release's GitHub Release body")
-    ap.add_argument("--repo", help="OWNER/NAME, for the links of --summary and --body")
+    ap.add_argument("--history", action="store_true",
+                    help="with --release: also check Contributors and Upgrading against git and GitHub")
+    ap.add_argument("--repo", help="OWNER/NAME, for the links of --summary and --body and for --history")
     args = ap.parse_args()
     try:
-        if (args.summary or args.body) and not args.repo:
-            ap.error("--summary and --body need --repo")
+        if (args.summary or args.body or args.history) and not args.repo:
+            ap.error("--summary, --body and --history need --repo")
+        if args.history and not args.release:
+            ap.error("--history needs --release")
         if args.summary:
             print(absolute_links(summary(args.dir, args.summary), args.summary, args.repo))
             return 0
@@ -171,6 +332,8 @@ def main() -> int:
                 print(f"{args.release}: written before the Summary line; not checked")
                 return 0
             found = release_problems(args.dir, version)
+            if args.history and not found:
+                found = release_history_problems(args.dir, args.release, args.repo)
         else:
             found = problems(args.dir)
     except ChangelogError as e:

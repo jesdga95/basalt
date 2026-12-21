@@ -1,4 +1,6 @@
-"""Tests for check_changelog: the Summary line's place and length, the index row, the cutoff, the release body."""
+"""Tests for check_changelog: the Summary line's place and length, the required sections, the index row, the cutoff,
+the release body, and the history checks (Contributors against pull request authors, Upgrading against removed
+flags)."""
 import subprocess
 import sys
 import tempfile
@@ -14,10 +16,14 @@ TEXT = "Model X runs, with images and `--kv int8`; [read more](../models/x.md) |
 OLD_ROW = "| [0.10.0](0.10.0.md) | 2026-12-19 | An old row, not the entry's summary. |"
 
 
-def entry(version: str, summary: str | None = TEXT) -> str:
+INTRO = "2026-12-20. Taken from `main`: [building](../building.md), [0.10.0](0.10.0.md#fixes).\n"
+HIGHLIGHTS = "## Highlights\n\n- One.\n- Two.\n- Three.\n"
+TAIL = "## Fixes\n\n- A fix.\n\n## Upgrading\n\nNothing to change.\n\n## Contributors\n\n@alice, @Bob-2 and Carol.\n"
+
+
+def entry(version: str, summary: str | None = TEXT, rest: str = INTRO + "\n" + HIGHLIGHTS + "\n" + TAIL) -> str:
     head = f"# {version}\n\n" + (f"Summary: {summary}\n\n" if summary is not None else "")
-    intro = "2026-12-20. Taken from `main`: [building](../building.md), [0.10.0](0.10.0.md#fixes)."
-    return head + intro + "\n\n## Fixes\n\n- One.\n"
+    return head + rest
 
 
 def row(version: str, summary: str = TEXT) -> str:
@@ -119,7 +125,107 @@ class Checker(unittest.TestCase):
         self.assertEqual(cc.body(self.dir, "v0.10.1", "o/n"),
                          TEXT.replace("../models/x.md", base + "models/x.md") + "\n\n"
                          f"2026-12-20. Taken from `main`: [building]({base}building.md), "
-                         f"[0.10.0]({base}changelog/0.10.0.md#fixes).\n\n## Fixes\n\n- One.\n")
+                         f"[0.10.0]({base}changelog/0.10.0.md#fixes).\n\n" + HIGHLIGHTS + "\n" + TAIL)
+
+
+class Structure(unittest.TestCase):
+    def found(self, rest: str) -> list[str]:
+        return cc.structure_problems("0.10.1", entry("0.10.1", rest=rest))
+
+    def test_the_skeleton_passes_with_any_sections_between_highlights_and_upgrading(self):
+        self.assertEqual(self.found(INTRO + "\n" + HIGHLIGHTS + "\n## Server\n\n### Fixes\n\n- x\n\n" + TAIL), [])
+        self.assertEqual(self.found(INTRO + "\n" + HIGHLIGHTS + "\n" + TAIL[TAIL.index("## Upgrading"):]), [])
+
+    def test_no_intro_fails(self):
+        self.assertEqual(self.found("\n" + HIGHLIGHTS + "\n" + TAIL),
+                         ["0.10.1.md: no intro paragraph between the Summary line and the first section"])
+
+    def test_a_missing_or_doubled_required_section_fails(self):
+        for name in cc.REQUIRED:
+            with self.subTest(name=name):
+                rest = (INTRO + "\n" + HIGHLIGHTS + "\n" + TAIL).replace(f"## {name}\n", "## Other\n")
+                self.assertEqual(self.found(rest), [f"0.10.1.md: needs exactly one `## {name}` section (found 0)"])
+        twice = INTRO + "\n" + HIGHLIGHTS + "\n" + HIGHLIGHTS + "\n" + TAIL
+        self.assertEqual(self.found(twice), ["0.10.1.md: needs exactly one `## Highlights` section (found 2)"])
+
+    def test_the_order_is_highlights_first_upgrading_and_contributors_last(self):
+        self.assertEqual(self.found(INTRO + "\n## Models\n\n- x\n\n" + HIGHLIGHTS + "\n" + TAIL),
+                         ["0.10.1.md: `## Highlights` must be the first section"])
+        swapped = TAIL.replace("## Upgrading\n\nNothing to change.\n\n", "") + "\n## Upgrading\n\nNothing.\n"
+        self.assertEqual(self.found(INTRO + "\n" + HIGHLIGHTS + "\n" + swapped),
+                         ["0.10.1.md: `## Upgrading` and then `## Contributors` must be the last two sections"])
+
+    def test_highlights_take_three_to_six_bullets(self):
+        for n, ok in ((2, False), (3, True), (6, True), (7, False)):
+            with self.subTest(n=n):
+                hl = "## Highlights\n\nA line of prose.\n\n" + "".join(f"- {i}.\n  more of {i}.\n" for i in range(n))
+                self.assertEqual(self.found(INTRO + "\n" + hl + "\n" + TAIL), [] if ok else
+                                 [f"0.10.1.md: `## Highlights` has {n} bullets (it takes 3 to 6)"])
+
+    def test_empty_upgrading_or_contributors_fails(self):
+        for name in ("Upgrading", "Contributors"):
+            with self.subTest(name=name):
+                rest = INTRO + "\n" + HIGHLIGHTS + "\n## Upgrading\n\n" + (
+                    "\n" if name == "Upgrading" else "Nothing to change.\n\n") + "## Contributors\n" + (
+                    "\n@a\n" if name == "Upgrading" else "\n")
+                self.assertEqual(self.found(rest), [f"0.10.1.md: `## {name}` is empty"])
+
+    def test_a_heading_inside_a_code_block_is_not_a_section(self):
+        rest = INTRO + "\n" + HIGHLIGHTS + "\n```\n## Upgrading\n```\n\n" + TAIL
+        self.assertEqual(self.found(rest), [])
+
+
+OLD_FLAGS = """
+[engine]
+model.flag = {value = "FILE", type = "string"}
+kv-pool.flag = {value = "N", type = "string"}
+threads.flag = {value = "N", type = "int", short = "-t"}
+moved.flag = {type = "string"}
+[server]
+pool-affinity.flag = {value = "P", type = "string"}
+pool-affinity.help = "x"
+"""
+NEW_FLAGS = """
+[engine]
+model.flag = {value = "FILE", type = "string"}
+threads.flag = {value = "N", type = "int"}
+[server]
+moved.flag = {type = "string"}
+"""
+
+
+class History(unittest.TestCase):
+    def test_the_previous_tag_is_the_highest_release_below(self):
+        tags = ["v0.9.0", "v0.10.0", "v0.10.1", "v0.11.0", "v0.10.1-issue3", "v0.1.40.1", "v0.2.0"]
+        self.assertEqual(cc.previous_tag(tags, "v0.10.1"), "v0.10.0")
+        self.assertEqual(cc.previous_tag(tags, "v0.11.0"), "v0.10.1")
+        with self.assertRaisesRegex(cc.ChangelogError, "no earlier release tag"):
+            cc.previous_tag(["v0.11.0"], "v0.11.0")
+
+    def test_pull_requests_are_the_subjects_ending_in_a_number(self):
+        subjects = ["serve: x (#3707)", "kernels: y", "web: z (#12) ", "test: fixes #9 later", "a (#3707)"]
+        self.assertEqual(cc.pr_numbers(subjects), [12, 3707])
+
+    def test_every_author_but_bots_and_the_owner_is_named(self):
+        authors = [("alice", "User"), ("bob-2", "User"), ("dave", "User"), ("dependabot[bot]", "Bot"),
+                   ("helper", "Bot"), ("Owner", "User"), ("al", "User")]
+        self.assertEqual(cc.missing_contributors("@alice, @Bob-2 and Carol.", authors, "owner"), ["al", "dave"])
+
+    def test_removed_flags_must_be_named_in_upgrading(self):
+        self.assertEqual(cc.unnamed_removed_flags("", OLD_FLAGS, NEW_FLAGS), ["--kv-pool", "--pool-affinity", "-t"])
+        named = "`--kv-pool` is gone; the key `pool-affinity` is gone; `-t` is now `--threads`."
+        self.assertEqual(cc.unnamed_removed_flags(named, OLD_FLAGS, NEW_FLAGS), [])
+        self.assertEqual(cc.unnamed_removed_flags("--kv-pool-size; pool-affinity; -tx", OLD_FLAGS, NEW_FLAGS),
+                         ["--kv-pool", "--pool-affinity", "-t"])
+
+    def test_history_problems_name_what_is_missing(self):
+        text = entry("0.10.1")
+        authors = [("alice", "User"), ("dave", "User")]
+        self.assertEqual(cc.history_problems("0.10.1", text, OLD_FLAGS, NEW_FLAGS, authors, "o", "v0.10.0"), [
+            "0.10.1.md: `## Contributors` does not name these authors of pull requests merged since v0.10.0: @dave",
+            "0.10.1.md: `## Upgrading` does not name these flags removed since v0.10.0: --kv-pool, --pool-affinity, -t",
+        ])
+        self.assertEqual(cc.history_problems("0.10.1", text, NEW_FLAGS, NEW_FLAGS, authors[:1], "o", "v0.10.0"), [])
 
 
 class Command(unittest.TestCase):
