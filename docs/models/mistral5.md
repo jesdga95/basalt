@@ -109,10 +109,12 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   growing KV cache can reclaim the copies. A fixed expert placement disables the extra copies.
   A long prompt can reuse a finished staging bank to refill the drafter while the last layer runs.
   If the split buffers do not fit, the ordinary staging path stays available.
-- **Prompt staging** normally copies off-card experts two layers ahead. An eligible single text chunk can
-  reuse complete layers from decode and transfer only the missing experts it needs. Eight warps group
-  routes by expert in stable pair order. Two small offset tables track ready and late experts without
-  storing another expert ID per pair. With enough independent transfers, a pool with AVX-512, VNNI and
+- **Prompt staging** normally copies off-card experts two layers ahead. For a single text chunk above
+  10,240 rows with one slot and RAM staging, the first router queues the initial two copies after the
+  dense blocks have been submitted. Joined passes, draft refill, peer and file transfers keep their
+  existing schedule. Eligible shorter chunks can reuse complete layers from decode and transfer only
+  the missing experts they need. Eight warps group routes by expert in stable pair order. Two small
+  offset tables track ready and late experts. With enough independent transfers, a pool with AVX-512, VNNI and
   VBMI can compute small groups using the device's quantized inputs.
   The host takes up to eight rows per active worker, capped at 128 rows per layer. Unsupported groups and
   interrupted batches run on the GPU. Peer devices and file spill retain the ordinary staging path.

@@ -140,6 +140,7 @@ private:
     void mlp_ready(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
+    void issue_initial();
     void issue(int l);
     void stage_selected(int l, const int32_t* bounds, bool retry = false);
     int stage_active(int l, int rows, cudaStream_t st);
@@ -182,6 +183,7 @@ private:
         return refill_.ptr(draft_stage_, staging_, stage_n_, b, k, m_.stage_slot());
     }
     void refill_draft();
+    bool first_pending_ = false;
     int selective_rows_ = 0;   // zero for the ordinary two-layer pipeline
     int pending_ = -1, late_blocks_ = 0;
     struct Staged {

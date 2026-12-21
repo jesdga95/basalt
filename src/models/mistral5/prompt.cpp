@@ -537,6 +537,11 @@ static void require_stage(cudaError_t rc) {
     if (rc != cudaSuccess) throw std::runtime_error(std::string("staging prompt experts: ") + cudaGetErrorString(rc));
 }
 
+void PromptPath::issue_initial() {
+    for (int l = 0; l < std::min(2, m_.geo().n_moe); ++l) issue(l);
+    first_pending_ = false;
+}
+
 void PromptPath::issue(int l) {
     const int b = l & 1;
     require_stage(cudaStreamWaitEvent(copy_, done_[b], 0));
@@ -715,6 +720,7 @@ void PromptPath::refill_draft() {
 }
 
 void PromptPath::start(cudaStream_t st, int solo_rows, bool last) {
+    first_pending_ = false;
     refill_done_ = false;
     refill_last_ = last && draft_stage_;
     assisted_ = false;
@@ -759,7 +765,11 @@ void PromptPath::start(cudaStream_t st, int solo_rows, bool last) {
     }
     cudaEventRecord(done_[0], st);   // the chunk before's last reads of the staging come first
     cudaEventRecord(done_[1], st);
-    for (int l = 0; l < std::min(2, m_.geo().n_moe); ++l) issue(l);
+    // A first kernel load can wait on the copy stream. For one large text chunk,
+    // submit the dense blocks before queuing the first two layers at the router.
+    first_pending_ = solo_rows > kSelectiveRows && m_.slots() == 1 && tier->peers().empty() &&
+                     !tier->spill().experts && !joined_ && !draft_stage_;
+    if (!first_pending_) issue_initial();
 }
 
 // The one-matrix plan of a chunk's `rows` rows (bounds {0, rows} and its GEMM blocks), written when the rows change.
@@ -868,6 +878,7 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
                        const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st, bool packed) {
     const Geometry& g = m_.geo();
     const int64_t E = g.n_embd, n = (int64_t) rows * E;
+    if (first_pending_) issue_initial();
     const auto* hi = packed ? reinterpret_cast<const uint16_t*>(x) : xb_;
     if (!packed) bk::f32_to_bf16_bulk(x, xb_, n, st);
     gemm_xb(lat_down, g.n_latent, E, hi, rows, lat, g.n_latent, false, st);
