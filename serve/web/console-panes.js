@@ -135,21 +135,35 @@ function slotsDown(total) {
     + `<section><h4>${esc(BTI18N.t('slots.context'))}</h4><div class="big"><b>-</b></div><div class="vis">${seg([])}</div></section></div></article>`;
   return `<div class="sdown"><div class="scards n${n}">${Array.from({ length: n }, (_, k) => card(k)).join("")}</div></div>`;
 }
+// one row per replica of a pool: its GPU, live state, slots busy and decode rate
+function replicaRows(replicas) {
+  if (!replicas || !replicas.length) return "";
+  return `<div class="reps">${replicas.map(r => {
+    const s = r.slots || {}, hot = r.state === "generating" || r.state === "reading";
+    const total = num(s.total) ? s.total : 0, active = num(s.active) ? s.active : 0;
+    const slots = !total ? "" : active ? BTI18N.t('hero.slotsBusy', { total, active }) : BTI18N.t('hero.slotsIdle', { total });
+    return `<div class="rep"><span class="gp">${esc(BTI18N.t('hardware.thGpu'))} ${esc(r.gpu)}</span>`
+      + `<span class="st${hot ? " hot" : ""}">${esc(BTI18N.stateLabel(r.state))}</span>`
+      + `<span class="sb">${esc(slots)}</span>`
+      + `<span class="rt">${num(r.tok_s) ? `${fmt(r.tok_s, 1)} ${esc(BTI18N.t('slots.tokS'))}` : "-"}</span></div>`;
+  }).join("")}</div>`;
+}
 // with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
-function drawSlots(all, allSeries, reqs, total, pool) {
+function drawSlots(all, allSeries, reqs, total, pool, replicas = []) {
+  const reps = replicaRows(replicas), pane = body => html($("#p-slots"), reps ? `<div class="slp">${reps}${body}</div>` : body);
   const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
   all.forEach((s, k) => { series[s.id] = allSeries[k]; });
   const n = slots.length;
-  if (!all.length) return html($("#p-slots"), slotsDown(total));
-  if (!n) return html($("#p-slots"), `<div class="sidle"><b>${esc(BTI18N.t('slots.noSlotsInUse'))}</b><span> ${esc(BTI18N.t('slots.slotsAvailable', { total }))}</span></div>`);
-  if (n > 4) return html($("#p-slots"), slotRows(slots, series));
+  if (!all.length) return pane(slotsDown(total));
+  if (!n) return pane(`<div class="sidle"><b>${esc(BTI18N.t('slots.noSlotsInUse'))}</b><span> ${esc(BTI18N.t('slots.slotsAvailable', { total }))}</span></div>`);
+  if (n > 4) return pane(slotRows(slots, series));
   // the strips' axis covers each card's number too, so an idle strip's axis is not under it
   const shown = slots.map(s => s.is_processing ? s.tok_s : (mine(reqs, s)[0] || {}).decode_tok_s).filter(num);
   const max = nice(Math.max(20, ...shown, ...series.flatMap(a => a.filter(num)))), size = n === 1 ? "full" : n === 2 ? "half" : "quarter";
   // one column per section any slot shows
   const draft = slots.some(drafts), hit = slots.some(s => s.hit != null);
   const want = { draft, hit, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
-  html($("#p-slots"), `<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
+  pane(`<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
 
 /* ---- Requests: queue and history | tokens per request | last and best, cache | totals ---- */
