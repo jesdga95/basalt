@@ -92,6 +92,7 @@ struct ConversationPrefix {
     ConversationBuffer storage;
     size_t shared = 0;
     bool valid = true;
+    bool host_copy = false;   // immutable full host segments, never lent to a device
 };
 
 struct ConversationKv {
@@ -178,6 +179,18 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     return true;
 }
 
+// Non-owning for the duration of a park. The caller keeps any named prefix alive.
+// Charge all per-image overhead, even when the same payload is already resident.
+struct ConversationCharge {
+    size_t bytes;
+    const ConversationPrefix* prefix;
+    ConversationCharge(size_t n = 0, const ConversationPrefix* p = nullptr)
+        : bytes(n), prefix(p && p->host_copy && p->storage.size() <= n ? p : nullptr) {}
+    size_t beside(const ConversationPrefix* other) const {
+        return prefix && prefix == other ? bytes - prefix->storage.size() : bytes;
+    }
+};
+
 struct SavedConversation {
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
@@ -197,6 +210,12 @@ struct SavedConversation {
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
+
+    const ConversationPrefix* host_prefix() const {
+        return stage_images.empty() && kv.size() == 1 && kv[0].prefix && kv[0].prefix->host_copy
+            ? kv[0].prefix.get() : nullptr;
+    }
+    ConversationCharge charge() const { return {bytes(), from_slot ? nullptr : host_prefix()}; }
 
     size_t bytes() const {
         size_t n = live.bytes() + checkpoints.capacity() * sizeof(ConversationCheckpoint) +
@@ -512,14 +531,23 @@ public:
     // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
-    bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0) {
-        held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
-        if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
+    bool make_room(ConversationCharge incoming, ConversationCharge held = {}, size_t warm_credit = 0) {
+        const size_t reserved = budget_room_held(held.bytes, warm_credit, prefault_bytes());
+        const size_t add = incoming.beside(held.prefix);
+        if (!enabled() || reserved > budget_ || add > budget_ - reserved) return false;
+        const size_t room = budget_ - reserved - add;
+        // The restoring image and the capture may also share with different parked
+        // images. Recheck both after each eviction, including the last resident owner.
+        auto over = [&]() {
+            const size_t common = resident(held.prefix) +
+                                  (held.prefix == incoming.prefix ? 0 : resident(incoming.prefix));
+            return accounted_bytes() - common > room;
+        };
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation is evicted (the
         // RAM-shed contract). Eviction then runs on the same currency admission uses - accounted_bytes(), retained
         // K/V included - so a slot whose K/V was accounted at admission is counted when making room.
-        if (accounted_bytes() > budget_ - held - incoming) drop_reuse();
-        while (entries_.size() - slot_count_ >= slots_ || accounted_bytes() > budget_ - held - incoming) {
+        if (over()) drop_reuse();
+        while (entries_.size() - slot_count_ >= slots_ || over()) {
             if (evict_oldest(false)) continue;
             if (evict_oldest(true)) continue;
             break;
@@ -668,20 +696,33 @@ public:
         return freed;
     }
 
-    bool put(SavedConversation&& image, size_t held = 0) {
-        const size_t n = image.bytes();
-        if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
+    bool put(SavedConversation&& image, ConversationCharge held = {}) {
+        const ConversationCharge n{image.bytes(), image.host_prefix()};
+        if (!enabled() || held.bytes > budget_ || n.beside(held.prefix) > budget_ - held.bytes) return false;
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
         image.from_slot = false;
         image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
+        const size_t add = n.bytes - resident(n.prefix);
         entries_.push_back(std::move(image));
-        bytes_ += n;
+        bytes_ += add;
         lock_image(entries_.back(), true);
         return true;
     }
 
 private:
+    // Only payloads with identical ownership qualify. Entries are few, and normal
+    // images take the null branch. Other users need not belong to this cache.
+    size_t resident(const ConversationPrefix* p) const {
+        if (p)
+            for (const auto& e : entries_)
+                if (!e.from_slot && e.host_prefix() == p) return p->storage.size();
+        return 0;
+    }
+    size_t departing(const SavedConversation& e) const {
+        const ConversationCharge n = e.charge();
+        return n.bytes - resident(n.prefix);
+    }
     /// All budgeted and idle-slot parks, plus retained K/V admitted into the remaining space.
     size_t accounted_bytes() const { return bytes_ + reuse_.bytes(); }
     std::shared_ptr<std::atomic<size_t>> prefault_reserved_;
@@ -694,9 +735,7 @@ private:
                 b.visit(0, b.size(), [&](const uint8_t* p, size_t n, size_t) { fn(p, n); return true; });
             };
             for (const auto& l : kv) {
-                // Each image is budgeted in full. Lock the common storage
-                // once while any parked image still references it, including
-                // partial and refused locks.
+                // Lock shared storage once, including partial and refused locks.
                 if (l.prefix) {
                     const auto* p = l.prefix.get();
                     if (on) {
@@ -756,12 +795,12 @@ private:
     void drop_reuse() { freed_ += reuse_.bytes(); reuse_ = {}; }
     void drop_image(SavedConversation& gone, size_t recycle_limit, bool replace_pool = true) {
         recycle_slot(std::move(gone), recycle_limit, replace_pool);
-        freed_ += gone.bytes();
+        freed_ += departing(gone);
     }
     // Remove an entry's accounting and unlock its ranges on any kind of departure.
     void forget(const SavedConversation& e) {
         lock_image(e, false);
-        const size_t n = e.bytes();
+        const size_t n = departing(e);
         bytes_ -= n;
         if (e.from_slot) { slot_bytes_ -= n; --slot_count_; }
     }

@@ -282,6 +282,19 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
     return save_branch_cells(kv, positions, pool, 0, false);
 }
 
+std::shared_ptr<core::ConversationPrefix> Session::park_prefix(int64_t positions, int64_t kept) const {
+    if (m_.slots() != 1 || positions <= 0 || positions > backed_) return {};
+    auto p = branch_.lock();
+    if (!p || !p->host_copy || !p->valid || p->shared) return {};
+    // Saving the running state settles the previous window first. Protect
+    // its predecessor too, since a new token supplies the preceding MTP key.
+    const int64_t start = win_rows_ ? std::min(positions, win_pos_) : positions;
+    const size_t n = p->storage.size();
+    if (start < 1 || n > cells_bytes(std::min(shared_end_, start - 1)) ||
+        n < park::lendable(positions, kept, cs_, SIZE_MAX) || n >= cells_bytes(positions)) return {};
+    return p;
+}
+
 size_t Session::replaceable_segments(int64_t positions) const {
     return m_.slots() == 1 ? cells_bytes(positions) / core::ConversationBuffer::segment_bytes : 0;
 }
@@ -323,6 +336,7 @@ model::Result Session::save_branch_cells(std::vector<core::ConversationKv>& kv, 
             k.prefix->storage.resize_for_overwrite(want);
             if (!park::read(k.prefix->storage, cells_, stream_, workers, running_bytes()))
                 return {model::Status::Error, "mistral5: reading the branch prefix failed"};
+            k.prefix->host_copy = true;
         }
     }
     const size_t shared = k.prefix ? k.prefix->storage.size() : fresh;

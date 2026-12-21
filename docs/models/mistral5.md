@@ -67,7 +67,8 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   read may keep a ready set of decode copies instead. Grouping a tail into a prompt pass can change
   [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
 - **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. An in-memory
-  conversation can share complete KV segments with its matching prefix. Before a write or unmap, the engine
+  conversation can share complete KV segments with its matching prefix. The RAM cache counts an
+  immutable host copy once across branches and still reserves space for a full capture. Before a write or unmap, the engine
   preserves any bytes the parked conversation still needs. With enough cache slots and scratch space,
   a staged read can save a midpoint for later edits, including one in the last pass of a long document.
   An early edit may require a full read.

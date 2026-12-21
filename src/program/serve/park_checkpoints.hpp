@@ -22,7 +22,8 @@ inline bool can_handoff_checkpoints(const std::vector<core::ConversationCheckpoi
 // The outgoing saves are settled before parking. Keep the original order,
 // stamps and anchors. Budget the used count, not the live vector's capacity.
 // ConversationCache::put consumes its image only on success.
-inline bool put_ram_image(core::ConversationCache& cache, core::SavedConversation&& image, size_t held,
+inline bool put_ram_image(core::ConversationCache& cache, core::SavedConversation&& image,
+                          core::ConversationCharge held,
                           std::vector<core::ConversationCheckpoint>* give, size_t& bytes) {
     if (give)
         image.checkpoints.assign(std::make_move_iterator(give->begin()), std::make_move_iterator(give->end()));

@@ -505,7 +505,8 @@ Flow Request::restore() {
         }
     }
     if (!keep_document && !skip_untiered && (!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+        !runtime_.park_current(incoming ? incoming->charge() : basalt::core::ConversationCharge{},
+                               incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
