@@ -147,8 +147,15 @@ const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_resident <= 0) return "--kv-disk requires an explicit positive --kv-resident value (minimum 20480)";
     if (o.kv_resident < basalt::core::qsa_kv_resident_min())
         return "--kv-disk requires --kv-resident >= 20480";
-    if (o.max_running > 1 || o.batch > 1)
-        return "--kv-disk currently supports only a single active conversation (--max-running 1)";
+    // Multiple slots are supported: each Session owns its own KvDiskBacking (independent file, ring,
+    // staging and scale tables) and the memory planner charges the tier once per slot.  The strict
+    // constraints that make concurrent slots safe are enforced below and in the tier itself:
+    //   - conversation park/restore is off (disk-backed KV has no snapshot);
+    //   - no split mode (one backing file per card is not a split tier);
+    //   - cross-slot cell copies are disabled for kv-disk (serve/session.cpp copies_cells), so no slot
+    //     ever reuses another slot's resident cells while its own disk tier points elsewhere;
+    //   - each session keeps its own prefill stage pool and CUDA stream, so concurrent stages cannot
+    //     overwrite one another.
     if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
         return "--kv-disk does not support conversation parking/restoration (--conversation-cache-mib / --conversation-cache-disk-mib)";
     if (split_mode || o.diag_gpu_same) return "--kv-disk does not support --gpu-mode split";
