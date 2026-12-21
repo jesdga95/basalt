@@ -1,7 +1,7 @@
 // tests/models/qwen4exp/kernels/qsa_scores_parity.cpp - the decode indexer (block scores, then the cluster top-k): the scores bitwise against
 // the per-block reference kernel and within double-precision error of a CPU reference, at the real indexer geometry (tails
-// with and without cells, solo and segmented windows); a row's scores the
-// same in every window width; the selection identical to the reference top-k on continuous, tied and equal scores; then
+// with and without cells, solo and segmented windows). A row must score the same at every window width. Selection
+// must match the reference top-k on continuous, tied and equal scores. The last section prints
 // a microbench line per kernel with the keys warm in L2 and flushed from it.
 //   qsa_scores_parity [iters]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
 
     prompt_scores(st);
     struct Case { const char* label; int nq; std::vector<int> nbid; std::vector<int> nkv; };
-    const std::vector<Case> cases = {
+    std::vector<Case> cases = {
         {"1 row, 12.5k blocks, tail", 1, {12500}, {50003}},
         {"3 rows, tail and none", 3, {12500, 12501, 12501}, {50003, 50004, 50006}},
         {"8 rows, mixed lengths", 8, {16000, 100, 31, 32, 33, 8000, 12500, 1}, {64001, 401, 126, 129, 134, 32002, 50000, 4}},
@@ -158,6 +158,13 @@ int main(int argc, char** argv) {
         {"7 rows at 131K and short", 7, {32766, 32766, 1000, 32767, 0, 32767, 32768}, {131064, 131065, 4001, 131068, 2, 131071, 131072}},
         {"8 rows at 131K", 8, {32761, 32762, 32763, 32764, 32765, 32766, 32767, 32768}, {131044, 131049, 131053, 131058, 131061, 131066, 131070, 131072}},
     };
+    // Span the change from selecting every key to ranking blocks, including partial final blocks.
+    Case& wide = cases.emplace_back(Case{"wide, selection threshold", solo_rows, {}, {}});
+    for (int i = 0; i < solo_rows; ++i) {
+        const int cells = (int) S_.idx_top_k - solo_rows / 2 + i;
+        wide.nkv.push_back(cells);
+        wide.nbid.push_back(cells / R);
+    }
     for (const Case& c : cases) {
         std::vector<float> q((size_t) c.nq * IQ * ID);
         for (auto& x : q) x = nd(rng);
@@ -165,7 +172,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < c.nq; ++i) {
             steps[i * k::kStepCount + k::kStepNKv] = c.nkv[i];
             steps[i * k::kStepCount + k::kStepNBid] = c.nbid[i];
-            steps[i * k::kStepCount + k::kStepWidth] = 1;   // not the identity: scores are written
+            steps[i * k::kStepCount + k::kStepWidth] = c.nq == solo_rows ? (int) k::qsa_selection_width(c.nkv[i], S_) : 1;
         }
         up(d_q, q);
         up(d_steps, steps);
