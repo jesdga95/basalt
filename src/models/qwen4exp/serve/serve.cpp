@@ -268,8 +268,12 @@ void Engine::state_kv_ceiling() {
     for (int k = 0; k <= (int) stages.size(); ++k) {
         if (k > 0) kv_room_info += " ";
         const int dev = k == 0 ? 0 : stages[(size_t) k - 1]->dev;
-        kv_room_info += basalt::core::kv_room_word(basalt::core::LoadProgress::cuda(dev),
-                                                   (uint64_t) kv_ceiling_side(kv_side(k), c.cells).grow_bytes, c.cells);
+        const std::string target = basalt::core::LoadProgress::cuda(dev);
+        kv_room_info += basalt::core::kv_room_word(target, (uint64_t) kv_ceiling_side(kv_side(k), c.cells).grow_bytes, c.cells);
+        if ((size_t) k < kv_pools.size() && kv_pools[(size_t) k] != nullptr) {
+            if (const uint64_t held = kv_pools[(size_t) k]->reservoir.floor_bytes(); held > 0)
+                kv_room_info += " " + basalt::core::kv_floor_word(target, held);
+        }
     }
 }
 
