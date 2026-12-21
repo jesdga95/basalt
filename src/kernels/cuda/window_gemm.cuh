@@ -490,13 +490,14 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         if (col < T && (TM || r < rows))
                             part[col * a.part_rows + r + (kPair && mt >= kTiles ? rows : 0)] = acc[mt][t][j];
                     }
-            __threadfence();
+            // The first barrier hands the slice to the ticket writer. Device-scope release publishes it,
+            // and the last ticket acquires every preceding slice before the second barrier.
             __syncthreads();
-            if (threadIdx.x == 0) last = atomicAdd(gtick + tile, 1) == ks - 1;
+            if (threadIdx.x == 0)
+                last = __nv_atomic_fetch_add(gtick + tile, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == ks - 1;
             __syncthreads();
             final_block = last;
             if (final_block) {
-                __threadfence();
                 const float* base = gpart + a.row_off[mat];
                 // slice by slice, every element's load of a slice issued together (each element still sums its
                 // slices in order from 0)
