@@ -555,14 +555,40 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
         cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice,
                         st);
     }
+    sp.n_drawn = 0;
+    sp.drafts = nullptr;
+    sp.q_ids = nullptr;
+    sp.q_p = nullptr;
+    sp.q_n = 0;
     sampling_ = sp;
+    has_sampling_ = true;
+    bk::SamplerParams call_sp = sampling_;
+    int drawn_n = 0;
+    const bool have_drawn = ds_.drawn_active && r.tokens != nullptr && ds_.drawn_pos == r.pos && ds_.drawn_anchor == r.tokens[0];
+    const int avail_drawn = ds_.drawn_n;
+    if (t0 == 0) {
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
+    }
+    if (r.drawn_drafts && t0 == 0 && rows > 1 && !call_sp.greedy && call_sp.temperature > 0.0f && call_sp.draw_drafts &&
+        have_drawn) {
+        const int lim = std::min(rows - 1, avail_drawn);
+        while (drawn_n < lim && ds_.drawn_ids[drawn_n] == r.tokens[1 + drawn_n]) ++drawn_n;
+    }
+    if (drawn_n > 0) {
+        call_sp.drafts = ds_.io + kMaxDrafts + 1;
+        call_sp.q_ids = ds_.q_ids;
+        call_sp.q_p = ds_.q_p;
+        call_sp.q_n = bk::kMxScreenQMax;
+        call_sp.n_drawn = drawn_n;
+    }
     if (compact) {
         *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
-                   bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
+                   bk::try_sample_compact(logits_, rows, g_.n_vocab, call_sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }
     if (!compact || !*compact)
-        bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
+        bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, call_sp, pick_, st);
     if (cudaMemcpyAsync(pick_h_, pick_, (size_t) rows * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) {
         err = "the pick failed";
         return nullptr;

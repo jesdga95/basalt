@@ -181,6 +181,9 @@ template <class A>
 void lay_draft_own(Drafts& d, A&& a) {
     d.lp = (float*) a((size_t) kMaxDrafts * bk::kLogprobStride * 4);
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
+    d.draw_meta = (bk::MxScreenDraw*) a(sizeof(bk::MxScreenDraw));
+    d.q_ids = (int32_t*) a((size_t) kMaxDrafts * bk::kMxScreenQMax * sizeof(int32_t));
+    d.q_p = (float*) a((size_t) kMaxDrafts * bk::kMxScreenQMax * sizeof(float));
 }
 // The bytes of a session's fixed region.
 uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
@@ -447,13 +450,17 @@ bool Session::init(std::string& err) {
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * w_.R;
     if (m_.mtp()) {
-        if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
+        const size_t base_bytes = 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4;
+        const size_t meta_off = (base_bytes + 63) & ~(size_t) 63;
+        if (cudaHostAlloc(&h, meta_off + sizeof(bk::MxScreenDraw), cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
             return false;
         }
         pinned_.push_back(h);
         ds_.io_h = (int32_t*) h;
         ds_.lp_h = (float*) h + 64;
+        ds_.draw_meta_h = (bk::MxScreenDraw*) ((uint8_t*) h + meta_off);
+        *ds_.draw_meta_h = bk::MxScreenDraw{};
     }
     draws_.init(g_.n_vocab, [this](size_t bytes) {
         bool k = true;
@@ -480,6 +487,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
+        ds_.drawn_active = false;
+        ds_.drawn_n = 0;
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;

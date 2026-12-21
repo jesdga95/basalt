@@ -177,6 +177,9 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
         ids[kBatchCap + i] = own[i].counter;
         s.history_len_ = 0;   // as draw() leaves them
         s.sampling_ = own[i];
+        s.has_sampling_ = true;
+        s.ds_.drawn_active = false;
+        s.ds_.drawn_n = 0;
     }
     bk::SamplerParams shared = own[0];
     shared.row_seeds = bs.draw_ids;
