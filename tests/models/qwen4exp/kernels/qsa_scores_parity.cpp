@@ -1,12 +1,13 @@
 // tests/models/qwen4exp/kernels/qsa_scores_parity.cpp - the decode indexer (block scores, then the cluster top-k): the scores bitwise against
 // the per-block reference kernel and within double-precision error of a CPU reference, at the real indexer geometry (tails
-// with and without cells, windows of 1..8 rows), for the single-sequence and the segment entry points; a row's scores the
+// with and without cells, solo and segmented windows); a row's scores the
 // same in every window width; the selection identical to the reference top-k on continuous, tied and equal scores; then
 // a microbench line per kernel with the keys warm in L2 and flushed from it.
 //   qsa_scores_parity [iters]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -136,9 +137,11 @@ int main(int argc, char** argv) {
     float *d_pooled = dalloc<float>(pooled.size()), *d_dead = dalloc<float>(dead.size());
     up(d_pooled, pooled);
     up(d_dead, dead);
-    float* d_q = dalloc<float>((size_t) 16 * IQ * ID);
-    int32_t* d_steps = dalloc<int32_t>(16 * k::kStepCount);
-    float *d_a = dalloc<float>((size_t) 16 * MAXB), *d_b = dalloc<float>((size_t) 16 * MAXB);
+    constexpr int solo_rows = k::kVerifySegMaxT;
+    const int64_t stride = 132096 / R + 1;
+    float* d_q = dalloc<float>((size_t) solo_rows * IQ * ID);
+    int32_t* d_steps = dalloc<int32_t>(solo_rows * k::kStepCount);
+    float *d_a = dalloc<float>((size_t) solo_rows * stride), *d_b = dalloc<float>((size_t) solo_rows * stride);
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
 
@@ -196,10 +199,10 @@ int main(int argc, char** argv) {
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
     }
 
-    {   // width invariance: a query's scores in a window of 1..8 rows are its scores alone (the window kernels differ by
+    {   // width invariance: a query's scores at every solo verifier width are its scores alone (the window kernels differ by
         // width), at the session stride (10 layers' rows interleaved) and 129K cells
-        const int L = 10, nq = 8;
-        const int64_t ps = (int64_t) ID * L, mb = 132096 / R + 1;
+        const int L = 10, nq = solo_rows;
+        const int64_t ps = (int64_t) ID * L, mb = stride;
         std::vector<float> kh((size_t) mb * ps);
         for (auto& x : kh) x = nd(rng);
         float* d_k = dalloc<float>(kh.size());
@@ -209,7 +212,7 @@ int main(int argc, char** argv) {
         up(d_q, q);
         std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
         for (int i = 0; i < nq; ++i) {
-            const int64_t nkv = 132096 - 7 + i;
+            const int64_t nkv = 132096 - nq + 1 + i;
             steps[i * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
             steps[i * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / R);
             steps[i * k::kStepCount + k::kStepWidth] = 1;
@@ -237,7 +240,7 @@ int main(int argc, char** argv) {
             }
         }
         g_fail += bad != 0;
-        std::printf("%-30s every row of windows 1..8 vs the row alone and the reference: %s  %s\n", "width invariance, 129K", bad ? "DIFFERS" : "bitwise",
+        std::printf("%-30s every row of windows 1..%d vs the row alone and the reference: %s  %s\n", "width invariance, 129K", nq, bad ? "DIFFERS" : "bitwise",
                     bad ? "FAIL" : "ok");
         ck(cudaFree(d_k), "free");
     }
@@ -678,22 +681,21 @@ int main(int argc, char** argv) {
             std::printf("bench top-k nq=%d: %7.2f us/call\n", nq, us);
         }
     }
-    {   // microbench at the serving depths: windows of 1 to 8 rows, the keys of 65K, 129K and 223K contexts at the session
-        // stride (10 layers' rows interleaved), warm and flushed
+    {   // Microbench with 1M reserved cells and only the live keys at the session stride (10 layers interleaved).
         const int L = 10;
-        const int64_t ps = (int64_t) ID * L, mb = 228352 / R + 1;
-        std::vector<float> kh((size_t) mb * ps);
+        const int64_t ps = (int64_t) ID * L, mb = 1048576 / R + 1;
+        std::vector<float> kh((size_t) (228352 / R + 1) * ps);
         for (auto& x : kh) x = nd(rng);
         float* d_k = dalloc<float>(kh.size());
         up(d_k, kh);
-        float* d_s = dalloc<float>((size_t) 8 * mb);
-        std::vector<float> q((size_t) 8 * IQ * ID);
+        float* d_s = dalloc<float>((size_t) solo_rows * mb);
+        std::vector<float> q((size_t) solo_rows * IQ * ID);
         for (auto& x : q) x = nd(rng);
         up(d_q, q);
         const size_t flush_n = 256u << 20;
         char* flush = dalloc<char>(flush_n);
-        for (int64_t ctx : {66560, 132096, 228352})
-        for (int nq = 1; nq <= 8; ++nq) {
+        for (int64_t ctx : {4096, 66560, 132096, 228352})
+        for (int nq : {1, 2, 3, 4, 5, 6, 7, 8, 16, solo_rows}) {
             std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
             for (int i = 0; i < nq; ++i) {
                 const int64_t nkv = ctx - nq + i + 1;
