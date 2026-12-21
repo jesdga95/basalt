@@ -20,7 +20,7 @@ void usage() {
                  "    JSON object to standard output instead (docs/configuration/doctor-json.md); --models-dir names the\n"
                  "    folder whose free disk space it reports when no model file is named\n"
                  "basalt --version\n"
-                 "    prints the engine version and build identification\n"
+                 "    prints the engine version\n"
                  "basalt config check FILE [--json] [--python PY]\n"
                  "    reads a --config file as the server does, without starting it, and names every setting the server\n"
                  "    would refuse (an unknown key, a value that is not valid, an engine flag the binary lacks).  The exit\n"
