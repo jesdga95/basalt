@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <type_traits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -543,7 +544,16 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             const float zv = ld1(z + base + col);
             const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
             if constexpr (Out == NormOut::Half) {
-                if (y16) y16[base + col] = __half_as_ushort(__float2half_rn(val));
+                if (y16) {
+                    float f = val;
+                    if constexpr (std::is_same_v<In, __nv_bfloat16>) {
+                        // The native projection consumes the BF16 norm row converted to finite FP16.
+                        // Keep the intermediate rounding and the old conversion's NaN handling.
+                        f = __bfloat162float(__float2bfloat16_rn(val));
+                        if (!isnan(f)) f = fminf(fmaxf(f, -65504.0f), 65504.0f);
+                    }
+                    y16[base + col] = __half_as_ushort(__float2half_rn(f));
+                }
                 if (yn) yn[base + col] = val;
             } else if constexpr (Keep) {
                 v[i][k] = Out == NormOut::I8 ? prefill::i8::round_f16(val) : val;   // I8: the FP16 rows' rounding
@@ -774,17 +784,17 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
-                         int8_t* yq, float* yq_scale) {
+                         int8_t* yq, float* yq_scale, uint16_t* yh) {
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
     if (v_heads == 16)
-        recurrence_impl<__nv_bfloat16, 8, 16>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
+        recurrence_impl<__nv_bfloat16, 8, 16>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else if (v_heads == 32)
-        recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
+        recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                                nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else
-        recurrence_impl<__nv_bfloat16, 16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
+        recurrence_impl<__nv_bfloat16, 16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                                nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
 }
 

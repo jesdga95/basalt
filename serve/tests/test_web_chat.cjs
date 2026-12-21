@@ -178,7 +178,7 @@ assert.equal(chatLiveState("S", { command_line: ["--model", "/m/a b.gguf", "--kv
 assert.match(chatLiveState("S", { error: "HTTP 401" }), /not available \(HTTP 401\)/);
 
 const BAD = /undefined|null|NaN|Infinity|\[object/;
-const state = { engine: { model: "qwen4", version: "0.7.2", commit: "abc1234", quant: "NVFP4", max_context: 8192, cards: "x/1/-/2/-;y/1/-/2/-" },
+const state = { build: { version: "0.7.2", commit: "abc1234" }, engine: { model: "qwen4", quant: "NVFP4", max_context: 8192, cards: "x/1/-/2/-;y/1/-/2/-" },
   live: { state: "idle", slots: { total: 2, active: 1 }, tok_s: null },
   slots: [{ is_processing: true }, { is_processing: false }],
   hardware: { gpus: [{ index: 0, mem_used: 10 * 1073741824, mem_total: 32 * 1073741824, vram_parts: { experts: 3 * 1073741824, kv: 2 * 1073741824, other: 0 } },
@@ -196,7 +196,7 @@ assert.ok(!BAD.test(full), full);
 const pooled = chatSnapshot(chatSnapshotInput({ ...state, replicas: [{ gpu: 0 }, { gpu: 1 }] }, null, "12:00:00"));
 assert.doesNotMatch(pooled, /peer card/i);
 assert.match(pooled, /VRAM 60%, over PCIe 25%, CPU\/RAM 15%/);
-for (const empty of [null, undefined, {}, { engine: {} }, { engine: { model: "m", version: null, commit: "unknown", max_context: NaN }, live: { slots: {} }, hardware: { gpus: [{}] },
+for (const empty of [null, undefined, {}, { engine: {} }, { build: { version: null, commit: null }, engine: { model: "m", max_context: NaN }, live: { slots: {} }, hardware: { gpus: [{}] },
     requests: [{ prompt_tokens: 0 }, null].slice(0, 1), best: { decode: { tok_s: NaN } } }]) {
   const txt = chatSnapshot(chatSnapshotInput(empty, "{not json", "12:00"));
   assert.ok(txt.startsWith("Live server state") && !BAD.test(txt) && !/: -|\bnull\b/.test(txt), txt);

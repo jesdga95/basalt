@@ -49,6 +49,7 @@ struct Work {
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
     float *att = nullptr, *ffh = nullptr;
     void* xq = nullptr;                                         // q8_1 rows of the widest product input
+    void* xp = nullptr;                                         // xq repacked for a batch window's products (a batch window of more than kRows rows)
     float *rlog = nullptr, *rw = nullptr, *lat = nullptr, *latn = nullptr, *ex_rows = nullptr;
     int32_t* ids = nullptr;
     void* exq = nullptr;
@@ -164,6 +165,7 @@ public:
     void kv_trim(int64_t positions) override;
     void kv_room_take() override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
     size_t running_bytes() const override;

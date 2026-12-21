@@ -34,7 +34,6 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4Planes = 45;
-constexpr uint64_t kCardSpare = (uint64_t) models::kMuseglimmerReserve.mib * kMiB;   // the default reserve
 
 // --kv's word as the cache format (the adapter checked it: fp16, fp8, int8 or nvfp4)
 KvType kv_type_of(const std::string& kv) {
@@ -388,8 +387,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their
     // region from the prompt path's buffers (Session::encode_image) and give it back; only what those do not cover of the
-    // region stays free beside the caches
-    uint64_t vision_extra = 0;
+    // region stays free beside the caches. What staging leaves on the card (the encoder's kernels, streams and product
+    // handle) comes out of the card's spare, which is there for the kernels' modules: at most half of it, so the graphs
+    // and scratch allocated after the plan keep the other half.
+    const program::VramReserve reserve =
+        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
+    const uint64_t asked = (uint64_t) reserve.mib * kMiB;
+    uint64_t vision_extra = 0, vision_modules = 0;
     if (req.vision) {
         vision::Geometry vg;
         const core::Json* kv = pack_.file.meta().get("gguf_kv");
@@ -400,13 +404,18 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             type = t->type, off = t->offset, bytes = t->bytes;
             return true;
         };
+        size_t before = 0, after = 0, total = 0;
+        basalt::core::gpu_mem_info(&before, &total);
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
+        basalt::core::gpu_mem_info(&after, &total);
+        vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
         const int64_t stage_cells = !cut_.split() && kv_ != KvType::F16 ? want : 0;
         vision_extra = vision_room(pack_, true, has_drafter(), stage_cells);
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM, a request's pictures take %.2f GiB "
-                          "of the card while they are read, %.2f GiB of it lent by the prompt path's buffers",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells) / (double) kGiB);
+        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
+                          "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
+                          "the prompt path's buffers",
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                          (double) vis_.region_bytes() / (double) kGiB, (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells) / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
@@ -414,13 +423,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     pools_.clear();
     for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
-    if (cut_.split()) return split_fit(want, vision_extra);
+    if (cut_.split()) return split_fit(want, vision_extra, vision_modules);
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const program::VramReserve reserve =
-        program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     program::log_vram_reserve("basalt museglimmer", reserve);
-    const uint64_t spare = (uint64_t) reserve.mib * kMiB;
+    const uint64_t spare = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};

@@ -128,8 +128,9 @@ grammars keep the regular window.
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
 stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
-model keeps free beside its caches, so the tower holds no VRAM between requests. Pictures are sized and cut as Meta's
-processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
+model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
+card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
+are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).
 
@@ -152,6 +153,12 @@ and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:inv
 other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+The server uses its local date on each render by default. To keep the same prompt prefix across midnight, send
+`"chat_template_kwargs": {"current_date": "2026-01-02"}` with the conversation's start date on each request to
+`/v1/chat/completions` or `/apply-template`. An omitted or null date uses the server clock. A supplied date must be
+a calendar date in `YYYY-MM-DD` form. The server stores no date between turns. If the conversation crosses midnight,
+include the new date in a later message when the answer depends on it.
 
 ## Quality
 

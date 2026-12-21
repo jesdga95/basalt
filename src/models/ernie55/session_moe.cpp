@@ -260,7 +260,7 @@ bool ErnieSession::run_moe_experts_decode(int moe_l, int T, const float* x_lat, 
             }
             h_grp_start_[(size_t) n_gpu_grp] = n_gpu_ent;
             if (n_gpu_grp > 0) {
-                tier->await_fetch(stream_);
+                if (!tier->await_fetch(stream_, err)) return false;
                 cudaMemcpyAsync(d_grp_ptr_, h_grp_ptr_.data(), (size_t) n_gpu_grp * sizeof(unsigned long long),
                                 cudaMemcpyHostToDevice, stream_);
                 cudaMemcpyAsync(d_grp_start_, h_grp_start_.data(), (size_t) (n_gpu_grp + 1) * sizeof(int32_t),
@@ -503,7 +503,7 @@ bool ErnieSession::moe_group(int l, int moe_l, int T, const float* lat_norm, std
         WindowPlan p2;
         const int ng = make_plan(p2, true, ne);
         if (ng > 0) {
-            tier->await_fetch(stream_);
+            if (!tier->await_fetch(stream_, err)) return false;
             put_words(&p2, d_ex_plan2_, (int) (sizeof(WindowPlan) / 4), stream_);
             launch(d_ex_plan2_, ng, ne);
             tier->release_fetch(stream_);
