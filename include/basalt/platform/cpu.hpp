@@ -14,6 +14,7 @@ namespace basalt::platform {
 enum class CpuAffinity {
     Auto,      ///< Hybrid: prioritize physical P-cores, then SMT, then E-cores (defaults to P-core count)
     PCores,    ///< Restrict workers strictly to Performance cores and their SMT siblings
+    ECores,    ///< Hybrid: the efficient cores only, leaving the performance cores to the host loop (`All` on one class)
     All,       ///< The default: one worker per physical core in the OS's order, without hybrid distinction
 };
 
@@ -27,7 +28,9 @@ struct CpuTopology {
 };
 
 /// The processors this process may run on, one per physical core (SMT siblings share a core's load/store bandwidth),
-/// ordered for `affinity`. `skip_first` takes the first one out of `worker_cores` and names it `host_core`.
+/// ordered for `affinity`. `skip_first` takes the first one out of `worker_cores` and names it `host_core`; for
+/// `ECores` the pool runs beside the performance cores, so `skip_first` names a performance core and takes nothing
+/// out of `worker_cores`.
 CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity = CpuAffinity::All);
 
 /// What the machine's processor is called and how many physical cores it has, for a benchmark row. `name` is the

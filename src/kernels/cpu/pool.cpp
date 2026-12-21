@@ -41,7 +41,11 @@ std::vector<int> physical_cores(bool skip_first, PoolAffinity affinity) {
 
 int auto_pool_workers(int worker_cores, int p_cores, int e_cores, bool hybrid, double cpu_quota, PoolAffinity affinity) {
     int n = worker_cores;
-    if (hybrid && affinity != PoolAffinity::All) {
+    if (hybrid && affinity == PoolAffinity::ECores) {
+        // Every efficient core takes a worker: the host loop keeps a performance core beside them, so none is dropped
+        // for it.
+        n = e_cores;
+    } else if (hybrid && affinity != PoolAffinity::All) {
         // The P-cores but the host's.  The auto affinity adds every E-core: they run the expert kernels slower, but a
         // layer's CPU share is split into many small tasks, so each one still shortens it.
         n = std::max(1, p_cores - 1);
@@ -62,10 +66,12 @@ int auto_pool_low_workers(int worker_cores, int p_cores, int e_cores, bool hybri
 
 PoolCount start_pool_workers(int given, bool affinity_given, PoolAffinity affinity) {
     if (given > 0) return {given};
-    const CpuTopology topo = detect_cpu_topology(true);
     const PoolAffinity pick = !affinity_given || affinity == PoolAffinity::Auto ? PoolAffinity::Auto
                               : affinity == PoolAffinity::PCores               ? PoolAffinity::PCores
+                              : affinity == PoolAffinity::ECores               ? PoolAffinity::ECores
                                                                                : PoolAffinity::All;
+    // The cores of the picked class, not of the machine: `e-cores` sizes the pool from the efficient cores.
+    const CpuTopology topo = detect_cpu_topology(true, pick);
     const int cores = (int) topo.worker_cores.size();
     const double quota = cgroup_cpu_quota();
     const int n = auto_pool_workers(cores, topo.p_cores, topo.e_cores, topo.is_hybrid, quota, pick);
@@ -142,8 +148,17 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
+    // Only explicit class restrictions (`p-cores`, `e-cores`) on hybrid CPUs pin the workers to their core mask;
+    // `auto` and `all` stay unpinned so the OS places them freely (zero default-path change), and non-hybrid multi-L3
+    // hosts keep their L3-group placement below.
+    bool placed = topo_.is_hybrid && (affinity == PoolAffinity::PCores || affinity == PoolAffinity::ECores);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
+        if (placed && !topo_.worker_cores.empty() &&
+            !basalt::platform::pin_thread_to_cpus(threads_[(size_t) i], topo_.worker_cores)) {
+            placed = false;
+            basalt::log::warn("basalt", "expert pool: this OS places no worker within a core set, running on every core");
+        }
     }
     if (!topo_.is_hybrid && n_ > 1) {
         std::vector<int> allowed = topo_.worker_cores;

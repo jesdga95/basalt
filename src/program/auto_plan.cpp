@@ -17,13 +17,15 @@ bool fits(uint64_t complement, const AutoInputs& in) {
 }  // namespace
 
 const char* auto_affinity_name(AutoAffinity a) {
-    return a == AutoAffinity::All ? "all" : a == AutoAffinity::Auto ? "auto" : "p-cores";
+    return a == AutoAffinity::All ? "all" : a == AutoAffinity::Auto ? "auto"
+           : a == AutoAffinity::PCores ? "p-cores" : "e-cores";
 }
 
 int auto_pool_workers(const AutoInputs& in, AutoAffinity affinity) {
     return basalt::kernels::cpu::auto_pool_workers(in.worker_cores, in.p_cores, in.e_cores, in.hybrid, in.cpu_quota,
                                                    affinity == AutoAffinity::All ? basalt::kernels::cpu::PoolAffinity::All
                                                    : affinity == AutoAffinity::PCores ? basalt::kernels::cpu::PoolAffinity::PCores
+                                                   : affinity == AutoAffinity::ECores ? basalt::kernels::cpu::PoolAffinity::ECores
                                                                                       : basalt::kernels::cpu::PoolAffinity::Auto);
 }
 
