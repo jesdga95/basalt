@@ -2,6 +2,7 @@
 // and the one beside the slots' windows, parking, the slots' copies and the checkpoints.
 #include "card_kv.hpp"
 #include "park_checkpoints.hpp"
+#include "park_mount.hpp"
 #include "session_runtime.hpp"
 
 #include <cstdint>
@@ -518,11 +519,10 @@ basalt::model::Result SessionRuntime::save_running_now(basalt::core::CheckpointB
     return {};
 }
 
-/// The bytes a running state saved at `pos` holds (0: the model keeps none there): a ring's cells up to the position,
-/// so less than running_bytes(), the most any position holds, until the rings wrap.
-size_t SessionRuntime::running_bytes_at(int64_t pos) {
+bool SessionRuntime::running_state_fits(int64_t pos, size_t saved) {
     basalt::core::RunningState rs;
-    return session().running_state(pos, false, rs).ok() ? rs.bytes() : 0;
+    const auto result = session().running_state(pos, false, rs);
+    return parked_state_sized(saved, result.status, result.ok() ? rs.bytes() : 0);
 }
 
 }  // namespace basalt::program::serve
