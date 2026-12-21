@@ -12,7 +12,7 @@ struct PipeBatchStart {
     bool drafter = false;        ///< an MTP or DFlash 2 drafter is loaded
     bool dmtp = false;
     bool reproducible = false;
-    bool vision = false;
+    bool vision_in_engine = false;
     bool kv_batch_kernels = false;
 };
 
@@ -23,7 +23,7 @@ inline const char* pipe_batch_off_reason(const PipeBatchStart& s) {
     if (!s.drafter) return "no MTP or DFlash 2 drafter";
     if (s.dmtp) return "--dmtp";
     if (s.reproducible) return "--reproducible";
-    if (s.vision) return "--vision loads the image encoder (the image positions reach one chain)";
+    if (s.vision_in_engine) return "--vision loads the image encoder (the image positions reach one chain)";
     if (!s.kv_batch_kernels) return "this --kv has no batch kernels";
     return nullptr;
 }
