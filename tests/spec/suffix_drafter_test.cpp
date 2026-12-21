@@ -34,6 +34,18 @@ void unit_tests() {
         d.append(0);
         check(!d.propose_series(d.size(), 16, out, bytes, piece), "a break in the pattern leaves no pending proposal");
     }
+    {
+        SuffixDrafter d;
+        const int32_t cycle[] = {1, 2, 3, 4};
+        for (int i = 0; i < 10; ++i) d.append(cycle, 4);
+        int32_t out[64] = {};
+        const auto bytes = [](int32_t) { return std::string_view("x"); };
+        const auto piece = [](std::string_view) { return -1; };
+        const int k = d.propose_series(d.size(), 63, out, bytes, piece);
+        bool exact = k == 63 && out[63] == 0;
+        for (int i = 0; i < 63; ++i) exact &= out[i] == cycle[i % 4];
+        check(exact, "a repeating series fills a wide target window within its proposal budget");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

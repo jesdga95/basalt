@@ -7,11 +7,12 @@
 // one of four fp32 chains (j mod 4). Each logical warp's chains are added as (c0 + c2) + (c1 + c3), the warps as
 // ((w0 + w4) + (w2 + w6)) + ((w1 + w5) + (w3 + w7)). A 16-warp block pairs (c0, c2) on warps 0..7 and (c1, c3) on
 // warps 8..15; a 32-warp block splits all four chains across four physical warps per logical warp (wp = 8 c + w). All
-// variants replay the exact same tree, so every output is bitwise identical across warp counts, row block sizes, load
-// widths, and column counts.
+// variants (mx_mmvq_stage, mx_mmvq_cpasync_stage, pair, grouped, rows) replay the exact same tree, so every output is
+// bitwise identical across warp counts, row block sizes, load widths, and column counts.
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
+#include "native_mmvq_mx_cpasync.cuh"
 #include "native_mmvq_mx_epilogue.cuh"
 
 #include <cuda_runtime.h>
@@ -24,7 +25,6 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
 constexpr int kRowsPerBlock = 16;
 
 template <int TY>
@@ -32,8 +32,7 @@ __host__ __device__ constexpr int64_t row_bytes(int n_in) {
     return TY == 46 ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
 }
 
-int device_sms(cudaStream_t stream) {
-    static std::atomic<int> known[64];
+int stream_device(cudaStream_t stream) {
     int dev = -1;
 #if CUDART_VERSION >= 12080
     if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
@@ -55,21 +54,44 @@ int device_sms(cudaStream_t stream) {
 #endif
     if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
-        return 0;
+        return -1;
     }
-    if (dev < 0 || dev >= 64) return 0;
-    int v = known[dev].load(std::memory_order_acquire);
-    if (v == 0) {
+    return (dev >= 0 && dev < 64) ? dev : -1;
+}
+
+struct MxDeviceInfo {
+    int sms = 0;
+    bool integrated = false;
+};
+
+MxDeviceInfo device_info(cudaStream_t stream) {
+    static std::atomic<int> known_sms[64];
+    static std::atomic<int> known_integ[64];
+    const int dev = stream_device(stream);
+    if (dev < 0) return {};
+    int sv = known_sms[dev].load(std::memory_order_acquire);
+    if (sv == 0) {
         int sms = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
-            v = sms;
+            sv = sms;
         } else {
             (void) cudaGetLastError();
-            v = -1;
+            sv = -1;
         }
-        known[dev].store(v, std::memory_order_release);
+        known_sms[dev].store(sv, std::memory_order_release);
     }
-    return v > 0 ? v : 0;
+    int iv = known_integ[dev].load(std::memory_order_acquire);
+    if (iv == 0) {
+        int integ = 0;
+        if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess) {
+            iv = integ != 0 ? 1 : -1;
+        } else {
+            (void) cudaGetLastError();
+            iv = -1;
+        }
+        known_integ[dev].store(iv, std::memory_order_release);
+    }
+    return {sv > 0 ? sv : 0, iv > 0};
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -405,6 +427,17 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #endif
 }
 
+template <int CT, int WPB = 16, int STAGES = 3>
+__global__ void __launch_bounds__(32 * WPB)
+mx_mmvq_cpasync_kernel(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
+                       float* __restrict__ y_base, int n_in, int n_out, int ncols) {
+    pdl_launch_dependents();
+    pdl_wait();
+    mx_cpasync::mx_mmvq_cpasync_stage<CT, WPB, STAGES>(
+        w_base, x_base, y_base, n_in, n_out, ncols, (int) blockIdx.x * 16, (int) blockIdx.y * 8 * CT,
+        (int) threadIdx.x);
+}
+
 /// Rows [RPB * blockIdx.x, + RPB) times columns [8 CT blockIdx.y, + 8 CT) of the Q8_1 activations X (column c's blocks at
 /// X + 9 c (n_in / 32) words). TY 46: block_mxfp8 rows; TY 30: BF16 rows.
 template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, int Width = 0, bool PAIRS = false>
@@ -525,7 +558,20 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     if constexpr (TY == 46) {
-        const int sms = device_sms(s);
+        const MxDeviceInfo dev = device_info(s);
+        if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
+            if (ct == 1)
+                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+            else if (ct == 2)
+                launch_pdl(mx_mmvq_cpasync_kernel<2, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+            else
+                launch_pdl(mx_mmvq_cpasync_kernel<4, 8, 3>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess)
+                throw std::runtime_error(std::string("native MXFP8 cp.async MMVQ launch: ") + cudaGetErrorString(e));
+            return;
+        }
+        const int sms = dev.sms;
         const int blocks = row_blocks * y_tiles;
         // Wave-fit warp and row-block selection from SM count and K length:
         // - <= sms/4 blocks with long K (ct==1): 8 rows/block x 32 warps doubles active SM occupancy.
@@ -607,7 +653,7 @@ void launch_pair(const void* weights0, const void* weights1, const void* x_q8_1,
     const int y_tiles = (ncols + 8 * ct - 1) / (8 * ct);
     const int nb = n_in / 32;
     const auto s = static_cast<cudaStream_t>(stream);
-    const int sms = device_sms(s);
+    const int sms = device_info(s).sms;
     const int blocks = 2 * row_blocks * y_tiles;
     const bool wide_32w = ct <= 2 && nb >= 128 && sms > 0 && blocks <= sms;
     const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
