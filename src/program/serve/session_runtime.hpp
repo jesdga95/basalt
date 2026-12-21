@@ -190,6 +190,7 @@ private:
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
+    Clock::time_point room_beat_{};     // when the last bounded `WAIT` heartbeat went out while no slot could run
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
     int active_ = 0;

@@ -130,8 +130,10 @@ void SessionRuntime::sched_note() {
 
 // Every active slot's next window backed from the KV pool, the longest running first. Preempted slots resume first, oldest
 // first, as the pool has room. A slot the pool cannot back preempts the newest running slot (its cells to RAM) and asks
-// again; when nothing newer is left to preempt it sits out the round. When none can run, the newest such request ends
-// (finish `room`): its conversation stays cached, so the next round's room comes from it.
+// again; when nothing newer is left to preempt it sits out the round. When none can run, including when every active
+// slot is swapped and none could resume, the newest such request ends (finish `room`): its conversation stays cached,
+// so the next round's room comes from it. While no slot can run beside a disk write, a bounded heartbeat says which
+// slots wait for room.
 bool SessionRuntime::next_batch_window() {
     struct InWindow {
         bool& on;
@@ -154,7 +156,7 @@ bool SessionRuntime::next_batch_window() {
     }
     std::vector<uint8_t> was = std::move(pool_ready_);
     pool_ready_.assign(bs.size(), 1);
-    int ready = 0, newest = -1;
+    int ready = 0, newest = -1, newest_swapped = -1;
     for (const int b : order) {
         if (pipeline_slot_inflight(b)) {   // already backed before stage 0 and currently running on card 1
             ++ready;
@@ -164,6 +166,7 @@ bool SessionRuntime::next_batch_window() {
         if (!sl.active) continue;
         if (sl.swapped) {
             pool_ready_[(size_t) b] = 0;
+            newest_swapped = b;
             continue;
         }
         const int64_t want = std::min<int64_t>(sl.p + sessions_[(size_t) b]->max_window(), o.max_context);
@@ -202,9 +205,25 @@ bool SessionRuntime::next_batch_window() {
         if (!waited) basalt::log::info("basalt serve", "KV pool: slot %d waits at %lld positions for room (%s)", b, (long long) sl.p,
                                        r.message.c_str());
     }
-    if (ready == 0 && newest >= 0 && disk.writing_here()) return true;   // beside a write: its end may make room
+    // Every active slot is swapped and none could resume: no running slot can give room back, so this is the same
+    // none-can-run escape as a running slot the pool cannot back (the newest such request ends with `room`).
+    if (ready == 0 && newest < 0) newest = newest_swapped;
+    if (ready == 0 && newest >= 0 && disk.writing_here()) {   // beside a write: its end may make room
+        const Clock::time_point now = Clock::now();
+        if (room_beat_.time_since_epoch().count() == 0 || now - room_beat_ >= std::chrono::seconds(10)) {
+            room_beat_ = now;
+            for (const int b : order)
+                if (bs[(size_t) b].active && !pool_ready_[(size_t) b]) {
+                    basalt::log::info("basalt serve", "KV pool: slot %d still waits at %lld positions for room (write in progress)",
+                                      b, (long long) bs[(size_t) b].p);
+                    std::printf("WAIT %d %lld\n", b, (long long) bs[(size_t) b].p);
+                }
+            std::fflush(stdout);
+        }
+        return true;
+    }
     if (ready == 0 && newest >= 0) {
-        basalt::log::warn("basalt serve", "KV pool: every running slot waits for room; slot %d's request ends at %lld positions",
+        basalt::log::warn("basalt serve", "KV pool: every active slot waits for room; slot %d's request ends at %lld positions",
                           newest, (long long) bs[(size_t) newest].p);
         end_slot(newest, "room");
         pool_ready_[(size_t) newest] = 1;

@@ -42,11 +42,14 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   cannot back waits for a running slot's end when the pool's free room plus that slot's backing would cover it
   (`kv_fits_after`); only a request that no single running slot's end can make room for preempts the newest running slots.
   Preempted slots resume oldest first once the pool backs them (`restore_cells`, the state written back and
-  `running_restored`), and no admission runs while one waits. A resuming slot parks only the idle conversations it
-  needs for the room: if the pool already backs it, none moves; otherwise eligible idle conversations leave VRAM one
-  at a time until the back fits. A younger swapped slot still tries to resume when an older one cannot fit. A swapped
-  slot's tokens are the ones it gives unpreempted: the cells and the state come back as they were, and nothing is read
-  again.
+  `running_restored`), and an admission takes no free room while one waits (it may still preempt running slots through
+  `preempt_for`). A resuming slot parks only the idle conversations it needs for the room: if the pool already backs
+  it, none moves; otherwise eligible idle conversations leave VRAM one at a time until the back fits. A younger swapped
+  slot still tries to resume when an older one cannot fit. A swapped slot that cannot resume when none other can run
+  ends its request with `room` (its conversation goes to the RAM tier, like a running slot's cached conversation) and
+  while no slot can run beside a disk write a bounded `WAIT <slot> <positions>` heartbeat keeps the server's silence
+  watchdog informed. A swapped slot's tokens are the ones it gives unpreempted: the cells and the state come back as
+  they were, and nothing is read again.
 - **Counts.** After each round the engine says `INFO running=N preempted=N preemptions=N preempted_slots=...`; the server
   shows running, queued and preempted in `/v1/status` and marks a preempted slot in `/slots`.
 
