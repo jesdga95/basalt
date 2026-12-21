@@ -3,6 +3,7 @@
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/cvec_flags.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/program/options.hpp"
@@ -72,6 +73,11 @@ public:
     int planned_spec(const program::CommonOptions& o) const override {
         if (o.spec_given) return o.spec >= 2 && draft_block(o.model) ? o.spec : 0;
         return draft_block(o.model);
+    }
+    // --control-vector*, --cvec-*: the vector after a layer's residual (cvec.cpp)
+    bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs& args, program::CommonOptions& o,
+                    int& code) const override {
+        return model::read_cvec_flag(row, value, args, o.cvec, code);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt museglimmer")) return code;

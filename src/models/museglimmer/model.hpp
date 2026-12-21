@@ -119,6 +119,10 @@ public:
     uint64_t card_spare() const { return card_spare_; }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
+    /// The control vector (--control-vector-scaled, cvec.cpp) into layer l's end, where it steers that layer.
+    void cvec_into(FfnEnd& fe, int l) const;
+    /// The requests from here run with the loaded vector (`on`) or as the stock model; no vector: nothing.
+    void cvec_set(bool on) const;
 
 private:
     float* norm(const std::string& name, bool centered, std::string& err);
@@ -131,6 +135,7 @@ private:
     float* f32_of_bf16(const std::string& name, int64_t n, std::string& err);
     const uint16_t* bf16_as_stored(const std::string& name, int64_t rows, int64_t cols, core::LoadPlan& reads, int file, std::string& err);
     void* device_buf(uint64_t bytes);
+    bool load_cvec(const model::CvecFlags& c, std::string& err);   // cvec.cpp
     uint64_t pool_room(int card = 0) const;   ///< the device memory card `card`'s pool may take now
     // [split] split.cpp: the hooks (model/split_hooks.hpp), each card's fit at the context and its pool's budget
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
@@ -146,6 +151,11 @@ private:
     model::ModelDesc desc_;
     model::LoadRequest flags_;
     std::vector<LayerWeights> layers_;
+    std::vector<float> cv_s_;                ///< each layer's scale (0: not steered); empty: no vector
+    std::vector<float*> cv_dir_;             ///< [card] the directions [n_layers][n_embd] on that card
+    std::vector<int*> cv_on_;                ///< [card] the switch on that card
+    bool cv_project_ = false;
+    mutable bool cv_live_ = true;
     std::vector<std::pair<int, void*>> dev_; ///< every device allocation and its device, freed with the model
     int load_dev_ = 0;                       ///< the device mat()/norm()/device_buf() allocate on (the layer's card)
     Mat embd_, head_;

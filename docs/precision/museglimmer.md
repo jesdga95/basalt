@@ -88,6 +88,18 @@ PPL ratio 1.071 +- 0.002. With `--kv nvfp4` the same rows score mean KLD 0.0538 
 97.45%, tools 0.0119 / 97.78%). The reference is in the
 [quality dataset](https://huggingface.co/datasets/jesdga/basalt-quality-v2/tree/main).
 
+## Control vector
+
+`cvec-mode project` folds `h -= s (h . d) d` into the layer's end (ffn_end), in fp32 with the row's dot product in the
+block's fixed order; switched off it leaves the bits of the stock model. A refusal direction
+(alesha-pro/Muse-Glimmer-1.5-30B-refusal-direction, scale 1, layers 1 to 51) on the STQ 3.00 pack below, `--kv nvfp4`,
+the quality suite as above (410 conversations, 315,157 rows), one RTX 5070 Ti at 300 W:
+
+| | mean KLD | median KLD | top-1 | PPL ratio |
+| --- | ---: | ---: | ---: | ---: |
+| off | 0.0718 +- 0.0018 | 0.0027 | 91.88 +- 0.19% | 1.077 |
+| on | 0.2232 +- 0.0065 | 0.0083 | 86.30 +- 0.31% | 1.266 |
+
 ## STQ packs
 
 Community [dense STQ-Trellis (`PAIR1`) packs](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt)

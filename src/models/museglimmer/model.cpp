@@ -418,6 +418,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             stq_dense_prepare_device();
         }
     }
+    if (!load_cvec(req.cvec, err)) return fail(err);
     load_dev_ = device_;
 
     // [vision] the tower's weights staged in page-locked RAM; it keeps none of the card: a request's pictures borrow their

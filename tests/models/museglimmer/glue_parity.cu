@@ -1,6 +1,7 @@
-// tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (add_norm, add_norm_pack, ffn_end) and the decode
-// attention's merge against plain references (a thread per value walking the row in a loop, thread 0 walking the chunks):
-// the same bits, at window widths and at a prompt chunk's rows.
+// tests/models/museglimmer/glue_parity.cu - Muse Glimmer's glue kernels (add_norm, add_norm_pack, ffn_end with and without
+// the control vector) and the decode attention's merge against plain references (a thread per value walking the row in a
+// loop, thread 0 walking the chunks): the same bits, at window widths and at a prompt chunk's rows. The vector's
+// projection is also checked against a double-precision CPU one.
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -58,11 +59,21 @@ __global__ void ref_ffn_end(mg::FfnEnd f, int width) {
     const float* mlp = f.mlp + (size_t) r * width;
     const float ip = ref_inv_rms<kRefEnd>(mlp, width, f.eps_post);
     float* x = f.x + (size_t) r * width;
+    for (int i = threadIdx.x; i < width; i += kRefEnd) b[i] = x[i] + mlp[i] * ip * f.n_post[i];
+    if (f.cv_dir != nullptr && *f.cv_on != 0) {
+        if (f.cv_project) {
+            float dot = 0.f;
+            for (int i = threadIdx.x; i < width; i += kRefEnd) dot = fmaf(b[i], f.cv_dir[i], dot);
+            const float c = ref_block_sum<kRefEnd>(dot) * f.cv_s;
+            for (int i = threadIdx.x; i < width; i += kRefEnd) b[i] = fmaf(-c, f.cv_dir[i], b[i]);
+        } else {
+            for (int i = threadIdx.x; i < width; i += kRefEnd) b[i] = b[i] + f.cv_dir[i];
+        }
+    }
     float ss = 0.f;
     for (int i = threadIdx.x; i < width; i += kRefEnd) {
-        const float v = x[i] + mlp[i] * ip * f.n_post[i];
+        const float v = b[i];
         x[i] = v;
-        b[i] = v;
         ss += v * v;
     }
     if (!f.next_w) return;
@@ -182,6 +193,63 @@ void glue(int rows, std::mt19937& g) {
         if (mode == 0) ok("ffn_end act", rows, aa, ab, n * 2);
         if (mode == 1) ok("ffn_end xn", rows, na, nb, n * 4);
     }
+    // ffn_end with the control vector: project, the same switched off (the plain bits), add
+    std::vector<float> u = rnd(E, g, 1.f);
+    double un = 0.0;
+    for (float f : u) un += (double) f * f;
+    for (float& f : u) f = (float) (f / std::sqrt(un));
+    const float s = 0.83f;
+    std::vector<float> plain(n), steered(n);
+    float* du = up(u);
+    int* don = zeros<int>(1);
+    for (int cv = 0; cv < 3; ++cv) {
+        const int on = cv == 1 ? 0 : 1;
+        cudaMemcpy(don, &on, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(xa, x0.data(), n * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(xb, x0.data(), n * 4, cudaMemcpyHostToDevice);
+        mg::FfnEnd fa, fb;
+        fa.x = xa, fb.x = xb;
+        fa.mlp = fb.mlp = dm;
+        fa.n_post = fb.n_post = dw;
+        fa.eps_post = fb.eps_post = 1e-8f;
+        fa.eps = fb.eps = 1e-5f;
+        fa.next_w = fb.next_w = dw3;
+        fa.act = aa, fb.act = ab;
+        fa.cv_dir = fb.cv_dir = du;
+        fa.cv_on = fb.cv_on = don;
+        fa.cv_s = fb.cv_s = s;
+        fa.cv_project = fb.cv_project = cv != 2;
+        ref_ffn_end<<<rows, kRefEnd, E * 4>>>(fa, E);
+        mg::ffn_end(fb, rows, E, nullptr);
+        const char* name = cv == 0 ? "ffn_end project" : cv == 1 ? "ffn_end project off" : "ffn_end add";
+        ok(name, rows, xa, xb, n * 4);
+        ok(name, rows, aa, ab, n * 2);
+        if (cv == 0) cudaMemcpy(steered.data(), xb, n * 4, cudaMemcpyDeviceToHost);
+        if (cv == 1) {   // switched off: the bits of ffn_end without a vector (mode 0 above left them in xa's run)
+            cudaMemcpy(plain.data(), xb, n * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(xa, x0.data(), n * 4, cudaMemcpyHostToDevice);
+            fa.cv_dir = nullptr;
+            ref_ffn_end<<<rows, kRefEnd, E * 4>>>(fa, E);
+            ok("ffn_end project off = no vector", rows, xa, xb, n * 4);
+        }
+    }
+    // the CPU's projection of the plain rows: x - s (x . u) u, in double
+    for (int r = 0; r < rows; ++r) {
+        const float* p = plain.data() + (size_t) r * E;
+        double dot = 0.0, worst = 0.0, scale = 0.0;
+        for (int i = 0; i < E; ++i) dot += (double) p[i] * u[i];
+        for (int i = 0; i < E; ++i) {
+            const double want = (double) p[i] - s * dot * u[i];
+            worst = std::fmax(worst, std::fabs(want - (double) steered[(size_t) r * E + i]));
+            scale = std::fmax(scale, std::fabs(want));
+        }
+        if (worst > 1e-5 * scale + 1e-6) {
+            std::printf("FAIL ffn_end project vs CPU rows %d row %d: %.3g off (row max %.3g)\n", rows, r, worst, scale);
+            ++fails;
+        }
+    }
+    cudaFree(du);
+    cudaFree(don);
     for (void* p : {(void*) dy, (void*) dm, (void*) dw, (void*) dw2, (void*) dw3, (void*) xa, (void*) xb, (void*) aa, (void*) ab,
                     (void*) na, (void*) nb})
         cudaFree(p);

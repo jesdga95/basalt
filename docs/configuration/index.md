@@ -287,11 +287,11 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `control-vector` | entry or engine | file | off | Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5. A vector at scale 1. |
+| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5. Vectors with their scales. |
+| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5. Layers it applies to, inclusive. |
+| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5. `add`: h += s v. `project`: h -= s (h.v) v. |
+| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5. Each layer's own direction, or layer L's everywhere. |
 
 ## Thinking in Responses output
 

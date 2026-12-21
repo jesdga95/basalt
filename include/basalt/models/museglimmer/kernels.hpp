@@ -212,8 +212,10 @@ void add_norm(float* x, const float* y, const float* w, float eps, int rows, int
 /// by wgemm::norm_pack, in one kernel.
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
                    int width, void* stream);
-/// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
-/// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
+/// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `cv_dir` while *cv_on is non-zero, then the control
+/// vector on the new x (project: x -= cv_s (x . d) d with d the unit direction; add: x += d, the scaled vector); with
+/// `next_w`, then the next step's input rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows
+/// into `xn`.
 struct FfnEnd {
     float* x = nullptr;
     const float* mlp = nullptr;
@@ -222,6 +224,10 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    const float* cv_dir = nullptr;   ///< the layer's direction [width] (null: no vector on this layer)
+    const int* cv_on = nullptr;      ///< device flag read at run time, so a captured graph follows a switch
+    float cv_s = 0.f;
+    bool cv_project = false;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)

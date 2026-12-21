@@ -258,12 +258,31 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
     for (int j = 0; j < kEndHeld; ++j)
         if (j < n) ss += mv[j] * mv[j];
     const float ip = 1.0f / sqrtf(block_sum<kEndThreads>(ss) / (float) width + f.eps_post);
+#pragma unroll
+    for (int j = 0; j < kEndHeld; ++j)
+        if (j < n) xv[j] = xv[j] + mv[j] * ip * pv[j];
+    if (f.cv_dir != nullptr && *f.cv_on != 0) {   // uniform over the block
+        const float* d = f.cv_dir;
+        if (f.cv_project) {
+            float dot = 0.f;
+#pragma unroll
+            for (int j = 0; j < kEndHeld; ++j)
+                if (j < n) dot = fmaf(xv[j], d[tid + j * kEndThreads], dot);
+            const float c = block_sum<kEndThreads>(dot) * f.cv_s;
+#pragma unroll
+            for (int j = 0; j < kEndHeld; ++j)
+                if (j < n) xv[j] = fmaf(-c, d[tid + j * kEndThreads], xv[j]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < kEndHeld; ++j)
+                if (j < n) xv[j] = xv[j] + d[tid + j * kEndThreads];
+        }
+    }
     ss = 0.f;
 #pragma unroll
     for (int j = 0; j < kEndHeld; ++j)
         if (j < n) {
-            const float v = xv[j] + mv[j] * ip * pv[j];
-            xv[j] = v;
+            const float v = xv[j];
             x[tid + j * kEndThreads] = v;
             ss += v * v;
         }

@@ -225,6 +225,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         } else {
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
+        m_.cvec_into(fe, l);
         ffn_end(fe, rows, E, st);
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;

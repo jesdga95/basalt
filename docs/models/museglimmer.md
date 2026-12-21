@@ -235,6 +235,14 @@ Prompt read, tok/s (`-p`, one run):
 | NVFP4 | 11,218 | 14,940 | 14,554 | 13,496 | 12,356 | 10,170 | 7,484 |
 | MXFP8 | 5,443 | 6,271 | 6,220 | 6,063 | 5,823 | 5,283 | 4,452 |
 
+## Control vector
+
+A llama.cpp control vector (`direction.<l>` of width 6656) runs after a layer's residual, on that layer's card:
+`control-vector-scaled`, `control-vector-layer-range`, `cvec-mode`, `cvec-dir`
+([configuration](../configuration/index.md#control-vectors)). A request turns it off or on with
+`experimental_speed_projection`; the conversation cache keeps the two apart. Off, the output is the stock model's, bit for
+bit; its cost on the quality suite is on the [precision](../precision/museglimmer.md#control-vector) page.
+
 ## Not supported
 
 - `--gpu-mode peer`: a dense model has no experts to lend; it runs split.
