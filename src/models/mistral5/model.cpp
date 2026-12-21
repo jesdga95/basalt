@@ -578,10 +578,10 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!tier_->attach(err) || (sectors && !tier_->resident_mxfp4(geo.n_moe, err)) ||
         !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, req.expert_cache <= 0, err)))
         return {model::Status::Error, "mistral5: " + err};
-    // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
-    // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts
-    // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
-    // (every layer against two).
+    // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
+    // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
+    // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
+    // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
     const bool solo = slots_ == 1 && req.gpus.cards.size() <= 1;
     prompt_reserve_bytes_ = 0;
     if (tier_->main_card_homes() > 0) {

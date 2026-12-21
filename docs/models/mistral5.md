@@ -102,6 +102,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   The host takes up to eight rows per active worker, capped at 128 rows per layer. Unsupported groups and
   interrupted batches run on the GPU. Peer devices and file spill retain the ordinary staging path.
   The engine can shrink the chunk size or fall back to decode windows when staging space runs out.
+  When the GPU holds permanent expert weights, the engine tries to keep room for prompt staging.
+  As the KV cache grows, it releases temporary expert copies first. If needed it can then use the
+  staging allowance while keeping `--vram-reserve-mib` free.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
