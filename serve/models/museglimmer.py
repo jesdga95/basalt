@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from datetime import date, datetime
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -316,6 +316,7 @@ class MuseGlimmer(Dialect):
     stop_texts = (EOT, END_TEXT)
     # reasoning that reached its budget ends its message; the next message opens and the model names its recipient
     reasoning_close = EOM + START + ROLE
+    reasoning_wrap_up = "\n\nI have thought about this long enough; time to give my answer." + EOM + START + ROLE
     closes_message_for_call = True      # a call is a message of its own: the open one (commentary) ends first
     marked_controls = FRAMING
     late_system = True                  # the template writes a system turn wherever the conversation holds one
@@ -342,6 +343,19 @@ class MuseGlimmer(Dialect):
         if level in ("none", "minimal"):
             return "low"
         return level
+
+    def openai_to_messages(self, req):
+        messages, tools, kwargs = super().openai_to_messages(req)
+        current = (req.get("chat_template_kwargs") or {}).get("current_date")
+        if current is not None:
+            # This value goes straight into the system message. Accept only a calendar date.
+            try:
+                if not isinstance(current, str) or date.fromisoformat(current).isoformat() != current:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("chat_template_kwargs.current_date must be a date in YYYY-MM-DD format") from None
+            kwargs["current_date"] = current
+        return messages, tools, kwargs
 
     def template_kwargs(self, kwargs):
         """The template has no switch that turns the reasoning off: off is its lowest strength."""
@@ -383,3 +397,7 @@ class MuseGlimmer(Dialect):
         if name is None:
             return " to="
         return " to=" + name + MESSAGE + CALLS + '\n<atem:invoke name="' + name + '">\n'
+
+    def answer_lead_for(self, tools) -> str:
+        # without tools the only answer recipient is user; with tools the model still chooses user, commentary, or a tool
+        return "" if tools else " to=user" + MESSAGE
