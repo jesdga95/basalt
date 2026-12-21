@@ -135,6 +135,10 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
+/// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
+/// to native_quantize_q8_1 followed by moe_plan.
+void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
+                 unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
@@ -253,6 +257,22 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream);
+/// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
+constexpr size_t idx_panel_key_bytes(int count) {
+    return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;
+}
+/// Bytes of query panels for `rows` prompt rows (rows * 4 * 128 bytes; caller passes a multiple of 32 rows).
+constexpr size_t idx_panel_query_bytes(int rows) {
+    return rows > 0 ? (size_t) (rows / 32) * 8u * 4u * 32u * 16u : 0u;
+}
+/// Pack a contiguous chunk of four-head queries (`rows`, positive multiple of 32) and causal indexer keys (`0..count`)
+/// into MMA-order panels. `keys` holds at least idx_panel_key_bytes(count) bytes and `queries` at least
+/// idx_panel_query_bytes(rows) bytes; both must be 16-byte aligned.
+void idx_panels(const SdsaCache& c, int count, const float* qf, int rows, uint32_t* keys, float* queries, void* stream);
+/// Score a 32-aligned subrange of prepared query panels (`rows`, positive multiple of 32) against key panels bounded
+/// by `live` (which bounds pos[r] + 1). Writes scores [rows][ld] (even ld uses float2 stores; >32 MiB uses st.global.cs).
+void idx_panel_scores(const float* queries, const float* qw, const int32_t* pos, int rows, int top_k,
+                      const uint32_t* keys, int live, float* scores, int64_t ld, void* stream);
 /// Each row's scores over keys 0..pos[r]: sum_h qw[r][h] relu(qf[r][h] . key) * key scale, into scores [rows][ld].
 /// Only rows whose pos[r] + 1 exceeds top_k are scored. `max_keys` bounds pos[r] + 1 (the grid).
 void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, int heads, int top_k, const SdsaCache& c,

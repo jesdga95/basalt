@@ -1,3 +1,4 @@
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "context.hpp"
@@ -38,7 +39,13 @@ int resident_load(Context& context) {
     // bytes are the file's bytes and the placement is the same, so the answers are the plain mmap mode's; the
     // share-of-pinned figure above (which sizes the prompt path) is left as the mmap mode's for the same reason.
     const bool tp_all_vram = context.tp != nullptr && context.tp->active && cache_fill_bytes >= expert_total_bytes;
-    if (o.resident_cpu_experts && !tp_all_vram) {
+    const bool skip_uma_resident = !tp_all_vram && basalt::core::current_device_integrated() && cache_fill_bytes >= expert_total_bytes &&
+                                   stages.empty() && !o.resident_budget_given;
+    if (o.resident_cpu_experts && skip_uma_resident) {
+        if (o.serve) basalt::platform::watch_resident_ram(false, 0);
+        basalt::log::info("basalt generate", "integrated GPU holds all %lld experts in VRAM; skipping duplicate resident RAM copy",
+                          (long long) xcache.resident());
+    } else if (o.resident_cpu_experts && !tp_all_vram) {
         // the RAM copy is sized from the available RAM: without a reading the experts would silently stay in the file
         if (basalt::platform::HostMemory hm; !basalt::platform::host_available_memory(hm))
             return fatal_start_error(
