@@ -454,6 +454,74 @@ int main() {
                 std::printf("peer share duplicate-tok guard: active=%d (want 0)\n", (int) red_dup.active);
                 if (red_dup.active) ++fail;
             }
+
+            // Deep staging ring (stage_bufs > kMaxBufs) with prepare() and an explicit input_ready_event
+            // recorded before unrelated work on main_stream.
+            {
+                basalt::prefill::PeerShare::Dims dd = d;
+                dd.stage_bufs = 0;
+                basalt::prefill::PeerShare bad_share;
+                std::string bad_err;
+                if (bad_share.open(0, 1, dd, bad_err) || bad_err.empty()) ++fail;
+                dd.stage_bufs = basalt::prefill::PeerShare::kMaxStageBufs + 1;
+                bad_err.clear();
+                if (bad_share.open(0, 1, dd, bad_err) || bad_err.empty()) ++fail;
+
+                cudaEvent_t ev_ready = nullptr;
+                ck(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming), "ev_ready");
+                cudaStream_t st_cpu = nullptr;
+                ck(cudaStreamCreateWithFlags(&st_cpu, cudaStreamNonBlocking), "st_cpu");
+                void* dscratch_q8 = nullptr;
+                ck(cudaMalloc(&dscratch_q8, mmq::q8_bytes(T, N)), "dscratch_q8");
+                float* h_cpu_in = nullptr;
+                constexpr int kCpuSample = 16;
+                ck(cudaHostAlloc((void**) &h_cpu_in, (size_t) kCpuSample * N * 4, cudaHostAllocPortable), "h_cpu_in");
+                for (int sb : {1, 3, 6}) {
+                    dd.stage_bufs = sb;
+                    basalt::prefill::PeerShare deep;
+                    if (!deep.open(0, 1, dd, err)) throw std::runtime_error(err);
+                    if (deep.stage_capacity() != dd.stage_bufs * dd.launch_experts) ++fail;
+                    bool deep_active = false;
+                    bool cpu_copy_same = true;
+                    for (int rep = 0; rep < 2; ++rep) {
+                        deep.prepare(Lz, ex);
+                        cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+                        ck(cudaEventRecord(ev_ready, st), "record ev_ready");
+                        // Enqueue concurrent read-only consumers of dx after ev_ready: shared-expert-style quantize on
+                        // st and CPU-expert-style D2H input reads on a separate stream, while PeerShare waits on ev_ready.
+                        mmq::quantize(dx, nullptr, dscratch_q8, kGu, N, N, T, st);
+                        ck(cudaStreamWaitEvent(st_cpu, ev_ready, 0), "st_cpu wait");
+                        ck(cudaMemcpyAsync(h_cpu_in, dx, (size_t) kCpuSample * N * 4, cudaMemcpyDeviceToHost, st_cpu), "cpu D2H");
+                        basalt::prefill::PeerShare::Reduce red_deep{dw, (int64_t) T * K, dacc, false};
+                        if (!deep.run(Lz, dx, T, ex, ddst, st, err, &red_deep, ev_ready)) throw std::runtime_error(err);
+                        if (!deep.join(st, err)) throw std::runtime_error(err);
+                        ck(cudaStreamSynchronize(st_cpu), "st_cpu sync");
+                        if (std::memcmp(h_cpu_in, x.data(), (size_t) kCpuSample * N * 4) != 0) cpu_copy_same = false;
+                        deep_active = red_deep.active;
+                    }
+                    ck(cudaStreamSynchronize(st), "deep share");
+                    deep.release_reduce();
+                    std::vector<float> got_deep((size_t) T * N);
+                    cudaMemcpy(got_deep.data(), dacc, got_deep.size() * 4, cudaMemcpyDeviceToHost);
+                    double dmax_abs = 0, dmax_rel = 0;
+                    for (int t = 0; t < T; ++t) {
+                        double nrm = 0;
+                        for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+                        for (int c = 0; c < N; ++c) {
+                            const double df = std::fabs((double) got_deep[(size_t) t * N + c] - (double) got_acc[(size_t) t * N + c]);
+                            dmax_abs = std::max(dmax_abs, df);
+                            dmax_rel = std::max(dmax_rel, df / std::max(nrm, 1e-30));
+                        }
+                    }
+                    std::printf("peer share ring (stage_bufs=%d, cap=%d, active=%d, cpu_copy=%s) + input_ready_event: max abs %.3g, max rel %.3g\n",
+                                dd.stage_bufs, deep.stage_capacity(), (int) deep_active, cpu_copy_same ? "exact" : "DIFFER", dmax_abs, dmax_rel);
+                    if (!deep_active || !cpu_copy_same || dmax_rel > 1e-5) ++fail;
+                }
+                cudaFreeHost(h_cpu_in);
+                cudaFree(dscratch_q8);
+                cudaStreamDestroy(st_cpu);
+                cudaEventDestroy(ev_ready);
+            }
             cudaFree(dw);
             cudaFree(dacc);
         }

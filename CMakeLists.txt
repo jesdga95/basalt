@@ -10,7 +10,7 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/requirements.cmake)
 basalt_check_build_tools()
 # Set the default after reading the toolchain and before enabling the languages.
 list(APPEND CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
-project(basalt VERSION 0.8.0 LANGUAGES C CXX CUDA)
+project(basalt VERSION 0.10.0 LANGUAGES C CXX CUDA)
 list(REMOVE_ITEM CMAKE_PROJECT_TOP_LEVEL_INCLUDES "${CMAKE_CURRENT_LIST_DIR}/cmake/default_build_type.cmake")
 if("${CMAKE_PROJECT_TOP_LEVEL_INCLUDES}" STREQUAL "")
   unset(CMAKE_PROJECT_TOP_LEVEL_INCLUDES)
@@ -127,12 +127,12 @@ include(${CMAKE_CURRENT_LIST_DIR}/cmake/flag_table.cmake)
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and
 # the CRT's narrow opens in the machine's ANSI code page unless the image says otherwise, so the same pack path
 # opens at one call site and fails at another. The manifest says the process code page is UTF-8 and that long paths
-# are in use; `link.exe` merges the file into the RT_MANIFEST resource it already writes, so there is no mt.exe step
-# and no external .manifest beside the exe. Nothing changes on Linux, where a path is bytes.
+# are in use; it is listed as a source, so CMake hands it to its own manifest step, which embeds it in the
+# RT_MANIFEST resource. Nothing changes on Linux, where a path is bytes.
 set(_basalt_manifest ${CMAKE_CURRENT_SOURCE_DIR}/src/platform/basalt.exe.manifest)
 function(basalt_embed_manifest target)
   if(MSVC)
-    target_link_options(${target} PRIVATE "/MANIFEST:EMBED" "/MANIFESTINPUT:${_basalt_manifest}")
+    target_sources(${target} PRIVATE ${_basalt_manifest})
     # a manifest edit has to relink the program, and the link command is the only thing that reads the file
     set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS ${_basalt_manifest})
   endif()
@@ -155,12 +155,12 @@ if(MSVC)
   set(_isa_avx1_flags "/arch:AVX")
 else()
   set(_isa_avx512_flags "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
-  set(_isa_avx2_flags "-mavx2;-mfma;-mf16c")
-  set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2")
-  # -mno-avx512f keeps the file below EVEX under a global -march=native: there vpdpbssd lands on ymm16+, which
-  # only its AVX10.2 form encodes, so the assembler refuses it or emits an instruction AVX-512 CPUs do not run.
+  # A per-feature -mavx2 does not disable AVX-512 inherited from a global -march=native. Keep every lower-ISA
+  # file below EVEX: the compiler may otherwise use AVX-512 forms anywhere in the file, including its fallback code.
+  set(_isa_avx2_flags "-mavx2;-mfma;-mf16c;-mno-avx512f")
+  set(_isa_avxvnni_flags "-mavx2;-mfma;-mf16c;-mavxvnni;-mbmi2;-mno-avx512f")
   set(_isa_avxvnniint8_flags "-mavx2;-mfma;-mf16c;-mavxvnniint8;-mno-avx512f")
-  set(_isa_avx1_flags "-mavx")
+  set(_isa_avx1_flags "-mavx;-mno-avx512f")
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/model_libs.cmake)

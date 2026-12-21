@@ -201,6 +201,10 @@ int main() {
         CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Qwen3.8-27B", dense),
                   "gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Hy4-flash", hy4), "gpu-mode tensor: Hy4-flash does not run it (not built); it runs peer");
+        // a model that runs no multi-card mode (Gemma 4) still names what it runs
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode split: Gemma-4-31B does not run it; it runs on one card");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode peer: Gemma-4-31B does not run it; it runs on one card");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode tensor: Gemma-4-31B does not run it; it runs on one card");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Inkling-2-Mini", GpuModes{0, 2, 0}), "gpu-mode peer: Inkling-2-Mini does not run it; it runs split");
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "peer"), "Hy4-flash", hy4),
                   "gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5");

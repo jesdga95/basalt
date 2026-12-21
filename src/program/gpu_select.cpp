@@ -217,17 +217,7 @@ bool gpu_main_supported(const GpuCard& c) { return c.cc_major == 0 || core::cuda
 // older architectures the peer kernels can be compiled for; a peer card of any other pre-Blackwell arch, or one whose
 // option is off, is rejected here rather than failing later with 'no kernel image' at the first peer launch.
 bool gpu_peer_supported(const GpuCard& c) {
-    if (c.cc_major == 0 || core::cuda_cc_is_ours(c.cc_major, c.cc_minor)) return true;
-#if defined(BASALT_PEER_ADA)
-    if (c.cc_major == 8 && c.cc_minor == 9) return true;
-#endif
-#if defined(BASALT_PEER_AMPERE)
-    if (c.cc_major == 8 && (c.cc_minor == 6 || c.cc_minor == 0)) return true;
-#endif
-#if defined(BASALT_PEER_TURING)
-    if (c.cc_major == 7 && c.cc_minor == 5) return true;
-#endif
-    return false;
+    return c.cc_major == 0 || core::cuda_cc_peer_compiled(c.cc_major, c.cc_minor);
 }
 
 std::string gpu_label(const std::vector<GpuCard>& visible, int index) {
@@ -338,6 +328,8 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
         const int takes[3] = {m.peer, m.split, m.tensor};
         for (int i = 0; i < 3; ++i)
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
+        // a model that takes no second card runs on one card only
+        if (runs.empty()) return head + " does not run it; it runs on one card";
         return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
     }
     if ((int) c.cards.size() > most)
