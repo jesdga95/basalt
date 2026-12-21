@@ -81,8 +81,7 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
 void SessionRequest::fill_drafts(int& T, bool from_sfx) {
     for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
     track_block_ = block_active_ && !first_window && !from_sfx && !is_tree_draft() && !hybrid_drafts_ && T > 1;
-    corrected_ = track_block_ && runtime_.remember_rejects && (req_sp.greedy || req_temperature <= 0.0f) &&
-                 block_.rewrite(consumed, window, T);
+    corrected_ = track_block_ && runtime_.retry_greedy(req_sp) && block_.rewrite(consumed, window, T);
     own_drafts_ = !from_sfx && !corrected_;
     grammar_mutated_ = false;
 }
@@ -157,7 +156,7 @@ int SessionRequest::accept_drafts(int T) {
     int a = 0;
     while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
     if (track_block_ && !corrected_)
-        block_.observe(consumed, window, T, a, outv[(size_t) a], runtime_.remember_rejects && (req_sp.greedy || req_temperature <= 0.0f));
+        block_.observe(consumed, window, T, a, outv[(size_t) a], runtime_.retry_greedy(req_sp));
     return a;
 }
 

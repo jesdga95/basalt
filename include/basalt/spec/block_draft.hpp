@@ -90,7 +90,7 @@ private:
     int misses_ = 0;
 
     static Key key_at(const std::vector<int32_t>& past, const std::vector<int32_t>& win, int i) {
-        const auto token = [&](int j) { return j < 0 ? past[past.size() - (size_t) -j] : win[(size_t) j]; };
+        const auto token = [&](int j) { return j < 0 ? past[past.size() - static_cast<size_t>(-j)] : win[(size_t) j]; };
         return {token(i - 3), token(i - 2), token(i - 1), token(i)};
     }
 

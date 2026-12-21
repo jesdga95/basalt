@@ -590,6 +590,9 @@ public:
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool block_windows = false;
     bool remember_rejects = false;
+    bool retry_greedy(const basalt::kernels::SamplerParams& sp) const {
+        return remember_rejects && sp.greedy && sp.think_temperature <= 0.0f;
+    }
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
     // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.

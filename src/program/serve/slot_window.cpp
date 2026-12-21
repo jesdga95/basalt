@@ -83,7 +83,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win.assign((size_t) std::max(T, most), 0);
     w.win[0] = sl.x;
     std::copy_n(w.from_sfx ? sl.sbuf.data() : sl.dr, T - 1, w.win.begin() + 1);
-    w.corrected = w.block && remember_rejects && !w.from_sfx && !sl.hybrid && (sp.greedy || sp.temperature <= 0.0f) &&
+    w.corrected = w.block && !w.from_sfx && !sl.hybrid && retry_greedy(sp) &&
                   sl.block.rewrite(sl.ids, w.win, T);
     w.T = T;
     bool grammar_added = false;
@@ -188,7 +188,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
     if (w.block && !w.from_sfx && !sl.hybrid && !w.corrected && w.tree_acc < 0) {
         const auto& sp = slot_sampling[(size_t) b];
-        sl.block.observe(sl.ids, win_, T, a, out_[(size_t) a], remember_rejects && (sp.greedy || sp.temperature <= 0.0f));
+        sl.block.observe(sl.ids, win_, T, a, out_[(size_t) a], retry_greedy(sp));
     }
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
