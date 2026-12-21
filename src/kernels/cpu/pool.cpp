@@ -114,7 +114,8 @@ void ExpertPool::diag(std::FILE* f) const {
     const uint64_t h = head_.load();
     std::fprintf(f, "  expert pool: epoch %u, batch epoch %u: %u of %u jobs claimed, %u done; %u of %d workers parked, "
                     "%u sleeping; mode %d\n", epoch_.load(), (uint32_t) (h >> 32), (uint32_t) h & 0xffffu,
-                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(), mode_.load(std::memory_order_relaxed));
+                 (uint32_t) (h >> 16) & 0xffffu, done_.load(), parked_.load(), n_, sleepers_.load(),
+                 mode_.load(std::memory_order_relaxed));
     std::fprintf(f, "  expert pool active workers: %d\n", active_.load());
     std::fprintf(f, "  expert pool threads:");
     for (int i = 0; i < n_; ++i) {
@@ -431,9 +432,9 @@ void ExpertPool::help_until_ready(int e, uint32_t epoch, const uint8_t* down, si
 }
 
 void ExpertPool::drain(int id, uint32_t epoch) {
-    // A worker arriving late can read the mode after its epoch has ended. The epoch
-    // acquisition publishes the mode. No stale epoch can claim work from a new batch.
-    const int mode = mode_.load(std::memory_order_relaxed);
+    // A late worker can see a newer mode, but its old epoch cannot claim a new job.
+    // Acquire the group map too, since drain_groups reads it before the first claim.
+    const int mode = mode_.load(std::memory_order_acquire);
     if (mode == 9) {
         drain_groups(id, epoch);
         return;
@@ -720,7 +721,7 @@ void ExpertPool::tune_step(double ms, double bytes) {
 
 void ExpertPool::idle_start(IdleFn fn, void* ctx, int jobs) {
     if (n_ == 1 || fn == nullptr) return;
-    // A producer holds the gate until its last job completes. Drain a previous idle
+    // A native batch holds the gate until its last job completes. Drain a previous idle
     // batch too, before switching to the new callback and publishing the epoch.
     batch_gate_.acquire();
     idle_stop();
@@ -887,7 +888,7 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
         for (int e = 0; e < n; ++e) fused_[(size_t) e].gu_left.store(G * group_gu_parts_, std::memory_order_relaxed);
         const int per = n * (group_gu_parts_ + group_d_parts_);
         tasks = G * per;
-        mode_.store(9, std::memory_order_relaxed);
+        mode_.store(9, std::memory_order_release);
         njobs_ = tasks;
         done_.store(0, std::memory_order_relaxed);
         const uint32_t ep = epoch_.load(std::memory_order_relaxed) + 1;
