@@ -14,6 +14,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/native_fp4.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -38,16 +39,19 @@ constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the p
 // BASALT_NVFP4_NATIVE_FP4: unset/0 keeps the W4A8 NVFP4 prompt path. A truthy value (1, 2, on, true, yes) selects
 // the native FP4 path with two-term activation planes (about 8 bits; the default). The one-term variant (about 4-bit
 // activations, 4.18% RMS error on the squared-ReLU planes in the parity test) is available only as the explicit opt-in
-// values one, one-term, 1term or single.
+// values one, one-term, 1term or single. Any other value is a hard startup error.
 int native_fp4_mode() {
     static const int mode = [] {
         const char* e = std::getenv("BASALT_NVFP4_NATIVE_FP4");
-        if (!e || !*e) return 0;
-        if (!strcmp(e, "0") || !strcmp(e, "off") || !strcmp(e, "false")) return 0;
-        if (!strcmp(e, "one") || !strcmp(e, "one-term") || !strcmp(e, "1term") || !strcmp(e, "single")) return 1;
-        if (!strcmp(e, "1") || !strcmp(e, "2") || !strcmp(e, "on") || !strcmp(e, "true") || !strcmp(e, "yes"))
-            return 2;
-        return 0;
+        const int parsed = parse_native_fp4_mode(e);
+        if (parsed < 0) {
+            basalt::log::error("basalt mistral5",
+                               "BASALT_NVFP4_NATIVE_FP4=%s is not valid (0/off/false, 1/2/on/true/yes for native "
+                               "FP4 two-term, one/one-term/1term/single for the explicit one-term opt-in)",
+                               e);
+            std::exit(1);
+        }
+        return parsed;
     }();
     return mode;
 }
