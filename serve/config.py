@@ -411,6 +411,9 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
         if word in ("--gpu", "--gpu-mode", "--gpu-share"):
             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")
         if known is not None and word.startswith("--") and word not in known:
+            models = flag_table.facts(ENGINE_FLAGS[word[2:]]).get("models") if word[2:] in ENGINE_FLAGS else None
+            if models:      # a flag of the table whose models this build left out (BASALT_MODELS)
+                raise ValueError(f"{where}: {word} is for {', '.join(models)}, which this engine build left out")
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 

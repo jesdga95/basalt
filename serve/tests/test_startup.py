@@ -294,6 +294,12 @@ class BackgroundChecks(unittest.TestCase):
             sys.modules.pop("tokenizer", None)
             server.build_model(self.a(), cfg, None, False, set())
 
+    def test_a_tree_without_tools_tokenizer_names_the_file_not_a_package(self):
+        cfg = {"tokenizer": {n: b"{}" for n in server.TOKENIZER_NEEDED}, "items": [], "start_lines": []}
+        with mock.patch.dict(sys.modules, {"tokenizer": None}), \
+                self.assertRaisesRegex(server.ModelError, r"tools[/\\]tokenizer\.py is missing"):
+            server.build_model(self.a(), cfg, None, False, set())
+
     def test_no_model_plan_without_an_engine_to_ask(self):
         self.assertIsNone(server.plan_of(self.a(mock_engine=True), [], []))
 

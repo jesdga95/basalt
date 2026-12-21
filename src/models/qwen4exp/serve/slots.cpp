@@ -115,6 +115,7 @@ bool Engine::zero_slot(int b, std::string& e) {
             tp_solo_bound_->ple_token = -1;
         }
     }
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -589,6 +590,7 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
     if (!cards_idle("restoring cells", e)) return false;
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -697,6 +699,7 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
