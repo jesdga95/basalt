@@ -1,7 +1,8 @@
 // tests/program/resume_yield_test.cpp - a preempted slot's resume offer (CPU only): pool_back's force-yield parks no
 // idle conversation when the pool already backs the positions, parks eligible idle conversations one at a time until
 // the back fits, next_batch_window offers the pool to a younger swapped slot even when an older one cannot fit, and a
-// swapped slot that cannot resume ends its request with `room` instead of spinning silently.
+// swapped slot that cannot resume ends its request with `room` after its grace instead of spinning silently. A drained
+// batch resets that grace so the next swapped batch gets its own and a pending PFREE inside it can still free room.
 #include "session_runtime.hpp"
 
 #include <chrono>
@@ -190,20 +191,38 @@ void test_swapped_slot_that_cannot_resume_ends_instead_of_spinning() {
 }
 
 void test_new_batch_gets_a_fresh_grace_after_the_previous_batch_drains() {
-    Harness h(1);
+    Harness h(3);
     h.swapped(0, 1000);
+    h.swapped(1, 100);
     h.sh->small_limit = 500;
-    CHECK(h.rt->next_batch_window());                     // starts the grace
+    CHECK(h.rt->next_batch_window());                     // the first batch starts its grace
     CHECK(h.rt->swapped_room_since_.time_since_epoch().count() != 0);
     h.rt->swapped_room_since_ = Clock::now() - std::chrono::seconds(10);
-    CHECK(h.rt->next_batch_window());                     // grace expired: the request ends with `room`
+    CHECK(h.rt->next_batch_window());                     // expired grace: newest slot ends with `room` first
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped);
+    CHECK(!h.rt->bs[1].active && !h.rt->bs[1].swapped);
+    CHECK(h.rt->swapped_room_since_.time_since_epoch().count() != 0);   // same batch keeps the expired timer for the cascade
+    CHECK(h.rt->next_batch_window());                     // the remaining slot ends with `room` without another grace
     CHECK(!h.rt->bs[0].active && !h.rt->bs[0].swapped);
     CHECK(h.rt->swapped_room_since_.time_since_epoch().count() == 0);   // the drained batch leaves no stale timer
-    // A new batch starts already swapped: it gets a fresh grace instead of ending on the previous batch's expired timer.
-    h.swapped(0, 100);
-    CHECK(h.rt->next_batch_window());
-    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped);
+    // New batch on the same runtime, already swapped, with a fresh partial holder and a transient PFREE inside its grace.
+    h.idle(2);
+    const uint64_t owner = h.rt->hold_prompt({{1, 2}, false});
+    h.rt->bs[2].partial = true;
+    h.rt->bs[2].partial_owner = owner;
+    h.swapped(0, 1000);
+    h.swapped(1, 100);
+    h.sh->restore_calls.clear();
+    CHECK(h.rt->next_batch_window());                     // fresh grace, not the previous batch's expired timer
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped && h.rt->bs[1].active && h.rt->bs[1].swapped);
     CHECK(h.rt->swapped_room_since_.time_since_epoch().count() != 0);
+    h.rt->prompt_command("PFREE " + std::to_string(owner));
+    CHECK(!h.rt->bs[2].partial);
+    h.sh->small_limit = 5000;
+    h.sh->restore_calls.clear();
+    CHECK(h.rt->next_batch_window());                     // the release inside the fresh grace re-offers both slots
+    CHECK((h.sh->restore_calls == std::vector<int>{0, 1}));
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped && h.rt->bs[1].active && h.rt->bs[1].swapped);
 }
 
 void test_release_inside_the_grace_offers_the_swapped_slots_again() {
