@@ -1,0 +1,38 @@
+{
+  "submitter": "zyf0717",
+  "date": "2026-12-21",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 24.3,
+      "sm_mhz": 2932,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 61,
+  "cpu": "13th Gen Intel Core i7-13700KF, 16 cores",
+  "ram_gbps": 89.5,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 18345.4,
+  "prefill_64k_tps": 19662.6,
+  "decode_tps": 660.3,
+  "decode_conv_tps": 403.0,
+  "decode_struct_tps": 839.5,
+  "decode_prose_tps": 367.2,
+  "accept_conv_pct": 59.5,
+  "accept_struct_pct": 93.7,
+  "accept_prose_pct": 55.0,
+  "draft_len_conv": 3.2,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.6,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

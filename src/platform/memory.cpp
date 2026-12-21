@@ -208,6 +208,7 @@ uint64_t total_physical_memory() {
 
 #if !defined(_WIN32)
 std::string commit_headroom_note() { return {}; }
+std::optional<uint64_t> available_commit() { return std::nullopt; }
 #endif
 
 #if defined(_WIN32)
@@ -230,6 +231,13 @@ std::string commit_headroom_note() {
     return "; " + gib_size((uint64_t) ms.ullAvailPageFile) + " of commit charge free out of " +
            gib_size((uint64_t) ms.ullTotalPageFile) + " (RAM plus page file), " +
            gib_size((uint64_t) ms.ullTotalPhys) + " of RAM";
+}
+
+std::optional<uint64_t> available_commit() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return std::nullopt;
+    return (uint64_t) ms.ullAvailPageFile;
 }
 
 
