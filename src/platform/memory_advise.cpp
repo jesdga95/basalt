@@ -375,6 +375,15 @@ ThpAdviceResult memory_detail::apply_thp_advice(void* p, uint64_t bytes) {
 }
 #endif
 
+bool hugepages_on_request() {
+#if defined(_WIN32)
+    return false;
+#else
+    static const bool on = thp_policy().enabled == "always" || thp_policy().enabled == "madvise";
+    return on;
+#endif
+}
+
 bool hugepage_hint_withheld() {
 #if defined(_WIN32)
     return false;
