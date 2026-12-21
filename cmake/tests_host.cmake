@@ -90,7 +90,11 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME bench_selectors_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
                           BenchFlags.test_empty_workload_selectors_are_rejected)
-  set_tests_properties(bench_selectors_test PROPERTIES
+  basalt_cpu_test(NAME bench_integers_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/test_bench_flags.py
+                          BenchFlags.test_integer_options_reject_trailing_text_and_overflow
+                          BenchFlags.test_scaled_prefill_depth_must_fit_the_prompt)
+  set_tests_properties(bench_selectors_test bench_integers_test PROPERTIES
     ENVIRONMENT "BASALT_BIN=$<TARGET_FILE:basalt>;BASALT_BENCH_BIN=$<TARGET_FILE:basalt-bench>")
 endif()
 
@@ -104,7 +108,10 @@ if(Python3_Interpreter_FOUND)
   basalt_cpu_test(NAME bench_windows_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_windows_test.py
                           $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
-  set_tests_properties(bench_windows_test PROPERTIES TIMEOUT 60)
+  basalt_cpu_test(NAME bench_power_label_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/bench_power_label_test.py
+                          $<TARGET_FILE:basalt-bench> $<TARGET_FILE:engine_session_test>)
+  set_tests_properties(bench_windows_test bench_power_label_test PROPERTIES TIMEOUT 60)
 endif()
 
 # the idle wait's length: when it stays open for a conversation to ripen for parking (CPU only)
