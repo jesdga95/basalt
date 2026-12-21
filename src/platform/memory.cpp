@@ -45,6 +45,19 @@ WorkingSetQuota& working_set_quota() {
     return *q;
 }
 
+const char* working_set_hint(DWORD error) {
+    if (error != ERROR_PRIVILEGE_NOT_HELD) return "";
+    struct {
+        TOKEN_MANDATORY_LABEL label;
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+    } info{};
+    DWORD size = 0;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenIntegrityLevel, &info, sizeof info, &size) ||
+        !IsWellKnownSid(info.label.Label.Sid, WinLowLabelSid))
+        return "";
+    return ". Process runs at Low Integrity. Check the executable's integrity label";
+}
+
 /// Keep the minimum hard while a region is held. Restore the original flags on the last release.
 /// Both changes can trim the working set, so size a soft maximum from the live resident bytes
 /// on the way down as well as up. Never relax an existing hard maximum. The caller holds q.mu.
@@ -79,7 +92,7 @@ std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
     const DWORD error = GetLastError();
     q.ledger.refused(previous);
     return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min >> 20)) + " MiB) failed (error " +
-           std::to_string(error) + ")";
+           std::to_string(error) + ")" + working_set_hint(error);
 }
 
 /// Makes room in the minimum for `bytes` about to be locked. A quota that cannot be raised is reported and the lock
