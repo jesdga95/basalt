@@ -32,8 +32,9 @@ python3 tools/convert/convert.py --gguf NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XX
   --mmproj mmproj-BF16.gguf --compat-bf16 --out NemoChonk-Nano-95B-A7B-Preview-UD-IQ2_XXS.basalt
 ```
 
-Routed experts keep their ggml type (for example IQ2_XXS / IQ2_XS / IQ1_S), each layer its own; decode and prompt run
-non-MXFP4 experts on the native grouped kernels.
+Routed experts keep their ggml type (for example IQ2_XXS / IQ2_XS / IQ1_S), each layer its own. Decode runs non-MXFP4
+experts on the native grouped kernels; prompt prefill runs them through MMQ int8 tensor cores where the layer's tiles
+fit, with the native grouped kernels as the fallback.
 
 - Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
   one blob of its up rows and its down rows (no gate).

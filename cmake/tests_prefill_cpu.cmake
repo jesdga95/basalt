@@ -97,6 +97,12 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_mmq_tiles_test PRIVATE mmq ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_mmq_tiles_test COMMAND prefill_mmq_tiles_test)
   set_tests_properties(prefill_mmq_tiles_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  # fused clamped relu2 (Mistral 5's gateless expert activation) + q8_1 quantization against mmq::quantize and the CPU
+  # reference, all three q8 scale layouts, with a microbench line
+  add_executable(prefill_mmq_relu2_test tests/cuda/prefill_mmq_relu2_test.cpp)
+  target_link_libraries(prefill_mmq_relu2_test PRIVATE mmq ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_mmq_relu2_test COMMAND prefill_mmq_relu2_test)
+  set_tests_properties(prefill_mmq_relu2_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 if(BUILD_TESTING)
   # NVFP4 block decode against the E2M1/UE4M3 spec (exhaustive) and ggml's row dequantizer; with an experts.bin,
