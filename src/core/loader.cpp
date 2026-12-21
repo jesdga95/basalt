@@ -18,6 +18,7 @@
 #include <map>
 #include <mutex>
 #include <thread>
+#include <utility>
 
 namespace basalt::core {
 
@@ -299,7 +300,7 @@ struct DevState {
 
 struct Loader::Impl {
     int threads;
-    std::map<std::string, FileHandle> files;   // by path, or "fd:<n>"
+    std::map<std::pair<std::string, bool>, FileHandle> files;   // path or "fd:<n>", and this run's direct I/O policy
     std::vector<std::unique_ptr<Worker>> workers;
     bool pinned = false;
     bool pinned_unavailable = false;
@@ -439,24 +440,25 @@ struct Loader::Impl {
         return false;
     }
 
-    bool open(const LoadPlan::File& file, FileHandle*& out, std::string& err) {
+    bool open(const LoadPlan::File& file, bool allow_direct, FileHandle*& out, std::string& err) {
         const std::string key = file.fd >= 0 ? "fd:" + std::to_string(file.fd) : file.path;
-        auto it = files.find(key);
+        const auto mode_key = std::make_pair(key, allow_direct);
+        auto it = files.find(mode_key);
         if (it == files.end()) {
             FileHandle f;
             if (file.fd >= 0) {
-                f.direct = platform::open_unbuffered(file.fd);
+                f.direct = allow_direct ? platform::open_unbuffered(file.fd) : -1;
                 f.buffered = file.fd;
                 f.owns_buffered = false;
             } else {
-                f.direct = platform::open_unbuffered(file.path);
+                f.direct = allow_direct ? platform::open_unbuffered(file.path) : -1;
                 f.buffered = platform::open_fd_utf8(file.path);
             }
             if (f.direct < 0 && f.buffered < 0) {
                 err = "cannot open " + (file.fd >= 0 ? key : file.path);
                 return false;
             }
-            it = files.emplace(key, f).first;
+            it = files.emplace(mode_key, f).first;
         }
         if (it->second.direct < 0) all_direct = false;
         out = &it->second;
@@ -490,6 +492,25 @@ void Loader::release_staging() {
 bool Loader::unbuffered() const { return impl_->all_direct && impl_->buffered_bytes.load() == 0; }
 bool Loader::staging_pinned() const { return !impl_->workers.empty() && impl_->pinned; }
 void Loader::set_fail_pinned_staging(bool fail) { impl_->fail_pinned = fail; }
+
+bool page_cache_fits(uint64_t file_bytes, uint64_t extra_host_bytes,
+                     uint64_t available_bytes, uint64_t cgroup_limit_bytes) {
+    if (file_bytes < kPageCacheMinBytes) return false;
+    if (extra_host_bytes > UINT64_MAX - file_bytes) return false;
+    const uint64_t sum = file_bytes + extra_host_bytes;
+    if (kPageCacheMarginBytes > UINT64_MAX - sum) return false;
+    const uint64_t need = sum + kPageCacheMarginBytes;
+    return available_bytes >= need && cgroup_limit_bytes >= need;
+}
+
+bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
+                            uint64_t* available_bytes_out) {
+    if (file_bytes < kPageCacheMinBytes) return false;
+    platform::HostMemory hm;
+    if (!platform::host_available_memory(hm)) return false;
+    if (available_bytes_out != nullptr) *available_bytes_out = hm.available;
+    return page_cache_fits(file_bytes, extra_host_bytes, hm.available, hm.cgroup_limit);
+}
 
 namespace {
 
@@ -555,8 +576,26 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 if (std::find(devices.begin(), devices.end(), d) == devices.end()) devices.push_back(d);
             }
     }
+    // Keep the OS page cache active on large loads when free host memory comfortably holds both the file and
+    // the host allocations with margin; otherwise use O_DIRECT so large reads never evict active memory.
+    uint64_t plan_file_bytes = 0, plan_host_bytes = 0;
+    for (const LoadItem& it : items) {
+        if (it.from == nullptr) {
+            plan_file_bytes += it.bytes;
+            if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
+        }
+    }
+    bool allow_direct = true;
+    uint64_t avail_bytes = 0;
+    if (should_keep_page_cache(plan_file_bytes, plan_host_bytes, &avail_bytes)) {
+        allow_direct = false;
+        basalt::log::info("basalt loader",
+                          "using OS page cache (%.1f GiB available covers %.1f GiB read + %.1f GiB host)",
+                          (double) avail_bytes / 1073741824.0, (double) plan_file_bytes / 1073741824.0,
+                          (double) plan_host_bytes / 1073741824.0);
+    }
     for (size_t i = 0; i < handles.size(); ++i)
-        if (!m.open(plan.files()[i], handles[i], err)) return false;
+        if (!m.open(plan.files()[i], allow_direct, handles[i], err)) return false;
 
     // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the

@@ -691,10 +691,24 @@ int main() {
                 return std::memcmp(&t[0], &t[1], sizeof(DraftTree)) == 0;
             };
             int bad = !same_tree(K, P, 32, nullptr, nullptr, da), cases = 1;
+            // A tie across the warp boundary: candidate 31 in lane 31 beats candidate 32 in lane 0.
+            const int32_t missing = -1;
+            for (int k = 0; k < 31; ++k) std::memcpy(&lp[2 + 2 * k], &missing, sizeof(missing));
+            cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+            bad += !same_tree(33, 1, 5, nullptr, nullptr, da);
+            ++cases;
             int32_t* dnone = up(std::vector<int32_t>{-1});
+            // Cover both the short block and the full 15 positions of a Glimmer tree.
+            constexpr int tree_depth = 15;
+            lp.resize((size_t) tree_depth * basalt::kernels::kLogprobStride);
+            h.resize((size_t) tree_depth * R);
+            cudaFree(dlp);
+            cudaFree(dh);
+            dlp = up(lp);
+            dh = up(h);
             for (int top : {8, 16, 64})
                 for (int holes = 0; holes < 2; ++holes) {
-                    for (int p = 0; p < P; ++p)
+                    for (int p = 0; p < tree_depth; ++p)
                         for (int k = 0; k < K; ++k) {
                             int32_t id = holes && (p == 2 || (k * 7 + p) % 5 == 0) ? -1 : (int32_t) (rng() % V);
                             std::memcpy(&lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], &id, 4);
@@ -704,10 +718,10 @@ int main() {
                     cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
                     auto hr = randn(h.size(), 0.3f);
                     cudaMemcpyAsync(dh, hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice, S);
-                    std::vector<float> u(P), c(P);
-                    for (int p = 0; p < P; ++p) u[p] = 0.5f + 0.25f * p, c[p] = 1.5f - 0.125f * p;
+                    std::vector<float> u(tree_depth), c(tree_depth);
+                    for (int p = 0; p < tree_depth; ++p) u[p] = 0.5f + 0.25f * p, c[p] = 1.5f - 0.125f * p;
                     float *du = up(u), *dc = up(c);
-                    for (int depth : {1, 3, P})
+                    for (int depth : {1, 3, P, tree_depth})
                         for (int nodes : {2, 5, 16, 32})
                             for (int sc = 0; sc < 2; ++sc)
                                 for (int an = 0; an < 2; ++an) {
@@ -744,6 +758,8 @@ int main() {
             cudaEventDestroy(b0); cudaEventDestroy(b1);
         }
         cudaFree(dtree);
+        cudaFree(dlp);
+        cudaFree(dh);
     }
     // gqa_window_attn: the DFlash 2 drafter's shape (8 non-causal rows over a 2048-cell window, each row its own), then
     // Inkling 2's DSpark (24 query heads, every row of the block in the anchor's 1,024-position window); both caches wrap
