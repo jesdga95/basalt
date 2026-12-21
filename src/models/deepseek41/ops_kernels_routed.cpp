@@ -223,7 +223,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
             return false;
         }
         if (n_fetched) {
-            tier_->await_fetch(st);
+            if (!tier_->await_fetch(st, err)) return false;
             const bool ok = dispatch_v8(true, ex_plan2_);
             tier_->release_fetch(st);
             if (!ok) return false;
@@ -253,7 +253,7 @@ bool KernelOps::routed_shared_window(int il, int T, const float* w, float* out, 
         if (nhits) gpu_share_L(L, plan, ex_plan_, nhits, entries);
         if (n_fetched) {
             const int ng = make_plan(plan, true, entries);
-            tier_->await_fetch(st);
+            if (!tier_->await_fetch(st, err)) return false;
             gpu_share_L(L, plan, ex_plan2_, ng, entries);
             tier_->release_fetch(st);
         }
@@ -492,7 +492,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         };
         dispatch_v8(false, ex_plan_);
         if (n_fetched) {
-            tier_->await_fetch(st);
+            if (!tier_->await_fetch(st, err)) return false;
             dispatch_v8(true, ex_plan2_);
             tier_->release_fetch(st);
         }
@@ -545,7 +545,7 @@ bool KernelOps::routed_run(int il, const float* w, float* out, float* shared_out
         if (n_fetched) {
             ExpertPlan plan2;
             make_plan(plan2, true);
-            tier_->await_fetch(st);
+            if (!tier_->await_fetch(st, err)) return false;
             put_words(&plan2, ex_plan2_, (int) (sizeof(ExpertPlan) / 4), stream);
             ExpertPlan* dp = (ExpertPlan*) ex_plan2_;
             kernels::native_expert_grouped_clamped(L, g_.clamp_exp[(size_t) il], dp->ptr, dp->start, dp->ng, dp->dst,
