@@ -223,6 +223,13 @@ bool ElasticArray::ensure_paged(uint64_t n, uint64_t keep_free, std::string& err
     return true;
 }
 
+uint64_t ElasticArray::reclaimable(uint64_t bytes) const {
+    if (unusable_ || plain_ || !base_) return 0;
+    uint64_t freed = 0;
+    for (auto it = extents_.rbegin(); it != extents_.rend() && it->off >= bytes; ++it) freed += it->bytes;
+    return freed;
+}
+
 void ElasticArray::trim(uint64_t bytes, KvReservoir*) {
     if (unusable_ || plain_ || !base_ || extents_.empty() || extents_.back().off < bytes) return;
     const OnDevice on_device(device_);
