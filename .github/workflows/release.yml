@@ -85,6 +85,16 @@ jobs:
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
 
+      # a release archive holds every model: the registrations the configure wrote are cmake/models.cmake's whole list
+      - name: Every model is in the build
+        run: |
+          want=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake | tr ' ' '\n' | sort)
+          have=$(tr -d '\r' < build/generated/builtin_models.inc | sed -n 's/^BASALT_BUILT_MODEL(\(.*\))$/\1/p' | sort)
+          if [ -z "$want" ] || [ "$want" != "$have" ]; then
+            echo "the build registers [${have//$'\n'/ }], not every model [${want//$'\n'/ }]" >&2
+            exit 1
+          fi
+
       - name: Build
         run: cmake --build build -j "$(nproc)"
 

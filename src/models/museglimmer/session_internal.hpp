@@ -181,6 +181,8 @@ public:
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
+    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
+    int64_t checkpoint_lag_rows() const override { return kChunk; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 

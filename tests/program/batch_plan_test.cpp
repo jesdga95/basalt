@@ -26,7 +26,7 @@ struct TestClock {
 
 void prompt_windows() {
     using basalt::program::serve::prompt_window_queue;
-    struct Slot { bool active, stop; };
+    struct Slot { bool active, stop; bool swapped = false; };
     std::vector<Slot> slots = {{true, false}, {false, false}};
     std::deque<std::string> commands = {"BSTOP 0", "BSTOP 1"};
     check(prompt_window_queue(commands, slots) && slots[0].stop && !slots[1].stop &&
@@ -61,6 +61,19 @@ void prompt_windows() {
           "during a read a queued admission does not hold the running slot's window, and the stop behind it waits");
     slots[0].active = false;
     check(!prompt_read_queue(commands, slots) && commands.size() == 2, "during a read with no slot running: no window");
+    // A swapped-out slot cannot decode until KV room returns; only a pending BSTOP needs a round to cancel it.
+    slots = {{true, false, true}, {false, false, false}};
+    commands.clear();
+    check(!prompt_window_queue(commands, slots) && !prompt_read_queue(commands, slots),
+          "swapped-only active slot: no window ready");
+    commands = {"BSTOP 0"};
+    check(prompt_window_queue(commands, slots) && slots[0].stop && commands.empty(),
+          "a stop for a swapped slot wakes one round to cancel it");
+    check(prompt_read_queue(commands, slots), "a stopped swapped slot stays ready during a read");
+    slots = {{true, false, true}, {true, false, false}};
+    commands.clear();
+    check(prompt_window_queue(commands, slots) && prompt_read_queue(commands, slots),
+          "a runnable slot beside a swapped one still runs windows");
 
     using basalt::program::serve::prompt_decode_windows;
     using namespace std::chrono_literals;
@@ -178,7 +191,7 @@ void prompt_yield() {
     check(!admission_can_yield(0, 4, false, 0), "a run with prompt cache off does not yield a partial read it cannot resume");
 
     using basalt::program::serve::prompt_first_windows;
-    struct Slot { bool active; int produced; int max_new; bool stop = false; };
+    struct Slot { bool active; int produced; int max_new; bool stop = false; bool swapped = false; };
     std::vector<Slot> slots = {{false, 0, 20}, {true, 0, 64}, {true, 3, 64}};
     int windows = 0;
     const auto ready = [] { return true; };
