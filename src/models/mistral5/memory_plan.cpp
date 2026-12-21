@@ -160,7 +160,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     c.weights = d.bytes;
 
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req.sessions, req.diag_tier_frozen);
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
@@ -213,7 +213,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     model::TierPeers peers;   // gpu-mode peer: the second cards' blocks, each card holding the peer kernels' buffers first
     peers.cards = &req.gpus;
     peers.rooms = ask.cards;
-    core::PeerExperts::set_capacity(std::max(sz.batch_rows, kRows) * g.n_used);   // a second card takes a whole window's pairs in one launch
+    core::PeerExperts::set_capacity((sz.batch_rows ? sz.batch_rows : sz.verify_rows) * g.n_used);   // a second card takes a whole window's pairs in one launch
     peers.keep = core::PeerExperts::device_overhead_bytes(g.n_latent, g.n_ff_exp) + kContextBytes;
     peers.reserve = (uint64_t) req.peer_reserve_mib << 20;
     for (size_t i = 0; i < req.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) std::max(req.peer_reserves_mib[i], 0) << 20);
@@ -222,7 +222,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                           req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
-    m.workspace = scratch_bytes(g, sz.batch_rows, want, mtp);
+    m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);
     const bool peer = req.gpus.mode == program::GpuMode::Peer && p.cards.size() > 1;
     if (p.why.empty()) {
         m.runtime = kRuntimeBytes - (peer ? kPeerMainLess : 0);

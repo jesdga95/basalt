@@ -676,7 +676,7 @@ private:
             }
         } rollback{hist, hist_before, false};
 
-        // embeddings, repeated into the four streams, kEmbedRows tokens at a time (the first layer is card 0's)
+        // cur is free until the first layer. Upload each row once and expand it into x on the same stream.
         {
             core::OnDevice here(dev_[0]);
             const int rows = prefillp::kEmbedRows;
@@ -685,13 +685,12 @@ private:
                 const int nt = std::min(rows, T - t0);
                 for (int i = 0; i < nt; ++i) {
                     const int t = t0 + i;
-                    float* row = emb + (size_t) i * kHcMult * n;
+                    float* row = emb + (size_t) i * n;
                     if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
                     else if (!m_.embedding_row(tokens[t], row, err)) return fail(err);
-                    for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
                 }
-                DS_CUDA(cudaMemcpyAsync(cd_[0].x + (size_t) t0 * kHcMult * n, emb,
-                                        (size_t) nt * kHcMult * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]));
+                DS_CUDA(cudaMemcpyAsync(cd_[0].cur, emb, (size_t) nt * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]));
+                broadcast_streams(cd_[0].cur, cd_[0].x + (size_t) t0 * kHcMult * n, nt, (int) n, st_[0]);
                 DS_CUDA(cudaStreamSynchronize(st_[0]));
             }
         }

@@ -64,16 +64,23 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 
 }  // namespace
 
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, int slots, bool frozen) {
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req) {
     Sizing z;
-    z.slots = std::max(1, slots);
+    z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
+    if (z.slots == 1 && drafts == kMaxDrafts && req.gpus.mode == program::GpuMode::One) z.verify_rows = kSoloRows;
     z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
+    // Admission and the pool still count the whole context. A single card's automatic copies can use
+    // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
+    if (!req.kv_floor && context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
+        !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+        z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
+    const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
     // The cap covers every slot at full context. Initial placement still reserves one conversation.
     z.max_cells = z.cells + cell_bytes(g, kv, mtp) * (uint64_t) context * (uint64_t) (z.slots - 1);
-    z.pool = z.max_cells + (uint64_t) z.slots * slot_bytes(g, mtp);
-    z.graphs = (uint64_t) z.slots * (slot_bytes(g, mtp) - state_bytes(g, mtp));
-    z.need = z.cells + core::policy::slot_state_room(slot_bytes(g, mtp), z.slots, frozen) + batch_bytes(g, z.batch_rows, context) + kModuleRoom;
+    z.graphs = (uint64_t) z.slots * (state - state_bytes(g, mtp, z.verify_rows));
+    z.pool = z.max_cells + (uint64_t) z.slots * state;
+    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     return z;
 }
 
@@ -82,7 +89,7 @@ core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, const S
     core::KvFloorShape shape;
     shape.plan.slots = sz.slots;
     shape.plan.context = context;
-    const uint64_t cell = cell_bytes(g, kv, mtp), state = state_bytes(g, mtp);
+    const uint64_t cell = cell_bytes(g, kv, mtp), state = state_bytes(g, mtp, sz.verify_rows);
     shape.plan.conv = [=](int64_t n) {
         return n <= 0 ? uint64_t{0} : core::kv_pages(cell * (uint64_t) n, gran) + core::kv_pages(state, gran);
     };
@@ -109,7 +116,7 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
 
 core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
     core::ExpertTier::Reserve res;
-    res.copies = sizing.need;
+    res.copies = sizing.need - sizing.lendable;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
     res.per_off = 2 * slot;
@@ -471,9 +478,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req.sessions, req.diag_tier_frozen);
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
+    verify_rows_ = sz.verify_rows;
     kv_pool_.pool.set_budget(sz.pool);
     const uint64_t need = sz.need;
     reserve_mib_ = reserve.mib;
@@ -482,7 +490,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
                       "shared scratch %.0f MiB, kv-pool %s",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_.pool.budget() / 1048576.0,
                       (double) sz.max_cells / 1048576.0, (double) sz.cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_) / 1048576.0, (double) batch_bytes(g, batch_rows_, want) / 1048576.0,
+                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0,
                       core::kv_floor_text(req.kv_floor).c_str());
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +

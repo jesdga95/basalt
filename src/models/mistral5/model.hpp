@@ -21,6 +21,10 @@
 
 namespace basalt::models::mistral5 {
 
+// A single session can use a wider verification window. Batch windows keep the per-slot record stride.
+constexpr int kSoloRows = 2 * kRows;
+static_assert(kSoloRows <= 32);
+
 constexpr int64_t kDefaultContext = 32768;
 constexpr int kMaxSecondCards = 5;   // --gpu-mode peer: the experts' blocks of layers on up to five cards beside the main one
 /// MTP drafts after an anchor at most (the pack's depth caps it).
@@ -132,7 +136,7 @@ public:
     /// most kBatchCap); 0 with one slot. The experts' hand-off (TierExperts) and the peer's take this many rows.
     int batch_rows() const { return batch_rows_; }
     /// The rows a window of any kind holds at most: the hand-off's size.
-    int window_rows() const { return batch_rows_ > kRows ? batch_rows_ : kRows; }
+    int window_rows() const { return batch_rows_ ? batch_rows_ : verify_rows_; }
     /// What every session shares: one stream (so a slot's work never runs beside another's on the shared buffers), the
     /// prompt path, the batch window's scratch and graphs. Made with the first session.
     cudaStream_t stream() const { return stream_; }
@@ -195,7 +199,7 @@ private:
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
-    int slots_ = 1, batch_rows_ = 0;
+    int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows;
     cudaStream_t stream_ = nullptr, side_ = nullptr;
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::unique_ptr<PromptPath> prompt_;
@@ -210,22 +214,22 @@ std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::str
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
 /// The device bytes of one slot's own state, without its windows' graphs.
-uint64_t state_bytes(const Geometry& g, bool mtp);
-uint64_t slot_bytes(const Geometry& g, bool mtp);
+uint64_t state_bytes(const Geometry& g, bool mtp, int rows);
+uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
-uint64_t batch_bytes(const Geometry& g, int rows, int64_t context);
+uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context);
 
 /// The device bytes batch_init takes (the sessions' shared scratch) for `rows` batch rows.
-uint64_t scratch_bytes(const Geometry& g, int rows, int64_t context, bool mtp);
+uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp);
 
 /// What the start sizes beside the experts' tier for a context: the slots, the rows of a batch window, the KV pool's cells
 /// and budget, and `need`, the bytes the tier keeps free beside its copies (cells, the slots' state room, the shared scratch
 /// and the kernel modules' room). One function sizes the start and its dry run.
 struct Sizing {
-    int slots = 1, batch_rows = 0;
-    uint64_t cells = 0, max_cells = 0, pool = 0, graphs = 0, need = 0;
+    int slots = 1, batch_rows = 0, verify_rows = kRows;
+    uint64_t cells = 0, max_cells = 0, graphs = 0, pool = 0, need = 0, lendable = 0;
 };
-Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, int slots, bool frozen);
+Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
 core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, const Sizing& sz, int64_t context,
                                   uint64_t gran, int reserve_mib, const std::vector<ExpertLayer>& experts);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.

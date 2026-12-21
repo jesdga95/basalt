@@ -49,21 +49,27 @@ def _text(content) -> list:
         if part.get("type") == "image":
             out.append(None)
         elif part.get("text"):
-            if out and isinstance(out[-1], str):
-                out[-1] += part["text"]           # text parts join, as the instruct tokenizer reads them
-            else:
-                out.append(part["text"])
-    return out
+            out.append(part["text"])
+    return _joined(out, "")
 
 
-def _join(out: list, pieces: list) -> None:
-    """Add one message's pieces to its turn's: a blank line between its text and the text right before it; none after a
-    picture or a thinking block."""
-    for n, p in enumerate(pieces):
-        if isinstance(p, str) and out and isinstance(out[-1], str):
-            out[-1] += (TURN_JOIN if n == 0 else "") + p
+def _joined(pieces: list, separator: str) -> list:
+    """One tokenization span per text run. Parts touch within a message, messages have a blank
+    line between them, and a picture or thinking block ends a run."""
+    if len(pieces) < 2:
+        return pieces
+    out, pending = [], []
+    for p in pieces:
+        if isinstance(p, str):
+            pending.append(p)
         else:
+            if pending:
+                out.append(separator.join(pending))
+                pending.clear()
             out.append(p)
+    if pending:
+        out.append(separator.join(pending))
+    return out
 
 
 def _tool(t: dict) -> dict:
@@ -133,9 +139,7 @@ class Mistral5Template:
                     data(json.dumps(settings, ensure_ascii=False))
                     ctl(SETTINGS_END)
                     head_done = True
-                pieces: list = []
-                for u in run:
-                    _join(pieces, _text(u.get("content")))
+                pieces = _joined([p for u in run for p in _text(u.get("content"))], TURN_JOIN)
                 if len(pieces) > 1 and pieces[-1] is None and all(isinstance(p, str) for p in pieces[:-1]):
                     pieces = [None, *pieces[:-1]]       # text and then its one picture: the picture leads
                 ctl(INST)
@@ -151,10 +155,11 @@ class Mistral5Template:
                     rc = a.get("reasoning_content")
                     if rc and (preserve_thinking is not False or n > last_user):
                         pieces.append((rc,))
-                    if None in _text(a.get("content")):
+                    parts = _text(a.get("content"))
+                    if None in parts:
                         raise frontend.TemplateRequestError("an assistant message cannot hold an image")
-                    text = "".join(p for p in _text(a.get("content")) if p)
-                    _join(pieces, [text] if text else [])
+                    pieces.extend(parts)
+                pieces = _joined(pieces, TURN_JOIN)
                 if pieces and isinstance(pieces[-1], str):
                     pieces[-1] = pieces[-1].rstrip(" ")
                 for p in pieces:
