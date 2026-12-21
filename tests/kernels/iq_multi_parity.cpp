@@ -570,6 +570,8 @@ float time_ms(cudaStream_t s, int it, const auto& fn) {
     return ms / it;
 }
 
+#include "iq_multi_muse.hpp"
+
 void bench(cudaStream_t s, std::mt19937& rng) {
     std::printf("\n--bench: microseconds per call, old (per-column decode) / new (decode once), idle GPU assumed\n");
     const int n_in = 2560, n_out = 8192, it = 200;
@@ -909,6 +911,18 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
+    if (argc > 1 && std::string(argv[1]) == "--muse") {
+        for (int t : {12, 13, 18, 21}) {
+            check_muse_mma(t, 6656, 19968, s, rng, true);
+            check_muse_mma(t, 19968, 6656, s, rng, true);
+            check_muse_mma(t, 4096, 6656, s, rng, true);
+            check_muse_mma(t, 256, 6656, s, rng, true);
+            check_muse_mma(t, 6656, 4096, s, rng, true);
+        }
+        cudaStreamDestroy(s);
+        return g_fail ? 1 : 0;
+    }
+    for (int t : {12, 13, 18, 21}) check_muse_mma(t, 67, 1024, s, rng, false);
     for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);
