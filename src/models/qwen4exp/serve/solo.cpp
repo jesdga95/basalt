@@ -64,6 +64,7 @@ bool Engine::solo_enter(int b, int64_t pos) {
     if (!ver.bind_session(view, e) || (tp.active && !tp.ver.bind_session(tp_view, e)) ||
         (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
+    if (solo_rule_slot_ != b) reset_solo_rule(b);
     solo_bound_ = view;
     tp_solo_bound_ = tp_view;
     solo_b_ = b;
@@ -100,6 +101,7 @@ void Engine::warm_dflash2_commit() {
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void Engine::solo_leave(std::string& e) {
+    solo_dpos_ = -1;
     clear_solo_proposal();
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
@@ -201,7 +203,10 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head
     solo_early_ = false;
     solo_early_err_.clear();
-    if (((df_on && !df_early_off) || dm_on) && ver.df_taps_event() != nullptr) {
+    // A rejected suffix longer than a draft block can wrap the drafter's context ring.
+    // In that case wait for acceptance and commit only the kept rows.
+    const bool early_df = df_on && !df_early_off && r.n_tokens <= dflash2.config().block;
+    if ((early_df || dm_on) && ver.df_taps_event() != nullptr) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {
