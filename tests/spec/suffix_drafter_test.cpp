@@ -46,6 +46,21 @@ void unit_tests() {
         for (int i = 0; i < 63; ++i) exact &= out[i] == cycle[i % 4];
         check(exact, "a repeating series fills a wide target window within its proposal budget");
     }
+    {   // Single-digit tokens, a carry, a borrow, and a window that ends inside the next counter.
+        const std::string_view tokens[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "x", "y", "z"};
+        const auto bytes = [&](int32_t id) { return tokens[id]; };
+        const auto piece = [](std::string_view s) { return s.size() == 1 ? s[0] - '0' : -1; };
+        SuffixDrafter d;
+        for (int i = 0; i < 4; ++i) {
+            const int32_t row[] = {10, 1, 9, 6 + i, 11, 2, 0, 3 - i, 12, 11, 12, 10};
+            d.append(row, 12);
+        }
+        int32_t out[16] = {};
+        const int32_t want[] = {10, 2, 0, 0, 11, 1, 9, 9, 12, 11, 12, 10, 10, 2, 0};
+        const int n = d.propose_series(d.size(), 15, out, bytes, piece);
+        check(n == 15 && std::memcmp(out, want, sizeof want) == 0 && out[15] == 0,
+              "series carries across adjacent digit tokens and stops within the budget");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
