@@ -36,7 +36,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
         kv.kv_hybrid || mtp.device() != m.device)
         return false;
     const auto t0 = Clock::now();
-    const core::ModelGeometry& g = *m.g;
+    // MTP runs unsharded on rank 0 with its own full KV-head geometry even when Prefill holds TP-halved `m.g`.
+    const core::ModelGeometry& g = mtp.geometry() != nullptr ? *mtp.geometry() : *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
     constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
     constexpr int64_t kHcFp8MaxT = 512;   // hc_fp8_mix_read's widest window
@@ -196,7 +197,8 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, int store_id, int64_t first_needed
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, c0, nb, Kc, Vc, s, m.cs, &st.host, nullptr, st.kv_fp4);
         } else {
             kv_append(Kc, Vc, nb, c0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host);
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs, &st.host,
+                      nullptr, (int) g.n_head_kv);
         }
     }
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {

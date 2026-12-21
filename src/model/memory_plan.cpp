@@ -73,7 +73,7 @@ TierFit plan_tier(const TierAsk& a) {
     const auto credit = [&](uint64_t beside) { return core::policy::kv_floor_credit(a.kv_floor, a.kv_floor_one_conv, a.caches, beside, a.modules); };
     const auto slots = [&](uint64_t room, uint64_t keep) { return (int) core::policy::slots_beside(room, keep, f.one_each, a.n_expert); };
     int copies = slots(a.free + credit(a.copies), a.copies + a.vram_floor);
-    int main_homes = slots(a.free + credit(a.homes), a.homes + a.vram_floor);
+    int main_homes = (int) core::policy::homes_beside(a.free + credit(a.homes), a.homes + a.vram_floor, f.one_each, a.per_off, a.n_expert);
     if (a.cap >= 0) {
         copies = (int) std::min<int64_t>(copies, a.cap);
         main_homes = (int) std::min<int64_t>(main_homes, a.cap);

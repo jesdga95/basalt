@@ -27,7 +27,7 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    const int64_t row_cap = ppl != nullptr ? std::max<int64_t>(b.max_window(), b.max_verify_window()) : (int64_t) b.max_window();
+    const int64_t row_cap = ppl != nullptr ? b.max_verify_window() : b.max_lookup_window();
     const size_t win_cap = (size_t) std::max<int64_t>(row_cap, n - fold_p0);
     window = std::vector<int32_t>(win_cap);
     outv = std::vector<int32_t>(win_cap);

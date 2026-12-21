@@ -73,7 +73,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `alias` | entry only | string | name in the file | The model name the API reports. |
 | `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
 | `port` | server | integer | `8080` | TCP port. |
-| `pool-spread` | server | switch | off | In request pools, route requests without a session ID by load first, with prompt-prefix matching as the tie-break. |
+| `pool-spread` | server | switch | off | In request pools, route requests without a session ID by load first (a replica with room and no prompt read first), with prompt-prefix matching as the tie-break. |
 | `web-host` | server | address | `127.0.0.1` | The page's listen address. Needs `web-port`. |
 | `web-port` | server | integer, not `port` | none (one port) | The page's own port. The page, its data, `/status` and the model controls listen on `web-host`/`web-port` and the client APIs (`/v1/*`, Anthropic, Kobold, `/metrics`) on `host`/`port`; each answers 404 for the other's routes, `/health` answers on both, and `api-key` guards both. Omitted: one port serves everything. [running](../running.md#the-page-on-its-own-port---web-port) |
 | `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |

@@ -38,4 +38,17 @@ constexpr bool park_asks_other_route(bool stored, bool refused_before) {
     return !stored && refused_before;
 }
 
+/// Whether an idle slot's park asks the disk stream before the RAM tier: only when the mode prefers streaming
+/// and the disk tier can actually stream this conversation.
+constexpr bool idle_slot_prefers_stream(ParkModeRoute mode, bool disk_can_stream) {
+    return mode == ParkModeRoute::Stream && disk_can_stream;
+}
+
+/// Whether an idle slot whose stream attempt did not store the park asks the RAM tier next. True only when the
+/// slot skipped RAM to try the stream first and the stream was refused before it began; if RAM was already asked
+/// before the stream, it is not asked a second time.
+constexpr bool idle_slot_asks_ram_after_stream(bool stream_first, bool stored, bool refused_before) {
+    return stream_first && park_asks_other_route(stored, refused_before);
+}
+
 }  // namespace basalt::program::serve

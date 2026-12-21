@@ -70,22 +70,37 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                                         nullptr, nullptr);
         if (!g.native_dense) i8::quantize(m.yn, i8::In::F16, (int64_t) T, K, K, plane, m.cs);
     } else if (!g.native_dense) {
-        // the norm writes ssm_out's int8 activations into the bound plane
+        // the norm writes ssm_out's int8 activations into the bound plane; under TP each token's scale is the full
+        // row's (both ranks' heads), and the product's FP32 partial goes to the all-reduce
+        basalt::kernels::GdnRowAmaxHook hook;
+        if (m.tp_sync != nullptr) {
+            hook.buf = m.tp_amax;
+            hook.rank = m.tp_sync->rank;
+            hook.user = (void*) m.tp_sync;
+            hook.exchange = tp_amax_exchange;
+            basalt::kernels::gdn_row_amax_hook(&hook);
+        }
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
                             i8::plane_scales(plane, T, K));
+        if (m.tp_sync != nullptr) basalt::kernels::gdn_row_amax_hook(nullptr);
+        if (!defer_output(wo) && !dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
+            return false;
     } else {
         // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, m.yn, nullptr, (int) HV, nullptr, nullptr);
         bf16_to_f16(m.yn, m.yn, T * K, m.cs);
+        if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, out_rows()}}, err, out_epi()))
+            return false;
     }
-    // ssm_out: the same product as without the LoRAs; its rows leave FP32 when the out LoRA is added to them,
-    // so the delta is summed with the base and rounded once, as the verify window does (record_gdn.cpp:226)
-    if (!dense_proj(m.gemm, g.native_dense, v, g.native_dense ? m.yn : nullptr, T,
-                    {{"ssm_out.weight", wo, reinterpret_cast<void*>(m.bo)}}, err,
-                    lora_route ? i8::Epilogue::Store : i8::Epilogue::StoreBF16))
-        return false;
+    if (lora_route) {
+        // ssm_out: the same product as without the LoRAs; its rows leave FP32 when the out LoRA is added to them,
+        // so the delta is summed with the base and rounded once, as the verify window does (record_gdn.cpp:226)
+        if (!dense_proj(m.gemm, g.native_dense, v, g.native_dense ? m.yn : nullptr, T,
+                        {{"ssm_out.weight", wo, reinterpret_cast<void*>(m.bo)}}, err, i8::Epilogue::Store))
+            return false;
+    }
     if (lora_route) {
         if (!lora(core::kLoopOut, m.yf, ZV, reinterpret_cast<float*>(m.bo), N)) return false;
         r_narrow(m.bo, T * N, m.cs);   // the FP32 span back to the BF16 rows the hyper-connection reads

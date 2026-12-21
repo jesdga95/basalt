@@ -6,6 +6,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include <algorithm>
 #include <string>
 
 namespace basalt::core {
@@ -34,8 +35,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 bool Verifier::WindowRecorder::run() {
     using namespace basalt::kernels;
     if (!inputs()) return false;
-    fuse_head_gr = (v_.le_ == g.n_layers) && (v_.head_ != nullptr && v_.head_->loaded()) &&
-                              !cvec().covers(g.n_layers - 1);
+    fuse_head_gr = (v_.le_ == g.n_layers) && ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) &&
+                     !cvec().covers(g.n_layers - 1);
     if (!pre(0)) return false;
     for (size_t k = 0; k < steps.size(); ++k) {
         if (!post(k)) return false;

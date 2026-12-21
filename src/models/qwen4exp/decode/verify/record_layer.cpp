@@ -29,6 +29,7 @@
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -311,6 +312,10 @@ bool Verifier::WindowRecorder::pre(size_t k) {
         dec_moe_mix_combine(v_.dm_->m_w + 52, (uint32_t) (k + 1), v_.gs_m_part_, v_.bo_, n * (int) N, cs);
     else if (gs_ring)
         dec_moe_mix_wait(v_.dm_->m_w + 52, (uint32_t) (k + 1), cs);
+    if (v_.tp_sync_ != nullptr) {
+        PdlScope ptp(pdl);
+        tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
+    }
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
@@ -385,7 +390,7 @@ bool Verifier::WindowRecorder::pre(size_t k) {
     const bool sh_pair = !routed && router_multi && !sh_read && w_gi != nullptr && w_gi->bytes == (uint64_t) N * 2 &&
                          ((uintptr_t) w_gi->data & 3u) == 0 && w_sg && w_su && w_sd &&
                          !(n == 1 && native_shexp_q6k_ok(w_sg->native_type, w_su->native_type, w_sd->native_type,
-                                                         (int) N, (int) g.n_ff));
+                                                         (int) N, (int) g.ffn_width()));
     if (routed) {
     } else if (router_multi) {
         try {
@@ -508,7 +513,7 @@ bool Verifier::WindowRecorder::pre(size_t k) {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
             if (sh_read)
-                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
+                shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.ffn_width(), sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
             else {
                 const LoopSharedLora sl{loop_lora(v_.lp_, *cur, kLoopShGate), loop_lora(v_.lp_, *cur, kLoopShUp),
@@ -517,7 +522,6 @@ bool Verifier::WindowRecorder::pre(size_t k) {
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
                                     sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr,
                                     sl.gate || sl.up || sl.down ? &sl : nullptr);
-            }
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;

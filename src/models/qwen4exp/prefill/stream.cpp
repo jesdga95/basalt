@@ -68,6 +68,7 @@ bool Prefill::Run::Chunk::start_stream() {
     }
     if (stream_all) {
         seq_start.assign(steps.size() + 1, 0);   // by step: a looped pass streams its layer's experts again
+        if (m.tp_sync != nullptr) return true;   // tensor mode: every expert half stays in VRAM
         std::vector<Stager::Job> js;
         for (size_t si = 0; si < steps.size(); ++si) {
             const int64_t l = steps[si].layer;
