@@ -131,7 +131,7 @@ private:
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
-    model::Result split_fit(int64_t want, uint64_t vision_extra);
+    model::Result split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);
     model::Result split_pools();
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int64_t split_want_ = 0;

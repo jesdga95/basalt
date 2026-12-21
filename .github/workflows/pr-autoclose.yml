@@ -1,8 +1,9 @@
 name: pr autoclose
 
 # Closes an open pull request that has carried rebase-needed or needs-evidence for 72 hours with no commit pushed (and no
-# reopen) since the label was added. The owner, maintainers, bots, community benchmark PRs and PRs labelled parked or
-# keep-open are exempt (tools/pr_policy.py). A manual run only logs what it would close unless dry_run is unticked.
+# reopen) since the label was added. People with write access (read from the API), bots, community benchmark PRs and PRs
+# labelled parked or keep-open are exempt (tools/pr_policy.py). A manual run only logs what it would close unless dry_run
+# is unticked.
 on:
   schedule:
     - cron: "23 * * * *"

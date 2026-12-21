@@ -315,8 +315,8 @@ class ServiceCore:
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
                  more_samplers: bool = False, gbnf_grammar: bool = False):
         self.engine, self.model, self.vision = engine, model_name, vision
-        # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
-        # many models builds none), and so are the control texts read from the tokenizer
+        # A single engine starting in the background can prepare these early.
+        # Lazy and multi-model starts leave them for the first request.
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
