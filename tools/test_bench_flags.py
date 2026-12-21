@@ -246,6 +246,40 @@ class BenchFlags(unittest.TestCase):
         self.assertIn("--kld-t T", r.stdout)
         self.assertNotIn("--quality-t ", r.stdout)
 
+    def test_scaled_prefill_depth_must_fit_the_prompt(self):
+        (self.fixtures / "prefill.ids").write_text("1\n" + "2," * 16384 + "2\n3\n")
+
+        def run(depth: str, *args: str):
+            return subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                                   "--print-command", "-p", depth, *args, "--", "test"], capture_output=True, text=True)
+
+        valid = run("16k")
+        self.assertEqual(valid.returncode, 0, valid.stderr)
+        self.assertIn("--max-context 16435", valid.stdout)   # 16385 body tokens, two ends, 32 decode and 16 spare
+        for args in ([], ["--max-context", "8192"]):
+            with self.subTest(args=args):
+                r = run(str(2**63 - 1), *args)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("-p: bad depth", r.stderr)
+                self.assertFalse(r.stdout)
+
+    def test_integer_options_reject_trailing_text_and_overflow(self):
+        # no --model: the arguments are parsed and printed without choosing a GPU, so this runs on a box with none
+        def run(*extra: str):
+            return subprocess.run([str(BENCH), "--engine", str(ENGINE), "--fixtures", str(self.fixtures),
+                                   "--print-command", "--kld-base", "base.kld", *extra, "--", "test"],
+                                  capture_output=True, text=True)
+
+        r = run("-r", "2", "--quality", "ref.safetensors", "--quality-boot", "0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for flag, value in (("-r", "2x"), ("-r", str(2**31)), ("--quality-top", "12x"),
+                            ("--quality-max-context", "16k"), ("--quality-boot", "abc"),
+                            ("--kld-t", "3x"), ("--kld", str(2**32 + 1))):
+            with self.subTest(flag=flag, value=value):
+                r = run(flag, value)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn(f"{flag} needs an integer", r.stderr)
+
     def test_quality_and_kld_flag_validation(self):
         # --quality requires a reference file path and defaults --max-context to 5120
         cmd = self.command("--quality", "ref.safetensors")

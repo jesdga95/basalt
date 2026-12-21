@@ -6,7 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
-from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -258,7 +258,7 @@ class ServiceCore:
                 ids = self.tok.encode(tag, parse_special=True)
                 if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-                marks[ids[0]] = LITERAL_TAGS[tag]
+                marks[ids[0]] = self.dialect.control_mark(tag)
             self._marks = marks
         return self._marks
 

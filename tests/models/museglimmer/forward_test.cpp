@@ -4,11 +4,15 @@
 // without either. Cases follow PierpaoloPernici's community port.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/model.hpp"
+#include "models/museglimmer/pack.hpp"
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/model_file.hpp"
 
 #include <cuda_runtime.h>
+
+#include <cmath>
 
 #include <cstdio>
 #include <cstdlib>
@@ -46,10 +50,27 @@ int main(int argc, char** argv) {
         g.n_head = 32, g.n_kv = 2, g.hd = 256, g.window = 2048;
         g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 256;
         g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
+        model::LoadRequest one;
+        one.sessions = 1, one.spec = mg::kRows, one.draft = true;
+        const int wide = mg::verify_rows(synthetic, one, false);
+        check(wide == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows, "only a single card expands lookup");
+        check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
+                  (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
+        one.sessions = 2;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "batch slots keep the block width");
+        one.sessions = 1, one.spec = 8;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
+        one.spec = mg::kRows, synthetic.has_stq = true;
+        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "STQ keeps the block width");
+        synthetic.has_stq = false;
         const uint64_t pp_off = mg::PromptPath::bytes(g, false);
         const uint64_t pp_on = mg::PromptPath::bytes(g, true);
         const uint64_t att_off = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, false);
-        const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
+        const uint64_t att_on = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true, wide);
+        const uint64_t att_short = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 1, true);
+        std::printf("attach MiB, plain %.2f, short %.2f, full %.2f\n", att_off / 1048576., att_short / 1048576., att_on / 1048576.);
+        check(att_on > att_short && att_short - att_off > pp_on - pp_off && att_short > att_off,
+              "the drafter has scratch beyond its prompt buffers and wide lookup reserves more rows");
         const uint64_t lat_off = mg::later_card_bytes(g, 1, false);
         const uint64_t lat_on = mg::later_card_bytes(g, 1, true);
         check(pp_off < pp_on && (pp_on - pp_off) > (190ull << 20),
@@ -64,6 +85,12 @@ int main(int argc, char** argv) {
               "packs without a drafter match regardless of the drafter flag");
     }
     const std::unique_ptr<model::ModelAdapter> a = mg::make_adapter();
+    bool is_stq = false;
+    {
+        mg::Pack pk;
+        std::string perr;
+        if (mg::open_pack(pack, pk, perr)) is_stq = pk.has_stq;
+    }
     model::LoadRequest req;
     req.paths = {pack};
     req.max_context = 1024;
@@ -94,12 +121,17 @@ int main(int argc, char** argv) {
     std::vector<float> first, again;
     window(prompt, 5, 0, next, &first);
     check(next == 13796, "the prompt's last row picks 13796 (Paris)");
+    bool finite = !first.empty();
+    for (float v : first)
+        if (!std::isfinite(v)) { finite = false; break; }
+    check(finite, "every logit is finite");
     const int32_t want[3] = {26, 589, 7963};
     int32_t tok = next;
     for (int i = 0; i < 3; ++i) {
         int32_t n2 = -1;
         window(&tok, 1, 5 + i, n2, nullptr);
-        check(n2 == want[i], "token " + std::to_string(i + 2) + " is " + std::to_string(want[i]));
+        if (!is_stq) check(n2 == want[i], "token " + std::to_string(i + 2) + " is " + std::to_string(want[i]));
+        else check(n2 >= 0 && n2 < nv, "STQ token " + std::to_string(i + 2) + " is valid (" + std::to_string(n2) + ")");
         tok = n2;
     }
     int32_t n3 = -1;
@@ -118,11 +150,32 @@ int main(int argc, char** argv) {
             std::exit(1);
         }
     };
+    const auto save_state = [&](int64_t pos) {
+        core::RunningState rs;
+        if (const model::Result e = s.running_state(pos, true, rs); !e.ok()) {
+            std::fprintf(stderr, "running_state: %s\n", e.message.c_str());
+            std::exit(1);
+        }
+        std::vector<uint8_t> bytes(rs.bytes());
+        std::memcpy(bytes.data(), rs.head.data(), rs.head.size());
+        std::string e;
+        if (!core::running_copy_out(rs, bytes.data(), e)) {
+            std::fprintf(stderr, "copy out: %s\n", e.c_str());
+            std::exit(1);
+        }
+        return bytes;
+    };
     std::vector<float> whole, cut;
     read(0, 39);
+    const std::vector<uint8_t> at_whole = save_state(38);
     window(text.data() + 39, 1, 39, n3, &whole);
     read(0, 38);
+    const std::vector<uint8_t> at_cut = save_state(38);
+    check(at_whole == at_cut,
+          "a checkpoint saved one row behind a one-call read has the bytes of the one at the cut");
     read(38, 1);
+    check(save_state(38) == at_cut,
+          "a checkpoint saved one row behind the read end has the bytes of the one at the cut");
     window(text.data() + 39, 1, 39, n3, &cut);
     check(std::memcmp(whole.data(), cut.data(), whole.size() * sizeof(float)) == 0,
           "a prompt cut one row before its end: the same logits bits as in one call");

@@ -39,7 +39,7 @@ public:
     const unsigned long long* tab(int l) const;
 
     /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
-    int32_t* choices(int l) const;
+    int32_t* choices(int l, int rows) const;
 
     /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
     /// placement moved. A draft with its own unchanged layer can run while the copies finish. The doorbell's
