@@ -482,7 +482,7 @@ int main() {
                 }
             }
             tier.settle();
-            CHECK(tier.offloaded() > 0);
+            CHECK(tier.offloaded() > 0 && tier.peer_lookups() >= 0 && tier.peer_lookups() <= tier.offloaded());   // the rest crossed a bus
             int peer_seen = 0;
             std::vector<uint8_t> back(blob);
             for (int l = 0; l < kLayers; ++l)
@@ -495,8 +495,8 @@ int main() {
                     peer_seen += src.peer != nullptr;
                 }
             CHECK(peer_seen > 0);
-            std::printf("expert_tier_test: two cards, %lld second-card or bus-fetched lookups, %d experts held by the second card\n",
-                        (long long) tier.offloaded(), peer_seen);
+            std::printf("expert_tier_test: two cards, %lld second-card (%lld) or bus-fetched lookups, %d experts held by the second card\n",
+                        (long long) tier.offloaded(), (long long) tier.peer_lookups(), peer_seen);
         }
         cudaFreeHost(h_rows);
     }

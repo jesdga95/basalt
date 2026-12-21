@@ -13,6 +13,7 @@ model::ModelSession::ExpertCounts tier_counts(Tiers tiers) {
         n.hits += t->hits();
         n.lookups += t->lookups();
         n.offloaded += t->offloaded();
+        n.peer += t->peer_lookups();
         n.files += t->file_lookups();
     }
     return n;

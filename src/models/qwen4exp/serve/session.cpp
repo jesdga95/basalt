@@ -911,6 +911,7 @@ Session::ExpertCounts Session::expert_counts() const {
     o.lookups = c.lookups;
     o.offloaded = c.offloaded;
     o.files = c.files;
+    o.peer = c.peer;
     return o;
 }
 
