@@ -31,7 +31,8 @@ Protocol (one line each):
     (its reply the client sent back, cut into other pieces, still counts; another conversation sharing a head does not)
     and the tokens it holds. A partial match marked `turn` keeps the slot's latest turn checkpoint.
     `BGEN`/`SGEN` then name the prompt where the ids go: `#<handle>[+<id>,...]` (the ids a request that ran in several
-    engine runs adds after it); `PFREE <handle>` drops it.
+    engine runs adds after it); `PFREE <handle>` drops it, and a read of it that gave way stays in its slot as an idle
+    conversation unless the same prompt is held again under another handle.
   * batch slots: `BGEN <slot> ...` -> `BADM <slot> <continues>`, `BT <slot> <id>`, `BDONE <slot> <n> <finish> <ms> [<drafts accepted> <drafts offered> [<windows> [<expert hits> <expert lookups> <offloaded> [<ssd lookups>]]]]`
     (finish `room`: the KV pool had no room for the slot to go on); `BWAIT <slot>` instead of BADM: the KV pool has no
     room for the request now, it waits for a slot's BDONE and asks again; with
