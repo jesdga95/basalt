@@ -348,6 +348,11 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// A solo slot may take drafts from the request that drew its first token in this session.
+    virtual bool draft_on_admission() const { return false; }
+    /// Whether a fully verified greedy series of this width can save the next neural draft pass.
+    /// The caller also checks that the next proposal fills another window within the session's limits.
+    virtual bool skip_draft_for_series(int rows) const { (void) rows; return false; }
     /// The rows a teacher-forced verify window (ppl= / score=) may hold, including all rows copy_logits() can read;
     /// defaults to max_window().
     virtual int max_verify_window() const { return max_window(); }

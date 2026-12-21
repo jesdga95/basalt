@@ -276,6 +276,7 @@ void DraftPolicy::observe_cost(int t, double round_ms) {
 }
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
+    if (lookup && !match && t > kMaxT) return;   // a longer series says nothing about the cost at kMaxT
     t = std::clamp(t, 1, kMaxT);
     observe_cost(t, round_ms);
     if (lookup) {

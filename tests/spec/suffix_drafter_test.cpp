@@ -53,6 +53,22 @@ void unit_tests() {
         check(next({1, 2, 3, 4, 1, 2, 3, 5}, true) < 0 && next({1, 2, 0, 3, 4}, true) < 0,
               "series declines ambiguous enumerations and ones interrupted by a control token");
     }
+    {
+        SuffixDrafter d;
+        const int32_t cycle[] = {1, 2, 3, 4};
+        for (int i = 0; i < 10; ++i) d.append(cycle, 4);
+        const auto bytes = [](int32_t) { return std::string_view("x"); };
+        const auto piece = [](std::string_view) { return -1; };
+        for (int rows : {32, 64}) {
+            int32_t out[64] = {};
+            const int neural = rows == 32 ? 4 : 16;
+            const int budget = SuffixDrafter::lookup_rows(neural, rows, 64, true, false) - 1;
+            const int k = d.propose_series(d.size(), budget, out, bytes, piece);
+            bool exact = k == rows - 1 && out[rows - 1] == 0;
+            for (int i = 0; i < rows - 1; ++i) exact &= out[i] == cycle[i % 4];
+            check(exact, "a repeating series fills a wide target window within its proposal budget");
+        }
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};

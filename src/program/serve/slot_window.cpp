@@ -296,9 +296,8 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     }
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
     const int own_limit = s.window_limit(sl.p);
-    const int room = (int) std::min<int64_t>({slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, limit,
-                                              own_limit > 0 ? own_limit : INT64_MAX});
-    const int most = std::min(s.max_window(), room);
+    const int room = (int) std::min<int64_t>({slot_context(b) - sl.p, limit, own_limit > 0 ? own_limit : INT64_MAX});
+    const int most = std::min({s.max_window(), room, (int) std::size(sl.dr) + 1});
     const int own = s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
     w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
@@ -306,15 +305,17 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
-    const int copy_cap = (int) std::min<int64_t>({room, s.max_lookup_window(), sl.max_new - sl.produced, WideVerify::kRows});
+    // A full series can use the model's lookup window. Only the short copy extensions use WideVerify.
+    const int64_t remaining = std::min<int64_t>(room, sl.max_new - sl.produced);
+    const int copy_cap = (int) std::min<int64_t>({remaining, s.max_lookup_window(), WideVerify::kRows});
     const bool guarded = sl.guard && sl.guard->on();
-    const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), copy_cap,
+    const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), remaining,
                                                                sp.greedy || sp.temperature <= 0.0f, guarded);
     const bool solo_copy = lone_round && bs.size() == 1 && !o.reproducible && !w.confident &&
                            plain_copy(sl, s) && verify_plain_ids(sl, sp);
     const bool forecast = solo_copy && !sl.n_dr && sl.produced >= 24 && copy_cap >= 8;
     if (sl.sfx && most >= 2) {
-        const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf,
+        const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf.data(),
                                                         sl.dr, sl.n_dr, forecast) : 0;
         if (series > 0) {
             w.T = series + 1;
@@ -323,7 +324,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             // Greedy copies already use the policy's full lookup width. For a sampled copy,
             // price only the ordinary rows first and extend just a trusted full match.
             const bool sampled = solo_copy && !guarded && !sl.n_dr && lookup == most && copy_cap >= 16;
-            const int got = sl.sfx->propose((sampled ? copy_cap : lookup) - 1, sl.sbuf);
+            const int got = sl.sfx->propose((sampled ? copy_cap : lookup) - 1, sl.sbuf.data());
             const int k = std::min(got, lookup - 1);
             w.match = sl.sfx->last_match();
             const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER &&
@@ -344,7 +345,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     std::copy(sl.dprob, sl.dprob + std::min(T - 1, sl.n_dr), w.chance);
     w.win.assign((size_t) std::max(T, most), 0);
     w.win[0] = sl.x;
-    std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
+    std::copy_n(w.from_sfx ? sl.sbuf.data() : sl.dr, T - 1, w.win.begin() + 1);
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
@@ -377,7 +378,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         (pair || (T == 4 && sl.n_dr == 3)) &&
         (pair ? sl.dprob[0] * sl.dprob[1] >= 0.90f : sl.dprob[0] * sl.dprob[1] * sl.dprob[2] >= 0.80f)) {
         const int cap = std::min(16, copy_cap);
-        int n = record_tail(*this, sl.ids, sl.produced, w.win.data() + T - 3, cap - T, sl.sbuf, pair);
+        int n = record_tail(*this, sl.ids, sl.produced, w.win.data() + T - 3, cap - T, sl.sbuf.data(), pair);
         if (n && sl.guard && sl.guard->on()) {
             // Prune the complete speculative chain on a copy of the grammar state.
             // Never add forced tokens here. The normal scan and masked redraw
@@ -385,7 +386,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             int32_t chain[15];
             const int neural = T - 1;
             std::copy_n(sl.dr, neural, chain);
-            std::copy_n(sl.sbuf, n, chain + neural);
+            std::copy_n(sl.sbuf.data(), n, chain + neural);
             const int offered = neural + n;
             const auto legal = sl.guard->refine_drafts(chain, offered, offered, false, false, false);
             const int rows = 1 + legal.kept;
@@ -394,7 +395,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         if (n) {
             // The policy can choose three while the allocated window still holds four.
             w.win.resize((size_t) T);
-            w.win.insert(w.win.end(), sl.sbuf, sl.sbuf + n);
+            w.win.insert(w.win.end(), sl.sbuf.begin(), sl.sbuf.begin() + n);
             std::fill_n(w.chance + T - 1, n, 0.0f);
             w.T = T += n;
             appended = true;
@@ -406,20 +407,20 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (solo_copy && !appended && !guarded && (T == 3 || T == 4) && w.n_neural == T - 1 &&
         sl.n_dr >= T - 1 && !w.from_sfx && !w.from_grammar && !is_tree) {
         const int cap = std::min(16, copy_cap);
-        const int n = rejoin_tail(*this, *sl.sfx, w.win.data() + 1, sl.dprob, T, cap, sl.sbuf);
+        const int n = rejoin_tail(*this, *sl.sfx, w.win.data() + 1, sl.dprob, T, cap, sl.sbuf.data());
         if (n) {
             w.win.resize((size_t) T);
-            w.win.insert(w.win.end(), sl.sbuf, sl.sbuf + n);
+            w.win.insert(w.win.end(), sl.sbuf.begin(), sl.sbuf.begin() + n);
             std::fill_n(w.chance + T - 1, n, 0.0f);
             w.T = T += n;
             appended = true;
         }
     }
     if (forecast && T < 8) {
-        const int n = row_forecast(*this, sl, copy_cap, sl.sbuf, lookup > most);
+        const int n = row_forecast(*this, sl, copy_cap, sl.sbuf.data(), lookup > most);
         if (n) {
             w.win.resize(1);
-            w.win.insert(w.win.end(), sl.sbuf, sl.sbuf + n);
+            w.win.insert(w.win.end(), sl.sbuf.begin(), sl.sbuf.begin() + n);
             w.T = T = 1 + n;
             w.n_neural = 0;
             w.from_sfx = false;
@@ -657,7 +658,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     // (the token test is the window's own room, not LONG_ORDER: a lookup proposal never holds more than max_window() - 1
     // tokens, so a fixed LONG_ORDER test could only pass from a window of 9 up, never in a window of 8)
     if (w.want > 0 && sl.sfx && lone_round) {
-        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
+        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf.data());
         const int m = sl.sfx->last_match();
         // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
         // what leaves the neural drafts behind them
@@ -666,6 +667,10 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;
+        } else if (w.from_sfx && !w.match && !grammar_window && w.kept == T && s.skip_draft_for_series(T) &&
+                   series_continues(s, *sl.sfx, (size_t) sl.produced, T, sl.p,
+                                    std::min<int64_t>(ctx - sl.p, sl.max_new - sl.produced), sl.sbuf.data())) {
+            w.want = 0;
         }
     }
     if (w.want > 0 && lone_round && bs.size() == 1 && !o.reproducible && sl.produced >= 24 &&
@@ -673,7 +678,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         const int bound = s.window_limit(sl.p);
         const int cap =
             (int)std::min<int64_t>({32, bound > 0 ? bound : 32, slot_context(b) - sl.p, sl.max_new - sl.produced, s.max_lookup_window()});
-        if (row_forecast(*this, sl, cap, sl.sbuf)) w.want = 0;
+        if (row_forecast(*this, sl, cap, sl.sbuf.data())) w.want = 0;
     }
     w.drafting = false;
     return true;
@@ -825,7 +830,8 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             const Clock::time_point tw1 = w.tw1 != Clock::time_point{} ? w.tw1 : Clock::now();
             std::fprintf(f, "W %d %d %d %.3f %.3f %.3f", T, a, w.from_sfx ? 1 : 0, msd(w.round0, tw0), msd(tw0, tw1),
                          msd(tw1, Clock::now()));
-            for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
+            for (int i = 0; i < T - 1; ++i)
+                std::fprintf(f, " %.4f", i < (int) std::size(w.chance) ? (double) w.chance[i] : 0.0);
             std::fputc('\n', f);
             // one line per skipped drafter launch (the K counter)
             if (w.sfx_skip > 0) std::fprintf(f, "K %d %d %d\n", w.sfx_skip, w.sfx_skip_k, s.max_window());
