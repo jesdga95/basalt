@@ -35,4 +35,3 @@
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
   "notes": "GB10 121 GiB unified RAM, --power-label 140 (SoC TDP), 2200 MHz SM clock cap; stock Basalt main (ff8d63337f, includes #2321 UMA fix)."
 }
-
