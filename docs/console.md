@@ -2,7 +2,7 @@
 
 The server's address opens the console. The live numbers and the tabs are on [the stats page](running.md#the-stats-page);
 this page covers the rest: the top bar, the chat, Salty, the Benchmark, the Share card, pricing and totals and the Requests
-page. With `--web-port`, the console and the Requests page answer on the page's own port, not the API's
+page. Downloads, registration and per-model settings are on [the Manage page](manage.md). With `--web-port`, the console and the Requests page answer on the page's own port, not the API's
 ([its own port](running.md#the-page-on-its-own-port---web-port)).
 
 ## The top bar

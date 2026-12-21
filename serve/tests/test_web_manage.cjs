@@ -265,7 +265,7 @@ async function main() {
     assert.ok(html.includes("ships no vision"), "the note says the pack reads no images");
   }
 
-  // ---- unregister: armed, then the entry-only post goes out  // ---- unregister: armed, then the entry-only post goes out
+  // ---- unregister: armed, then the entry-only post goes out
   {
     const t = bootManage();
     t.view.start();
