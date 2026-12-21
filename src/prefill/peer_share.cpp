@@ -16,6 +16,7 @@
 // reached it).
 #include "basalt/prefill/peer_share.hpp"
 
+#include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -64,9 +65,10 @@ struct PeerShare::Impl {
     // second card
     cudaStream_t s_stage = nullptr, s_prod = nullptr, s_out = nullptr;
     cudaEvent_t ev_xin = nullptr, ev_acc_out = nullptr;
-    cudaEvent_t ev_staged[kMaxBufs] = {}, ev_free[kMaxBufs] = {}, ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
-    uint8_t* stage[kMaxBufs] = {};
-    const void** w_ptrs[kMaxBufs] = {};
+    cudaEvent_t ev_done[kMaxBufs] = {}, ev_out[kMaxBufs] = {};
+    std::vector<cudaEvent_t> ev_staged, ev_free;
+    std::vector<uint8_t*> stage;
+    std::vector<const void**> w_ptrs;
     void* d_act = nullptr;
     void* xq = nullptr;
     void* hq = nullptr;
@@ -204,8 +206,12 @@ struct PeerShare::Impl {
             p.dst = gu + d.n_ff;
         }
         ctx->run(p, ps);
-        L.act(gu, h, l, ps);
-        mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
+        if (L.act_quant) {
+            L.act_quant(gu, hq, l, ps);
+        } else {
+            L.act(gu, h, l, ps);
+            mmq::quantize(h, nullptr, hq, L.d_type, d.n_ff, d.n_ff, l.rows, ps);
+        }
         if (wait_out) cudaStreamWaitEvent(ps, ev_out[b], 0);   // the last rows out of this buffer have left
         mmq::Product q = p;
         q.w = zc ? nullptr : (l.stage + L.down_off + L.d_stride * (size_t) l.q0);
@@ -287,8 +293,12 @@ struct PeerShare::Impl {
                 if (s) cudaStreamDestroy(s);
             if (ev_xin) cudaEventDestroy(ev_xin);
             if (ev_acc_out) cudaEventDestroy(ev_acc_out);
+            for (cudaEvent_t e : ev_staged)
+                if (e) cudaEventDestroy(e);
+            for (cudaEvent_t e : ev_free)
+                if (e) cudaEventDestroy(e);
             for (int b = 0; b < kMaxBufs; ++b)
-                for (cudaEvent_t e : {ev_staged[b], ev_free[b], ev_done[b], ev_out[b]})
+                for (cudaEvent_t e : {ev_done[b], ev_out[b]})
                     if (e) cudaEventDestroy(e);
             ctx.reset();
             if (d_acc) cudaFree(d_acc);
@@ -348,6 +358,10 @@ uint64_t PeerShare::peer_bytes(const Dims& d) {
     return sum;
 }
 
+uint64_t PeerShare::main_bytes(const Dims& d) {
+    return core::cuda_malloc_bytes(mmq::q8_bytes(kQuantRows, d.n_embd));
+}
+
 uint64_t PeerShare::host_bytes(const Dims& d) {
     uint64_t sum = 0;
     layout(d, [](size_t) {}, [&](size_t b) { sum += b; });
@@ -355,12 +369,16 @@ uint64_t PeerShare::host_bytes(const Dims& d) {
 }
 
 bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::string& err) {
-    if (d.bufs < 2 || d.bufs > kMaxBufs || d.stage_bufs < 1 || d.stage_bufs > kMaxBufs) {
-        err = "peer share: 2 or 3 launch buffers, 1 to 3 staging buffers";
+    if (d.bufs < 2 || d.bufs > kMaxBufs || d.stage_bufs < 1 || d.stage_bufs > kMaxStageBufs) {
+        err = "peer share: 2 or 3 launch buffers, 1 to 32 staging buffers";
         return false;
     }
     auto m = std::make_unique<Impl>();
     m->d = d;
+    m->stage.assign((size_t) d.stage_bufs, nullptr);
+    m->w_ptrs.assign((size_t) d.stage_bufs, nullptr);
+    m->ev_staged.assign((size_t) d.stage_bufs, nullptr);
+    m->ev_free.assign((size_t) d.stage_bufs, nullptr);
     bool ok = true;
     std::vector<void*> pv, hv;
     {
@@ -376,8 +394,11 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
              cudaStreamCreateWithFlags(&m->s_out, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&m->ev_xin, cudaEventDisableTiming) == cudaSuccess &&
              cudaEventCreateWithFlags(&m->ev_acc_out, cudaEventDisableTiming) == cudaSuccess;
+        for (int b = 0; ok && b < d.stage_bufs; ++b)
+            ok = ok && cudaEventCreateWithFlags(&m->ev_staged[(size_t) b], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&m->ev_free[(size_t) b], cudaEventDisableTiming) == cudaSuccess;
         for (int b = 0; ok && b < kMaxBufs; ++b)
-            for (cudaEvent_t* e : {&m->ev_staged[b], &m->ev_free[b], &m->ev_done[b], &m->ev_out[b]})
+            for (cudaEvent_t* e : {&m->ev_done[b], &m->ev_out[b]})
                 ok = ok && cudaEventCreateWithFlags(e, cudaEventDisableTiming) == cudaSuccess;
         if (ok) {
             size_t i = 0;
@@ -451,6 +472,8 @@ bool PeerShare::can_reduce(int n_tokens) const {
     return cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= need + kReduceHeadroom;
 }
 
+int PeerShare::stage_capacity() const { return m_ ? m_->d.stage_bufs * m_->d.launch_experts : 0; }
+
 void PeerShare::release_reduce() {
     if (m_) m_->free_reduce();
 }
@@ -475,7 +498,7 @@ void PeerShare::prepare(const Layer& L, const std::vector<Expert>& experts) {
 }
 
 bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vector<Expert>& experts, float* dst,
-                    void* main_stream, std::string& err, Reduce* reduce) {
+                    void* main_stream, std::string& err, Reduce* reduce, void* input_ready_event) {
     Impl& m = *m_;
     const Dims& d = m.d;
     const int prepared = m.prepared;
@@ -584,9 +607,13 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
         const core::OnDevice od(m.main);
         cudaError_t me = cudaSuccess;
         auto take = [&](cudaError_t e) { if (e != cudaSuccess && me == cudaSuccess) me = e; };
-        take(cudaEventRecord(m.ev_x, (cudaStream_t) main_stream));
-        take(cudaStreamWaitEvent(m.s_main, m.ev_x, 0));
-        take(cudaStreamWaitEvent(m.s_rows, m.ev_x, 0));
+        cudaEvent_t ready_ev = (cudaEvent_t) input_ready_event;
+        if (!ready_ev) {
+            take(cudaEventRecord(m.ev_x, (cudaStream_t) main_stream));
+            ready_ev = m.ev_x;
+        }
+        take(cudaStreamWaitEvent(m.s_main, ready_ev, 0));
+        take(cudaStreamWaitEvent(m.s_rows, ready_ev, 0));
         take(cudaStreamWaitEvent(m.s_main, m.ev_xin, 0));
         if (use_reduce)
             take(cudaMemcpyAsync(m.hw, reduce->w_main, (size_t) w_count * 4, cudaMemcpyDeviceToHost, m.s_main));

@@ -14,6 +14,9 @@ from pathlib import Path
 
 # (model, words, exit code or None, a line of stdout or part of stderr that must be there)
 CASES = [
+    ("-", [], None, "peer_reserve_given=false"),
+    ("-", ["--peer-reserve-mib", "600"], None, "peer_reserve_given=true"),
+    ("-", ["--peer-reserve-mib", "450,600"], None, "peer_reserve_given=true"),
     ("-", ["--max-new", "12"], None, "max_new=12"),                                   # an integer: the whole word
     ("-", ["--max-new", "12x"], 2, "--max-new needs an integer within range"),
     ("-", ["--max-new", "abc"], 2, "--max-new needs an integer within range"),
@@ -47,6 +50,9 @@ CASES = [
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
     ("-", ["-h"], 0, "basalt --model FILE.basalt"),
     ("qwen4exp", ["--ple-io", "ram"], None, 'ple_io="ram"'),                          # a flag of some models
+    ("qwen4exp", [], None, "ple_io_given=false"),
+    ("qwen4exp", ["--ple-io", "direct"], None, "ple_io_given=true"),
+    ("qwen4exp", ["--ple-io", "ram"], None, "ple_io_given=true"),
     ("gemma4", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--ple-io", "ram"], 2, "unknown argument: --ple-io"),
     ("-", ["--max-running", "2"], None, "max_running=2"),                             # a flag of every model but two

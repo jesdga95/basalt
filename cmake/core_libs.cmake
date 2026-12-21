@@ -84,6 +84,8 @@ if(BASALT_PEER_ARCH_FLAGS)
     src/prefill/mmq/instances/mmq_q6_k.cu
     src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
     src/kernels/cuda/iq_kernels.cu
+    src/kernels/cuda/expert_plan.cu
+    src/models/mistral5/kernels/peer.cu   # a decode window's exchange with a second card, whose chain runs these
     src/kernels/cuda/exl3_kernels.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
@@ -110,6 +112,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/native_mmvq_wide_kquant.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
+                        src/kernels/cuda/mx_screen.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -199,6 +202,8 @@ if(BASALT_PEER_ARCH_FLAGS)
       src/models/qwen4exp/kernels/cvec.cu
       src/kernels/cuda/native_mmvq.cu
       src/kernels/cuda/native_mmvq_mx.cu
+      src/kernels/cuda/native_mmvq_wide_q80.cu   # wide (ncols > 8) MMVQ windows the peer's head split dispatches to
+      src/kernels/cuda/native_mmvq_wide_kquant.cu
       APPEND PROPERTY COMPILE_OPTIONS ${BASALT_PEER_ARCH_FLAGS})
 endif()
 
@@ -240,6 +245,12 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME peer_reassign_test COMMAND peer_reassign_test)
   set_tests_properties(peer_reassign_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
 
+  add_executable(peer_capacity_test tests/core/peer_capacity_test.cpp)
+  target_link_libraries(peer_capacity_test PRIVATE tiers)
+  basalt_embed_manifest(peer_capacity_test)
+  basalt_cpu_test(NAME peer_capacity_test COMMAND peer_capacity_test)
+  set_tests_properties(peer_capacity_test PROPERTIES TIMEOUT 60)
+
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
   target_link_libraries(host_registration_test PRIVATE tiers)
   basalt_embed_manifest(host_registration_test)
@@ -250,6 +261,7 @@ if(BASALT_MODEL_QWEN4EXP)
 # the learned expert profile (--expert-profile-save): its order and file format (CPU only)
 if(BUILD_TESTING)
   add_executable(expert_profile_save_test tests/core/expert_profile_save_test.cpp)
+  target_include_directories(expert_profile_save_test PRIVATE src/models/qwen4exp/serve)
   target_link_libraries(expert_profile_save_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(expert_profile_save_test)
   basalt_cpu_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)

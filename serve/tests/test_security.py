@@ -19,7 +19,7 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import CONTROL_BODY_MAX, POST_ONLY_PATHS, Server, make_handler, serve  # noqa: E402
 from serve.handler_chat import HOSTED_TOOLS_NOTED_MAX  # noqa: E402
 from serve.security import (allowed_hosts_of, api_key_from_file, api_key_of, host_allowed, host_name,  # noqa: E402
-                            host_names_for, key_matches, origin_allowed)
+                            host_names_for, key_matches, origin_allowed, page_origin)
 from serve.service import Service  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
@@ -34,7 +34,9 @@ class HostNames(unittest.TestCase):
         self.assertEqual(host_name("[::1]:8095"), "::1")
         self.assertEqual(host_name("[::1]"), "::1")
         self.assertEqual(host_name("host.example.com."), "host.example.com")
-        for bad in ("", "a:b", "[::1", "[::1]x", "a b", "evil.com/x"):
+        self.assertEqual(host_name("localhost:" + "9" * 5000), "localhost")
+        for bad in ("", "a:b", "[]", "[]:80", "[::1", "[::1]x", "[::1]:", "localhost:",
+                    "localhost:\xb2", "[::1]:\xb2", "a b", "evil.com/x"):
             self.assertEqual(host_name(bad), "", bad)
 
     def test_allowed_hosts_of(self):
@@ -97,6 +99,41 @@ class OriginCheck(unittest.TestCase):
             self.assertFalse(origin_allowed(origin, "127.0.0.1:8095", names, ["https://chat.example.com"]), origin)
 
 
+class PageOrigin(unittest.TestCase):
+    def test_default_and_explicit_ports(self):
+        names = LOCAL | {".example.org"}
+        for origin, host, port in (
+            ("http://localhost", "localhost:8095", 80),
+            ("http://localhost:80", "localhost:8095", 80),
+            ("https://localhost", "localhost:8095", 443),
+            ("https://localhost:443", "localhost:8095", 443),
+            ("http://127.0.0.1", "127.0.0.1:8095", 80),
+            ("http://[::1]", "[::1]:8095", 80),
+            ("https://[::1]", "[::1]:8095", 443),
+            ("http://[::1]:8080", "[::1]:8095", 8080),
+            ("http://box.lan", "box.lan:8095", 80),
+            ("https://app.example.org", "127.0.0.1:8095", 443),
+            ("http://LOCALHOST", "localhost:8095", 80),
+            ("http://localhost.:80", "localhost:8095", 80),
+            ("http://localhost:443", "localhost:8095", 443),
+            ("https://localhost:80", "localhost:8095", 80),
+        ):
+            self.assertTrue(page_origin(origin, host, names, port), (origin, host, port))
+        for origin, host, port in (
+            ("https://localhost", "localhost:8095", 80),
+            ("http://localhost", "localhost:8095", 443),
+            ("http://localhost", "localhost:8095", 8080),
+            ("http://localhost:8080", "localhost:8095", 80),
+            ("http://localhost:080", "localhost:8095", 80),
+            ("http://localhost:08080", "localhost:8095", 8080),
+            ("http://evil.example.com", "localhost:8095", 80),
+            ("http://::1", "[::1]:8095", 80),
+            ("http://fe80::8080", "fe80::8080", 8080),
+            ("http://localhost:" + "9" * 5000, "localhost:8095", 80),
+        ):
+            self.assertFalse(page_origin(origin, host, names, port), (origin, host, port))
+
+
 class OverHttp(unittest.TestCase):
     """The checks in the running server, as a browser and as curl/the SDKs send their requests."""
 
@@ -155,6 +192,14 @@ class OverHttp(unittest.TestCase):
         for host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}", f"[::1]:{self.port}",
                      f"192.168.1.20:{self.port}"):
             self.assertEqual(self.req("GET", "/status", host=host)[0], 200, host)
+
+    def test_oversized_port_does_not_crash_handler(self):
+        self.start()
+        huge = "9" * 5000
+        self.assertEqual(self.req("GET", "/status", host=f"localhost:{huge}")[0], 200)
+        self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(),
+                                  {"Content-Type": "application/json",
+                                   "Origin": f"http://evil.example.com:{huge}"})[0], 403)
 
     def test_no_host_header_passes(self):
         self.start()
@@ -522,6 +567,22 @@ class ApiKeyForms(unittest.TestCase):
                 api_key_from_file(str(path))
             with self.assertRaisesRegex(ValueError, "--api-key-file"):
                 api_key_from_file(str(path) + ".missing")
+
+    def test_a_key_file_with_utf8_bom(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "key-bom.txt"
+            path.write_bytes(b"\xef\xbb\xbfs3cret\r\nnotes\r\n")
+            key = api_key_of(api_key_from_file(str(path)))
+            self.assertEqual(key, "s3cret")
+            self.assertTrue(key_matches("s3cret", key))
+            path.write_bytes(b"\xef\xbb\xbf" + "clé".encode("utf-8"))
+            key = api_key_of(api_key_from_file(str(path)))
+            self.assertEqual(key, "clé")
+            self.assertTrue(key_matches("clé".encode("utf-8").decode("latin-1"), key))
+            for blank in (b"\xef\xbb\xbf\r\ns3cret\n", b"\xef\xbb\xbf \t \r\ns3cret\n", b"\xef\xbb\xbf"):
+                path.write_bytes(blank)
+                with self.assertRaisesRegex(ValueError, "no key in its first line"):
+                    api_key_from_file(str(path))
 
     def test_a_key_outside_ascii_matches_as_utf8_and_as_latin1(self):
         def as_read(key, enc):                                    # what http.server hands the handler

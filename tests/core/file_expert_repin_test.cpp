@@ -95,7 +95,11 @@ int run() {
         }
     // planned, the copy holds no pinned or locked page: it takes its RAM as the pass reads into it, and is pinned after
     LoadPlan reads;
-    require(src.plan_cache_complement(reads, cache, err, true, {}, -1, 0), err);
+    // Back one prompt-loan slot in RAM as well. Its separate file read must count even though the GPU copy is filled.
+    require(src.plan_cache_complement(reads, cache, err, true, {}, cache.slots() - 1, 0), err);
+    require(src.resident_lent_slots() == 1, "one prompt-loan slot is backed in RAM");
+    require(reads.counted() == (uint64_t) (layers * (experts - held) + 1) * blob,
+            "the bar counts every expert the complement reads, including the prompt-loan copy");
     require(src.pinned_bytes() == 0 && src.locked_bytes() == 0 &&
                 (src.complement_allocation_pinned() || !registered(src.blob(0, held))),
             "pinned before its reads");
@@ -155,7 +159,18 @@ int run() {
         const bool unpinned = src.unpin_complement(err);
         require(unpinned, "unpin: " + err);
         require(src.complement_unpinned(), "unpinned");
-        for (const auto& [l, e] : probe) require(!registered(src.blob(l, e)), "the copy is no longer registered");
+        for (const auto& [l, e] : probe) {
+            require(!registered(src.blob(l, e)) && !src.pinned(l, e) && src.device_alias(l, e) == nullptr,
+                    "the copy is no longer registered");
+            require(!src.repin_wait(src.blob(l, e), blob), "unstarted registration must not look ready");
+        }
+        require(src.pinned_bytes() == 0 && !src.pcie_layer(0), "the unpinned copy must not advertise PCIe access");
+        if (cycle == 0) {
+            src.repin_start(2);
+            require(src.unpin_complement(err), "unpin while registration is pending: " + err);
+            for (const auto& [l, e] : probe)
+                require(!registered(src.blob(l, e)), "the interrupted registration is released");
+        }
         src.repin_start(2);
         for (const auto& [l, e] : probe)
             require(src.repin_wait(src.blob(l, e), blob) && registered(src.blob(l, e)), "a range waited for is registered");

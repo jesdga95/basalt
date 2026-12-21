@@ -9,7 +9,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
-#include <cmath>
 #include <utility>
 
 namespace basalt::models::qwen4exp::serve {
@@ -29,6 +28,11 @@ bool Engine::solo_enter(int b, int64_t pos) {
     if (solo_bound_ != nullptr) solo_leave(e);
     make_view(rviews[(size_t) b], b);
     basalt::core::SessionState* view = &rviews[(size_t) b];
+    basalt::core::SessionState* tp_view = nullptr;
+    if (tp.active) {
+        make_tp_view(tp_rviews[(size_t) b], b);
+        tp_view = &tp_rviews[(size_t) b];
+    }
     // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
     // recently used slot's set, pointed at it); a set takes device memory out of the expert cache.  With the elastic KV the
     // cache's tail gives it, as for a batch window's graphs.  A cache that cannot shrink was sized to leave the first set's
@@ -51,20 +55,18 @@ bool Engine::solo_enter(int b, int64_t pos) {
                     std::to_string(kSoloGraphBytes >> 20) + " MiB above the " + std::to_string(vram_floor_mib()) + " MiB floor)";
             }
         }
-        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
+        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh) ||
+            (tp.active && !tp.ver.warm_session(tp_view, e, fresh))) {
             if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
             return false;
         }
     }
-    if (!ver.bind_session(view, e) || (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
+    if (!ver.bind_session(view, e) || (tp.active && !tp.ver.bind_session(tp_view, e)) ||
+        (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
-    if (solo_last_b_ != b) {
-        solo_rule_.reset_sequence();
-        solo_rule_now_ = {};
-        solo_last_b_ = b;
-    }
-    solo_dpos_ = -1;
+    if (solo_rule_slot_ != b) reset_solo_rule(b);
     solo_bound_ = view;
+    tp_solo_bound_ = tp_view;
     solo_b_ = b;
     return true;
 }
@@ -111,14 +113,23 @@ void Engine::solo_leave(std::string& e) {
         t.ple_prev[0] = solo_bound_->ple_prev[0];
         t.ple_prev[1] = solo_bound_->ple_prev[1];
         t.ple_token = solo_bound_->ple_token;
+        if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) {
+            basalt::core::SessionState& t1 = tp_slot_state(solo_b_);
+            t1.ple_prev[0] = tp_solo_bound_->ple_prev[0];
+            t1.ple_prev[1] = tp_solo_bound_->ple_prev[1];
+            t1.ple_token = tp_solo_bound_->ple_token;
+        }
     }
     (void) ver.bind_session(&ss, e);
+    if (tp.active) (void) tp.ver.bind_session(&tp.ss, e);
     if (mtp_on) mtp.set_ple_session(&ss);
     solo_bound_ = nullptr;
+    tp_solo_bound_ = nullptr;
     solo_b_ = -1;
 }
 
-Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
+Result Engine::solo_window(const Session& slot, const basalt::model::DecodeRequest& r) {
+    const int b = slot.slot();
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     const int owner = solo_b_ >= 0 ? solo_b_ : b;
     const int drawn_n = std::exchange(solo_drawn_n_, 0);
@@ -126,7 +137,10 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
-    if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+    if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) {
+        make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
+        if (tp.active && tp_solo_bound_ != nullptr && tp_solo_bound_ != &tp.ss) make_tp_view(*tp_solo_bound_, b);
+    }
     if (df_on && r.sampling == nullptr) dflash2.note_prompt(r.tokens, r.n_tokens);   // folded prompt read: rare words for the draft list
     const bool rounded = std::exchange(round_ran_, false);
     if (bslot_ss.empty()) {   // a start without slots has no batch round to run these: a window no round came before runs its own
@@ -136,9 +150,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         return {Status::Error, "qwen4exp: a solo window of a slot that is not bound"};
     }
     if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Error, e};
-    basalt::kernels::SamplerParams sp;
-    sp.greedy = true;
-    if (r.sampling != nullptr) sp = *r.sampling;
+    basalt::kernels::SamplerParams sp = slot.sampling(r);
     solo_sp_ = sp;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
@@ -178,16 +190,11 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
-    if (turns && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
-        static const std::vector<float> none;
-        const std::vector<float>& v = (size_t) b < slot_bias_.size() ? slot_bias_[(size_t) b] : none;
-        if (!ver.set_logit_bias(v, e)) return {Status::Error, e};
-        bias_bound_ = b;
-    }
     {   // the slot's rows of the image position table, as its batch windows read them; a solo request drafts on the
         // main sequence, which takes the same rows
         const int32_t ro = vis_rope_offset(b);
         ver.set_solo_rope_offset(ro);
+        if (tp.active) tp.ver.set_solo_rope_offset(ro);
         if (mtp_on) mtp.set_rope_offset(mtp.main_store(), ro);
     }
     drive.d.layers = 0;
@@ -206,6 +213,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
                 solo_early_err_ = df_on ? "dflash2: the early commit failed" : "dmtp: the early commit failed";
         });
     }
+    tp_recover(false);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
@@ -229,8 +237,8 @@ Result Engine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    if (solo_rule_on_ && !dm_on) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
-    if (solo_rule_on_ && !df_on && !dm_on && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
+    if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
+    if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
@@ -241,19 +249,6 @@ Result Engine::solo_kept(int keep) {
     if (dm_on && !solo_early_ && !dmtp.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
-}
-
-// A round runs from one draft's start to the next's: its draft work and the window it drew, priced by that window's
-// row count (timing from window start to window start would charge a window's drafts to the preceding window).
-void Engine::update_solo_rule(int64_t pos, bool skipped, double max_ms) {
-    const auto now = std::chrono::steady_clock::now();
-    const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
-    if (solo_dpos_ >= 0 && solo_pos_ == solo_dpos_ && solo_T_ > 0 && std::isfinite(ms) && ms > 0.0 && ms < max_ms)
-        solo_rule_.observe_ms(skipped ? 0 : solo_T_, ms);
-    solo_w0_ = now;
-    solo_dpos_ = pos;
-    // Block drafting pays its draft pass once per window rather than once per token, so use a flatter initial slope.
-    solo_rule_.fill(solo_rule_now_, df_on ? 0.08 : 0.17);
 }
 
 // the draft layer takes the window's rows and drafts on from the last row kept
@@ -270,7 +265,15 @@ Result Engine::solo_draft(int32_t anchor, int64_t pos, int n) {
     mtp.set_cum_th(solo_cum_.th());
     mtp.set_host_th(solo_cum_.th());
     if (solo_rule_on_) {
-        update_solo_rule(pos, solo_skipped_, 50.0);
+        // a round runs from one draft's start to the next's: its chain and the window it drew, priced by that
+        // window's rows (timed from window start to window start, a window's drafts would price the one before it)
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
+        if (solo_dpos_ >= 0 && solo_pos_ == solo_dpos_ && solo_T_ > 0 && ms < 50.0)
+            solo_rule_.observe_ms(solo_skipped_ ? 0 : solo_T_, ms);
+        solo_w0_ = now;
+        solo_dpos_ = pos;
+        solo_rule_.fill(solo_rule_now_);
         if (solo_skip_on_ && mtp.can_defer() && basalt::core::DraftRuleAdapt::skip_drafts(solo_rule_now_, S_mtp)) {
             // no drafts: the kept rows wait in the main sequence's store for the next round that drafts (NInfer's
             // bypass), and the commit goes out now
@@ -315,10 +318,6 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
-    if (solo_rule_on_) {
-        solo_skipped_ = false;
-        update_solo_rule(pos, false, 100.0);
-    }
     const float draw_scale = (float) basalt::core::exp_flag("df2_draw_temp", 0.4);
     basalt::kernels::CandidateDraw draw{};
     const basalt::kernels::CandidateDraw* draw_ptr = nullptr;
@@ -335,6 +334,14 @@ Result Engine::solo_draft_block(int32_t anchor, int64_t pos) {
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
+    // The commit has advanced the bound slot's history. Only the anchor is certain
+    // before the draft completes; verify checks the keys and appends the chosen tail.
+    auto* state = solo_bound_ ? solo_bound_ : &ss;
+    if (state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        uint32_t rows[basalt::kernels::PLE_N_HEADS];
+        basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
+        state->ple.table->prefetch_batch(rows, 1);
+    }
     if (!dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, solo_n_, e)) {
         clear_solo_proposal();
         return {Status::Error, e};
@@ -397,34 +404,6 @@ Result Engine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
     n = std::min(solo_n_, max_n);
     std::copy(solo_draft_, solo_draft_ + n, ids);
     std::copy(solo_conf_, solo_conf_ + n, conf);
-    return {};
-}
-
-Result Engine::slot_bias(int b, const float* bias) {
-    if ((size_t) b >= slot_bias_.size()) slot_bias_.resize((size_t) b + 1);
-    std::vector<float>& v = slot_bias_[(size_t) b];
-    v.clear();
-    if (bias != nullptr) {
-        v.resize((size_t) n_vocab);
-        if (cudaMemcpy(v.data(), bias, v.size() * sizeof(float), cudaMemcpyDefault) != cudaSuccess) {
-            v.clear();
-            return {Status::Error, "the logit bias could not be read"};
-        }
-        bias_any_ = true;
-    }
-    bias_bound_ = -2;   // the next window sets its slot's
-    return {};
-}
-
-Result Engine::solo_bias(const float* bias) {
-    std::string e;
-    std::vector<float> b;
-    if (bias != nullptr) {
-        b.resize((size_t) n_vocab);
-        if (cudaMemcpy(b.data(), bias, b.size() * sizeof(float), cudaMemcpyDefault) != cudaSuccess)
-            return {Status::Error, "the logit bias could not be read"};
-    }
-    if (!ver.set_logit_bias(b, e)) return {Status::Error, e};
     return {};
 }
 

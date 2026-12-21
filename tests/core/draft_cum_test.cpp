@@ -1,4 +1,4 @@
-// tests/core/draft_cum_test.cpp - cost-aware DraftRule guards, calibration, linear cost fit, and sequence reset (CPU only).
+// tests/core/draft_cum_test.cpp - cost-aware DraftRule guards, linear cost fit, and sequence reset (CPU only).
 #include "basalt/core/draft_cum.hpp"
 
 #include <cmath>
@@ -53,7 +53,10 @@ int run_draft_cum_test() {
         bad_c1.cost[3] = -1.0f;
         check(DraftRuleAdapt::window(bad_c1, probs_hi, 7, 8) == 2, "negative cost stops before bad entry");
 
+        check(!draft_rule_keep(probs_hi, -1, bad_c1), "reject negative depth");
+        check(!draft_rule_keep(probs_hi, std::numeric_limits<int>::max(), bad_c1), "reject oversized depth");
         bad_c1.cost[3] = inf_f;
+        check(!draft_rule_keep(probs_hi, 2, bad_c1), "reject infinite current cost");
         check(DraftRuleAdapt::window(bad_c1, probs_hi, 7, 8) == 2, "infinite cost stops before bad entry");
 
         bad_c1.cost[3] = nan_f;
@@ -144,26 +147,6 @@ int run_draft_cum_test() {
         // High-confidence stream keeps the full window up to cap.
         for (int j = 0; j < kDraftRuleMax; ++j) r.hist[j] = 0.94f;
         check(DraftRuleAdapt::window(r, probs_hi, 7, 8) == 8, "high-confidence sequence keeps full window");
-
-        // Calibrated table uses draft_cum_acc directly so high unconditional hist does not extend weak drafts.
-        const DraftCumTable df_table = DraftCumTable::Dflash2;
-        for (int j = 0; j < kDraftRuleMax; ++j) r.hist[j] = 0.90f;
-        const float mid[7] = {0.65f, 0.55f, 0.45f, 0.25f, 0.25f, 0.25f, 0.25f};
-        const int w_raw = DraftRuleAdapt::window(r, mid, 7, 8);
-        const int w_cal_hi = DraftRuleAdapt::window(r, mid, 7, 8, &df_table);
-        for (int j = 0; j < kDraftRuleMax; ++j) r.hist[j] = 0.20f;
-        const int w_cal_lo = DraftRuleAdapt::window(r, mid, 7, 8, &df_table);
-        check(w_cal_hi == w_cal_lo, "calibrated DFlash2 window is independent of unconditional depth hist");
-        check(w_cal_hi >= 2 && w_cal_hi < w_raw && w_cal_hi < 8, "calibrated DFlash2 window stops before weak tail");
-
-        // Flatter prior_slope applies before timing variance establishes a regression slope.
-        DraftRuleAdapt cold{};
-        check(near(cold.cost(2, 0.08), 1.08, 1e-6), "prior_slope governs unmeasured round cost");
-        for (int rep = 0; rep < 4; ++rep) cold.observe_ms(8, 26.0);
-        DraftRule r_cold{};
-        cold.fill(r_cold, 0.08);
-        check(near(r_cold.cost[8] - r_cold.cost[7], 0.08 * 26.0 / (1.0 + 0.08 * 7.0), 1e-4),
-              "prior_slope governs single-width fallback slope");
     }
 
     // 5. reset_sequence clears per-sequence attempts, accepts, and top1 while retaining learned timing.

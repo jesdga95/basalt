@@ -103,7 +103,8 @@ public:
     /// Non-blocking check whether the armed share's peer PCIe fetch copies are still in flight.
     bool fetch_busy() const;
     /// Copies `bytes` at `src` (pinned host memory) into a free scratch slot for `expert`, over this card's own link on a
-    /// stream of its own; the slot, or null when none is free.  The armed share's next `raise` plans the expert's entries
+    /// stream of its own; null if full or submission failed, leaving the expert on CPU and scratch unchanged.
+    /// The armed share's next `raise` plans the expert's entries
     /// where kind is 3, and `run_fetched` queues them behind the copies.
     const uint8_t* fetch(int64_t expert, const uint8_t* src, uint64_t bytes);
     /// Whether `bytes` still fit flat-packed into the scratch buffer (256B-aligned) with a free metadata slot.
@@ -288,7 +289,7 @@ private:
         return layer >= 0 && (size_t) layer < stq_layer_.size() && stq_layer_[(size_t) layer] != 0;
     }
     bool ensure_stq_scratch(std::string& err);
-    bool launch_stq_v8(int64_t layer, void* h_meta, const void* meta_map, void* d_meta,
+    bool launch_stq_v8(int64_t layer, int64_t cap, void* h_meta, const void* meta_map, void* d_meta,
                        const std::vector<int32_t>& experts, int groups, int rows, cudaStream_t s, std::string& err,
                        float* out_override = nullptr);
     uint8_t* scratch_base_ = nullptr;                 ///< open_scratch: the scratch buffer, flat-packed in 256B-aligned bytes

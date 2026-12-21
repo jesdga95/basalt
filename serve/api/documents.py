@@ -20,7 +20,7 @@ import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
 
-from serve.engine.image_source import ImageRefused, ImageSources, load_image
+from serve.engine.image_source import _WS, ImageRefused, ImageSources, load_image
 
 DOCUMENT_PARTS = ("document", "file", "input_file")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
@@ -197,6 +197,7 @@ def _data_url(value, kind: str) -> tuple[str, bytes]:
 def _b64(value, what: str) -> bytes:
     if not isinstance(value, str):
         raise ValueError(f"{what} must be a base64 string")
+    value = value.translate(_WS)                        # line-wrapped base64, as an image's data: URL is read
     if len(value) > MAX_DOCUMENT_BYTES * 4 // 3 + 4:
         raise ValueError(f"{what}: a document is limited to {MAX_DOCUMENT_BYTES >> 20} MiB")
     try:
@@ -496,13 +497,25 @@ def _docx(root) -> str:
     return _clean("\n".join(lines))
 
 
+def _column(ref: str | None) -> int:
+    """The column a cell reference names, counted from 0 ("C7" is 2); -1 when it names none a sheet has."""
+    m = re.match(r"([A-Z]{1,3})[0-9]", ref or "")
+    n = 0
+    for letter in m.group(1) if m else "":
+        n = n * 26 + ord(letter) - 64
+    return n - 1 if n <= 16384 else -1
+
+
 def _sheet(root, shared: list[str], room: list[int]) -> str:
-    """A sheet's rows as text. `room[0]` is the characters of cell text still allowed in the whole file: a cell that
-    names a shared string is as long as the string, so the size of the file does not bound it."""
+    """A sheet's rows as text, each value in its column: a sheet stores no blank cell, so a value is put where its cell
+    says, with empty places before it and none after the row's last one. `room[0]` is the characters of cell text still
+    allowed in the whole file: a cell that names a shared string is as long as the string, so the size of the file does
+    not bound it."""
     rows = []
     for row in root.iter(f"{_S}row"):
-        cells = []
+        cells, at = [], -1
         for c in row.iter(f"{_S}c"):
+            at = max(at + 1, _column(c.get("r")))
             kind, v = c.get("t"), c.find(f"{_S}v")
             if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
                 cell = shared[int(v.text)]
@@ -512,11 +525,14 @@ def _sheet(root, shared: list[str], room: list[int]) -> str:
                 cell = "TRUE" if v.text == "1" else "FALSE"
             else:
                 cell = (v.text or "") if v is not None else ""
-            room[0] -= len(cell) + 3
+            if not cell:
+                continue
+            blank = at - len(cells)
+            room[0] -= len(cell) + 3 * (blank + 1)
             if room[0] < 0:
                 raise ValueError(f"the text of an Office file is larger than {MAX_OFFICE_BYTES >> 20} MiB")
-            cells.append(cell)
-        if any(cells):
+            cells += [""] * blank + [cell]
+        if cells:
             rows.append(" | ".join(cells))
     return "\n".join(rows)
 

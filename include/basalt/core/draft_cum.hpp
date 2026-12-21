@@ -10,6 +10,7 @@
 
 #include "basalt/core/diag.hpp"
 
+#include <cfloat>
 #include <cmath>
 
 #if defined(__CUDACC__)
@@ -119,8 +120,9 @@ DRAFT_CUM_HD inline float draft_rule_chance(float hist, float p) {
 
 /// Whether draft j stays: probs[0..j] are the drafts' own probabilities.
 DRAFT_CUM_HD inline bool draft_rule_keep(const float* probs, int j, const DraftRule& r) {
-    if (!(r.on > 0.5f) || j < 0 || j + 2 > kDraftRuleMax + 1) return false;
-    if (!(r.cost[j + 1] > 0.0f) || !(r.cost[j + 2] > 0.0f)) return false;
+    if (!(r.on > 0.5f) || j < 0 || j >= kDraftRuleMax) return false;
+    const float current = r.cost[j + 1], next = r.cost[j + 2];
+    if (!(current > 0.0f && current <= FLT_MAX && next > 0.0f && next <= FLT_MAX)) return false;
     float c = 1.0f, e = 1.0f;
     for (int i = 0; i < j; ++i) {
         c = c * draft_rule_chance(r.hist[i], probs[i]);
@@ -167,23 +169,23 @@ struct DraftRuleAdapt {
     }
     /// A weighted line through the sizes' measured times: the round time is close to linear in the rows, and a size
     /// measured dear once (or long ago) moves with the others instead of ruling itself out.
-    double cost(int t, double prior_slope = 0.17) const {
+    double cost(int t) const {
         double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
         for (int k = 1; k <= kDraftRuleMax + 1; ++k) {
             if (n[k] < 0.5) continue;
             const double w = n[k] < 16.0 ? n[k] : 16.0;
             sw += w; sx += w * k; sy += w * ms[k]; sxx += w * k * k; sxy += w * k * ms[k];
         }
-        if (sw <= 0.0) return 1.0 + prior_slope * (t - 1);   // the shape of a resident window before any round
+        if (sw <= 0.0) return 1.0 + 0.17 * (t - 1);   // the shape of a resident window before any round
         const double my = sy / sw, mx = sx / sw, vx = sxx / sw - mx * mx;
-        const double b = vx > 0.05 ? (sxy / sw - mx * my) / vx : prior_slope * my / (1.0 + prior_slope * (mx - 1.0));
+        const double b = vx > 0.05 ? (sxy / sw - mx * my) / vx : 0.17 * my / (1.0 + 0.17 * (mx - 1.0));
         const double slope = b > 0.02 * my ? b : 0.02 * my;
         const double c = my + slope * ((double) t - mx);
         return c > 0.05 * my ? c : 0.05 * my;
     }
-    void fill(DraftRule& r, double prior_slope = 0.17) const {
+    void fill(DraftRule& r) const {
         r.on = 1.0f;
-        for (int t = 1; t <= kDraftRuleMax + 1; ++t) r.cost[t] = (float) cost(t, prior_slope);
+        for (int t = 1; t <= kDraftRuleMax + 1; ++t) r.cost[t] = (float) cost(t);
         r.cost[0] = n[0] >= 0.5 ? (float) ms[0] : r.cost[1];   // a round without drafts (until one is measured: one row's)
         const float emp0 = (kPriorAlpha + accepts[0]) / (kPriorMass + attempts[0]);
         const float deeper = emp0 < kPriorAlpha / kPriorMass ? kPriorMass * emp0 : kPriorAlpha;
@@ -204,7 +206,7 @@ struct DraftRuleAdapt {
         double c = 1.0, e = 1.0;
         const double one = 1.0 / r.cost[0];
         for (int t = 2; t <= cap && t <= kDraftRuleMax + 1; ++t) {
-            if (!std::isfinite(r.cost[t]) || !(r.cost[t] > 0.0f)) continue;
+            if (!std::isfinite(r.cost[t]) || !(r.cost[t] > 0.0f)) return false;
             const float h = !(r.hist[t - 2] >= 0.02f) ? 0.02f : r.hist[t - 2] > 0.98f ? 0.98f : r.hist[t - 2];
             c *= h;
             e += c;
@@ -212,16 +214,14 @@ struct DraftRuleAdapt {
         }
         return true;
     }
-    /// The window (1 + up to n drafts) with the most expected tokens per ms. When `cal_table` is non-null, reads
-    /// per-token survival directly from that drafter's empirical bin table so high unconditional depth survival does
-    /// not inflate low-probability drafts past the marginal cost break-even point.
-    static int window(const DraftRule& r, const float* probs, int n, int cap, const DraftCumTable* cal_table = nullptr) {
+    /// The window (1 + up to n drafts) with the most expected tokens per ms.
+    static int window(const DraftRule& r, const float* probs, int n, int cap) {
         if (!(r.on > 0.5f) || !std::isfinite(r.cost[1]) || !(r.cost[1] > 0.0f)) return 1;
         double c = 1.0, e = 1.0, best = 1.0 / r.cost[1];
         int best_t = 1;
         for (int t = 2; t <= n + 1 && t <= cap && t <= kDraftRuleMax + 1; ++t) {
             if (!std::isfinite(r.cost[t]) || !(r.cost[t] > 0.0f)) break;
-            c *= cal_table != nullptr ? draft_cum_acc(*cal_table, probs[t - 2]) : draft_rule_chance(r.hist[t - 2], probs[t - 2]);
+            c *= draft_rule_chance(r.hist[t - 2], probs[t - 2]);
             e += c;
             if (e / r.cost[t] > best) { best = e / r.cost[t]; best_t = t; }
         }

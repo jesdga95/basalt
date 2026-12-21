@@ -5,8 +5,10 @@
 // minimum plus VirtualLock on Windows.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -216,6 +218,9 @@ uint64_t pinnable_memory();
 /// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
 /// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
 std::string commit_headroom_note();
+/// Commit charge still available to allocate (RAM plus page file less committed bytes), or nullopt where allocations
+/// are not charged to a commit limit or the reading fails.
+std::optional<uint64_t> available_commit();
 
 /// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
 /// RAM guard holds that line.  0: nothing is kept and the guard is off.
@@ -316,6 +321,21 @@ struct BelowFloorClock {
     }
 };
 
+/// A polling sample belongs to the running period in which it was started. Pause transitions are serialized by the
+/// judgement lock; polling takes an epoch without holding that lock during OS reads or view reclamation.
+class RamGuardEpoch {
+    std::atomic<uint64_t> epoch_{0};
+
+public:
+    uint64_t sample() const { return epoch_.load(); }
+    static bool paused(uint64_t epoch) { return (epoch & 1) != 0; }
+    bool accepts(uint64_t epoch) const { return !paused(epoch) && sample() == epoch; }
+    void set_paused(bool pause) {
+        const uint64_t epoch = sample();
+        if (pause != paused(epoch)) epoch_.store(epoch + 1);
+    }
+};
+
 /// The guard's level for an available-RAM reading `avail` (0 = unknown) against `floor`, the hard floor `hard` and
 /// the stall reading. Without a stall reading, below the floor is critical once the reading has stayed there for
 /// `below_ms` >= kRamSustainedMs; a shorter dip is low. Under the hard floor it is critical at once.
@@ -342,13 +362,33 @@ std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, cons
 /// While serving: polls available_memory() against `floor_bytes` (and, below it, memory_stalls()) and keeps the
 /// level for ram_guard_level. Nothing is shrunk or exited here; the serve loop acts on the level.
 void start_ram_guard(uint64_t floor_bytes);
-/// The level of the guard's last reading; `avail`, `floor` and `stalls` get the reading it was judged on.
+/// The level of the guard's last reading. Requesting `avail` or `stalls` returns fields from that sample.
+/// A floor-only read returns the configured floor.
 RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr);
 /// How many times the reading has gone below the floor since the guard started: the serve loop sheds once per drop.
 uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping
 /// engine, whose GPU state the driver holds in RAM until the wake. Unpausing judges a fresh reading before it returns.
 void ram_guard_pause(bool paused);
+/// A successful Windows reading is bounded by both free physical RAM and remaining commit.
+/// Zero means a failed query to the guard and the RAM planner. Encode exhaustion as one byte,
+/// below a single page, so the guard still sees the hard floor and the planner sees a known limit.
+inline uint64_t capped_commit_available(uint64_t avail_phys, uint64_t avail_commit) {
+    const uint64_t available = avail_phys < avail_commit ? avail_phys : avail_commit;
+    return available == 0 ? 1 : available;
+}
+
+/// Minimum allocation size backed directly by the OS on platforms whose CRT heap retains freed large blocks.
+constexpr size_t kReclaimableAllocThreshold = 256 * 1024;
+
+/// Allocates `bytes` of writable host memory that returns to the OS immediately on `free_reclaimable`.
+/// On Windows, blocks at or above `kReclaimableAllocThreshold` use VirtualAlloc/VirtualFree so releasing parked
+/// conversation buffers returns commit charge instead of stranding it in the CRT heap. Smaller blocks and POSIX
+/// builds (where glibc uses mmap/munmap for large blocks) fall back to `::operator new`.
+/// Throws `std::bad_alloc` on failure.
+void* alloc_reclaimable(size_t bytes);
+void free_reclaimable(void* p, size_t bytes) noexcept;
+
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then

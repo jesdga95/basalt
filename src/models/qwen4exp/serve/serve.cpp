@@ -40,6 +40,7 @@ private:
 
 int Engine::init_slots() {
     rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
+    if (tp.active) tp_rviews = std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1));
     sviews.assign(stages.size(), std::vector<basalt::core::SessionState>((size_t) std::max(o.batch, 1)));
     // stage_evicted is sized in init_verify; kv_side() hands out pointers into it, so keep it here
     if (stage_evicted.size() != stages.size()) stage_evicted.assign(stages.size(), {});
@@ -54,16 +55,10 @@ int Engine::init_slots() {
     bt_dr_acc = 0;
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
-    solo_rule_on_ = !o.reproducible &&
-                    ((df_on && !dm_on && basalt::core::exp_flag("df2_rule", 0) != 0) ||
-                     basalt::core::exp_flag("mtp_rule", 0) != 0);
-    // DFlash2 commits every window to the drafter context, so draft skipping stays off for block drafters.
-    solo_skip_on_ = !df_on && !dm_on && solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
-    solo_rule_.use_top1 = !df_on && !dm_on && solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
-    solo_rule_.reset_sequence();
-    solo_rule_now_ = {};
-    solo_dpos_ = -1;
-    solo_last_b_ = -1;
+    reset_solo_rule(-1);
+    solo_rule_on_ = basalt::core::exp_flag("mtp_rule", 0) != 0;
+    solo_skip_on_ = solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
+    solo_rule_.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
     ba_win = ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_h_l = ba_m_l = ba_noplace = ba_ahead = ba_ahead_l = 0;
@@ -165,6 +160,12 @@ void Engine::warm_pipe_graphs() {
         else
             basalt::log::warn("basalt serve", "pipe batch: verifier %d of A0 A1 B0 B1 lacks its %d-row graphs: the pipeline "
                               "waits for a window to capture them", lack_v, lack_r);
+        // A partial warm-up still needs room for the missing graphs on the first batch.
+        if (lack_v < 0 && pipe_reserve_held_) {
+            release_pipe_reserve();
+            basalt::log::info("basalt serve", "pipe batch: released %d MiB startup reserve (vram_reserve_mib=%d)",
+                              kPipeReserveMib, o.vram_reserve_mib);
+        }
     }
 }
 
@@ -240,7 +241,10 @@ void Engine::warm_prompt_path(Session& s) {
         return kv_release(slot_state(0), cells0, ke) && ok;   // the slot's cells back to what the start gave it
     };
     const int64_t cap = o.max_context - 2;   // (the slot's cells end there)
-    const int64_t n1 = std::min<int64_t>(o.prefill_chunk + 1, cap), n2 = std::min<int64_t>(o.prefill_chunk / 2 + 257, cap);
+    // Keep explicit and ordinary auto chunks warm at their own shapes. Only cap oversized auto warmups before READY.
+    constexpr int64_t kWarmChunk = 16384;
+    const int64_t chunk = o.prefill_auto ? std::min<int64_t>(o.prefill_chunk, kWarmChunk) : o.prefill_chunk;
+    const int64_t n1 = std::min<int64_t>(chunk + 1, cap), n2 = std::min<int64_t>(chunk / 2 + 257, cap);
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;

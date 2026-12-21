@@ -5,13 +5,13 @@ import json
 import time
 import uuid
 
-from serve.engine.errors import ClientGone
 from serve.api.grammar import GBNF_MAX_GROUP_DEPTH, REQUEST_KEY as GRAMMAR_KEY, gbnf_group_depth
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call, media_of, openai_to_messages
 from serve.api.openai import checked_n, finish_reason
-from serve.prompt import CTX_SLACK, PromptText
+from serve.api.structured import anthropic_format, check_format
+from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.util.text import stop_strings
 from serve.handler_body import _checked_max_tokens
 
@@ -43,14 +43,14 @@ class RawRoutes:
             raise ValueError("grammar_schema: a JSON object, or a string holding one")
         return {"kind": "json_schema", "schema": schema}
 
-    def _explicit_grammar(self, req, own: dict | None) -> dict | None:
+    def _explicit_grammar(self, req, own: dict | None, tools=None) -> dict | None:
         """A chat request's grammar for the engine: its own `grammar` / `grammar_schema` when it has one, in
         place of what its response format asks for; else `own`, the grammar its tools and response format
         ask for (Service.grammar_for). A request cannot hold tools and a grammar of its own."""
         explicit = self._request_grammar(req)
         if explicit is None:
             return own
-        if isinstance(own, dict) and own.get("kind") == "tools":
+        if tools or (isinstance(own, dict) and own.get("kind") == "tools"):
             raise ValueError("grammar, grammar_schema: a request cannot hold both tools and a grammar")
         return explicit
 
@@ -72,14 +72,17 @@ class RawRoutes:
                 v = g(k_src)
                 if v is not None:
                     s[k_dst] = v
-            if g("rep_pen_range") == 0 and _num(g("rep_pen")) and float(g("rep_pen")) != 1.0:
+            if (not isinstance(g("rep_pen_range"), bool) and g("rep_pen_range") == 0
+                    and _num(g("rep_pen")) and float(g("rep_pen")) != 1.0):
                 # koboldcpp reads a range of 0 as the whole context; the engine's cap is the window max
                 s["penalty_last_n"] = PENALTY_WINDOW_MAX
             dr = g("dynatemp_range")
             if dr is not None and _num(dr) and float(dr) > 0 and "dynatemp_min" not in s:
-                temp = float(g("temperature") or 1.0)
-                s["dynatemp_min"] = max(0.0, temp - float(dr))
-                s["dynatemp_max"] = max(0.0, temp + float(dr))
+                t = g("temperature")
+                if t is None or _num(t):
+                    temp = 1.0 if t is None else float(t)
+                    s["dynatemp_min"] = max(0.0, temp - float(dr))
+                    s["dynatemp_max"] = max(0.0, temp + float(dr))
         lo, hi = s.get("dynatemp_min"), s.get("dynatemp_max")
         if _num(lo) and _num(hi) and float(lo) > float(hi):
             raise ValueError("dynatemp_min must not exceed dynatemp_max")
@@ -142,7 +145,7 @@ class RawRoutes:
         def pieces():
             text = []
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
-                                            live=self.live):
+                                            live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     text.append(x)
                     yield x, None
@@ -173,11 +176,12 @@ class RawRoutes:
                    "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                              "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
             return self._json(200, out)
+        stream_gen = primed(pieces(), prompt_text)
         self._sse()
         head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it
         tail = suffix if echo and suffix else ""
         try:
-            for piece, done in pieces():
+            for piece, done in stream_gen:
                 if piece:
                     self.wfile.write(b"data: " + json.dumps(chunk(head + piece)).encode() + b"\n\n")
                     head = ""
@@ -192,8 +196,9 @@ class RawRoutes:
                 else:
                     self.wfile.write(b": keep-alive\n\n")
                 self.wfile.flush()
-        except ClientGone:
-            pass
+        except OSError:
+            cancel.set()
+            stream_gen.close()
 
     def _kobold_generate(self, req):
         """KoboldCpp's POST /api/v1/generate (sync) and /api/extra/generate/stream (SSE): the horde worker's
@@ -205,16 +210,17 @@ class RawRoutes:
         prompt = req.get("prompt")
         if not isinstance(prompt, str):
             raise ValueError("prompt: a string")
-        max_new = int(req.get("max_length") or 0)
+        max_new = _checked_max_tokens(req, "max_length")
         sampling = self._sampling_from_raw(req, kobold=True)
         spec = self._request_grammar(req)
         if spec is not None:
             sampling[GRAMMAR_KEY] = dict(spec, think=False)      # held from the first generated token
         stop = req.get("stop_sequence")
-        if stop is not None and not isinstance(stop, list):
+        if stop is not None and (not isinstance(stop, list) or not all(isinstance(x, str) for x in stop)):
             raise ValueError("stop_sequence: a list of strings")
         if stop:
             sampling["stop"] = stop
+            stop_strings(sampling)
         trim_stop = req.get("trim_stop")
         if trim_stop is not None and not isinstance(trim_stop, bool):
             raise ValueError("trim_stop: true or false")
@@ -240,7 +246,7 @@ class RawRoutes:
         def collect():
             text, done = [], None
             for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live):
+                                            session=self._session_id(req), live=self.live, pin_session=self._pin_session()):
                 if kind == "piece":
                     text.append(x)
                 elif kind == "done":
@@ -250,10 +256,14 @@ class RawRoutes:
         if not kobold_stream:
             text, done = collect()
             return self._json(200, {"results": [{"text": text + kept_stop(done)}]})
+        stream_gen = primed(
+            self.svc.run_raw(prompt_text, max_new, sampling, cancel,
+                             session=self._session_id(req), live=self.live, pin_session=self._pin_session()),
+            prompt_text,
+        )
         self._sse()
         try:
-            for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel,
-                                            session=self._session_id(req), live=self.live):
+            for kind, x in stream_gen:
                 if kind == "piece":
                     pieces.append(x)
                     self.wfile.write(b"data: " + json.dumps({"token": x}).encode() + b"\n\n")
@@ -264,8 +274,9 @@ class RawRoutes:
                     self.wfile.write(b"data: " + json.dumps({"text": text, "events": None,
                                                              "finish_reason": x["finish"]}).encode() + b"\n\n")
                 self.wfile.flush()
-        except ClientGone:
-            pass
+        except OSError:
+            cancel.set()
+            stream_gen.close()
 
     def _tokenize(self, req):
         """llama.cpp's /tokenize: the model's token ids for `content`, special-token text read as its token unless
@@ -291,14 +302,22 @@ class RawRoutes:
     def _apply_template(self, req):
         """llama.cpp's /apply-template: render the chat template for `messages` (and optional `tools`,
         `reasoning_effort`, `chat_template_kwargs`, etc.) without generating or taking a slot."""
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = openai_to_messages(req, self.svc.dialect.late_system)
         tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)
+        check_format(req.get("response_format"))
+        kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         prompt = self.svc.render_text(messages, tools, self.svc.thinking_kwargs(kw))[0]
         self._json(200, {"prompt": prompt})
 
     def _count_tokens(self, req):
-        """Anthropic's token count: the rendered, tokenized prompt, without running the model."""
-        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
-        tools, _ = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
+        """Anthropic's token count: include visual rows without generating a reply."""
+        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
+        tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # same 400 as the request itself ("none": no tools)
         stop_strings(req)                                 # same 400 as the request itself
-        self._json(200, {"input_tokens": len(self.svc.encode_prompt(messages, tools, kw))})
+        kw.update(self.svc.dialect.format_kwargs(anthropic_format(req)))   # a schema the prompt states is counted
+        if media := media_of(messages):
+            self._take_turn()
+            count = self.svc.count_media_tokens(messages, tools, kw, force, self._image_access(), media)
+        else:
+            count = len(self.svc.encode_prompt(messages, tools, kw, force=force))
+        self._json(200, {"input_tokens": count})

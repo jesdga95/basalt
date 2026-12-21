@@ -42,7 +42,7 @@ from serve.engine import lifeline  # noqa: E402
 from serve.engine import suspend  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
-from serve.engine.flags import flag_value  # noqa: E402
+from serve.engine.flags import flag_int, flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
@@ -305,7 +305,11 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
             # the engine's own choice and its own flag rules, printed once here; the engine then sees only these cards,
             # main first
             if isinstance(plan, ValueError):
-                raise ModelError(f"{a.model}: {plan}")
+                from serve.config import engine_groups
+                groups = engine_groups(file_engine + cli_engine)
+                kv = next((v for k, *v in reversed(groups) if k == "--kv"), [])
+                hint = f" (requested --kv {kv[0]})" if kv else ""
+                raise ModelError(f"{a.model}: {plan}{hint}")
             if isinstance(plan, list):
                 cfg["pool_plans"], plan = plan, plan[0]
             # a per-card slot list ("max-running": "16,8") is a pool setting: one count per replica, in gpu order
@@ -436,6 +440,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         try:
             import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
         except ModuleNotFoundError as e:
+            if e.name == "tokenizer":                   # Basalt's own file, not a package uv installs
+                raise ModelError(f"{ROOT / 'tools' / 'tokenizer.py'} is missing: the Basalt tree is incomplete") from None
             raise ModelError(f"the tokenizer needs the Python package {e.name} "
                              f"(`uv sync` in {ROOT})") from None
         tok = Lazy(lambda: tokenizer_of(files))
@@ -451,6 +457,10 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             drop_sidecar_vision(cfg)
         shown = [x for x in cfg["items"] if x not in cfg.get("shared_items", ())]
         shown += sampling_items(sampling_defaults) + [x for x in [vision_item(cfg.get("vision"), cfg)] if x]
+        from serve.config import unfiltered_penalty
+        if unfiltered_penalty(sampling_defaults):
+            print(tagged("warning", f"{cfg['model_name']} repetition penalty without a tail filter can degrade "
+                         "sampled text. Try --top-p 0.95 or --top-k 40."), flush=True)
         print(model_line(cfg["model_name"], cfg.get("name_width", 0), shown), flush=True)
         for line in cfg["start_lines"]:
             print(line, flush=True)
@@ -518,6 +528,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
+    svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
@@ -610,8 +621,8 @@ def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
     check_model_cache(a, len(services))
     if not a.model_cache_mib:
         return 0, 0
-    reserve = max(int(flag_value(getattr(s.engine, "spawn", (None, []))[1], "--ram-reserve-mib") or RAM_RESERVE_DEFAULT_MIB)
-                  for s in services)
+    reserves = [flag_int(getattr(s.engine, "spawn", (None, []))[1], "--ram-reserve-mib") for s in services]
+    reserve = max(RAM_RESERVE_DEFAULT_MIB if r is None else r for r in reserves)
     floor, total = reserve + RAM_FLOOR_BEAT_MIB, meminfo_mib("MemTotal")
     if total is not None and a.model_cache_mib > total - floor:
         fail(f"--model-cache-mib {a.model_cache_mib} is more than this machine can park: {total} MiB of RAM, "
@@ -628,6 +639,14 @@ def _use_utf8_streams() -> None:
                 stream.reconfigure(encoding="utf-8", errors="replace")
             except Exception:
                 pass
+
+
+def configured_max_context(cli: list[str], file: list[str]) -> int:
+    """The configured --max-context: the command line wins, including an explicit 0; 0 when none is given."""
+    value = flag_int(cli, "--max-context")
+    if value is None:
+        value = flag_int(file, "--max-context")
+    return 0 if value is None else value
 
 
 def main() -> int:
@@ -722,10 +741,10 @@ def main() -> int:
                                f"dirs={','.join(image_sources.dirs) or '-'}"), flush=True)
     registry = Registry([(m.alias or (Path(m.model).name if m.model else "basalt"),
                           Path(m.model).name if m.model else "basalt",
-                          int(flag_value(cli_engine, "--max-context") or flag_value(file_engine, "--max-context") or 0))
+                          configured_max_context(cli_engine, file_engine))
                          for m, _, file_engine, cli_engine in settings])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
-                    queue_timeout=a.queue_timeout)
+                    queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port)
     page_host, page_port = (web_host, a.web_port) if split else (a.host, a.port)
     here, page = url_host(a.host), f"http://{url_host(page_host)}:{page_port}/"
@@ -754,7 +773,8 @@ def main() -> int:
                 if not a.mock_engine:
                     warn_tight_ram(engine.info.get("arena_mib"))
                 if getattr(engine, "batch", 0):
-                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool) + ", others queue"),
+                    requested = None if m.max_running_cards else m.max_running
+                    print(tagged("slots", slots_text(engine.batch, engine.max_context, m.kv_pool, requested) + ", others queue"),
                           flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
@@ -791,7 +811,7 @@ def main() -> int:
                 refuse(i, str(e))
         ok = [i for i, c in enumerate(cfgs) if c is not None]
         if not ok:
-            return give_up("no model passed its checks")
+            return no_models()
         width = max(len(cfgs[i].get("model_name") or "") for i in ok) + 1
         shared_items = [x for x in cfgs[ok[0]].get("items", []) if all(x in cfgs[i].get("items", []) for i in ok[1:])] \
             if len(ok) > 1 else []
@@ -842,7 +862,7 @@ def main() -> int:
             router.add_service(s, i, pool)
         services = list(router.services)
         if not services:
-            return give_up("no model passed its checks")
+            return no_models()
         refusal = co_resident_refusal(a.max_loaded_models, {s.model: router.cards(s) for s in services})
         if refusal:
             return give_up(refusal)
@@ -874,6 +894,10 @@ def main() -> int:
         name = registry.slots[index].name
         print(f"[server] error: model '{name}': {why}", file=sys.stderr, flush=True)
         registry.failed(index, why)
+
+    def no_models() -> None:
+        reasons = " | ".join(slot.error for slot in registry.slots if slot.error)
+        give_up(f"no model passed its checks: {reasons}")
 
     def give_up(why) -> None:
         if why:
