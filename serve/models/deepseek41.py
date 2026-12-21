@@ -79,6 +79,8 @@ class DeepseekParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "reasoning" if thinking else "content"
+        self.reasoned = False
+        self.pending: list[str] | None = None
         self.buf = ""
         self.tools_offered = bool(tools)
         self.stream_tools = stream_tools
@@ -111,6 +113,7 @@ class DeepseekParser:
         if not buf:
             return False
         if "<" not in buf and not buf.endswith("\n"):
+            self.reasoned = True
             out.append(Event("reasoning", buf))
             self.buf = ""
             return False
@@ -118,6 +121,9 @@ class DeepseekParser:
         if end >= 0 and (calls < 0 or end < calls):
             if end:
                 out.append(Event("reasoning", buf[:end]))
+            elif not self.reasoned:
+                # A leading close can precede the reasoning itself. Do not publish ambiguous text yet.
+                self.pending = []
             self.buf, self.state = buf[end + len(THINK_END):], "content"
             return True
         if calls >= 0:                  # the thinking ran straight into the calls
@@ -128,11 +134,44 @@ class DeepseekParser:
             return True
         keep = frontend.hold_back(buf, _REASONING_HOLD)
         if len(buf) > keep:
+            self.reasoned = True
             out.append(Event("reasoning", buf[:len(buf) - keep]))
             self.buf = buf[len(buf) - keep:]
         return False
 
+    def _after_empty(self, out: list) -> bool:
+        """A second close settles the channel. A call or end of reply settles it as ordinary text."""
+        buf = self.buf
+        end, calls = buf.find(THINK_END), buf.find(CALLS_START)
+        if calls >= 0 and (end < 0 or calls < end):
+            self.buf = "".join(self.pending) + buf
+            self.pending = None
+            return True
+        if end >= 0:
+            prefix = "".join(self.pending) + buf[:end]
+            rest = buf[end + len(THINK_END):]
+            # A quoted tag or a literal tag pair can be part of an answer about the format.
+            if prefix.endswith(('"', "'", "`", " ", "\t")) and not rest:
+                return False
+            quoted = prefix.endswith(('"', "'", "`")) and rest[0] in "\"'`.,;:!? )]"
+            standalone = prefix.endswith((" ", "\t")) and rest.startswith((" ", "\t"))
+            if quoted or standalone or enc.thinking_start_token in prefix:
+                self.buf = prefix + buf[end:]
+            else:
+                if prefix:
+                    out.append(Event("reasoning", prefix))
+                self.buf = rest
+            self.pending = None
+            return True
+        keep = frontend.hold_back(buf, _REASONING_HOLD)
+        if len(buf) > keep:
+            self.pending.append(buf[:len(buf) - keep])
+            self.buf = buf[len(buf) - keep:]
+        return False
+
     def _content(self, out: list) -> bool:
+        if self.pending is not None:
+            return self._after_empty(out)
         buf = self.buf
         if not buf:
             return False
@@ -265,6 +304,11 @@ class DeepseekParser:
                         return [Event("tool_args", _encode_str(delta)[1:-1], self.call)]
                     return []
             elif not delta.endswith("\n"):
+                if self.pending is not None:
+                    self.pending.append(delta)
+                    return []
+                if self.state == "reasoning":
+                    self.reasoned = True
                 return [Event(self.state, delta)]
         self.buf += delta
         out: list[Event] = []
@@ -282,6 +326,9 @@ class DeepseekParser:
         """End of generation: flush what is held. A call cut off mid-way is closed without a "tool_call"; text
         that was only the start of a marker is text."""
         out: list[Event] = []
+        if self.pending is not None:
+            self.buf = "".join(self.pending) + self.buf
+            self.pending = None
         if self.state == "call":
             if self.call is not None:
                 if self.sub == "value":
