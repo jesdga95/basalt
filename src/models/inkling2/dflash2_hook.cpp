@@ -460,6 +460,13 @@ uint64_t Dflash2Hook::backing_bytes() const {
     return n;
 }
 
+uint64_t Dflash2Hook::pool_held_bytes() const {
+    const uint64_t keep = (uint64_t) ring_cells_for(1) * kDf2KV * 2;
+    uint64_t n = 0;
+    for (const auto& a : rings_) n += a->reclaimable(keep);
+    return n;
+}
+
 bool Dflash2Hook::out_of_memory() const {
     for (const auto& a : rings_)
         if (a->out_of_memory()) return true;

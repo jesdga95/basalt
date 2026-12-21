@@ -38,8 +38,9 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   request waits for room only the oldest asks again, and no request passes an older one for a slot. Idle conversations
   leave VRAM for it first, to RAM or disk.
 - **Swap preemption.** When the pool cannot back a running slot's next window, the newest running slot is preempted: its
-  cells (`save_cells`) and its running state (`running_state`) go to RAM and its pages back. A request longer than every
-  running conversation that the pool cannot back preempts the newest running slots; a shorter one waits for a slot's end.
+  cells (`save_cells`) and its running state (`running_state`) go to RAM and its pages back. A new request that the pool
+  cannot back waits for a running slot's end when the pool's free room plus that slot's backing would cover it
+  (`kv_fits_after`); only a request that no single running slot's end can make room for preempts the newest running slots.
   Preempted slots resume oldest first once the pool backs them (`restore_cells`, the state written back and
   `running_restored`), and no admission runs while one waits. A swapped slot's tokens are the ones it gives unpreempted:
   the cells and the state come back as they were, and nothing is read again.
@@ -62,6 +63,8 @@ newest-first preemption with preempted requests resuming before new ones) with t
 - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
   [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
   request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
+  When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
+  conversation, which the KV pool and `--conversation-idle-seconds` can move out like any other.
 
 Swap preemption stands in for vLLM's recompute: the tokens are the same and nothing is read again.
 
@@ -187,7 +190,7 @@ slot waits for another's turn.
 
 | Hook | What it does |
 | --- | --- |
-| `kv_back(positions)`, `kv_trim(positions)`, `kv_pool_line()`, `kv_bytes()` | the session's cells from the model's pool; `core::PooledKv` (`add_cells`: every per-position cache in one range, the kernels reading cells `KvInt8::cs` apart; `add_fixed`: the state) and `core::SharedKvPool` do the work |
+| `kv_back(positions)`, `kv_trim(positions)`, `kv_pool_line()`, `kv_fits_after(positions, freed)`, `kv_bytes()` | the session's cells from the model's pool; `core::PooledKv` (`add_cells`: every per-position cache in one range, the kernels reading cells `KvInt8::cs` apart; `add_fixed`: the state) and `core::SharedKvPool` do the work |
 | `save_cells(kv, positions)`, `restore_cells(kv, positions)` | swap preemption, the conversation cache |
 | `copies_cells()`, `can_copy_cells_from(from, positions)`, `copy_cells_from(from, positions)` | with two or more slots, a request can start from another slot's checkpoint, even while that slot decodes. A source missing the checkpoint's draft window is skipped before comparing it with the request's own prefix and the RAM/disk tiers. The chosen source's cells are copied device to device, then its running state. |
 | `idle_copy_limit()`, `copy_idle_end(from, positions)` | Optional extension of the selected checkpoint through a completed text reply. The source must be idle, its committed IDs and next pick must match, and its draft window must still be available. The whole original suffix must fit the model's short read so the extension does not switch from batched prompt arithmetic to decode arithmetic. The destination gets independent state, not shared writable pages. |

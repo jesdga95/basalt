@@ -617,6 +617,12 @@ void Session::kv_trim(int64_t positions) {
 
 std::string Session::kv_pool_line() const { return e_.kv_line(b_); }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->e_ != &e_) return -1;
+    return e_.slot_kv_fits_after(b_, positions, other->b_);
+}
+
 std::vector<Session::CardKv> Session::kv_by_card() const { return e_.slot_kv_by_card(b_); }
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv_unmapped_by_card(); }

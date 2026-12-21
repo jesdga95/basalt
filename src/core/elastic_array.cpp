@@ -187,10 +187,13 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, 
 }
 
 bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir* res) {
-    const uint64_t extent = res || shareable_ ? gran_ : n;
-    const uint64_t pages = n / extent;
+    // Cap each non-shareable VMM extent so trim() can always reclaim unused tail VRAM even after a large single-shot grow.
+    constexpr uint64_t kMaxExtentBytes = 8ull << 20;
+    const uint64_t max_chunk = step_ >= kMaxExtentBytes ? step_ : ((kMaxExtentBytes + step_ - 1) / step_) * step_;
+    const uint64_t chunk_cap = (res || shareable_) ? gran_ : max_chunk;
+    const uint64_t pages = (n + chunk_cap - 1) / chunk_cap;
     const uint64_t free_pages = res ? res->free_pages() : 0;
-    const uint64_t fresh = pages > free_pages ? (pages - free_pages) * extent : 0;
+    const uint64_t fresh = res ? (pages > free_pages ? (pages - free_pages) * gran_ : 0) : n;
     if (!check_keep_free(fresh, keep_free, err)) return false;
 
     const uint64_t start = backed_;
@@ -208,21 +211,24 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
         }
         if (extents_.empty()) reservoir_ = nullptr;
     };
-    for (uint64_t i = 0; i < pages; ++i) {
-        std::shared_ptr<Page> p = alloc_page(res, extent, &out_of_memory_);
+    uint64_t done = 0;
+    while (done < n) {
+        const uint64_t chunk = std::min(n - done, chunk_cap);
+        std::shared_ptr<Page> p = alloc_page(res, chunk, &out_of_memory_);
         if (!p) {
             undo();
             err = out_of_memory_ ? "out of device memory for the array" : "the array's new backing could not be created";
             return false;
         }
-        if (!vmm::map_only(base_ + start + i * extent, extent, p->handle)) {
+        if (!vmm::map_only(base_ + start + done, chunk, p->handle)) {
             p.reset();
             undo();
             unusable_ = true;   // a failed map may leave the range in an unknown state
             err = "the array's new backing could not be mapped";
             return false;
         }
-        extents_.push_back({start + i * extent, extent, std::move(p), false});
+        extents_.push_back({start + done, chunk, std::move(p), false});
+        done += chunk;
     }
     if (!vmm::set_access(base_ + start, n, false)) {
         undo();
@@ -239,6 +245,14 @@ bool ElasticArray::ensure_extents(uint64_t n, uint64_t keep_free, std::string& e
     }
     backed_ = start + n;
     return true;
+}
+
+uint64_t ElasticArray::reclaimable(uint64_t bytes) const {
+    if (unusable_ || plain_ || !base_) return 0;
+    uint64_t freed = 0;
+    for (auto it = extents_.rbegin(); it != extents_.rend() && it->off >= bytes; ++it)
+        if (!it->page || it->page.use_count() == 1) freed += it->bytes;
+    return freed;
 }
 
 void ElasticArray::trim(uint64_t bytes, KvReservoir*) {

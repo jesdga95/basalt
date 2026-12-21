@@ -20,8 +20,8 @@ public:
     ElasticArray& operator=(const ElasticArray&) = delete;
 
     /// Reserves `bytes` of address space; a grow maps whole steps of `step_granules` allocation granules. Without virtual
-    /// memory management the whole array is allocated at once. Shareable ranges map one granule per handle
-    /// so a prefix can end inside a grow. Other ranges keep one handle per grow unless backed by a reservoir.
+    /// memory management the whole array is allocated at once. Shareable ranges map one granule per handle so a prefix
+    /// can end inside a grow; other ranges cap each mapping at 8 MiB (rounded up to a step) unless backed by a reservoir.
     bool open(uint64_t bytes, std::string& err, uint32_t step_granules = 4, bool shareable = false);
     /// The array on `bytes` of a range another array reserved, from `base` (whole granules from a granule; needs virtual
     /// memory management): this array backs and gives back its bytes there and never releases the range, which outlives it.
@@ -42,6 +42,8 @@ public:
     /// Nothing is released when the device cannot be confirmed idle or the array's backing is uncertain.
     /// With an active `reservoir` the pages go back to it (the floor first, the driver above it).
     void trim(uint64_t bytes, KvReservoir* reservoir = nullptr);
+    /// The physical device bytes trim(bytes) would release (0 for a plain, unusable, or still-shared extent).
+    uint64_t reclaimable(uint64_t bytes = 0) const;
     /// Maps all complete physical granules of `src` strictly inside `[0, prefix_bytes)` read-only at the same offsets in
     /// this array (zero new physical VRAM and zero copy). Both arrays must be shareable and VMM-backed on the same device with matching
     /// granularity, and the device must be idle before calling. Returns the byte length `[0, returned)` now shared

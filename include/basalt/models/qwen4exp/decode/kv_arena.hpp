@@ -95,6 +95,8 @@ public:
     bool unmap(int64_t cells, std::string& err);
     /// The bytes `unmap(cells)` would release: whole mappings only, the same cut as `unmap`. 0: it changes nothing.
     uint64_t unmap_bytes(int64_t cells) const;
+    /// Physical device bytes `unmap(cells)` would actually free (excludes COW-shared granules still held by another arena).
+    uint64_t reclaimable_bytes(int64_t cells) const;
     /// Maps complete immutable physical prefix granules of `src` strictly within `[0, prefix_cells)` read-only at the
     /// same offsets in this arena (zero copy, zero new physical VRAM). Returns total bytes shared across arrays.
     uint64_t share_prefix_from(KvArena& src, int64_t prefix_cells, std::string& err);

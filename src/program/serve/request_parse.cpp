@@ -221,7 +221,8 @@ Flow Request::parse() {
         } else if (*endp == '#') {   // a prompt held by handle, then the ids this request adds after it
             char* after = nullptr;
             std::lock_guard<std::mutex> lk(runtime_.gent_mu);
-            const auto it = runtime_.prompts.find(std::strtoull(endp + 1, &after, 10));
+            held_handle = std::strtoull(endp + 1, &after, 10);
+            const auto it = runtime_.prompts.find(held_handle);
             if (it == runtime_.prompts.end()) {
                 pe = "the held prompt is gone";
             } else {

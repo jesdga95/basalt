@@ -407,6 +407,14 @@ uint64_t session_kv_unmap_bytes(const SessionState& s, int64_t cells) {
     return b;
 }
 
+uint64_t session_kv_reclaimable_bytes(const SessionState& s, int64_t cells) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->reclaimable_bytes(cells);
+    for (const KvArena* a : s.kv_extra) b += a->reclaimable_bytes(cells);
+    return b;
+}
+
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the

@@ -85,11 +85,28 @@ int main() {
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
     check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
-    // An ordinary grow remains one mapping even when it spans several allocation granules.
-    a.trim(step * 4);
-    check(a.backed() == step * 6, "trim inside an ordinary grow retains that whole mapping");
+    // A trim inside the tail extent retains that extent; trimming back to the grow boundary returns all chunks of the grow.
+    a.trim(step * 6 - gran);
+    check(a.backed() == step * 6, "trim inside a tail extent retains that extent");
     a.trim(step * 3);
     check(a.backed() == step * 3, "trim at the grow boundary returns it");
+    {   // a large single-shot grow (e.g. a slot's first prompt of 150k+ tokens) must still trim cleanly when a shorter
+        // prompt arrives, both with default step_granules and with PooledKv's step_granules=1
+        ElasticArray big;
+        check(big.open(gran * 32, err, 1), "open single-granule array for single-shot grow + partial trim");
+        check(big.ensure(gran * 24, 0, err) && big.backed() == gran * 24, "single-shot grow backs 24 granules");
+        std::vector<uint8_t> keep(gran * 4);
+        for (uint64_t i = 0; i < keep.size(); ++i) keep[i] = pattern(i + 19);
+        check(cudaMemcpy(big.data(), keep.data(), keep.size(), cudaMemcpyHostToDevice) == cudaSuccess, "write retained prefix");
+        big.trim(gran * 4);
+        check(big.backed() == gran * 4, "partial trim after single-shot grow releases tail extents");
+        check(read(big, 0, gran * 4) == keep, "partial trim preserves retained prefix bytes");
+        check(big.ensure(gran * 12, 0, err) && big.backed() == gran * 12, "regrow after single-shot partial trim succeeds");
+        const std::vector<uint8_t> regrown = read(big, gran * 4, gran * 12);
+        bool regrown_zero = !regrown.empty();
+        for (uint8_t b : regrown) regrown_zero = regrown_zero && b == 0;
+        check(regrown_zero, "regrown bytes after single-shot partial trim are zero");
+    }
     // with a KV floor held: the pages come from the reservoir (free VRAM does not move below the floor), are zeroed again on
     // reuse, and a trim gives them back to the floor first
     {
@@ -152,6 +169,8 @@ int main() {
         check(src.data() != dst.data(), "COW: source and destination keep distinct virtual addresses");
         check(std::llabs(free_mib() - f_before) <= 8, "COW: sharing prefix allocates zero new physical VRAM");
         check(src.shared_bytes() == gran * 3 && dst.shared_bytes() == gran * 3, "COW: shared_bytes matches");
+        check(src.reclaimable(0) == gran && dst.reclaimable(0) == 0,
+              "COW: reclaimable excludes still-shared granules");
         check(src.shared_prefix_with(dst, gran * 4) == gran * 3, "COW: shared_prefix_with matches shared granules");
         {
             std::unordered_set<unsigned long long> seen;
@@ -189,6 +208,7 @@ int main() {
 
         // Sole-owner zero-copy RW flip after source trims granule 0
         src.trim(0);
+        check(dst.reclaimable(0) == gran * 4, "COW: reclaimable includes sole-owner granule after peer trims");
         check(src.backed() == 0 && dst.shared_bytes() == 0 && dst.read_only_end() == gran && dst.privatize_bytes(0) == 0,
               "COW: trimming source drops shared count to 1 while destination keeps granule 0 (0 COW bytes needed)");
         const int64_t f_flip = free_mib();
@@ -263,6 +283,43 @@ int main() {
         check(pk.growth(6) == 4 * gran, "growth counts from what is backed");
         pk.trim(0, shared);
         check(pk.backing() == 0 && shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "trim(0) gives everything back");
+    }
+    {   // PooledKv::fits_after: two sessions over one pool (fixed state + unmapped reservation + cells)
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(10 * gran);
+        basalt::core::PooledKv a, b;
+        check(a.add(gran, 16, err) != nullptr && a.add_fixed(gran, err) != nullptr, "session a");
+        check(b.add(gran, 16, err) != nullptr && b.add_fixed(gran, err) != nullptr, "session b");
+        a.set_unmapped(gran);
+        b.set_unmapped(gran);
+        bool refused = false;
+        // a holds 4 cells + 1 fixed + 1 unmapped = 6 granules (4 free)
+        check(a.back(4, shared, nullptr, refused, err) && a.pool_held() == 6 * gran, "a backs 6 granules");
+        check(b.pool_held() == 0 && shared.pool.free() == 4 * gran, "b holds nothing, 4 granules free");
+        // b needs 2 cells + 1 fixed + 1 unmapped = 4 granules: fits now (-1, not pool-limited)
+        check(b.fits_after(2, shared, a) == -1, "b already fits in free room");
+        // b needs 5 cells + 1 fixed + 1 unmapped = 7 granules: refused beside a, fits once a leaves (4 + 6 = 10 >= 7)
+        check(!b.back(5, shared, nullptr, refused, err) && refused, "b refused beside a");
+        check(b.fits_after(5, shared, a) == 1, "b fits once a leaves");
+        // b needs 9 cells + 1 fixed + 1 unmapped = 11 granules: still short even once a leaves (10 < 11)
+        check(b.fits_after(9, shared, a) == 0, "b still short even after a leaves");
+        a.trim(0, shared);
+        check(a.pool_held() == 0 && shared.pool.free() == 10 * gran, "a leaves pool");
+        check(b.back(5, shared, nullptr, refused, err), "b backs after a leaves");
+        b.trim(0, shared);
+    }
+    {   // ElasticArray::reclaimable(keep) matches what trim(keep) actually releases
+        ElasticArray e;
+        check(e.open(gran * 8, err, 1) && e.ensure(gran * 2, 0, err) && e.ensure(gran * 5, 0, err) && e.backed() == 5 * gran,
+              "open two extents totaling 5 granules");
+        check(e.reclaimable(0) == 5 * gran, "reclaimable(0) is full backing");
+        check(e.reclaimable(2 * gran) == 3 * gran, "reclaimable(2 granules) leaves the first extent");
+        check(e.reclaimable(5 * gran) == 0, "reclaimable(backed) is 0");
+        const uint64_t before = e.backed();
+        e.trim(2 * gran);
+        check(before - e.backed() == 3 * gran && e.reclaimable(2 * gran) == 0, "trim(2 granules) matches reclaimable");
+        e.trim(0);
+        check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
     }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);

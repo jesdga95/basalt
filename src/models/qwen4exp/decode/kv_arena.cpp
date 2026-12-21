@@ -246,6 +246,18 @@ uint64_t KvArena::unmap_bytes(int64_t cells) const {
     return b;
 }
 
+uint64_t KvArena::reclaimable_bytes(int64_t cells) const {
+    if (flat_) return 0;
+    uint64_t b = 0;
+    for (const Array& a : arrays_) {
+        const uint64_t want = need(a, cells);
+        size_t keep = a.extents.size();
+        while (keep > 0 && a.extents[keep - 1].off >= want) --keep;
+        if (keep < a.extents.size()) b += a.range->reclaimable(a.extents[keep].off);
+    }
+    return b;
+}
+
 uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::string& err) {
     err.clear();
     if (this == &src || flat_ || src.flat_ || ring_ || src.ring_ || arrays_.size() != src.arrays_.size() ||

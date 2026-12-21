@@ -64,6 +64,7 @@ bool Engine::solo_enter(int b, int64_t pos) {
     if (!ver.bind_session(view, e) || (tp.active && !tp.ver.bind_session(tp_view, e)) ||
         (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
+    if (solo_rule_slot_ != b) reset_solo_rule(b);
     solo_bound_ = view;
     tp_solo_bound_ = tp_view;
     solo_b_ = b;
@@ -100,6 +101,7 @@ void Engine::warm_dflash2_commit() {
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void Engine::solo_leave(std::string& e) {
+    solo_dpos_ = -1;
     clear_solo_proposal();
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
