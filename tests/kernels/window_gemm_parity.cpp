@@ -159,7 +159,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
                 "FP4 gate+up", max_abs, max_rel, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
-    for (int T : {1, 3, 8, 9, 16, 17, 32}) {
+    for (int T : {1, 3, 8, 9, 16, 17, 32, 33, 48, 63}) {
         // Keep the last input at the end of each window, moving it to a different column each time.
         wg::pack(d_x + (R - T) * K, K, K, T, act, nullptr);
         const float* expected = h16.data() + (R - T) * rows;
