@@ -125,7 +125,7 @@ const uint8_t kExl3Slot[32] = {
 bool exl3_isa_ok(Exl3Isa isa) {
     if (isa == Exl3Isa::scalar) return true;
     if (isa == Exl3Isa::avx2) return cpu_avx2_ok();
-    if (isa == Exl3Isa::avx512) return cpu_avx512_ok();
+    if (isa == Exl3Isa::avx512) return cpu_avx512_vnni_ok();
     if (isa == Exl3Isa::neon) return platform::kArm64;
     return false;
 }

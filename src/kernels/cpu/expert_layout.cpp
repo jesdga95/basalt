@@ -50,6 +50,28 @@ bool cpu_avx512_ok() {
     return ok;
 }
 
+bool cpu_avx512_vnni_ok() {
+    static const bool ok = [] {
+        if (cpu_isa_cap() < 3) return false;
+        unsigned r[4] = {0, 0, 0, 0};
+        auto cpuid = [&](unsigned leaf, unsigned sub) { platform::cpuid(leaf, sub, r); };
+        cpuid(0, 0);
+        if (r[0] < 7) return false;
+        cpuid(1, 0);
+        const unsigned ecx1 = r[2];
+        // FMA (12), OSXSAVE (27), AVX (28), F16C (29)
+        if (!((ecx1 >> 12) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u) || !((ecx1 >> 29) & 1u)) return false;
+        const unsigned long long xcr0 = platform::xgetbv0();
+        if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
+        cpuid(7, 0);
+        const unsigned ebx = r[1], ecx = r[2];
+        // AVX2 (5), F (16), DQ (17), BW (30), VL (31), and VNNI (ecx 11); no VBMI required
+        return ((ebx >> 5) & 1u) && ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) &&
+               ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u);
+    }();
+    return ok;
+}
+
 bool cpu_avx2_ok() {
     static const bool ok = [] {
         if (cpu_isa_cap() < 2) return false;

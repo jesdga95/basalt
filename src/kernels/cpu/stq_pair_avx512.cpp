@@ -1,6 +1,6 @@
-// src/kernels/cpu/stq_pair_avx512.cpp - the STQ-Trellis (PAIR1) rows on AVX-512 (F + BW + VL + VNNI + VBMI).
+// src/kernels/cpu/stq_pair_avx512.cpp - the STQ-Trellis (PAIR1) rows on AVX-512 (F + DQ + BW + VL + VNNI; no VBMI).
 // See include/basalt/kernels/cpu/exl3_cpu.hpp for the format and stq_pair_avx2.cpp for the pure-integer arithmetic.
-// Compiled for AVX-512 only and reached behind cpu_avx512_ok(), so nothing here can fault on an older CPU.
+// Compiled for AVX-512 VNNI without VBMI and reached behind cpu_avx512_vnni_ok(), so nothing here can fault on an older CPU.
 //
 // 512-bit ZMM pure-integer + AVX-512 VNNI path (bit-exact with stq_pair_avx2.cpp and stq_pair_avx2_vnni.cpp):
 // 1. Both chunks (ch0 in low 256-bit lane, ch1 in high 256-bit lane) of output group g / g + 8 are extracted
