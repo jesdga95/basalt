@@ -26,7 +26,7 @@ announcement posts, and the opening line of the GitHub Release body.
 
 --history (release.yml, with the repository's history and GitHub's API) also checks that `## Contributors` names as
 `@login` every author of a pull request merged between the previous release tag and this one (a commit subject
-ending in `(#N)`), bots and the repository's owner aside, and that `## Upgrading` names every flag of the previous
+ending in `(#N)`), the repository's owner included and bots aside, and that `## Upgrading` names every flag of the previous
 tag's data/flags.toml that no program has any more (as `--name`, `-x`, or the config key `name` in backticks).
 
 --summary and --body point relative links at the files at the tag on GitHub. --dir reads the changelog from another
@@ -230,10 +230,10 @@ def is_bot(login: str, kind: str) -> bool:
     return kind == "Bot" or login.endswith("[bot]")
 
 
-def missing_contributors(section: str, authors: list[tuple[str, str]], owner: str) -> list[str]:
+def missing_contributors(section: str, authors: list[tuple[str, str]]) -> list[str]:
     """The pull request authors, as (login, account type), that `## Contributors` does not name as `@login`.
-    Bots and the repository's owner are not listed."""
-    want = {login for login, kind in authors if not is_bot(login, kind) and login.lower() != owner.lower()}
+    Bots are not listed; the repository's owner is."""
+    want = {login for login, kind in authors if not is_bot(login, kind)}
     return sorted((x for x in want if not re.search(rf"@{re.escape(x)}(?![\w-])", section, re.IGNORECASE)),
                   key=str.lower)
 
@@ -259,10 +259,10 @@ def unnamed_removed_flags(section: str, old_toml: str, new_toml: str) -> list[st
 
 
 def history_problems(version: str, entry: str, old_toml: str, new_toml: str, authors: list[tuple[str, str]],
-                     owner: str, previous: str) -> list[str]:
+                     previous: str) -> list[str]:
     body = dict(sections(entry)[1])
     out = []
-    missing = missing_contributors("\n".join(body["Contributors"]), authors, owner)
+    missing = missing_contributors("\n".join(body["Contributors"]), authors)
     if missing:
         out.append(f"{version}.md: `## Contributors` does not name these authors of pull requests merged since "
                    f"{previous}: " + ", ".join("@" + m for m in missing))
@@ -298,7 +298,7 @@ def release_history_problems(folder: pathlib.Path, tag: str, repo: str) -> list[
     return history_problems(version, (folder / f"{version}.md").read_text(encoding="utf-8"),
                             run("git", "show", f"{previous}:data/flags.toml"),
                             run("git", "show", f"{tag}:data/flags.toml"),
-                            authors, repo.split("/")[0], previous)
+                            authors, previous)
 
 
 def main() -> int:

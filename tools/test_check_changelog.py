@@ -206,10 +206,10 @@ class History(unittest.TestCase):
         subjects = ["serve: x (#3707)", "kernels: y", "web: z (#12) ", "test: fixes #9 later", "a (#3707)"]
         self.assertEqual(cc.pr_numbers(subjects), [12, 3707])
 
-    def test_every_author_but_bots_and_the_owner_is_named(self):
+    def test_every_author_but_bots_is_named(self):
         authors = [("alice", "User"), ("bob-2", "User"), ("dave", "User"), ("dependabot[bot]", "Bot"),
                    ("helper", "Bot"), ("Owner", "User"), ("al", "User")]
-        self.assertEqual(cc.missing_contributors("@alice, @Bob-2 and Carol.", authors, "owner"), ["al", "dave"])
+        self.assertEqual(cc.missing_contributors("@alice, @Bob-2 and Carol.", authors), ["al", "dave", "Owner"])
 
     def test_removed_flags_must_be_named_in_upgrading(self):
         self.assertEqual(cc.unnamed_removed_flags("", OLD_FLAGS, NEW_FLAGS), ["--kv-pool", "--pool-affinity", "-t"])
@@ -221,11 +221,11 @@ class History(unittest.TestCase):
     def test_history_problems_name_what_is_missing(self):
         text = entry("0.10.1")
         authors = [("alice", "User"), ("dave", "User")]
-        self.assertEqual(cc.history_problems("0.10.1", text, OLD_FLAGS, NEW_FLAGS, authors, "o", "v0.10.0"), [
+        self.assertEqual(cc.history_problems("0.10.1", text, OLD_FLAGS, NEW_FLAGS, authors, "v0.10.0"), [
             "0.10.1.md: `## Contributors` does not name these authors of pull requests merged since v0.10.0: @dave",
             "0.10.1.md: `## Upgrading` does not name these flags removed since v0.10.0: --kv-pool, --pool-affinity, -t",
         ])
-        self.assertEqual(cc.history_problems("0.10.1", text, NEW_FLAGS, NEW_FLAGS, authors[:1], "o", "v0.10.0"), [])
+        self.assertEqual(cc.history_problems("0.10.1", text, NEW_FLAGS, NEW_FLAGS, authors[:1], "v0.10.0"), [])
 
 
 class Command(unittest.TestCase):
