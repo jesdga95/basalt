@@ -1,8 +1,8 @@
 {
   "submitter": "RecklessactN",
-  "date": "2026-12-19",
-  "commit": "e013a79b3a",
-  "engine_version": "0.9.0",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
   "preset": "community-1",
   "model": "Qwen3.8-Flash-Next",
   "gpus": [
@@ -12,7 +12,7 @@
       "power_w": 180,
       "pcie": "5.0 x8",
       "h2d_gbps": 28.7,
-      "sm_mhz": 2820,
+      "sm_mhz": 2812,
       "mem_mhz": 13801
     }
   ],
@@ -22,18 +22,17 @@
   "os": "Linux",
   "quant": "IQ3_S",
   "kv": "int8",
-  "prefill_16k_tps": 675.7,
-  "prefill_64k_tps": 1606.3,
-  "decode_tps": 149.0,
-  "decode_conv_tps": 90.8,
-  "decode_struct_tps": 194.2,
-  "decode_prose_tps": 79.3,
-  "accept_conv_pct": 73.7,
-  "accept_struct_pct": 94.9,
-  "accept_prose_pct": 62.7,
-  "draft_len_conv": 2.2,
-  "draft_len_struct": 6.6,
-  "draft_len_prose": 1.8,
-  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "Basalt v0.9.0 (e013a79). ISTA GSQ-RCO IQ3_S, self-converted with tools/convert. Replaces our v0.6.0 run: 931.1 / 1538.8 / 152.2"
+  "prefill_16k_tps": 2280.0,
+  "prefill_64k_tps": 2732.0,
+  "decode_tps": 164.9,
+  "decode_conv_tps": 117.4,
+  "decode_struct_tps": 199.6,
+  "decode_prose_tps": 100.4,
+  "accept_conv_pct": 75.6,
+  "accept_struct_pct": 95.4,
+  "accept_prose_pct": 61.9,
+  "draft_len_conv": 2.6,
+  "draft_len_struct": 6.7,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
 }

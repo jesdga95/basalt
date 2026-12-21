@@ -9,7 +9,8 @@ mixed traffic cannot starve or thrash:
   * The first queued request whose model is not loaded decides the next swap. It starts when the models it ends have
     finished their running requests.
   * A loaded model takes all the requests queued for it at that moment, in one batch. With a queue limit set, only as
-    many as it has free slots (`max-running`, summed over a pool's replicas), in order; the rest wait here for theirs.
+    many as it has free slots (`max-running`), in order. A pool always waits here for a free slot, so a queued
+    generation can take whichever replica frees first. A session keeps its card while it has room.
   * A failed load fails that batch with the load's error and the queue moves on; the next request for it tries again.
 With one model loaded at a time, every waiting request for another model needs the loaded one gone, so a request waits
 whenever another does.
@@ -294,7 +295,11 @@ class Router(RouterStatus):
     def starting_frame(self) -> dict:
         """What the page shows before any model is registered: the configured models and how far their checks are."""
         return {"live": {"state": "starting"}, "engine": {}, "history": {}, "requests": [], "slots": [],
-                "models": self.models(), "swap": None, "startup": self.registry.status()}
+                "models": self.models(), "swap": None, "startup": self.registry.status(), "build": self.build()}
+
+    def build(self) -> dict | None:
+        """The engine binary's {"version", "commit"}, known before any model loads; None when it could not be read."""
+        return getattr(self.shared, "build", None)
 
     def swap_status(self) -> dict | None:
         """The swap under way, for /metrics and /health."""
@@ -698,10 +703,13 @@ class Router(RouterStatus):
                 # Rotate a local sequence so unseen sessions alternate across equal replicas.
                 cursor = self.pool_session_cursors[turn.svc] % len(pool)
                 replicas = pool[cursor:] + pool[:cursor]
-            # The least loaded replica by how full it is (requests over its slots), so a card with fewer slots
-            # ("max-running": "16,8") gets its share and not half; ties go to the one with more slots. With equal
-            # slots this orders exactly as the raw request count did.
-            least = min(replicas, key=lambda r: (self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
+            # The least loaded replica: one with a free slot, then one reading no prompt (an engine reads one prompt
+            # at a time, so a turn sent to a reading card waits for that read whatever slots are free), then by how
+            # full it is (requests over its slots), so a card with fewer slots ("max-running": "16,8") gets its share
+            # and not half; ties go to the one with more slots.
+            reading = {r: self._reading(r) for r in replicas}
+            least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
+                                                 self.in_flight[r] / self._replica_slots(r), -self._replica_slots(r)))
             preferred = None
             if turn.session:
                 sessions = self.pool_sessions[turn.svc]
@@ -709,13 +717,16 @@ class Router(RouterStatus):
             elif turn.prefix:
                 def affinity(replica):
                     length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[replica]), default=0)
-                    busy = self.in_flight[replica]
-                    return (-busy, length) if self.pool_spread else (length, -busy)
+                    busy, idle = self.in_flight[replica], not reading[replica]
+                    room = busy < self._replica_slots(replica)
+                    return (room, idle, -busy, length) if self.pool_spread else (length, idle, -busy)
 
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
                 if self.pool_spread:
                     least = candidate
-                elif best[0]:
+                elif best[0] and not (reading[candidate] and not reading[least]):
+                    # a prompt head is a weak hint of where the K/V sits: it does not hold a turn behind a read
+                    # while a card that reads nothing has room
                     preferred = candidate
             turn.replica = least
             if preferred is not None and self._affinity_takes(preferred, least):
@@ -743,11 +754,20 @@ class Router(RouterStatus):
 
     def _affinity_takes(self, preferred, least) -> bool:
         """Whether the replica a session or a prompt head prefers takes the turn from the least loaded one. It does
-        while it has a free slot; once it is full the turn goes to a sibling with room, and only when every replica
-        is full does the queue on the warm cache keep the turn."""
+        while it has a free slot; once it is full the turn goes to a sibling with room. A turn is granted only while
+        some replica has room (`_has_slot`), so it is never bound to a full card while another one idles."""
         if self.in_flight[preferred] < self._replica_slots(preferred):
             return True
         return self.in_flight[least] >= self._replica_slots(least)
+
+    @staticmethod
+    def _reading(replica) -> int:
+        """The requests on `replica` with no token yet: reading their prompt, or waiting for the engine's one read."""
+        lock, live = getattr(replica, "status_lock", None), getattr(replica, "live_reqs", None)
+        if lock is None or not isinstance(live, dict):
+            return 0
+        with lock:
+            return sum(1 for st, _ in live.values() if st.get("busy") and st.get("first_token") is None)
 
     def _replica_slots(self, replica) -> int:
         """The slots a replica generates at once: its engine's count (while it starts, the one it will have); one
@@ -758,15 +778,18 @@ class Router(RouterStatus):
 
     def _has_slot(self, turn: Turn) -> bool:
         """Whether `turn` finds a free slot for it on its model: a generation needs one on some replica, anything else
-        none. Without a queue limit a generation goes at once and waits for its slot in its model (the engine's own
-        first-come admission); with one it waits here, where the limits apply. Caller holds the lock."""
-        return not (turn.generation and turn.holds and (self.max_queue or self.queue_timeout)) or any(
+        none. A pool or a queue limit keeps a generation here until a slot opens. Otherwise it goes at once and
+        waits for its slot in its model (the engine's own first-come admission). Caller holds the lock."""
+        wait_here = turn.svc in self.pools or self.max_queue or self.queue_timeout
+        return not (turn.generation and turn.holds and wait_here) or any(
             self.in_flight[r] < self._replica_slots(r) for r in self.replicas_for(turn.svc))
 
     def _grant_batch(self, svc) -> None:
         """The queued requests for `svc` go now, in order, while each finds a slot. Caller holds the lock."""
         for turn in [t for t in self.queue if t.svc is svc]:
             if not self._has_slot(turn):
+                if svc in self.pools:
+                    continue   # a non-generation turn needs no replica slot
                 break
             self.queue.remove(turn)
             self._grant(turn)
