@@ -183,6 +183,12 @@ class ThinkingBudget(unittest.TestCase):
                                               "reasoning_budget_tokens": 20})
         self.assertEqual(code, 200, b)
         self.assertEqual(b["usage"]["output_tokens_details"]["reasoning_wrap_up"], "budget")
+        code, raw = self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "max_output_tokens": 600,
+                                                "reasoning_budget_tokens": 20, "stream": True})
+        self.assertEqual(code, 200, raw)
+        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        done = [e for e in events if e.get("type") == "response.completed"][-1]
+        self.assertEqual(done["response"]["usage"]["output_tokens_details"]["reasoning_wrap_up"], "budget")
         for stream in (False, True):
             with self.subTest(anthropic_stream=stream):
                 code, b = self.post("/v1/messages", {"model": "basalt", "max_tokens": 600, "stream": stream,
