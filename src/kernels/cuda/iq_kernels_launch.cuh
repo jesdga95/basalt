@@ -138,7 +138,7 @@ constexpr bool g_stage_grid_mmvq = false;
 
 template<int TY>
 void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int n_in, int n_out, int ncols,
-                 cudaStream_t s, bool prefer_mma = false) {
+                 cudaStream_t s, bool prefer_mma = false, int ld_y = 0) {
     if constexpr (TY == 12 || TY == 13 || TY == 18 || TY == 21) {
         const int min_cols = prefer_mma ? 2 : std::max(2, g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0));
         if ((prefer_mma || (TY == 21 && g_mmvq_mma)) && !g_old_kernels && ncols >= min_cols &&
@@ -146,9 +146,14 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
             if (const int sms = mmvq_mma_sms()) {
                 auto launch = [&](auto kernel, int tile) {
                     launch_pdl(kernel, dim3((unsigned) ((n_out + tile - 1) / tile)), dim3(256), 0, s,
-                               W, rb, X, y, n_in, n_out, ncols);
+                               W, rb, X, y, n_in, n_out, ncols, ld_y);
                 };
-                if (ncols > kGmCols) launch(mmvq_mma_kernel<TY, 1, 2>, 16);
+                if (ncols > kGmCols) {
+                    // 9..16 columns: two row tiles (32 rows) when the matrix has a block per SM or more, else the
+                    // 16-row tile for narrow outputs (N=256, 67) where a 32-row grid would leave SMs idle.
+                    if ((n_out + 31) / 32 >= sms) launch(mmvq_mma_kernel<TY, 2, 2>, 32);
+                    else launch(mmvq_mma_kernel<TY, 1, 2>, 16);
+                }
                 else if constexpr (TY == 21) {
                     if ((n_out + 31) / 32 >= sms) launch(mmvq_mma_kernel<TY, 2, 1>, 32);
                     else launch(mmvq_mma_kernel<TY, 1, 1>, 16);
@@ -159,7 +164,7 @@ void launch_mmvq(const uint8_t* W, size_t rb, const block_q8_1* X, float* y, int
         }
     }
     const dim3 grid((unsigned) ((n_out + 3) / 4)), block(32, 4);
-    auto go = [&](auto kernel) { launch_pdl(kernel, grid, block, 0, s, W, rb, X, y, n_in, n_out, ncols); };
+    auto go = [&](auto kernel) { launch_pdl(kernel, grid, block, 0, s, W, rb, X, y, n_in, n_out, ncols, ld_y); };
     if constexpr (!kSplit<TY>) go(mmvq_kernel<TY>);
     else if (g_old_kernels) go(mmvq_kernel<TY>);
     else if constexpr (kStageIqGrid<TY>) {

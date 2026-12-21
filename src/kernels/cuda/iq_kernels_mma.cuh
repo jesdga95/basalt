@@ -242,7 +242,7 @@ template<int TY, int MT, int NT> struct M3Cfg {
     static constexpr int R = 16 * MT;
     static constexpr int SEG = 2 * sizeof(Block);
     static constexpr int COLS = NT * kGmCols;
-    static constexpr int STAGES = TY == 21 && MT == 1 && NT == 1 ? 5 : 3;
+    static constexpr int STAGES = (MT == 2 && NT == 2) ? 2 : (TY == 21 && MT == 1 && NT == 1 ? 5 : 3);
     static constexpr int WBYTES = R * SEG;
     static constexpr int SLOT = WBYTES + COLS * kM3ColWords * 4;
     static constexpr int RING = STAGES * SLOT;
@@ -298,6 +298,28 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
         const uint32_t* sx = reinterpret_cast<const uint32_t*>(slot + C::WBYTES) + 9 * (8 * s + w);
+        // The activation fragment and the K-quant row sum depend only on the column, not on the row tile: load and
+        // sum them once for all MT tiles (MT=2 would otherwise re-read shared memory and redo the reductions).
+        uint32_t b0[NT], b1[NT];
+        float d8a[NT], d8b[NT];
+        int sx8v[NT][2];
+#pragma unroll
+        for (int ct = 0; ct < NT; ++ct) {
+            const uint32_t* x = sx + ct * kGmCols * kM3ColWords;
+            const uint32_t* xp = x + g * kM3ColWords;
+            b0[ct] = xp[1 + t];
+            b1[ct] = xp[5 + t];
+            d8a[ct] = __low2float(*reinterpret_cast<const half2*>(x + (2 * t) * kM3ColWords));
+            d8b[ct] = __low2float(*reinterpret_cast<const half2*>(x + (2 * t + 1) * kM3ColWords));
+            if constexpr (TY == 12 || TY == 13) {
+                // ds.y is the rounded pre-quantization sum. The scalar K-quants use sum(q8) * ds.x.
+                int sum = ggml_cuda_dp4a(0x01010101, (int) b1[ct], ggml_cuda_dp4a(0x01010101, (int) b0[ct], 0));
+                sum += __shfl_xor_sync(0xffffffff, sum, 1);
+                sum += __shfl_xor_sync(0xffffffff, sum, 2);
+                sx8v[ct][0] = __shfl_sync(0xffffffff, sum, 8 * t);
+                sx8v[ct][1] = __shfl_sync(0xffffffff, sum, 8 * t + 4);
+            }
+        }
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
             uint32_t a[4];
@@ -312,29 +334,16 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
             }
 #pragma unroll
             for (int ct = 0; ct < NT; ++ct) {
-                const uint32_t* x = sx + ct * kGmCols * kM3ColWords;
-                const uint32_t* xp = x + g * kM3ColWords;
-                const uint32_t b0 = xp[1 + t], b1 = xp[5 + t];
-                const float d8a = __low2float(*reinterpret_cast<const half2*>(x + (2 * t) * kM3ColWords));
-                const float d8b = __low2float(*reinterpret_cast<const half2*>(x + (2 * t + 1) * kM3ColWords));
-                int sum = 0;
-                if constexpr (TY == 12 || TY == 13) {
-                    // ds.y is the rounded pre-quantization sum. The scalar K-quants use sum(q8) * ds.x.
-                    sum = ggml_cuda_dp4a(0x01010101, (int) b1, ggml_cuda_dp4a(0x01010101, (int) b0, 0));
-                    sum += __shfl_xor_sync(0xffffffff, sum, 1);
-                    sum += __shfl_xor_sync(0xffffffff, sum, 2);
-                }
                 int si[4];
-                gm_mma(si, a, b0, b1);
+                gm_mma(si, a, b0[ct], b1[ct]);
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const int h = q >> 1;
-                    const float dx = (q & 1) ? d8b : d8a;
+                    const float dx = (q & 1) ? d8b[ct] : d8a[ct];
                     if constexpr (TY == 18) si[q] = (ls[h] * si[q] + si[q] / 2) / 2;
                     else si[q] *= ls[h];
                     if constexpr (TY == 12 || TY == 13) {
-                        const int sx8 = __shfl_sync(0xffffffff, sum, 4 * (2 * t + (q & 1)));
-                        acc[mt][ct][IIB + s][q] += dw[h] * (dx * si[q]) - dm[h] * (dx * sx8);
+                        acc[mt][ct][IIB + s][q] += dw[h] * (dx * si[q]) - dm[h] * (dx * sx8v[ct][q & 1]);
                     } else {
                         acc[mt][ct][IIB + s][q] += (dw[h] * dx) * si[q];
                     }
@@ -348,7 +357,7 @@ __device__ __forceinline__ void m3_slot(float (&acc)[MT][NT][4][4], const uint8_
 template<int TY, int MT, int NT>
 __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restrict__ W, size_t rb,
                                                                const block_q8_1* __restrict__ X, float* __restrict__ y,
-                                                               int n_in, int n_out, int ncols) {
+                                                               int n_in, int n_out, int ncols, int ld_y) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     using C = M3Cfg<TY, MT, NT>;
     __shared__ __align__(16) uint8_t s_m3[C::SMEM];
@@ -443,7 +452,7 @@ __global__ void __launch_bounds__(256, 2) mmvq_mma_kernel(const uint8_t* __restr
             const float* p = s_part + (col * C::R + row) * 9;
             const float c0 = p[0] + p[4], c1 = p[1] + p[5], c2 = p[2] + p[6], c3 = p[3] + p[7];
             const float d0 = c0 + c2, d1 = c1 + c3;
-            y[(size_t) col * n_out + row0 + row] = d0 + d1;
+            y[(size_t) col * ld_y + row0 + row] = d0 + d1;
         }
     }
 #elif defined(__CUDA_ARCH__)
