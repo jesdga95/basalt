@@ -1,7 +1,8 @@
 # GPUs
 
 Three settings say how a run uses its cards. The engine never picks a mode or a cut for you: `gpu-mode` decides, `gpu-share` sets
-the proportions, and a mode the model cannot run, or a card that would hold nothing, is refused with the reason before the load.
+the proportions where the mode takes them (refused with `tensor`), and a mode the model cannot run, or a card that would hold
+nothing, is refused with the reason before the load.
 
 They mean the same in the server (`"gpu"`, `"gpu-mode"` and `"gpu-share"` in a model entry, or `--gpu`, `--gpu-mode`, `--gpu-share`),
 in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode pool`.
@@ -9,8 +10,8 @@ in `basalt` itself and in `basalt-bench`. The server also supports `gpu-mode poo
 | Setting | Values | Default |
 | --- | --- | --- |
 | `gpu` | a number (`0`), a list (`0,1`, `1,0,2`) or `all` | GPU 0 alone; one warning at start names the other visible cards (only when `gpu` is unset) |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Mistral 5 Nano, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
-| `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`) | by the mode ([shares](#shares)); an error with one card |
+| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5, two cards), `pool` (server) | none; required when `gpu` names two or more cards, an error with one |
+| `gpu-share` | one positive number per card, in the order of `gpu` (`3,1`); refused with `tensor` | by the mode ([shares](#shares)); an error with one card |
 
 - Cards are numbered as `nvidia-smi` numbers them. The first card listed is the main card; `all` is every visible card in order, so
   GPU 0 is the main card. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list.
@@ -71,7 +72,7 @@ The memory section of that answer on a 16 GB card, two of its five `largest_cont
 | `verdict` | `fits`: it starts with all routed experts on the cards, and they stay there with the whole context in use. The amounts listed under `host`, including an in-RAM n-gram table, can still take RAM. `ram`: it starts, with routed experts in RAM (at start, or once the context's KV has taken their room). `no`: the start refuses. |
 | `why` | For `no`, what is short, in the start's own words. |
 | `experts` | The model's routed experts and their bytes (0 for a dense model). |
-| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers). |
+| `cards[]` | Each card in the start's order: `device` (the start's CUDA number, 0 the main card), `visible` (its place in the plan's `cards` list), `role` (`main`, `peer` for a card that holds experts beside it, `split` for a card that runs later layers, `tensor` for a card that runs the other half of every layer). |
 | `free`, `total` | The card's memory as read before the start, `free` with `reclaimed`. |
 | `reclaimed` | What `--plan-reclaim-mib` counted free on the card on top of the driver's figure (0 without it). |
 | `reserve` | What the start keeps free on it: the VRAM reserve, and for a KV pool the spare it leaves beside it. |
@@ -97,8 +98,8 @@ The dry run covers:
 - Qwen3.5/3.6/3.8 (`qwen35`, `qwen35moe`): one card, and split over any number of cards at the start's cut, each card's layers,
   weights and cells.
 - Gemma 4: one card.
-- Muse Glimmer 1.5: one card, and split over any number of cards at the start's cut (the main card filled first), each card's
-  layers, weights and cells.
+- Muse Glimmer 1.5: one card, split over any number of cards at the start's cut (the main card filled first), each card's
+  layers, weights and cells; and tensor on two cards, each card's half of every layer's sharded weights and cells.
 - Mistral 5 Nano: one card, and peer with up to five cards (experts; with two or more peers each holds a share of every layer);
   split is refused. A decode or batch window's pairs for the second cards go from card to card, with no host step, when there are
   at most two second cards and each can reach the main card in both directions; otherwise they go through the host. Prompt chunks
@@ -132,8 +133,8 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
   experts of a mixture of experts, read the last layers of a long prompt, or both.
 - **split:** the layers are divided between the cards in order; each card holds its layers' weights and their KV cache and
   recurrent state, and a window or prompt chunk crosses from one card to the next. The cut follows the shares.
-- **tensor:** every layer sharded across two cards, each holding half of every weight; both cards compute every token
-  ([tensor mode](#tensor-mode)).
+- **tensor:** every layer sharded across two cards; both cards compute every token. Qwen4-35B-A3B and Muse Glimmer 1.5 run
+  it on exactly two cards ([tensor mode](#tensor-mode)).
 
 | Model | peer | split | tensor |
 | --- | --- | --- | --- |
@@ -146,6 +147,7 @@ A card the plan does not use is left out; the flag is refused without `--gpu-pla
 | [ERNIE-5.5-Flash](../models/ernie55.md#cards) | up to 6 cards: experts, a block of layers each | 2 cards | refused |
 | [Mistral 5 Nano](../models/mistral5.md#two-cards) | up to 6 cards: experts, a share of every layer each; an sm_86 peer with `-DPEER_AMPERE=ON` | refused | 2 cards |
 | [GLM-5.3-Flash](../models/glm-5-3-flash.md#two-cards) | 2 cards: experts, a block of layers sized to the peer's room; an sm_89 peer with `-DPEER_ADA=ON` | refused | refused |
+| [Muse Glimmer 1.5](../models/museglimmer.md#several-cards) | refused | up to 8 cards: layers in order, the main card filled first | 2 cards |
 
 A mode a model refuses is an error that names the modes it runs, for example `gpu-mode split: DeepSeek-V4.1-Flash does not run it; it runs
 peer`. More cards than a mode takes is refused with the most it takes. One mode per run.
@@ -186,6 +188,7 @@ Shares stay fixed for the run. What a share divides depends on the mode.
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
 | split | each card's bytes: its layers' weights plus their KV and state at the context and slots, and what the card holds whatever its layers; the cut is the layer nearest the shares. Without `gpu-share`, a part that does not fit moves layers onto a card with room. With `gpu-share`, a part that does not fit is refused | free VRAM at start |
+| tensor | each card's equal half of each layer's sharded weights (Qwen4-35B-A3B and Muse Glimmer 1.5) | equal halves; an explicit `gpu-share` is refused |
 | peer, experts | the experts the main card does not hold, dealt hottest first to the peers; the main card fills first. Flash-Next and Qwen4-35B-A3B then deal copies of the main card's coldest experts until the peers' room is gone | the peers' measured host links when the model measured every peer, otherwise their free VRAM |
 | peer, prompt layers | the layers of a long prompt's chunk: the main card reads the first part, each card the next by share | memory bandwidth |
 | peer, the main card's hot share | only with `gpu-share`: Flash-Next interleaves the hottest experts between the main card and a peer by share | off: the main card keeps the hottest |
@@ -292,6 +295,8 @@ model's experts or caches.
 
 ## Tensor mode
 
+Tensor takes no `gpu-share`: an explicit share is refused, and the two cards hold equal halves.
+
 Qwen4-35B-A3B with `--gpu 0,1 --gpu-mode tensor` splits every layer between two cards: half the attention heads, half of every
 expert's rows on each, summed across the cards after each half layer. Every expert stays in VRAM, so two
 16 GB cards hold the whole NVFP4 pack, and a decode window reads half the bytes on each card.
@@ -329,6 +334,16 @@ and the CPU computing the ones neither card holds ([Mistral 5](../models/mistral
 - **Link:** as above: P2P with peer access both ways, else pinned host memory; `--diag-tensor-link host|p2p` picks one.
 - **Room:** each card holds its half of the dense weights, its KV cells and window buffers; the experts fill what is left
   above `vram-reserve-mib` on each card. `--gpu-plan` prints each card's part ([precision](../precision/mistral5.md#tensor-mode)).
+
+### Muse Glimmer 1.5 tensor
+
+The release NVFP4 pack runs tensor on exactly two cards. Each card holds half of every layer's attention heads, KV heads and
+MLP width, and half of its KV cache; the norms and input scales are repeated. The embedding, head, final norm, drafter and
+image encoder stay on the main card. All four `--kv` values (`fp16`, `int8`, `fp8` and `nvfp4`) are supported. The sharded
+projections need the heads, KV heads and MLP width to be even, and `n_embd`, the local query width (`(n_head / 2) * hd`) and
+the local feed-forward width (`(n_ff / 2)`) to be multiples of 256. STQ-Trellis and 8-bit (MXFP8) packs run on one card or with
+`--gpu-mode split` only, not tensor. The two cards' partial sums meet with a different rounding, so the output is not bitwise
+against one card.
 
 ## Two 16 GB cards
 
