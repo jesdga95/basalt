@@ -2,17 +2,14 @@
 // (basalt/models/mistral5/kernels.hpp). A block per row (or per row and head), its sums in a fixed order, so a row's bits
 // do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
-
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
 #include "q8_1_put.cuh"
-
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-
 #include <algorithm>
 
 #include <stdexcept>
