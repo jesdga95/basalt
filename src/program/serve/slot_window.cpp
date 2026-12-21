@@ -515,6 +515,24 @@ void Runtime::end_slot(int b, const char* fin) {
         log_expert_counts(sl.sum_hits + lc.hits, sl.sum_lookups + lc.lookups, sl.sum_offloaded + lc.offloaded);
     }
     const bool was_swapped = sl.swapped;
+    // A swapped slot's cells are in RAM already: keep its conversation in the RAM tier so a request ended with `room`
+    // (or cancelled while preempted) continues on the next turn instead of reading its prompt again.
+    if (was_swapped && o.prompt_cache > 0 && !sl.ids.empty() && conversations.has_value() && conversations->enabled()) {
+        basalt::core::SavedConversation image;
+        image.live.ids = std::move(sl.ids);
+        image.live.imgs = std::move(sl.imgs);
+        image.live.state_a.assign(sl.swap_state.begin(), sl.swap_state.end());
+        image.kv = std::move(sl.swap);
+        image.checkpoints = std::move(sl.checks);
+        image.cvec = sl.cvec;
+        const size_t bytes = image.bytes();
+        const size_t tokens = image.live.ids.size();
+        if (conversations->put(std::move(image), 0)) {
+            basalt::log::info("basalt serve", "conversation cache: the swapped conversation of %zu tokens went to RAM (%.0f MiB)",
+                              tokens, (double) bytes / 1048576.0);
+            report_conversations();
+        }
+    }
     sl.swapped = false;
     sl.swap.clear();
     sl.swap_state.clear();

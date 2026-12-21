@@ -1,6 +1,7 @@
 // tests/program/resume_yield_test.cpp - a preempted slot's resume offer (CPU only): pool_back's force-yield parks no
 // idle conversation when the pool already backs the positions, parks eligible idle conversations one at a time until
-// the back fits, and next_batch_window offers the pool to a younger swapped slot even when an older one cannot fit.
+// the back fits, next_batch_window offers the pool to a younger swapped slot even when an older one cannot fit, and a
+// swapped slot that cannot resume ends its request with `room` instead of spinning silently.
 #include "session_runtime.hpp"
 
 #include <chrono>
@@ -166,8 +167,20 @@ void test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit() {
     const bool ok = h.rt->next_batch_window();
     CHECK(ok);
     CHECK(h.sh->restore_calls == std::vector<int>{1});   // slot 1 was offered the pool; slot 0 was refused
-    CHECK(h.rt->bs[0].swapped);
-    CHECK(h.rt->bs[1].swapped);
+    CHECK(h.rt->bs[0].active && h.rt->bs[0].swapped);    // slot 0 keeps waiting
+    CHECK(!h.rt->bs[1].active && !h.rt->bs[1].swapped);  // slot 1 could not restore: its request ended with `room`
+}
+
+void test_swapped_slot_that_cannot_resume_ends_instead_of_spinning() {
+    Harness h(1);
+    h.swapped(0, 1000);
+    h.sh->small_limit = 500;
+    const bool ok = h.rt->next_batch_window();
+    CHECK(ok);
+    CHECK(h.sh->restore_calls.empty());   // the pool refused before the device copy
+    CHECK(!h.rt->bs[0].active);
+    CHECK(!h.rt->bs[0].swapped);
+    CHECK(h.rt->pool_waiting() == 0);
 }
 
 }  // namespace
@@ -178,6 +191,7 @@ int main() {
     test_force_yield_parks_two_when_two_are_needed();
     test_normal_back_does_not_force_idle_when_experts_want_no_room();
     test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit();
+    test_swapped_slot_that_cannot_resume_ends_instead_of_spinning();
     if (g_fail) return 1;
     std::printf("resume_yield_test: ok\n");
     return 0;
