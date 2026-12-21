@@ -398,7 +398,7 @@ class RequiredMultiTool(unittest.TestCase):
                     return
                 yield t
 
-    def _run(self, replies, thinking, budget=0):
+    def _run(self, replies, thinking, budget=0, max_new=240):
         import threading
         from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY
         from serve.service import Service
@@ -420,7 +420,7 @@ class RequiredMultiTool(unittest.TestCase):
         if budget:
             sampling["reasoning_budget_tokens"] = budget
         events, done = [], None
-        for kind, x in svc.run(ids, thinking, self.TWO_TOOLS, 240, sampling, threading.Event(), force=force):
+        for kind, x in svc.run(ids, thinking, self.TWO_TOOLS, max_new, sampling, threading.Event(), force=force):
             if kind == "event":
                 events.append(x)
             elif kind == "done":
@@ -481,14 +481,160 @@ class RequiredMultiTool(unittest.TestCase):
         self.assertIs(calls[1][1][rk].get("think"), False)
         self.assertEqual(tok.decode(calls[1][0][calls[1][1][gpk]:]), " to=")
         self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events))
-        # budget wrap (header is 9 bytes, so 2 passes before wrap)
+        # budget wrap (header is 9 bytes, so 2 passes before wrap; the wrap-up cue needs room before the call)
         tok_b, calls_b, events_b, done_b, gpk_b, rk_b = self._run(
-            [" to=self" + MESSAGE + "long thought " * 3, "more thought", call], thinking=True, budget=30)
+            [" to=self" + MESSAGE + "long thought " * 3, "more thought", call], thinking=True, budget=30, max_new=300)
         self.assertEqual(len(calls_b), 3)
         self.assertNotIn("think", calls_b[0][1][rk_b])
         self.assertIs(calls_b[2][1][rk_b].get("think"), False)
         self.assertEqual(tok_b.decode(calls_b[2][0][calls_b[2][1][gpk_b]:]), " to=")
         self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events_b))
+
+
+class ThinkingWrapUp(unittest.TestCase):
+    """Issue #3523: Muse Glimmer closes thinking with a wrap-up cue, opens to=user<|message|> when no tools are
+    offered, and catches a reopened to=self<|message|> when tools kept the recipient open."""
+
+    class GlimmerByteTok:
+        """ByteTokenizer extended with Muse Glimmer's framing markers as single token IDs."""
+
+        def __init__(self):
+            from serve.util.text import ByteTokenizer
+            from serve.models.museglimmer import BOS
+            self._inner = ByteTokenizer()
+            self._specials = list(ByteTokenizer.SPECIALS) + [BOS, START, MESSAGE, EOM, EOT, END_TEXT]
+            self._s2i = {s: 256 + i for i, s in enumerate(self._specials)}
+            self._i2s = {256 + i: s for i, s in enumerate(self._specials)}
+
+        def encode(self, text, parse_special=False, plain=None, cuts=None):
+            if not parse_special:
+                return list(text.encode("utf-8"))
+            out, i = [], 0
+            markers = sorted(self._s2i, key=len, reverse=True)
+            while i < len(text):
+                hit = next((m for m in markers if text.startswith(m, i)), None)
+                if hit is not None:
+                    out.append(self._s2i[hit])
+                    i += len(hit)
+                else:
+                    out.extend(text[i].encode("utf-8"))
+                    i += 1
+            return out
+
+        def decode(self, ids, skip_special=False):
+            buf, out = bytearray(), []
+            for t in ids:
+                if t in self._i2s:
+                    if buf:
+                        out.append(buf.decode("utf-8", errors="replace"))
+                        buf.clear()
+                    if not skip_special:
+                        out.append(self._i2s[t])
+                elif 0 <= t < 256:
+                    buf.append(t)
+            if buf:
+                out.append(buf.decode("utf-8", errors="replace"))
+            return "".join(out)
+
+    class ScriptEngine:
+        def __init__(self, tok, replies):
+            self.tok = tok
+            self.replies = list(replies)
+            self.prompts = []
+            self.max_context = 8192
+            self.last = None
+
+        def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+            self.prompts.append(self.tok.decode(ids))
+            text = self.replies.pop(0) if self.replies else "done" + EOT
+            for t in self.tok.encode(text, parse_special=True)[:max_new]:
+                if cancel.is_set():
+                    return
+                yield t
+
+    def _run(self, replies, tools=None, reasoning_budget=24, max_new=120, wrap_up_mode="model", max_codeblocks=0,
+             answer_room=0):
+        import threading
+        from serve.service import Service
+        tok = self.GlimmerByteTok()
+        eng = self.ScriptEngine(tok, replies)
+        d = MuseGlimmer()
+        svc = Service(eng, tok, d.template(TEMPLATE), dialect=d)
+        svc.reasoning_wrap_up_mode = wrap_up_mode
+        svc.thinking_max_codeblocks = max_codeblocks
+        svc.answer_room = answer_room
+        ids = tok.encode(d.template(TEMPLATE).render(
+            [{"role": "user", "content": "hi"}], tools=tools, add_generation_prompt=True,
+            current_date="2026-01-02", reasoning_effort="high"), parse_special=True)
+        sampling = {"reasoning_budget_tokens": reasoning_budget} if reasoning_budget else {}
+        events, done = [], None
+        for kind, x in svc.run(ids, True, tools, max_new, sampling, threading.Event()):
+            if kind == "event":
+                events.append(x)
+            elif kind == "done":
+                done = x
+        return eng.prompts, events, done
+
+    def test_budget_without_tools_opens_user_message_model_and_bare(self):
+        # Header (" to=self<|message|>") is 9 tokens, so pass 1 consumes 9 header + 21 thought tokens and pass 2
+        # finishes the remaining 9 tokens of the 30-token budget before wrapping.
+        thought = " to=self" + MESSAGE + "still thinking about the problem here " * 3
+        for mode, expect_cue in (("model", True), ("bare", False)):
+            with self.subTest(mode=mode):
+                prompts, events, done = self._run([thought, "still thinking more", "final answer" + EOT], tools=None,
+                                                  reasoning_budget=30, max_new=200, wrap_up_mode=mode)
+                self.assertEqual(len(prompts), 3)
+                lead = MuseGlimmer.reasoning_wrap_up if expect_cue else MuseGlimmer.reasoning_close
+                self.assertTrue(prompts[2].endswith(lead + " to=user" + MESSAGE))
+                self.assertEqual(done["finish"], "stop")
+                content = "".join(e.text for e in events if e.kind == "content")
+                self.assertEqual(content, "final answer")
+
+    def test_budget_with_tools_allows_tool_call(self):
+        thought = " to=self" + MESSAGE + "thinking about calling weather " * 3
+        call = (" to=get_weather" + MESSAGE + "<atem:function_calls>\n"
+                "<atem:invoke name=\"get_weather\">\n"
+                "<atem:parameter name=\"city\">Paris</atem:parameter>\n"
+                "</atem:invoke>\n</atem:function_calls>" + EOT)
+        prompts, events, done = self._run([thought, "more thought", call], tools=WEATHER,
+                                          reasoning_budget=30, max_new=300)
+        self.assertEqual(len(prompts), 3)
+        self.assertTrue(prompts[2].endswith(MuseGlimmer.reasoning_wrap_up))
+        self.assertFalse(prompts[2].endswith(" to=user" + MESSAGE))
+        self.assertEqual(done["finish"], "stop")
+        self.assertIn(("call", "get_weather", {"city": "Paris"}), merged(events))
+
+    def test_budget_with_tools_catches_reopened_self_thinking(self):
+        thought = " to=self" + MESSAGE + "thinking about calling weather " * 3
+        reopen = " to=self" + MESSAGE + "endless second thought"
+        prompts, events, done = self._run([thought, "more thought", reopen, "direct answer" + EOT], tools=WEATHER,
+                                          reasoning_budget=30, max_new=300)
+        self.assertEqual(len(prompts), 4)
+        self.assertTrue(prompts[2].endswith(MuseGlimmer.reasoning_wrap_up))
+        self.assertTrue(prompts[3].endswith(" to=self" + MESSAGE + MuseGlimmer.reasoning_close + " to=user" + MESSAGE))
+        self.assertEqual(done["finish"], "stop")
+        reasoning = "".join(e.text for e in events if e.kind == "reasoning")
+        self.assertNotIn("endless second thought", reasoning)
+        content = "".join(e.text for e in events if e.kind == "content")
+        self.assertEqual(content, "direct answer")
+
+    def test_thinking_max_codeblocks_wraps_museglimmer_reasoning(self):
+        fenced = " to=self" + MESSAGE + "draft\n```py\n1\n```\n```py\n2\n```\nmore"
+        prompts, events, done = self._run([fenced, "answer" + EOT], tools=None, reasoning_budget=0,
+                                          max_new=200, max_codeblocks=2)
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(prompts[1].endswith(MuseGlimmer.reasoning_close + " to=user" + MESSAGE))
+        self.assertEqual(done["finish"], "stop")
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "answer")
+
+        reopen = " to=self" + MESSAGE + "still looping"
+        prompts_t, events_t, done_t = self._run([fenced, reopen, "answer" + EOT], tools=WEATHER, reasoning_budget=0,
+                                                max_new=240, max_codeblocks=2)
+        self.assertEqual(len(prompts_t), 3)
+        self.assertTrue(prompts_t[2].endswith(MuseGlimmer.reasoning_close + " to=user" + MESSAGE))
+        self.assertEqual(done_t["finish"], "stop")
+        self.assertNotIn("still looping", "".join(e.text for e in events_t if e.kind == "reasoning"))
+        self.assertEqual("".join(e.text for e in events_t if e.kind == "content"), "answer")
 
 
 class QuotedMarkers(unittest.TestCase):
