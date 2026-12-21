@@ -118,6 +118,7 @@ public:
                const uint16_t* lat_down, float* rlog, int32_t* ids, float* rw, float* lat, cudaStream_t st);
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes and run MoE layer `l` for choices `ids` [rows][k] into
     /// `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging is free for the layer two after it.
+    /// A layer whose experts are not MXFP4 runs the native grouped fallback (quantized rows, batches of experts).
     void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
 
 private:
@@ -181,6 +182,17 @@ private:
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
     bool hold_ = false, first_pending_ = false;
+    // the non-MXFP4 experts' fallback: native_expert_grouped over batches of the layer's experts whose entries fit the scratch
+    static constexpr int kIqBatchEntries = 512;
+    bool iq_ = false;
+    void* iq_exq_ = nullptr;                // q8_1 rows of the chunk's latent input
+    void* iq_scr_ = nullptr;                // native_expert_grouped scratch (kIqBatchEntries entries)
+    unsigned long long* iq_ptr_ = nullptr;  // [n_expert] a batch's group blob addresses
+    int32_t* iq_start_ = nullptr;           // [n_expert + 1] its groups' entry starts
+    int32_t* iq_ng_ = nullptr;              // [1] its group count
+    std::vector<const void*> blobs_;        // [n_moe][n_expert] every expert's blob address (host)
+    std::vector<int32_t> iq_bounds_;        // the sort's expert ranges (host)
+    void experts_native(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st);
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;

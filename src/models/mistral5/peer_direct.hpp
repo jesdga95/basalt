@@ -18,7 +18,8 @@ namespace basalt::models::mistral5 {
 class PeerDirect {
 public:
     /// Null (with `why`) when the cards cannot do it: the host's doorbell then carries the peers' pairs.
-    static std::unique_ptr<PeerDirect> make(core::ExpertTier& tier, const Geometry& g, std::string& why);
+    static std::unique_ptr<PeerDirect> make(core::ExpertTier& tier, const Geometry& g, const std::vector<ExpertLayer>& experts,
+                                            std::string& why);
     ~PeerDirect();
     /// The layers 0 .. layers() - 1 go card to card.
     int layers() const;

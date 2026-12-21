@@ -301,7 +301,8 @@ void Session::decode_own(Work& w, const MoeWeights& mw, int rows, const int32_t*
     TierExperts& ex = *m_.experts();
     bk::native_quantize_q8_1(w.lat, w.exq, LT, rows, stream_);   // the card's own: after the doorbell, which the CPU waits on
     bk::moe_plan(ids, rows, k, g_.n_expert, ex.tab(mw.layer), w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, stream_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(39, 39, LT, g_.n_ff_exp);
+    const ExpertLayer& el = m_.pack().experts[(size_t) mw.layer];
+    bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, LT, g_.n_ff_exp);
     bk::native_expert_gateless(L, g_.clamp);
     const int pairs = rows * k;
     bk::native_expert_grouped(L, w.ex_ptr, w.ex_start, w.ex_ng, w.ex_dst, w.ex_tok, std::min(pairs, g_.n_expert), pairs, w.exq,

@@ -9,6 +9,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
@@ -153,6 +154,11 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     sum += input_bytes(g, R, false);
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
+    if (g.iq_experts) {   // the native grouped fallback's buffers
+        sum += (uint64_t) R * (uint64_t) (g.n_latent / 32) * 36;
+        sum += bk::native_expert_scratch_bytes((int64_t) PromptPath::kIqBatchEntries, g.n_ff_exp);
+        sum += (uint64_t) (g.n_expert + 1) * 4 + (uint64_t) g.n_expert * 8 + 4;
+    }
     sum += kBlasWorkspace;
     return sum + 32 * kMiB;   // the allocations' granules
 }
@@ -207,6 +213,15 @@ cudaError_t PromptPath::alloc_all() {
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    iq_ = g.iq_experts;
+    if (iq_) {
+        iq_exq_ = a((size_t) R * (size_t) (g.n_latent / 32) * 36);
+        iq_scr_ = a(bk::native_expert_scratch_bytes((int64_t) kIqBatchEntries, g.n_ff_exp));
+        iq_ptr_ = (unsigned long long*) a((size_t) g.n_expert * sizeof(unsigned long long));
+        iq_start_ = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+        iq_ng_ = (int32_t*) a(4);
+        iq_bounds_.assign((size_t) g.n_expert + 1, 0);
+    }
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
@@ -227,6 +242,12 @@ void PromptPath::free_all() {
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};
+    iq_ = false;
+    iq_exq_ = iq_scr_ = nullptr;
+    iq_ptr_ = nullptr;
+    iq_start_ = iq_ng_ = nullptr;
+    blobs_.clear();
+    iq_bounds_.clear();
     pass_streams_.clear();
     pass_io_.clear();
     hold_ = false;
@@ -381,13 +402,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     if (pass_cap() > 1)
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_);
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
     ram_.assign((size_t) NL, {});
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
+        const ExpertLayer& el = m_.pack().experts[(size_t) l];
+        bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        bk::native_expert_gateless(L, g.clamp);
         int k = 0, nb = 0, tail = stage_n_;
         const int occupied = l < 2 ? 0 : (int) ram_[(size_t) l - 2].size();
         for (int e = 0; e < NE; ++e) {
@@ -453,6 +475,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         err = "cannot write the prompt's expert tables";
         return false;
     }
+    blobs_ = up;
     began_ = true;
     return true;
 }
@@ -730,14 +753,67 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     mx::run(dn, st);
 }
 
+// A non-MXFP4 layer's experts on the native grouped kernels: the rows quantized to q8_1 once, the pairs sorted by
+// expert, then batches of the layer's experts whose entries fit the scratch (the layer's blob is [up | down], gateless).
+void PromptPath::experts_native(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
+    const Geometry& g = m_.geo();
+    const int NE = g.n_expert, LT = g.n_latent, k = g.n_used;
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
+    bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, LT, g.n_ff_exp);
+    bk::native_expert_gateless(L, g.clamp);
+    bk::quantize_q8_1_rows(lat, rows, LT, iq_exq_, st);   // any row count (native_quantize_q8_1 caps at 320 columns)
+    bk::moe_sort(ids, rows, k, NE, eb_.sort_scr, eb_.bounds, eb_.tok, eb_.dst, eb_.exp, st);
+    cudaMemcpyAsync(iq_bounds_.data(), eb_.bounds, (size_t) (NE + 1) * 4, cudaMemcpyDeviceToHost, st);
+    if (cudaStreamSynchronize(st) != cudaSuccess) throw std::runtime_error("mistral5 prompt: the expert sort's bounds");
+    const std::vector<const void*>& blobs = blobs_;
+    const int total_entries = iq_bounds_[(size_t) NE];
+    std::vector<unsigned long long> ptrs;
+    std::vector<int32_t> starts;
+    int cur = 0, e = 0;
+    while (cur < total_entries) {
+        ptrs.clear();
+        starts.assign(1, 0);
+        int total = 0;
+        while (e < NE && iq_bounds_[(size_t) e + 1] <= cur) ++e;
+        while (e < NE && total < kIqBatchEntries) {
+            const int e0 = std::max(cur, iq_bounds_[(size_t) e]);
+            const int e1 = iq_bounds_[(size_t) e + 1];
+            if (e1 <= cur) { ++e; continue; }
+            const int take = std::min(kIqBatchEntries - total, e1 - e0);
+            ptrs.push_back((unsigned long long) blobs[(size_t) l * NE + e]);
+            total += take;
+            starts.push_back(total);
+            cur = e0 + take;
+            if (cur >= e1) ++e;
+            else break;   // this expert continues in the next batch
+        }
+        const int groups = (int) ptrs.size();
+        if (groups == 0) break;
+        const int base = cur - total;
+        int32_t ng = groups;
+        cudaMemcpyAsync(iq_ptr_, ptrs.data(), ptrs.size() * 8, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(iq_start_, starts.data(), starts.size() * 4, cudaMemcpyHostToDevice, st);
+        cudaMemcpyAsync(iq_ng_, &ng, 4, cudaMemcpyHostToDevice, st);
+        bk::native_expert_grouped(L, iq_ptr_, iq_start_, iq_ng_, eb_.dst + base, eb_.tok + base, groups, total,
+                                  iq_exq_, iq_scr_, out, st);
+    }
+}
+
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
-    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
-                    reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st);
+    const ExpertLayer& el = m_.pack().experts[(size_t) l];
+    if (el.gu_type == kTypeMxfp4 && el.d_type == kTypeMxfp4) {
+        mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+        if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+        expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
+                        reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
+                        (int64_t) rows * g.n_used, out, st);
+    } else {
+        if (!iq_) throw std::runtime_error("mistral5 prompt: the native expert fallback is not allocated");
+        if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+        experts_native(l, lat, ids, rows, out, st);
+    }
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.

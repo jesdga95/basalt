@@ -39,6 +39,7 @@ struct Geometry {
     // MoE
     int n_expert = 0, n_used = 0, n_ff_exp = 0, n_latent = 0, n_moe = 0;
     float routed_scale = 1.f, clamp = 16.f;
+    bool iq_experts = false;   ///< some MoE layer's experts are not MXFP4 (the prompt path runs its native grouped fallback)
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
     // vision

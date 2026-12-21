@@ -52,7 +52,7 @@ struct PeerDirect::Impl {
     // of a chain costs a few MiB of its card (logged at the first), and batch windows take any row count up to kPeerRows.
     static constexpr size_t kMaxGraphs = 12;
     int n_moe = 0, E = 0, k = 0, LT = 0, main_dev = 0;
-    bk::NativeExpertLayout L;
+    std::vector<bk::NativeExpertLayout> L;   // [moe layer]
     unsigned long long *done = nullptr, *sent = nullptr;
     unsigned* arrive = nullptr;
     float* rows = nullptr;
@@ -162,8 +162,8 @@ struct PeerDirect::Impl {
                 bk::quantize_q8_1_rows(s.lat + (size_t) l * kPeerRows * LT, n, LT, s.exq, s.stream);
                 bk::moe_plan(s.ids + (size_t) l * kPeerPairs, n, k, E, s.tab + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok,
                              s.stream);
-                bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, s.exq, s.scr, s.out,
-                                          s.stream, std::min<int64_t>(pairs, core::policy::peer_groups(n)));
+                bk::native_expert_grouped(L[(size_t) l], s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, s.exq,
+                                          s.scr, s.out, s.stream, std::min<int64_t>(pairs, core::policy::peer_groups(n)));
                 peer_return(c, s.out, rows, (size_t) pairs * LT * sizeof(float), main_dev, s.dev, s.stream);
             }
         } catch (const std::exception& e) {
@@ -281,7 +281,8 @@ PeerDirect::PeerDirect() : impl_(std::make_unique<Impl>()) {}
 PeerDirect::~PeerDirect() = default;
 
 int PeerDirect::layers() const { return impl_->n_moe; }
-std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geometry& g, std::string& why) {
+std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geometry& g, const std::vector<ExpertLayer>& experts,
+                                             std::string& why) {
     const auto& peers = tier.peers();
     if (peers.empty()) {
         why = "no second card";
@@ -345,8 +346,11 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     }
     const size_t tab_n = (size_t) p.n_moe * p.E;
     const size_t q8 = (size_t) kPeerRows * (size_t) (p.LT / 32) * 36;
-    p.L = bk::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
-    bk::native_expert_gateless(p.L, g.clamp);
+    p.L.resize(experts.size());
+    for (size_t i = 0; i < experts.size(); ++i) {
+        p.L[i] = bk::native_expert_layout(experts[i].gu_type, experts[i].d_type, g.n_latent, g.n_ff_exp);
+        bk::native_expert_gateless(p.L[i], g.clamp);
+    }
     // the main card's words and rows
     bool ok = cudaHostAlloc((void**) &p.lost_h, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
               cudaHostAlloc((void**) &p.h_has, tab_n, cudaHostAllocDefault) == cudaSuccess &&
@@ -380,7 +384,8 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
              p.take(s.bufs, s.start, pairs + 2, why) && p.take(s.bufs, s.ng, 4, why) && p.take(s.bufs, s.dst, pairs, why) &&
              p.take(s.bufs, s.tok, pairs, why) && p.take(s.bufs, s.lat, (size_t) p.n_moe * kPeerRows * p.LT, why) &&
              p.take(s.bufs, s.out, pairs * p.LT, why) && p.take(s.bufs, s.exq, q8 + 256, why) &&
-             p.take(s.bufs, s.scr, bk::native_expert_scratch_bytes(p.L, (int64_t) kPeerRows * p.k) + 256, why) && p.take(s.bufs, s.arrive, 1, why);
+             p.take(s.bufs, s.scr, bk::native_expert_scratch_bytes((int64_t) kPeerRows * p.k, g.n_ff_exp) + 256, why) &&
+             p.take(s.bufs, s.arrive, 1, why);
         if (!ok) return nullptr;
         if (cudaMemset(s.go, 0, (size_t) p.n_moe * kPeerFlagStride * 8) != cudaSuccess || cudaMemset(s.last, 0, (size_t) p.n_moe * 8) != cudaSuccess ||
             cudaMemset(s.tab, 0, tab_n * 8) != cudaSuccess || cudaMemset(s.ids, 0xff, (size_t) p.n_moe * pairs * 4) != cudaSuccess ||

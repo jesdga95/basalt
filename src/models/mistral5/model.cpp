@@ -57,6 +57,7 @@ constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f,
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
+constexpr int kTypeMxfp4 = 39;
 
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
@@ -427,9 +428,19 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         basalt::log::info("basalt mistral5", "draft head: a 2-bit copy of its %lld rows, %.0f MiB", (long long) dv,
                           (double) basalt::kernels::mx_screen_bytes((int) E, dv) / (1 << 20));
     }
-    for (const ExpertLayer& el : pack_.experts)
-        if (el.blob_bytes != (uint64_t) g.n_ff_exp * (g.n_latent / 32) * 17 + (uint64_t) g.n_latent * (g.n_ff_exp / 32) * 17)
-            return fail("experts.layout: a blob is not an MXFP4 [up | down] expert of the geometry");
+    for (const ExpertLayer& el : pack_.experts) {
+        basalt::kernels::NativeExpertLayout L =
+            basalt::kernels::native_expert_layout(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp);
+        basalt::kernels::native_expert_gateless(L, g.clamp);
+        if (el.blob_bytes != L.bytes)
+            return fail("experts.layout: a blob is not an [up | down] expert of the geometry (types " +
+                        std::to_string(el.gu_type) + "/" + std::to_string(el.d_type) + ")");
+        if ((el.gu_type != kTypeMxfp4 || el.d_type != kTypeMxfp4) &&
+            !basalt::kernels::native_expert_supported(el.gu_type, el.d_type, g.n_latent, g.n_ff_exp))
+            return fail("experts.layout: no grouped expert kernels for types " + std::to_string(el.gu_type) + "/" +
+                        std::to_string(el.d_type) + " at " + std::to_string(g.n_latent) + " x " +
+                        std::to_string(g.n_ff_exp));
+    }
 
     // [vision] the encoder's weights in page-locked RAM; an encode borrows its buffers from the expert tier's slots
     if (req.vision) {
@@ -473,7 +484,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
-    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
+    basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts %.2f GiB on the cards (%lld of %d a layer), "
                       "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
