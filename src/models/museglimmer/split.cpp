@@ -63,14 +63,14 @@ constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what
 // weights are not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later
 // card's, every session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it
 // borrows.
-uint64_t main_fixed_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool vision, bool draft) {
+uint64_t main_fixed_bytes(const Pack& pack, int64_t, KvType kv, int sessions, bool vision, bool draft) {
     const Geometry& g = pack.geo;
     uint64_t n = 0;
     for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
         if (const TensorRef* r = pack.find(t)) n += r->bytes;
     if (draft) n += drafter_card_bytes(pack);
     n += (uint64_t) g.n_embd * 4;   // the final norm's factors
-    const uint64_t all = attach_bytes(pack, context, kv, sessions, draft), later = later_card_bytes(g, sessions, draft, pack.has_stq);
+    const uint64_t all = attach_bytes(pack, 0, kv, sessions, draft), later = later_card_bytes(g, sessions, draft, pack.has_stq);
     n += all > later ? all - later : 0;
     n += (uint64_t) std::max(sessions, 1) * (kSessionOwn + pool_fixed_bytes(g, draft));
     return n + vision_room(pack, vision, draft);

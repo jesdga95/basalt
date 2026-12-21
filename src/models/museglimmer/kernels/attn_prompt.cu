@@ -536,52 +536,16 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
 }
 
-// Allocate a temporary stream-ordered fp16 staging buffer for one global layer's K and V cells; returns null if
-// unsupported, capturing, or insufficient free device memory so the caller falls back to inline conversion.
-void* alloc_stage_async(size_t need, cudaStream_t st) {
-    constexpr size_t kMaxStageBytes = 512ull << 20;
-    constexpr size_t kMinFreeHeadroom = 128ull << 20;
-    if (need == 0 || need > kMaxStageBytes) return nullptr;
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(st, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) return nullptr;
-    int dev = 0, pools_ok = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess ||
-        cudaDeviceGetAttribute(&pools_ok, cudaDevAttrMemoryPoolsSupported, dev) != cudaSuccess || !pools_ok) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    size_t free_b = 0, total_b = 0;
-    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    uint64_t pool_reserved = 0, pool_used = 0;
-    cudaMemPool_t pool = nullptr;
-    if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool) {
-        (void) cudaMemPoolGetAttribute(pool, cudaMemPoolAttrReservedMemCurrent, &pool_reserved);
-        (void) cudaMemPoolGetAttribute(pool, cudaMemPoolAttrUsedMemCurrent, &pool_used);
-    }
-    const size_t pool_cached = pool_reserved > pool_used ? (size_t) (pool_reserved - pool_used) : 0;
-    if (free_b + pool_cached < need + kMinFreeHeadroom) return nullptr;
-    void* buf = nullptr;
-    if (cudaMallocAsync(&buf, need, st) != cudaSuccess) {
-        cudaGetLastError();
-        return nullptr;
-    }
-    return buf;
-}
-
 template <int KF, int kKeys, int kStages>
-bool try_launch_staged(PromptArgs a, int rows, int G, cudaStream_t st) {
+bool try_launch_staged(const AttnPrompt& p, PromptArgs a, int rows, int G, cudaStream_t st) {
     const int64_t cells = std::min<int64_t>(a.kv.cap, a.pos0 + rows);
     if (cells <= 0) return false;
     const int n_kv = a.sh.n_kv;
     const size_t half_bytes = (size_t) cells * n_kv * HD * sizeof(__half);
-    const size_t aligned_half = (half_bytes + 255u) & ~size_t(255u);
-    void* buf = alloc_stage_async(2 * aligned_half, st);
-    if (!buf) return false;
-    __half* k_out = static_cast<__half*>(buf);
-    __half* v_out = reinterpret_cast<__half*>(static_cast<uint8_t*>(buf) + aligned_half);
+    // Reuse caller-budgeted projection output planes, both dead during attention on this stream.
+    if (!p.stage_k || !p.stage_v || half_bytes > p.stage_bytes) return false;
+    auto* k_out = static_cast<__half*>(p.stage_k);
+    auto* v_out = static_cast<__half*>(p.stage_v);
     const int64_t cb = kv_cell_bytes((KvType) KF, n_kv, HD);
     const int64_t k_cs = a.kv.cs ? a.kv.cs : cb;
     const int64_t v_cs = a.kv.vcs ? a.kv.vcs : cb;
@@ -591,15 +555,9 @@ bool try_launch_staged(PromptArgs a, int rows, int G, cudaStream_t st) {
                    static_cast<const uint8_t*>(a.kv.v), v_cs, k_out, v_out, (int) cells, n_kv);
     a.kv.k = k_out;
     a.kv.v = v_out;
-    a.kv.cap = cells;
+    // Preserve physical ring capacity so wrapped sliding windows and partial reads both match inline.
     a.kv.cs = a.kv.vcs = (int64_t) n_kv * HD * sizeof(__half);
-    try {
-        launch<(int) KvType::F16, kKeys, kStages>(a, rows, G, st);
-    } catch (...) {
-        cudaFreeAsync(buf, st);
-        throw;
-    }
-    cudaFreeAsync(buf, st);
+    launch<(int) KvType::F16, kKeys, kStages>(a, rows, G, st);
     return true;
 }
 
@@ -616,17 +574,13 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
-    const int64_t cells = std::min<int64_t>(p.kv.cap, p.pos0 + rows);
-    const bool use_stage = p.sh.window == 0 && p.kv_type != KvType::F16 && rows >= 128 && cells >= 4096;
-    // tiles of 48 keys (32 from an int8 or nvfp4 cache), as many stages as fit one block an SM
-    if (p.kv_type == KvType::F16) {
-        launch<F16, 48, 3>(a, rows, G, st);
-    } else if (p.kv_type == KvType::I8) {
-        if (!use_stage || !try_launch_staged<I8, 32, 5>(a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
+    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
+    else if (p.kv_type == KvType::I8) {
+        if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) {
-        if (!use_stage || !try_launch_staged<N4, 32, 5>(a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
     } else {
-        if (!use_stage || !try_launch_staged<F8, 48, 3>(a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+        if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("museglimmer attn_prompt: ") + cudaGetErrorString(e));
