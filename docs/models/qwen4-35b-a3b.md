@@ -40,7 +40,7 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis 
 
 Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), the `10.73 GiB` n-gram table stays on NVMe (`0 GiB` extra RAM/VRAM); `--ple-io ram` locks it in host RAM.
 
-EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start; see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples):
+EXL3/STQ packs run on one GPU only (`--gpu-mode peer`, `split` and `tensor` are refused at start; see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples):
 
 ```sh
 bin/basalt serve Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
@@ -125,8 +125,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   with a layer split as on one card (on a split it sits on the main card and reads the tapped layers over mapped host memory). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
-- **Tensor mode:** `gpu-mode tensor` splits every layer and every expert between two cards
-  ([GPUs](../configuration/gpus.md#tensor-mode)).
+- **Tensor mode:** `gpu-mode tensor` splits every layer and every expert between two cards; an explicit `gpu-share` is
+  refused ([GPUs](../configuration/gpus.md#tensor-mode)).
 
 On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
 13,389 tok/s when the worker logged `do not fit CUDA1's slots; read on CUDA0`. With more expert slots on the peer,

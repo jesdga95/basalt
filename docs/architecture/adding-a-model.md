@@ -136,7 +136,7 @@ Check a real pack with `model_registry_test PACK`, which prints the model and qu
   before the load, listing the modes the model runs). Peer and split are hook classes the loaded model derives from, like
   batching: `model::PeerHooks` (what a peer holds, its room, what the model does with the shared deal) and `model::SplitHooks`
   (what each layer needs and what each card has; the shared driver cuts by the shares); tensor has no hook class and the model
-  opens it itself (Muse Glimmer 1.5). The model receives `GpuCards` in its `LoadRequest` and
+  opens it itself (Qwen4-35B-A3B and Muse Glimmer 1.5). The model receives `GpuCards` in its `LoadRequest` and
   writes each card's part of the start line; it never prices a mode or picks a cut. A model may price the prompt share of the second
   card inside the mode it was given - the shared `peer_take` price, not a flag; a layout gate decides which layers are eligible at
   all. A model whose experts are scattered across every layer has no contiguous peer block. Check it with `--diag-gpu-check` and
