@@ -3,10 +3,11 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. The squared ReLU of the MLPs
-// and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
-// buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
-// when the conversation decodes again (end).
+// card's from the tier, the others copied from the RAM tier into two alternating staging buffers. NVFP4 experts use the
+// same W4A8 path, or with BASALT_NVFP4_NATIVE_FP4 the native FP4 tensor cores (W4A4 activation planes). The squared ReLU
+// of the MLPs and the routed experts runs in the up product's epilogue, which writes the down product's planes. The
+// path's buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and
+// given back when the conversation decodes again (end).
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -42,7 +43,8 @@ struct PromptBuffers {
 struct ExpertBufs {
     void* sort_scr = nullptr;
     int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 2, [n_expert + 1]
-    void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
+    void* xq_h = nullptr;   // MXFP8/native FP4 planes of H [max_pairs][n_ff_exp]
+    float* xq_gs = nullptr; // token scales of the native FP4 latent planes [rows]
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
 };
@@ -52,11 +54,12 @@ struct ExpertBufs {
 /// the up product (W4A8) on the rows of xq_lat (MXFP8 planes of lat_rows latent rows, gathered by token) with the
 /// squared ReLU into H's MXFP8 planes in its epilogue, the down product's FP32 rows to out [pair = row * n_used + slot]
 /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids. With `nvfp4`
-/// the weights are NVFP4 blocks and each product reads its FP32 tail slot from its blob.
+/// the weights are NVFP4 blocks and each product reads its FP32 tail slot from its blob; `fp4_mode` (1 one-term,
+/// 2 two-term) runs the native FP4 (W4A4) activation planes and mxf4nvf4 MMAs instead of the W4A8 widening.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false,
-                     bool nvfp4 = false);
+                     bool nvfp4 = false, int fp4_mode = 0);
 
 class PromptPath {
 public:

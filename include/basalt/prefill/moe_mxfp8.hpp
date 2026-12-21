@@ -2,8 +2,10 @@
 // tensor cores (mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32).
 // Weights stay in the pack's block_mxfp8 blocks (128 values = 4 UE8M0 scales + 128 E4M3 codes = 132 bytes, read in
 // place from each expert's blob), or its MXFP4 blocks (32 values = a UE8M0 scale + 16 bytes of E2M1 pairs, fed to the
-// tensor cores as E2M1 against E4M3 activations: W4A8); activations are rounded per 32-value block to E4M3 codes + UE8M0
-// scales.
+// tensor cores as E2M1 against E4M3 activations: W4A8); NVFP4 blocks are either widened to E4M3 against MXFP8
+// activations (W4A8) or fed directly to the mxf4nvf4 E2M1xE2M1 tensor cores against FP4 activation planes (W4A4).
+// Activations are rounded per 32-value block to E4M3 codes + UE8M0 scales, or per 16 values to E2M1 codes + UE4M3
+// scales with an FP32 row scale for the native FP4 path.
 #pragma once
 
 #include <cstddef>
@@ -17,6 +19,10 @@ constexpr int kBlockTokensW4 = 96;  ///< GEMM block rows for MXFP4 weights (W4A8
 /// Bytes of activation planes for `rows` rows of `cols` values (cols a multiple of 128): E4M3 codes [rows][cols],
 /// then UE8M0 block scales [rows][cols / 32] (padded to 16 bytes).
 size_t act_bytes(int64_t rows, int64_t cols);
+/// Bytes of FP4 activation planes for `rows` rows of `cols` values (cols a multiple of 128): E2M1 codes
+/// ([rows][cols / 2], or [rows][cols] when `two`: two terms alternate per 128-value k-tile), then one UE4M3 scale
+/// per 16 values ([rows][cols / 16], or twice that with two terms), padded to 16 bytes.
+size_t fp4_act_bytes(int64_t rows, int64_t cols, bool two);
 
 /// Plans 128-row GEMM blocks per expert into blk_off[0..n] (n <= 1024).
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream);
@@ -28,6 +34,10 @@ inline int64_t max_blocks_w4(int64_t rows, int n) { return (rows + kBlockTokensW
 
 /// Quantizes `rows` FP32 rows (`ld` floats apart) into MXFP8 activation planes (E4M3 codes + UE8M0 per-32 scales).
 void quantize_tokens(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
+/// Quantizes `rows` FP32 rows into FP4 activation planes (E2M1 codes + UE4M3 per-16 scales, one term or two) and
+/// writes each row's FP32 scale gs[row] (row amax / (6 * 448), the same token quantizer as prefill::fp4).
+void quantize_tokens_fp4(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act, float* gs, void* stream,
+                         bool two);
 /// Quantizes `rows` FP16 rows (`ld` halfs apart) into MXFP8 activation planes.
 void quantize_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, void* act, void* stream);
 /// Quantizes `rows` FP32 rows: row r of the planes from row ids[r] of x (`ld` floats apart; ids on the device, or null for
@@ -85,6 +95,19 @@ struct Product {
     bool w_nvfp4 = false;
     int tail_idx = -1;                  ///< with w_nvfp4: the FP32 tail slot of this product (0 = up, 2 = down)
     size_t tail_off = 0;                ///< with w_nvfp4: byte offset of the blob's 16-byte FP32 tail from the matrix start
+    /// With w_nvfp4: the native FP4 path (W4A4) in place of the W4A8 widening: the weights' E2M1 codes and per-16
+    /// UE4M3 scales feed mxf4nvf4 m16n8k64 MMAs against E2M1 activation planes (quantize_tokens_fp4), with two-term
+    /// planes when fp4_two. The plain product only, with the same tail semantics as w_nvfp4.
+    bool w_nvfp4_fp4 = false;
+    bool fp4_two = false;
+    /// With w_nvfp4_fp4: per-row FP32 activation scale applied after the MMA (the up product's token plane gs,
+    /// indexed by the gathered token id); null: act_g for every row.
+    const float* act_gs = nullptr;
+    float act_g = 1.0f;
+    /// With w_nvfp4_fp4 and relu2_act: write the squared-ReLU rows as FP4 planes on relu2_rows rows of w_rows values
+    /// (fp4_act_bytes(relu2_rows, w_rows, fp4_two)), scaled with the fixed g relu2_g, instead of MXFP8 planes.
+    bool relu2_fp4 = false;
+    float relu2_g = 1.0f;
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
