@@ -188,6 +188,36 @@ int main() {
         }
     }
 
+    // First use stays on the CPU. A repeat can replace an untouched slot alongside another CPU read.
+    {
+        auto spec = s;
+        spec.admit_margin = 2;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        std::string err;
+        if (!tier.open({}, h_rows, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "admission: %s\n", err.c_str());
+            return 1;
+        }
+        const int32_t ids[] = {kExperts - 1, kExperts - 2};
+        core::ExpertTier::Lookup lk;
+        for (int n : {1, 2}) {
+            tier.begin_token(1);
+            CHECK(tier.lookup(0, ids, n, lk, err));
+            CHECK(tier.fetch(0, lk) == n - 1);
+            if (n == 2) CHECK(tier.await_fetch(st, err));
+            CHECK(tier.await_reads(err));
+            CHECK(lk.reading[n - 1] && !lk.dev[n - 1] && !tier.locate(0, ids[n - 1]).dev);
+            CHECK(lk.host[n - 1] && !std::memcmp(lk.host[n - 1], data.data() + ids[n - 1] * blob, blob));
+        }
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess);
+        std::vector<uint8_t> back(blob);
+        CHECK(lk.dev[0] && !lk.reading[0] && tier.locate(0, ids[0]).dev == lk.dev[0]);
+        CHECK(cudaMemcpy(back.data(), lk.dev[0], blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(!std::memcmp(back.data(), data.data() + ids[0] * blob, blob));
+    }
+
     // 2. Frozen placement on UMA direct: fetch() must not evict or modify resident slots.
     {
         core::ExpertTierSpec sf = s;

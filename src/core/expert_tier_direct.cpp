@@ -232,7 +232,7 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
             ++started;
             continue;
         }
-        if ((int) direct_pending_.size() >= kStageSlots) break;
+        if ((int) blobs_.size() >= kStageSlots) break;
         const uint64_t bytes = blob_bytes_at(layer, e);
         uint64_t best = ~0ull;
         const int32_t vslot = oldest_slot(layer, /*homes_too=*/true, best, bytes);
@@ -244,12 +244,21 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
             stage_in_flight_[ss] = false;
         }
         const int32_t old_e = owner_[(size_t) vslot];
+        uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
+        blobs_.push_back({blob_off_at(layer, e), bytes, stage});
+        // Apply the same admission margin as promote(). The CPU can consume a cold miss from the
+        // ring after await_reads(), without evicting a hotter expert or faulting the mapped pack.
+        if ((s_.admit_uses > 0 && !lk.again[i]) ||
+            (old_e >= 0 && s_.admit_margin > 0 && !looks_.empty() &&
+             looks_[base + e] < looks_[base + old_e] + s_.admit_margin)) {
+            lk.host[i] = stage;
+            lk.reading[i] = true;
+            continue;
+        }
         if (old_e >= 0) res_[base + (size_t) old_e] = -1;
         owner_[(size_t) vslot] = e;
         busy_[(size_t) vslot] = 1;
         stamp_[base + (size_t) e] = tick_;
-        uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
-        blobs_.push_back({blob_off_at(layer, e), bytes, stage});
         direct_pending_.push_back({layer, e, vslot, ss, bytes});
         lk.dev[i] = slot_ptr(vslot);
         lk.host[i] = nullptr;
