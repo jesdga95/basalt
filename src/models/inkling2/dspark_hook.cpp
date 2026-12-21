@@ -724,6 +724,12 @@ uint64_t DsparkHook::backing_bytes() const {
     return n;
 }
 
+uint64_t DsparkHook::pool_held_bytes() const {
+    uint64_t n = df2_ ? df2_->pool_held_bytes() : 0;
+    for (const auto& a : full_) n += a->reclaimable(0);
+    return n;
+}
+
 void DsparkHook::trim(int64_t positions) {
     if (df2_) {
         df2_->trim(positions);
