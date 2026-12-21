@@ -212,6 +212,14 @@ public:
     /// The fewest rows of such a chunk that read beside the windows; a shorter chunk is read on the serving thread between
     /// rounds (a model that reads it as decode windows on the windows' scratch).
     virtual int prefill_beside_rows() const { return 1; }
+    /// The position the next chunks read from (what the slot holds past it is replaced): told before they are planned.
+    virtual void prefill_from(int64_t pos) { (void) pos; }
+    /// Whether a chunk read beside the windows is paced by the step budget (model/beside.hpp). false: the rounds run as
+    /// soon as they are ready and the chunk is never held, the card's stream priorities sharing it between them.
+    virtual bool prefill_beside_paced() const { return true; }
+    /// Called on the serving thread at every turn of a beside read's loop, between rounds: a model whose chunk posts work
+    /// that must not run beside a window (state the windows also use) runs it here.
+    virtual void beside_service() {}
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }

@@ -285,6 +285,7 @@ Flow SessionRequest::read_to(int64_t to) {
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
+    rt_.session().prefill_from(at);
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
@@ -370,8 +371,8 @@ Flow SessionRequest::read_to(int64_t to) {
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
-                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows(),
-                rt_.session().prefill_running_min_rows());
+                blocks_.empty() ? rt_.session().prefill_beside_rows() : (std::numeric_limits<int>::max)(), one_part,   // pictures: between
+                rt_.session().prefill_alone_min_rows(), rt_.session().prefill_running_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             pr.tokens = ids32.data() + at;
@@ -499,9 +500,20 @@ basalt::model::Result SessionRequest::read_beside(basalt::model::PrefillRequest&
     } release;
     // each step: the running slots' round first, then the chunk takes the step's budget (model::step_tokens)
     auto& credit = basalt::model::beside_credit();
-    credit.store(basalt::model::step_tokens(rt_.last_round_rows));
+    const bool paced = ses.prefill_beside_paced();
+    credit.store(paced ? basalt::model::step_tokens(rt_.last_round_rows) : INT64_MAX / 2);
     basalt::model::beside_waiting().store(false);
     while (!done.load(std::memory_order_acquire)) {
+        ses.beside_service();
+        if (!paced) {   // the rounds run whenever they are ready, the chunk unheld
+            if (!failed && rt_.beside_window_ready()) {
+                if (!rt_.next_batch_window()) failed = true;
+                basalt::core::progress_beat();
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            continue;
+        }
         if (!failed && rt_.beside_window_ready()) {
             // the next round once the chunk has spent most of this step's share (or waits for credit): its last slices
             // overlap the round
