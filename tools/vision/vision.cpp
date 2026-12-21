@@ -10,7 +10,7 @@
 // The projector is read in place from the model file's `vision/mmproj` section; nothing is copied out.
 //
 // Resident: prints "VIDEO on|off ..." (whether it reads video, video.hpp) and "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
+//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms> fit=WxH"  or  "ERR <message>"
 //   ENCV <video> <output> [fps=F] [max_frames=N] [max_tokens=N]
 //                                    ->  "OK <groups> <nx> <ny> <ms> <time,time,...>"  or  "ERR <message>"
 //   QUIT
