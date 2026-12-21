@@ -237,6 +237,28 @@ void merge(int rows, int window, int pos0, mg::KvType kt, std::mt19937& g) {
     for (void* p : {(void*) dq, (void*) dg, (void*) dk, (void*) dv, (void*) dp, (void*) scr, (void*) aa, (void*) ab}) cudaFree(p);
 }
 
+__global__ void ref_softcap(const float* x, int ld, int n, float mult, float cap, float* y) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[blockIdx.y * n + i] = cap * tanhf(x[blockIdx.y * ld + i] * mult * (1.0f / cap));
+}
+
+void softcap(int rows, int n, int ld, int offset, std::mt19937& g) {
+    std::normal_distribution<float> dist(0.f, 32.f);
+    std::vector<float> x((size_t) rows * ld + offset);
+    for (auto& v : x) v = dist(g);
+    float *dx = up(x), *ref = up(x), *dst = up(x);
+    constexpr float mult = 0.673f, cap = 30.f;
+    ref_softcap<<<dim3((n + 255) / 256, rows), 256>>>(dx + offset, ld, n, mult, cap, ref);
+    mg::softcap_rows(dx + offset, ld, rows, n, mult, cap, dst + offset, nullptr);
+    ok("softcap", rows, ref, dst + offset, (size_t) rows * n * sizeof(float));
+    for (int t = 0; t < rows; ++t)
+        mg::softcap_rows(dx + offset + t * ld, ld, 1, n, mult, cap, dst + offset + t * n, nullptr);
+    ok("softcap single rows", rows, ref, dst + offset, (size_t) rows * n * sizeof(float));
+    cudaFree(dx);
+    cudaFree(ref);
+    cudaFree(dst);
+}
+
 }  // namespace
 
 int main() {
@@ -251,6 +273,10 @@ int main() {
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000})
                 for (mg::KvType kt : {mg::KvType::F16, mg::KvType::I8}) merge(rows, window, pos0, kt, g);
+    softcap(16, 202048, 202240, 0, g);
+    softcap(3, 777, 789, 0, g);
+    softcap(5, 1024, 1025, 0, g);
+    softcap(2, 1024, 1024, 1, g);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         std::printf("FAIL: %s\n", cudaGetErrorString(cudaGetLastError()));
         return 1;

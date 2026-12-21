@@ -251,6 +251,18 @@ __global__ void softcap_kernel(const float* __restrict__ in, int64_t ld_in, int6
     bk::pdl_launch_dependents();
     const int r = blockIdx.y;
     const float inv = 1.0f / cap;
+    const int64_t row = r * ld_in, dst = r * n;
+    if (((row | dst | n) & 3) == 0 && (((uintptr_t) in | (uintptr_t) out) & 15) == 0) {
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n / 4; i += (int64_t) gridDim.x * blockDim.x) {
+            float4 v = reinterpret_cast<const float4*>(in + row)[i];
+            v.x = cap * tanhf(v.x * mult * inv);
+            v.y = cap * tanhf(v.y * mult * inv);
+            v.z = cap * tanhf(v.z * mult * inv);
+            v.w = cap * tanhf(v.w * mult * inv);
+            reinterpret_cast<float4*>(out + dst)[i] = v;
+        }
+        return;
+    }
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         out[r * n + i] = cap * tanhf(in[r * ld_in + i] * mult * inv);
 }
