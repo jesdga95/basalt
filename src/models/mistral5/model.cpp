@@ -3,6 +3,7 @@
 // many as the rest of it holds and the others in RAM.
 #include "models/mistral5/model.hpp"
 
+#include "models/mistral5/engram_graft.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -131,6 +132,7 @@ Mistral5Model::~Mistral5Model() {
     if (stream_[0]) cudaStreamSynchronize(stream_[0]);
     batch_[0].reset();
     prompt_.reset();
+    engram_.reset();
     for (cudaEvent_t e : {fork_ev_[0], join_ev_[0]})
         if (e) cudaEventDestroy(e);
     if (side_[0]) cudaStreamDestroy(side_[0]);
@@ -158,6 +160,11 @@ std::string& draft_vocab_file() {
 std::string& tensor_link_mode() {
     static std::string mode;
     return mode;
+}
+
+std::string& engram_graft_path() {
+    static std::string path;
+    return path;
 }
 
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
@@ -400,7 +407,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
     const int file = reads.file_fd(fd_);
-    if (tensor) return plan_tp2(req, reads, file);
+    if (tensor) {
+        if (!engram_graft_path().empty()) return fail("--gpu-mode tensor does not support --engram-graft");
+        return plan_tp2(req, reads, file);
+    }
     const int64_t E = g.n_embd, V = g.n_vocab;
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
@@ -489,6 +499,14 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
         basalt::log::info("basalt mistral5", "image encoder: %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of the card "
                           "while it is read", (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+    }
+
+    // [engram-graft] optional cross-tokenizer sidecar Engram conditional memory (zero-touch when unset)
+    if (!engram_graft_path().empty()) {
+        const int max_br = req.sessions > 1 ? std::max(kSoloRows, model::batch_window_rows(req.sessions, drafts_ + 1, kBatchCap)) : kSoloRows;
+        engram_ = std::make_unique<EngramGraft>();
+        if (!engram_->init(engram_graft_path(), pack_, max_br, err)) return fail("engram graft: " + err);
+        weight_bytes_ += engram_->device_bytes();
     }
 
     // the context: what the weights leave, less the card's spare

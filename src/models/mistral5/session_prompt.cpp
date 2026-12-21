@@ -41,6 +41,17 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
     const auto at = [&](int s) { return pos0 + (int64_t) s * R; };
     try {
+        struct PromptTokScope {
+            const int32_t*& toks;
+            int& off;
+            ~PromptTokScope() {
+                toks = nullptr;
+                off = 0;
+            }
+        } ptok_scope{prompt_toks_, prompt_tok_off_};
+        prompt_toks_ = embeds ? nullptr : tokens;
+        prompt_pos0_ = pos0;
+        prompt_tok_off_ = 0;
         for (int s = 0; s < S; ++s) {
             prompt_->use(s);
             prompt_->stage(tokens ? tokens + (size_t) s * R : nullptr, n_of(s), at(s), stream_);
@@ -68,6 +79,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
             for (int s = 0; s < S; ++s) {
                 prompt_->use(s);
                 prompt_->hold(s + 1 < S);
+                prompt_tok_off_ = s * R;
                 body(w, n_of(s), 0, keys_of(at(s) + n_of(s) - 1), false, bi);
             }
         }

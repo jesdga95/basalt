@@ -284,6 +284,7 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `engram-graft` | entry or engine | manifest JSON or directory | off | Mistral 5 only. Sidecar cross-tokenizer Engram conditional-memory graft (manifest JSON or adapter directory). Zero-touch when unset. |
 
 ## Thinking in Responses output
 

@@ -92,6 +92,7 @@ struct Sizing;
 class TierExperts;
 class PromptPath;
 class TpPromptPath;
+class EngramGraft;
 struct BatchScratch;
 
 class Mistral5Model final : public model::LoadedModel {
@@ -146,6 +147,7 @@ public:
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
+    EngramGraft* engram() const { return engram_.get(); }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
     int slots() const { return slots_; }
     /// The rows of a batch window (every running slot's draft window side by side, at least a session window's kRows, at
@@ -297,6 +299,7 @@ private:
     cudaEvent_t fork_ev_[2] = {}, join_ev_[2] = {};
     std::unique_ptr<PromptPath> prompt_;
     std::unique_ptr<TpPromptPath> tp_prompt_;
+    std::unique_ptr<EngramGraft> engram_;
     std::unique_ptr<BatchScratch> batch_[2];
     mutable core::SharedKvPool kv_pool_[2];
 };
@@ -305,6 +308,8 @@ private:
 std::string& draft_vocab_file();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
 std::string& tensor_link_mode();
+/// --engram-graft PATH (empty: disabled; JSON manifest or adapter directory), set while the flags are read.
+std::string& engram_graft_path();
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.

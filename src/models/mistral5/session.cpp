@@ -310,7 +310,7 @@ BatchScratch::~BatchScratch() {
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
-                bool need_lp, bool need_draft_screen, bool need_draft_logits) {
+                bool need_lp, bool need_draft_screen, bool need_draft_logits, const EngramGraft* engram) {
     b.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
@@ -327,6 +327,10 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         cudaGetLastError();
         err = "out of device memory for the sessions' shared scratch";
         return false;
+    }
+    if (engram) {
+        if (!engram->alloc_work(b.solo.eng, verify_rows, b.bufs, err)) return false;
+        if (rows > 0 && !engram->alloc_work(b.w.eng, rows, b.bufs, err)) return false;
     }
     if (rows <= 0) return true;
     for (cudaEvent_t& e : b.stage_ev)
@@ -384,7 +388,7 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_[0] = std::make_unique<BatchScratch>();
-    return batch_init(*batch_[0], geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err);
+    return batch_init(*batch_[0], geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err, true, true, true, engram_.get());
 }
 
 Session::~Session() {

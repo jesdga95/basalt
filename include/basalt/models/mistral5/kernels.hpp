@@ -78,6 +78,15 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
 
+/// Sidecar Engram residual injection in place on `streams` ([rows][kStreams][width]).
+/// `kv` is [rows][kStreams + 1][width] (keys for each stream, then the shared value row), `gate_w` is [kStreams][width],
+/// `keep` is [rows] (0 masks a row; null means 1). For each active stream c with `smask[c] != 0`, computes
+/// rms_norm(x) · rms_norm(key) · gate_w / sqrt(width), applies signed-sqrt sigmoid, hard sparsity threshold
+/// max(0, g - tau), then multiplies by smask[c] * keep[r] * alpha and adds to x. Streams with smask[c] == 0 or
+/// alpha == 0 are untouched bit for bit.
+void engram_graft_apply(const float* kv, const float* gate_w, const float* keep, int rows, int width, float rms_eps,
+                        float tau, float alpha, float s0, float s1, float s2, float* streams, void* stream);
+
 // ---- the experts off the card: a decode window's hand-off to the host through mapped memory
 
 /// The hand-off's words (mapped host memory): `ring` is 1 | layer << 8 | rows << 16 once a layer's rows and choices are

@@ -17,6 +17,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
+#include "models/mistral5/engram_graft.hpp"
 #include "models/mistral5/model.hpp"
 
 #include <cuda_runtime.h>
@@ -67,6 +68,7 @@ struct Work {
     int32_t* sel = nullptr;                                     // [pass][top_k]
     void* attn_scr = nullptr;
     void* top_scr = nullptr;
+    EngramWork eng;
     int32_t* io = nullptr;                                      // tokens [R], positions [R]
 };
 
@@ -127,7 +129,8 @@ struct BatchScratch {
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
 /// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
-                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
+                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true,
+                const EngramGraft* engram = nullptr);
 
 class Session;
 struct TpPrompt;
@@ -455,6 +458,9 @@ private:
     int head_rows_ = 0;
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
+    const int32_t* prompt_toks_ = nullptr;   // current prefill_step pass tokens (null for image embeddings)
+    int64_t prompt_pos0_ = 0;                // sequence position of prompt_toks_[0]
+    int prompt_tok_off_ = 0;                 // offset inside prompt_toks_ for current chunk
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run
     bool any_head_ = false;
 };

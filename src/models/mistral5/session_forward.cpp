@@ -50,6 +50,10 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
+    if (EngramGraft* eg = m_.engram()) {
+        const EngramSeg sg{hist_.data(), (int64_t) hist_.size(), embeds ? nullptr : tokens, pos0, 0, 0, rows};
+        if (!eg->stage_window(w_.eng, &sg, 1, rows, rows == 1, stream_, err)) return false;
+    }
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
@@ -428,6 +432,23 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     const size_t end = only_block < 0 ? blocks.size() : first + 1;
     for (size_t bi = first; bi < end; ++bi) {
         const BlockWeights& b = blocks[bi];
+        if (EngramGraft* eg = m_.engram()) {
+            const int eslot = eg->slot_for_layer(b.b.layer);
+            if (eslot >= 0) {
+                if (pend.write) step({}, {}, 0);
+                if (w.prompt_rows(rows)) {
+                    if (prompt_toks_) {
+                        const EngramSeg sg{hist_.data(), (int64_t) hist_.size(), prompt_toks_, prompt_pos0_,
+                                           prompt_tok_off_, 0, rows};
+                        std::string eg_err;
+                        if (!eg->apply_prompt_chunk(eslot, sg, eps, w.streams, stream_, eg_err))
+                            throw std::runtime_error(eg_err);
+                    }
+                } else {
+                    eg->apply_window(w.eng, eslot, rows, eps, w.streams, stream_);
+                }
+            }
+        }
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);
             pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};

@@ -202,6 +202,42 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
+- `--engram-graft PATH`: optional sidecar cross-tokenizer Engram conditional-memory graft (a manifest JSON file or an
+  adapter directory). Unset by default (zero VRAM and zero work on the default path).
+
+## Engram graft
+
+`--engram-graft PATH` attaches an external donor Engram table (for example a Q8_0 GGUF table read through `PleReader`
+with `O_DIRECT` + bounded row cache, or loaded in RAM) and FP16/FP32 adapter weights without modifying the `.basalt`
+pack. Supported on one card and `--gpu-mode peer` (refused with `--gpu-mode tensor`). On each token (prompt chunks,
+decode windows, batch windows and MTP verify), the sidecar bridges the trailing Tekken UTF-8 window into donor BPE ids,
+hashes 24 4-gram heads, projects the fetched rows on the GPU (`Q8_0` MMVQ for up to 8 rows, INT8 tensor-core
+`prefill::q8::gemm` for larger batches and prompt tiles), and injects the gated update into the mHC residual streams
+(default sublayer `1` / stream `2`, post-sigmoid mask, hard threshold `tau`).
+
+Example manifest (`engram_graft.json`, paths resolved relative to the file):
+
+```json
+{
+  "engram_file": "engram-Q8_0.gguf_file",
+  "donor_vocab": "donor_vocab.gguf",
+  "meta_json": "ds41_engram_meta.json",
+  "token_map": "ds41_token_map.bin",
+  "kv_bin": "adapter_m4mx_slot0_kv_f16.bin",
+  "gate_bin": "adapter_m4mx_slot0_gate_f32.bin",
+  "alpha": [0.80, 0.0],
+  "tau": [0.05, 0.0],
+  "stream_mask": [0.0, 0.0, 1.0],
+  "window_tokens": 8,
+  "mode": "true",
+  "io": "direct",
+  "cache_rows": 1048576
+}
+```
+
+One active slot uses ~173 MiB of VRAM (dual `Q8_0` / `prefill::q8` projections, gate and fixed prompt-tile scratch) and
+is accounted for by `--gpu-plan`. Setting `"alpha": [0.0, 0.0]` preserves greedy output bit-identically against an
+ungrafted run with the same expert placement; `"mode": "shuffled"` provides an in-bucket deterministic negative control.
 
 ## Speed
 

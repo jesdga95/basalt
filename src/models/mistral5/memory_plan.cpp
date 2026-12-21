@@ -2,6 +2,7 @@
 // pack's table, the draft head, the sizes the start keeps free beside the expert tier (size_start, tier_reserve: the same
 // functions the start calls) and the tier's placement (model::plan_tier) from the tier's own reserve. With gpu-mode tensor,
 // each card's share of plan_tp2's split (model_tp2.cpp) and the expert store's slots (tp_split_slots).
+#include "models/mistral5/engram_graft.hpp"
 #include "models/mistral5/model.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
@@ -125,6 +126,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
     } else if (req.vision) {
         p.why = "mistral5: --gpu-mode tensor does not support --vision";
+    } else if (!engram_graft_path().empty()) {
+        p.why = "mistral5: --gpu-mode tensor does not support --engram-graft";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -391,6 +394,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             p.why = "mistral5: --vision: the pack has no image encoder";
         } else {
             p.host.pinned += ImageEncoder::staged_bytes(g);
+        }
+    }
+    if (!engram_graft_path().empty() && p.why.empty()) {
+        uint64_t eg_dev = 0, eg_host = 0;
+        std::string eg_err;
+        if (!estimate_engram_graft_vram(engram_graft_path(), g.n_embd, eg_dev, eg_host, eg_err)) {
+            p.why = "mistral5: " + eg_err;
+        } else {
+            d.bytes += eg_dev;
+            p.host.pinned += eg_host;
         }
     }
     c.weights = d.bytes;

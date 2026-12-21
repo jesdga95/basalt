@@ -72,6 +72,16 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     cudaMemcpyAsync(b.w.io, io, (size_t) 2 * b.w.R * 4, cudaMemcpyHostToDevice, stream_);
     stage_row_kv(slot, false);
     cudaEventRecord(b.stage_ev[slot], stream_);
+    if (EngramGraft* eg = m_.engram()) {
+        std::vector<EngramSeg> esegs;
+        esegs.reserve(segs_.size());
+        for (const Seg& sg : segs_) {
+            esegs.push_back({sg.s->hist_.data(), (int64_t) sg.s->hist_.size(), v.w.tokens.data() + sg.row0, sg.pos, 0,
+                             sg.row0, sg.rows});
+        }
+        if (!eg->stage_window(b.w.eng, esegs.data(), (int) esegs.size(), v.w.rows, v.w.rows == 1, stream_, err))
+            return false;
+    }
     return check(err);
 }
 

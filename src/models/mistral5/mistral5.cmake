@@ -3,7 +3,7 @@ add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/model
   src/models/mistral5/kernels/sdsa.cu
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu
   src/models/mistral5/kernels/tp_ops.cu src/models/mistral5/kernels/prefill_tp2_ops.cu
-  src/models/mistral5/kernels/gdp_scan_tc.cu)
+  src/models/mistral5/kernels/gdp_scan_tc.cu src/models/mistral5/kernels/engram_graft.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
@@ -14,11 +14,11 @@ add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mis
   src/models/mistral5/session_tp2.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
   src/models/mistral5/session_prompt.cpp src/models/mistral5/memory_plan.cpp
-  src/models/mistral5/vision.cpp)
+  src/models/mistral5/vision.cpp src/models/mistral5/engram_graft.cpp src/models/mistral5/engram_graft_spec.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC model tokenizer spec engine_session mistral5_kernels expert_tier tiers session_core kernels
-  kernels_cpu prefill_mxfp8 core vision_core cublas_library ${_gpu_runtime_target})
+  kernels_cpu prefill_mxfp8 prefill_q8 core vision_core cublas_library ${_gpu_runtime_target})
 
 if(BUILD_TESTING)
   add_executable(mistral5_kernels_parity src/models/mistral5/kernels/kernels_parity.cpp
@@ -73,4 +73,11 @@ if(BUILD_TESTING)
   target_link_libraries(mistral5_tp2_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_tp2_parity COMMAND mistral5_tp2_parity)
   set_tests_properties(mistral5_tp2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+  add_executable(mistral5_engram_graft_test src/models/mistral5/engram_graft_test.cpp)
+  target_link_libraries(mistral5_engram_graft_test PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_engram_graft_test COMMAND mistral5_engram_graft_test)
+  add_executable(mistral5_engram_graft_parity src/models/mistral5/engram_graft_parity.cpp)
+  target_include_directories(mistral5_engram_graft_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_engram_graft_parity PRIVATE model_mistral5 ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_engram_graft_parity COMMAND mistral5_engram_graft_parity)
 endif()
