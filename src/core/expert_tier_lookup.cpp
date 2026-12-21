@@ -253,7 +253,7 @@ const uint8_t* ExpertTier::host_blob(int layer, int e) const {
 }
 
 const uint8_t* ExpertTier::pinned_blob(int layer, int e) const {
-    return pinned(layer, e) ? blob_of(layer, e) : nullptr;
+    return pinned(layer, e) && cuda_pinned(layer) ? blob_of(layer, e) : nullptr;
 }
 
 bool ExpertTier::all_on_main() const {

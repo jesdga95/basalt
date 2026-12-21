@@ -149,7 +149,7 @@ public:
     bool slot0_solo() const override { return o.batch > 0; }
     bool checkpoint_at(int64_t to, ConvCheckpoint::Source source, const std::vector<int64_t>& prompt);
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos);
-    size_t running_bytes_at(int64_t pos);
+    bool running_state_fits(int64_t pos, size_t saved);
     // session_pool.cpp
     basalt::model::Result restore_running_from(const basalt::core::CheckpointBytes& from, int64_t pos);
     bool reserve_checkpoints();
@@ -217,6 +217,7 @@ public:
     void decode_state_begin();
     void decode_stats_begin();
     int max_window() const { return rt_.session().max_window(); }
+    int max_lookup_window() const { return rt_.session().max_lookup_window(); }
     int max_verify_window() const { return std::max({1, rt_.session().max_window(), rt_.session().max_verify_window()}); }
     int draft_window();
     int64_t most_rows() const;
