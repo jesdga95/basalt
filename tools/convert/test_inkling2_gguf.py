@@ -30,7 +30,8 @@ MIXED_DENSE = {"attn_q.weight": "Q5_K", "attn_k.weight": "IQ4_XS", "attn_v.weigh
                "attn_output.weight": "Q6_K", "attn_sink_proj.weight": "BF16"}
 MIXED_OUTPUT = "Q6_K"
 # byte offsets of each block's fp16 scales, set to a small finite value so the dequantized weights are finite
-_FP16_FIELDS = {"Q5_K": (0, 2), "Q6_K": (208,), "IQ4_XS": (0,), "IQ2_XXS": (0,)}
+_FP16_FIELDS = {"Q5_K": (0, 2), "Q6_K": (208,), "IQ4_XS": (0,), "IQ2_XXS": (0,), "IQ1_S": (0,), "IQ2_XS": (0,),
+                "IQ2_S": (0,)}
 # mode UD: an Unsloth UD i-quant layer. IQ2_XXS (or IQ1_M) gate/up and Q2_0 or NVFP4 down, each with an FP32 scale
 # per expert (`.scale`)
 UD_SCALES = {"ffn_gate_up_exps": [0.75, 3.0], "ffn_down_exps": [0.5, 2.5]}
@@ -406,17 +407,14 @@ class Inkling2GgufTest(unittest.TestCase):
                         self.assertLessEqual(np.abs(got - ref).max(), np.abs(ref).max() * 2.0 ** -11)
 
     def test_ud_nvfp4_down_mixed(self):
-        """An i-quant gate/up (IQ2_XXS) beside an NVFP4 down folds the gate/up scale into d, copies the NVFP4
-        down byte for byte, and appends the FP32 tail {1.0, 1.0, s_down, 0.0} to each expert blob."""
+        """An i-quant gate/up beside an NVFP4 down folds the gate/up scale into d, copies the NVFP4 down byte for
+        byte, and appends the FP32 tail {1.0, 1.0, s_down, 0.0} to each expert blob."""
         hidden, inter, n_expert = 256, 64, 2
         dn_eb = hidden * S.nvfp4_row_bytes(inter)
-        for gt in ("IQ2_XXS",):
+        for gt in ("IQ1_S", "IQ2_XXS", "IQ2_XS", "IQ2_S"):
             bb = IG.BLOCK_GEOMETRY[gt][1]
             d_mask = np.zeros(bb, np.uint8)
-            if gt == "IQ1_M":
-                d_mask[49:56:2] = 0xF0
-            else:
-                d_mask[:2] = 0xFF
+            d_mask[:2] = 0xFF
             with tempfile.TemporaryDirectory() as d:
                 td = pathlib.Path(d)
                 src, out = td / "tiny-ud-nvfp4.gguf", td / "tiny-ud-nvfp4.basalt"
