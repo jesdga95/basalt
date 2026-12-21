@@ -28,6 +28,13 @@ struct KvEnsureState {
     bool needs_restore() const { return lent || shrunk; }
 };
 
+/// Remaining free device bytes KV growth should leave for a prompt chunk beyond open prompt buffers and shrinkable ext copies.
+inline uint64_t kv_ensure_prompt_room(uint64_t reserve, uint64_t held, uint64_t shrinkable_ext) {
+    if (reserve <= held) return 0;
+    const uint64_t rem = reserve - held;
+    return rem > shrinkable_ext ? rem - shrinkable_ext : 0;
+}
+
 /// Free-memory floor for the current KV backing attempt.
 inline uint64_t kv_ensure_keep_free(uint64_t free_floor, uint64_t prompt_room, const KvEnsureState& st) {
     return free_floor + (st.keep_prompt ? prompt_room : 0);

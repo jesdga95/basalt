@@ -102,7 +102,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   elastic KV growth tries to leave that room free above `--vram-reserve-mib` (less what an open prompt's buffers already
   hold), shrinking cached copies first, and uses that room down to `--vram-reserve-mib` rather than refusing a
   conversation when no borrowable copies remain;
-  16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
+  16,384-row chunks run when more free memory is available. Cached copies beside permanent homes still use the prompt
+  reserve between prompts and shrink before a prompt chunk runs. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
 - **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints

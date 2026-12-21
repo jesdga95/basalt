@@ -912,7 +912,18 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
 
 void ExpertTier::grow_start() {
     if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid() || !base_ready()) return;
-    const int64_t n = ext_n_;
+    // KV growth may have reduced free VRAM after attach(); clamp regrowth so it never violates free_floor_.
+    uint64_t free_b = 0, total_b = 0;
+    std::string why;
+    if (!core::device_memory(-1, free_b, total_b, why)) {
+        basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot query free device memory before growing: %s", why.c_str());
+        return;
+    }
+    const int64_t uniform_fit =
+        core::policy::grow_slots(free_b, 0, free_floor_, one_each_, per_layer_, (int) (per_layer_ + ext_n_), cap_per_layer_);
+    int64_t n = any_per_expert() ? std::max(uniform_fit, fit_tiered_ext_slots(free_b, 0, free_floor_, ext_n_)) : uniform_fit;
+    n = std::min(n, ext_n_);
+    if (n < 1) return;
     std::vector<int64_t> slot_bytes;
     std::vector<uint64_t> caps;
     bool any_tiered = false;

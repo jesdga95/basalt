@@ -4,6 +4,7 @@
 #include "models/mistral5/model.hpp"
 
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
 
@@ -84,9 +85,10 @@ core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, 
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
     res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
     res.per_off = 2 * slot;
-    // attach() still needs the full sum for plan_ext(). On reclaim the session is already
-    // backed, so a copies-only tier needs just the module allowance above its free floor.
-    res.beside_homes = res.homes - kModuleRoom;
+    // Shrinkable ext copies beside permanent homes fill the prompt workspace during decode and are dropped by
+    // PromptPath::begin (tier->shrink()) before narrowing prompt chunks, while sizing.need stays free for the sessions,
+    // KV cells, shared scratch, and modules.
+    res.beside_homes = sizing.need - kModuleRoom;
     res.modules = kModuleRoom;
     return res;
 }
@@ -693,18 +695,11 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
     if (!pack_paired_downs(0, err)) return {model::Status::Error, "mistral5: " + err};
     // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
     // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
-    // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
-    // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
+    // (PromptPath::begin) and the floor stays the tier's own. Base homes are uniform across layers, and shrinkable ext
+    // copies are dropped before prompt staging, so all experts beyond main_card_homes() must be staged.
     prompt_reserve_bytes_ = 0;
     if (tier_->main_card_homes() > 0) {
-        int max_off = 0;
-        const int layers = (int) pack_.experts.size();
-        for (int l = 0; l < layers; ++l) {
-            int off = 0;
-            for (int e = 0; e < pack_.geo.n_expert; ++e)
-                off += tier_->locate(l, e).dev == nullptr;
-            max_off = std::max(max_off, off);
-        }
+        const int max_off = std::max(0, pack_.geo.n_expert - tier_->main_card_homes());
         prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
@@ -737,8 +732,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
 
 uint64_t Mistral5Model::prompt_room() const {
     if (!prompt_) return 0;   // tensor mode: the pair's prompt path keeps no reserve of its own
-    const uint64_t held = prompt_->held_bytes();
-    return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
+    return kv_ensure_prompt_room(prompt_reserve_bytes_, prompt_->held_bytes(), tier_ ? tier_->ext_bytes() : 0);
 }
 
 }  // namespace basalt::models::mistral5
