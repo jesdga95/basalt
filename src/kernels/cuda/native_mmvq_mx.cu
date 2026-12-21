@@ -427,14 +427,14 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #endif
 }
 
-template <int CT, int WPB = 16, int STAGES = 3>
+template <int CT, int WPB = 16, int STAGES = 3, int RPB = 16>
 __global__ void __launch_bounds__(32 * WPB)
 mx_mmvq_cpasync_kernel(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
                        float* __restrict__ y_base, int n_in, int64_t ld_y, int ncols) {
     pdl_launch_dependents();
     pdl_wait();
-    const int row0 = (int) blockIdx.x * 16;
-    mx_cpasync::mx_mmvq_cpasync_stage<CT, WPB, STAGES>(
+    const int row0 = (int) blockIdx.x * RPB;
+    mx_cpasync::mx_mmvq_cpasync_stage<CT, WPB, STAGES, RPB>(
         w_base, x_base, y_base + row0, n_in, ld_y, ncols, row0, (int) blockIdx.y * 8 * CT, (int) threadIdx.x);
 }
 
@@ -582,12 +582,16 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     if constexpr (TY == 46) {
         const MxDeviceInfo dev = device_info(s);
         if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
-            if (ct == 1)
-                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y, ncols);
-            else if (ct == 2)
-                launch_pdl(mx_mmvq_cpasync_kernel<2, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y, ncols);
+            if (ct == 1) {
+                const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
+                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y,
+                           ncols);
+            } else if (ct == 2)
+                launch_pdl(mx_mmvq_cpasync_kernel<2, 16, 3, 16>, grid, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y,
+                           ncols);
             else
-                launch_pdl(mx_mmvq_cpasync_kernel<4, 8, 3>, grid, dim3(256), 0, s, w, x, y, n_in, (int64_t) ld_y, ncols);
+                launch_pdl(mx_mmvq_cpasync_kernel<4, 8, 3, 16>, grid, dim3(256), 0, s, w, x, y, n_in, (int64_t) ld_y,
+                           ncols);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess)
                 throw std::runtime_error(std::string("native MXFP8 cp.async MMVQ launch: ") + cudaGetErrorString(e));
