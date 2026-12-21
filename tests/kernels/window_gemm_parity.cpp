@@ -894,6 +894,7 @@ int main(int argc, char** argv) {
     parity_drafter_ffn(2048, 6144);
     parity_packs();
     parity_multi(wg::Format::Nvfp4);
+    parity_swiglu(1024, 6656);   // a narrow gate and up projection to split K between blocks
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }
