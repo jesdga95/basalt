@@ -1,0 +1,38 @@
+{
+  "submitter": "ArsFabula",
+  "date": "2026-12-21",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 50.7,
+      "sm_mhz": 2730,
+      "mem_mhz": 14801
+    }
+  ],
+  "ram_gib": 123,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 53.0,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 8754.3,
+  "prefill_64k_tps": 8688.1,
+  "decode_tps": 189.4,
+  "decode_conv_tps": 124.5,
+  "decode_struct_tps": 230.5,
+  "decode_prose_tps": 119.3,
+  "accept_conv_pct": 58.9,
+  "accept_struct_pct": 85.8,
+  "accept_prose_pct": 51.9,
+  "draft_len_conv": 1.4,
+  "draft_len_struct": 2.5,
+  "draft_len_prose": 1.0,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8"
+}
