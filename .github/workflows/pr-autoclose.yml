@@ -1,0 +1,43 @@
+name: pr autoclose
+
+# Closes an open pull request that has carried rebase-needed or needs-evidence for 72 hours with no commit pushed (and no
+# reopen) since the label was added. The owner, maintainers, bots, community benchmark PRs and PRs labelled parked or
+# keep-open are exempt (tools/pr_policy.py). A manual run only logs what it would close unless dry_run is unticked.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only log the pull requests that would be closed"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: pr-autoclose
+  cancel-in-progress: false
+
+jobs:
+  close:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          sparse-checkout: tools/pr_policy.py
+          sparse-checkout-cone-mode: false
+
+      - name: Close stale labelled pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN}" = true ]; then set -- --dry-run; fi
+          python3 tools/pr_policy.py autoclose --repo "${GITHUB_REPOSITORY}" "$@"
