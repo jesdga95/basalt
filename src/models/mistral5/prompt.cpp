@@ -856,11 +856,7 @@ void PromptPath::gdp_planes(const Mx8& projection, const float* planes, int rows
                             int64_t n_out, float* ab, int64_t ld, cudaStream_t st) {
     // The mixer plane is dead before the recurrent scan reuses its storage.
     const auto* bf = reinterpret_cast<const uint16_t*>(planes);
-    plan_rows(rows, st);
-    mx::Product p = one(projection, bf + (size_t) rows * projection.K, rows);
-    p.dst = out;
-    p.ld_dst = projection.rows;
-    mx::run(p, st);
+    mx8_planes(projection, bf + (size_t) rows * projection.K, rows, out, st);
     gemm_xb(weights, n_out, projection.K, bf, rows, ab, ld, false, st);
 }
 

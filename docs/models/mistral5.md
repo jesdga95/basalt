@@ -66,6 +66,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   share one pass over the expert weights when their separate residual streams fit in memory. A short text
   read may keep a ready set of decode copies instead. Grouping a tail into a prompt pass can change
   [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
+- **Long text reads** can use the empty tail of an already backed, private KV allocation
+  for more prompt streams. With a 1M context and at least 524,288 new rows, eligible passes
+  of two to four 4,096-row chunks can share staged experts across two passes. A guard chunk
+  separates the live cells from the borrowed space. The last pass keeps its usual shape.
+  At depths above 524,288, eligible attention panels sample keys to set a cutoff, score all
+  visible keys and keep candidates as they go. A row with too few candidates or an overflow
+  falls back to full selection.
 - **Prompt reuse** saves intermediate checkpoints for repeated text, appends and edits. With enough
   slots and scratch space, a staged read can save a midpoint in the last pass of a long document.
   An early edit may require a full read.
