@@ -35,6 +35,7 @@ int main(int argc, char** argv) {
     }
     if (bench) {
         bench_sampled();
+        bench_relax_probe();
         return 0;
     }
     int bad = 0;
@@ -42,6 +43,7 @@ int main(int argc, char** argv) {
     selftest_b(bad);
 
     bad += probe_parity();
+    bad += relax_probe_parity();
     bad += split_parity(false);
 
     std::printf("\nsampler: %d failures\n", bad);

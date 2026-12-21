@@ -558,7 +558,8 @@ add_executable(sampler_parity
     tests/kernels/sampler_parity_ref.cpp
     tests/kernels/sampler_parity_selftest_a.cpp
     tests/kernels/sampler_parity_selftest_b.cpp
-    tests/kernels/sampler_parity_split.cpp)
+    tests/kernels/sampler_parity_split.cpp
+    tests/kernels/sampler_parity_relaxprobe.cpp)
 target_include_directories(sampler_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)

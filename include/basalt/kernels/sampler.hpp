@@ -129,6 +129,12 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 void sample_tokens_probe(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                          const SamplerParams& p, int* out, const int* query, int n_query, float* qprob, void* stream);
 
+// The relaxed-drafting probe for a greedy window, where sample_tokens_probe writes no qprob: qprob[t] (t < n_tokens)
+// = the temperature-1 softmax probability of token query[t] over row t's raw logits, penalty-free.  `query` and
+// `qprob` are device pointers, one per row.
+void greedy_relax_probe(const float* logits, int n_tokens, int n_vocab, const int* query, float* qprob,
+                        void* stream);
+
 // sample_tokens_probe on a chosen implementation of the sampled path's split, for sampler_parity: 0 the two-launch
 // split, 1 the one-launch split with argmax rounds, 2 the one-launch split with bitonic networks (the engine's), 3 the
 // wide path (sorted rows; the engine's for a list longer than 64).  All pick the same token and give the same

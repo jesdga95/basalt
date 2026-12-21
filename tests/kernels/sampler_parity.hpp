@@ -120,6 +120,8 @@ SelList mirror_sorted(const float* l, int nv, const std::vector<int>& window, co
 int mirror_pick_any(const SelList& sel, int k, const basalt::kernels::SamplerParams& p, int row);
 double mirror_prob_any(const SelList& sel, int k, const basalt::kernels::SamplerParams& p, int q);
 int probe_parity();
+int relax_probe_parity();
+void bench_relax_probe();
 void bench_sampled();
 int split_parity(bool bench);
 int dist_loop();

@@ -254,7 +254,59 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
     if (stream == nullptr) cudaDeviceSynchronize();
 }
 
+// The relaxed-drafting probe for a greedy window (sample_tokens_probe writes no qprob on the greedy path):
+// qprob[t] = the temperature-1 softmax probability of token query[t] over the row's raw logits.  The greedy pick
+// itself stays exact - the probe only measures how much mass the draft child's token carries, so the walk can
+// keep a draft the argmax missed when the distribution was nearly indifferent.  Penalty-free on purpose: relaxed
+// drafting is the lossy flag, and reproducing the penalty chain for one probability per row would cost the bitmap
+// the greedy kernel builds.  Two passes over the row (the max, then the sum of exp); a verify window holds at most
+// tens of rows, so the second read of the vocabulary is nothing next to the forward pass that produced it.
+__global__ void greedy_relax_probe_kernel(const float* __restrict__ logits, int n_vocab,
+                                          const int* __restrict__ query, float* __restrict__ qprob) {
+    const int t = blockIdx.x;
+    const float* l = logits + (size_t) t * n_vocab;
+    float mx = -INFINITY;
+    for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) mx = fmaxf(mx, l[v]);
+    __shared__ float red[32];
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        mx = threadIdx.x < (int) (blockDim.x >> 5) ? red[threadIdx.x] : -INFINITY;
+        for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+        if (threadIdx.x == 0) red[0] = mx;
+    }
+    __syncthreads();
+    mx = red[0];
+    float sum = 0.0f;
+    for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) sum += expf(l[v] - mx);
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        sum = threadIdx.x < (int) (blockDim.x >> 5) ? red[threadIdx.x] : 0.0f;
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+        if (threadIdx.x == 0) red[0] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const int q = query[t];
+        qprob[t] = q >= 0 && q < n_vocab && red[0] > 0.0f ? expf(l[q] - mx) / red[0] : 0.0f;
+    }
+}
+
 }  // namespace
+
+void greedy_relax_probe(const float* logits, int n_tokens, int n_vocab, const int* query, float* qprob,
+                        void* stream) {
+    if (n_tokens <= 0 || n_vocab <= 0 || query == nullptr || qprob == nullptr) return;
+    greedy_relax_probe_kernel<<<(unsigned) n_tokens, 256, 0, (cudaStream_t) stream>>>(logits, n_vocab, query, qprob);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "greedy_relax_probe launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
 
 bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, void* stream) {
     if (n_rows <= 0 || n_rows > kSplitMaxRows || stream_capturing(stream)) return false;
