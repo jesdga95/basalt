@@ -4,7 +4,8 @@
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
 // card's from the tier, the others copied from the RAM tier into two alternating staging buffers. NVFP4 experts use the
-// same W4A8 path, or with BASALT_NVFP4_NATIVE_FP4 the native FP4 tensor cores (W4A4 activation planes). The squared ReLU
+// same W4A8 path, or with BASALT_NVFP4_NATIVE_FP4 the native FP4 tensor cores (two-term W4A4 activation planes by
+// default; one-term only by explicit opt-in). The squared ReLU
 // of the MLPs and the routed experts runs in the up product's epilogue, which writes the down product's planes. The
 // path's buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and
 // given back when the conversation decodes again (end).
