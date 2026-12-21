@@ -89,6 +89,9 @@ public:
     void hold(bool h) { hold_ = h; }
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
+    /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
+    /// A nested loan restores only the arena mapped when that specific operation began.
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
     bool began() const { return began_; }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
@@ -127,7 +130,6 @@ private:
     void issue(int l, int rows);
     size_t staging_bytes() const { return banks_ * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
-    bool restore_tier(cudaStream_t st, std::string& err);
     void free_all();
     uint64_t work_bytes(int R) const;
 

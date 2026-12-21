@@ -79,7 +79,7 @@ int main() {
     }
 
     for (int N : {2304, kN}) {
-        for (int T : {1, 2, 3, 6, 8, 16}) {
+        for (int T : {1, 2, 3, 6, 8, 16, 124, 512}) {
             const std::vector<float> x = dstest::randn((size_t) T * N, 31 + T + N);
             Dev<float> dx(x), dst((size_t) (T + 1) * 4 * N);
             check(cudaMemsetAsync(dst.p, 0, dst.n * sizeof(float), st), "memset");

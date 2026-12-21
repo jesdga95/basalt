@@ -24,8 +24,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     stale_ = true;   // until the window is in
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        const int n = std::min(kRows, r.n_tokens - t0);
+    for (int t0 = 0; t0 < r.n_tokens; t0 += w_.R) {
+        const int n = std::min(w_.R, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
@@ -69,7 +69,7 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
-    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "mistral5: the log probabilities failed"};
     return {};
 }

@@ -59,6 +59,71 @@ double time_us(cudaStream_t st, int iters, char* flush, size_t flush_n, const st
     }
     return tot / iters * 1000.0;
 }
+
+// The prompt scorer rounds its operands to BF16. Random multiples of 1/32 keep all products and
+// sums exact, so a misplaced score or a changed head sum cannot hide behind an error tolerance.
+void prompt_scores(cudaStream_t st) {
+    if (!k::qsa_block_scores_bf16_ready(S_)) return;
+    constexpr int rows = 37, cols = 8195;
+    std::mt19937 rng(21);
+    auto fill = [&](std::vector<float>& x) {
+        for (auto& v : x) v = ((int) (rng() % 63) - 31) / 32.f;
+    };
+    std::vector<float> keys(cols * ID), q(rows * IQ * ID), dead(ID);
+    fill(keys);
+    fill(q);
+    fill(dead);
+    std::vector<int32_t> steps(rows * k::kStepCount);
+    const int lengths[] = {0, 1, 31, 32, 33, 63, 64, 65, 4097, 8193};
+    for (int r = 0; r < rows; ++r) {
+        const int n = lengths[r % 10];
+        steps[r * k::kStepCount + k::kStepNBid] = n;
+        steps[r * k::kStepCount + k::kStepNKv] = n * R;
+    }
+    auto* dk = dalloc<float>(keys.size());
+    auto* dq = dalloc<float>(q.size());
+    auto* dd = dalloc<float>(dead.size());
+    auto* ds = dalloc<int32_t>(steps.size());
+    auto* out = dalloc<float>(rows * cols);
+    up(dk, keys);
+    up(dq, q);
+    up(dd, dead);
+    up(ds, steps);
+    auto run = [&](int first, int count) {
+        ck(cudaMemsetAsync(out, 0xff, count * cols * sizeof(float), st), "clear");
+        if (!k::qsa_block_scores_bf16(dk, ID, dd, dq + first * IQ * ID, ds + first * k::kStepCount, count,
+                                      cols, S_, out, st, cols)) ++g_fail;
+        ck(cudaStreamSynchronize(st), "prompt scores");
+        return down(out, count * cols);
+    };
+    const auto batch = run(0, rows);
+    double abs_err = 0, rel_err = 0;
+    int diff = 0;
+    for (int r = 0; r < rows; ++r) {
+        const auto single = run(r, 1);
+        const float* row = batch.data() + r * cols;
+        diff += std::memcmp(single.data(), row, cols * sizeof(float)) != 0;
+        const int n = steps[r * k::kStepCount + k::kStepNBid];
+        for (int b = 0; b <= n; ++b) {
+            const float* key = b == n ? dead.data() : keys.data() + b * ID;
+            double ref = 0;
+            for (int h = 0; h < IQ; ++h) {
+                double dot = 0;
+                for (int i = 0; i < ID; ++i) dot += (double) key[i] * q[(r * IQ + h) * ID + i];
+                ref += std::max(0., dot);
+            }
+            const double e = std::abs(row[b] - ref);
+            abs_err = std::max(abs_err, e);
+            rel_err = std::max(rel_err, e / std::max(1e-12, ref));
+            if (row[b] != ref) ++g_fail;
+        }
+        for (int b = n + 1; b < cols; ++b) if (!std::isnan(row[b])) ++g_fail;
+    }
+    if (diff) ++g_fail;
+    std::printf("prompt scores: CPU max abs %.3g rel %.3g, %d rows differ by position or width\n", abs_err, rel_err, diff);
+    for (void* p : {(void*) dk, (void*) dq, (void*) dd, (void*) ds, (void*) out}) ck(cudaFree(p), "free");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -77,6 +142,7 @@ int main(int argc, char** argv) {
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "stream");
 
+    prompt_scores(st);
     struct Case { const char* label; int nq; std::vector<int> nbid; std::vector<int> nkv; };
     const std::vector<Case> cases = {
         {"1 row, 12.5k blocks, tail", 1, {12500}, {50003}},

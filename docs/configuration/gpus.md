@@ -158,12 +158,18 @@ order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on
 sizes. Pool mode has no `gpu-share` setting.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
-outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity. A session ID keeps the conversation on the last replica that served it.
-Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix. Both preferences use a
+outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity, and among
+replicas with room it prefers one that is reading no prompt: an engine reads one prompt at a time, so a request sent to a
+reading replica waits for that read even with free slots. A session ID keeps the conversation on the last replica that served it.
+Without a session ID, the default is to prefer the replica with the longest recently seen prompt prefix, unless that
+replica is reading a prompt and another with room is not. Both preferences use a
 less busy replica when the preferred replica is full and the other has room. Replicas tied on both load and slot count take turns receiving new session IDs.
+When every replica is full, a request waits in the server's queue without a replica and takes the first slot that frees:
+on its preferred replica when that one has room, else on the replica that freed it.
 
-With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to the replica
-with the fewest outstanding requests. If loads are equal, the longest shared prefix still wins. Session routing
+With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to a replica with
+room, one reading no prompt first, then the one with the fewest outstanding requests. If those are equal, the longest
+shared prefix still wins. Session routing
 uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
 
 Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
@@ -264,7 +270,9 @@ model's experts or caches.
   chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
   starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
   `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
-  In reproducible mode the second chain is not built, and the pipeline is off. The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
+  With `--vision cpu`, text batches can use the pipeline. It pauses while any slot holds pictures.
+  With the in-engine image encoder or in reproducible mode the second chain is not built.
+  The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
   through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
   Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
 - **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,

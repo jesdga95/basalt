@@ -123,7 +123,7 @@ int Session::chunk_from() const {
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
-    if (tokens <= chunk_from() || prompt_->began() || m_.vram_loan()) return 0;
+    if (tokens <= chunk_from() || prompt_->began()) return 0;
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
@@ -202,32 +202,46 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
-    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends for the encode
-    // and maps again after it (idea from #3055 by fortun8te)
+    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
+    // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
     std::string err;
     core::ExpertTier* tier = m_.tier();
     const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-    const int64_t boundary = m_.vram_loan() ? tier->mapped_base() : -1;
-    const bool lend = tier && (boundary >= 0 || free_b < tier->free_floor() + room);
-    if (lend) {
+    // During an external loan the reserved bytes may already be in use. Pay for the
+    // encoder from the remaining copies and return only the segments it closed.
+    const int64_t boundary = tier && m_.vram_loan() ? tier->mapped_base() : -1;
+    const bool borrow = tier && (boundary >= 0 || free_b < tier->free_floor() + room);
+    if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
-        if (!(boundary >= 0 ? tier->lend_bytes(room) : tier->lend(room)))
+        if (tier->partial_lend()) {
+            if (!(boundary >= 0 ? tier->lend_bytes(room) : tier->lend(room)))
+                return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
+                                                  " MiB)"};
+        } else if (tier->main_card_homes() > 0) {
+            tier->shrink();
+        } else {
+            tier->lend_all();
+        }
+        tier->settle();
+        const auto status = core::gpu_mem_info(&free_b, &total_b);
+        const uint64_t required = room + (boundary >= 0 ? 0 : tier->free_floor());
+        if (status != cudaSuccess || free_b < required) {
+            if (status != cudaSuccess) (void) cudaGetLastError();
+            if (!prompt_->restore_tier(stream_, err, boundary)) return {model::Status::Error, "mistral5: " + err};
+            if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
             return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                              " MiB)"};
+                                              " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
+        }
     }
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
-    if (lend) {
+    if (borrow) {
         std::string rerr;
-        if (!(boundary >= 0 ? tier->reclaim_to(boundary, rerr) : tier->reclaim(rerr, true)))
-            return {model::Status::Error, "mistral5: " + rerr};
-        if (boundary < 0) tier->grow();
-        if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: " + rerr};
+        if (!prompt_->restore_tier(stream_, rerr, boundary)) return {model::Status::Error, "mistral5: " + rerr};
     }
     if (!encoded) return {model::Status::Error, "mistral5: " + err};
     grid = {};
