@@ -363,6 +363,8 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     std::vector<int32_t> lp;
     while ((int) lp.size() < 2 * chunk + chunk / 2 + 3) lp.insert(lp.end(), prompt.begin(), prompt.end());
     lp.resize((size_t) (2 * chunk + chunk / 2 + 3));
+    // its cells backed before the read, as an admission backs a prompt's (a model's prefill_chunk need not grow them)
+    if (Result r = ss[0]->kv_back((int64_t) lp.size() + 256); !r.ok()) return r;
     const auto read_long = [&](ModelSession* s, const std::function<void()>& beside) -> Result {
         Result res;
         std::atomic<bool> done{false};
@@ -382,6 +384,7 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             done.store(true);
         });
         while (!done.load()) {
+            if (beside) s->beside_service();   // the work the chunk posts to the serving thread, as read_beside runs it
             if (beside) beside();
             else std::this_thread::sleep_for(std::chrono::microseconds(200));
         }
@@ -401,25 +404,34 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
     if (Result r = read_long(ss[0], nullptr); !r.ok()) return r;
     Win alone;
     if (Result r = first_window(ss[0], alone); !r.ok()) return r;
+    // the other sessions, primed with their prompts (again for the reference pass)
     std::vector<std::vector<int32_t>> seq((size_t) n);
-    for (int i = 1; i < n; ++i) {
-        std::vector<int32_t>& s = seq[(size_t) i];
-        s.assign(prompt.begin() + (ptrdiff_t) i * skip, prompt.end());
-        PrefillRequest p;
-        p.tokens = s.data();
-        p.n_tokens = (int) s.size() - 1;
-        p.total_tokens = p.n_tokens;
-        if (Result r = ss[i]->prefill_chunk(p); !r.ok()) return r;
-        ss[i]->end_prompt();
-    }
+    const auto prime = [&]() -> Result {
+        for (int i = 1; i < n; ++i) {
+            std::vector<int32_t>& s = seq[(size_t) i];
+            s.assign(prompt.begin() + (ptrdiff_t) i * skip, prompt.end());
+            PrefillRequest p;
+            p.tokens = s.data();
+            p.n_tokens = (int) s.size() - 1;
+            p.total_tokens = p.n_tokens;
+            if (Result r = ss[i]->prefill_chunk(p); !r.ok()) return r;
+            ss[i]->end_prompt();
+        }
+        return {};
+    };
+    if (Result r = prime(); !r.ok()) return r;
     const auto same = [&](const Win& a, const Win& b) {
         return a.picks == b.picks && std::memcmp(a.logits.data(), b.logits.data(), a.logits.size() * sizeof(float)) == 0;
     };
+    // a round: the other sessions' batch window, each keeping its first pick, as the serving rounds keep theirs. The rounds'
+    // windows are recorded beside the read, then again from the same start with no read (the reference). A lone window left
+    // unkept is not a step the serving loop takes: a model's lone window may commit its rows at once.
     Result failed;
-    int round = 0, beside_rounds = 0;
-    const auto rounds = [&] {   // the other sessions' windows alone, then batched, then each keeps its first pick
+    int round = 0;
+    std::vector<std::vector<Win>> got, ref;
+    const auto run_round = [&](std::vector<std::vector<Win>>& into) {
         if (!failed.ok()) return;
-        std::vector<Win> solo, batch;
+        std::vector<Win> batch;
         std::vector<DecodeRequest> reqs;
         std::vector<ModelSession*> peers;
         int sum = 0;
@@ -434,10 +446,6 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
             w.picks.assign((size_t) rows, -1);
             w.logits.assign((size_t) rows * (size_t) n_vocab, 0.f);
             batch.push_back(w);
-            solo.push_back(w);
-            DecodeRequest r = solo.back().req();
-            r.pos = (int64_t) s.size() - 1;
-            if (Result e = ss[i]->decode_window(r); !e.ok()) { failed = e; return; }
             peers.push_back(ss[i]);
         }
         for (size_t k = 0; k < peers.size(); ++k) {
@@ -448,30 +456,35 @@ Result check_mixed(ModelSession* const* ss, int n, const std::vector<int32_t>& p
         if (Result e = peers[0]->decode_batch(peers.data(), reqs.data(), (int) peers.size()); !e.ok()) { failed = e; return; }
         const std::vector<int> ones(peers.size(), 1);
         if (Result e = peers[0]->decode_kept(peers.data(), ones.data(), (int) peers.size()); !e.ok()) { failed = e; return; }
-        int bad = 0;
-        for (size_t k = 0; k < peers.size(); ++k) {
-            ++out.compared;
-            if (!same(solo[k], batch[k])) {
-                ++bad;
-                ++out.differ;
-            }
-            seq[k + 1].push_back(solo[k].picks[0]);
-        }
-        if (bad) out.report += "mixed round " + std::to_string(round) + ": " + std::to_string(bad) + " windows DIFFER\n";
+        for (size_t k = 0; k < peers.size(); ++k) seq[k + 1].push_back(batch[k].picks[0]);
+        into.push_back(std::move(batch));
         ++round;
-        ++beside_rounds;
     };
-    if (Result r = read_long(ss[0], rounds); !r.ok()) return r;
+    if (Result r = read_long(ss[0], [&] { run_round(got); }); !r.ok()) return r;
     if (!failed.ok()) return failed;
+    const int beside_rounds = (int) got.size();
+    if (beside_rounds == 0) return {Status::Error, "the mixed-step check ran no round beside the prompt read"};
     Win mixed;
     if (Result r = first_window(ss[0], mixed); !r.ok()) return r;
     ++out.compared;
     const bool ok = same(alone, mixed);
     if (!ok) ++out.differ;
+    if (Result r = prime(); !r.ok()) return r;   // the reference: the same rounds from the same start, no read beside them
+    round = 0;
+    while ((int) ref.size() < beside_rounds && failed.ok()) run_round(ref);
+    if (!failed.ok()) return failed;
+    for (int q = 0; q < beside_rounds; ++q) {
+        int bad = 0;
+        for (size_t k = 0; k < got[(size_t) q].size(); ++k) {
+            ++out.compared;
+            if (k >= ref[(size_t) q].size() || !same(got[(size_t) q][k], ref[(size_t) q][k])) ++bad;
+        }
+        out.differ += bad;
+        if (bad) out.report += "mixed round " + std::to_string(q) + ": " + std::to_string(bad) + " windows DIFFER from the round without the read\n";
+    }
     out.report += "mixed: a prompt of " + std::to_string(lp.size()) + " tokens read beside " + std::to_string(beside_rounds) +
                   " rounds of " + std::to_string(n - 1) + " sessions; its first window " + (ok ? "identical" : "DIFFERS") +
                   " to the read alone\n";
-    if (beside_rounds == 0) return {Status::Error, "the mixed-step check ran no round beside the prompt read"};
     return {};
 }
 
