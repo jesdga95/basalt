@@ -56,7 +56,8 @@ SOFTWARE.
 ================================================================================
 basalt-qwen4-lora (https://github.com/ReGo2552/basalt-qwen4-lora), by ReGo2552
 A fork of Basalt under its MIT license, without a notice of its own. Adapted from it: the checks and expert layout
-of the PEFT reader (src/adapter/read_peft.cpp)
+of the PEFT reader (src/adapter/read_peft.cpp), the reduction and expert walk of the adapter kernels
+(src/kernels/cuda/adapter.cuh)
 ================================================================================
 
 MIT License
