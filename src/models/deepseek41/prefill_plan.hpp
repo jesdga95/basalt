@@ -63,6 +63,13 @@ inline uint64_t file_stride(uint64_t largest, uint64_t align) {
     return ((largest + align - 1) / align + 1) * align;
 }
 
+// Host pieces use the unpadded stride. Leave enough whole pieces for every aligned read in each bank.
+inline int file_pieces(uint64_t slot, uint64_t align) {
+    if (!slot || !align || slot < align || slot > UINT64_MAX / (4 * kFileBanks * kFileBatch)) return kRingPieces;
+    const uint64_t need = file_stride(slot, align) * kFileBanks * kFileBatch;
+    return (int) ((need + slot - 1) / slot);
+}
+
 // Two launches share these slots. A short layer leaves less time to copy before its first product.
 struct EarlyExperts {
     static constexpr int kSlots = 2 * kStageExperts;

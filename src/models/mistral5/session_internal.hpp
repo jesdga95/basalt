@@ -433,6 +433,7 @@ private:
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row
