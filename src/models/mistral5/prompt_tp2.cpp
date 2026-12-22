@@ -22,6 +22,7 @@ using namespace tp_pf;
 
 struct TpPrompt {
     TpRankPf rk[2];
+    TpPeerPrompt peer_pf;
     int32_t* io_h = nullptr;    // portable pinned [2 * kMaxChunk + kMaxPass * 2 * verify_rows]
     int32_t* mtp_io_h = nullptr;
     std::vector<int> pass_rows;
@@ -79,6 +80,7 @@ bool TpPromptPath::init(std::string& err) {
         return false;
     }
     tp_->mtp_io_h = tp_->io_h + 2 * kMaxChunk;
+    if (!tp_->peer_pf.init(m_, err)) return false;
     return true;
 }
 
@@ -86,6 +88,7 @@ void TpPromptPath::destroy() {
     if (!tp_) return;
     std::string ignored;
     (void) end(ignored);
+    tp_->peer_pf.destroy();
     auto destroy_rank = [](TpRankPf& p) {
         if (p.copy) cudaStreamSynchronize(p.copy);
         if (p.moe_st) cudaStreamSynchronize(p.moe_st);
@@ -164,7 +167,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                 else if (ex->resident_dev(1, l, e)) ++c1;
             }
             for (int e = 0; e < NE; ++e) {
-                if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
+                if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e) || ex->peer_resident_dev(l, e)) continue;
                 if (c0 <= c1) { ++c0; ++st0; }
                 else          { ++c1; ++st1; }
             }
@@ -321,6 +324,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         dn[r].assign((size_t) NL * NE, nullptr);
         mask[r].assign((size_t) NL * NE, 0);
     }
+    const bool use_peer_pf = tp_->peer_pf.begin(rows_);
     for (int l = 0; l < NL; ++l) {
         int c0 = 0, c1 = 0, k0 = 0, k1 = 0;
         const uint64_t bb = m_.pack().experts[(size_t) l].blob_bytes;
@@ -340,9 +344,10 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
                 dn[1][(size_t) l * NE + e] = d1 + L.down_off;
             }
         }
-        // Pass 2: balance remaining RAM experts across R0 and R1 (exact 256/256 total when both <= 256 resident).
+        // Pass 2: balance remaining RAM experts across R0 and R1 (skipping peer-offloaded experts).
         for (int e = 0; e < NE; ++e) {
             if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
+            if (use_peer_pf && ex->peer_resident_dev(l, e)) continue;
             const int r = (c0 <= c1) ? 0 : 1;
             int& kr = (r == 0) ? k0 : k1;
             if (r == 0) ++c0; else ++c1;
@@ -390,6 +395,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
 bool TpPromptPath::end(std::string& err) {
     if (!began_) return true;
     began_ = false;
+    tp_->peer_pf.end();
     TpWorker& worker = m_.tp_worker();
     auto cleanup = [&](int r) {
         cudaStreamSynchronize(m_.stream(r));
@@ -611,9 +617,11 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                 const bool lat_bf16 = has_moe && bk::tp_sliced_bf16_fits(sync, nr, LT);
                 bool xa_bf16_ready = false;
                 auto start_lat_ar = [&](const float* ex_src) {
+                    const bool add_peer = tp_->peer_pf.wait_and_fetch(rank, b.moe.layer, nr, st);
                     auto sum_lat = [&](int r0, int sn) {
                         latent_peer_sum(ex_src + (size_t) r0 * k * LT, w.rw + (size_t) r0 * k,
                                         p.ids_mine + (size_t) r0 * k, sn, k, LT, w.lat + (size_t) r0 * LT, st);
+                        if (add_peer) tp_->peer_pf.add_slice_into(rank, w.lat + (size_t) r0 * LT, r0, sn, st);
                     };
                     if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, sum_lat);
                     else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, sum_lat);
@@ -631,6 +639,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                         split_peer_ids(w.ids, p.pf_mask + (size_t) l * NE, p.ids_skip, p.ids_mine, nr * k, st);
                     }
                     mx::quantize_tokens(w.lat, nr, LT, LT, p.xq_lat, st);
+                    if (tp_->peer_pf.active())
+                        tp_->peer_pf.launch(rank, l, p.xq_lat, w.ids, w.rw, nr, st);
                     if (!defer_gdp_moe) {
                         if (p.staging) cudaStreamWaitEvent(st, p.copied[l & 1], 0);
                         const bool colmajor_dn = m_.tp_experts() && m_.tp_experts()->sparse_down();
@@ -807,7 +817,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                 pre_ab = did_sl && can_preab_next;
             };
 
-            SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, 0, rgs, rgconv, caches};
+            SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, 0, rgs, rgconv, caches, &tp_->peer_pf};
             if (sp && !sp_run_blocks(c, blocks, pf_start_bi, sp_plans, sp_kbs, sp_pos_ends, sync_stop, er)) return false;
             for (int bi = 0; !sp && bi < (int) blocks.size(); ++bi) {
                 if (sync_stop()) {

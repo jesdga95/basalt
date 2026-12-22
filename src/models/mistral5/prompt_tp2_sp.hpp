@@ -12,6 +12,7 @@
 #pragma once
 
 #include "models/mistral5/prompt_tp2_helpers.hpp"
+#include "models/mistral5/prompt_tp2_peer.hpp"
 
 #include <cmath>
 #include <functional>
@@ -88,6 +89,7 @@ struct SpCtx {
     float* rgs;
     float* rgconv;
     const std::vector<SdsaCache>& caches;
+    TpPeerPrompt* peer_pf = nullptr;
     int cur = 0;   // the plane holding the current consumer's input
     bool hold_stage = false;     // multi-pass: a later chunk still runs this block's experts from the staging slot
     bool own_proj_done = false;  // the next GDP in-proj / SDSA qkv of own slices is already in w.proj
@@ -356,12 +358,16 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
     bk::TpSlicedF32 lat_sl{};
     bk::TpSlicedBf16 lat_sl_bf16{};
     auto start_lat_ar = [&] {
+        if (c.peer_pf && c.peer_pf->active())
+            c.peer_pf->combine_into(c.rank, b.moe.layer, w.lat, nr, st);
         auto noop = [](int, int) {};
         if (lat_bf16) lat_sl_bf16 = bk::tp_sliced_begin_bf16(w.lat, nr, LT, sync, st, noop);
         else lat_sl = bk::tp_sliced_begin_f32(w.lat, w.latn, nr, LT, sync, st, noop);
     };
     auto experts = [&](cudaStream_t es) {
         const int l = b.moe.layer;
+        if (c.peer_pf && c.peer_pf->active())
+            c.peer_pf->launch(c.rank, l, p.xq_lat, w.ids, w.rw, nr, es);
         if (p.staging) cudaStreamWaitEvent(es, p.copied[l & 1], 0);
         // p.eb.xq_h = w.proj (dead after gdp_conv or sdsa_attend_rows); fused weighted scatter-add directly into w.lat.
         expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
