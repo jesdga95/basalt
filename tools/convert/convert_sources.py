@@ -373,6 +373,10 @@ def from_exl3(a) -> None:
         die(f"missing input: {src}")
     base = ModelFile(str(src), one_file=True) if src is not None else None
     base_meta = json.loads(base.read("meta")) if base is not None else {}
+    if base_meta.get("arch") == "museglimmer":
+        import museglimmer_exl3 as MGX
+        MGX.from_exl3_museglimmer(a, base, base_meta)
+        return
     q6k = not a.dense_q8_0
     try:
         ck = E.Exl3Checkpoint(a.exl3)
