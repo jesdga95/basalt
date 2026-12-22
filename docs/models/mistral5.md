@@ -198,8 +198,8 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   and not loaded. With one slot and three drafts, greedy lookup can use a longer window when the KV pages are
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
   the reply, including cycles and numbers that advance by a constant step. Unless `--reproducible` is set,
-  a repeating row can also take one number from a list in the last 2,048 prompt tokens when the previous
-  three numbers identify a unique next token. The model verifies every token and keeps only the matching
+  a repeating row can also follow the numeric tokens in the last 2,048 prompt tokens when the previous
+  three identify a unique next numeric token. The model verifies every token and keeps only the matching
   prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
