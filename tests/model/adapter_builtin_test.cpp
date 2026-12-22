@@ -1,6 +1,7 @@
 // tests/model/adapter_builtin_test.cpp - the program's own registration: every adapter the build holds, once each, DeepSeek's
 // load error and shipped profiles, and the flags each model reports as lossy. Linking the models needs the CUDA runtime,
 // so this runs where that is installed; no GPU work. ctest passes the repo's data/profiles as the first argument.
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/model/adapter.hpp"
@@ -111,6 +112,17 @@ int main(int argc, char** argv) {
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     if (const auto* q = model::find_adapter("qwen35")) {
+        auto view = std::make_shared<VirtualGguf>();
+        view->data_path = argv[0];   // mapped only, no tensor reads
+        view->meta["general.architecture"].s = "qwen35";
+        view->pack_name = "Qwen3.6-27B NVFP4";
+        gguf_register_virtual("dense-identity", view);
+        check(q->validate(GgufFile("dense-identity")) == "unsupported model: Qwen3.6-27B",
+              "the pack's own name identifies the unsupported dense release");
+        view->meta["general.name"].s = "Qwen3.8-27B";
+        check(q->validate(GgufFile("dense-identity")).find("feed_forward_length") != std::string::npos,
+              "conflicting names leave ordinary dense metadata checks in force");
+        gguf_virtual_registry().erase("dense-identity");
         auto o = q->make_options();
         check(q->max_slots() == 64 && q->pooled_slots(*o), "Qwen3.8-27B uses the shared KV pool by default");
         check(std::string(q->pretokenizer().name) == "qwen35", "Qwen3.8-27B tokenizer");

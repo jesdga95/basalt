@@ -96,6 +96,7 @@ int main(int argc, char** argv) {
     check(!dense(R"("general.base_model.0.repo_url":"https://huggingface.co/Qwen/Qwen3.6-27B")"), "explicit release provenance");
     check(dense(R"("general.name":"Qwen3.8-27B","general.base_model.0.name":"Qwen3.6 27B")"), "conflicting metadata");
     check(dense(R"("general.base_model.0.name":"Qwen3.6 27B","general.base_model.1.name":"other")"), "ambiguous merge");
+    check(dense(R"("general.base_model.0.name":"Qwen3.6 27B","general.base_model.count":2)"), "multiple declared bases");
 
     // no guessing: a shape no entry has, an architecture without one, and a pack without metadata
     check(!identify("qwen4exp", "qwen4exp", 40, 2048, 512).known, "Qwen4 shape with another expert count is Unknown");

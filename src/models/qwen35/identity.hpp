@@ -31,7 +31,8 @@ bool unsupported_27b(const Metadata& kv, const std::string& pack_name) {
     inspect(pack_name);
     inspect(field("general.name"));
     // Multiple bases describe a merge, not an unambiguous release.
-    if (field("general.base_model.1.name").empty() && field("general.base_model.1.repo_url").empty()) {
+    const auto* count = kv.get("general.base_model.count");
+    if ((!count || count->u == 1) && field("general.base_model.1.name").empty() && field("general.base_model.1.repo_url").empty()) {
         inspect(field("general.base_model.0.name"));
         inspect(field("general.base_model.0.repo_url"));
     }
