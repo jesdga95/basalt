@@ -65,6 +65,10 @@ static void early_experts() {
             const int e = 2 * (n - i - 1);
             plan.slots[i] = {e, src + e, dst + i};
         }
+        CHECK(plan.staged(0, src));
+        CHECK(!plan.staged(0, src + 1));
+        CHECK(!plan.staged(0, nullptr));
+        CHECK(!plan.staged(1, src + 1));
         plan.match(used, std::min(count, kStageExperts));
         bool taken[n] = {};
         for (int i = 0; i < n; ++i) {
@@ -82,10 +86,6 @@ static void early_experts() {
             CHECK(!slot.ready(group, i + 1, src + i));  // short first launch
             CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
         }
-        CHECK(early.staged(0, src));
-        CHECK(!early.staged(0, src + 1));
-        CHECK(!early.staged(0, nullptr));
-        CHECK(!early.staged(1, src + 1));
     }
 }
 
