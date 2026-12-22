@@ -31,6 +31,15 @@ std::function<uint64_t(int64_t)> conv_of(uint64_t row, uint64_t fixed) {
 
 int main() {
     using namespace basalt::core;
+    {   // the --kv-pool parse: on, full, auto and counts; anything else is refused with the wording
+        int64_t f = -99;
+        std::string err;
+        check(parse_kv_floor("on", f, err) && f == 0 && kv_floor_text(f) == "on", "on parses elastic");
+        check(parse_kv_floor("full", f, err) && f == kKvFloorFull && kv_floor_text(f) == "full", "full parses");
+        check(parse_kv_floor("auto", f, err) && f == kKvFloorAuto && kv_floor_text(f) == "auto", "auto parses");
+        check(parse_kv_floor("300k", f, err) && f == 300000, "a count parses");
+        check(!parse_kv_floor("banana", f, err) && !err.empty(), "anything else is refused");
+    }
     {   // the room: the pool's budget, or the card's free memory less what is placed after the floor, whichever is less
         check(kv_floor_room(100, 500, 50) == 100, "the budget bounds the room");
         check(kv_floor_room(1000, 500, 450) == 50, "what the tier needs after the floor bounds the room");

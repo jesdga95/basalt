@@ -166,7 +166,7 @@ int main() {
                   !parse_kv_floor("12x", v, e) && !parse_kv_floor("k", v, e) && !parse_kv_floor("fulll", v, e) &&
                   !parse_kv_floor("off", v, e),
               "anything else is refused");
-        check(e == "on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)", "the refusal names the values");
+        check(e == "on, full, auto or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)", "the refusal names the values");
     }
     if (fails == 0) std::printf("kv_reservoir_test: ok\n");
     return fails == 0 ? 0 : 1;
