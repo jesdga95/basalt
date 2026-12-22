@@ -685,6 +685,12 @@ private:
     basalt::model::Result solo_window(const Session& slot, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
+    bool wide_lookup() const {
+        return df_on && o.suffix_draft > 0 && o.gpus.mode == basalt::program::GpuMode::One && o.kv_disk.empty() && !o.kv_resident;
+    }
+    bool solo_allowed() const {
+        return !solo_off_ && !solo() && stages.empty() && (turns || (slots_running_ <= 1 && !read_others_));
+    }
     bool solo_enter(int b, int64_t pos);
     void solo_leave(std::string& e);
     basalt::core::SessionState* solo_bound_ = nullptr;
@@ -741,6 +747,7 @@ private:
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
+    bool trims_due() const;
     void trims_due_apply();
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
