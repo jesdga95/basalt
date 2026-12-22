@@ -264,19 +264,26 @@ bool SessionRuntime::park_current(basalt::core::ConversationCharge held, int64_t
         conversations->limit_reuse(0);
         cell_peak = session().cells_bytes(positions);
     }
-    size_t estimate = session().running_bytes() + cell_peak +
-                      live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
+    const bool local = !to_disk && !disk.enabled() && o.batch == 1 && session().document_checkpoints() &&
+                       !o.reproducible && !o.conversation_cache_prefault_mib && live_imgs.empty() && req_imgs.empty();
+    const bool give = local && can_handoff_checkpoints(checks, kept);
+    const size_t base = session().running_bytes() + cell_peak +
+                        live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
     StridesAside<ConvCheckpoint> aside(checks);   // back in the chain when the park is over, whatever it keeps
-    for (const ConvCheckpoint& c : checks) estimate += c.bytes();
+    const auto chain = park_checkpoint_bytes(checks, give);
+    size_t estimate = base + chain.image;
+    size_t allocation = base + chain.allocation;
     const auto floor = basalt::core::ConversationFloor::combine(
         basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20),
         disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     // the strides go along only to the RAM tier, and only where it has room for them beside what it and the request hold:
     // not where --conversation-cache-park-mode stream writes the park from the session
-    if (const size_t more = aside.bytes(); more && ram_on && !(disk_wants && park_prefers_stream()) &&
-                                           estimate + more + held.bytes <= conversations->prefault_room() &&
-                                           capture_admit(estimate + more, floor)) {
-        estimate += more;
+    const auto more = park_checkpoint_bytes(aside.strides, give);
+    if (more.image && ram_on && !(disk_wants && park_prefers_stream()) &&
+        estimate + more.image + held.bytes <= conversations->prefault_room() &&
+        capture_admit(allocation + more.allocation, floor)) {
+        estimate += more.image;
+        allocation += more.allocation;
         aside.put_back();
     }
     size_t warm_extra = o.conversation_cache_prefault_mib > 0
@@ -322,9 +329,7 @@ bool SessionRuntime::park_current(basalt::core::ConversationCharge held, int64_t
                           se.empty() ? "the disk tier or RAM would not take the write" : se.c_str());
     }
     // Charge a complete shared prefix once to the conversation budget.
-    // Keep the full allocation estimate for the physical RAM floor.
-    const bool local = !to_disk && !disk.enabled() && o.batch == 1 && session().document_checkpoints() &&
-                       !o.reproducible && !o.conversation_cache_prefault_mib && live_imgs.empty() && req_imgs.empty();
+    // Sharing a prefix does not reduce the capture peak.
     const bool shared = local && !session().reuses_restored_cells() && session().replaceable_segments(positions) > 0;
     size_t unused = 0;
     auto prefix = shared ? session().park_prefix(positions, kept, unused) : nullptr;
@@ -364,7 +369,7 @@ bool SessionRuntime::park_current(basalt::core::ConversationCharge held, int64_t
     if (!to_disk && !ram_room) return true;
     // Try the RAM tier after dropping its optional reserve, then the disk tier's guard floor.
     auto capture_need = [&]() {
-        return estimate - std::min(estimate, warm_credit) + park_prefault_inflight_bytes();
+        return allocation - std::min(allocation, warm_credit) + park_prefault_inflight_bytes();
     };
     if (!capture_admit(capture_need(), to_disk ? guard : floor)) {
         shed_park_pool();
@@ -381,7 +386,6 @@ bool SessionRuntime::park_current(basalt::core::ConversationCharge held, int64_t
     // dropped). The disk tier, where it can take the image, was already preferred above.
     if (!admit_parking(need, to_disk ? guard : floor, "parking", live.size(), estimate, /*shed=*/!to_disk)) return true;
     basalt::core::SavedConversation image;
-    const bool give = local && can_handoff_checkpoints(checks, kept);
     const std::vector<ConvCheckpoint> none;
     if (!capture(image, live, live_imgs, give ? none : checks, cvec_cached, err, nullptr, true,
                  shared ? kept : 0, shared && !kept)) {

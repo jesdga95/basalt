@@ -15,6 +15,7 @@
 //   5. the policy is pure: the same stamps, the same victim;
 //   6. a pool shared by every chain: sized by its bytes, never past what the chains can hold, and its victim the least
 //      recently used checkpoint across the chains, a chain's root only when nothing else is left.
+#include "basalt/core/conversation_memory.hpp"
 #include "basalt/program/conv_cache.hpp"
 #include "program/serve/park_checkpoints.hpp"
 
@@ -43,17 +44,25 @@ int run_conv_cache_test() {
         using basalt::program::serve::put_ram_image;
         std::vector<ConversationCheckpoint> checks(1);
         checks[0].ids = {7, 8};
-        checks[0].state_a.assign(8, 0);
+        checks[0].state_a.assign(1024, 0);
         checks[0].used = 42;
         checks[0].anchor = true;
         check(can_handoff_checkpoints(checks, 0) && !can_handoff_checkpoints(checks, 2),
               "only a full switch may hand off the chain");
+        const auto moved = basalt::program::serve::park_checkpoint_bytes(checks, true);
+        const auto copy = basalt::program::serve::park_checkpoint_bytes(checks, false);
+        constexpr size_t entries = sizeof(ConversationCheckpoint), floor = 4096;
+        check(moved.image == entries + checks[0].bytes() && moved.allocation == entries &&
+              conversation_memory_admit(floor + entries, moved.allocation, floor) &&
+              !conversation_memory_admit(floor + entries - 1, moved.allocation, floor) &&
+              !conversation_memory_admit(floor + entries, copy.allocation, floor),
+              "transferred payload counts toward cache capacity without needing a second copy in free RAM");
         auto* state = checks[0].state_a.data();
         ConversationCache cache(1 << 20, 2);
         size_t bytes = 0;
         check(!put_ram_image(cache, {}, 1 << 20, &checks, bytes) && checks.size() == 1 &&
               checks[0].state_a.data() == state, "refusing the image restores the outgoing chain");
-        check(put_ram_image(cache, {}, 0, &checks, bytes) && checks.empty() && bytes == cache.bytes(),
+        check(put_ram_image(cache, {}, 0, &checks, bytes) && checks.empty() && bytes == cache.bytes() && bytes == moved.image,
               "RAM park takes the entire chain and charges the saved image");
         const auto image = cache.take(0);
         check(image.checkpoints.size() == 1 && image.checkpoints[0].used == 42 &&
