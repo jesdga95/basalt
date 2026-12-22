@@ -160,7 +160,7 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split, bool
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (--kv ") + kv + (kv_host_vmm ? " --kv-host-vmm)" : ")");
+    const std::string at_kv = std::string(" (--kv ") + kv + (kv_host_vmm ? " --kv-resident host)" : ")");
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;

@@ -680,20 +680,20 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     } else if (p.kv_type == KvType::I8) {
         if (expand_fp16) {
             if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
-        } else if (!try_launch_raw_staged<I8, 32, 4, 3>(p, a, rows, G, st)) {
-            if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
+        } else if (!p.host_vmm || !try_launch_raw_staged<I8, 32, 4, 3>(p, a, rows, G, st)) {
+            if (!p.host_vmm || !try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
         }
     } else if (p.kv_type == KvType::N4) {
         if (expand_fp16) {
             if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
-        } else if (!try_launch_raw_staged<N4, 32, 4, 3>(p, a, rows, G, st)) {
-            if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
+        } else if (!p.host_vmm || !try_launch_raw_staged<N4, 32, 4, 3>(p, a, rows, G, st)) {
+            if (!p.host_vmm || !try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);
         }
     } else {
         if (expand_fp16) {
             if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
-        } else if (!try_launch_raw_staged<F8, 48, 3, 2>(p, a, rows, G, st)) {
-            if (!try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
+        } else if (!p.host_vmm || !try_launch_raw_staged<F8, 48, 3, 2>(p, a, rows, G, st)) {
+            if (!p.host_vmm || !try_launch_staged<F8, 48, 3>(p, a, rows, G, st)) launch<F8, 48, 3, 2>(a, rows, G, st);
         }
     }
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
