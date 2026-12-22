@@ -85,7 +85,7 @@ dense::Options run_options(const GgufFile& gg, int64_t max_context, int sessions
     o.kv_fp4 = kv == "nvfp4";
     o.kv_k8v5 = kv == "k8v5";
     o.kv_resident = kv_resident;
-    o.arch = is_moe(gg) ? "qwen35moe" : "qwen35";
+    o.arch = "qwen35";
     return o;
 }
 
@@ -125,7 +125,7 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
               std::string& err) {
     g.rope.scaling.freq_base = g.rope.theta;
     g.rope.scaling.orig_ctx = (double) (g.context_length > 0 ? g.context_length : 262144);
-    if (!model::resolve_rope_scaling(rope, model::rope_keys(gg, is_moe(gg) ? "qwen35moe" : "qwen35"), max_context, "basalt qwen35",
+    if (!model::resolve_rope_scaling(rope, model::rope_keys(gg, "qwen35"), max_context, "basalt qwen35",
                                      g.rope.scaling, err)) {
         err = "qwen35: " + err;
         return false;
@@ -148,7 +148,6 @@ Loaded::~Loaded() {
         const core::OnDevice on(embd_dev_id_);
         cudaFree(embd_dev_);
     }
-    if (experts_dev_) cudaFree(experts_dev_);
 }
 
 std::string Loaded::gpu_report(int card) const {
@@ -214,7 +213,6 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     for (const TensorInfo& t : gg.tensors()) tensors_[t.name] = t;
-    moe_ = is_moe(gg);
     dense::Options o = run_options(gg, req.max_context, req.sessions, req.spec, req.draft, req.vision, req.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
     // with every cell on the main card (one card, or a peer that only reads prompts' last layers), the sessions' cells
@@ -227,12 +225,7 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
                           "held, so the floor is held already", core::kv_floor_text(req.kv_floor).c_str(),
                           req.gpus.mode == program::GpuMode::Split ? "a layer split" : "--kv-resident");
     const bool want_block = o.drafter == dense::Drafter::Block, want_mtp = o.drafter == dense::Drafter::Mtp;
-    if (moe_ && (req.gpus.cards.size() > 1 || want_block)) {
-        err = "qwen35moe: one card and the pack's MTP drafter only";
-        return false;
-    }
     plan_file_ = plan_.file(path);
-    if (moe_ && !plan_experts(path, g, want_mtp, err)) return false;
     dense::BlockDrafter bd_meta;
     if (want_block && !block_meta(gg, bd_meta, g.n_embd, g.n_layers, err)) return false;
     if (want_block) bd_meta.window = (int) std::min<int64_t>(bd_meta.window, req.max_context);
@@ -359,9 +352,8 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
             !linear(gg, "mtp.attn_k", KV, H, L.k, err) || !linear(gg, "mtp.attn_v", KV, H, L.v, err) ||
             !linear(gg, "mtp.attn_output", H, AQ, L.o, err))
             return false;
-        if (moe_ ? !moe_ffn(gg, g, "mtp.", g.n_layers, L, err)
-                 : (!linear(gg, "mtp.ffn_gate", g.n_ff, H, L.gate, err) || !linear(gg, "mtp.ffn_up", g.n_ff, H, L.up, err) ||
-                    !linear(gg, "mtp.ffn_down", H, g.n_ff, L.down, err)))
+        if (!linear(gg, "mtp.ffn_gate", g.n_ff, H, L.gate, err) || !linear(gg, "mtp.ffn_up", g.n_ff, H, L.up, err) ||
+            !linear(gg, "mtp.ffn_down", H, g.n_ff, L.down, err))
             return false;
         d.present = true;
     }
@@ -576,58 +568,9 @@ bool Loaded::layer(const GgufFile& gg, const dense::Geometry& g, int il, dense::
         L.k_norm = floats(gg, p + "attn_k_norm.weight", g.head_dim, err);
         if (!L.q_norm || !L.k_norm) return false;
     }
-    if (moe_) return moe_ffn(gg, g, p, il, L, err);
     if (!linear(gg, p + "ffn_gate", g.n_ff, H, L.gate, err) || !linear(gg, p + "ffn_up", g.n_ff, H, L.up, err) ||
         !linear(gg, p + "ffn_down", H, g.n_ff, L.down, err))
         return false;
-    return true;
-}
-
-// a routed-expert layer's FFN (`p` the tensor prefix: "blk.N." or "mtp."): the shared expert's three projections (the
-// dense stack's gate, up and down), the router with the shared expert's gate as its last row, the layer's experts
-bool Loaded::moe_ffn(const GgufFile& gg, const dense::Geometry& g, const std::string& p, int il, dense::Layer& L, std::string& err) {
-    const int H = g.n_embd;
-    if (!linear(gg, p + "ffn_gate_shexp", g.n_ff, H, L.gate, err) || !linear(gg, p + "ffn_up_shexp", g.n_ff, H, L.up, err) ||
-        !linear(gg, p + "ffn_down_shexp", H, g.n_ff, L.down, err))
-        return false;
-    L.router = bf16_concat(gg, p + "ffn_gate_inp.weight", (int64_t) g.moe_experts * H, p + "ffn_gate_inp_shexp.weight", H, err);
-    L.experts = experts_dev_ + (uint64_t) il * layer_bytes_;
-    return L.router != nullptr;
-}
-
-// every layer's routed experts (then the drafter layer's, when it runs) in one device allocation, read from the pack's
-// `experts` and `mtp/experts` sections in the start's pass
-bool Loaded::plan_experts(const std::string& path, const dense::Geometry& g, bool mtp, std::string& err) {
-    core::ModelFile file;
-    core::ModelSources srcs;
-    if (!file.open(path, err)) return false;
-    core::model_sources(file, srcs);
-    layer_bytes_ = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-    const uint64_t main_bytes = layer_bytes_ * (uint64_t) g.n_layers, mtp_bytes = mtp ? layer_bytes_ : 0;
-    if (srcs.experts.bytes != main_bytes || (mtp && srcs.mtp_experts.bytes != layer_bytes_)) {
-        err = "qwen35moe: the pack's experts are " + std::to_string((unsigned long long) srcs.experts.bytes) + " bytes (" +
-              std::to_string((unsigned long long) srcs.mtp_experts.bytes) + " for the drafter's), the model needs " +
-              std::to_string((unsigned long long) main_bytes) + " (" + std::to_string((unsigned long long) layer_bytes_) + ")";
-        return false;
-    }
-    if (cudaMalloc((void**) &experts_dev_, main_bytes + mtp_bytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "qwen35moe: out of device memory for " + std::to_string((unsigned long long) ((main_bytes + mtp_bytes) >> 20)) +
-              " MiB of experts";
-        return false;
-    }
-    const auto add = [&](const core::FileRange& r, uint64_t at) {
-        core::LoadItem it;
-        it.file = plan_file_;
-        it.off = r.offset;
-        it.bytes = r.bytes;
-        it.dev = experts_dev_ + at;
-        cudaGetDevice(&it.device);
-        plan_.add(it);
-    };
-    add(srcs.experts, 0);
-    if (mtp) add(srcs.mtp_experts, main_bytes);
-    dev_bytes_ += main_bytes + mtp_bytes;
     return true;
 }
 
@@ -685,23 +628,6 @@ bool Loaded::block_drafter(const GgufFile& gg, dense::BlockDrafter& d, int H, in
     }
     d.present = true;
     return true;
-}
-
-// two BF16 tensors of different sizes in one buffer, the first then the second (a router's rows, then one more row)
-const uint16_t* Loaded::bf16_concat(const GgufFile& gg, const std::string& a, int64_t ea, const std::string& b, int64_t eb,
-                            std::string& err) {
-    const TensorInfo* ta = need(gg, a, kTypeBf16, ea, err);
-    const TensorInfo* tb = ta ? need(gg, b, kTypeBf16, eb, err) : nullptr;
-    if (!tb) return nullptr;
-    void* d = take(tensor_payload_bytes(*ta) + tensor_payload_bytes(*tb), a, err);
-    if (!d) return nullptr;
-    uint64_t at = 0;
-    for (const TensorInfo* t : {ta, tb}) {
-        queue(gg, *t, (char*) d + at);
-        at += tensor_payload_bytes(*t);
-    }
-    dev_bytes_ += at;
-    return (const uint16_t*) d;
 }
 
 const uint16_t* Loaded::bf16(const GgufFile& gg, const std::string& name, int64_t elems, std::string& err) {

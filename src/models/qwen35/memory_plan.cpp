@@ -76,7 +76,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = err;
         return;
     }
-    const bool moe = is_moe(gg);
     dense::Options o = run_options(gg, ask.context, req.sessions, req.spec, req.draft, req.vision, ask.kv, req.kv_resident,
                                    req.diag_mtp_drafter);
     o.kv_pool = o.kv_resident == 0;
@@ -107,27 +106,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.weights = core::cuda_malloc_bytes(c.weights);
     const bool mtp = o.drafter == dense::Drafter::Mtp;
     uint64_t copies = 0;   // the forms make_model adds once the start's checks below have passed
-    if (moe) {
-        // every routed expert on the card, in one allocation (plan_experts), and each layer's table of their addresses
-        const uint64_t layer = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff) * (uint64_t) g.moe_experts;
-        const uint64_t layers = (uint64_t) g.n_layers + (mtp ? 1 : 0);
-        c.weights += core::cuda_malloc_bytes(layer * layers);
-        copies += layers * core::cuda_malloc_bytes((uint64_t) g.moe_experts * 8);
-        // the decode windows' Q8_0 planes copies of the layers' projections (decode_planes)
-        for (const TensorInfo& t : gg.tensors()) {
-            const bool stack = t.name.starts_with("blk.") || (mtp && t.name.starts_with("mtp."));
-            if (stack && t.shape.size() == 2 && on_card(t.name, o, 0, g.n_layers) && !t.name.ends_with("ffn_gate_inp.weight") &&
-                !t.name.ends_with("ffn_gate_inp_shexp.weight"))
-                copies += core::cuda_malloc_bytes(dense::q8_planes_bytes((int) t.type, (int64_t) t.shape[1], (int64_t) t.shape[0]));
-        }
-        // and the drafter's head as NVFP4 planes of its listed tokens (an F8 head)
-        const TensorInfo* head = gg.find("output.weight");
-        if (mtp && head && (int) head->type == 44) {
-            const int64_t nv = dense::mtp_head_rows(44, (int64_t) head->shape[1], g.n_vocab);
-            if (nv < g.n_vocab && kernels::nvfp4p::fits(nv, (int64_t) head->shape[0]))
-                copies += core::cuda_malloc_bytes(kernels::nvfp4p::bytes(nv, (int64_t) head->shape[0])) + core::cuda_malloc_bytes(16);
-        }
-    }
     if (o.drafter == dense::Drafter::Block) {   // the block drafter's copies for decode windows (decode_drafter)
         for (const TensorInfo& t : gg.tensors()) {
             if (t.shape.size() != 2 || !t.name.starts_with("dflash.")) continue;
