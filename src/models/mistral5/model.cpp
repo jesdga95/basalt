@@ -581,6 +581,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.vram_reserve_mib = reserve_mib_;   // the floor the tier's copies never grow into
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
+    s.peer_split = req.gpus.cards.size() > 2;   // with several second cards, each holds a share of every layer
     // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
     if (req.gpus.cards.size() == 2 && !req.peer_reserve_given && req.peer_reserves_mib.empty() &&
         req.peer_reserve_mib == model::flag_default::peer_reserve_mib && !req.resident_budget && req.diag_tier_ram < 0) {
