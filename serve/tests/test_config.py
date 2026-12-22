@@ -680,7 +680,7 @@ class SlotContext(unittest.TestCase):
         here."""
         _, _, file_words, cli_words = parse(["--max-running", "4", "--max-context", "65536"])
         self.assertNotIn("--kv-pool", file_words + cli_words)
-        for given in ("full", "300000", "300k", "1M"):
+        for given in ("full", "auto", "300000", "300k", "1M"):
             a, _, _, cli_words = parse(["--kv-pool", given])
             self.assertEqual(a.kv_pool, given)
             self.assertEqual(flag_value(cli_words, "--kv-pool"), given)
@@ -691,7 +691,7 @@ class SlotContext(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 with contextlib.redirect_stderr(err):
                     parse(["--kv-pool", bad])
-            self.assertIn(f"argument --kv-pool: expected on, full or a count of tokens (300000, 300k, 1M; k is x1000, M is "
+            self.assertIn(f"argument --kv-pool: expected on, full, auto or a count of tokens (300000, 300k, 1M; k is x1000, M is "
                           f"x1000000), not {bad!r}", err.getvalue())
         for given, word in ((True, "on"), ("full", "full"), (300000, "300000"), ("300k", "300k"), ("1M", "1M")):
             (a, _, file_words, _), = model_settings(build_parser(), ["--config", conf({"models": [{"model": "a.basalt", "max-running": 2, "kv-pool": given}]})])

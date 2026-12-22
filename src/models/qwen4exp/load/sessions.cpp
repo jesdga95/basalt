@@ -271,10 +271,10 @@ int sessions(Context& context) {
         std::vector<int> devs;
         ~KvReservoirGuard() { for (const int d : devs) basalt::core::KvArena::set_card_reservoir(d, nullptr); }
     } kv_reservoir_guard;
-    if (o.kv_floor != 0 && (kv_floor <= 0 || !basalt::core::vmm::supported())) {
+    if (basalt::core::kv_floor_held(o.kv_floor) && (kv_floor <= 0 || !basalt::core::vmm::supported())) {
         basalt::log::info("basalt kv", "qwen4exp: --kv-pool %s: every session's KV is allocated whole at start and held, so "
                              "the floor is held already", basalt::core::kv_floor_text(o.kv_floor).c_str());
-    } else if (o.kv_floor != 0) {
+    } else if (basalt::core::kv_floor_held(o.kv_floor)) {
         for (size_t k = 0; k <= stages.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const basalt::core::OnDevice on_k(dev);

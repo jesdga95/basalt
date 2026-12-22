@@ -278,7 +278,7 @@ bool split_cards(const model::MemoryAsk& ask, const Options& o, const core::Mode
     // cache leaves above the slots a token needs (the start's hold_pool_floor)
     std::vector<model::KvFloorLaid> laid(p.cards.size());
     const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
-    if (o.kv_floor != 0 && floor > 0 && p.why.empty()) {
+    if (core::kv_floor_held(o.kv_floor) && floor > 0 && p.why.empty()) {
         std::vector<model::KvFloorAt> at;
         for (size_t i = 0; i < p.cards.size(); ++i) {
             const int lo = cut.first[i], end = i + 1 < cut.first.size() ? cut.first[i + 1] : (int) g.n_layers;
@@ -660,7 +660,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // (with the whole context backed at start, the floor is held already)
         const int64_t least = g.n_expert_used * g.n_layers;
         const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
-        if (o.kv_floor != 0 && o.kv_floor != core::kKvFloorAuto && kv_floor_elastic > 0) {
+        if (core::kv_floor_held(o.kv_floor) && kv_floor_elastic > 0) {
             model::KvFloorAt fc = floor_at(o, g, draft_ptr, kv_floor_elastic, want, 0, -1, "");
             // the room the start's hold finds (pool_floor_room): its free memory above the reserve and the headroom, and the
             // cache down to the lowest segment that leaves a prompt loan its slots (lowest_cut); the cache's own size cancels

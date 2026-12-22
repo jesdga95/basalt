@@ -39,7 +39,7 @@ bool Engine::park_frees_vram(int side) const {
 // was sized as without a floor: a floor that fits the free memory beside it leaves the placement as it is, a larger one
 // takes the cache's tail, as the conversations it stands for would.
 bool Engine::hold_pool_floor(std::string& e) {
-    if (o.kv_floor == 0 || kv_floor <= 0 || kv_pools.empty() || kv_pools[0]->reservoir.floor_pages() > 0) return true;
+    if (!basalt::core::kv_floor_held(o.kv_floor) || kv_floor <= 0 || kv_pools.empty() || kv_pools[0]->reservoir.floor_pages() > 0) return true;
     const int n = std::max(o.batch, 1);
     const uint64_t gran = basalt::core::vmm::granularity();
     // the cells a conversation of p positions holds: a slot's positions and its next window, the solo session's as it grows
