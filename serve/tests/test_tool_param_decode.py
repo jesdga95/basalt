@@ -57,6 +57,13 @@ class ParseToolCall(unittest.TestCase):
                 "<parameter=one>\n42\n</parameter>\n</function>")
         self.assertEqual(parse_tool_call(body, TOOL).arguments, {"path": "notes/x.txt", "one": "42"})
 
+    def test_non_dict_properties_does_not_crash(self):
+        from serve.tool_calls import _tool_properties
+        for bad in (["a"], "foo", 1, True):
+            with self.subTest(properties=bad):
+                self.assertEqual(_tool_properties({"name": "f", "parameters": {"type": "object", "properties": bad}}),
+                                 {})
+
 
 class StreamedCall(unittest.TestCase):
     def run_parser(self, text, step):
@@ -213,15 +220,20 @@ class StringOrObjectUnion(unittest.TestCase):
             self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [wanted], step)
 
     def test_raw_text_keeps_type(self):
-        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}", ""):
+        for value in ("a\n\n## b", "true", "42", "null", "[1]", "text with {braces}",
+                      "{", "{ and } are\nbraces", "{draft} the README is out of date", "{{name}}", ""):
             self.check([value], value)
         self.check(['"{text}"'], "{text}")
+
+    def test_brace_leading_raw_text_keeps_reopened_tag(self):
+        self.check(["{draft}", "second"], "{draft}\n</parameter>\n<parameter=message>\nsecond")
 
     def test_object_keeps_type(self):
         self.check(['{"type": "stop"}'], {"type": "stop"})
         self.check(['{"type": "approve"}'], {"type": "approve"})
         # Repeated objects close separately, preserving the final object's type.
         self.check(['{"type": "stop"}', '{"type": "approve"}'], {"type": "approve"})
+        self.check(['{ "type": "stop" }', '{ "type": "approve" }'], {"type": "approve"})
 
     def test_escaped_ref_resolves_to_decoded_key(self):
         for ref, name in (("a~1b", "a/b"), ("a~0b", "a~b"), ("a~01b", "a~1b")):

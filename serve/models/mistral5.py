@@ -11,11 +11,13 @@ the tools and the settings ahead of the first user turn. Consecutive user messag
 assistant messages one reply, their texts a blank line apart, as the release's request normalizer aggregates them. Each
 piece of text is tokenized on its own, as the instruct tokenizer encodes each, and control-token text inside it is
 text. A picture in a user turn is one `[IMG]` the server expands to the engine's rows (the engine hands back the whole
-block, its breaks and its end included).
+block, its breaks and its end included); a turn of text and then one picture renders the picture first, as the instruct
+tokenizer orders them.
 """
 from __future__ import annotations
 
 import json
+import math
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -32,6 +34,7 @@ CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
 TURN_JOIN = "\n\n"                    # between the texts of consecutive messages of one role
+JSON_VALUE = {"anyOf": [{"type": "object"}, {"type": "array"}]}      # the settings' schema for a json_object format
 HOLD = (THINK, THINK_END, CALL, ARGS, EOS)
 _CALL_HOLD = (CALL, EOS)
 
@@ -47,21 +50,27 @@ def _text(content) -> list:
         if part.get("type") == "image":
             out.append(None)
         elif part.get("text"):
-            if out and isinstance(out[-1], str):
-                out[-1] += part["text"]           # text parts join, as the instruct tokenizer reads them
-            else:
-                out.append(part["text"])
-    return out
+            out.append(part["text"])
+    return _joined(out, "")
 
 
-def _join(out: list, pieces: list) -> None:
-    """Add one message's pieces to its turn's: a blank line between its text and the text right before it; none after a
-    picture or a thinking block."""
-    for n, p in enumerate(pieces):
-        if isinstance(p, str) and out and isinstance(out[-1], str):
-            out[-1] += (TURN_JOIN if n == 0 else "") + p
+def _joined(pieces: list, separator: str) -> list:
+    """One tokenization span per text run. Parts touch within a message, messages have a blank
+    line between them, and a picture or thinking block ends a run."""
+    if len(pieces) < 2:
+        return pieces
+    out, pending = [], []
+    for p in pieces:
+        if isinstance(p, str):
+            pending.append(p)
         else:
+            if pending:
+                out.append(separator.join(pending))
+                pending.clear()
             out.append(p)
+    if pending:
+        out.append(separator.join(pending))
+    return out
 
 
 def _tool(t: dict) -> dict:
@@ -88,7 +97,7 @@ class Mistral5Template:
         return self.render_spans(messages, tools, **kwargs)[0]
 
     def render_spans(self, messages, tools=None, add_generation_prompt=True, enable_thinking=None, reasoning_effort=None,
-                     preserve_thinking=True, **_) -> tuple[str, list, list]:
+                     preserve_thinking=True, json_schema=None, **_) -> tuple[str, list, list]:
         effort = "low" if enable_thinking is False else (reasoning_effort or "high")
         if effort not in EFFORTS:
             raise frontend.TemplateRequestError(f"reasoning_effort {effort!r}: use one of {', '.join(EFFORTS)}")
@@ -100,6 +109,8 @@ class Mistral5Template:
         def data(t):
             if t:
                 segs.append((t, False))
+        if not any(m.get("role") == "user" for m in messages):      # the tools and settings lead a user turn: without one,
+            messages = frontend.place_late_system(messages, False)  # the system messages after the first are it
         users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
         last_user = users[-1] if users else -1
         head_done = False
@@ -123,12 +134,15 @@ class Mistral5Template:
                         data(json.dumps([_tool(t) for t in tools], ensure_ascii=False))
                         ctl(TOOLS_END)
                     ctl(SETTINGS)
-                    data(json.dumps({"reasoning_effort": effort}, ensure_ascii=False))
+                    settings = {"reasoning_effort": effort}
+                    if json_schema is not None:          # the settings' names in order, as the instruct tokenizer sorts them
+                        settings = {"json_schema": json_schema, **settings}
+                    data(json.dumps(settings, ensure_ascii=False))
                     ctl(SETTINGS_END)
                     head_done = True
-                pieces: list = []
-                for u in run:
-                    _join(pieces, _text(u.get("content")))
+                pieces = _joined([p for u in run for p in _text(u.get("content"))], TURN_JOIN)
+                if len(pieces) > 1 and pieces[-1] is None and all(isinstance(p, str) for p in pieces[:-1]):
+                    pieces = [None, *pieces[:-1]]       # text and then its one picture: the picture leads
                 ctl(INST)
                 for p in pieces:
                     if p is None:
@@ -142,10 +156,11 @@ class Mistral5Template:
                     rc = a.get("reasoning_content")
                     if rc and (preserve_thinking is not False or n > last_user):
                         pieces.append((rc,))
-                    if None in _text(a.get("content")):
+                    parts = _text(a.get("content"))
+                    if None in parts:
                         raise frontend.TemplateRequestError("an assistant message cannot hold an image")
-                    text = "".join(p for p in _text(a.get("content")) if p)
-                    _join(pieces, [text] if text else [])
+                    pieces.extend(parts)
+                pieces = _joined(pieces, TURN_JOIN)
                 if pieces and isinstance(pieces[-1], str):
                     pieces[-1] = pieces[-1].rstrip(" ")
                 for p in pieces:
@@ -167,7 +182,7 @@ class Mistral5Template:
                 ctl(RESULTS)
                 for p in _text(m.get("content")):
                     if p is None:
-                        ctl(IMAGE)               # a picture in a result keeps its place, like one in a user turn
+                        ctl(IMAGE)               # a picture in a result keeps its place
                     else:
                         data(p)
                 ctl(RESULTS_END)
@@ -183,6 +198,13 @@ class Mistral5Template:
         return "".join(texts), plain, cuts[:-1]
 
 
+def _finite_number(raw: str) -> float:
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("non-finite tool argument")
+    return value
+
+
 class Mistral5Parser:
     """Incremental parser of the model's text. `state` is "reasoning", "content" or "call". The model opens its thinking
     with [THINK] and closes it with [/THINK]; a call is [TOOL_CALLS]NAME[ARGS] then its arguments as one JSON object,
@@ -195,6 +217,8 @@ class Mistral5Parser:
         self.call: ToolCall | None = None
         self.name_done = False
         self._args: list[str] = []
+        self._in_str = False              # inside a JSON string of the call's arguments (its text is data, never a marker)
+        self._esc = False
         self.lead = True                  # nothing of the answer written yet: leading newlines are format
 
     def _emit(self, out: list, kind: str, text: str) -> None:
@@ -207,17 +231,45 @@ class Mistral5Parser:
             self.lead = False
         out.append(Event(kind, text))
 
-    def _end_call(self, out: list) -> None:
+    def _end_call(self, out: list, cut: bool = False) -> None:
+        """The call in flight ends here. `cut`: the token cap ended the output inside it, and a call that is not whole
+        is dropped."""
         raw = "".join(self._args).strip()
         try:
-            args = json.loads(raw) if raw else {}
+            args = json.loads(raw, parse_float=_finite_number, parse_constant=_finite_number)
         except ValueError:
             args = None
         if isinstance(args, dict):
+            # A client cannot retract a streamed call if the arguments later turn out to be plain text.
+            if self.stream_tools:
+                out.append(Event("tool_start", call=self.call))
+                out.append(Event("tool_args", raw, call=self.call))
             out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
-        else:                             # arguments that do not parse: the text as the model wrote it
+        elif not cut:                     # arguments that do not parse: the text as the model wrote it
             self._emit(out, "content", CALL + self.call.name + ARGS + raw)
         self.call, self.name_done, self._args = None, False, []
+        self._in_str = self._esc = False
+
+    def _next_call(self, buf: str) -> int:
+        """Where the next call starts in a call's arguments: the first [TOOL_CALLS] outside a JSON string (-1: none).
+        The same characters inside a string are the arguments' own text, as when a tool is given code that quotes them.
+        Keeps the string state across calls of this method for the text it has passed."""
+        in_str, esc = self._in_str, self._esc
+        for i, c in enumerate(buf):
+            if in_str:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    in_str = False
+            elif c == '"':
+                in_str = True
+            elif c == "[" and buf.startswith(CALL, i):
+                self._in_str, self._esc = False, False
+                return i
+        self._in_str, self._esc = in_str, esc
+        return -1
 
     def _step(self, out: list) -> bool:
         buf = self.buf
@@ -255,15 +307,11 @@ class Mistral5Parser:
             self.call = ToolCall(buf[:at].strip(), {})
             self.name_done = True
             self.buf = buf[at + len(ARGS):]
-            if self.stream_tools:
-                out.append(Event("tool_start", call=self.call))
             return True
-        nxt = buf.find(CALL)
+        nxt = self._next_call(buf)
         piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
         if piece:
             self._args.append(piece)
-            if self.stream_tools:
-                out.append(Event("tool_args", piece, call=self.call))
         self.buf = buf[len(piece):]
         if nxt >= 0:
             self._end_call(out)
@@ -278,18 +326,18 @@ class Mistral5Parser:
             pass
         return out
 
-    def finish(self) -> list:
+    def finish(self, capped: bool = False) -> list:
+        """End of generation. `capped`: the token cap ended the output, so a call it cut is dropped, not sent as text."""
         out: list = []
         while self._step(out):
             pass
         if self.state == "call":
             if self.name_done:
                 self._args.append(self.buf)
-                self.buf = ""
-                self._end_call(out)
-            else:
+                self._end_call(out, cut=capped)
+            elif not capped:
                 self._emit(out, "content", CALL + self.buf)
-                self.buf = ""
+            self.buf = ""
             self.state = "content"
         if self.buf:
             self._emit(out, self.state if self.state != "call" else "content", self.buf)
@@ -309,6 +357,8 @@ class Mistral5(Dialect):
     in_engine_vision = True
     vision_layers_key = "mistral5.vision.block_count"
     none_effort = True                # thinking off renders as the lowest level, and the model still opens its block
+    capped_finish = True
+    late_system = True                # the instruct tokenizer writes a system prompt wherever the conversation holds one
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
@@ -317,6 +367,13 @@ class Mistral5(Dialect):
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}.get(level, level)
+
+    def format_kwargs(self, response_format):
+        """The schema the settings state for a JSON response format: the request's own, or any object or array."""
+        kind = response_format.get("type") if isinstance(response_format, dict) else None
+        if kind == "json_schema":
+            return {"json_schema": response_format["json_schema"]["schema"]}
+        return {"json_schema": JSON_VALUE} if kind == "json_object" else {}
 
     def template(self, source):
         return Mistral5Template()

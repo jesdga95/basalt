@@ -47,7 +47,18 @@ python3 tools/convert/convert.py --checkpoint DeepSeek-V4.1-Flash-1214 --stream-
 
 ### Community STQ packs
 
-STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw while keeping a Q8_0 trunk, Q6_K output head, Q5_K Engram table (read from disk), Q8_0 DSpark drafter and vision projector. Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) ([precision](../precision/deepseek41.md#where-each-stage-rounds)):
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs use Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) to reduce loaded RAM + VRAM footprint while keeping KLD low (see measured WikiText-2 KLD and sizes in [precision](../precision/deepseek41.md#1214-stq-packs)).
+
+**1214 checkpoint packs** — directly quantized from `deepseek-ai/DeepSeek-V4.1-Flash-1214`, keeping the native `MXFP8/BF16` trunk, `BF16` vision projector, `Q8_0` DSpark drafter and a `Q6_K` Engram table (`150.2 GiB`, streamed directly from NVMe with `--ple-io direct`, `0 GiB` RAM). Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) ([precision](../precision/deepseek41.md#1214-stq-packs)):
+
+| Pack | Routed experts avg bpw | Disk *(incl. `150.2 GiB` Engram)* | Loaded (RAM + VRAM) | Target system RAM |
+|---|---:|---:|---:|---|
+| `DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt` | 3.25 | 374.4 GiB | ~217 GiB | 256 GB+ / multi-GPU |
+| `DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt` | 2.75 | 342.8 GiB | ~185 GiB | 192 to 256 GB |
+| `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` | 2.25 | 311.1 GiB | ~154 GiB | 192 GB |
+| `DeepSeek-V4.1-Flash-1214-STQ-1.750bpw.basalt` | 1.75 | 279.5 GiB | 122.1 GiB | 128 to 192 GB (Linux) |
+
+**1017 checkpoint packs** — Q8_0 trunk, Q6_K output head, Q5_K Engram table (read from disk), Q8_0 DSpark drafter and vision projector. Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) ([precision](../precision/deepseek41.md#against-the-bf16-reference)):
 
 | Pack | Routed experts avg bpw | Disk | Loaded (RAM + VRAM) | System RAM |
 |---|---:|---:|---:|---|
@@ -57,9 +68,9 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert ind
 Run on one GPU, two GPUs in `split` mode (matched pairs), or two or more GPUs in `peer` mode (asymmetric pairs or 3+ cards):
 
 ```sh
-bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt
-bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 --gpu-mode split
-bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 --gpu-mode peer
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --ple-io direct
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode split --ple-io direct
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
 ## Memory
@@ -148,6 +159,26 @@ modes it runs.
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.
+
+## Tool calls
+
+With tools offered, the server discards a DSML call block whose first parameter has no enclosing invocation.
+Text after the block remains visible. An unrecognized opening marker can still arrive as text. Never execute
+tool syntax extracted from prose. Use the API's structured calls and validate the tool name and arguments.
+
+Use `tool_choice: "required"` only on turns that must call a tool. With automatic choice, prose remains valid.
+Setting `strict: true` enables the tools grammar when it is off. It adds no second grammar when already on.
+`--force-call-on-reopen` applies to block-based thinking dialects and has no effect here.
+
+### A reply that opens with `</think>`
+
+With thinking on, a reply may start with a close tag. The server holds the text after it until it can tell an empty
+thinking block from reasoning that started late: a second `</think>` makes the held text the reasoning, and a call or
+the end of the reply releases it as the answer. Leading whitespace before the first tag counts as no reasoning.
+The tag cannot settle every case, so the characters around the second one decide. A tag between quotes or backticks,
+or with a space on both sides or a space before it and punctuation after it (`the </think> tag`, `Use </think>.`), is
+a literal tag in the answer, and the text before it stays in the answer. A space on one side only, or none, ends the
+reasoning. A genuinely empty block with no later boundary holds its answer until the reply ends.
 
 ## Drafting
 

@@ -6,10 +6,14 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
+
+namespace bk = basalt::kernels;
 
 namespace basalt::models::mistral5 {
 
@@ -17,6 +21,10 @@ model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (m_.tp2()) {   // a tensor pair runs one slot: its windows are the session's own (decode_window)
+        err = "--gpu-mode tensor runs no batch windows";
+        return false;
+    }
     if (stale_ && r.pos > 0) {
         err = "a failed read left the conversation's state unknown: start it over";
         return false;
@@ -43,7 +51,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         err = "a batch window of " + std::to_string(v.w.rows) + " rows (at most " + std::to_string(b.w.R) + ")";
         return false;
     }
-    if (!m_.experts()->begin_window(stream_, err)) return false;
+    if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
     for (int i = 0; i < v.n; ++i) {
@@ -54,7 +62,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
     }
-    key.push_back(any_head_ ? 1u : 0u);
+    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
@@ -85,7 +93,9 @@ void Session::stage_row_kv(int slot, bool mtp) {
     GdpSeg* gs = b.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Session& t = *segs_[i].s;
-        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
+        // a one-row segment cannot be rolled back (the next call keeps its row), so its scan updates the kept state in place
+        gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, segs_[i].rows == 1 ? t.gs_ : t.gs_win_, segs_[i].row0,
+                       segs_[i].rows};
     }
     cudaMemcpyAsync(b.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, stream_);
 }
@@ -94,6 +104,7 @@ void Session::stage_row_kv(int slot, bool mtp) {
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     Work& w = m_.batch().w;
     try {
+        const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
         body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
     } catch (const std::exception& e) {
@@ -114,6 +125,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     win_pos_ = r.pos;
     win_rows_ = sg.rows;
+    win_inplace_ = sg.rows == 1;
     win_row0_ = sg.row0;
     win_tok_.assign(r.tokens, r.tokens + r.n_tokens);
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
@@ -128,6 +140,57 @@ void Session::batch_take(const model::BatchView& v, int i) {
 
 const int32_t* Session::batch_draw(const model::BatchView& v, int i, std::string& err) {
     return draw(v.reqs[i], 0, v.head[i], v.stream, err);
+}
+
+// Slot i's sampler settings, for every slot of the window, when all of them can draw in one call: each has one row and one
+// head row, a request that samples (no history, no bias or mask of its own, nothing drawn, no xtc), a list past the narrow path,
+// and the same settings as slot 0 but for its seed and draw index. Each slot's pick is then the one its own call makes.
+bool Session::batch_draw_rows(const model::BatchView& v) {
+    bk::SamplerParams* own = m_.batch().rows_p;
+    const model::BatchWindow::Seg& s0 = v.w.segs[0];
+    for (int i = 0; i < v.n; ++i) {
+        const model::DecodeRequest& r = v.reqs[i];
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        if (v.head[i] != 1 || sg.rows != 1 || sg.row0 != s0.row0 + i || r.sampling == nullptr ||
+            (r.history != nullptr && r.history_len > 0))
+            return false;
+        own[i] = *r.sampling;
+        own[i].logit_bias = static_cast<Session*>(v.ss[i])->draws_.bias();
+        if (!bk::sampler_rows_batchable(own[i]) || bk::sampler_list_len(own[i].top_k, g_.n_vocab) <= bk::kSamplerNarrowMax ||
+            (i > 0 && !bk::sampler_rows_share(own[0], own[i])))
+            return false;
+    }
+    return true;
+}
+
+bool Session::batch_draw_together(const model::BatchView& v) { return v.n >= 2 && batch_draw_rows(v); }
+
+// Every slot's pick in one wide sampler call over the window's rows (each slot's logits are still copied to its own too).
+bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    BatchScratch& bs = m_.batch();
+    const bk::SamplerParams* own = bs.rows_p;   // as batch_draw_together left them
+    uint64_t ids[2 * kBatchCap] = {};
+    for (int i = 0; i < v.n; ++i) {
+        Session& s = *static_cast<Session*>(v.ss[i]);
+        ids[i] = own[i].seed;
+        ids[kBatchCap + i] = own[i].counter;
+        s.history_len_ = 0;   // as draw() leaves them
+        s.sampling_ = own[i];
+    }
+    bk::SamplerParams shared = own[0];
+    shared.row_seeds = bs.draw_ids;
+    shared.row_counters = bs.draw_ids + kBatchCap;
+    if (cudaMemcpyAsync(bs.draw_ids, ids, sizeof(ids), cudaMemcpyHostToDevice, v.stream) != cudaSuccess) {
+        err = "the pick failed";
+        return false;
+    }
+    bk::sample_tokens(bs.logits + (size_t) v.w.segs[0].row0 * g_.n_vocab, v.n, g_.n_vocab, nullptr, 0, shared, bs.picks, v.stream);
+    if (cudaMemcpyAsync(bs.picks_h, bs.picks, (size_t) v.n * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+        err = "the pick failed";
+        return false;
+    }
+    for (int i = 0; i < v.n; ++i) picks[i] = bs.picks_h + i;
+    return true;
 }
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {

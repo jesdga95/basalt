@@ -8,6 +8,7 @@
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -157,6 +158,52 @@ int main() {
                 want_s.push_back(a / (1 + std::exp(-a)) * b);
             }
         report("swiglu_clamped strided", got, want_s, 1e-4);
+        // swiglu_clamped_q8_1: bitwise identical to swiglu_clamped + native_quantize_q8_1 at real shared-expert width.
+        {
+            const int sh_w = 2304;
+            for (int nt : {1, 6, 8}) {
+                const int64_t n = (int64_t) nt * sh_w;
+                std::vector<float> sg((size_t) n), su((size_t) n);
+                for (int64_t i = 0; i < n; ++i) {
+                    sg[(size_t) i] = nrm(local);
+                    su[(size_t) i] = nrm(local);
+                }
+                // Include an all-zero block to verify zero-scale handling.
+                for (int i = 0; i < 32; ++i) sg[(size_t) i] = 0.f, su[(size_t) i] = 0.f;
+                float *dsg = up(sg), *dsu = up(su), *dsh = nullptr;
+                void *dq_ref = nullptr, *dq_fused = nullptr;
+                const size_t qb = basalt::kernels::native_q8_1_bytes(sh_w, nt);
+                cudaMalloc(&dsh, (size_t) n * sizeof(float));
+                cudaMalloc(&dq_ref, qb);
+                cudaMalloc(&dq_fused, qb);
+                cudaMemsetAsync(dq_ref, 0xA5, qb, S);
+                cudaMemsetAsync(dq_fused, 0x5A, qb, S);
+                basalt::kernels::swiglu_clamped(dsg, dsu, limit, dsh, 1, n, n, S);
+                basalt::kernels::native_quantize_q8_1(dsh, dq_ref, sh_w, nt, S);
+                basalt::kernels::swiglu_clamped_q8_1(dsg, dsu, limit, dq_fused, n, S);
+                const auto b_ref = down(static_cast<const uint8_t*>(dq_ref), qb);
+                const auto b_fused = down(static_cast<const uint8_t*>(dq_fused), qb);
+                const bool bit_same = std::memcmp(b_ref.data(), b_fused.data(), qb) == 0;
+                if (!bit_same) ++fails;
+                std::printf("  %-24s T=%d  %s (%zu bytes)\n", "swiglu_clamped_q8_1", nt,
+                            bit_same ? "BITWISE OK" : "FAIL", qb);
+                if (nt == 6) {
+                    float* d_deq = nullptr;
+                    cudaMalloc(&d_deq, (size_t) n * sizeof(float));
+                    basalt::kernels::dequant_q8_1_rows(dq_fused, d_deq, n, S);
+                    const auto deq = down(d_deq, (size_t) n);
+                    std::vector<double> want_q((size_t) n);
+                    for (int64_t i = 0; i < n; ++i) {
+                        const double a = std::min((double) sg[(size_t) i], (double) limit);
+                        const double b = std::min(std::max((double) su[(size_t) i], -(double) limit), (double) limit);
+                        want_q[(size_t) i] = a / (1.0 + std::exp(-a)) * b;
+                    }
+                    report("swiglu_clamped_q8_1 deq", deq, want_q, 0.1);
+                    cudaFree(d_deq);
+                }
+                cudaFree(dsg); cudaFree(dsu); cudaFree(dsh); cudaFree(dq_ref); cudaFree(dq_fused);
+            }
+        }
         cudaFree(dg); cudaFree(du); cudaFree(dgs); cudaFree(dus); cudaFree(dh);
     }
     {   // bf16_rows_dot (the GDN gates' and the selector's projections)
@@ -673,7 +720,93 @@ int main() {
             tie_diff += tied.tokens[i] != i - 1 || tied.parent[i] != 0 || tied.depth[i] != 1 || tied.mask[i] != (1u | (1u << i));
         std::printf("candidate_tree          stable tied frontier differences: %d\n", tie_diff);
         if (tie_diff) ++fails;
+        // the tree from every pair's dots at once (the pairs scratch) against the tree alone, bit for bit: the tied rows
+        // above, then random rows at several candidate counts, depths, node counts and depth scales, with missing
+        // candidates and a missing anchor
+        {
+            const auto same_tree = [&](int top, int depth, int nodes, const float* us, const float* cs, const int32_t* anc) {
+                float* dpairs = nullptr;
+                cudaMalloc(&dpairs, basalt::kernels::candidate_path_pair_floats(depth, top) * 4);
+                DraftTree t[2];
+                for (int f = 0; f < 2; ++f) {
+                    cudaMemset(dtree, 0xff, sizeof(DraftTree));
+                    basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, anc, depth, nodes,
+                                                    dtree, S, us, cs, f ? dpairs : nullptr);
+                    t[f] = down(dtree, 1)[0];
+                }
+                cudaFree(dpairs);
+                return std::memcmp(&t[0], &t[1], sizeof(DraftTree)) == 0;
+            };
+            int bad = !same_tree(K, P, 32, nullptr, nullptr, da), cases = 1;
+            // A tie across the warp boundary: candidate 31 in lane 31 beats candidate 32 in lane 0.
+            const int32_t missing = -1;
+            for (int k = 0; k < 31; ++k) std::memcpy(&lp[2 + 2 * k], &missing, sizeof(missing));
+            cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+            bad += !same_tree(33, 1, 5, nullptr, nullptr, da);
+            ++cases;
+            int32_t* dnone = up(std::vector<int32_t>{-1});
+            // Cover both the short block and the full 15 positions of a Glimmer tree.
+            constexpr int tree_depth = 15;
+            lp.resize((size_t) tree_depth * basalt::kernels::kLogprobStride);
+            h.resize((size_t) tree_depth * R);
+            cudaFree(dlp);
+            cudaFree(dh);
+            dlp = up(lp);
+            dh = up(h);
+            for (int top : {8, 16, 64})
+                for (int holes = 0; holes < 2; ++holes) {
+                    for (int p = 0; p < tree_depth; ++p)
+                        for (int k = 0; k < K; ++k) {
+                            int32_t id = holes && (p == 2 || (k * 7 + p) % 5 == 0) ? -1 : (int32_t) (rng() % V);
+                            std::memcpy(&lp[(size_t) p * basalt::kernels::kLogprobStride + 2 + 2 * k], &id, 4);
+                            lp[(size_t) p * basalt::kernels::kLogprobStride + 3 + 2 * k] = -0.3f * k + 0.1f * nd(rng);
+                        }
+                    if (holes) lp[(size_t) 1 * basalt::kernels::kLogprobStride + 3] = lp[(size_t) 1 * basalt::kernels::kLogprobStride + 5];
+                    cudaMemcpyAsync(dlp, lp.data(), lp.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+                    auto hr = randn(h.size(), 0.3f);
+                    cudaMemcpyAsync(dh, hr.data(), hr.size() * sizeof(float), cudaMemcpyHostToDevice, S);
+                    std::vector<float> u(tree_depth), c(tree_depth);
+                    for (int p = 0; p < tree_depth; ++p) u[p] = 0.5f + 0.25f * p, c[p] = 1.5f - 0.125f * p;
+                    float *du = up(u), *dc = up(c);
+                    for (int depth : {1, 3, P, tree_depth})
+                        for (int nodes : {2, 5, 16, 32})
+                            for (int sc = 0; sc < 2; ++sc)
+                                for (int an = 0; an < 2; ++an) {
+                                    const bool d = !same_tree(top, depth, nodes, sc ? du : nullptr, sc ? dc : nullptr, an ? dnone : da);
+                                    if (d) std::printf("candidate_tree pairs    top %d holes %d depth %d nodes %d scales %d anchor %d: FAIL\n",
+                                                       top, holes, depth, nodes, sc, an ? -1 : anchor);
+                                    bad += d;
+                                    ++cases;
+                                }
+                    cudaFree(du);
+                    cudaFree(dc);
+                }
+            cudaFree(dnone);
+            std::printf("candidate_tree pairs    trees differing from the tree alone: %d of %d\n", bad, cases);
+            if (bad) ++fails;
+            cudaEvent_t b0, b1;
+            cudaEventCreate(&b0); cudaEventCreate(&b1);
+            float* bpairs = nullptr;
+            cudaMalloc(&bpairs, basalt::kernels::candidate_path_pair_floats(P, K) * 4);
+            for (int top : {16, 64})
+                for (int nodes : {16, 32})
+                    for (int f = 0; f < 2; ++f) {
+                        cudaEventRecord(b0, S);
+                        for (int repeat = 0; repeat < 100; ++repeat)
+                            basalt::kernels::candidate_tree(dlp, basalt::kernels::kLogprobStride, top, dh, dp, ds, R, da, P, nodes,
+                                                            dtree, S, nullptr, nullptr, f ? bpairs : nullptr);
+                        cudaEventRecord(b1, S);
+                        cudaEventSynchronize(b1);
+                        float ms;
+                        cudaEventElapsedTime(&ms, b0, b1);
+                        std::printf("  bench candidate_tree top %d nodes %d %s: %.1f us\n", top, nodes, f ? "pairs" : "alone", ms * 10.0);
+                    }
+            cudaFree(bpairs);
+            cudaEventDestroy(b0); cudaEventDestroy(b1);
+        }
         cudaFree(dtree);
+        cudaFree(dlp);
+        cudaFree(dh);
     }
     // gqa_window_attn: the DFlash 2 drafter's shape (8 non-causal rows over a 2048-cell window, each row its own), then
     // Inkling 2's DSpark (24 query heads, every row of the block in the anchor's 1,024-position window); both caches wrap

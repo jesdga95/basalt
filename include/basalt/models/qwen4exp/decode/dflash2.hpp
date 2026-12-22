@@ -116,10 +116,19 @@ public:
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
-    /// The taps: [tap_rows(lane)][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving
+    /// The taps: [tap_rows(lane)][targets][n_embd] device-accessible fp32, one set a lane: lane 0 the windows' (the serving
     /// thread's drafts; a window's rows), lane 1 the prompt reads' (kTapRows rows of a chunk; a read may run beside other
     /// slots' windows).  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
+    static constexpr int kLane1Chunk = 256;
+    // A prompt keeps all its taps even when a commit processes only a slice at a time.
+    struct TapLayout {
+        int rows, scratch_rows;
+        uint64_t device_bytes(int64_t ld, bool mapped = false) const {
+            return mapped ? 0 : (uint64_t) rows * ld * sizeof(float);
+        }
+    };
+    static constexpr TapLayout prompt_taps() { return {kTapRows, kLane1Chunk}; }
     float* taps(int lane) const { return lane_[lane].taps; }
     int tap_rows(int lane) const { return lane_[lane].rows; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
@@ -186,6 +195,9 @@ public:
     /// Read compact row i of launch gen. Its first read waits for the entire batch.
     bool take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
 
+    /// Releases captured batched draft CUDA graphs so they can be recaptured on subsequent drafts.
+    void destroy_batch_graphs();
+
     double ms_draft = 0;
     int64_t rounds = 0;
 
@@ -211,7 +223,11 @@ private:
                     std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
     bool retire_scratch(std::string& err);
-    void destroy_batch_graphs();
+    void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
+    void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
+    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
+    void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
+    void run_part(int k, cudaStream_t s);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -223,6 +239,7 @@ private:
     const int32_t* col_of_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
+    void* lane1_taps_host_ = nullptr;   // mapped pinned host taps for lane 1
     bool map_selector_codebooks(const uint16_t* pred, const uint16_t* succ, size_t bytes);
     bool shortlist_selector(const uint16_t* pred, const uint16_t* succ, const std::vector<int32_t>& listed,
                             std::string& err);
@@ -233,13 +250,14 @@ private:
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's
     struct Lane {
-        int rows = 0;      // tap rows: a commit's rows
+        int rows = 0;          // tap rows capacity
+        int scratch_rows = 0;  // per-call scratch rows (chunked when < rows)
         int kv_rows = 0;   // rows of kb and vb
         float* taps = nullptr;
         void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;   // kb / vb: the K and V rows of kv_layers' layers at once
         int32_t* pos3 = nullptr;
-        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * rows rows: the commits between two syncs fit in it
+        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * scratch_rows rows
         int64_t at = 0;
         kernels::wgemm::Workspace ws;
     };
@@ -307,6 +325,8 @@ private:
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;
+    std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
+    bool graphs_ = true;
 };
 
 }  // namespace basalt::core

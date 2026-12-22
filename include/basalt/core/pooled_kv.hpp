@@ -23,7 +23,7 @@ namespace basalt::core {
 /// serving thread's.
 struct SharedKvPool {
     KvPool pool;
-    std::mutex mu;
+    mutable std::mutex mu;
     /// The pages the sessions' growth takes from (kv_reservoir.hpp): empty unless a floor is held.
     KvReservoir reservoir;
     /// The floor asked on this card (--kv-pool full|N; 0: none) and the room the start leaves it (hold_kv_floor).
@@ -96,6 +96,11 @@ public:
     /// Bytes the session takes from the pool's budget while it backs anything, beyond what it maps: device memory it
     /// allocates otherwise meanwhile (its own window graphs, given back with trim(0)).
     void set_unmapped(uint64_t bytes) { unmapped_ = bytes; }
+    uint64_t unmapped() const { return unmapped_; }
+    /// The bytes trim(0) gives back to the pool: mapped non-plain pages plus unmapped bytes while backed > 0.
+    uint64_t pool_held() const;
+    /// Tri-state pool-fit check (kv_pool_fits_after) for backing `positions` once `freed` leaves via trim(0).
+    int fits_after(int64_t positions, const SharedKvPool& shared, const PooledKv& freed) const;
     /// The device bytes back(1) maps from nothing: the fixed regions and one allocation step of every cache.
     uint64_t least_backing() const;
     /// The device bytes back(positions) would map beyond what is mapped now (allocation rounding included).

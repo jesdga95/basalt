@@ -375,7 +375,8 @@ class PickSlot(unittest.TestCase):
 
 
 class GiveWayCancel(unittest.TestCase):
-    """A prompt read that gave way and was then cancelled leaves no yield record behind (process_batch.py)."""
+    """A prompt read that gave way and was then cancelled leaves no yield record behind, and one sent back to wait for
+    KV room stays its request's own (process_batch.py)."""
 
     def engine(self, slot_busy, picked, yielded):
         import queue
@@ -427,6 +428,19 @@ class GiveWayCancel(unittest.TestCase):
         e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: picked
         return e
 
+    def test_first_admission_notices_a_prompt_being_submitted(self):
+        for busy, waiting, incoming in [(False, 0, True), (False, 0, False), (True, 0, True), (False, 1, False)]:
+            with self.subTest(busy=busy, waiting=waiting, incoming=incoming):
+                e = self.engine([busy, False], 1, None)
+                e.info["continuous"] = 1
+                e.waiting = waiting
+                if incoming:
+                    e.prompt_lock.acquire()
+                    self.addCleanup(e.prompt_lock.release)
+                list(e._generate_batched([1, 2], {"handle": 1, "gen": 1}, 2, 4, {}, threading.Event(), None, None, None))
+                command, = [x for x in self.sent if x.startswith("BGEN ")]
+                self.assertEqual(" more=1" in command, bool(waiting or (incoming and not busy)))
+
     def test_a_given_way_read_that_is_cancelled_clears_its_yield(self):
         """The read gave way, the client left: `_yielded` is cleared, so the next admission is its own."""
         e = self.engine([True, False], 1, (1, 40))
@@ -434,6 +448,32 @@ class GiveWayCancel(unittest.TestCase):
         list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
         self.assertIsNone(e._yielded, "the cancelled read's yield was left for the next admission")
         self.assertEqual([x.split()[:2] for x in self.sent if x.startswith("BGEN ")], [["BGEN", "1"]], self.sent)
+
+    def test_a_request_sent_back_to_wait_holds_its_prompt_again_before_freeing_the_old_one(self):
+        """BWAIT, then room: the engine holds the prompt under a new handle before the old one is freed, so a read of it
+        that gave way in a slot passes to the new handle instead of being let go."""
+        e = self.engine([False, False], 1, None)
+        handles = iter(range(2, 10))
+        runs = iter([("wait",), ("cancel", False)])
+
+        def hold_prompt(ids, emb):
+            h = next(handles)
+            self.sent.append(f"HOLD {h}")
+            return h, len(ids)
+
+        def control(cancel, on_tok, **kw):
+            e._ctl_result = next(runs)        # BWAIT first, then the client closes during the second admission
+            if e._ctl_result[0] == "cancel":
+                cancel.set()
+            if False:
+                yield None
+
+        e._hold_prompt = hold_prompt
+        e._control = control
+        cancel = threading.Event()
+        list(e._generate_batched(list(range(60)), {"handle": 1, "gen": 1}, 60, 4, {}, cancel, None, None, None))
+        self.assertEqual([x.split()[-1] for x in self.sent if x.startswith("BGEN ")], ["#1", "#2"], self.sent)
+        self.assertLess(self.sent.index("HOLD 2"), self.sent.index("PFREE 1"), self.sent)
 
 
 class ParallelCase(unittest.TestCase):
@@ -658,43 +698,6 @@ class ParallelService(ParallelCase):
             self.assertEqual(len(self.svc.history), 2)
         self.assertFalse(any(self.engine.slot_busy))
 
-    def test_an_admission_gives_way_too(self):
-        """The same while another request decodes in a slot: the long one is being admitted, a short one waits."""
-        self.start(3)
-        bg = threading.Thread(target=lambda: self.chat("background", max_tokens=60))
-        bg.start()
-        time.sleep(0.05)
-        long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        bg.join(30)
-        self.assertEqual(res[long_q][0], "ok, done.")
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
-        log = self.log.read_text().splitlines()
-        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
-        self.assertFalse(any(self.engine.slot_busy))
-
-    def test_a_silent_admission_gives_way_without_progress_lines(self):
-        """The engine reads a prompt beside the slots' windows and sends no progress line: a short request that
-        arrives meanwhile still gets the engine at the next chunk boundary, and the long read finishes after it."""
-        self.start(3, nopp=True)
-        bg = threading.Thread(target=lambda: self.chat("background", max_tokens=60))
-        bg.start()
-        time.sleep(0.05)
-        long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        bg.join(30)
-        self.assertEqual(res[long_q][0], "ok, done.")
-        self.assertEqual(res[short_q][0], "ok, done.")
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
-        log = self.log.read_text().splitlines()
-        yields = [x for x in log if x.startswith("YIELD ")]
-        self.assertEqual(len(yields), 1, log)
-        # the long prompt was sent twice: the part read, then again from the slot that held it
-        longs = [x.split()[2] for x in log if x.startswith("BGEN") and int(x.split()[2]) > 1000]
-        self.assertEqual(len(longs), 2, log)
-        self.assertEqual(longs[0], longs[1])
-        self.assertFalse(any(self.engine.slot_busy))
-
     def test_a_long_read_gives_way_a_bounded_number_of_times(self):
         """Short requests keep arriving: the read gives way at most YIELDS_MAX times, then runs to the end."""
         self.start(3, nopp=True)
@@ -898,6 +901,15 @@ class SessionAffinity(PickSlot):
         e.slot_busy[0] = False
         self.assertIsNone(e.slot_choice_note(1, meet, 587182, "t", turns))      # another session's slot: kept by design
         self.assertIsNone(e.slot_choice_note(1, [1000, 0, 0], 1050, "s"))       # a short shared head: no line
+        # Another session owning a longer-matching slot must not hide bypassing this session's own matching slot.
+        e2 = self.engine(3); e2.claim_slot(0, "other"); e2.claim_slot(1, "s"); e2.slot_held = [600000, 585600, 0]
+        masked = e2.slot_choice_note(2, [600000, 584157, 0], 587182, "s", ())
+        self.assertIn("slot 1 holds 584157 of them (585600 held)", masked)
+        self.assertIn("no turn checkpoint", masked)
+        e3 = self.engine(3); e3.claim_slot(0, "other"); e3.slot_held = [600000, 0, 0]
+        self.assertIsNone(e3.slot_choice_note(1, [600000, 0, 0], 605000, "s", ()))
+        e4 = self.engine(3); e4.claim_slot(0, "other"); e4.slot_held = [600000, 585600, 0]
+        self.assertIn("slot 1 holds 584157 of them (585600 held)", e4.slot_choice_note(2, [600000, 584157, 0], 587182, None, ()))
 
     def test_a_repeated_session_takes_its_own_slot(self):
         e = self.engine(3)

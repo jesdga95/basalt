@@ -70,6 +70,8 @@ struct ExpertLayout {
 /// Whether this CPU (and its OS) runs the AVX-512 kernels (F, BW, VL, VNNI, VBMI, and BMI2).  Probed in a
 /// file compiled without AVX-512, so asking is safe everywhere.
 bool cpu_avx512_ok();
+/// The separately compiled AVX-512 gate/up rows require VNNI and BMI2, but no VBMI.
+bool cpu_avx512_novbmi_ok();
 /// Whether this CPU (and its OS) runs the AVX2 kernels (AVX, AVX2, FMA, F16C): the floor of every expert kernel
 /// (q2_avx2.cpp, iq_avx2.cpp, and the ggml dot products).
 bool cpu_avx2_ok();
@@ -109,6 +111,9 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                              int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.f);
 /// The layout of a model with no routed experts (a dense model): `n_layers` layers, no expert, every blob 0 bytes, nothing native.
 void expert_layout_none(int64_t n_layers);
+/// Halves n_ff (512 -> 256) in the global expert layout for TP=2 tensor-parallel MoE; refuses a layout whose layers
+/// are not all NVFP4 2048 x 512.  Must be called AFTER ExpertSource::open() has snapshotted the full on-disk blob sizes.
+bool expert_layout_halve_ff(std::string& err);
 /// The newest layout version this engine reads.
 inline constexpr int kExpertLayoutVersion = 8;   // v6: NVFP4 scale tail; v7: up_type column; v8: per-expert types/sizes
 

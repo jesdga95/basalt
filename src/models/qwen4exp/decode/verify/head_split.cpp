@@ -52,7 +52,8 @@ static int hs_plan_two(int V, int dev0, int dev1) {
 }
 
 bool Verifier::hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
-    return dev1 >= 0 && dev1 != dev0 && type == 8 && basalt::kernels::q80p_supported((int) n_embd, std::min(max_t, 8)) &&
+    // the two-stage head's kernels take at most 8 columns; a wider verify window keeps the whole head
+    return max_t <= 8 && dev1 >= 0 && dev1 != dev0 && type == 8 && basalt::kernels::q80p_supported((int) n_embd, max_t) &&
            hs_plan_two((int) n_vocab, dev0, dev1) > 0;
 }
 
@@ -111,7 +112,6 @@ void Verifier::hs_init() {
         hs_rows_ = rows;
         hs_dev_ = dm_->pdev;
         hs_two_ = true;
-        hs_seq_ = 0;
         hs_k_ = (int*) ((uint8_t*) hs_xq_ + (xk - 16));
         {   // one pass of the peer's part at load (window 0, list length 0, met at once by the zeroed link): its first
             // launches on the persistent window's stream are not paid by a request
@@ -188,9 +188,7 @@ void Verifier::hs_free() {
 
 bool Verifier::hs_launch(int T, std::string& err) {
     if (!hs_two_ || !head_screened_ || dm_ == nullptr || dm_->ps == nullptr) return true;
-    if (++hs_seq_ == 0) hs_seq_ = 1;   // never 0: the link starts zeroed
-    *(volatile uint32_t*) hs_link_ = hs_seq_;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    basalt::kernels::q80p_vhead_begin(hs_link_);
     const OnDevice on(dm_->pdev);
     const int N = (int) g_->n_embd, r1 = (int) n_vocab_ - hs_rows_;
     try {

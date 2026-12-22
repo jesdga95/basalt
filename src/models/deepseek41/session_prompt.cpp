@@ -66,12 +66,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
                     if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
                 }
             }
-            if (split_) prefill_->open_split_shares(plan_tokens);
-            prefill_->progress = r.progress;
-            prefill_->live = r.live;
-            prefill_->stop = r.stop;
+            if (split_) prefill_->open_split_shares(plan_tokens, /*allow_skip=*/r.rows_after >= 0);
             tap_features();
-            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n))
+            if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r, r.next_tokens, r.next_n))
                 return prompt_failed(err);
             kv_valid_ = (int64_t) hist_.size();
             if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
@@ -135,7 +132,7 @@ model::Result Session::set_logit_bias(const float* bias) {
     return {};
 }
 
-model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) {
+model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     std::string err;
     core::OnDevice here(m_.card_device(0));   // the encoder runs on the run's first card
     core::ExpertTier* t0 = op_[(size_t) 0] ? op_[(size_t) 0]->expert_tier(err) : nullptr;
@@ -191,6 +188,9 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     image_patches(img, pl, patches);
     if (!vis_->encode(patches, pl, rows, err)) { images_done(); return {model::Status::Error, err}; }
     n_rows = pl.n_tokens();
+    grid = {};                                  // rows stand as a sequence; the canvas still tells what was kept
+    grid.w = pl.width;
+    grid.h = pl.height;
     return {};
 }
 
@@ -217,7 +217,8 @@ void Session::images_done() {
     }
 }
 
-model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) {
+model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                          const model::PrefillCallbacks& callbacks) {
     if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
     sync_rewind(pos);
     settle_tier();
@@ -238,9 +239,9 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
             if (!make_prefill_fit(n_rows, err)) return prompt_no_room(err);
         }
     }
-    if (split_) prefill_->open_split_shares(n_rows);
+    if (split_) prefill_->open_split_shares(n_rows, /*allow_skip=*/false);
     tap_features();
-    if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err)) return prompt_failed(err);
+    if (!prefill_->run_embeddings(rows, n_rows, pos, hist_, err, callbacks)) return prompt_failed(err);
     kv_valid_ = (int64_t) hist_.size();
     close_prompt_path(/*reset_prompt=*/false);
     return {};

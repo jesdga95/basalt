@@ -1,0 +1,39 @@
+{
+  "submitter": "WagWagPup",
+  "date": "2026-12-19",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 575,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.0,
+      "sm_mhz": 2850,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 247,
+  "cpu": "AMD Ryzen Threadripper PRO 9975WX, 32 cores",
+  "ram_gbps": 252.2,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 15804.3,
+  "prefill_64k_tps": 16290.8,
+  "decode_tps": 428.8,
+  "decode_conv_tps": 305.6,
+  "decode_struct_tps": 496.3,
+  "decode_prose_tps": 297.7,
+  "accept_conv_pct": 46.0,
+  "accept_struct_pct": 85.3,
+  "accept_prose_pct": 49.2,
+  "draft_len_conv": 2.2,
+  "draft_len_struct": 2.8,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "One of the box's two RTX 5090s (575 W, its default). The other card held another model server, loaded and idle, during the run."
+}

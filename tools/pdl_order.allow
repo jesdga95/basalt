@@ -5,6 +5,8 @@
 # is constant, or written before the chain's first plain launch.  Never list a buffer the kernel before writes.
 
 # weights (the first blocks / rows of w, its index from n_in and the segment's rows)
+basalt::kernels::mx_mmvq_kernel p+0                                                # W: read-only weight rows. The producer writes X (p+8), read after the wait.
+basalt::kernels::mx_mmvq_relu2_q8_1_kernel p+0,p+24                                # W: the first weight rows STAGE 1 loads before the wait, n_in their stride. The producer writes X (p+8), read after the wait.
 basalt::kernels::native_small_q80_kernel p+0,p+24
 basalt::kernels::native_small_q80_heads_kernel p+0,p+24
 basalt::kernels::native_small_q80_seg_kernel p+0,p+8,p+12,p+28,p+40,p+88,p+96     # end[0] (p+8) and y[2] (p+88, nvcc 13.2) bleed through the merged seg_pick selects: the loads are the weight blocks' 16-bit words
@@ -33,7 +35,7 @@ basalt::kernels::mmvq_multi_kernel sym
 basalt::kernels::mmvq_iq3s_mma_kernel sym
 basalt::kernels::pk_moe_kernel sym
 basalt::kernels::dm_glue_gu_kernel sym,p+24,p+72,p+80,p+184,p+200,p+216,p+264,p+280    # p+216: ring.ring and p+280: the ring block's xh flag (kernel arguments, where nvcc schedules them before the wait); the gu2 grid, indexed by thread and n_expert; the plan words (n_expert, ring.n_tok, ring.n_embd, ring.ring, host_seq_m, kinds) index xq_m[token * 0x10] and bleed through the merged chains
-mkmid(_a3b)?::k_mid sym
+mkmid(_a3b(_tp2)?)?::k_mid sym
 
 # the expert plan, written before the chain's plain gate/up launch (native_expert_grouped)
 basalt::kernels::native_down_stream_kernel p+0,p+8,p+16,p+56
@@ -43,7 +45,7 @@ basalt::kernels::(gelu|relu2|swiglu_clamp|swiglu_softcap)_q8_1_entries_kernel p+
 basalt::kernels::dm_combine4_kernel p+0,p+24,p+32,p+40,p+56,p+64,p+104
 
 # a cooperative plain launch (its ACQBULK comes from an inlined helper)
-basalt::kernels::dm_peer_kernel ?,sym,p+40,p+56,p+72,p+76,p+88                     # n_embd (p+72) feeds a weight address in the mixer variants (#1709)
+basalt::kernels::dm_peer_kernel ?,sym,p+56,p+72,p+88,p+92,p+104                    # n_embd (p+88) feeds a weight address in the mixer variants (#1709)
 
 # the expert chain's plan words (group pointers, starts, count; the layout's fields in the index): written by the gate/up kernel before its launch_dependents; read early on purpose to prefetch
 basalt::kernels::native_down_sub8_kernel p+0,p+16,p+56,p+80
@@ -63,3 +65,11 @@ basalt::kernels::native_q8p_chain_gemv_kernel p+0,p+16,p+24,p+28,p+44,p+56,p+112
 # combine_stream_down stages constant down and injection weights before wait_for_dependencies; producer activations and
 # outputs are accessed after the wait (present on the PR branch's FP8 mix path)
 basalt::kernels::combine_stream_down p+96
+
+# the Mistral 5 DeltaProduct's weights, read before the wait (the batch window's variant of the conv prep and the gate norm)
+basalt::models::mistral5::gdp_conv_prep_segs_kernel p+16,p+24                        # w and its column count: the block's channel's conv taps
+basalt::models::mistral5::gdp_gate_norm_kernel p+24                                   # w: the norm's weights for the lane's two values
+# Muse Glimmer's post-attention norm: its norm weights (w, and add_norm_pack's next norm w_next), loaded at start and
+# never written in the chain; the residual x and the attention output y are read after the wait
+basalt::models::museglimmer::add_norm_kernel p+16
+basalt::models::museglimmer::add_norm_pack_kernel p+16,p+32

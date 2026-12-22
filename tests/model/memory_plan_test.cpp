@@ -561,6 +561,73 @@ int main() {
         plan_tier_card(c, t, 10, "made-up: not enough device memory for the expert tier", p);
         CHECK(p.why == "made-up: not enough device memory for the expert tier" && p.cards.size() == 1 && p.cards[0].experts == 0);
     }
+    // homes beside a prompt's staging of the experts they leave off the card (TierAsk::per_off, ExpertTier::Reserve::per_off):
+    // h x 40 MiB and 8 MiB for each of the other 64 - h, beside the homes' 1000 MiB: room for 15 homes in 2000 MiB
+    {
+        TierAsk t;
+        t.blob.assign(10, 4 * kMiB);
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 1000 * kMiB;
+        t.beside_homes = 500 * kMiB;
+        t.modules = 100 * kMiB;
+        t.per_off = 8 * kMiB;
+        t.ram_reserve = 4096 * kMiB;
+        t.host_total = 1ull << 40;
+        t.host_available = 1ull << 40;
+        t.free = 2000 * kMiB;
+        CHECK(plan_tier(t).room == 15);   // the homes the card has room for (RAM holding every expert leaves it copies)
+        t.per_off = 0;   // none: the homes alone beside their reserve
+        CHECK(plan_tier(t).room == 25);
+    }
+    // cgroup limit with a large host --ram-reserve-mib: 115 GiB host, 72 GiB cgroup, 32 GiB reserve keeps all cold
+    // experts in RAM (f.file == 0); a tight 40 GiB host with the same 72 GiB cgroup spills to file
+    {
+        TierAsk t;
+        t.blob.assign(10, 80 * kMiB);   // 800 MiB per slot across 10 layers; 64 experts = 50 GiB
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.free = 4096 * kMiB;
+        t.ram_reserve = 32 * kGiB;
+        t.host_total = 128 * kGiB;
+        t.host_available = 115 * kGiB;
+        t.cgroup_available = 72 * kGiB;
+        t.cgroup_limit = 72 * kGiB;
+        TierFit f = plan_tier(t);
+        CHECK(f.file == 0 && f.ram > 0);
+        t.host_available = 40 * kGiB;
+        f = plan_tier(t);
+        CHECK(f.file > 0);
+    }
+    // plan_reserve(): non-zero ram_reserve leaves kPostPlanHostBytes (2 GiB) free beside the reserve; 0 leaves nothing
+    {
+        TierAsk t;
+        t.blob.assign(10, 4 * kMiB);   // 40 MiB a layer-place
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.free = 4096 * kMiB;   // 38 homes on card, 26 off-card
+        t.ram_reserve = 2 * kGiB;
+        t.host_total = 16 * kGiB;
+        t.host_available = 4 * kGiB;   // reserve (2 GiB) + kPostPlanHostBytes (2 GiB): no RAM places left
+        TierFit f = plan_tier(t);
+        CHECK(f.ram == 0 && f.file == 64);
+        t.host_available = 7 * kGiB;   // 3 GiB past plan_reserve(2 GiB): holds all 64 experts (2.56 GiB) + spare
+        f = plan_tier(t);
+        CHECK(f.ram == 64 && f.file == 0);
+        t.ram_reserve = 0;   // guard off: plan_reserve(0) == 0, full 4 GiB available
+        t.host_available = 4 * kGiB;
+        f = plan_tier(t);
+        CHECK(f.ram == 64 && f.file == 0);
+    }
     // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
     // homes the same on every second card, and the main card's tier leaves them to the second cards
     {

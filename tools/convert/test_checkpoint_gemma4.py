@@ -508,5 +508,124 @@ class TextNvfp4AndMxfp8(unittest.TestCase):
             self.assertEqual(got, want)
 
 
+class HeadEmbeddingTest(unittest.TestCase):
+    H, FF, VOCAB, HD = 128, 128, 16, 64
+
+    def _write_text_checkpoint(self, d: Path, tied: object = True, top_tied: object = None,
+                               with_lm_head: bool = False, extra_tensors: dict | None = None):
+        G._AMAX.clear()
+        G._ROW_AMAX.clear()
+        h, ff, vocab, hd = self.H, self.FF, self.VOCAB, self.HD
+        vals, tens = {}, {}
+
+        def add(name, sh):
+            v = bf16_values(sh)
+            vals[name] = v
+            tens[name] = ("BF16", sh, (v.view(np.uint32) >> 16).astype("<u2").tobytes())
+
+        P, L = G.TEXT, f"{G.TEXT}layers.0."
+        add(P + "embed_tokens.weight", (vocab, h))
+        if with_lm_head:
+            add("lm_head.weight", (vocab, h))
+        add(P + "norm.weight", (h,))
+        add(L + "input_layernorm.weight", (h,))
+        add(L + "self_attn.q_proj.weight", (2 * hd, h))
+        add(L + "self_attn.k_proj.weight", (hd, h))
+        add(L + "self_attn.v_proj.weight", (hd, h))
+        add(L + "self_attn.o_proj.weight", (h, 2 * hd))
+        add(L + "self_attn.q_norm.weight", (hd,))
+        add(L + "self_attn.k_norm.weight", (hd,))
+        add(L + "post_attention_layernorm.weight", (h,))
+        add(L + "pre_feedforward_layernorm.weight", (h,))
+        add(L + "mlp.gate_proj.weight", (ff, h))
+        add(L + "mlp.up_proj.weight", (ff, h))
+        add(L + "mlp.down_proj.weight", (h, ff))
+        add(L + "post_feedforward_layernorm.weight", (h,))
+        add(L + "layer_scalar", (1,))
+        if extra_tensors:
+            tens.update(extra_tensors)
+        write_safetensors(d / "model-00001-of-00001.safetensors", tens)
+        tc = {"model_type": "gemma4_text", "num_hidden_layers": 1, "hidden_size": h, "intermediate_size": ff,
+              "vocab_size": vocab, "num_attention_heads": 2, "num_key_value_heads": 1,
+              "num_global_key_value_heads": 1, "head_dim": hd, "global_head_dim": hd,
+              "layer_types": ["sliding_attention"], "enable_moe_block": False, "attention_k_eq_v": False,
+              "attention_bias": False, "hidden_size_per_layer_input": 0, "num_kv_shared_layers": 0,
+              "use_double_wide_mlp": False, "hidden_activation": "gelu_pytorch_tanh"}
+        if tied is not None:
+            tc["tie_word_embeddings"] = tied
+        cfg = {"model_type": "gemma4", "text_config": tc}
+        if top_tied is not None:
+            cfg["tie_word_embeddings"] = top_tied
+        (d / "config.json").write_text(json.dumps(cfg))
+        return vals
+
+    def test_tied_head_uses_embed_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            vals = self._write_text_checkpoint(d, tied=True, with_lm_head=False)
+            plan = G.Plan(C.Checkpoint(d), None)
+            self.assertTrue(plan.tied)
+            self.assertEqual(plan.tensors["output.weight"].src, G.TEXT + "embed_tokens.weight")
+            self.assertEqual(plan.tensors["output.scale"].src, G.TEXT + "embed_tokens.weight")
+            emb = vals[G.TEXT + "embed_tokens.weight"]
+            want_sc = Q.f8q_row_scales(np.abs(emb).max(-1))
+            want_codes = Q.e4m3_round(emb.astype(np.float64) / want_sc.astype(np.float64)[:, None]).tobytes()
+            self.assertEqual(plan.float_bytes("output.scale"), want_sc.astype("<f4").tobytes())
+            with multiprocessing.Pool(1) as pool:
+                self.assertEqual(b"".join(plan.chunks("output.weight", pool)), want_codes)
+
+    def test_untied_head_uses_lm_head_and_keeps_embed_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            vals = self._write_text_checkpoint(d, tied=False, top_tied=False, with_lm_head=True)
+            plan = G.Plan(C.Checkpoint(d), None)
+            self.assertFalse(plan.tied)
+            self.assertEqual(plan.tensors["token_embd.weight"].src, G.TEXT + "embed_tokens.weight")
+            self.assertEqual(plan.tensors["output.weight"].src, "lm_head.weight")
+            self.assertEqual(plan.tensors["output.scale"].src, "lm_head.weight")
+            emb = vals[G.TEXT + "embed_tokens.weight"]
+            head = vals["lm_head.weight"]
+            self.assertEqual(plan.float_bytes("token_embd.weight"),
+                             (emb.view(np.uint32) >> 16).astype("<u2").tobytes())
+            want_sc = Q.f8q_row_scales(np.abs(head).max(-1))
+            want_codes = Q.e4m3_round(head.astype(np.float64) / want_sc.astype(np.float64)[:, None]).tobytes()
+            self.assertEqual(plan.float_bytes("output.scale"), want_sc.astype("<f4").tobytes())
+            with multiprocessing.Pool(1) as pool:
+                got_codes = b"".join(plan.chunks("output.weight", pool))
+            self.assertEqual(got_codes, want_codes)
+            emb_sc = Q.f8q_row_scales(np.abs(emb).max(-1))
+            self.assertNotEqual(got_codes, Q.e4m3_round(emb.astype(np.float64) / emb_sc.astype(np.float64)[:, None]).tobytes())
+
+    def test_untied_validation_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            self._write_text_checkpoint(d, tied=False, with_lm_head=False)
+            with self.assertRaisesRegex(S.ConvertError, "no tensor lm_head\\.weight"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied=True, with_lm_head=True)
+            with self.assertRaisesRegex(S.ConvertError, "tie_word_embeddings is True.*lm_head\\.weight"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied=True, top_tied=False, with_lm_head=True)
+            with self.assertRaisesRegex(S.ConvertError, "disagrees"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied="false", with_lm_head=True)
+            with self.assertRaisesRegex(S.ConvertError, "expected bool"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied=False, with_lm_head=True,
+                                        extra_tensors={"lm_head.bias": ("BF16", (self.VOCAB,), bytes(2 * self.VOCAB))})
+            with self.assertRaisesRegex(S.ConvertError, "no pack counterpart.*lm_head\\.bias"):
+                G.Plan(C.Checkpoint(d), None)
+
+            self._write_text_checkpoint(d, tied=False, with_lm_head=False,
+                                        extra_tensors={"lm_head.weight": ("F32", (self.VOCAB, self.H),
+                                                                          bytes(4 * self.VOCAB * self.H))})
+            with self.assertRaisesRegex(S.ConvertError, "lm_head\\.weight is F32"):
+                G.Plan(C.Checkpoint(d), None)
+
+
 if __name__ == "__main__":
     unittest.main()

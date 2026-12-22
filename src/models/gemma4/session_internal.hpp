@@ -134,9 +134,11 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     void images_done() override { m_.encoder().release(); }
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                     const model::PrefillCallbacks&) override;
     // session_decode.cpp
     model::Result set_logit_bias(const float* bias) override;
+    bool slot_logit_bias() const override { return true; }
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     std::string info_words() const override;
@@ -170,6 +172,7 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
     // it): its chunks read between the windows, which run on the whole tier
@@ -202,7 +205,8 @@ private:
 
     Gemma4Model& m_;
     const Geometry& g_;
-    cudaStream_t stream_ = nullptr;
+    cudaStream_t stream_ = nullptr, moe_stream_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]

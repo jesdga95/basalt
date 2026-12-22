@@ -5,22 +5,25 @@ namespace Q4_NS {
 template <class KT>
 void kv_append_t(const KT* K, const KT* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
+               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage,
+               int n_head_kv) {
     if (T <= 0) return;
-    kv_append_kernel<KT><<<dim3((unsigned) T, 2, 8), 64, 0, (cudaStream_t) stream>>>(
+    kv_append_kernel<KT><<<dim3((unsigned) T, (unsigned) n_head_kv, 8), 64, 0, (cudaStream_t) stream>>>(
         K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale,
-        host ? *host : basalt::kernels::KvHostPools{}, stage ? *stage : basalt::kernels::KvHostPools{});
+        host ? *host : basalt::kernels::KvHostPools{}, stage ? *stage : basalt::kernels::KvHostPools{}, n_head_kv);
     check("kv_append");
 }
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
-    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
+               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage,
+               int n_head_kv) {
+    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, n_head_kv);
 }
 void kv_append(const uint16_t* K, const uint16_t* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage) {
-    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage);
+               void* stream, const basalt::kernels::KvHostPools* host, const basalt::kernels::KvHostPools* stage,
+               int n_head_kv) {
+    kv_append_t(K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage, n_head_kv);
 }
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -67,8 +70,8 @@ template <class RT>
 bool gr_up_mix_t(const uint16_t* lo16, const uint16_t* w_up, const RT* R, const float* rs, const float* w_norm,
                  float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
     const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
-    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 8) || !al(rs, 16) || !al(w_norm, 8) || !al(mixed, 8) ||
-        !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
+    if (!al(lo16, 16) || !al(w_up, 16) || !al(R, 4 * sizeof(RT)) || !al(rs, 16) || !al(w_norm, 16) ||
+        !al(mixed, 16) || !al(mixed16, 8) || !al(mixed_h, 8) || !al(mixed16_lo, 8))
         return false;
     if (T <= 0) return true;
     const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
@@ -207,6 +210,38 @@ void swiglu_pair_i8(const uint16_t* g, const uint16_t* u, void* plane, int64_t n
                                                                           i8::plane_scales(plane, n, w), w);
     check("swiglu_pair_i8");
 }
+void swiglu_pair_i8_tp(const uint16_t* g, const uint16_t* u, void* plane, int64_t n, void* stream, int64_t width,
+                       float* buf, int rank, void (*ex)(void*, float*, int64_t, void*), void* user) {
+    if (n <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    int8_t* codes = static_cast<int8_t*>(plane);
+    float* scales = i8::plane_scales(plane, n, width);
+    cudaMemsetAsync(buf, 0, (size_t) (2 * n + 4) * sizeof(float), s);
+    swiglu_pair_i8_kernel<<<(unsigned) n, 128, 0, s>>>(g, u, codes, scales, width, buf + (size_t) rank * n, nullptr);
+    ex(user, buf, 2 * n, stream);
+    swiglu_pair_i8_kernel<<<(unsigned) n, 128, 0, s>>>(g, u, codes, scales, width, nullptr, buf);
+    check("swiglu_pair_i8_tp");
+}
+void tp_quant_rows_f16(const uint16_t* x16, void* plane, int64_t n, int64_t width, float* buf, int rank,
+                       void (*ex)(void*, float*, int64_t, void*), void* user, void* stream) {
+    if (n <= 0) return;
+    const cudaStream_t s = (cudaStream_t) stream;
+    int8_t* codes = static_cast<int8_t*>(plane);
+    float* scales = i8::plane_scales(plane, n, width);
+    cudaMemsetAsync(buf, 0, (size_t) (2 * n + 4) * sizeof(float), s);
+    tp_quant_rows_f16_kernel<<<(unsigned) n, 256, 0, s>>>(x16, width, codes, scales, buf + (size_t) rank * n, nullptr);
+    ex(user, buf, 2 * n, stream);
+    tp_quant_rows_f16_kernel<<<(unsigned) n, 256, 0, s>>>(x16, width, codes, scales, nullptr, buf);
+    check("tp_quant_rows_f16");
+}
+void tp_moe_combine32(const float* Dm, const uint16_t* Dm16, const int32_t* slot, const float* w,
+                      const float* sg, float* inout, int64_t T, int64_t k, void* stream) {
+    if (T <= 0) return;
+    static_assert(N % 8 == 0, "tp_moe_combine32: eight columns a thread");
+    tp_moe_combine32_kernel<<<blocks_for(T * N / 8), 256, 0, (cudaStream_t) stream>>>(Dm, Dm16, slot, w, sg, inout,
+                                                                                      T, (int) k);
+    check("tp_moe_combine32");
+}
 namespace {
 __global__ void copy_i32_kernel(int32_t* __restrict__ dst, const int32_t* __restrict__ src, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
@@ -299,13 +334,13 @@ void norm_rope_t(const ST* src, int64_t s_ld, int64_t s_hs, DT* dst, int64_t d_l
     const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
     const unsigned rows = (unsigned) (T * heads);
     if (rt.cos != nullptr)
-        norm_rope_kernel<true, ST, DT><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+        norm_rope_kernel<true, ST, DT><<<1 + (rows - 1) / 4, 128, 0, (cudaStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt, (int) dim, rows);
     else
-        norm_rope_kernel<false, ST, DT><<<rows, (unsigned) dim, 0, (cudaStream_t) stream>>>(
+        norm_rope_kernel<false, ST, DT><<<1 + (rows - 1) / 4, 128, 0, (cudaStream_t) stream>>>(
             src, s_ld, s_hs, dst, d_ld, d_hs, w, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low, k.corr_high,
-            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+            k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt, (int) dim, rows);
     check("norm_rope");
 }
 void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t d_ld, int64_t d_hs, const float* w,
@@ -318,12 +353,14 @@ void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, i
                void* stream) {
     norm_rope_t(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream);
 }
-void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+void split_q(const float* q_full, float* q, int64_t T, void* stream, int64_t nh) {
+    const int64_t heads = nh > 0 ? nh : (int64_t) NH;
+    split_q_kernel<<<blocks_for(T * heads * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T, heads);
     check("split_q");
 }
-void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
-    gate_attn_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t nh) {
+    const int64_t heads = nh > 0 ? nh : (int64_t) NH;
+    gate_attn_kernel<<<blocks_for(T * heads * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T, heads);
     check("gate_attn");
 }
 

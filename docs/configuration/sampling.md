@@ -11,7 +11,7 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
-| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4 and Flash-Next each request keeps its own map, including when several requests decode together. |
+| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4, Flash-Next and Gemma 4 each request keeps its own map, including when several requests decode together. |
 | `top_p` | (0, 1] | Keep the smallest set reaching this probability. `1` is off. |
 | `top_k` | integer >= -1 | Keep the K likeliest tokens. `0` or `-1` is off. |
 | `min_p` | [0, 1] | Drop tokens below `min_p` times the top token's probability. |
@@ -78,8 +78,8 @@ them, and decode speed stays within a few percent.
   (`[{index, content}]`, each call's tokens as the model wrote them, markup included): the least likely token of a call is where
   the model guessed.
 - **Responses:** `include: ["message.output_text.logprobs"]` with `top_logprobs` fills `output_text.logprobs` and each
-  `response.output_text.delta`; Basalt adds `logprobs` to reasoning and call items (and to `response.reasoning_text.delta` and
-  `response.function_call_arguments.delta`).
+  `response.output_text.delta`; Basalt adds `logprobs` to reasoning and call items (and to the thinking's delta events, `response.reasoning_text.delta`
+  or `response.reasoning_summary_text.delta`, and to `response.function_call_arguments.delta`).
 - **Anthropic Messages** (a Basalt extension; the API has no such field): the same `logprobs` and `top_logprobs`. Each
   `content_block_delta` carries `logprobs`, the entries of its tokens; the message, or else `message_delta`, carries the
   `logprobs` object above.
@@ -150,9 +150,9 @@ asks for, and a request cannot hold both tools and a grammar. Without the flag s
 of tool calls and of `response_format` on the chat APIs is `--grammar`'s.
 
 For tag-delimited tool parameters with one shared value opener, a union of plain text and structured objects accepts
-unquoted text or a schema-checked JSON object. A leading `{` selects the object grammar, even after whitespace;
-a string that starts with a brace can use a quoted JSON string. Other constrained value unions keep their existing
-grammar.
+unquoted text or a schema-checked JSON object. A leading `{` followed by `"` or `}`, ignoring whitespace around the
+brace, selects the object grammar; a string that starts that way can use a quoted JSON string. Other constrained value
+unions keep their existing grammar.
 
 Qwen raw parameter values can contain a literal `</parameter>`. A following parameter or function close makes the tag
 structural even across ASCII whitespace. Unicode spaces such as a nonbreaking space remain part of the value.

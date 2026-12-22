@@ -24,7 +24,7 @@ FIXTURE = json.loads((Path(__file__).resolve().parent / "testdata" / "qwen4moe_t
 PREFIX = "model.language_model."
 
 
-def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str = "nvfp4"):
+def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str = "nvfp4", extra=()):
     """Writes the variant's checkpoint (config, tokenizer, one shard) and returns (spec, values of the BF16 tensors).
     `experts`: "nvfp4" (random codes), "bf16" (per-expert BF16 matrices), "fused" (transformers' fused BF16 tensors) or
     "fp8" / "fp8bf16" (Qwen's block FP8: E4M3 codes and 128 x 128 `weight_scale_inv` in F32 / BF16); the BF16 experts'
@@ -77,6 +77,7 @@ def build(d: Path, variant: str = "base", seed: int = 0, drop=(), experts: str =
             dn = np.stack([vals[f"{p}{e}.down_proj.weight"] for e in range(spec.experts)])
             tens[p + "gate_up_proj"] = ("BF16", gu.shape, bf16(gu).tobytes())
             tens[p + "down_proj"] = ("BF16", dn.shape, bf16(dn).tobytes())
+    tens.update(extra)
     write_safetensors(d / "model-00001-of-00001.safetensors", tens)
     cfg = dict(cfg)
     (d / "config.json").write_text(json.dumps({"text_config": cfg, "image_token_id": 7, "model_type": "qwen4_moe"}))
@@ -445,8 +446,7 @@ class CudaExpertsTest(unittest.TestCase):
 
 @needs_regex
 class StandalonePackTest(unittest.TestCase):
-    """`convert.py --checkpoint DIR --out PACK` for a Qwen4-MoE checkpoint: no BASE pack, no drafter or vision sections,
-    every width from the config."""
+    """Standalone Qwen4 MoE packs with and without an embedded drafter."""
 
     def test_pack_from_the_checkpoint_alone(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -454,8 +454,8 @@ class StandalonePackTest(unittest.TestCase):
             d.mkdir()
             spec, _ = build(d)
             tokenizer_files(d, spec.vocab)
-            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
-                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", str(d), "--workers", "2"]
+            run = subprocess.run([*cmd, "--out", str(out)], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
             mf = ModelFile(str(out))
             names = set(mf.names())
@@ -469,6 +469,69 @@ class StandalonePackTest(unittest.TestCase):
             ple = meta["tensors"]["per_layer_token_embd.weight"]
             self.assertEqual(ple["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["tensors"]["blk.3.attn_q.weight"]["shape"], [spec.hidden, spec.q_rows])
+            other = Path(tmp) / "omitted.basalt"
+            again = subprocess.run([*cmd, "--out", str(other), "--no-checkpoint-mtp"], capture_output=True, text=True)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            omitted = ModelFile(str(other))
+            self.assertEqual(omitted.names(), mf.names())
+            for name in names:
+                self.assertEqual(mf.read(name), omitted.read(name), name)
+
+    def test_omit_embedded_mtp_preserves_target_sections(self):
+        for sidecar in (True, False):
+            with self.subTest(sidecar=sidecar):
+                self.check_omitted_mtp(sidecar)
+
+    def check_omitted_mtp(self, sidecar):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "ck"
+            src.mkdir()
+            spec = Q.Spec.from_text_config(FIXTURE["base"]["config"])
+            h, ff, ne = spec.hidden, spec.moe_ff, spec.experts
+            tensors = {}
+            for name, shape in (("mtp.norm.weight", (h,)),
+                                ("mtp.layers.0.mlp.experts.gate_up_proj", (ne, 2 * ff, h)),
+                                ("mtp.layers.0.mlp.experts.down_proj", (ne, h, ff))):
+                tensors[name] = ("BF16", shape, bf16(np.ones(shape, dtype=np.float32)).tobytes())
+            build(src, extra=() if sidecar else tensors)
+            tokenizer_files(src, spec.vocab)
+            if sidecar:
+                write_safetensors(src / "draft.safetensors", tensors)
+            cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", str(src), "--workers", "1"]
+            full, target = Path(tmp) / "full.basalt", Path(tmp) / "target.basalt"
+            for out, options in ((full, []), (target, ["--no-checkpoint-mtp"])):
+                run = subprocess.run([*cmd, "--out", str(out), *options], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            self.assertLess(target.stat().st_size, full.stat().st_size)
+            before, after = ModelFile(str(full)), ModelFile(str(target))
+            self.assertTrue({"mtp/dense", "mtp/dense.index", "mtp/experts"} <= set(before.names()))
+            self.assertEqual(set(after.names()), {name for name in before.names() if not name.startswith("mtp/")})
+            meta = json.loads(before.read("meta"))
+            self.assertIsNotNone(meta["mtp"])
+            shard = "model-00001-of-00001.safetensors"
+            expected = ["draft.safetensors", shard] if sidecar else [shard]
+            self.assertCountEqual([s["path"] for s in meta["sources"]], expected)
+            meta["sources"] = [s for s in meta["sources"] if s["path"] == shard]
+            meta["mtp"] = None
+            self.assertEqual(json.loads(after.read("meta")), meta)
+            for name in set(after.names()) - {"meta"}:
+                self.assertEqual(after.read(name), before.read(name), name)
+
+    def test_omit_mtp_requires_a_standalone_moe_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp)
+            cmd = [sys.executable, str(Path(__file__).with_name("convert.py")), "--checkpoint", tmp,
+                   "--out", str(src / "out.basalt"), "--no-checkpoint-mtp"]
+            for kind, options in (("qwen4", []), ("gemma4", []), ("qwen4_moe", ["--sections-from", "base.basalt"]),
+                                  ("qwen4_moe", ["--requant-dense-q6k", "base.basalt"]),
+                                  ("qwen4_moe", ["--drafter", tmp]), ("qwen4_moe", ["--dflash2", tmp]),
+                                  ("qwen4_moe", ["--splice", "base.basalt", "--mtp"]),
+                                  ("qwen4_moe", ["--into", "base.basalt", "--dense-i8", "both"])):
+                with self.subTest(kind=kind, options=options):
+                    (src / "config.json").write_text(json.dumps({"model_type": kind}))
+                    run = subprocess.run([*cmd, *options], capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertIn("error: --no-checkpoint-mtp", run.stderr)
 
     def test_pack_with_sections_from_uses_config_ple_head_dim(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -487,6 +550,23 @@ class StandalonePackTest(unittest.TestCase):
             meta = json.loads(ModelFile(str(out)).read("meta"))
             self.assertEqual(meta["tensors"]["per_layer_token_embd.weight"]["shape"], [spec.ple_head_dim, spec.ple_rows(0)])
             self.assertEqual(meta["checkpoint"]["sections_from"]["path"], base.name)
+
+    def test_pack_records_hyper_connection_side_file_in_sources(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d, out = Path(tmp) / "ck", Path(tmp) / "pack.basalt"
+            d.mkdir()
+            hc_key = PREFIX + "layers.0.attn_hyper_connection.hc_norm.weight"
+            spec, _ = build(d, drop=(hc_key,))
+            sh = spec.tensors()[hc_key]
+            write_safetensors(d / "model-00001-weights.safetensors",
+                              {hc_key: ("BF16", sh, bytes(2 * int(np.prod(sh))))})
+            tokenizer_files(d, spec.vocab)
+            run = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "convert.py"), "--checkpoint", str(d),
+                                  "--out", str(out), "--workers", "2"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertEqual([s["path"] for s in meta["sources"]],
+                             ["model-00001-of-00001.safetensors", "model-00001-weights.safetensors"])
 
 
 def mxfp8_values(blob: bytes, rows: int, cols: int) -> np.ndarray:

@@ -22,6 +22,7 @@ from serve.security import (frame_ancestors, host_allowed, host_names_for, key_m
                             peer_of, remote_reason, url_host)
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
+from serve.prompt import ContextOverflow
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service_core import QUEUE_BEAT_S
@@ -236,7 +237,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             why = "remote-only" if shared.image_sources.remote_only else remote_reason(self.client_address, self.headers)
             return replace(shared.image_sources, local=not why, why=why, peer=peer_of(self.client_address))
 
-        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "") -> None:
+        def _take_turn(self, stream: bool = False, *, messages=None, prompt: str = "", forced: bool = False) -> None:
             """Wait for this request's model to be loaded and its turn to come, which may take a swap. A stream gets
             its headers and keep-alives while it waits; a client that leaves gives its place up (ClientGone)."""
             live = self.live
@@ -256,7 +257,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                             break
                     prefix = "".join(chunks)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, forced=forced)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, router.poll_s(self.turn, TURN_POLL_S)):
@@ -434,9 +435,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.wfile.write(body)
                 return
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
-                shown = router.shown() if router.services else None
-                version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
-                return self._json(200, openapi_spec(str(version) if version else None))
+                build = router.build()
+                return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
@@ -560,7 +560,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self._authorized():
                     status = router.shown().v1_status() if router.services else {"service": "basalt"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
-                    self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup,
+                    build = router.build()
+                    self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
                                      **router.extra_fields()})
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
@@ -683,7 +684,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         finally:
                             target.fifo.release()
                         result = "loaded"
-                    self._json(200, {"status": result, **target.v1_status()})
+                    build = router.build()
+                    self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
                 if path == "/api/pricing":
                     shown = router.shown()
@@ -831,6 +833,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
             except ValueError as e:
                 if path == "/v1/responses":
                     self._json(400, responses_error_body(str(e)))
+                elif path == "/v1/messages" and isinstance(e, ContextOverflow):
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": e.anthropic_text()}})
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
             except ModelBusy as e:
@@ -854,6 +858,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
 
         def _end_request(self) -> None:
             if getattr(self, "svc", None) is not None:
+                self.svc.drop_embeddings()
                 self.svc.monitor.finish()
             if self.turn is not None:
                 router.leave(self.turn)

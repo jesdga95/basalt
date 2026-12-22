@@ -18,11 +18,24 @@ SHARED_HEAD_MIN = 1024
 class EngineSlots:
     """ProcessEngine's slot bookkeeping around a batched run."""
 
+    @staticmethod
+    def _check_bdone(slot: int, f: list[str], received: int, cancelled: bool, stop_sent: bool) -> None:
+        if cancelled:
+            return
+        if len(f) < 4 or not f[2].isdigit():
+            raise EngineError(f"slot {slot} sent an invalid BDONE")
+        if f[3] in ("error", "room"):
+            return
+        if int(f[2]) != received:
+            raise EngineError(f"slot {slot} ended with {f[3]} after {f[2]} tokens, received {received}")
+        if f[3] == "cancel" and not stop_sent:
+            raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
+
     def _release_slot_when_done(self, slot: int, prompt_size: int | None = None, wait_s: float = 0.0, cancel=None,
-                                born: int | None = None):
+                                born: int | None = None, received: int | None = None):
         """BSTOP a slot whose consumer left and free it at BDONE. Waits up to `wait_s` (or, while `cancel` is unset, until the
         slot finishes or `cancel` fires) and returns its fields (None when it has not come: the rest is freed in the
-        background)."""
+        background). When supplied, received includes the entire BT window where the consumer stopped."""
         with self.slot_cv:
             if getattr(self, "starting", False) or (born is not None and self.gen != born) or slot >= len(self.slot_q):
                 return None
@@ -37,7 +50,7 @@ class EngineSlots:
         heard = time.monotonic()
 
         def drain(end, stop_ev=None):   # "done" (fields) | "gone" (engine ended) | "wait" (not yet)
-            nonlocal heard
+            nonlocal heard, received
             while time.monotonic() < end:
                 if self.slot_q is not slots or getattr(self, "starting", False):
                     return "gone", None
@@ -46,11 +59,12 @@ class EngineSlots:
                 step = 0.2 if stop_ev is not None else 5.0
                 wait = min(step, end - time.monotonic())
                 if silence:
-                    wait = min(wait, heard + silence - time.monotonic())
+                    deadline = max(heard, getattr(self, "batch_progress", 0.0)) + silence
+                    wait = min(wait, deadline - time.monotonic())
                 try:
                     line = q.get(timeout=max(0.0, wait))
                 except queue.Empty:
-                    if silence and time.monotonic() >= heard + silence:
+                    if silence and time.monotonic() >= max(heard, getattr(self, "batch_progress", 0.0)) + silence:
                         self._batch_timeout(proc, f"the engine stopped answering BSTOP for slot {slot}")
                         return "gone", None
                     if stop_ev is not None and not self.alive():
@@ -59,6 +73,8 @@ class EngineSlots:
                 if line is None:
                     return "gone", None
                 heard = time.monotonic()
+                if received is not None and line.startswith("BT "):
+                    received += len(line.split()) - 2
                 if line.startswith("BDONE "):
                     f = line.split()
                     return "done", f
@@ -68,16 +84,19 @@ class EngineSlots:
             with self.slot_cv:
                 if self.slot_q is not slots or getattr(self, "starting", False):
                     return None
-                if fields is not None:
-                    self._note_bdone(slot, fields)
                 cancelled = bool(cancel is not None and cancel.is_set())
-                # BDONE counts the whole slot run even when the consumer closed partway through a BT line.
-                generated = int(fields[2]) if fields and len(fields) > 2 and fields[2].isdigit() else 0
-                self._hold(slot, prompt_size + generated - 1 if prompt_size is not None and generated else 0,
-                           cancelled=cancelled)
-                self.slot_busy[slot] = False
-                self.slot_cv.notify_all()
-                return fields
+                try:
+                    if fields is not None:
+                        self._note_bdone(slot, fields)
+                        if received is not None:
+                            self._check_bdone(slot, fields, received, cancelled, stop_sent=True)
+                    generated = int(fields[2]) if fields and len(fields) > 2 and fields[2].isdigit() else 0
+                    self._hold(slot, prompt_size + generated - 1 if prompt_size is not None and generated else 0,
+                               cancelled=cancelled)
+                    return fields
+                finally:
+                    self.slot_busy[slot] = False
+                    self.slot_cv.notify_all()
 
         if cancel is not None and not cancel.is_set():
             state, fields = drain(float("inf"), stop_ev=cancel)
@@ -429,14 +448,14 @@ class EngineSlots:
         from there, so the server log says which rule moved it."""
         if not meet:
             return None
-        best = max(range(len(meet)), key=lambda b: meet[b])
+        eligible = [b for b in range(len(meet)) if self.slot_owner.get(b) in (None, session)]
+        if not eligible:
+            return None
+        best = max(eligible, key=lambda b: meet[b])
         m = meet[best]
         if best == slot or m < SHARED_HEAD_MIN or m <= meet[slot]:
             return None
         held = self.slot_held[best]
-        owner = self.slot_owner.get(best)
-        if owner is not None and owner != session:
-            return None   # another session's conversation: kept, by design
         if self.slot_busy[best]:
             why = "it is busy"
         elif m < held and best not in turns:

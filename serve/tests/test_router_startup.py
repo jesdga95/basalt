@@ -19,7 +19,7 @@ TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
 class Startup(unittest.TestCase):
     """main() over a config of two models: what each entry's checks do, with no engine and no weights."""
 
-    def run_main(self, cfg, plan=None, refused=None, argv=(), listen=None):
+    def run_main(self, cfg, plan=None, refused=None, argv=(), listen=None, lazy=True):
         """main() to the end of the registration: (exit code, stderr, the plan calls, the registry). The server's own
         HTTP listener is a stand-in; the loop ends once every model has been checked."""
         import io
@@ -63,9 +63,13 @@ class Startup(unittest.TestCase):
             for entry in cfg.get("models", []):                  # the launch check wants every model file to exist
                 (Path(d) / entry["model"]).write_bytes(b"")
             # port 0: the start's port probe never meets a server already running on the box
-            args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--lazy", "--port", "0", *argv]
+            args = ["server", "--config", str(conf), "--engine-bin", str(eng), "--port", "0", *argv]
+            if lazy:
+                args.append("--lazy")
             tok = {"vocab.json": b"{}", "merges.txt": b"", "token_type.json": b"[]"}
+            # Later converter tests fork pool workers that must not inherit the server's SIGTERM handler.
             with mock.patch.object(sys, "argv", args), mock.patch.object(sys, "stderr", err), mock.patch.object(sys, "stdout", sys.stdout), \
+                    mock.patch.object(server, "signal"), \
                     mock.patch("serve.engine.modelfile.model_config", side_effect=lambda spec, binary: {
                         "args": [], "engine_bin": str(eng), "log": None, "tokenizer": tok, "model_name": spec.alias or Path(spec.path).name}), \
                     mock.patch.object(server, "model_plan", side_effect=plan or (lambda *a: {"devices": "0", "cards": [{"smi": 0}]})) as p, \
@@ -79,6 +83,20 @@ class Startup(unittest.TestCase):
                 except SystemExit as e:
                     code = e.code
         return code, err.getvalue(), p.call_args_list, made[0] if made else None
+
+    def test_open_is_armed_even_if_the_engine_finishes_before_start_load_returns(self):
+        events = []
+
+        def fast_load(svc):
+            events.append("load")
+            svc.on_loaded()
+            events.append("return")
+
+        with mock.patch.object(Service, "start_load", fast_load), \
+                mock.patch("webbrowser.open", side_effect=lambda url: events.append("open")):
+            code, err, _, _ = self.run_main({"models": [{"model": "a.basalt"}]}, argv=("--open",), lazy=False)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(events, ["load", "open", "return"])
 
     def test_every_entry_is_checked_with_its_own_words(self):
         code, _, calls, _ = self.run_main({"engine": {"pool-workers": 8},

@@ -33,11 +33,14 @@ void Request::respell_prompt() {
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
     int64_t best_cap = 0;
+    int64_t longest_shared = -1;
     HeldMeet left;            // the longest spelling the cells alone left
     std::string left_from;
     const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
-        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
+        int64_t shared;
+        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes, &shared);
+        longest_shared = std::max(longest_shared, shared);
         const RespellRefusal refusal = respell_refusal(m, meet, n, want, ctx, req_clip, first_image, runtime_.admit_backed);
         if (refusal == RespellRefusal::PastCells && m.held > left.held) {
             left = m;
@@ -82,6 +85,13 @@ void Request::respell_prompt() {
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
                           "past the %lld the admission backed",
                           left_from.c_str(), (long long) respell_grown(left, n), (long long) runtime_.admit_backed);
+    if (first_token_timing) {
+        const char* outcome = best ? (meet.exact ? "exact" : "same bytes") :
+                              longest_shared < 0 ? "no candidate" : "no eligible continuation";
+        basalt::log::info("basalt serve", "prompt continuation: %s, longest shared ID prefix %lld, "
+                          "eligible held tokens %lld", outcome, (long long) std::max<int64_t>(0, longest_shared),
+                          (long long) meet.held);
+    }
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
     const int64_t grown = respell_grown(meet, n);
     want = best_cap;
@@ -150,9 +160,7 @@ Flow Request::restore() {
             own_partial_chunk = sb.partial_chunk;
         }
         sb.cached = false;
-        sb.partial = false;
-        sb.partial_prompt.clear();
-        sb.partial_imgs.clear();
+        sb.end_partial();
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
         slot_bound = true;
@@ -174,9 +182,7 @@ Flow Request::restore() {
                                    return basalt::core::conversation_ids_equal(a, n_ids, b);
                                });
         s0.cached = false;
-        s0.partial = false;
-        s0.partial_prompt.clear();
-        s0.partial_imgs.clear();
+        s0.end_partial();
         if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
     resume = 0;
@@ -307,7 +313,7 @@ Flow Request::restore() {
         uint64_t need = runtime_.disk.load_bytes(on_disk);
         // the image is held only until its cells are on the card: the RAM guard's floor, as for a park to disk. The same
         // floor admits the read that leaves the K/V in its files, which holds less still.
-        const uint64_t floor = std::max<uint64_t>(runtime_.guard_floor, basalt::platform::ram_reserve());
+        const basalt::core::ConversationFloor floor = runtime_.guard_park_floor();
         const auto t0 = Clock::now();
         basalt::core::SavedConversation image;
         std::string de;
@@ -390,7 +396,6 @@ Flow Request::restore() {
     const bool untiered = runtime_.bs.size() == 1 && !runtime_.conversations->enabled() && !runtime_.disk.enabled();
     const bool skip_untiered = untiered && incoming && runtime_.live_ok && incoming->cvec == runtime_.cvec_cached &&
         basalt::core::untiered_shares_turn(runtime_.checks, incoming->checkpoints, ids32, runtime_.req_imgs, in_tokens);
-    // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
     if (!skip_untiered && (!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
@@ -399,10 +404,20 @@ Flow Request::restore() {
     mark_first_phase(FirstTokenTiming::Park);
     if (slot_source >= 0) {
         const auto t0 = Clock::now();
+        bool held = true;
+        if (slot_ck != nullptr) {   // a window beside the park may have moved or dropped its chain's checkpoints
+            const std::vector<ConvCheckpoint>& chain = slot_chain != nullptr ? *slot_chain : runtime_.bs[(size_t) slot_source].checks;
+            const auto ck = std::find_if(chain.begin(), chain.end(), [&](const ConvCheckpoint& c) {
+                return (int64_t) c.ids.size() == slot_tokens && starts_with(c.ids, c.imgs);
+            });
+            held = ck != chain.end();
+            slot_ck = held ? &*ck : nullptr;
+            if (!held) runtime_.err = "its checkpoint is gone";
+        }
         const BSlot& source = runtime_.bs[(size_t) slot_source];
-        const bool copied_tail = slot_ck && slot_chain == &source.checks && !geni && ppl == nullptr && runtime_.req_imgs.empty() &&
+        const bool copied_tail = held && slot_ck && slot_chain == &source.checks && !geni && ppl == nullptr && runtime_.req_imgs.empty() &&
                       idle_tail(source, slot_source, slot_tokens, ids32, runtime_.idle_copy_limit(), eligible);
-        if (!runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err)) {
+        if (!held || !runtime_.copy_from_slot(slot_source, copied_tail ? nullptr : slot_ck, runtime_.err)) {
             // the main session may be half written: read this prompt from the start
             basalt::log::warn("basalt batch", "restoring slot %d failed (%s); reading the prompt",
                          slot_source, runtime_.err.c_str());
@@ -421,8 +436,8 @@ Flow Request::restore() {
             if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
                 resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
                 resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
-                for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
-                runtime_.bs[(size_t) slot_source].partial = false;
+                runtime_.checks = share_chain(runtime_.bs[(size_t) slot_source].checks);
+                runtime_.bs[(size_t) slot_source].end_partial();
             }
             // the slot's root comes along (slot_root_checkpoint), ahead of the point the resume starts at; a read
             // that gave way, above, brought the slot's whole chain already
@@ -469,12 +484,12 @@ Flow Request::restore() {
     }
     if (incoming && incoming_lent) {
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
-        // where it leaves, and the conversation goes back to the cache if it has room
+        // where it leaves (of the strides the one it resumes at), and the conversation goes back to the cache if it has room
         runtime_.live = incoming->live.ids;
         runtime_.live_imgs = incoming->live.imgs;
         runtime_.checks.clear();
         for (const ConvCheckpoint& c : incoming->checkpoints)
-            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
+            if (is_stride(c) ? (int64_t) c.ids.size() == in_tokens : (int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
         runtime_.cvec_cached = incoming->cvec;
         resume = in_tokens;
         from_live = in_live;
@@ -545,6 +560,7 @@ Flow Request::restore() {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
+    runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();
     mark_first_phase(FirstTokenTiming::Restore);
     // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it

@@ -183,6 +183,11 @@ class ServiceRaw:
                         finally:
                             try:
                                 gen.close()
+                            except EngineError as e:
+                                if finish != "disconnect" and not cancel.is_set():
+                                    finish = "error"
+                                    print(f"[server] error: engine reported {e}", flush=True)
+                                    raise
                             except EngineSilent as e:
                                 finish = "error"
                                 self._say_died(e)
@@ -220,6 +225,8 @@ class ServiceRaw:
                     finish = "disconnect"
                     raise
                 finally:
+                    if live is not None:            # generation is over: answer now hears "finished" from here on
+                        live.state = "finished"
                     with self.status_lock:
                         if st.get("busy"):
                             last = dict(getattr(self.engine, "last", {}) or {}) \

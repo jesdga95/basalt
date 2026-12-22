@@ -104,6 +104,7 @@ struct ProcessMemory {
     unsigned long long avail_mib = 0;    ///< RAM the system can hand out
     unsigned long long commit_mib = 0;   ///< what is swapped out
     unsigned long long footprint_mib = 0; ///< private commit or resident set for tracking own growth
+    unsigned long long file_cache_mib = 0; ///< system file cache resident (Windows); the pack's buffered reads land here
 };
 ProcessMemory process_memory();
 

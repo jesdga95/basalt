@@ -23,6 +23,7 @@
 //  16. an untimed policy always drafts.
 #include "basalt/spec/draft_policy.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <random>
 
@@ -155,6 +156,27 @@ int run_draft_policy_test() {
         const float sure[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
         check(!p.choose_window(sure, 7, 5, 4).lookup, "drafter vs lookup: a failing short copy loses to sure drafts");
     }
+    {   // The cost of a second row is 0.35. Both near ties are inside the 1.5% rate band.
+        DraftPolicy p(DraftPolicy::kMaxT, 0.03, true, 1.0, true);
+        DraftPolicy ordinary(DraftPolicy::kMaxT), fixed(DraftPolicy::kMaxT, 0.03, false, 1.0, true);
+        const float below = 0.34f, above = 0.36f, weak = 0.30f, strong = 0.69f;
+        for (int i = 0; i < 7; ++i) p.observe_cost(2, 1.35);
+        check(p.window(&below, 1) == 1, "no width preference during warmup");
+        p.observe_cost(2, 1.35);
+        for (int i = 0; i < 8; ++i) {
+            ordinary.observe_cost(2, 1.35);
+            fixed.observe_cost(2, 1.35);
+        }
+        check(ordinary.window(&below, 1) == 1 && fixed.window(&below, 1) == 1, "ordinary and untimed policies keep the best rate");
+        check(p.window(&below, 1) == 2 && p.may_verify(&below, 0, 1), "near tie keeps the second row and allows its draft");
+        check(p.window(&weak, 1) == 1 && !p.may_verify(&weak, 0, 1), "a clear loss still drops the second row");
+        // Lookup expects 1.75 tokens. It beats 1.69 by the 3% margin only at the unadjusted neural rate.
+        check(p.choose_window(&strong, 1, 1, 4).lookup, "lookup competes against the unadjusted rate");
+        p.observe_cost(1, 1.0);
+        check(p.window(&above, 1) == 1 && !p.may_verify(&above, 0, 1), "near tie keeps a single row and stops early");
+        p.observe_cost(1, 0.0);
+        check(p.window(&above, 1) == 2, "a round without a timing clears the preference");
+    }
     {   // may_verify: a draft it rules out is in no window of any later chances, and stopping there keeps the window
         std::mt19937 rng(11);
         std::uniform_real_distribution<float> u(0.0f, 1.0f);
@@ -279,6 +301,27 @@ int run_draft_policy_test() {
         DraftPolicy fixed(5, 0.03, false);
         loop(fixed, 100, 1.0, 50.0, 1 << 30, 0.0, d);
         check(d == 50, "untimed: always drafts");
+    }
+    {
+        DraftPolicy full(DraftPolicy::kMaxT);
+        DraftPolicy mixed(DraftPolicy::kMaxT, 0.03, true, 0.2);
+        bool mono_full = true, mono_mixed = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t) {
+            const double cf = full.cost_ms(t), cm = mixed.cost_ms(t);
+            mono_full = mono_full && std::isfinite(cf) && cf > 0.0 && (t == 1 || cf > full.cost_ms(t - 1));
+            mono_mixed = mono_mixed && std::isfinite(cm) && cm > 0.0 && (t == 1 || cm > mixed.cost_ms(t - 1));
+        }
+        check(mono_full && mono_mixed, "kShape covers 1..kMaxT with finite strictly increasing costs");
+        const float zero[20] = {};
+        check(full.window(zero, 20) == 1, "zero-acceptance drafts do not pick t >= 17");
+        const double cost = full.cost_ms(DraftPolicy::kMaxT);
+        full.observe(true, 64, 63, 0, 100.0);
+        check(full.cost_ms(DraftPolicy::kMaxT) == cost, "a wider series leaves the calibrated costs alone");
+        full.observe_cost(17, 40.0);
+        bool finite_after = true;
+        for (int t = 1; t <= DraftPolicy::kMaxT; ++t)
+            finite_after = finite_after && std::isfinite(full.cost_ms(t)) && full.cost_ms(t) > 0.0;
+        check(finite_after, "observe_cost(17, 40.0) keeps every cost finite and positive");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

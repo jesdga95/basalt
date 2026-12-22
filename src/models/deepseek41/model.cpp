@@ -11,6 +11,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -292,6 +293,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
+    // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
+    if (cards() == 1 && s.gpus.mode == program::GpuMode::One && s.share_stride &&
+        core::current_device_integrated() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3))
+        s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
@@ -811,6 +816,12 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         std::vector<core::KvFloorCheck> floors;
         for (int c = 0; c < cards(); ++c) floors.push_back({&kv_pool_[(size_t) c], 0});
         if (std::string e; !core::check_kv_floors(floors, e)) r = {model::Status::Error, e};
+        for (int c = 0; r.ok() && req.kv_floor == 0 && c < cards(); ++c) {
+            core::OnDevice here(card_device(c));
+            const auto why = ctxp::pool_refusal(kv_pool_[(size_t) c].pool.budget(),
+                                                kv_floor_shape(c).plan.conv(1), card_device(c));
+            if (!why.empty()) r = {model::Status::Error, why};
+        }
     };
     // one slot: no slot's buffers come out of the budgets later, so the floors are checked before the tier opens
     if (r.ok() && req.sessions <= 1) check_floors();
