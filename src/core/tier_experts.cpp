@@ -1,6 +1,7 @@
 // src/core/tier_experts.cpp - see basalt/core/tier_experts.hpp.
 #include "basalt/core/tier_experts.hpp"
 
+#include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/expert_bell.hpp"
 
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -45,6 +46,7 @@ struct TierExperts::Impl {
     int32_t* d_log = nullptr;
     int32_t* h_log = nullptr;
     int log_rows = 0;
+    cudaEvent_t log_done = nullptr;      // behind the choice log's read-back
     std::vector<cudaEvent_t> done_ev;    // [layer] behind the layer's merge
     // mapped: the bell, the experts' inputs [kBellRows][width], the choices [kBellPairs], the host's rows [kBellPairs][width]
     MoeBell* bell = nullptr;
@@ -81,6 +83,7 @@ struct TierExperts::Impl {
             if (e) cudaEventDestroy(e);
         if (seq) cudaFree(seq);
         if (d_tab) cudaFree(d_tab);
+        if (log_done) cudaEventDestroy(log_done);
         if (d_log) cudaFree(d_log);
         for (void* p : {(void*) bell, (void*) x_m, (void*) ids_m, (void*) h_tab, (void*) h_log})
             if (p) cudaFreeHost(p);
@@ -203,6 +206,12 @@ struct TierExperts::Impl {
         tier->settle();
         if (!place(stream, err)) return false;
         if (log_rows <= 0) return true;
+        // the window before's choices were read back on its stream: wait for that read-back (and for the reset that
+        // followed it) before reading them here
+        if (const cudaError_t ce = window_sync::host_sync(log_done); ce != cudaSuccess) {
+            err = name + ": the choice log's fence: " + cudaGetErrorString(ce);
+            return false;
+        }
         const int n = log_rows * k;
         tier->begin_token(log_rows);
         int32_t uniq[kBellPairs];
@@ -252,6 +261,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const TierExpertsShape& shape, Ex
     if (!p.acts || cudaMalloc(&p.d_tab, tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
         cudaMalloc(&p.d_log, (size_t) p.n_layers * kBellPairs * sizeof(int32_t)) != cudaSuccess ||
+        // -1 is "no choice": a layer that logs fewer rows than the window (the drafter's layer logs one row per chain
+        // step) leaves the rest of its slice at -1, and learn reads the whole window's rows for every layer, so an
+        // entry that no ring ever wrote must read as no choice and not as an expert id out of the allocator's memory
+        cudaMemset(p.d_log, 0xff, (size_t) p.n_layers * kBellPairs * sizeof(int32_t)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_log, (size_t) p.n_layers * kBellPairs * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &p.bell, sizeof(MoeBell), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != cudaSuccess ||
@@ -263,6 +276,11 @@ std::unique_ptr<TierExperts> TierExperts::make(const TierExpertsShape& shape, Ex
         cudaMalloc(&p.seq, sizeof(uint32_t)) != cudaSuccess || cudaMemset(p.seq, 0, sizeof(uint32_t)) != cudaSuccess) {
         cudaGetLastError();
         err = shape.name + ": cannot set up the experts' tables and hand-off";
+        return nullptr;
+    }
+    if (cudaEventCreateWithFlags(&p.log_done, cudaEventDisableTiming) != cudaSuccess) {
+        cudaGetLastError();
+        err = shape.name + ": cannot create the experts' events";
         return nullptr;
     }
     p.done_ev.assign((size_t) p.n_layers, nullptr);
@@ -333,6 +351,16 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
                                                cudaMemcpyDeviceToHost, stream);
         ce != cudaSuccess)
         p.fail(std::string("choice log read-back: ") + cudaGetErrorString(ce));
+    // the log's entries are the window's choices alone: an entry no ring of the next window wrote must read as no
+    // choice and not as the choice a ring of this window wrote, so the log starts the next window empty (the
+    // read-back above has taken this window's choices, and the reset below follows it on the stream)
+    if (const cudaError_t ce = cudaMemsetAsync(p.d_log, 0xff, (size_t) p.n_layers * kBellPairs * sizeof(int32_t), stream);
+        ce != cudaSuccess)
+        p.fail(std::string("choice log reset: ") + cudaGetErrorString(ce));
+    // the fence: the next window's begin_window reads the log this window wrote, and the read-back above (and the
+    // reset that followed it) are on this window's stream
+    if (const cudaError_t ce = cudaEventRecord(p.log_done, stream); ce != cudaSuccess)
+        p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
 }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
