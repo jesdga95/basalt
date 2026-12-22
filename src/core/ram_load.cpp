@@ -176,8 +176,10 @@ RamPin pin_ram_bounded(void* base, uint64_t bytes, uint64_t lock_bytes, const st
     };
     const uint8_t* alias = nullptr;
     // slice_first skips the whole-range attempt: one multi-GiB cudaHostRegister can stall inside the driver
-    // under memory pressure, while ~1 GiB slices progress.
-    if (bytes && !p.capped && !(slice_first && bounds.size() > 2) && register_range(0, bytes, alias)) {
+    // under memory pressure, while ~1 GiB slices progress. Only skip when the bounds can actually slice
+    // (an interior cut and a first cut at 0, as ram_pin_slices produces); otherwise keep the whole-range try.
+    const bool slice_only = slice_first && bounds.size() > 2 && bounds.front() == 0;
+    if (bytes && !p.capped && !slice_only && register_range(0, bytes, alias)) {
         p.registered_bytes = bytes;
         if (device) *device = alias;
     } else if (bytes && bounds.size() >= 2) {
