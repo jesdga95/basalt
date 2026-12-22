@@ -232,6 +232,14 @@ int split_parity(bool bench) {
                 check(cudaMemset(d_top[v], 0x7f, (size_t) max_t * NTOP * sizeof(int)), "kept lists fill");
                 SamplerParams pv = p;
                 if (narrow && v < 3) { pv.top_ids = d_top[v]; pv.n_top = NTOP; }
+                // Reuse the same stream's counters across a sort/fused boundary and a change of row count.
+                if (v == 2 && nv == 248320 && narrow) {
+                    SamplerParams prev = pv;
+                    for (int k : {32, 33, 64, 1}) {
+                        prev.top_k = k;
+                        sample_tokens_split(v, d_l, k == 33 ? 1 : T, nv, nullptr, 0, prev, d_o[v], d_q, 0, d_p[v], s);
+                    }
+                }
                 sample_tokens_split(v, d_l, T, nv, pen ? d_h : nullptr, pen ? H : 0, pv, d_o[v], d_q, T, d_p[v], s);
                 check(cudaStreamSynchronize(s), "sync");
                 o[v].resize((size_t) T);

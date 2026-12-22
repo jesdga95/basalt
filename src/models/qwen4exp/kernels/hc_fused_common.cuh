@@ -143,8 +143,8 @@ __device__ void hc_up_q8(const HcFusedArgs& a, int c0, int nc, int tid, unsigned
         const unsigned n = (unsigned) (hi - lo);
         const bool done = atomicAdd(&cnt[j], n) + n == 32u;
         if (done) {
-            cnt[j] = 0;
             __threadfence();
+            atomicExch(&cnt[j], 0u);
         }
         s_done[tid] = done;
     }
