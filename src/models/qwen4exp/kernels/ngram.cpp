@@ -448,7 +448,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = nullptr;
         core::LoadPlan own;
         if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
-                             io.reads != nullptr ? *io.reads : own, err)) {
+                             io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr)) {
             close();
             return false;
         }
@@ -538,6 +538,14 @@ void PleTable::close() {
     impl_->fmt = PleFormat::IQ4_NL;
     impl_->exl3_k = 0;
     impl_->head_bias.clear();
+}
+
+bool PleTable::await_ready(std::string& err) {
+    if (!ram_staged()) return true;
+    if (!impl_->ram.await_ready(err)) return false;
+    impl_->data = impl_->ram.data();   // a private fallback replaced the shared mapping
+    impl_->locked = impl_->ram.held();
+    return true;
 }
 
 const PleDev* PleTable::vram() const { return impl_->gpu.rows ? &impl_->gpu : nullptr; }

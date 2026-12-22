@@ -209,9 +209,8 @@ int vision(Context& context) {
         }
     }
 
-    // ---- --vision: the image encoder's weights staged in pinned host memory, its stream and product handle made,
-    // and one full-size encode run in a temporary region (the product library loads its kernels on first use), all
-    // before the expert cache is sized: afterwards the encoder holds no VRAM until an ENC borrows cache slots
+    // Warm the encoder in a temporary arena before sizing the expert cache. A request borrows cache slots
+    // or, in tensor mode, allocates its own arena on the second card.
     basalt::vision::CudaEncoder vis_enc;
     const int vis_max_tokens = vision_geometry().max_tokens;
     const bool tp_on = context.tp != nullptr && context.tp->active;
@@ -245,11 +244,17 @@ int vision(Context& context) {
             basalt::log::error("basalt generate", "the image encoder warm-up failed: %s", vis_enc.last_error().c_str());
             return 1;
         }
-        basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
-                             "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
-                     (double) vis_enc.weights_bytes() / 1048576.0,
-                     vis_enc.weights_pinned() ? "pinned" : "pageable", (double) tmp_bytes / 1073741824.0,
-                     std::chrono::duration<double>(Clock::now() - t0).count());
+        const double weights = (double) vis_enc.weights_bytes() / 1048576.0;
+        const char* memory = vis_enc.weights_pinned() ? "pinned" : "pageable";
+        const double seconds = std::chrono::duration<double>(Clock::now() - t0).count();
+        if (tp_on)
+            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image allocates "
+                              "up to %.2f GiB of free VRAM on CUDA%d while it is read (%.1f s)",
+                              weights, memory, (double) tmp_bytes / 1073741824.0, context.tp->dev, seconds);
+        else
+            basalt::log::info("basalt serve", "image encoder staged: %.0f MiB of weights in %s memory, an image borrows up "
+                              "to %.2f GiB of expert-cache slots while it is read (%.1f s)",
+                              weights, memory, (double) tmp_bytes / 1073741824.0, seconds);
     }
 
     float* d_parts = nullptr;

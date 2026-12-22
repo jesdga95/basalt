@@ -111,6 +111,29 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 | long | 4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% | 1.0404 |
 | all | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% | 1.0473 |
 
+### Checkpoints inside a message (`--prompt-cache-every`)
+
+The suite's scored request takes no checkpoints, so each conversation is first sent as a plain greedy request of its scored prompt
+(one new token): that read takes the stops a served request takes and leaves its checkpoints, and the scored request resumes from
+them. In the "edited" run the primed prompt has its token 300 before the end replaced, so the scored request resumes from the stop
+before the edit (6,144 to 28,672 tokens in) and reads the rest. All 417 conversations, 205,459 assistant rows, a self-converted
+NVFP4 pack (SHA-256 `09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0`), `--max-context 32768`, RTX 5090 at 600 W:
+
+| Run | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| the suite's request, main | 0.0711 ± 0.0038 | 93.66 ± 0.25% | 1.0467 |
+| primed, `--prompt-cache-every 0` | 0.0712 ± 0.0038 | 93.69 ± 0.25% | 1.0467 |
+| primed, `--prompt-cache-every 2048` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0469 |
+| primed and edited, `--prompt-cache-every 2048` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0469 |
+| primed, `--prompt-cache-every 512` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0468 |
+
+Paired against the primed run at 0, KLD moves by -0.00001 ± 0.00005 at 2048 and -0.00002 ± 0.00003 at 512. The edited run's rows
+are bit-identical to the unedited run's: a read resumed at a stop gives what a fresh read with the same stops gives. Only the long
+kind's seven conversations take a stop at either spacing (none lies within half a spacing of the root or of the read's end). On
+their 4,011 rows the KLD is 0.0609 ± 0.0025 for the suite's request, 0.0587 ± 0.0027 primed at 0, 0.0581 ± 0.0029 at 2048 and
+0.0574 ± 0.0026 at 512; row by row, 2048 keeps the primed-at-0 run's top-1 id on 96.96% of them and 512 on 97.43%. Reading the
+prompt as a served request instead of a scored one moves rows too (97.60% same top-1 over all rows), also at no measurable cost.
+
 ### 8-bit packs on one ruler
 
 Unsloth quotes KLD 0.0171 for its UD-Q8_K_XL GGUF of this model, as the mean over its own evaluation sets against a reference
@@ -265,3 +288,22 @@ Scored over the full [quality suite](quality-suite.md) (`417` conversations, `20
 | Fused int8 v2 prefill (prompts >= 2,048) | 7 long convs (4,011 rows) | 0.05258 ± 0.00403 | 94.47 ± 0.24% | — |
 
 Paired on the same rows, fused int8 v2 against MMQ is `dKLD +0.000039 ± 0.000032` and `dtop-1 -0.005 ± 0.004` points over all 417 conversations (`+0.0020 ± 0.0013` KLD and `-0.25 ± 0.18` points on the 7 long-prompt conversations, 3 lower and 4 higher, within 95% CI); the 410 shorter conversations match identically.
+
+### Native GGUF `UD-IQ3_XXS` (AVX-512 IQ gate/up rows without VBMI)
+
+Scored over the [quality suite](quality-suite.md) (`410` of `417` conversations, the ones that fit `--max-context 5120`, `201,448` assistant rows, `2,000` conversation-bootstrap resamples) against `ref_qwen4_35b_assistant.safetensors` (SHA-256 `6ad492ae43420865c5fa0fb73b1fab16a71a2c285f7ed9028a2293cf3dee3957`), comparing `main` (`d45ef318c`) against this change (`3e3c3912e`) on the same `UD-IQ3_XXS` pack, on a CPU with AVX-512 F/BW/VL/DQ/VNNI and no VBMI. Gate/up rows are `IQ3_XXS` in layers 0-23 and `IQ3_S` in layers 32-39 (`IQ4_XS` in layers 24-31, unchanged). The expert cache is capped at `3,000` MiB, so non-resident experts run on the CPU tier: on `main` through the AVX2 rows, with this change through the AVX-512 rows.
+
+| Path | Scope | KLD mean | Top-1 | PPL ratio |
+| --- | --- | ---: | ---: | ---: |
+| `main`, AVX2 IQ rows | 410 convs (201,448 rows) | 0.09897 ± 0.00500 | 91.96 ± 0.31% | 1.09643 ± 0.00488 |
+| AVX-512 IQ rows without VBMI | 410 convs (201,448 rows) | 0.09923 ± 0.00501 | 91.93 ± 0.31% | 1.09727 ± 0.00508 |
+
+Paired on the same rows, the AVX-512 rows against `main` are `dKLD +0.00026 ± 0.00024` and `dtop-1 -0.036 ± 0.035` points, both within the 95% CI of zero. `IQ2_XXS` and `IQ2_S` are covered by the row-parity tests only.
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-UD-IQ3_XXS.basalt --quality ref_qwen4_35b_assistant.safetensors \
+  --quality-role assistant --quality-max-context 5120 --quality-boot 2000 -o json -- \
+  --kv int8 --spec 0 --max-context 5120 --expert-cache 3000 --adapt-swaps 0
+python tools/quality_suite/score.py ref_qwen4_35b_assistant.safetensors \
+  --basalt main/conv_*.txt --basalt2 head/conv_*.txt --role assistant --boot 2000
+```

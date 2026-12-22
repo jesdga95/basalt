@@ -149,9 +149,11 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
+/// are the encoder's canvas in pixels (0: not reported). A grid cell's pixel size depends on the encoder.
 struct ImageGrid {
     int nx = 0, ny = 0;
+    int w = 0, h = 0;
 };
 
 /// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
@@ -213,6 +215,9 @@ public:
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
+    /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
+    /// streams its weights per chunk returns 0: none.
+    virtual int64_t prompt_checkpoint_rows() const { return 0; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
@@ -323,6 +328,10 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
+    struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
+    /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
+    virtual int solo_series_rows(const SeriesHistory&) const { return 0; }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.

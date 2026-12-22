@@ -43,7 +43,7 @@ void ExpertTier::apply(const Pending& p) {
 
 void ExpertTier::apply(const PeerMove& m) {
     const size_t base = (size_t) m.layer * n_expert_;
-    core::PeerExperts* p = peer_for(m.layer);   // m.slot is that card's local slot
+    core::PeerExperts* p = peers_[(size_t) m.card].get();   // m.slot is that card's local slot
     p->admit(m.layer, m.out, -1);
     p->admit(m.layer, m.in, m.slot);
     ram_idx_[base + m.out] = m.place;
@@ -78,7 +78,7 @@ void ExpertTier::land(int layer) {
             peer_moves_[keep++] = m;
             continue;
         }
-        peer_for(m.layer)->read_until(m.in_mark, err);
+        peers_[(size_t) m.card]->read_until(m.in_mark, err);
         apply(m);
     }
     peer_moves_.resize(keep);
@@ -159,7 +159,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
             lk.dev[i] = slot_ptr(s);
             lk.host[i] = nullptr;
             ++hits_;
-        } else if (!peers_.empty() && (lk.peer[i] = peer_for(layer)->slot_ptr(layer, e))) {
+        } else if (!peers_.empty() && (lk.peer[i] = peer_blob(layer, e))) {
             lk.dev[i] = nullptr;
             lk.host[i] = nullptr;
             ++peer_hits_;
@@ -242,9 +242,25 @@ ExpertTier::Source ExpertTier::locate(int layer, int e) const {
         r.dev = slot_ptr(s);
         return r;
     }
-    if (!peers_.empty()) r.peer = peer_for(layer)->slot_ptr(layer, e);
+    if (!peers_.empty()) r.peer = peer_blob(layer, e);
     if (!r.peer && pinned(layer, e)) r.pinned = blob_of(layer, e);
     return r;
+}
+
+int ExpertTier::home_card(int layer, int e) const {
+    if (peers_.empty()) return -1;
+    if (!split_.on()) {
+        const int c = layer_card_[(size_t) layer];
+        return peers_[(size_t) c]->has(layer, e) ? c : -1;
+    }
+    for (size_t c = 0; c < peers_.size(); ++c)
+        if (peers_[c]->has(layer, e)) return (int) c;
+    return -1;
+}
+
+const uint8_t* ExpertTier::peer_blob(int layer, int e) const {
+    const int c = home_card(layer, e);
+    return c < 0 ? nullptr : peers_[(size_t) c]->slot_ptr(layer, e);
 }
 
 const uint8_t* ExpertTier::host_blob(int layer, int e) const {
@@ -499,9 +515,11 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const uint64_t in_bytes = blob_bytes_at(layer, e);
     const uint64_t out_bytes = out_e >= 0 ? blob_bytes_at(layer, out_e) : slot_stride;
     // `slot` is global (peer_owner_'s); the card is told its own number for it
-    const int32_t local = core::policy::local_slot(blocks_, homes_.peer, layer, (int) (slot - (int64_t) layer * homes_.peer));
+    const int rank = (int) (slot - (int64_t) layer * homes_.peer);
+    const int32_t local = peer_local_of(layer, rank);
     peer_moves_.push_back({layer, e, out_e, local, place, ram_[(size_t) layer] + (size_t) place * slot_stride, src,
                            in_bytes, out_bytes});
+    peer_moves_.back().card = peer_card_of(layer, rank);
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
     return true;
@@ -564,13 +582,13 @@ void ExpertTier::issue_peer(int layer, int pieces) {
     // the slot's bytes out first, then the incoming expert's in: the stream keeps the order
     const auto piece = [&](PeerMove& m) {
         if (m.out_off < m.out_bytes) {
-            peer_for(m.layer)->slot_out(m.slot, m.to, m.out_off, std::min(P, m.out_bytes - m.out_off));
+            peers_[(size_t) m.card]->slot_out(m.slot, m.to, m.out_off, std::min(P, m.out_bytes - m.out_off));
             m.out_off += P;
             return;
         }
-        peer_for(m.layer)->slot_in(m.slot, m.from, m.in_off, std::min(P, m.in_bytes - m.in_off));
+        peers_[(size_t) m.card]->slot_in(m.slot, m.from, m.in_off, std::min(P, m.in_bytes - m.in_off));
         m.in_off += P;
-        if (m.in_off >= m.in_bytes) m.in_mark = peer_for(m.layer)->mark_in();   // that card's own mark
+        if (m.in_off >= m.in_bytes) m.in_mark = peers_[(size_t) m.card]->mark_in();   // that card's own mark
     };
     for (PeerMove& m : peer_moves_)
         if (m.layer == layer)
@@ -585,7 +603,7 @@ void ExpertTier::issue(int layer, int pieces) {
         cudaStreamWaitEvent(out_stream_, gap_ev_, 0);
         for (size_t c = 0; c < peers_.size(); ++c)   // every card with work queued waits for the gap (an event of any card is legal)
             for (const PeerMove& m : peer_moves_)
-                if (layer_card_[(size_t) m.layer] == (int) c) {
+                if (m.card == (int) c) {
                     peers_[c]->copies_after(gap_ev_);
                     break;
                 }

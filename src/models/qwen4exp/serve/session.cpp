@@ -2,6 +2,7 @@
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include <utility>
@@ -116,6 +117,23 @@ int Session::max_lookup_window() const {
     // Request storage must fit the widest round even if several slots were active at admission.
     if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
     return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
+}
+
+int Session::solo_series_rows(const SeriesHistory& h) const {
+    if (!e_.ver.series_rows() || !h.solo_windows) return 0;
+    if (!e_.solo_allowed() || !e_.solo_bound_ || e_.solo_b_ != b_) return 0;
+    // A shared round breaks the solo run. A short tail cannot amortize another graph.
+    const bool peer = e_.peer.valid();
+    if ((!peer || h.solo_windows != h.windows) && !series::ready(h.solo_windows, h.offered, h.accepted)) return 0;
+    if (e_.batch_adapt && e_.o.adapt_every > 0) {
+        // Count only earlier requests for a peer. Widening partway through the initial tier
+        // placement leaves fewer ranking rounds for the next request. A single card instead
+        // learns each request's own working set over its consecutive solo windows.
+        const int64_t rounds = peer ? prior_rounds_ : h.solo_windows / e_.o.adapt_every;
+        const int64_t off_gpu = e_.g.n_layers * e_.g.n_expert - e_.gpu_slots();
+        if (!series::cache_ready(rounds, off_gpu, e_.o.adapt_swaps)) return 0;
+    }
+    return e_.ver.series_rows();
 }
 
 int Session::window_limit(int64_t) const {
@@ -864,6 +882,13 @@ int Session::prefill_alone_rows() const {
     return kAloneRows;
 }
 
+// --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts
+// it routes, and a read across cards overlaps its chunks: both stay one part.
+int64_t Session::prompt_checkpoint_rows() const {
+    if (!e_.stages.empty() || e_.split_ready || e_.xcache.slots() < e_.g.n_layers * e_.g.n_expert) return 0;
+    return std::max<int64_t>(e_.o.prompt_cache_every, 0);
+}
+
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
@@ -893,6 +918,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
+    prior_rounds_ = e_.ba_rounds;
     if (!reading_) return;
     reading_ = false;
     std::string err;
