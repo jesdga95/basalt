@@ -504,9 +504,7 @@ public:
     /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract).
     size_t evictable_bytes() const { return bytes_; }
     size_t evictions() const { return evictions_; }
-    /// of those evictions, the ones destroyed on the spot rather than handed to the tier below: parks lost, not parks
-    /// moved down a tier
-    size_t dropped() const { return dropped_; }
+    size_t dropped() const { return dropped_; }   // of the evictions: those destroyed on the spot, not handed down
     /// Accounted bytes of destroyed parks and retained buffers since the last call, excluding recycled segments
     /// and images moved to the disk tier. A nonzero figure tells the serve path to release its free heap.
     size_t take_freed() { const size_t f = freed_; freed_ = 0; return f; }
@@ -692,9 +690,8 @@ public:
     bool drop_untiered_park(size_t recycle_limit = 0) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
         SavedConversation gone = take(0);
-        drop_image(gone, recycle_limit, /*replace_pool=*/false);
-        ++evictions_;
-        ++dropped_;                    // its replacement takes the room: the park itself is gone
+        drop_image(gone, recycle_limit, /*replace_pool=*/false);   // its replacement takes the room: the park is gone
+        ++evictions_; ++dropped_;
         return true;
     }
 
