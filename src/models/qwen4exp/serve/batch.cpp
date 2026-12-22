@@ -295,7 +295,8 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         drive.d.experts = 0;
         drive.d.failed = false;
     }
-    if (!finish_loan_return(!ver.loan_cpu_misses(R), e)) return false;
+    // A multi-slot server waits for the whole publication, never routing around a missing expert.
+    if (!finish_loan_return(o.batch > 1 || !ver.loan_cpu_misses(R), e)) return false;
     w.n = n;
     w.R = R;
     w.w0 = Clock::now();
