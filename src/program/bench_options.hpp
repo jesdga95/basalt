@@ -41,7 +41,6 @@ struct Options {
 
 void usage(const std::string& engine);
 std::string community_submitter_error(const Options& o, std::string& err);
-std::string community_notes_error(const Options& o, std::string& err);
 bool parse_args(int argc, char** argv, Options& o, std::string& err);
 bool config_defaults(const Options& o, const std::string& engine, std::vector<std::string>& args, std::string& err);
 

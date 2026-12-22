@@ -151,7 +151,7 @@ int main(int argc, char** argv) {
     }
     if (o.community) {
         std::string serr;
-        if (!community_submitter_error(o, serr).empty() || !community_notes_error(o, serr).empty()) {
+        if (!community_submitter_error(o, serr).empty()) {
             basalt::log::error("basalt-bench", "%s", serr.c_str());
             return 2;
         }
