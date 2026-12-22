@@ -249,6 +249,7 @@ bool FileExpertSource::plan_cache_complement(
     std::string deferred_err;
     uint64_t plan_bytes = 0;   // the packed plan's bytes before budget ranking truncation
     const int64_t lend_from_requested = lend_from_slot;   // budget ranking may clear lend_from_slot; a canonical attach still backs the requested range
+    const bool lend_requested = lend_from_requested >= 0 && lend_from_requested < n_slots;
     // The lend region stays in a page-locked arena too, while the complement, the swap places and the region fit the
     // budget (the roof, on the derived path); a region that would pass it shrinks below (choose_resident_room).
     // On a peer start the derived roof keeps the experts and the places alone (complement_lend_room).
@@ -292,7 +293,7 @@ bool FileExpertSource::plan_cache_complement(
             }
         if ((what_fits || synthesized_budget) && held == 0) {
             if (!allow_empty) {   // nothing to keep - the caller's plain mmap fallback, not an empty copy
-                if (explicit_budget == 0 && (plan_bytes > 0 || (lend_from_requested >= 0 && lend_from_requested < n_slots)) &&
+                if (explicit_budget == 0 && (plan_bytes > 0 || lend_requested) &&
                     !SharedRamRegion::env_group().empty()) {
                     // a canonical attacher reuses the owner's region and needs no local room: defer
                     // the failure until the shared complement has been tried (enforced below)
@@ -319,7 +320,7 @@ bool FileExpertSource::plan_cache_complement(
     std::string room_err;
     if (empty_deferred) { room_short = true; room_err = deferred_err; }
     uint64_t budget = std::numeric_limits<uint64_t>::max();
-    if (bytes > 0 || lend || empty_deferred) {
+    if (bytes > 0 || lend || empty_deferred || lend_requested) {
         // with a budget, the reading it was sized from - a second reading a few MB lower (the engine's own allocations,
         // the file cache) could fail a budget the first one had clamped.  (A budget that leaves experts to the files turns
         // `lend` off.)
@@ -439,22 +440,14 @@ bool FileExpertSource::plan_cache_complement(
     // local RAM, and an owner is still held to the budget by the over-budget fallback below.
     const bool want_adaptive = spares_want_ > 0 || xstage_cap_ > 0;
     bool shared_canonical = !share_group.empty() &&
-                            (bytes > 0 || lend || empty_deferred ||
-                             (lend_from_requested >= 0 && lend_from_requested < n_slots)) &&
+                            (bytes > 0 || lend || empty_deferred || lend_requested) &&
                             explicit_budget == 0;  // cleared by the fallbacks below
     const bool share_packed =
         !share_group.empty() && bytes > 0 && explicit_budget != 0 && !want_adaptive;
     const bool sharing = shared_canonical || share_packed;
 
-    // Determine the arena kind based on sharing and canonical layout configuration.
-    // This gives the loader and mutation APIs an explicit ownership contract.
-    if (!sharing) {
-        arena_kind_ = ArenaKind::PrivatePacked;
-    } else if (shared_canonical) {
-        arena_kind_ = ArenaKind::SharedCanonical;
-    } else {
-        arena_kind_ = ArenaKind::SharedPacked;
-    }
+    // arena_kind_ is settled after the shared attempt below (at the arena log line), so a failed
+    // plan never reports a shared kind it did not establish.
 
     if (sharing) {
         // Keep the shared cache complement 100% immutable read-only across pool replicas.
@@ -498,9 +491,10 @@ bool FileExpertSource::plan_cache_complement(
 
     // The experts the GPU cache was filled from sit in the file cache and the mapping; give them back first when memory
     // is tight or the range is small, so the arena below does not have to reclaim them while the drive is being read.
-    if (bytes > 0) {
+    // Sized by the region about to be read into (the whole canonical region, not only the packed subset).
+    if (region_bytes > 0) {
         (void) basalt::platform::drop_mapped_view(base_, mapped_bytes_, 0, mapped_bytes_);
-        if (!should_keep_page_cache(mapped_bytes_, bytes))
+        if (!should_keep_page_cache(mapped_bytes_, region_bytes))
             basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
     }
 
@@ -602,6 +596,9 @@ bool FileExpertSource::plan_cache_complement(
         attached_shared = false;
         restore_packed();
     }
+    arena_kind_ = shared_canonical && complement_shared_.valid() ? ArenaKind::SharedCanonical
+                : complement_shared_.valid()                      ? ArenaKind::SharedPacked
+                                                                    : ArenaKind::PrivatePacked;
     basalt::log::info("basalt", "FileExpertSource: cache complement arena: %s",
                       arena_kind_ == ArenaKind::SharedCanonical ? "shared canonical"
                       : arena_kind_ == ArenaKind::SharedPacked    ? "shared packed"
@@ -656,7 +653,8 @@ bool FileExpertSource::plan_cache_complement(
             const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
             if (offsets[index] == kNoComplement) continue;
             const uint64_t blob_bytes = blob_bytes_at(layer, expert);
-            if (offsets[index] > region_bytes || blob_bytes > region_bytes - offsets[index] || mapped_blob(layer, expert) == nullptr) {
+            if (offsets[index] > region_bytes || blob_bytes > region_bytes - offsets[index] ||
+                (blob_bytes > 0 && mapped_blob(layer, expert) == nullptr)) {
                 err = "FileExpertSource: invalid blob bounds while building the cache complement";
                 release();
                 return false;
@@ -722,9 +720,7 @@ bool FileExpertSource::plan_cache_complement(
     // Budget ranking may have cleared lend_from_slot: the requested range still counts when canonical backs it.
     complement_lent_slots_ = shared_canonical && complement_shared_.valid()
                                  ? (lend ? n_slots - lend_from_slot
-                                         : (lend_from_requested >= 0 && lend_from_requested < n_slots
-                                                ? n_slots - lend_from_requested
-                                                : 0))
+                                         : (lend_requested ? n_slots - lend_from_requested : 0))
                                  : (lend ? (backed_suffix >= 0 ? backed_suffix : n_slots - keep_from) : 0);
     // Canonical sharing backs every lendable slot, so a packed-plan victim quota no longer applies:
     // nothing it reserved is left unbacked (the quota floor and the reserved marks go with it).
