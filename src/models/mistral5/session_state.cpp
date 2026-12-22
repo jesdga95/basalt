@@ -113,16 +113,23 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
     if (prompt_->began()) return 0;
     core::ExpertTier* const t = m_.tier();
     if (!t) return 0;
+    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
+    // A grow the held floor's free pages already cover creates no device memory, and trimming a held page
+    // only returns it to the reservoir's free list: neither frees physical memory for the expert tier.
+    // Past the free floor pages, only the fresh pages a grow still needs count against the tier.
+    const core::KvReservoir& reservoir = m_.kv_pool().reservoir;
+    const uint64_t held_free = reservoir.active() ? reservoir.free_bytes() : 0;
+    if (reservoir.floor_covers(grow)) return 0;
     const core::OnDevice on(m_.device());
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
-    const uint64_t grow = positions > backed_ ? pk_.growth(positions) : 0;
-    const uint64_t after = free_b > grow ? free_b - grow : 0;
+    const uint64_t fresh = grow > held_free ? grow - held_free : 0;
+    const uint64_t after = free_b > fresh ? free_b - fresh : 0;
     if (const uint64_t closed = t->closed_wanted(after); closed > 0) return closed;
-    if (!t->frozen() && grow > 0 && free_b < t->free_floor() + grow) return t->free_floor() + grow - free_b;
+    if (!t->frozen() && fresh > 0 && free_b < t->free_floor() + fresh) return t->free_floor() + fresh - free_b;
     return 0;
 }
 

@@ -82,6 +82,19 @@ int main() {
         for (const unsigned long long h : got) r.give(h);
         check(f.alive == 5, "the floor survives a refusal");
     }
+    {   // floor_covers: a grow inside the free floor pages needs no new device memory; a floor fully out does not cover
+        Fake f;
+        KvReservoir r;
+        check(!r.floor_covers(0), "an inactive reservoir covers nothing");
+        check(r.hold(5 * G, G, f.source(), err), "hold for floor_covers");
+        check(r.floor_covers(0) && r.floor_covers(5 * G) && !r.floor_covers(5 * G + 1), "the whole free floor covers");
+        std::vector<unsigned long long> got;
+        for (int i = 0; i < 5; ++i) got.push_back(r.take());
+        check(!r.floor_covers(G), "a floor fully out covers no grow, owned == floor notwithstanding");
+        for (int i = 0; i < 2; ++i) r.give(got[(size_t) i]);
+        check(r.floor_covers(2 * G) && !r.floor_covers(2 * G + 1), "two returned pages cover a two-page grow");
+        for (size_t i = 2; i < got.size(); ++i) r.give(got[i]);
+    }
     {   // a floor the card cannot give is not held half
         Fake f;
         f.limit = 3;

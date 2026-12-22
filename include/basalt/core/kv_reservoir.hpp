@@ -133,6 +133,11 @@ public:
     /// The device bytes of the free pages (what a grow takes without new device memory) and of every page.
     uint64_t free_bytes() const { return free_pages() * gran_; }
     uint64_t owned_bytes() const { return owned_pages() * gran_; }
+    /// Whether a grow of `bytes` is served entirely by the free pages of a held floor (no new device memory):
+    /// while pages are still out above the floor, takes created fresh ones that releasing a held page cannot undo.
+    bool floor_covers(uint64_t bytes) const {
+        return active() && owned_bytes() <= floor_bytes() && free_bytes() >= bytes;
+    }
 
 private:
     void drop() {
