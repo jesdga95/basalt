@@ -722,6 +722,17 @@ bool TierExperts::advance_prompt(std::string& err) {
 
 int64_t TierExperts::routed_hits() const { return impl_->routed_hits; }
 
+void TierExperts::report_copies(int64_t& slots, uint64_t& bytes, const PromptLayers* retained) const {
+    const auto& p = *impl_;
+    constexpr uint64_t pad = core::ExpertCache::kReadPast;
+    uint64_t allocated = p.routed.allocated() +
+                         copy_bank_bytes(p.extra ? p.extra : p.saved, p.draft_copy, p.draft_bytes, pad);
+    if (retained)
+        for (const auto& bank : retained->bank)
+            allocated += copy_bank_bytes(bank.data, bank.table, p.draft_bytes, pad);
+    p.residency.report_copies(slots, bytes, allocated, p.extra && p.tables);
+}
+
 bool TierExperts::begin_draft(cudaStream_t stream, std::string& err) {
     if (!impl_->tried && impl_->draft_bytes) {
         impl_->tier->settle();

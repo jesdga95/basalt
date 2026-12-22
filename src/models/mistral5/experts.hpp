@@ -106,6 +106,7 @@ public:
     bool advance_prompt(std::string& err);
     /// Temporary routed hits otherwise counted as RAM by the underlying tier.
     int64_t routed_hits() const;
+    void report_copies(int64_t& slots, uint64_t& bytes, const PromptLayers* retained) const;
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
     /// rows). The router has already written the choices into this layer's log.
     void ring(int l, int rows, const float* x, cudaStream_t stream);

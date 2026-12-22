@@ -53,6 +53,30 @@ void run_incremental(ResidencyState& st, const std::vector<uint8_t>& prev, const
 int main() {
     constexpr size_t kTotal = 8;
 
+    // An unpublished bank still consumes memory. A returned bank has a stale table but no allocation.
+    {
+        using basalt::models::mistral5::copy_bank_bytes;
+        constexpr uint64_t stride = 256, pad = 16;
+        const uint8_t data[2] = {};
+        const std::vector<const uint8_t*> bank{data, nullptr, data + 1};
+        const uint64_t held = copy_bank_bytes(data, bank, stride, pad);
+        check(held == 2 * stride + pad && !copy_bank_bytes(nullptr, bank, stride, pad),
+              "each live bank charges its occupied entries and one pad");
+        ResidencyState active;
+        active.reset(4);
+        run_full(active, {1, 1, 1, 0});
+        const auto report = [&](uint64_t charge, bool visible, int64_t expected) {
+            int64_t slots = 2;
+            uint64_t bytes = 2 * stride;
+            active.report_copies(slots, bytes, charge, visible);
+            return slots == expected && bytes == 2 * stride + charge;
+        };
+        check(report(held, false, 2), "saved copies add bytes without publishing slots");
+        check(report(held, true, 3), "partial transfer adds only the published slot");
+        run_incremental(active, {1, 1, 1, 0}, {1, 1, 1, 1});
+        check(report(held, true, 4) && report(0, true, 2), "release removes copies before a table refresh");
+    }
+
     // Empty table: never reports all_on_card.
     {
         ResidencyState empty;

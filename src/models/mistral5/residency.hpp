@@ -2,11 +2,19 @@
 // sessions (kept free of CUDA headers so CPU tests can exercise the full -> partial -> full transitions).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace basalt::models::mistral5 {
+
+// A saved bank retains its allocation even while its expert pointers are unpublished.
+template<class Table>
+uint64_t copy_bank_bytes(const uint8_t* data, const Table& table, uint64_t stride, uint64_t pad) {
+    if (!data) return 0;
+    return pad + stride * std::count_if(table.begin(), table.end(), [](const auto* p) { return p != nullptr; });
+}
 
 struct ResidencyState {
     size_t on_card_count = 0;
@@ -36,6 +44,13 @@ struct ResidencyState {
     void commit(size_t total, size_t next_on_card) {
         on_card_count = next_on_card;
         all_on_card = total > 0 && next_on_card == total;
+    }
+
+    // The allocation includes padding and transfers in flight. Only the published table can raise the slot count.
+    void report_copies(int64_t& slots, uint64_t& bytes, uint64_t allocated, bool tables) const {
+        if (!allocated) return;
+        bytes += allocated;
+        if (tables) slots = std::max(slots, (int64_t) on_card_count);
     }
 
     void fail() {

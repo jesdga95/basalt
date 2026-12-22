@@ -105,6 +105,7 @@ public:
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
     bool restore_tier(cudaStream_t st, std::string& err);
     bool began() const { return began_; }
+    const PromptLayers* retained_layers() const { return retained_.get(); }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }

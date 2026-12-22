@@ -62,6 +62,7 @@ class DecodeCopies {
     }
 
     uint64_t bytes_ = 0;
+    uint64_t allocated_ = 0;
     uint32_t reserved_ = 0, ready_ = 0;
     int age_ = 0;
     size_t sent_ = 0;
@@ -193,6 +194,7 @@ class DecodeCopies {
             err = "cannot allocate routed copies";
             return false;
         }
+        allocated_ += used;
         reserved_ = layers;
         basalt::log::info("basalt mistral5", "routed copies: %zu experts, %.1f MiB, layer mask 0x%x",
                           copies_.size(), used / 1048576.0, layers);
@@ -207,6 +209,7 @@ public:
     }
 
     void enable(uint64_t bytes) { bytes_ = bytes; }
+    uint64_t allocated() const { return allocated_; }
     // Before admitting the first request, cover only the two layers that a
     // small text prompt may also use. Keep the selective layers dependent on
     // actual requests. The subsequent plan starts at offset zero of data_.
@@ -251,6 +254,7 @@ public:
             }
             if (!count) continue;
             lead_[i] = bank.data;
+            allocated_ += count * bytes_ + kPad;
             bank.data = nullptr;
             table_[l] = bank.table;
             reserved_ |= 1u << l;
@@ -352,6 +356,7 @@ public:
         }
         selected_ = {};
         for (auto& layer : misses_) for (auto& count : layer) count >>= 1;
+        allocated_ = 0;
         reserved_ = ready_ = 0;
         partial_ = -1;
         prefix_.reset();
