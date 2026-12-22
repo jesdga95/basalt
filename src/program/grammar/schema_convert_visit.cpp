@@ -75,7 +75,7 @@ std::string SchemaConverter::Impl::build_object_rule(const std::vector<std::pair
 
     if (any_order) {
         // Tool-call JSON objects without a fixed key order: required keys in any order (up to 4, matching
-        // schema.cpp's top-level parameter rule), with optional and additional keys allowed in any order around
+        // schema_tools.cpp's top-level parameter rule), with optional and additional keys allowed in any order around
         // them. Declared keys still match their typed rules while additional-k excludes prop_names.
         const std::string pre = name + (name.empty() ? "" : "-");
         std::vector<std::string> opt_rules;

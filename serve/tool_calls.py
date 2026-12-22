@@ -209,7 +209,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
 
 
 def _is_string_choice_union(schema: dict) -> bool:
-    """Match schema.cpp's finite string choices that can be written as raw tool text."""
+    """Match schema_tool_params.cpp's finite string choices that can be written as raw tool text."""
     forms = schema.keys() & {"oneOf", "anyOf"}
     if len(forms) != 1 or schema.keys() - {"oneOf", "anyOf", "title", "description"}:
         return False
@@ -234,7 +234,7 @@ def _is_string_choice_union(schema: dict) -> bool:
 
 
 def _is_bare_type_union(schema: dict) -> tuple[bool, bool]:
-    """Match schema.cpp's bare_type_union(): a oneOf/anyOf union whose branches carry only type/title/description
+    """Match schema_tool_params.cpp's bare_type_union(): a oneOf/anyOf union whose branches carry only type/title/description
     and include "string", returning (True, null) like the type list it spells."""
     forms = schema.keys() & {"oneOf", "anyOf"}
     if len(forms) != 1 or any(k in schema for k in ("type", "enum", "const", "properties", "items", "allOf")):
