@@ -324,7 +324,7 @@ int main() {
             sp.gpus.cards.resize(2);
             sp.gpus.cards[0].device = 0;
             sp.gpus.cards[1].device = 1;
-            core::ExpertTier tier(sp);
+            auto tier_p = std::make_unique<core::ExpertTier>(sp); auto& tier = *tier_p;
             core::LoadPlan plan;
             core::ExpertTier::Reserve res;
             bool ok = tier.open(res, h_rows, plan, err);
