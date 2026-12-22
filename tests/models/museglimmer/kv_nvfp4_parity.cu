@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 namespace mg = basalt::models::museglimmer;
@@ -355,12 +356,58 @@ void prompt_staged_bitwise(mg::KvType kt, const char* label, int window, int64_t
     char what[128];
     std::snprintf(what, sizeof what, "prompt staged == inline bitwise + fallback (%s, %s)", label, kind);
     check(eq && fallback_ok && written_ok, what);
+    if (window == 0) {   // the chunk in two parts
+        const int64_t cut = rows * 3 / 8, row_f = H * HD;
+        a.stage_bytes = stage_bytes;
+        mg::attn_prompt(a, (int) cut, nullptr);
+        mg::AttnPrompt b = a;
+        b.q = dq + cut * row_f, b.gate = dg + cut * row_f, b.out = dout_s + cut * row_f, b.pos0 = pos0 + cut;
+        mg::attn_prompt(b, (int) (rows - cut), nullptr);
+        ck(cudaDeviceSynchronize());
+        const std::vector<float> op = down(dout_s, q.size());
+        std::snprintf(what, sizeof what, "prompt staged in two parts == whole bitwise (%s, %s)", label, kind);
+        check(std::memcmp(op.data(), oi.data(), q.size() * sizeof(float)) == 0, what);
+    }
     for (void* t : {(void*) dq, (void*) dg, (void*) dout_s, (void*) dout_i, (void*) dk, (void*) dv, sk, sv}) cudaFree(t);
+}
+
+// ---- --bench: one global layer's staged prompt attention, a chunk of 2,048 rows
+void bench(mg::KvType kt, const char* label, int64_t keys) {
+    constexpr int rows = 2048, kIter = 20;
+    const int64_t stride = mg::kv_cell_bytes(kt, KV, HD) * 26;
+    const size_t stage_bytes = (size_t) keys * KV * HD * sizeof(__half);
+    const std::vector<float> x((size_t) rows * H * HD, 0.1f);
+    float *dq = up(x), *dg = up(x), *out = nullptr;
+    void *k = nullptr, *v = nullptr, *sk = nullptr, *sv = nullptr;
+    ck(cudaMalloc(&out, x.size() * 4));
+    for (void** t : {&k, &v}) ck(cudaMalloc(t, (size_t) (keys * stride))), ck(cudaMemset(*t, 0, (size_t) (keys * stride)));
+    for (void** t : {&sk, &sv}) ck(cudaMalloc(t, stage_bytes));
+    mg::AttnPrompt a;
+    a.q = dq, a.pos0 = keys - rows, a.gate = dg, a.ld_gate = H * HD, a.out = out;
+    a.sh.n_kv = KV, a.sh.n_head = H, a.sh.rot = 0, a.sh.window = 0;
+    a.kv_type = kt;
+    a.kv.k = k, a.kv.v = v, a.kv.cap = keys, a.kv.cs = a.kv.vcs = stride;
+    a.stage_k = sk, a.stage_v = sv, a.stage_bytes = stage_bytes;
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0));
+    ck(cudaEventCreate(&e1));
+    for (int i = 0; i < 3; ++i) mg::attn_prompt(a, rows, nullptr);
+    ck(cudaEventRecord(e0));
+    for (int i = 0; i < kIter; ++i) mg::attn_prompt(a, rows, nullptr);
+    ck(cudaEventRecord(e1));
+    ck(cudaEventSynchronize(e1));
+    float ms = 0;
+    ck(cudaEventElapsedTime(&ms, e0, e1));
+    const double us = ms * 1000.0 / kIter, flop = 4.0 * rows * H * HD * ((double) keys - rows / 2);   // scores and values
+    std::printf("  bench %s, %lld keys: %.1f us a call, %.1f TFLOP/s\n", label, (long long) keys, us, flop / us * 1e-6);
+    ck(cudaEventDestroy(e0));
+    ck(cudaEventDestroy(e1));
+    for (void* t : {(void*) dq, (void*) dg, (void*) out, k, v, sk, sv}) cudaFree(t);
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no GPU: skipped\n");
@@ -376,9 +423,12 @@ int main() {
     struct Case { mg::KvType kt; const char* label; };
     for (const Case c : {Case{mg::KvType::I8, "int8"}, Case{mg::KvType::N4, "nvfp4"}, Case{mg::KvType::F8, "fp8"}}) {
         prompt_staged_bitwise(c.kt, c.label, 0, 4096 + 256, 4096, 256, "global strided");
+        prompt_staged_bitwise(c.kt, c.label, 0, 6144, 4096, 2048, "global, a whole chunk");
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 4093, 99, "sliding ring wrap");
         prompt_staged_bitwise(c.kt, c.label, 2048, 4128, 0, 129, "short ring partial tile");
     }
+    if (argc > 1 && std::string(argv[1]) == "--bench")
+        for (const int64_t keys : {16384, 65536, 131072}) bench(mg::KvType::I8, "int8", keys), bench(mg::KvType::N4, "nvfp4", keys);
     std::printf(fails ? "museglimmer nvfp4 kv parity: %d FAILED\n" : "museglimmer nvfp4 kv parity: ok\n", fails);
     return fails ? 1 : 0;
 }
