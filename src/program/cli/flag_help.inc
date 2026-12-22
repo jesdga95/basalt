@@ -298,3 +298,5 @@
 "  --spec-corrupt N     replace every Nth draft with a wrong token, to test rejection\n"
 "  --spec-oracle FILE   with --spec N on a pack without a drafter: draft from the expected continuation\n"
 "                       in FILE (the verify exactness test)\n"
+"  --proj-edit FILE     apply an external .npz projection edit (a Q basis and per-layer scales) to the\n"
+"                       model's FP32 output projections at runtime; the model file stays read-only\n"

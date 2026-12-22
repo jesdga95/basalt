@@ -284,6 +284,7 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
 | `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
+| `proj-edit` | entry or engine | file | off | DeepSeek only. Apply an external `.npz` projection edit (a Q basis and per-layer attention and shared-expert scales) to the FP32 output projections at runtime: the `.basalt` file stays read only and no weight is re-quantized. |
 
 ## Thinking in Responses output
 

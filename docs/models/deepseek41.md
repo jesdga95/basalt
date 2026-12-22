@@ -240,6 +240,21 @@ every MoE model: [quality](../precision/quality.md#lossy-routing-flags); what th
 [precision](../precision/deepseek41.md#lossy-routing-flags). Without them, output still depends on which experts are resident, so a
 different RAM tier size can change the text ([precision](../precision/deepseek41.md#experts-and-placement)).
 
+## Runtime projection edits
+
+Off by default. `--proj-edit FILE` applies a low-rank FP32 projection edit to each layer's attention output (`attn_output_b`) and shared-expert down projection (`ffn_down_shexp`) at runtime, across decode and prefill and in single-GPU, `split`, and `peer` modes. The `.basalt` pack stays read-only on disk and no weight is re-quantized.
+
+```sh
+bin/basalt serve PACK.basalt --proj-edit abliteration-edit.npz
+```
+
+`FILE` is an uncompressed `.npz` archive (`np.savez`, STORED entries) containing two little-endian `float32` arrays (either `fortran_order`):
+
+- `Q.npy`: `(n_embd, rank)` with `1 <= rank <= 16`, applied in place as `y' = y - s * Q (Q^T y)`.
+- `scales.npy`: `(n_layers, 2)` holding per-layer `(attn_scale, shared_scale)`; layers with scale `0` skip the kernel launch.
+
+External reference edit artifact (MIT License, by `Piecrust`): [`Piecrust/DeepSeek-V4.1-Flash-1214-Abliterated`](https://huggingface.co/Piecrust/DeepSeek-V4.1-Flash-1214-Abliterated) (`abliteration-edit.npz`, rank-2 edit for `DeepSeek-V4.1-Flash-1214`). Precision measurements: [precision](../precision/deepseek41.md#runtime-projection-edits).
+
 ## Limits
 
 - **Two-card idle sleep** (peer mode) happens only when the GPU state fits in free RAM with 8 GiB to spare. On 121 GiB of RAM, two cards held

@@ -624,6 +624,7 @@ bool KernelOps::shared_impl(int il, int T, const float* x, float* out, void* str
     }
     kernels::swiglu_clamped_q8_1(sh_g_, sh_u_, g_.clamp_shexp[(size_t) il], sh_q2_, (int64_t) nf * T, stream);
     kernels::native_mmvq(dn->type, dn->ptr, sh_q2_, out, nf, kAttnEmbd, T, stream);
+    m_.apply_proj_edit_shared(il, out, T, stream);
     return true;
 }
 

@@ -271,6 +271,7 @@ private:
         ctx_.run(p, stream);
         mmq::quantize(oa_, nullptr, xq_, ob->type, kAttnGroups * kAttnOutRank, kAttnGroups * kAttnOutRank, S, stream);
         gemm(ob, kAttnEmbd, kAttnGroups * kAttnOutRank, xq_, S, out, stream);
+        m_.apply_proj_edit_attn(il, out, S, stream);
         return true;
     }
 
