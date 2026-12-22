@@ -219,9 +219,9 @@ vram-segment-mib.help_in = "vram-elastic"
 vram-segment-mib.doc = {type = "MiB, at least 64", default = "512", text = "Flash-Next only. Segment size for `vram-elastic`."}
 max-running.flag = {value = "N", type = "int", min = 0, default = 0, except = ["ernie55", "glm5next"]}
 max-running.help = "--serve: the most requests that run at once (default 1; vLLM's max_num_seqs;\n1 is the same as leaving it out).\nThe slots come from the model's KV pool, made beside one conversation of the\nwhole --max-context, and the batch windows are sized for N: more costs more\nmemory at start. A model of one slot takes no slot flag"
-prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 16384, models = ["qwen4exp"]}
-prompt-cache-every.help = "--serve: also checkpoint every N fresh prompt tokens (default {default}, 0 = off)"
-prompt-cache-every.doc = {type = "tokens", default = "16384 (`0` = off)", text = "Flash-Next only. Also checkpoint every N freshly read tokens (RAM only)."}
+prompt-cache-every.flag = {value = "N", type = "i64", min = 0, default = 0, models = ["qwen4exp"]}
+prompt-cache-every.help = "--serve: also checkpoint a long message every N tokens, its deepest\nfour (default {default}: off)"
+prompt-cache-every.doc = {type = "tokens", default = "`0` (off)", text = "Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B). Also checkpoint a long message every N tokens, its deepest four (RAM only), so the same message with another ending is read from the checkpoint before the change. Needs the checkpoint pool (`--prompt-cache`) and an expert cache that holds every expert; a read across cards takes none. Off by default: a message read in parts cut at these checkpoints rounds differently from one read whole."}
 turn-token.flag = {value = "ID", type = "i64", default = -1}
 turn-token.help = "--serve: the token that opens a chat turn (default the pack's)"
 turn-token.doc = {type = "token id", default = "the pack's", text = "The token that opens a chat turn; checkpoints go at the last one."}
@@ -429,7 +429,7 @@ diag-rows.doc = {binary = "CLI", text = "Hy4-flash and ERNIE-5.5-Flash: read the
 diag-serial-prompt.doc = {binary = "CLI", text = "Run the prompt one token a step through the decode path."}
 diag-teacher.flag = {models = ["deepseek41", "hy4flash", "glm5next"]}
 diag-teacher.doc = {binary = "CLI", text = "DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks."}
-diag-tensor-link.flag = {value = "host|p2p", type = "choice", choices = ["host", "p2p"], error = "--diag-tensor-link: host or p2p", models = ["qwen4exp"]}
+diag-tensor-link.flag = {value = "host|p2p", type = "choice", choices = ["host", "p2p"], error = "--diag-tensor-link: host or p2p", models = ["qwen4exp", "mistral5"]}
 diag-tensor-link.doc = {binary = "CLI, serve", default = "p2p when the cards have peer access both ways, else host", text = "With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box."}
 diag-tier-frozen.doc = {binary = "CLI, serve", text = "Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model."}
 diag-sleep-refuse.flag = {}
@@ -522,7 +522,7 @@ gpu.help = "the GPUs to use, as nvidia-smi numbers them: a number (0), a list wh
 gpu.doc = {type = "`\"0\"`, `\"0,1\"`, `\"all\"`", default = "GPU 0 alone", text = "Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md)"}
 gpu-mode.flag = {scope = "entry"}
 gpu-mode.help = "what the GPUs do together, required with two or more: peer (the main card runs every layer, the others help), split (the layers are divided), tensor or pool (one replica per GPU)"
-gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"pool\"` (server only); `\"tensor\"` parses but every model refuses it", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
+gpu-mode.doc = {type = "`\"peer\"`, `\"split\"`, `\"pool\"` (server only); `\"tensor\"` (Qwen4-35B-A3B and Mistral 5 Nano, two cards)", default = "none", text = "What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes)"}
 gpu-share.flag = {scope = "entry"}
 gpu-share.help = "the cards' relative shares, one positive number per card in the order of --gpu (3,1); default: by the mode"
 gpu-share.doc = {type = "`\"3,1\"`", default = "by the mode", text = "Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares)"}

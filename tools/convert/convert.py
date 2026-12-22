@@ -313,6 +313,7 @@ def convert(a) -> None:
         die("--mtp-dense needs --mtp-source")
 
     err = None
+    model = None
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
@@ -350,7 +351,9 @@ def convert(a) -> None:
     except S.ConvertError as e:
         err = str(e)
     if err is not None:
-        # Drop every view of the source files so they are unmapped (and deletable) before the process exits.
+        # Close the source handles so the files are deletable before the process exits.
+        if model is not None:
+            model.close()
         model = dense = experts = mtp = None
         gc.collect()
         die(err)
@@ -542,6 +545,8 @@ def convert(a) -> None:
             except OSError:
                 pass
             partial.unlink(missing_ok=True)
+        if model is not None:
+            model.close()
     if err is not None:
         model = dense = experts = mtp = job = None
         gc.collect()

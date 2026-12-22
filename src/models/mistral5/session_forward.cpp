@@ -96,6 +96,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     ex->end_window(rows, stream_);
     win_pos_ = pos0;
     win_rows_ = rows;
+    win_inplace_ = rows == 1;
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
@@ -165,7 +166,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             float* conv = rec_conv_ + (size_t) b.state * stride * cc;
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+            gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);
@@ -234,34 +235,42 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         const int nr_panel = (nrows / 32) * 32;
         const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
         const int pass = !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
-        for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
-            const int n = std::min(pass, row0 + nrows - r0);
-            const int lead = (k_panels && q_panels) ? std::min(n, (32 - (r0 & 31)) & 31) : n;
-            const int p_off = r0 + lead;
-            const int n_panel = (k_panels && q_panels && p_off < nr_panel)
-                                    ? (std::min(n - lead, nr_panel - p_off) / 32) * 32
-                                    : 0;
-            if (n_panel > 0) {
-                if (lead > 0)
-                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, lead, H, g_.top_k,
-                               sc, kb, w.scores, kb, stream_);
-                idx_panel_scores(q_panels + (size_t) p_off * g_.idx_dim, w.qw + (size_t) p_off * H, pos + p_off,
-                                 n_panel, g_.top_k, k_panels, (int) pos_end, w.scores + (size_t) lead * kb, kb, stream_);
-                const int done = lead + n_panel;
-                if (done < n)
-                    idx_scores(w.qf + (size_t) (r0 + done) * H * g_.idx_dim, w.qw + (size_t) (r0 + done) * H,
-                               pos + r0 + done, n - done, H, g_.top_k, sc, kb, w.scores + (size_t) done * kb, kb, stream_);
-            } else {
-                idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb,
-                           w.scores, kb, stream_);
+        // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
+        // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
+        const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
+        for (int g0 = row0; g0 < row0 + nrows; g0 += group) {
+            const int gn = std::min(group, row0 + nrows - g0);
+            for (int r0 = g0; r0 < g0 + gn; r0 += pass) {   // the scores' scratch holds a pass
+                const int n = std::min(pass, g0 + gn - r0);
+                const int lead = (k_panels && q_panels) ? std::min(n, (32 - (r0 & 31)) & 31) : n;
+                const int p_off = r0 + lead;
+                const int n_panel = (k_panels && q_panels && p_off < nr_panel)
+                                        ? (std::min(n - lead, nr_panel - p_off) / 32) * 32
+                                        : 0;
+                if (n_panel > 0) {
+                    if (lead > 0)
+                        idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, lead, H, g_.top_k,
+                                   sc, kb, w.scores, kb, stream_);
+                    idx_panel_scores(q_panels + (size_t) p_off * g_.idx_dim, w.qw + (size_t) p_off * H, pos + p_off,
+                                     n_panel, g_.top_k, k_panels, (int) pos_end, w.scores + (size_t) lead * kb, kb, stream_);
+                    const int done = lead + n_panel;
+                    if (done < n)
+                        idx_scores(w.qf + (size_t) (r0 + done) * H * g_.idx_dim, w.qw + (size_t) (r0 + done) * H,
+                                   pos + r0 + done, n - done, H, g_.top_k, sc, kb, w.scores + (size_t) done * kb, kb,
+                                   stream_);
+                } else {
+                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc,
+                               kb, w.scores, kb, stream_);
+                }
+                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel + (size_t) (r0 - g0) * g_.top_k, w.top_scr,
+                         stream_);
+                if (use_q8)
+                    sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
+                                     w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
             }
-            idx_topk(w.scores, kb, pos + r0, n, g_.top_k, kb, w.sel, w.top_scr, stream_);
-            if (use_q8)
-                sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
-                                 w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
-            else   // a prompt chunk: a block per row, no chunk scratch
-                sdsa_attend_rows(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc,
-                                 w.att + (size_t) r0 * qd, stream_);
+            if (!use_q8)   // a prompt chunk: a block per row, no chunk scratch
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
+                                 w.att + (size_t) g0 * qd, stream_);
         }
     };
     if (segs_.empty() || state == -1) {

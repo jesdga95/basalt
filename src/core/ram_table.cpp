@@ -62,12 +62,12 @@ uint64_t table_fingerprint(const std::string& path, uint64_t fsize, uint64_t off
 }  // namespace
 
 bool RamTable::open(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                    std::string& err) {
-    return open_shared(path, offset, bytes, part, plan, SharedRamRegion::env_group(), err);
+                    std::string& err, bool defer_attach) {
+    return open_shared(path, offset, bytes, part, plan, SharedRamRegion::env_group(), err, defer_attach);
 }
 
 bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t bytes, const char* part, LoadPlan& plan,
-                           const std::string& share_group, std::string& err) {
+                           const std::string& share_group, std::string& err, bool defer_attach) {
     close();
     err.clear();
     if (bytes == 0) return true;
@@ -83,7 +83,7 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
     if (!share_group.empty()) {
         const std::string key =
             SharedRamRegion::make_key(share_group, "rt", table_fingerprint(path, fsize, offset, bytes));
-        if (shared_.open(key, bytes, part)) {
+        if (shared_.open(key, bytes, part, defer_attach)) {
             data_ = shared_.data();
             bytes_ = bytes;
             if (shared_.is_owner()) {
@@ -123,6 +123,13 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
             std::string held_how;
             held_ = hold_ram(data_, bytes, held_how);
             if (held_) hold_bytes_ = bytes;
+            if (defer_attach) {
+                pending_attach_ = true;
+                pending_path_ = path;
+                pending_part_ = part;
+                pending_offset_ = offset;
+                return true;
+            }
             attached_ = true;
             basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM (key=%s) in %.1f s (%s), skipping duplicate read",
                               part, gib, key.c_str(), seconds_since(t0), held_ ? held_how.c_str() : "shared resident");
@@ -175,9 +182,39 @@ bool RamTable::open_shared(const std::string& path, uint64_t offset, uint64_t by
     return true;
 }
 
+bool RamTable::await_ready(std::string& err) {
+    err.clear();
+    if (!pending_attach_) return true;
+    pending_attach_ = false;
+    if (shared_.await_ready(pending_part_.c_str())) {
+        attached_ = true;
+        basalt::log::info("basalt", "%s %.2f GiB: attached to shared RAM, duplicate read skipped",
+                          pending_part_.c_str(), (double) bytes_ / 1073741824.0);
+        pending_path_.clear();
+        pending_part_.clear();
+        pending_offset_ = 0;
+        return true;
+    }
+    // The owner never published its bytes: fall back to a private copy, read synchronously now (the
+    // shared open already returned, so the start's pass cannot carry this read any more).
+    basalt::log::warn("basalt", "%s shared RAM attach failed; falling back to private RAM", pending_part_.c_str());
+    // open_shared closes this mapping and clears the pending fields. Keep the label alive through run().
+    const std::string path = pending_path_, part = pending_part_;
+    LoadPlan retry;
+    if (!open_shared(path, pending_offset_, bytes_, part.c_str(), retry, {}, err)) return false;
+    Loader loader;
+    if (loader.run(retry, err)) return true;
+    close();
+    return false;
+}
+
 void RamTable::close() {
     if (hold_bytes_ > 0) release_ram(data_, hold_bytes_);
     shared_.close();
+    pending_attach_ = false;
+    pending_path_.clear();
+    pending_part_.clear();
+    pending_offset_ = 0;
     if (mapping_base_ != nullptr) platform::free_region(mapping_base_, mapping_bytes_);
     data_ = nullptr;
     bytes_ = 0;
