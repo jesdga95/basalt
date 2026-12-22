@@ -86,6 +86,8 @@ private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
     void project_tap(int j, int rows, float* sum, cudaStream_t st);
     void* saved_tap(int j) const;
+    /// Synchronize and release the lazy host-VMM raw prefix prefetch buffers.
+    void free_kv_prefetch();
     size_t stage_bytes_ = 0;
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false, int64_t stage_cells = 0, bool mx8 = false);
@@ -126,6 +128,10 @@ private:
     int32_t* cpos_h_ = nullptr;                                 // (pinned staging)
     cudaEvent_t pace_[2] = {};         // a paced chunk's last two slices
     cudaStream_t beside_ = nullptr;
+    cudaStream_t kv_copy_ = nullptr;   // async raw host-VMM prefix prefetch during prefill
+    cudaEvent_t kv_ready_ = nullptr, kv_done_ = nullptr;
+    uint8_t *kv_k_ = nullptr, *kv_v_ = nullptr;
+    size_t kv_cap_ = 0;
 };
 
 }  // namespace basalt::models::museglimmer

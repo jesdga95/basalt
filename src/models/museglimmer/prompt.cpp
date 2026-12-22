@@ -1,6 +1,7 @@
 // src/models/museglimmer/prompt.cpp - the prompt path of a Muse Glimmer session (prompt.hpp).
 #include "models/museglimmer/prompt.hpp"
 
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -108,9 +109,26 @@ uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_
     return c.at;
 }
 
+void PromptPath::free_kv_prefetch() {
+    if (kv_copy_) cudaStreamSynchronize(kv_copy_);
+    if (kv_k_) {
+        cudaFree(kv_k_);
+        kv_k_ = nullptr;
+    }
+    if (kv_v_) {
+        cudaFree(kv_v_);
+        kv_v_ = nullptr;
+    }
+    kv_cap_ = 0;
+}
+
 PromptPath::~PromptPath() {
     for (cudaEvent_t e : {pace_[0], pace_[1]})
         if (e) cudaEventDestroy(e);
+    free_kv_prefetch();
+    if (kv_ready_) cudaEventDestroy(kv_ready_);
+    if (kv_done_) cudaEventDestroy(kv_done_);
+    if (kv_copy_) cudaStreamDestroy(kv_copy_);
     if (beside_) cudaStreamDestroy(beside_);
     if (staged_) cudaEventDestroy(staged_);
     for (cudaEvent_t e : {tap_sent_, tap_used_})
@@ -168,10 +186,13 @@ bool PromptPath::init(const MuseGlimmerModel& m, std::string& err) {
 }
 
 void PromptPath::park() {
-    if (!base_) return;
+    if (!base_ && !kv_k_ && !kv_v_) return;
     cudaDeviceSynchronize();   // every chunk's stream has finished with them
-    cudaFree(base_);
-    base_ = nullptr;
+    free_kv_prefetch();
+    if (base_) {
+        cudaFree(base_);
+        base_ = nullptr;
+    }
 }
 
 bool PromptPath::unpark(std::string& err) {
@@ -276,6 +297,63 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         p.act = act, p.act_rows = rows, p.bounds = plan_, p.blk_off = plan_ + 2, p.blocks = mx::max_blocks(rows, 1);
         return p;
     };
+    // Async DMA prefetch of `[0 .. pos0)` raw host-VMM global KV behind intervening layers/GEMMs.
+    const bool use_kv_prefetch = m.kv_host_vmm() && pos0 > 0 && !m.cut().split();
+    const uint64_t kv_keep = std::max<uint64_t>(256ull << 20, m.card_spare());
+    const auto ensure_kv_buf = [&](size_t need_bytes) -> bool {
+        if (!use_kv_prefetch || need_bytes == 0) return false;
+        if (need_bytes <= kv_cap_) return kv_k_ && kv_v_ && kv_copy_ && kv_ready_ && kv_done_;
+        if (kv_k_ || kv_v_) {
+            cudaStreamSynchronize(st);
+            free_kv_prefetch();
+        }
+        size_t free_b = 0, total_b = 0;
+        if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b <= kv_keep ||
+            need_bytes * 2 > free_b - kv_keep)
+            return false;
+        if (!kv_copy_) {
+            if (cudaStreamCreateWithFlags(&kv_copy_, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&kv_ready_, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&kv_done_, cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                return false;
+            }
+        }
+        const size_t alloc_b = std::min((size_t) (free_b - kv_keep) / 2, need_bytes + need_bytes / 4);
+        if (cudaMalloc((void**) &kv_k_, alloc_b) != cudaSuccess || cudaMalloc((void**) &kv_v_, alloc_b) != cudaSuccess) {
+            cudaGetLastError();
+            free_kv_prefetch();
+            return false;
+        }
+        kv_cap_ = alloc_b;
+        return true;
+    };
+    const auto next_global = [&](int from) {
+        for (int k = from; k < l1; ++k)
+            if (m.layer(k).sh.window == 0) return k;
+        return l1;
+    };
+    int prefetched_l = -1;
+    const auto start_prefetch = [&](int gl) {
+        if (!use_kv_prefetch || gl >= l1) return;
+        const LayerShape& gs = m.layer(gl).sh;
+        const int64_t cb = (int64_t) kv_cell_bytes(m.layer_kv_type(gl), gs.n_kv, gs.hd);
+        const SegKv& gk = caches[(size_t) gl];
+        if (cb <= 0 || gk.cap < pos0 + rows || (gk.cs && gk.cs != cb) || (gk.vcs && gk.vcs != cb)) return;
+        const size_t need_bytes = (size_t) (pos0 + rows) * (size_t) cb;
+        if (!ensure_kv_buf(need_bytes)) return;
+        const size_t pfx_bytes = (size_t) pos0 * (size_t) cb;
+        if (cudaEventRecord(kv_ready_, st) == cudaSuccess &&
+            cudaStreamWaitEvent(kv_copy_, kv_ready_, 0) == cudaSuccess &&
+            cudaMemcpyAsync(kv_k_, gk.k, pfx_bytes, cudaMemcpyDefault, kv_copy_) == cudaSuccess &&
+            cudaMemcpyAsync(kv_v_, gk.v, pfx_bytes, cudaMemcpyDefault, kv_copy_) == cudaSuccess &&
+            cudaEventRecord(kv_done_, kv_copy_) == cudaSuccess) {
+            prefetched_l = gl;
+        } else {
+            cudaGetLastError();
+        }
+    };
+    if (use_kv_prefetch) start_prefetch(next_global(l0));
     constexpr int kSlice = 4;
     for (int l = l0; l < l1; ++l) {
         if (paced && l % kSlice == 0) {
@@ -302,6 +380,22 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
         const bool stage_host = m.kv_host_vmm() && s.window == 0;
+        const bool used_prefetch = stage_host && prefetched_l == l;
+        if (used_prefetch) {
+            const int64_t cb = (int64_t) kv_cell_bytes(a.kv_type, s.n_kv, s.hd);
+            const size_t pfx_bytes = (size_t) pos0 * (size_t) cb;
+            const size_t tail_bytes = (size_t) rows * (size_t) cb;
+            cudaStreamWaitEvent(st, kv_done_, 0);
+            cudaMemcpyAsync(kv_k_ + pfx_bytes, static_cast<const uint8_t*>(a.kv.k) + pfx_bytes, tail_bytes,
+                            cudaMemcpyDefault, st);
+            cudaMemcpyAsync(kv_v_ + pfx_bytes, static_cast<const uint8_t*>(a.kv.v) + pfx_bytes, tail_bytes,
+                            cudaMemcpyDefault, st);
+            a.kv.k = kv_k_;
+            a.kv.v = kv_v_;
+            a.kv.cap = pos0 + rows;
+            a.kv.cs = a.kv.vcs = cb;
+            prefetched_l = -1;
+        }
         const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);
         if (stage_host || (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096)) {
             a.stage_k = tmp_;
@@ -320,6 +414,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             }
         }
         attn_prompt(a, rows, st);
+        if (used_prefetch) start_prefetch(next_global(l + 1));
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             mx::Product p = one(w.o, mxa_);
