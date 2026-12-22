@@ -8,6 +8,7 @@
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/tp_experts.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/residency.hpp"
 
@@ -21,10 +22,6 @@ model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
-    if (m_.tp2()) {   // a tensor pair runs one slot: its windows are the session's own (decode_window)
-        err = "--gpu-mode tensor runs no batch windows";
-        return false;
-    }
     if (stale_ && r.pos > 0) {
         err = "a failed read left the conversation's state unknown: start it over";
         return false;
@@ -52,7 +49,11 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         err = "a batch window of " + std::to_string(v.w.rows) + " rows (at most " + std::to_string(b.w.R) + ")";
         return false;
     }
-    if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
+    if (m_.tp2()) {
+        if (!m_.tp_experts()->begin_window(stream_, r1_.stream, m_.tp_worker(), err)) return false;
+    } else {
+        if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
+    }
     segs_.clear();
     any_head_ = false;
     for (int i = 0; i < v.n; ++i) {
@@ -62,6 +63,42 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
+    }
+    if (m_.tp2()) {
+        append_batch_graph_key(key, any_head_, false);
+        const int slot = (int) (b.stage_n++ % kStage);
+        BatchScratch& b1 = m_.batch(1);
+        m_.tp_worker().run_pair([&] { core::window_sync::host_sync(b.stage_ev[slot]); },
+                                [&] { core::window_sync::host_sync(b1.stage_ev[slot]); });
+        auto stage_rank = [&](int rank, BatchScratch& br, cudaStream_t st) {
+            int32_t* io = br.io_h + (size_t) slot * 2 * br.w.R;
+            std::fill(io, io + 2 * br.w.R, 0);
+            std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
+            std::copy(v.w.positions.begin(), v.w.positions.end(), io + br.w.R);
+            cudaMemcpyAsync(br.w.io, io, (size_t) 2 * br.w.R * 4, cudaMemcpyHostToDevice, st);
+            const int L = g_.sdsa_layers() + 1;
+            const uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
+            for (const Seg& sg : segs_)
+                for (int r = sg.row0; r < sg.row0 + sg.rows; ++r)
+                    for (int l = 0; l + 1 < L; ++l)
+                        h[(size_t) l * kBatchCap + r] =
+                            (rank == 0 ? sg.s->caches_[(size_t) l].kv : sg.s->r1_.caches[(size_t) l].kv);
+            cudaMemcpyAsync(br.row_kv, h, (size_t) (L - 1) * kBatchCap * sizeof(void*), cudaMemcpyHostToDevice, st);
+            GdpSeg* gs = br.gseg_h + (size_t) slot * basalt::kernels::kWindowSegsMax;
+            for (size_t i = 0; i < segs_.size(); ++i) {
+                const Session& t = *segs_[i].s;
+                if (rank == 0) gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
+                else gs[i] = GdpSeg{t.r1_.gconv, t.r1_.rec_in, t.r1_.rec_conv, t.r1_.rec_ab, t.r1_.gs, t.r1_.gs_win, segs_[i].row0, segs_[i].rows};
+            }
+            cudaMemcpyAsync(br.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, st);
+            cudaEventRecord(br.stage_ev[slot], st);
+        };
+        bool ok0 = false, ok1 = false;
+        m_.tp_worker().run_pair(
+            [&] { stage_rank(0, b, stream_); ok0 = cudaGetLastError() == cudaSuccess; },
+            [&] { stage_rank(1, b1, r1_.stream); ok1 = cudaGetLastError() == cudaSuccess; });
+        if (!ok0 || !ok1) { err = "tensor-mode batch stage failed"; return false; }
+        return true;
     }
     append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     const int slot = (int) (b.stage_n++ % kStage);
@@ -106,6 +143,39 @@ void Session::stage_row_kv(int slot, bool mtp) {
 
 // On the leader: every row through the blocks (launches only), each segment's state its own session's.
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
+    if (m_.tp2()) {
+        bool ok0 = false, ok1 = false;
+        std::string e0, e1;
+        auto run_rank = [&](int rank, std::string& er) -> bool {
+            const cudaStream_t st = rank == 0 ? stream_ : r1_.stream;
+            Work& w = m_.batch(rank).w;
+            if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode batch launch gate aborted"; return false; }
+            try {
+                const bk::PdlScope pdl(true, true);
+                embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, st);
+                body_tp2(rank, w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+            } catch (const std::exception& e) {
+                m_.tp_abort_all();
+                er = e.what();
+                return false;
+            }
+            if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
+                m_.tp_abort_all();
+                er = std::string("CUDA: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            return true;
+        };
+        m_.tp_worker().run_pair([&] { ok0 = run_rank(0, e0); }, [&] { ok1 = run_rank(1, e1); });
+        m_.tp_experts()->issue_copies(m_.tp_worker());
+        m_.tp_experts()->end_window_r0(v.w.rows, stream_);
+        if (!ok0 || !ok1) {
+            m_.tp_recover_or_exit(2000);
+            err = !ok0 ? e0 : e1;
+            return false;
+        }
+        return true;
+    }
     Work& w = m_.batch().w;
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
@@ -122,7 +192,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
 void Session::batch_take(const model::BatchView& v, int i) {
     const model::DecodeRequest& r = v.reqs[i];
     const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
-    if (i == 0) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
+    if (i == 0 && !m_.tp2()) {   // the leader: the experts' copies behind the window, its choices to the host for the next one
         m_.experts()->issue_copies();
         m_.experts()->end_window(v.w.rows, v.stream);
     }
@@ -136,6 +206,10 @@ void Session::batch_take(const model::BatchView& v, int i) {
     const int h = v.head[i];
     head_rows_ = h;
     head_exact_ = true;
+    if (m_.tp2()) {
+        head_full_ = true;
+        last_tp_greedy_ = false;
+    }
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
     cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
@@ -200,8 +274,13 @@ bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, s
 
 bool Session::batch_end(std::optional<cudaError_t> synced) {
     bool ok = synced.has_value() && *synced == cudaSuccess;
+    if (m_.tp2()) {
+        bool s1 = false;
+        m_.tp_worker().run([&] { s1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+        ok = ok && s1 && !m_.tp_timed_out_any();
+    }
     std::string err;
-    if (ok && m_.experts()->failed(err)) ok = false;
+    if (ok && (m_.tp2() ? m_.tp_experts()->failed(err) : m_.experts()->failed(err))) ok = false;
     if (ok)
         for (const Seg& sg : segs_) {
             sg.s->stale_ = false;

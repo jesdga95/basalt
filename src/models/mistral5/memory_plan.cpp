@@ -10,6 +10,8 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/kernels/window_segs.hpp"
+#include "basalt/model/batch_rows.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/memory.hpp"
@@ -122,8 +124,10 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.experts_total = (int64_t) layers * g.n_expert;
     for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
     p.host.available = ask.host_available;
-    if (req.sessions > 1) {
-        p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
+    const int slots = std::max(1, req.sessions);
+    if (req.sessions > basalt::kernels::kWindowSegsMax) {
+        p.why = "mistral5: --max-running " + std::to_string(req.sessions) + " exceeds maximum " +
+                std::to_string(basalt::kernels::kWindowSegsMax);
     } else if (req.vision) {
         p.why = "mistral5: --gpu-mode tensor does not support --vision";
     } else if (req.kv_floor != 0) {
@@ -193,16 +197,22 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         return;
     }
     const int vr = verify_window_rows(req, drafts);
+    const int br = slots > 1 ? std::max(kRows, model::batch_window_rows(slots, drafts + 1, kBatchCap)) : 0;
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
 
     // plan_tp2's sums: each card's KV cells and slot state, its logits and its window scratch
     const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want + (4ull << 20);
-    const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr);
-    const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) (V + V / 2) * 4, (uint64_t) vr * (uint64_t) (V / 2) * 4};
-    const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true, false), batch_bytes(lg, 0, vr, want, false, true, false)};
-    const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() : 0;
+    const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr) * (uint64_t) slots;
+    const uint64_t logits[2] = {
+        (uint64_t) slots * (uint64_t) vr * (uint64_t) (V % 256 ? V : V + V / 2) * 4,
+        (uint64_t) slots * (uint64_t) vr * (uint64_t) (V / 2) * 4};
+    const uint64_t batch_r0_extra = (br > 0 && V > 0 && (V % 256) == 0) ? (uint64_t) br * (uint64_t) (V / 2) * 4 : 0;
+    const uint64_t scratch[2] = {
+        batch_bytes(lg, br, vr, want, true, true, false) + batch_r0_extra,
+        batch_bytes(lg, br, vr, want, false, true, false)};
+    const uint64_t vhead_scr = vhead ? (uint64_t) basalt::kernels::mx_vhead_scratch_bytes() * (uint64_t) slots : 0;
     const int def_reserve = models::default_vram_reserve_mib(models::kMistral5Reserve, 2);
     const program::VramReserve reserve = program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, def_reserve, 0);
     const uint64_t floor = (uint64_t) reserve.mib << 20;
@@ -218,7 +228,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
          !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
             ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
             : 0;
-    const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, vr * g.n_used);
+    const uint64_t side = tp_cache_side_bytes(floor, ram_total, layers, g.n_expert, std::max(vr, br) * g.n_used);
     int64_t avail[2] = {0, 0}, avail_full[2] = {0, 0};
     for (int r = 0; r < 2; ++r) {
         model::CardMemory c;
