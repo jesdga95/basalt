@@ -166,6 +166,7 @@ def _bare_process_engine(batch=0, max_context=CTX):
     eng.silence_s = 5.0
     eng.lines = queue.Queue()
     eng.slot_cv = threading.Condition()
+    eng.prompt_lock = threading.Lock()
     eng.wlock = threading.Lock()
     eng.gen = 1
     eng.ended = False
