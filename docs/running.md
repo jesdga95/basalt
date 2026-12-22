@@ -1,6 +1,6 @@
 # Running the server
 
-Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. The engine version: `bin/basalt --version`. Several models: [models and the router](configuration/models.md).
+Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. The engine version and the commit it was built from: `bin/basalt --version`. Several models: [models and the router](configuration/models.md).
 
 ## Start-up
 
@@ -111,6 +111,8 @@ context from the start prints its size and tokens. A model whose KV grows with t
 - `ceiling`: the tokens all slots hold together at that ceiling, the value `/v1/status` gives as
   `context.elastic_kv_ceiling` and keeps current as other allocations take or free VRAM. A slot's first conversation also
   backs the slot's own state, so conversations spread over many slots hold somewhat fewer tokens than one long one.
+- With `--kv-pool` the line reads `held 4.0/4.0GiB` instead of `backed/ceiling`: the first figure is the floor the card
+  holds from the start, the second its ceiling, and `elastic` appears only when the ceiling is above the held floor.
 - DeepSeek's line states the caches of one whole conversation.
 
 The configured `--max-context` limits one conversation. It does not reserve that many tokens. If the elastic KV
@@ -377,7 +379,9 @@ time (it then clears when it reaches the command).
 Basalt refuses settings that would leave the machine without memory, and never shrinks what you asked for:
 
 - `--vram-reserve-mib` below 256 is raised to 256 on Windows and WSL2 (128 on Linux), and the start log says so: less free VRAM makes the driver page GPU memory.
-- `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. The engine allocates its host buffers
+- `--ram-reserve-mib` (default 2048) is the RAM left free for the rest of the system. On Linux the full reserve applies
+  to host RAM and shared ancestor cgroups. Only the process's own visible cgroup caps its reserve at 2048 MiB.
+  The engine allocates its host buffers
   first, or holds their RAM when it page-locks them later; the expert tiers then take the free RAM less the reserve and less
   the driver's tracking of the pages they pin (`RAM floor ...` in the start log). Flash-Next's copy leaves 2 GiB beside the reserve
   for the host memory the engine takes after it reads the free RAM (CUDA graphs, the first request), so the free RAM settles

@@ -10,21 +10,27 @@ included) is closed with a comment. Only the PR the event is about is ever close
 autoclose: an open PR that has carried rebase-needed or needs-evidence for STALE_HOURS or more, with no commit pushed and
 no reopen since the label was added, is closed with a comment.
 
-Exempt from both: the owner, the maintainers, bots and community benchmark PRs (every changed file under
-docs/community/, which community-review.yml gates). autoclose also leaves PRs labelled parked or keep-open alone.
+Exempt from both: people with write access, bots and community benchmark PRs (every changed file under docs/community/,
+which community-review.yml gates). autoclose also leaves PRs labelled parked or keep-open alone.
+
+Write access is read from GitHub for each author, once per run: GET repos/{repo}/collaborators/{login}/permission, exempt
+when its role_name is admin, maintain or write. A 404 (no such collaborator) is not exempt; any other API error ends the
+run with an error before that author's PR is touched. The endpoint needs the Metadata read permission, which every
+workflow token holds.
 
 The decisions are pure functions of the API objects; GitHub is read and written through `gh api`, which the tests
 replace with fixtures. Nothing from a pull request is checked out or run: titles, files and labels are data.
 """
 import argparse
 import json
+import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 
 MAX_OPEN = 5
 STALE_HOURS = 72
-EXEMPT_AUTHORS = {"jesdga95", "giveen", "florian862-art", "7catdev"}
+WRITE_ROLES = {"admin", "maintain", "write"}
 KEEP_LABELS = {"parked", "keep-open"}
 COMMUNITY_PREFIX = "docs/community/"
 CAP_MESSAGE = ("Closing automatically: you have {n} open pull requests and the limit is {cap} per author. "
@@ -36,6 +42,14 @@ STALE_LABELS = {
 }
 
 
+class ApiError(Exception):
+    """A failed REST call; status is the HTTP status gh reported, or None when it reported none."""
+
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+
+
 def gh_api(path, method="GET", fields=None, paginate=False):
     """One REST call through gh. A paginated GET returns the concatenated list of every page."""
     cmd = ["gh", "api", "-X", method, path]
@@ -43,7 +57,12 @@ def gh_api(path, method="GET", fields=None, paginate=False):
         cmd += ["--paginate", "--jq", ".[]"]   # one compact object per line, page after page
     for k, v in (fields or {}).items():
         cmd += ["-f", f"{k}={v}"]
-    out = subprocess.check_output(cmd, text=True)
+    proc = subprocess.run(cmd, text=True, capture_output=True)
+    if proc.returncode != 0:
+        err = proc.stderr.strip()
+        m = re.search(r"\(HTTP (\d{3})\)", err)
+        raise ApiError(int(m.group(1)) if m else None, f"{method} {path}: {err or f'gh exited {proc.returncode}'}")
+    out = proc.stdout
     if paginate:
         return [json.loads(line) for line in out.splitlines() if line.strip()]
     return json.loads(out) if out.strip() else None
@@ -53,9 +72,30 @@ def parse_time(s):
     return datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
-def is_exempt_author(user):
-    login = (user or {}).get("login") or ""
-    return login in EXEMPT_AUTHORS or (user or {}).get("type") == "Bot" or login.endswith("[bot]")
+def is_bot(user):
+    return (user or {}).get("type") == "Bot" or ((user or {}).get("login") or "").endswith("[bot]")
+
+
+class Roles:
+    """Each author's role on the repository, read from GitHub once per run."""
+
+    def __init__(self, repo, api):
+        self.repo, self.api, self.cache = repo, api, {}
+
+    def role(self, login):
+        """The role_name GitHub reports, or None when the login is not a collaborator (404)."""
+        if login not in self.cache:
+            try:
+                self.cache[login] = self.api(f"repos/{self.repo}/collaborators/{login}/permission")["role_name"]
+            except ApiError as err:
+                if err.status != 404:
+                    raise
+                self.cache[login] = None
+        return self.cache[login]
+
+    def exempt(self, user):
+        """Bots and people with write access."""
+        return is_bot(user) or self.role(user["login"]) in WRITE_ROLES
 
 
 def is_community(files):
@@ -68,11 +108,12 @@ def label_names(pr):
     return {l["name"] if isinstance(l, dict) else l for l in pr.get("labels", [])}
 
 
-def cap_decision(pr, open_prs, files):
+def cap_decision(pr, open_prs, files, exempt):
     """Returns the closing comment, or None to leave the PR open.
 
-    pr: the PR the event is about; open_prs: every open PR of the repository; files: the PR's changed files."""
-    if pr.get("state") != "open" or is_exempt_author(pr.get("user")):
+    pr: the PR the event is about; open_prs: every open PR of the repository; files: the PR's changed files; exempt:
+    whether its author is exempt (Roles.exempt)."""
+    if pr.get("state") != "open" or exempt:
         return None
     author = pr["user"]["login"]
     others = [p for p in open_prs if p["user"]["login"] == author and p["number"] != pr["number"]]
@@ -123,7 +164,7 @@ def stale_label(pr, timeline, now):
 def autoclose_candidate(pr):
     """Cheap checks on the list entry, before any per-PR call."""
     labels = label_names(pr)
-    return (pr.get("state") == "open" and not is_exempt_author(pr.get("user"))
+    return (pr.get("state") == "open" and not is_bot(pr.get("user"))
             and not labels & KEEP_LABELS and bool(labels & set(STALE_LABELS)))
 
 
@@ -134,12 +175,12 @@ def close_pr(repo, number, message, api):
 
 def run_cap(repo, number, dry_run, api=gh_api, out=print):
     pr = api(f"repos/{repo}/pulls/{number}")
-    if pr.get("state") != "open" or is_exempt_author(pr.get("user")):
+    if pr.get("state") != "open" or Roles(repo, api).exempt(pr["user"]):
         out(f"#{number}: exempt or not open, nothing to do")
         return None
     open_prs = api(f"repos/{repo}/pulls?state=open&per_page=100", paginate=True)
     files = api(f"repos/{repo}/pulls/{number}/files?per_page=100", paginate=True)
-    message = cap_decision(pr, open_prs, files)
+    message = cap_decision(pr, open_prs, files, exempt=False)
     if message is None:
         out(f"#{number}: within the cap or exempt")
         return None
@@ -152,9 +193,10 @@ def run_cap(repo, number, dry_run, api=gh_api, out=print):
 def run_autoclose(repo, dry_run, now=None, api=gh_api, out=print):
     now = now or datetime.now(timezone.utc)
     open_prs = api(f"repos/{repo}/pulls?state=open&per_page=100", paginate=True)
+    roles = Roles(repo, api)
     closed, failed = [], 0
     for pr in sorted(open_prs, key=lambda p: p["number"]):
-        if not autoclose_candidate(pr):
+        if not autoclose_candidate(pr) or roles.exempt(pr["user"]):
             continue
         number = pr["number"]
         timeline = api(f"repos/{repo}/issues/{number}/timeline?per_page=100", paginate=True)
@@ -175,7 +217,7 @@ def run_autoclose(repo, dry_run, now=None, api=gh_api, out=print):
             close_pr(repo, number, STALE_LABELS[label], api)
             out(f"Closed {line}")
             closed.append(number)
-        except subprocess.CalledProcessError as err:
+        except ApiError as err:
             failed += 1
             out(f"Could not close #{number}: {err}")
     out(f"{'Would close' if dry_run else 'Closed'} {len(closed)} PR(s)")
