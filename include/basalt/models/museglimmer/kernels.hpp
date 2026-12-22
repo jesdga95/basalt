@@ -251,6 +251,9 @@ void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, 
                                 void* act, int rows, int width, const TpLink& link, void* stream);
 void tp_allreduce_add_norm(float* x, const float* y_local, const float* w, float eps, int rows, int width, const TpLink& link,
                            void* stream);
+/// A prompt chunk's sum once the copy engines have moved the partials: x += rms_norm(y0 + y1, eps) * w, a row a block, y0 card
+/// 0's partial rows [rows][width] BF16 and y1 card 1's, both in this card's VRAM. The same bits on both cards.
+void tp_sum_add_norm(float* x, const uint16_t* y0, const uint16_t* y1, const float* w, float eps, int rows, int width, void* stream);
 void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream);
 
 }  // namespace basalt::models::museglimmer
