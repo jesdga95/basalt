@@ -113,7 +113,7 @@ class DeepseekParser:
         if not buf:
             return False
         if "<" not in buf and not buf.endswith("\n"):
-            self.reasoned = True
+            self.reasoned = self.reasoned or bool(buf.strip())
             out.append(Event("reasoning", buf))
             self.buf = ""
             return False
@@ -121,8 +121,10 @@ class DeepseekParser:
         if end >= 0 and (calls < 0 or end < calls):
             if end:
                 out.append(Event("reasoning", buf[:end]))
-            elif not self.reasoned:
-                # A leading close can precede the reasoning itself. Do not publish ambiguous text yet.
+                self.reasoned = self.reasoned or bool(buf[:end].strip())
+            if not self.reasoned:
+                # A close before any reasoning (whitespace is none) can precede the reasoning itself. Do not
+                # publish ambiguous text yet.
                 self.pending = []
             self.buf, self.state = buf[end + len(THINK_END):], "content"
             return True
@@ -134,13 +136,21 @@ class DeepseekParser:
             return True
         keep = frontend.hold_back(buf, _REASONING_HOLD)
         if len(buf) > keep:
-            self.reasoned = True
+            self.reasoned = self.reasoned or bool(buf[:len(buf) - keep].strip())
             out.append(Event("reasoning", buf[:len(buf) - keep]))
             self.buf = buf[len(buf) - keep:]
         return False
 
     def _after_empty(self, out: list) -> bool:
-        """A second close settles the channel. A call or end of reply settles it as ordinary text."""
+        """After a close with no reasoning before it, a second close settles the channel: the text between the two is
+        the reasoning, and what follows is the answer. A call or the end of the reply settles it as ordinary text.
+        A second close that may be a literal tag in the answer keeps the whole prefix as text. The characters around
+        it decide, because the markers cannot tell the two apart:
+          - a quote mark or backtick before it, and a quote, punctuation or space after it: literal;
+          - a space or tab before it, and a space, tab, quote or punctuation after it (`the </think> tag`,
+            `Use </think>.`): literal, so `draft </think> answer` is text, not a boundary;
+          - anything else, including a space on one side only (`draft </think>answer`): a boundary.
+        A second close that ends the reply after a space or quote waits for the next character."""
         buf = self.buf
         end, calls = buf.find(THINK_END), buf.find(CALLS_START)
         if calls >= 0 and (end < 0 or calls < end):
@@ -154,7 +164,7 @@ class DeepseekParser:
             if prefix.endswith(('"', "'", "`", " ", "\t")) and not rest:
                 return False
             quoted = prefix.endswith(('"', "'", "`")) and rest[0] in "\"'`.,;:!? )]"
-            standalone = prefix.endswith((" ", "\t")) and rest.startswith((" ", "\t"))
+            standalone = prefix.endswith((" ", "\t")) and rest[0] in " \t.,;:!?)]\"'`"
             if quoted or standalone or enc.thinking_start_token in prefix:
                 self.buf = prefix + buf[end:]
             else:
@@ -308,7 +318,7 @@ class DeepseekParser:
                     self.pending.append(delta)
                     return []
                 if self.state == "reasoning":
-                    self.reasoned = True
+                    self.reasoned = self.reasoned or bool(delta.strip())
                 return [Event(self.state, delta)]
         self.buf += delta
         out: list[Event] = []

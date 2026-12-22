@@ -185,6 +185,32 @@ class Parse(unittest.TestCase):
         self.assertEqual([(e.kind, e.text) for e in p.feed("</think>answer")],
                          [("reasoning", "draft"), ("content", "answer")])
 
+    def test_whitespace_only_reasoning_is_no_reasoning(self):
+        """Whitespace before the first close is not reasoning: the text after it is held like an empty close's."""
+        for lead in ("\n", " ", "\n\n", " \t\n"):
+            self.all_splits(lead + "</think>draft</think>answer", True, (lead + "draft", "answer", []))
+            self.all_splits(lead + "</think>answer", True, (lead, "answer", []))
+            self.all_splits(lead + "</think></think>answer", True, (lead, "answer", []))
+        p = DeepseekParser()
+        events = [e for ch in "\n</think>draft" for e in p.feed(ch)]
+        self.assertEqual([(e.kind, e.text) for e in events], [("reasoning", "\n")])   # the draft is not published
+        # nonempty reasoning is not held: its close ends the thinking, and a later tag is text
+        self.all_splits("\nthought</think>draft</think>answer", True, ("\nthought", "draft</think>answer", []))
+
+    def test_literal_tag_next_to_punctuation_stays_in_the_answer(self):
+        for answer in ("Use </think>.", "Use </think>, then stop", "Is it </think>?", "Call (see </think>)",
+                       "Use </think> now", "The tag </think> closes thinking."):
+            self.all_splits("</think>" + answer, True, ("", answer, []))
+
+    def test_spaced_delimiter_resolution(self):
+        """A space on both sides of the second close reads as a literal tag in the answer, with the text before it.
+        A space on one side only, or none, is a boundary. Pinned here because the marker cannot settle it."""
+        self.all_splits("</think>draft </think> answer", True, ("", "draft </think> answer", []))
+        self.all_splits("</think>draft </think>answer", True, ("draft ", "answer", []))
+        self.all_splits("</think>draft</think> answer", True, ("draft", " answer", []))
+        self.all_splits("</think>draft\n</think>\nanswer", True, ("draft\n", "\nanswer", []))
+        self.all_splits("</think>draft </think>", True, ("", "draft </think>", []))
+
     def test_empty_close_does_not_publish_a_long_ambiguous_prefix(self):
         p = DeepseekParser()
         self.assertEqual(p.feed("</think>"), [])
