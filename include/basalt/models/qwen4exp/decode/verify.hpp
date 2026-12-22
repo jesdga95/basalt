@@ -1,21 +1,14 @@
 // include/basalt/models/qwen4exp/decode/verify.hpp - the speculative VERIFY window.
 //
-// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48
-// layers in ONE captured graph, and the head's argmax is produced for every one of them.  Token t's argmax is
-// what plain greedy decode would produce after token t, BIT FOR BIT: every kernel here is either the single-token
-// kernel applied per token, or a multi-token kernel whose per-token arithmetic is the single-token kernel's
-// (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the multi-token CPU
-// expert rows).  So a draft is accepted exactly when greedy decode would have produced it.
+// One captured graph runs the last accepted token and T-1 drafts at consecutive positions through all 48 layers.
+// Each argmax matches greedy decode bit for bit. Single-token kernels and their batched equivalents (exact MMVQ,
+// GDN, hit activation and CPU expert rows) preserve per-token arithmetic. The window reads dense weights once
+// and runs the union of missed experts on the CPU.
 //
-// What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed
-// experts on the CPU.
-//
-// STATE.  The window appends K/V and indexer keys for all T positions and leaves the GDN state untouched.
-// `commit(n_keep)` then makes the first `n_keep` tokens permanent: the GDN conv history and recurrent state are
-// advanced by replaying those tokens from inputs the window stored, the indexer's key tail is restored from a
-// snapshot and the accepted keys re-appended (a rejected key can land in a slot the current block still needs),
-// and the PLE history is set to its snapshot after token n_keep-1.  K/V cells past the accepted prefix are simply
-// overwritten when those positions are processed again, before any query can read them.
+// The window appends K/V and indexer keys for all T positions without changing GDN state. commit(n_keep)
+// replays the accepted inputs to advance GDN convolution and recurrence and restores PLE after token n_keep-1.
+// A rejected key may overwrite a slot still needed by this block, so commit restores the indexer tail snapshot
+// and appends only accepted keys. Later queries overwrite rejected K/V cells before reading them.
 //
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
@@ -962,6 +955,11 @@ private:
     float* ple_win_ = nullptr;   // 2 * T * hc_dim
     float *ple_key_ = nullptr, *ple_val_ = nullptr;   // the PLE key / value projections: T * HC * N, T * N
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
+    struct PleAsync;
+    PleAsync* ple_async_ = nullptr;
+    void ple_async_start(basalt::kernels::PleTable* table, const uint32_t* rows, size_t T);
+    bool ple_async_join(std::string& err);
+    void ple_async_stop();
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
     // 2-GPU Tensor Parallelism state
     Verifier* tp_peer_ = nullptr;
