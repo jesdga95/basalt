@@ -1,12 +1,14 @@
 // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
 // the read of its windows.
 #include "session_runtime.hpp"
+#include "prompt_window.hpp"
 
 namespace basalt::program::serve {
 
 // A request's prompt and first window backed from the KV pool before anything moves for it. A batch admission the pool
 // cannot back, or one while running slots wait for room, answers BWAIT: the server keeps the request queued until a slot
-// ends.
+// ends. Before giving up it still asks preempt_for, even while another slot waits for room: one starved slot must not
+// park every longer admission in BWAIT.
 Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
@@ -16,7 +18,7 @@ Flow SessionRequest::admit_room() {
     mark_first_phase(FirstTokenTiming::Other);
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};
     else r = rt_.pool_back(b, want, b != 0);
-    if (batch && r.status == basalt::model::Status::Refused && rt_.pool_waiting() == 0) r = rt_.preempt_for(b, want, r);
+    if (batch && r.status == basalt::model::Status::Refused) r = rt_.preempt_for(b, want, r);
     mark_first_phase(FirstTokenTiming::Kv);
     if (r.ok()) {
         runtime_.admit_backed = want;
@@ -225,6 +227,14 @@ Flow SessionRequest::read_to(int64_t to) {
         }
     }
     const int fw = rt_.session().prompt_fold_window();
+    // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
+    // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
+    if (fw <= 1 && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
+        next_block_ >= blocks_.size() && ppl == nullptr && !batch_first) {
+        fold_p0 = at;
+        at = to;
+        return Flow::proceed;
+    }
     if (fw > 1 && to > at && n - 1 - at <= kWindowReadMax && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
         const bool batch = batch_first || (runtime_.slot0_solo() && runtime_.admit_slot == 0);

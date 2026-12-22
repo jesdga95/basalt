@@ -49,10 +49,15 @@ public:
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
+    int max_lookup_window() const override;
+    int window_limit(int64_t pos) const override;
+    bool skip_draft_for_series(int rows) const override;
     int prompt_fold_window() const override;
     int64_t prompt_fold_turn_limit() const override { return e_.o.short_read; }
     int own_window(const float* chance, int n) const override;
     bool copy_drafts() const override { return max_window() > 1; }   // a window of one row has nothing to copy
+    // the model's PLE table: its lookup fills its window's whole room
+    bool owns_side_table() const override { return true; }   // the PLE table: its lookup fills the window
     basalt::model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     void set_draft_launch_hook(const std::function<void()>* hook) override { e_.solo_hook_ = hook; }
     basalt::model::Result draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
