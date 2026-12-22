@@ -138,7 +138,7 @@ bool Prefill::Run::Chunk::start_stream() {
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
-    if (threaded_issue) {
+    if (threaded_issue && !seq.empty()) {
         issuer = std::thread([this] {
             const core::OnDevice od(m.device);
             PinnedCopyDecision pinned_copy;
