@@ -128,9 +128,23 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
 
     p.vision = p.file.range("vision/mmproj");
-    if (const Json* hf = meta.get("hf_config"); hf && hf->get("vision_config")) {
-        const Json* n = hf->get("vision_config")->get("default_output_length");
-        g.image_cells = n && n->is_number() ? (int) n->num() : 0;
+    if (const Json* hf = meta.get("hf_config")) {
+        if (const Json* vc = hf->get("vision_config")) {
+            const Json* n = vc->get("default_output_length");
+            g.image_cells = n && n->is_number() ? (int) n->num() : 0;
+        }
+        if (const Json* tc = hf->get("text_config")) {
+            if (const Json* p_id = tc->get("pad_token_id"); p_id && p_id->is_number())
+                g.pad_token = (int) p_id->num();
+            if (const Json* bidir = tc->get("use_bidirectional_attention"); bidir && bidir->is_string())
+                g.bidir_vision = bidir->s == "vision";
+        }
+    }
+    if (const Json* vm = meta.get("vision")) {
+        if (const Json* vc = vm->get("video_cells"); vc && vc->is_number() && vc->num() >= 1)
+            g.video_cells = (int) vc->num();
+        if (const Json* vf = vm->get("video_max_frames"); vf && vf->is_number() && vf->num() >= 1)
+            g.video_max_frames = (int) vf->num();
     }
     for (const auto& [name, t] : tj->members) {
         TensorRef r;

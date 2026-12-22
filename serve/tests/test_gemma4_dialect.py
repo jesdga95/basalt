@@ -607,3 +607,17 @@ class Run(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Gemma4VideoDialectTest(unittest.TestCase):
+    def test_video_text_and_markers(self):
+        from serve.models.gemma4 import Gemma4
+        d = Gemma4()
+        self.assertEqual(d.video_pad, "<|video|>")
+        self.assertEqual(d.video_marker, "<|video|>")
+        got = d.video_text([0.0, 3.875, 65.9], 3)
+        self.assertEqual(got, (
+            "00:00 <|image><|video|><|video|><|video|><image|> "
+            "00:03 <|image><|video|><|video|><|video|><image|> "
+            "01:05 <|image><|video|><|video|><|video|><image|>"
+        ))

@@ -34,6 +34,7 @@ RESPONSE = "<|tool_response>"
 IMAGE = "<|image>"
 IMAGE_PAD = "<|image|>"
 IMAGE_END = "<image|>"
+VIDEO_PAD = "<|video|>"
 OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOSE, "<|tool>", "<tool|>", CALL, CALL_END,
               RESPONSE, "<tool_response|>", QUOTE, IMAGE, IMAGE_PAD, IMAGE_END, "<|audio>", "<|audio|>", "<audio|>", "<|video|>")
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
@@ -505,6 +506,8 @@ class Gemma4(Dialect):
     call_newlines = 0                   # a call follows the thinking's close or the answer directly
     image_pad = IMAGE_PAD
     image_start = IMAGE
+    video_pad = VIDEO_PAD
+    video_marker = VIDEO_PAD
     in_engine_vision = True             # the engine's encoder reads the picture at the size the processor gives it: no sidecar
     # chat_template.jinja: tools and several calls per turn, a thinking switch with no levels, a leading system turn,
     # and `preserve_thinking`
@@ -528,6 +531,9 @@ class Gemma4(Dialect):
 
     def template(self, source):
         return _Renderer(source)
+
+    def video_text(self, times, rows):
+        return " ".join(f"{int(t // 60):02d}:{int(t % 60):02d} {IMAGE}{VIDEO_PAD * rows}{IMAGE_END}" for t in times)
 
     def parser(self, thinking, tools, stream_tools=True):
         return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)

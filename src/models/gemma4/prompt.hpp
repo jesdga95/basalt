@@ -6,7 +6,7 @@
 // forward's kernels over all the rows. A full layer whose keys are its values has its keys rotated once a chunk into an fp16
 // buffer the attention reads in place. A chunk leaves the caches as decode windows of the same tokens would: a window
 // layer's ring holds the window and a chunk, so the chunk's keys go straight to their cells. A picture's rows take the place
-// of the token embeddings and are read as one chunk whose window layers attend both ways among its rows.
+// of the token embeddings and are read as one chunk; where the model asks, its window layers attend both ways among its rows.
 #pragma once
 
 #include "basalt/models/gemma4/kernels.hpp"
@@ -48,12 +48,12 @@ public:
     /// The stream a chunk read beside decode windows runs on (the greatest priority: the windows take what it leaves).
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
-    /// tokens but the rows as they are and the window layers' attention both ways among them.
-    void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
+    /// tokens but the rows as they are; `span`: the window layers attend both ways among them.
+    void picture(const float* emb, int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st);
 
 private:
     // positions pos0.. (and the tokens, when given) to the card
-    void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st, int32_t pad = -1);
     // the layers over the chunk's rows in x_, the positions staged
     void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
     // the per-layer embeddings: every layer's input for the chunk's rows, and layer l's gate and projection into mlp_
