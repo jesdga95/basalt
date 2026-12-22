@@ -2,12 +2,14 @@
 // (basalt/models/mistral5/kernels.hpp). A block per row (or per row and head), its sums in a fixed order, so a row's bits
 // do not depend on the rows beside it.
 #include "basalt/models/mistral5/kernels.hpp"
-#include "basalt/kernels/bf16_bits.hpp"
+
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/prefill/mxfp8_scale.cuh"
 #include <cuda_pipeline.h>
+#include "bf16_split.cuh"
 #include "q8_1_put.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -94,22 +96,6 @@ __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y,
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
         y[i] = v * v;
-    }
-}
-
-__global__ void bf16_split_kernel(const float* __restrict__ x, uint16_t* __restrict__ out, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float v = x[i];
-        const uint16_t hi = bk::bf16_from_f32(v);
-        out[i] = hi;
-        out[n + i] = __bfloat16_as_ushort(__float2bfloat16_rn(v - bk::f32_from_bf16(hi)));
-    }
-}
-
-__global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float hi = __uint_as_float((uint32_t) hl[i] << 16);
-        hl[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - hi));
     }
 }
 
