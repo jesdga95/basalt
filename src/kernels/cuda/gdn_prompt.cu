@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <type_traits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -46,7 +47,6 @@ struct alignas(256) Control {
 static_assert(sizeof(QkChunk) == 8192 && sizeof(Control) == 2304, "packet sizes");
 
 __host__ __device__ constexpr int vector_index(int row, int col) { return row * S + (col ^ (row * 8)); }
-__host__ __device__ constexpr int square_index(int row, int col) { return row * CK + (col ^ (((row >> 1) & 3) * 4)); }
 // a 16 x 16 matrix in TF32 MMA A-fragment order: lane (row % 8, col % 8 / 2) holds, per 8 columns, (row, even col),
 // (row + 8, even col), (row, odd col), (row + 8, odd col) as one 16-byte word (ninfer's control_fragment_index)
 __host__ __device__ constexpr int fragment_index(int row, int col) {
@@ -113,7 +113,6 @@ template <int G> struct PrepareShared {
     float prefix[G][CK];
     float beta[G][CK];
     float lower[G][CK * CK];
-    float inv[G][CK * CK];   // (I + L)^-1, square layout
     float sumsq[NTH / 32][CK];   // the q (warps 0 .. 3) and k (4 .. 7) rows' squares, per warp
 };
 
@@ -152,11 +151,13 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
     }
     __syncthreads();
     {
-        const int w0 = tid < S ? 0 : 4;
+        const int w0 = tid < S ? 0 : 4, i = lane % CK;
+        const float norm = rsqrtf(sm.sumsq[w0][i] + sm.sumsq[w0 + 1][i] + sm.sumsq[w0 + 2][i] +
+                                  sm.sumsq[w0 + 3][i] + eps);
         __nv_bfloat16* dst = tid < S ? sm.qk.q : sm.qk.k;
 #pragma unroll
         for (int r = 0; r < CK; ++r) {
-            const float inv = rsqrtf(sm.sumsq[w0][r] + sm.sumsq[w0 + 1][r] + sm.sumsq[w0 + 2][r] + sm.sumsq[w0 + 3][r] + eps);
+            const float inv = __shfl_sync(0xffffffffu, norm, r);
             dst[vector_index(r, col)] = __float2bfloat16_rn(v[r] * inv);
         }
     }
@@ -216,24 +217,21 @@ __global__ void __launch_bounds__(NTH, 2) gdn_prepare_kernel(const float* __rest
         sm.control[j].mqk[fragment_index(r, c)] = r >= c ? sm.gram[1][r * CK + c] * decay : 0.0f;
     }
     __syncthreads();
-    // forward substitution for (I + L)^-1, warp j for value head j, one column per lane
-    if (warp < G) {
-        const int c = lane & 15;
-        const float* lower = sm.lower[warp];
-        float* solve = sm.inv[warp];
+    // Each column of (I + L)^-1 depends only on its own earlier rows. Keep them in the lane
+    // and scale only the copy written to the recurrence's fragment layout.
+    if (tid < G * CK) {
+        const int head = tid / CK, c = tid % CK;
+        const float* lower = sm.lower[head];
+        const float scale = sm.beta[head][c];
+        float column[CK];
 #pragma unroll
         for (int r = 0; r < CK; ++r) {
             float v = r == c ? 1.0f : 0.0f;
 #pragma unroll
-            for (int j = 0; j < r; ++j) v = fmaf(-lower[r * CK + j], solve[square_index(j, c)], v);
-            if (lane < 16) solve[square_index(r, c)] = v;
-            __syncwarp();
+            for (int j = 0; j < r; ++j) v = fmaf(-lower[r * CK + j], column[j], v);
+            column[r] = v;
+            sm.control[head].solve[fragment_index(r, c)] = v * scale;
         }
-    }
-    __syncthreads();
-    for (int e = tid; e < G * CK * CK; e += NTH) {
-        const int j = e / (CK * CK), r = (e / CK) % CK, c = e % CK;
-        sm.control[j].solve[fragment_index(r, c)] = sm.inv[j][square_index(r, c)] * sm.beta[j][c];
     }
     __syncthreads();
     const int chunks = (T + CK - 1) / CK;
@@ -546,7 +544,16 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_token_kernel(con
             const float zv = ld1(z + base + col);
             const float val = oc[k] * inv * gamma[col] * (act == GdnGate::Silu ? zv * sigm(zv) : sigm(zv));
             if constexpr (Out == NormOut::Half) {
-                if (y16) y16[base + col] = __half_as_ushort(__float2half_rn(val));
+                if (y16) {
+                    float f = val;
+                    if constexpr (std::is_same_v<In, __nv_bfloat16>) {
+                        // The native projection consumes the BF16 norm row converted to finite FP16.
+                        // Keep the intermediate rounding and the old conversion's NaN handling.
+                        f = __bfloat162float(__float2bfloat16_rn(val));
+                        if (!isnan(f)) f = fminf(fmaxf(f, -65504.0f), 65504.0f);
+                    }
+                    y16[base + col] = __half_as_ushort(__float2half_rn(f));
+                }
                 if (yn) yn[base + col] = val;
             } else if constexpr (Keep) {
                 v[i][k] = Out == NormOut::I8 ? prefill::i8::round_f16(val) : val;   // I8: the FP16 rows' rounding
@@ -777,17 +784,17 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16, float* rowmax, int v_heads,
-                         int8_t* yq, float* yq_scale) {
+                         int8_t* yq, float* yq_scale, uint16_t* yh) {
     const auto* qb = reinterpret_cast<const __nv_bfloat16*>(qkv);
     const auto* zb = reinterpret_cast<const __nv_bfloat16*>(z);
     if (v_heads == 16)
-        recurrence_impl<__nv_bfloat16, 8, 16>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
+        recurrence_impl<__nv_bfloat16, 8, 16>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                               nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else if (v_heads == 32)
-        recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
+        recurrence_impl<__nv_bfloat16, 16, 32>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                                nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
     else
-        recurrence_impl<__nv_bfloat16, 16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), nullptr, T, stream, act,
+        recurrence_impl<__nv_bfloat16, 16, 48>(state, history, qb, conv_w, gate, beta, zb, gamma, eps, work, static_cast<__nv_bfloat16*>(y), yh, T, stream, act,
                                                nullptr, y8, y8_scale, yn16, rowmax, yq, yq_scale);
 }
 

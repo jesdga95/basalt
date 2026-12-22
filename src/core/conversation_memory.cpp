@@ -43,6 +43,18 @@ std::optional<uint64_t> conversation_available_memory() {
     return {};
 }
 
+std::optional<platform::RamGuardReading> conversation_memory_reading(ConversationFloor floor) {
+    basalt::platform::HostMemory m;
+    if (basalt::platform::host_available_memory(m)) return conversation_memory_reading(m, floor);
+    const std::string path = basalt::platform::meminfo_path();
+    if (path.empty()) {
+        const uint64_t avail = basalt::platform::available_memory();
+        if (avail == 0) return {};
+        return platform::RamGuardReading{avail, floor.host, false};
+    }
+    return {};
+}
+
 Admission conversation_admission(bool guard_ok, uint64_t guard_floor, std::optional<uint64_t> available,
                                  uint64_t need, uint64_t floor) {
     Admission a;

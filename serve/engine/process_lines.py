@@ -47,7 +47,7 @@ class PreemptClock:
     slots sit preempted (their cells in RAM, waiting for KV room) from then on, so the time to the next line counts that
     many times. The open stretch counts up to the moment it is read."""
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.perf_counter):
         self.clock, self.lock = clock, threading.Lock()
         self.n, self.since, self.total = 0, None, 0.0
 
@@ -72,6 +72,17 @@ def info_kv_rooms(line: str) -> list:
         if k == "kv_room" and len(f) == 3 and f[0] and f[1].isdigit() and f[2].isdigit():
             rooms.append((f[0], int(f[1]), int(f[2])))
     return rooms
+
+
+def info_kv_floors(line: str) -> list:
+    """(target, bytes) of each `kv_floor=<target>:<bytes>` word of an `INFO` line."""
+    floors = []
+    for word in line.split()[1:]:
+        k, _, v = word.partition("=")
+        f = v.split(":")
+        if k == "kv_floor" and len(f) == 2 and f[0] and f[1].isdigit():
+            floors.append((f[0], int(f[1])))
+    return floors
 
 
 AUTO_FLAGS = "auto flags: "
