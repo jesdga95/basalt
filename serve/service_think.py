@@ -99,7 +99,7 @@ class ServiceThink:
         close_n = 0
         lead = self.dialect.answer_lead if answer_lead is None else answer_lead
         if ended_thinking:
-            if self.dialect.thinks_in_blocks and force:
+            if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
@@ -114,7 +114,7 @@ class ServiceThink:
                 (self.wrap_up_text() or self.dialect.reasoning_close)
 
             def closing(text):
-                if self.dialect.thinks_in_blocks and force:
+                if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                     ids = self.tok.encode(text, parse_special=True)
                     return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
                 return [], 0, self.tok.encode(text + (force or lead), parse_special=True)
@@ -147,6 +147,11 @@ class ServiceThink:
             # before a call (or after closing an open block on a block-structured dialect)
             if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and parser.state == "content":
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
+                close_n = len(close_ids)
+                extra = close_ids + self.tok.encode(force, parse_special=True)
+            elif self.dialect.closes_message_for_call and parser.state == "header":
+                prefix = parser.message_prefix()
+                close_ids = self.tok.encode(prefix, parse_special=True) if prefix else []
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
             else:
