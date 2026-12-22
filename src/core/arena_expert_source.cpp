@@ -155,9 +155,6 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         }
     }
 
-    uint64_t arena_hash = 0;
-    if (!shared_arena_file.empty() && !shared_arena_range_hash(files_in, lay, arena_hash, err)) return false;
-
     // one layer per registration slice, so no expert straddles two registrations.  The arena is one blob
     // longer than the file: a copy of a whole VRAM slot (the largest blob) may then start at any expert.
     std::vector<uint64_t> bounds, loff, lbytes;
@@ -178,6 +175,21 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
         err = "ArenaExpertSource: cannot lock " + shared_arena_file + ".lock";
         return false;
     }
+    uint64_t arena_hash = 0, fill_id = 0;
+    std::string version;
+    if (!shared_arena_file.empty()) {
+        version = basalt::platform::arena_source_version(path);
+        if (version.empty()) {
+            err = "ArenaExpertSource: cannot identify the shared arena source on this platform";
+            return false;
+        }
+        if (!shared_arena_range_hash(files_in, lay, arena_hash, err)) return false;
+        // The original model hash samples just three ranges. Bind reuse to this file and range too.
+        fill_id = arena_hash;
+        hash_text(fill_id, version);
+        hash_u64(fill_id, files_in.experts.offset);
+        if (!fill_id) fill_id = 1;
+    }
     PinnedArena* a = new PinnedArena(want + (uint64_t) blob, bounds, shared_arena_file,
                                      arena_hash);
     if (!a->valid()) {
@@ -188,8 +200,13 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
               (why.empty() ? std::string{} : ": " + why);
         return false;
     }
-    const bool filled = !shared_arena_file.empty() &&
-                        basalt::platform::shared_region_filled(a->mapping_base, arena_hash);
+    const uint64_t recorded = basalt::platform::shared_region_fill_id(a->mapping_base, arena_hash);
+    if (recorded && recorded != fill_id) {
+        delete a;
+        err = "ArenaExpertSource: shared arena source changed, use a new arena file";
+        return false;
+    }
+    const bool filled = recorded != 0;
     double arena_s = 0.0;
     if (!filled) {
         // read through the file cache, which a warm restart serves from
@@ -220,7 +237,14 @@ bool ArenaExpertSource::open(const ExpertFiles& files_in, int64_t n_layers, int6
             err = "ArenaExpertSource: the expert load was refused: " + read_err;
             return false;
         }
-        if (!shared_arena_file.empty()) basalt::platform::mark_shared_region_filled(a->mapping_base, arena_hash);
+    }
+    if (!shared_arena_file.empty()) {
+        if (basalt::platform::arena_source_version(path) != version) {
+            delete a;
+            err = "ArenaExpertSource: shared arena source changed while opening";
+            return false;
+        }
+        if (!filled) basalt::platform::mark_shared_region_filled(a->mapping_base, arena_hash, fill_id);
     }
     arena_ = a;
     base_ = a->data();

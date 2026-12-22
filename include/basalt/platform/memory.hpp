@@ -147,13 +147,11 @@ void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const 
                    uint64_t shared_hash, void*& mapping_base, uint64_t& mapping_bytes);
 /// Releases what `alloc_region` returned through `mapping_base` and `mapping_bytes`. A null is fine.
 void free_region(void* mapping_base, uint64_t mapping_bytes);
-/// Whether a shared region's file says every byte of it was written for `shared_hash`. `mapping_base` is what
-/// `alloc_region` returned for a `shared_file`. False for a region whose filling never finished, for a file that
-/// names another pack, and on Windows, which has no shared regions.
-bool shared_region_filled(const void* mapping_base, uint64_t shared_hash);
-/// Records in a shared region's file that every byte of it is written for `shared_hash`, for the next process that
-/// maps it. Nothing for a region that is not a shared file's for that hash.
-void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash);
+/// A shared arena can outlive a replacement of its source at the same path. Empty if unavailable.
+std::string arena_source_version(const std::string& path);
+/// The source version recorded after a complete fill, or zero for an unfinished or incompatible region.
+uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash);
+void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id);
 
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's

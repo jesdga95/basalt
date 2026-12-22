@@ -328,8 +328,9 @@ void free_region(void* p, uint64_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
-bool shared_region_filled(const void*, uint64_t) { return false; }   // alloc_region maps no shared file here
-void mark_shared_region_filled(void*, uint64_t) {}
+std::string arena_source_version(const std::string&) { return {}; }
+uint64_t shared_region_fill_id(const void*, uint64_t) { return 0; }
+void mark_shared_region_filled(void*, uint64_t, uint64_t) {}
 
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
     limit = 0;
@@ -396,7 +397,7 @@ struct SharedArenaHeader {
     uint32_t header_bytes;
     uint64_t arena_bytes;
     uint64_t arena_hash;
-    uint64_t filled_hash;   // arena_hash once every byte after the header is written; 0 while that is unknown
+    uint64_t filled_hash;   // source version once every byte after the header is written, otherwise zero
     uint64_t reserved[3];
 };
 static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
@@ -630,14 +631,22 @@ SharedArenaHeader* shared_header(const void* mapping_base, uint64_t shared_hash)
 }
 }  // namespace
 
-bool shared_region_filled(const void* mapping_base, uint64_t shared_hash) {
-    const SharedArenaHeader* hdr = shared_header(mapping_base, shared_hash);
-    return hdr != nullptr && __atomic_load_n(&hdr->filled_hash, __ATOMIC_ACQUIRE) == shared_hash;
+std::string arena_source_version(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return {};
+    return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+           std::to_string(st.st_mtim.tv_sec) + ":" + std::to_string(st.st_mtim.tv_nsec) + ":" +
+           std::to_string(st.st_ctim.tv_sec) + ":" + std::to_string(st.st_ctim.tv_nsec);
 }
 
-void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash) {
+uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash) {
+    const SharedArenaHeader* hdr = shared_header(mapping_base, shared_hash);
+    return hdr ? __atomic_load_n(&hdr->filled_hash, __ATOMIC_ACQUIRE) : 0;
+}
+
+void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id) {
     if (SharedArenaHeader* hdr = shared_header(mapping_base, shared_hash))
-        __atomic_store_n(&hdr->filled_hash, shared_hash, __ATOMIC_RELEASE);
+        __atomic_store_n(&hdr->filled_hash, fill_id, __ATOMIC_RELEASE);
 }
 #endif
 

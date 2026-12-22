@@ -79,16 +79,16 @@ int main() {
         uint8_t* sp = (uint8_t*) alloc_region(sbytes, backing, snote, file, 0x1234, sb, sn);
         check(sp != nullptr, "a shared arena file is mapped");
         if (sp != nullptr) {
-            check(!shared_region_filled(sb, 0x1234), "a new shared arena is not filled");
+            check(!shared_region_fill_id(sb, 0x1234), "a new shared arena is not filled");
             sp[0] = 0x42;
-            mark_shared_region_filled(sb, 0x1234);
-            check(shared_region_filled(sb, 0x1234), "a marked shared arena is filled");
-            check(!shared_region_filled(sb, 0x9999), "it is not filled for another pack");
+            mark_shared_region_filled(sb, 0x1234, 0x5678);
+            check(shared_region_fill_id(sb, 0x1234) == 0x5678, "a marked shared arena is filled");
+            check(!shared_region_fill_id(sb, 0x9999), "it is not filled for another pack");
             free_region(sb, sn);
             void* tb = nullptr;
             uint64_t tn = 0;
             uint8_t* tp = (uint8_t*) alloc_region(sbytes, backing, snote, file, 0x1234, tb, tn);
-            check(tp != nullptr && tp[0] == 0x42 && shared_region_filled(tb, 0x1234),
+            check(tp != nullptr && tp[0] == 0x42 && shared_region_fill_id(tb, 0x1234) == 0x5678,
                   "the next mapping sees the bytes and the mark");
             if (tp != nullptr) free_region(tb, tn);
         }
