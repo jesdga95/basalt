@@ -66,6 +66,9 @@ struct TensorShared {
     void* inbox[kTensorCards] = {};          ///< with peer access: card r's inbox, in card r's VRAM
     uint32_t* err_host = nullptr;
     uint64_t* gen_dev[kTensorCards] = {};
+    uint32_t* ready[kTensorCards] = {};      ///< a decode product's marks of its finished tiles (wgemm::Call::ready), in gen_dev's room
+    uint32_t ready_seq[kTensorCards] = {};
+    double link_clocks = 0.0;                ///< clocks a byte takes over the slower card's link with both ways in use (peer access: 0)
     TpLink decode_link[kTensorCards];
     bool p2p = false;                        ///< the cards write each other's memory
     std::set<uint64_t> loaded;               ///< the sets of kernels the windows so far have put on the cards (tensor_window)
@@ -77,6 +80,7 @@ struct TensorShared {
     ~TensorShared();
     bool init(const MuseGlimmerModel& m, int rows, std::string& err);
     bool init_lanes(const MuseGlimmerModel& m, std::string& err);
+    bool time_links(std::string& err);
     /// Queues `bytes` at `src` on card `r` to `dst` on the other card behind packed[0] and packed[1]; sent[r][part] follows
     /// them. `at`: where the part lies among what the card sends at once (page-locked memory holds it there).
     void send(PromptLane& a, int r, int part, void* dst, const void* src, size_t at, size_t bytes) const;

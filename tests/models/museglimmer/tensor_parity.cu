@@ -3,6 +3,8 @@
 // the model width against the FP32 fused kernel it replaces (where one exists) and a CPU double reference, at rows 1, 16, 64
 // and 512, with symmetry, row-position and batch-width checks.
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/tp_rows.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
@@ -123,7 +125,7 @@ struct TestLinks {
 
     // exchange: tx/rx double buffers (allreduce); otherwise the broadcast x/act double buffers.
     void init(int tile, bool exchange, bool p2p) {
-        const size_t flag_b = align128((size_t) tile * sizeof(mg::TpFlag));
+        const size_t flag_b = align128(2 * (size_t) tile * sizeof(mg::TpFlag));
         const size_t fp32_dbl = align128(2 * (size_t) tile * kWidth * sizeof(float));
         const size_t bf16_dbl = align128(2 * (size_t) tile * kWidth * sizeof(uint16_t));
         const size_t box = flag_b + fp32_dbl + (exchange ? 0 : bf16_dbl);
@@ -258,6 +260,111 @@ void cpu_ffn_end(const float* x, const float* p0, const float* p1, const float* 
 }
 
 }  // namespace
+
+// The exchange beside the product that makes its partials (TpEarly): each card's own NVFP4 product, then its rows' sum, launched as
+// a decode layer launches them, against the same two one after the other. Both cards' residuals and next inputs, bit for bit, over
+// `kTimes` runs a shape (what could differ is what the exchange reads too early).
+void beside_product(TestLinks& tl, cudaStream_t* st, std::mt19937& rng) {
+    namespace wg = bk::wgemm;
+    namespace np = bk::nvfp4p;
+    constexpr int kTimes = 12, kMost = 64;
+    static uint32_t seq = 0;
+    for (const int64_t K : {(int64_t) 2048, (int64_t) 9984}) {   // the attention's output, the MLP's down
+        uint8_t* w[2];
+        void* act[2];
+        float *y[2], *x[2], *nw[2], *next[2];
+        uint16_t* out[2];
+        uint32_t* ready[2];
+        wg::Workspace ws[2];
+        std::normal_distribution<float> nd(0.f, 1.f);
+        std::vector<float> h_x((size_t) kMost * kWidth), h_a((size_t) kMost * K), h_w(kWidth);
+        for (float& v : h_x) v = 10.f * nd(rng);
+        for (float& v : h_a) v = nd(rng);
+        for (float& v : h_w) v = 1.f + 0.1f * nd(rng);
+        const size_t wb = np::bytes(kWidth, K);
+        const auto call = [&](int r) {
+            wg::Call c;
+            c.fmt = wg::Format::Nvfp4;
+            c.K = K;
+            c.m[0] = {w[r], kWidth, nullptr, y[r], kWidth};
+            return c;
+        };
+        for (int r = 0; r < 2; ++r) {
+            check_cuda(cudaSetDevice(r), "setDevice");
+            std::vector<uint8_t> h(wb);
+            for (uint8_t& b : h) b = (uint8_t) rng();
+            for (size_t i = np::scale_offset(kWidth, K); i < wb; ++i) h[i] = (uint8_t) (0x30 + (h[i] & 15));
+            check_cuda(cudaMalloc(&w[r], wb), "malloc w");
+            check_cuda(cudaMemcpy(w[r], h.data(), wb, cudaMemcpyHostToDevice), "copy w");
+            check_cuda(cudaMalloc(&act[r], wg::act_bytes(K)), "malloc act");
+            check_cuda(cudaMalloc(&y[r], h_x.size() * 4), "malloc y");
+            check_cuda(cudaMalloc(&x[r], h_x.size() * 4), "malloc x");
+            check_cuda(cudaMalloc(&nw[r], kWidth * 4), "malloc weights");
+            check_cuda(cudaMalloc(&next[r], kWidth * 4), "malloc weights");
+            check_cuda(cudaMalloc(&out[r], h_x.size() * 2), "malloc out");
+            check_cuda(cudaMalloc(&ready[r], kWidth / 128 * 4), "malloc ready");
+            check_cuda(cudaMemset(ready[r], 0, kWidth / 128 * 4), "memset ready");
+            check_cuda(cudaMemcpy(nw[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
+            check_cuda(cudaMemcpy(next[r], h_w.data(), kWidth * 4, cudaMemcpyHostToDevice), "copy weights");
+            wg::workspace_need(call(r), ws[r].partial_floats, ws[r].tickets_n);
+            if (ws[r].tickets_n) {
+                check_cuda(cudaMalloc(&ws[r].partial, ws[r].partial_floats * 4), "malloc partial");
+                check_cuda(cudaMalloc(&ws[r].tickets, ws[r].tickets_n * 4), "malloc tickets");
+                check_cuda(cudaMemset(ws[r].tickets, 0, ws[r].tickets_n * 4), "memset tickets");
+            }
+            float* d_a;
+            check_cuda(cudaMalloc(&d_a, h_a.size() * 4), "malloc a");
+            check_cuda(cudaMemcpy(d_a, h_a.data(), h_a.size() * 4, cudaMemcpyHostToDevice), "copy a");
+            wg::pack(d_a, K, K, kMost, act[r], st[r]);
+            check_cuda(cudaStreamSynchronize(st[r]), "pack");
+            cudaFree(d_a);
+        }
+        for (const int rows : {1, 5, 16, 24, 27, 48, 64}) {
+            std::vector<float> want_x[2], got_x[2];
+            std::vector<uint16_t> want_a[2], got_a[2];
+            bool same = true, sym = true;
+            int early = 0;
+            for (int t = 0; t <= kTimes; ++t) {   // run 0: one after the other
+                for (int r = 0; r < 2; ++r) host_to_device(x[r], h_x, rows, r, st[r], "x in");
+                for (int r = 0; r < 2; ++r) check_cuda(cudaStreamSynchronize(st[r]), "x in");
+                for (int r = 0; r < 2; ++r) {
+                    check_cuda(cudaSetDevice(r), "setDevice");
+                    const bk::PdlScope pdl(t > 0, true);
+                    wg::Call c = call(r);
+                    mg::TpEarly e;
+                    if (t > 0) {
+                        c.ready = ready[r], c.ready_seq = ++seq;
+                        early = (int) (wg::early_rows(c) / 256 * 256);
+                        e = {c.ready, c.ready_seq, early, t % 3 * 1500};
+                    }
+                    wg::gemm(c, act[r], rows, ws[r], st[r]);
+                    mg::tp_allreduce_add_norm_pack(x[r], y[r], nw[r], 1e-6f, next[r], 1e-6f, out[r], rows, kWidth, tl.link[r], st[r], e);
+                }
+                for (int r = 0; r < 2; ++r) {
+                    check_cuda(cudaSetDevice(r), "setDevice");
+                    check_cuda(cudaStreamSynchronize(st[r]), "sync");
+                    auto &gx = t ? got_x[r] : want_x[r];
+                    auto &ga = t ? got_a[r] : want_a[r];
+                    gx.resize((size_t) rows * kWidth), ga.resize((size_t) rows * kWidth);
+                    check_cuda(cudaMemcpy(gx.data(), x[r], gx.size() * 4, cudaMemcpyDeviceToHost), "x out");
+                    check_cuda(cudaMemcpy(ga.data(), out[r], ga.size() * 2, cudaMemcpyDeviceToHost), "act out");
+                    if (t) same = same && gx == want_x[r] && ga == want_a[r];
+                }
+                if (*tl.err_h) same = false;
+                if (!t) sym = want_x[0] == want_x[1] && want_a[0] == want_a[1] && want_x[0] != h_x;
+            }
+            if (!same || !sym) ++fails;
+            std::printf("%s exchange beside its product     int8 rows=%3d K=%5lld early values=%4d sym=%d bitwise=%d over %d runs\n", same && sym ? "ok" : "FAIL",
+                        rows, (long long) K, early, sym, same, kTimes);
+        }
+        for (int r = 0; r < 2; ++r) {
+            cudaSetDevice(r);
+            for (void* p : {(void*) w[r], act[r], (void*) y[r], (void*) x[r], (void*) nw[r], (void*) next[r], (void*) out[r], (void*) ready[r],
+                            (void*) ws[r].partial, (void*) ws[r].tickets})
+                if (p) cudaFree(p);
+        }
+    }
+}
 
 int main(int argc, char** argv) {
     bool bench = false, p2p = false;
@@ -768,7 +875,10 @@ int main(int argc, char** argv) {
             fails += !ok;
             prev_x = g0;
         }
-        if (bench) {
+        for (int r = 0; r < 2; ++r) tl.link[r].wire = mg::TpWire::Packed;
+    beside_product(tl, st, rng);
+
+    if (bench) {
             // a whole prompt chunk in buffers of its own, one launch a sync: past the L2 and with no launch beside it
             constexpr int rows = 2048;
             check_cuda(cudaSetDevice(0), "dev0");
