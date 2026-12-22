@@ -39,5 +39,34 @@ int main() {
     room(arena(8189), 8192, "last token on a buffer boundary");
     room(arena(16384), 16384, "the largest image fits exactly");
     room(8 * gib, 16384, "spare room does not raise the processor limit");
+    // An image over the limit is scaled to a size the room holds; one within it keeps the size it had.
+    {
+        using basalt::models::qwen4exp::serve::image_geometry;
+        using basalt::vision::fit_size;
+        using basalt::vision::Geometry;
+        using basalt::vision::Size;
+        const Geometry model{16, 2, 64, 16384};
+        const auto tokens = [&](Size s) { return (s.w / (model.patch * model.merge)) * (s.h / (model.patch * model.merge)); };
+        const Size images[] = {{1, 1},       {224, 224},   {1280, 720},  {2048, 1536},  {2900, 2900}, {4000, 3000},
+                               {3000, 6000}, {8000, 6000}, {60000, 100}, {100, 60000}, {8192, 8192}};
+        int over = 0, changed = 0, scaled = 0;
+        for (const uint64_t free_bytes : {arena(64), arena(1000), arena(4097), arena(9001), arena(16384)}) {
+            const int limit = tensor_image_tokens(free_bytes, model.min_tokens, model.max_tokens, arena);
+            const Geometry geo = image_geometry(model, limit);
+            for (const Size& image : images) {
+                const Size full = fit_size(image.w, image.h, model), got = fit_size(image.w, image.h, geo);
+                if (tokens(got) < 1 || tokens(got) > limit || arena(tokens(got)) > free_bytes) ++over;
+                if (tokens(full) <= limit && !(got == full)) ++changed;
+                if (tokens(full) > limit) ++scaled;
+            }
+        }
+        check(over == 0, "every scaled image fits the room", std::to_string(over) + " over");
+        check(changed == 0, "an image within the limit keeps its size", std::to_string(changed) + " changed");
+        check(scaled > 0, "the cases include images over the limit", std::to_string(scaled) + " scaled");
+        check(image_geometry(model, 0).max_tokens == model.max_tokens, "no limit leaves the model's own",
+              std::to_string(image_geometry(model, 0).max_tokens));
+        check(image_geometry(model, 1 << 20).max_tokens == model.max_tokens, "a limit does not raise the model's own",
+              std::to_string(image_geometry(model, 1 << 20).max_tokens));
+    }
     return failures == 0 ? 0 : 1;
 }
