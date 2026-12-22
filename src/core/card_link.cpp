@@ -6,10 +6,8 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <cuda_runtime.h>
 #include <map>
@@ -36,17 +34,6 @@ enum class PairState : uint8_t {
 std::atomic<bool> g_explicit_disabled{false};
 std::mutex g_p2p_mu;
 std::map<std::pair<int, int>, PairState> g_pair_state;
-
-bool env_no_p2p_active() {
-    const char* raw = std::getenv("BASALT_NO_P2P");
-    if (raw == nullptr || raw[0] == '\0') return false;
-    std::string val;
-    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(raw); *p != '\0'; ++p) {
-        if (!std::isspace(*p)) val.push_back((char) std::tolower(*p));
-    }
-    if (val.empty() || val == "0" || val == "false" || val == "off" || val == "no") return false;
-    return true;
-}
 
 uint32_t probe_word(uint32_t i, uint32_t seed) {
     uint32_t x = (i + 1u) * 2654435761u ^ seed;
@@ -307,9 +294,8 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
         disable_pair_both_ways_locked(from, to);
         basalt::log::warn(
             "basalt",
-            "GPU %d <-> GPU %d: CUDA P2P integrity probe failed (%s); disabling P2P for this pair and falling back "
-            "to host-staged transfers (pass --no-p2p or set BASALT_NO_P2P=1 to skip probing; on Linux IOMMU hosts "
-            "iommu=pt or driver ForceP2P=0 also avoids broken PCIe P2P)",
+            "GPU %d <-> GPU %d: CUDA P2P integrity probe failed (%s); P2P disabled for this pair, using host-staged "
+            "transfers (--no-p2p skips probing)",
             from, to, reason.c_str());
         return false;
     }
@@ -335,7 +321,7 @@ void set_peer_access_disabled(bool disabled) {
 }
 
 bool peer_access_disabled() {
-    return g_explicit_disabled.load(std::memory_order_relaxed) || env_no_p2p_active();
+    return g_explicit_disabled.load(std::memory_order_relaxed);
 }
 
 bool enable_peer_access_pair(int from, int to) {

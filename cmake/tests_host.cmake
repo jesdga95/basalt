@@ -163,7 +163,7 @@ target_link_libraries(memcpy_batch_test PRIVATE ${_gpu_runtime_target})
 basalt_embed_manifest(memcpy_batch_test)
 basalt_gpu_test(NAME memcpy_batch_test COMMAND memcpy_batch_test)
 set_tests_properties(memcpy_batch_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
-# core::card_link peer access policy (--no-p2p / BASALT_NO_P2P) on CPU, plus live GPU kernel & multi-GPU probe roundtrip
+# core::card_link peer access policy (--no-p2p) on CPU, plus live GPU kernel & multi-GPU probe roundtrip
 add_executable(card_link_test tests/core/card_link_test.cpp)
 target_include_directories(card_link_test PRIVATE include ${_gpu_include_directories})
 target_link_libraries(card_link_test PRIVATE core ${_gpu_runtime_target})

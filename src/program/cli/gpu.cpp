@@ -132,12 +132,11 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                           o.vram_reserve_given ? std::to_string(o.vram_reserve_mib).c_str() : "unset (the model's default)");
     }
     // a split hands a window's activations from one card to the next and a peer reads its experts device to device: both
-    // want verified peer access, which every pair opts into once per process unless --no-p2p or BASALT_NO_P2P is set
+    // want verified peer access, which every pair opts into once per process unless --no-p2p is set
     basalt::core::set_peer_access_disabled(o.no_p2p);
     if (gc.cards.size() > 1) {
         if (basalt::core::peer_access_disabled()) {
-            basalt::log::info("basalt", "peer access: disabled (%s); card-to-card copies will stage through host memory",
-                              o.no_p2p ? "--no-p2p" : "BASALT_NO_P2P");
+            basalt::log::info("basalt", "peer access: disabled (--no-p2p); card-to-card copies will stage through host memory");
         } else {
             int tried = 0;
             const int pairs = basalt::core::enable_peer_access((int) gc.cards.size(), tried);

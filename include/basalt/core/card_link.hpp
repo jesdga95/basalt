@@ -7,13 +7,12 @@
 
 namespace basalt::core {
 
-/// Explicitly disables or re-enables CUDA P2P peer access for this process (e.g. from `--no-p2p`).
-/// When disabled here or via `BASALT_NO_P2P=1` in the environment, `can_access_peer` and `enable_peer_access_pair`
-/// return false and `enable_peer_access` skips every pair so card-to-card copies stage through host memory.
+/// Explicitly disables or re-enables CUDA P2P peer access for this process (from `--no-p2p`).
+/// When disabled, `can_access_peer` and `enable_peer_access_pair` return false and `enable_peer_access`
+/// skips every pair so card-to-card copies stage through host memory.
 void set_peer_access_disabled(bool disabled);
 
-/// True when CUDA P2P peer access is disabled via `set_peer_access_disabled(true)` or the `BASALT_NO_P2P`
-/// environment variable.
+/// True when CUDA P2P peer access is disabled via `set_peer_access_disabled(true)` (`--no-p2p`).
 bool peer_access_disabled();
 
 /// Opts the ordered pair `from -> to` into CUDA peer access once per process and verifies data integrity over the

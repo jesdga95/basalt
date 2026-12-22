@@ -9,10 +9,15 @@ namespace {
 
 constexpr int kProbeThreads = 256;
 
+__device__ inline void peer_uva_copy_xor_stage(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src,
+                                               size_t n_words, uint32_t mask, unsigned int bx) {
+    const size_t i = (size_t) bx * kProbeThreads + threadIdx.x;
+    if (i < n_words) dst[i] = src[i] ^ mask;
+}
+
 __global__ void __launch_bounds__(kProbeThreads)
 peer_uva_copy_xor_kernel(uint32_t* __restrict__ dst, const uint32_t* __restrict__ src, size_t n_words, uint32_t mask) {
-    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_words) dst[i] = src[i] ^ mask;
+    peer_uva_copy_xor_stage(dst, src, n_words, mask, blockIdx.x);
 }
 
 }  // namespace
