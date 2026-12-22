@@ -130,8 +130,8 @@ __device__ __forceinline__ T mx_input(const T* p) {
 /// WPB is 8 (4 chains/warp), 16 (2 chains/warp), or 32 (1 chain/warp); RPB is 8 or 16 rows/block.
 /// BF16_U4 uses 16-byte cache-streaming loads for BF16. GATHER: the block's rows are w_base's rows gather[row0 + i]
 /// (written at row0 + i as before), each the bits it has in place.
-/// STAGE > 0 (MXFP8, non-gather, non-paired): stages the first STAGE iterations of read-only weight loads before
-/// pdl_wait() using plain __ldg, then consumes them after pdl_wait() before entering the main loop at m = STAGE.
+/// STAGE = 1 (MXFP8, 16 rows, non-gather, non-paired): stages the first iteration's read-only weight loads before
+/// pdl_wait() using plain __ldg, then consumes them after pdl_wait() before entering the main loop at m = 1.
 /// PK: the activations are the packed records of native_mxfp8_pack_act, read as two 8-byte loads a column tile.
 template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false, bool COHERENT_X = false,
           int STAGE = 0, bool PAIRS = false, bool PK = false>
@@ -142,8 +142,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(WPB == 8 || WPB == 16 || WPB == 32);
     static_assert(RPB == 8 || RPB == 16);
-    static_assert(STAGE >= 0 && STAGE <= 4);
-    static_assert(STAGE == 0 || (TY == 46 && !GATHER && !PAIRS));
+    static_assert(STAGE == 0 || (STAGE == 1 && TY == 46 && RPB == 16 && !GATHER && !PAIRS));
     static_assert(!PK || (TY == 46 && !GATHER && !PAIRS && STAGE == 0));
 #if __CUDA_ARCH__ >= 900
     constexpr int kStage = STAGE;
@@ -185,25 +184,18 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
                 st[k].wa0 = __ldg(reinterpret_cast<const uint32_t*>(qa));
                 st[k].wa1 = __ldg(reinterpret_cast<const uint32_t*>(qa + 16));
                 st[k].sa = __ldg(ba + (u & 3));
-                if constexpr (RPB == 16) {
-                    const uint8_t* bb = wrb + (int64_t) (u >> 2) * kMxBlock;
-                    const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
-                    st[k].wb0 = __ldg(reinterpret_cast<const uint32_t*>(qb));
-                    st[k].wb1 = __ldg(reinterpret_cast<const uint32_t*>(qb + 16));
-                    st[k].sb = __ldg(bb + (u & 3));
-                }
+                const uint8_t* bb = wrb + (int64_t) (u >> 2) * kMxBlock;
+                const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
+                st[k].wb0 = __ldg(reinterpret_cast<const uint32_t*>(qb));
+                st[k].wb1 = __ldg(reinterpret_cast<const uint32_t*>(qb + 16));
+                st[k].sb = __ldg(bb + (u & 3));
             }
         }
         // Pin staged weight loads before pdl_wait() so they are not sunk past ACQBULK.
 #pragma unroll
-        for (int k = 0; k < kStage; ++k) {
-            if constexpr (RPB == 16) {
-                asm volatile("" : "+r"(st[k].wa0), "+r"(st[k].wa1), "+r"(st[k].sa),
-                                  "+r"(st[k].wb0), "+r"(st[k].wb1), "+r"(st[k].sb) :: "memory");
-            } else {
-                asm volatile("" : "+r"(st[k].wa0), "+r"(st[k].wa1), "+r"(st[k].sa) :: "memory");
-            }
-        }
+        for (int k = 0; k < kStage; ++k)
+            asm volatile("" : "+r"(st[k].wa0), "+r"(st[k].wa1), "+r"(st[k].sa),
+                              "+r"(st[k].wb0), "+r"(st[k].wb1), "+r"(st[k].sb) :: "memory");
         pdl_wait();
     }
     float acc[CT][kChains][kQ] = {};
@@ -220,18 +212,11 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             a0[2] = mxmma::e4m3x2_half2(st[m].wa0 >> 16);
             a1[0] = mxmma::e4m3x2_half2(st[m].wa1);
             a1[2] = mxmma::e4m3x2_half2(st[m].wa1 >> 16);
-            const float dwa = mxmma::ue8m0_f32(st[m].sa);
-            [[maybe_unused]] float dwb = 1.0f;
-            if constexpr (RPB == 16) {
-                a0[1] = mxmma::e4m3x2_half2(st[m].wb0);
-                a0[3] = mxmma::e4m3x2_half2(st[m].wb0 >> 16);
-                a1[1] = mxmma::e4m3x2_half2(st[m].wb1);
-                a1[3] = mxmma::e4m3x2_half2(st[m].wb1 >> 16);
-                dwb = mxmma::ue8m0_f32(st[m].sb);
-            } else {
-                a0[1] = 0u; a0[3] = 0u;
-                a1[1] = 0u; a1[3] = 0u;
-            }
+            a0[1] = mxmma::e4m3x2_half2(st[m].wb0);
+            a0[3] = mxmma::e4m3x2_half2(st[m].wb0 >> 16);
+            a1[1] = mxmma::e4m3x2_half2(st[m].wb1);
+            a1[3] = mxmma::e4m3x2_half2(st[m].wb1 >> 16);
+            const float dwa = mxmma::ue8m0_f32(st[m].sa), dwb = mxmma::ue8m0_f32(st[m].sb);
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
                 if (ct > 0 && col0 + 8 * ct >= ncols) break;
@@ -249,10 +234,8 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
                 mxmma::mma_f16_k16(c, a1, b10, b11, c);
                 acc[ct][s][0] = __fmaf_rn(__fmul_rn(d0, dwa), c[0], acc[ct][s][0]);
                 acc[ct][s][1] = __fmaf_rn(__fmul_rn(d1, dwa), c[1], acc[ct][s][1]);
-                if constexpr (RPB == 16) {
-                    acc[ct][s][2] = __fmaf_rn(__fmul_rn(d0, dwb), c[2], acc[ct][s][2]);
-                    acc[ct][s][3] = __fmaf_rn(__fmul_rn(d1, dwb), c[3], acc[ct][s][3]);
-                }
+                acc[ct][s][2] = __fmaf_rn(__fmul_rn(d0, dwb), c[2], acc[ct][s][2]);
+                acc[ct][s][3] = __fmaf_rn(__fmul_rn(d1, dwb), c[3], acc[ct][s][3]);
             }
         }
     }
