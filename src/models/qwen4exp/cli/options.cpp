@@ -95,6 +95,11 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         basalt::log::error("basalt generate", "positive --max-new and --max-context must fit the prompt and generation");
         return 2;
     }
+    if (o.spec > basalt::kernels::kVerifySegMaxT) {
+        basalt::log::error("basalt generate", "--spec: the verify window holds at most %d rows",
+                           basalt::kernels::kVerifySegMaxT);
+        return 2;
+    }
     if (const auto code = basalt::model::check_rope_flags(o.rope, "basalt generate")) return code;
     if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
         o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
@@ -167,7 +172,8 @@ std::optional<int> validate_kv_disk(const Options& o, bool split_mode) {
 
 std::optional<int> lookup_window(const CommonOptions& o) {
     if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
-    return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
+    return std::min(o.spec + 2, o.spec > basalt::kernels::kGlueMaxT ? basalt::kernels::kVerifySegMaxT
+                                                                    : basalt::kernels::kGlueMaxT);
 }
 
 bool normalize_speculation_options(Options& o) {

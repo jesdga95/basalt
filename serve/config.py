@@ -50,6 +50,18 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
     return flags
 
 
+def engine_build_of(engine_bin: str) -> dict | None:
+    """{"version": "0.10.0", "commit": "2b6848c5cb" or None} of the engine binary, as `--version` prints it
+    (v0.10.0 (2b6848c5cb); the version alone outside a git checkout); None when it cannot be run or says neither."""
+    try:
+        run = subprocess.run([engine_bin, "--version"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    said = re.fullmatch(r"v(\S+)(?: \(([^()\s]+)\))?", run.stdout.strip()) if run.returncode == 0 else None
+    return {"version": said[1], "commit": said[2]} if said else None
+
+
 def server_options(ap: argparse.ArgumentParser) -> dict:
     """{name: action} of the server's own options under their names in the flag table (a switch's --no- form is not one),
     apart from --config."""
@@ -411,6 +423,9 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
         if word in ("--gpu", "--gpu-mode", "--gpu-share"):
             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")
         if known is not None and word.startswith("--") and word not in known:
+            models = flag_table.facts(ENGINE_FLAGS[word[2:]]).get("models") if word[2:] in ENGINE_FLAGS else None
+            if models:      # a flag of the table whose models this build left out (BASALT_MODELS)
+                raise ValueError(f"{where}: {word} is for {', '.join(models)}, which this engine build left out")
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 

@@ -11,6 +11,8 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
   differ; `--relaxed-drafting` gives no such guarantee). When a request starts from another slot's checkpoint, DFlash 2 leaves out the draft history that was not copied; a
   prompt chunk that commits only its tail moves that floor past the gap. One-slot serving keeps the usual draft window
   for checkpoint resumes and conversation restores.
+  With one slot, `--spec 32` lets the verifier check repeating sequences of up to 32 rows while DFlash 2 keeps its
+  eight-row block. The verifier checks each proposed token and commits only the accepted prefix.
 - **MTP prompt K/V:** a prompt chunk that needs at least 64 of the drafter's cells computes their K/V in batched
   passes sized to the prompt workspace; a smaller chunk takes the drafter's own decode pass. Where MMQ is built and fits,
   the batched pass's input branches and K/V projections use the drafter's Q8_0 matrices through MMQ, where the drafter's
@@ -44,6 +46,33 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | MTP drafter | Q8_0 and BF16 dense; Q2_0 experts |
 | DFlash 2 drafter | fc, q, k, v, o, gate, up, down Q8_0; the convolutions' kernel projections and the selector BF16 (drafts only: the target verifies every draft) |
 | KV cache | fp16 (default), int8, or nvfp4 (rotated by a FWHT-256, then E2M1 codes with an E4M3 scale per 16 values; [KV cache](#kv-cache)); `k8v4` and `k8v5` are accepted and not measured on this model |
+
+## Tensor mode
+
+`--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each product between two cards and sums the halves:
+
+- **Where the sums round:** each card's half of a product stays FP32; the two are added card 0's first and rounded to BF16
+  once, where one card rounds the whole product once. A prompt half layer's sum is split by columns: each card sums its
+  half of every row and sends the other the BF16 result, so both cards hold the same bits.
+- **Activation scales:** a product whose input rows are split between the cards (GDN's output norm, the QSA o-projection,
+  the shared expert's down product, the routed experts' down input) takes each row's int8 or FP4 scale from the whole
+  row's amax, exchanged between the cards, so its codes are one card's codes.
+- **What differs:** the halves split each product's dot products in another order than one card's kernels, so a few
+  elements of the first sum land one BF16 ulp apart, and later layers carry that difference as any reordering would.
+  Every replicated step is bitwise the same on both cards.
+
+Forced KL over the decode fixtures and the 3,800-token prompt fixture `k38`, against an RTX 5090 alone (every expert in
+VRAM), `--kv int8`, RTX 5090 + RTX 5060 Ti over host memory, each card listed first in turn:
+
+| Fixture | Tensor, 5090 first | Tensor, 5060 Ti first | 5060 Ti alone | 5090, one BF16 ulp nudged in layer 0 |
+| --- | ---: | ---: | ---: | ---: |
+| `k38` (prompt path) | 0.026 | 0.023 | 0.041 | 0.233 |
+| `conv` (decode) | 0.030 | 0.024 | 0.044 | |
+| `prose` (decode) | 0.017 | 0.018 | 0.026 | |
+| `struct` (decode) | 0.031 | 0.028 | 0.027 | |
+
+The 5060 Ti alone holds about two thirds of the experts; its decode computes the rest on the CPU with 8-bit activations,
+so a 16 GB card alone is a reference on another path than tensor mode's, which holds every expert on the GPUs.
 
 ## Quality against BF16
 
@@ -188,31 +217,40 @@ model's page.
 ## EXL3 packs
 
 The [EXL3 pack](../model-file/qwen4-35b-a3b.md#qwen4-35b-a3b-exl3-pack) at 6.08 bpw on an RTX 5080 16 GB (power limit 396 W),
-by BASE. KLD is the [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, against Unsloth's Q8_0 GGUF, whose own n-gram table
-is the GGUF route's; the EXL3 rounding is the same in both, so the difference is the n-gram table. The ± is the 95% interval
-over the chunks.
+by n-gram table. KLD is the [wikitext KLD](quality.md#wikitext-kld) gate, 100 chunks, against Unsloth's Q8_0 GGUF, whose own
+n-gram table is the Q8_0 one; the EXL3 rounding is the same in all three, so the difference is the n-gram table. The ± is the
+95% interval over the chunks.
 
-| BASE | Pack | n-gram table | KLD, drafting off / DFlash 2 | Same top-1, drafting off / DFlash 2 |
+| n-gram table | From | Pack | KLD, drafting off / DFlash 2 | Same top-1, drafting off / DFlash 2 |
 |---|---|---|---|---|
-| Published pack | 39.0 GiB | IQ4_NL, 10.7 GiB | 0.0360 ± 0.0023 / 0.0357 ± 0.0021 | 92.30% / 92.17% |
-| Q8_0 pack from the GGUF | 48.6 GiB | Q8_0, 20.3 GiB | 0.0321 ± 0.0021 / 0.0314 ± 0.0018 | 92.50% / 92.84% |
+| `EXL3R_8`, 19.4 GiB | the checkpoint | 47.7 GiB with the published pack as BASE | 0.0316 ± 0.0019 / 0.0316 ± 0.0020 | 92.49% / 92.52% |
+| IQ4_NL, 10.7 GiB | the published pack | 39.0 GiB | 0.0360 ± 0.0023 / 0.0357 ± 0.0021 | 92.30% / 92.17% |
+| Q8_0, 20.3 GiB | the GGUF | 48.6 GiB | 0.0321 ± 0.0021 / 0.0314 ± 0.0018 | 92.50% / 92.84% |
 
-Paired over the same chunks, the IQ4_NL table adds 0.0040 ± 0.0013 KLD with drafting off. Decode without drafting is the same:
-180 and 179 tok/s from a short prompt, 162 and 162 after 126K tokens. With DFlash 2 the Q8_0 table's drafts are accepted more
-often (70% against 66%): 252 against 242 tok/s from a short prompt; after 126K tokens the two are 205-209 tok/s, within
-run-to-run noise. Decode is 800 tokens at temperature 0, two
-runs of each pack in ABBA order on one build, with the same expert placement.
+Paired over the same chunks with drafting off, `EXL3R_8` is 0.0005 ± 0.0009 KLD below the Q8_0 table and 0.0045 ± 0.0011 below
+IQ4_NL. Decode without drafting is the same for all three: 179-180 tok/s from a short prompt, 161-163 after 126K tokens. With
+DFlash 2, `EXL3R_8` decodes 236 tok/s from a short prompt, against 243 with IQ4_NL and 256 with Q8_0 (drafts accepted 65%, 66%
+and 71%); after 126K tokens all three are 200-208 tok/s, within run-to-run noise. Decode is 800 tokens at temperature 0, two
+runs of each pack in ABCCBA order on one build, with the same expert placement.
 
 ### STQ packs
 
-STQ packs are opt-in and cost KLD and top-1 accuracy against the published NVFP4 pack in exchange for a smaller routed-expert VRAM footprint. Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) keep the published pack's non-expert weights (`dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP) and quantize routed experts per expert directly from BF16 in the PAIR1 format (1.50 to 4.00 bpw) on a single GPU. Measured over the whole [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, same BF16 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2), `--quality-max-context 36864`, `--kv int8`, `--ple-io ram`, single RTX 5070 Ti 16 GB at 300 W):
+Community [STQ-Trellis `v8` packs](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) (`v3` lineup) keep the published pack's non-expert weights (`dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP) and quantize routed experts per expert directly from BF16 in the PAIR1 format (2.00 to 4.00 bpw) on a single GPU. At `4.000 bpw`, STQ improves on the published NVFP4 pack in both KLD (`0.0628` vs. `0.0721`) and routed-expert VRAM footprint (`15.15` vs. `16.88 GiB`), while the `2.000–3.000 bpw` tiers trade KLD for `6–16 GB` single-GPU footprints. Scored with `--kv fp16` to isolate weight quantization error from KV cache rounding (`--kv int8` is recommended for serving in [the model guide](../models/qwen4-35b-a3b.md#community-stq-packs)) over the whole [quality suite](quality-suite.md) (`417` conversations, `205,459` assistant rows, same BF16 reference in [jesdga/basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2)):
 
 | Pack | Avg bpw | Experts | KLD mean | KLD median | KLD p99 | Top-1 | PPL ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | Published `NVFP4` pack (above) | ~4.5 | 16.88 GiB | 0.0721 ± 0.0037 | — | — | 93.71 ± 0.25% | 1.0473 |
-| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 2.999 | 11.39 GiB | 0.1330 ± 0.0065 | 0.0009 | 2.120 | 91.22 ± 0.33% | 1.1190 ± 0.0064 |
-| `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.750 | 10.46 GiB | 0.1707 ± 0.0084 | 0.0014 | 2.668 | 90.00 ± 0.38% | 1.1656 ± 0.0088 |
-| `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.500 | 9.52 GiB | 0.2118 ± 0.0103 | 0.0018 | 3.202 | 88.78 ± 0.42% | 1.2210 ± 0.0119 |
+| `Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt` | 4.000 | 15.15 GiB | 0.0628 ± 0.0031 | 0.0004 | — | 94.03% | 1.0384 |
+| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.000 | 11.40 GiB | 0.1117 ± 0.0055 | 0.0007 | — | 91.95% | 1.0928 |
+| `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.750 | 10.46 GiB | 0.1334 ± 0.0064 | 0.0009 | — | 91.14% | 1.1199 |
+| `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.500 | 9.52 GiB | 0.1656 ± 0.0080 | 0.0012 | — | 90.15% | 1.1584 |
+| `Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt` | 2.000 | 7.65 GiB | 0.2624 ± 0.0120 | 0.0027 | — | 87.32% | 1.2834 |
+
+Reproduce any row against `ref_qwen4_35b_assistant.safetensors` with:
+
+```sh
+basalt-bench --model Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv fp16 --ple-io ram --quality --quality-ref ref_qwen4_35b_assistant.safetensors --quality-max-context 36864 --quality-role assistant --quality-boot 2000
+```
 
 ### Native GGUF `UD-IQ4_XS` (fused int8 v2 prefill and `Q4_K` decode tail)
 

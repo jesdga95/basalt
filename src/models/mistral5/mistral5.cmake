@@ -9,7 +9,7 @@ set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CU
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
   src/models/mistral5/prompt.cpp src/models/mistral5/experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
-  src/models/mistral5/session_prompt.cpp
+  src/models/mistral5/session_prompt.cpp src/models/mistral5/memory_plan.cpp
   src/models/mistral5/vision.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -35,6 +35,9 @@ if(BUILD_TESTING)
   add_executable(mistral5_vision_test src/models/mistral5/vision_test.cpp)
   target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
   basalt_cpu_test(NAME mistral5_vision_test COMMAND mistral5_vision_test)
+  add_executable(mistral5_kv_ensure_test src/models/mistral5/kv_ensure_test.cpp)
+  target_include_directories(mistral5_kv_ensure_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME mistral5_kv_ensure_test COMMAND mistral5_kv_ensure_test)
   add_executable(mistral5_vision_parity src/models/mistral5/vision_parity.cpp)
   target_link_libraries(mistral5_vision_parity PRIVATE model_mistral5)
 endif()

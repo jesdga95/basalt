@@ -711,5 +711,60 @@ void test_mixed_union_and_param_close_exclusion() {
     }
 
     set_tool_form(saved);
+
+    // Object-form tool_choice sets must_call / returns empty grammar for none, matching string forms.
+    {
+        const char* tools = R"("tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})";
+        auto req = [&](const char* choice) {
+            err.clear();
+            return grammar_from_request(std::string(R"({"kind":"tools","tool_choice":)") + choice + "," + tools, err);
+        };
+        auto s_auto = req(R"("auto")");
+        CHECK(s_auto.grammar && err.empty() && !s_auto.must_call);
+        auto o_auto = req(R"({"type":"auto"})");
+        CHECK(o_auto.grammar && err.empty() && !o_auto.must_call);
+        auto s_none = req(R"("none")");
+        CHECK(!s_none.grammar && err.empty());
+        auto o_none = req(R"({"type":"none"})");
+        CHECK(!o_none.grammar && err.empty());
+        auto s_req = req(R"("required")");
+        CHECK(s_req.grammar && err.empty() && s_req.must_call);
+        auto o_any = req(R"({"type":"any"})");
+        CHECK(o_any.grammar && err.empty() && o_any.must_call);
+        auto o_req = req(R"({"type":"required"})");
+        CHECK(o_req.grammar && err.empty() && o_req.must_call);
+        auto o_tool = req(R"({"type":"tool","name":"pong"})");
+        CHECK(o_tool.grammar && err.empty() && o_tool.must_call);
+        if (o_tool.grammar) {
+            GrammarState st(o_tool.grammar, o_tool.triggers);
+            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
+        }
+        auto o_fn = req(R"({"type":"function","function":{"name":"pong"}})");
+        CHECK(o_fn.grammar && err.empty() && o_fn.must_call);
+        if (o_fn.grammar) {
+            GrammarState st(o_fn.grammar, o_fn.triggers);
+            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
+        }
+    }
+
+    // Negative maximum-only integer schemas forbid JSON leading zeros.
+    {
+        auto ok = [&](const char* schema, const char* text) {
+            err.clear();
+            auto g = Grammar::parse(json_schema_to_gbnf(schema, err), err);
+            if (!g) return false;
+            GrammarState st(g);
+            return st.accept(text) && st.accepting();
+        };
+        const char* max_neg5 = R"({"type":"integer","maximum":-5})";
+        for (const char* v : {"-5", "-10", "-999"}) CHECK(ok(max_neg5, v));
+        for (const char* v : {"-0", "-00", "-01", "-04", "-05", "-4", "5"}) CHECK(!ok(max_neg5, v));
+        const char* max_neg1 = R"({"type":"integer","maximum":-1})";
+        for (const char* v : {"-1", "-10"}) CHECK(ok(max_neg1, v));
+        for (const char* v : {"-0", "-01", "0"}) CHECK(!ok(max_neg1, v));
+        const char* max_neg25 = R"({"type":"integer","maximum":-25})";
+        for (const char* v : {"-25", "-100"}) CHECK(ok(max_neg25, v));
+        for (const char* v : {"-000", "-025", "-24"}) CHECK(!ok(max_neg25, v));
+    }
 }
 }  // namespace grammar_schema_test

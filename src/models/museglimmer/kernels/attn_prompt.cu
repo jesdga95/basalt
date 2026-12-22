@@ -300,12 +300,21 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
 #pragma unroll
             for (int nt = 0; nt < NK; ++nt)
 #pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const int key = tile * kKeys + nt * 8 + 2 * t + c;
-                    const bool ok = key >= rlo[e] && key <= rhi[e];
-                    v[nt][c] = ok ? s[nt][2 * e + c] * kLog2e : -INFINITY;
-                    mx = fmaxf(mx, v[nt][c]);
-                }
+                for (int c = 0; c < 2; ++c) v[nt][c] = s[nt][2 * e + c] * kLog2e;
+            // Only a tile touching a boundary of the block's positions can need a mask.
+            if (tile * kKeys + kKeys - 1 > (int) a.pos0 + first || (W > 0 && tile * kKeys < kmax - W + 1)) {
+#pragma unroll
+                for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                    for (int c = 0; c < 2; ++c) {
+                        const int key = tile * kKeys + nt * 8 + 2 * t + c;
+                        if (key < rlo[e] || key > rhi[e]) v[nt][c] = -INFINITY;
+                    }
+            }
+#pragma unroll
+            for (int nt = 0; nt < NK; ++nt)
+#pragma unroll
+                for (int c = 0; c < 2; ++c) mx = fmaxf(mx, v[nt][c]);
             mx = qmax(mx);
             const float mn = fmaxf(m[e], mx);
             const float corr = mn == -INFINITY ? 1.f : ex2(m[e] - mn);
