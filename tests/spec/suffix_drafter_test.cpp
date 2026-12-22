@@ -62,6 +62,17 @@ void unit_tests() {
         check(next(prompt) == want, "the first token of the prompt tail is eligible");
         prompt.push_back(6);
         check(next(prompt).empty(), "older prompt tokens are outside the scan");
+
+        SuffixDrafter middle;
+        const int32_t list[] = {1, 2, 3, 4};
+        middle.append(list, 4);
+        for (int i = 1; i <= 3; ++i) {
+            const int32_t row[] = {6, 7, 8, i, 9, 10, 11, 12};
+            middle.append(row, 8);
+        }
+        int32_t out[15] = {};
+        check(middle.propose_series(24, 15, out, bytes, piece, true) == 11 && out[3] == 4 && out[10] == 8,
+              "a field inside the row uses its matching column and stops before the next irregular token");
     }
     {
         SuffixDrafter d;
