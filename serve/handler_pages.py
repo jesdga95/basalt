@@ -318,8 +318,9 @@ def page_routes(router, shared):
                         alive = getattr(eng, "alive", None)
                         if (alive and alive()) or getattr(eng, "asleep", False) is True \
                                 or s in parked or router.primary.get(s, s) in parked:
+                            why = "loaded" if alive and alive() else "asleep or parked"
                             return self._json(409, {"error": {"message":
-                                f"{s.model} is loaded or parked; unload it first, then delete"}})
+                                f"{s.model} is {why}; unload it first, then delete"}})
                     return self._json(200, m.delete_pack(name))
                 if path == "/api/manage/restart":
                     if os.name == "nt":
