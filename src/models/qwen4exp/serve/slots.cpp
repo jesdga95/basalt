@@ -788,12 +788,14 @@ bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
     else if (!pending.empty() || !xq.empty() || ba_job || loan_return_.state.active() || loan_return_.residency_pending)
         why = "experts moving";
     else if (read_room_wanted(Session::kBetweenRows) > 0) why = "no room for its buffers";
-    if (why != beside_why_) {
-        if (why.empty()) basalt::log::info("basalt serve", "prompt read: beside the running slots");
-        else basalt::log::info("basalt serve", "prompt read: between the running slots' rounds (%s)", why.c_str());
-        beside_why_ = why;
-    }
     return why.empty();
+}
+
+void Engine::note_beside(const std::string& why) {
+    if (why == beside_why_) return;
+    if (why.empty()) basalt::log::info("basalt serve", "prompt read: beside the running slots");
+    else basalt::log::info("basalt serve", "prompt read: between the running slots' rounds (%s)", why.c_str());
+    beside_why_ = why;
 }
 
 // A chunk beside the windows: what reads or writes state the windows use runs on the serving thread (mail_), the prompt
@@ -812,6 +814,7 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
     const int64_t last = r.pos + r.total_tokens;
     bool ok = true, claimed = false;
     mail_.run([&] {
+        note_beside({});
         if (r.pos == 0 && !zero_slot(b, e)) { ok = false; return; }
         // the pictures this read replaces (read_beside_ok let none before it through): the slot's text rotates as without them
         if (!mrope_host.empty() && !vis_slot[(size_t) b].imgs.empty() && !vis_set(b, {}, false, e)) { ok = false; return; }

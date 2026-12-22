@@ -800,6 +800,8 @@ private:
     /// and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
     /// b: the reading slot (-1: none in hand), reading from `from` (its pictures at or past it are dropped)
     bool read_beside_ok(std::string& why, int b = -1, int64_t from = INT64_MAX);
+    /// Logs where a chunk read while other slots run goes ("": beside their windows, else why between them), when it changes.
+    void note_beside(const std::string& why);
     /// A chunk read beside the windows (session.cpp's prefill_chunk with `r.beside`, on the worker): only the prompt
     /// path's layers run on this thread. 0: read; else an error in `e`.
     int64_t slot_read_beside(int b, const basalt::model::PrefillRequest& r, bool first_part, std::string& e);

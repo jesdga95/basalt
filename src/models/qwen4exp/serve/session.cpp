@@ -901,6 +901,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         if (e_.slot_read_beside(b_, r, first, err) == 0) return {};
         return {Status::Error, err};
     }
+    if (std::string why; r.between && !beside_ok(why)) e_.note_beside(why);
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
