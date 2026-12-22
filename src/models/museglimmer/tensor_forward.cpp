@@ -195,7 +195,7 @@ KvSegs Session::kv_segs_rank(int l, int rank) const {
     return s;
 }
 
-void Session::tensor_layers(Shared& x, int rank, int rows, int64_t full_keys, cudaStream_t st) {
+void Session::tensor_layers(Shared& x, int rank, int rows, int64_t full_keys, cudaStream_t st, bool tree) {
     const int E = g_.n_embd;
     const int n_head = g_.n_head / 2;
     const int n_kv = g_.n_kv / 2;
@@ -218,6 +218,7 @@ void Session::tensor_layers(Shared& x, int rank, int rows, int64_t full_keys, cu
         p.kv_type = m_.layer_kv_type(l);
         p.q_out = x.qp;
         p.kv = kv_segs_rank(l, rank);
+        p.tree = tree ? x.tree : nullptr;
         p.warm_keys = kWarmKeys;
         attn_prep(p, rows, st);
 
@@ -227,6 +228,7 @@ void Session::tensor_layers(Shared& x, int rank, int rows, int64_t full_keys, cu
         a.max_keys = s.window > 0 ? s.window : full_keys;
         a.scratch = x.attn_scr;
         a.act = x.act;
+        a.tree = p.tree;
         attn_rows(a, qd, rows, st);
 
         product(x, w.o, x.tmp, E, rows, x.act, st);
@@ -263,7 +265,7 @@ void Session::tensor_layers(Shared& x, int rank, int rows, int64_t full_keys, cu
     }
 }
 
-void Session::tensor_rank_body(int rank, int rows, int head, int64_t full_keys, float* logits) {
+void Session::tensor_rank_body(int rank, int rows, int head, int64_t full_keys, float* logits, bool tree) {
     TensorShared& ts = *sh_->tensor;
     const int E = g_.n_embd;
     bk::PdlScope pdl(true, true);
@@ -273,7 +275,7 @@ void Session::tensor_rank_body(int rank, int rows, int head, int64_t full_keys, 
         embed_rows(em.w, em.scale, em.rows, x.io, rows, E, g_.rms_eps, x.x, stream_);
         wg::norm_pack(x.x, m_.layer(0, 0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
         tp_broadcast_send(x.x, x.act, rows, E, ts.decode_link[0], stream_);
-        tensor_layers(x, 0, rows, full_keys, stream_);
+        tensor_layers(x, 0, rows, full_keys, stream_, tree);
         if (head <= 0) return;
         wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
         const Mat& hm = m_.head();
@@ -282,11 +284,13 @@ void Session::tensor_rank_body(int rank, int rows, int head, int64_t full_keys, 
     } else {
         Shared& x = *ts.sh1;
         tp_broadcast_recv(x.x, x.act, rows, E, ts.decode_link[1], ts.stream1);
-        tensor_layers(x, 1, rows, full_keys, ts.stream1);
+        tensor_layers(x, 1, rows, full_keys, ts.stream1, tree);
     }
 }
 
-bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err) {
+// A window on both cards, one graph a card. `tree`: a tree window (tree_window), whose key tables forward staged in tree_h_
+// and on the main card; the other card gets its own copy (`shape` holds the tree's bit, so its graphs are its own).
+bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree) {
     TensorShared& ts = *sh_->tensor;
     if (*ts.err_host != 0) {
         err = "tensor-parallel peer synchronization timed out";
@@ -295,6 +299,8 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
     {
         const core::OnDevice on(ts.devs[1]);
         cudaMemcpyAsync(ts.sh1->io, staged_h_, (size_t) 2 * x_->R * 4, cudaMemcpyHostToDevice, ts.stream1);
+        if (tree)
+            cudaMemcpyAsync(ts.sh1->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, ts.stream1);
     }
     std::array<core::CapturedGraph, kTensorCards>* gs = nullptr;
     std::vector<uint64_t> key;
@@ -317,7 +323,7 @@ bool Session::tensor_window(int rows, int head, int64_t full_keys, float* logits
             const core::OnDevice on(ts.devs[r]);
             const cudaStream_t st = r == 0 ? stream_ : ts.stream1;
             if (!fresh[(size_t) r].begin(st, err)) return false;
-            tensor_rank_body(r, rows, head, full_keys, logits);
+            tensor_rank_body(r, rows, head, full_keys, logits, tree);
             if (!fresh[(size_t) r].end(st, err)) return false;
         }
         gs = view_ ? &ts.batch.insert(std::move(key), std::move(fresh)) : &(tensor_graphs_[shape] = std::move(fresh));

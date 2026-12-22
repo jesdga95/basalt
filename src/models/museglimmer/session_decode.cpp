@@ -41,13 +41,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
 // pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window of the kept drafts
 // leaves it, and the output is the plain decode's. Rows after the tree's (a lookup's tokens the engine appended) are left
-// out: the kept path is shorter, never wrong. A split's windows run on several cards, which hold no tree: they verify
-// the path.
+// out: the kept path is shorter, never wrong. In tensor mode both cards run the tree's rows over their own half of the
+// cells, and each moves the kept path's cells of its half. A split's windows run on several cards, which hold no tree: they
+// verify the path.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || m_.multi_card() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
@@ -100,12 +101,19 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
         tc.n = g_.n_layers;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            tc.c[l] = caches_[(size_t) l];
-            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
-        }
         tc.w0 = r.pos;
-        tree_compact(tc, stream_);
+        const auto compact = [&](const std::vector<SegKv>& caches, int n_kv, cudaStream_t st) {
+            for (int l = 0; l < g_.n_layers; ++l) {
+                tc.c[l] = caches[(size_t) l];
+                tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), n_kv, g_.hd);
+            }
+            tree_compact(tc, st);
+        };
+        if (m_.tensor()) {
+            const core::OnDevice on(sh_->tensor->devs[1]);
+            compact(tensor_caches_, g_.n_kv / 2, sh_->tensor->stream1);
+        }
+        compact(caches_, m_.tensor() ? g_.n_kv / 2 : g_.n_kv, stream_);
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
