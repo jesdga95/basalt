@@ -71,6 +71,8 @@ newest-first preemption with preempted requests resuming before new ones) with t
 - **Skip-ahead.** A long prompt read can give way at a chunk boundary (`BYIELD`) when its
   [model and placement use a chunked read](#what-a-model-keeps-behind-the-hooks) and a slot is free for a waiting
   request at most half its length. A read may give way twice. Longer requests wait for a read that gave way to finish.
+  When the pool cannot hold the shorter request beside it, the read keeps the cells of the part it read and backs the rest
+  again when it goes on; with no slot running that part too can leave VRAM, as an idle conversation does.
   When its request ends before the read goes on (the client left), the part read stays in the slot as an idle
   conversation, which the KV pool and `--conversation-idle-seconds` can move out like any other.
 
@@ -217,7 +219,7 @@ slot waits for another's turn.
 | `measured_rounds()`, `routed_experts()` | when `measured_rounds()` is true with non-zero `routed_experts()`, `DraftCost` prices draft rows in one unsplit batch window from measured window timings; without `routed_experts()`, `GroupPolicy` and `SpecPolicy` shape groups and whole-round drafting |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
-| `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Qwen4 and Flash-Next, including shared batch windows) |
+| `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Qwen4, Flash-Next and Gemma 4, including shared batch windows) |
 | `draft_batch(peers, anchors, pos, n, count)` | every slot's drafts in one pass where the drafter can |
 
 ## Porting a model
