@@ -96,6 +96,12 @@ std::vector<double> group_times(const std::vector<int64_t>& indices, double src_
     return out;
 }
 
+Turn turn_of(const int32_t m[9]) {
+    const auto size = [](int32_t v) { return std::llabs((long long) v); };
+    if (size(m[1]) + size(m[3]) > size(m[0]) + size(m[4])) return {true, m[1] < 0, m[3] < 0};
+    return {false, m[0] < 0, m[4] < 0};
+}
+
 void patchify_video(const std::vector<uint8_t>& frames, int n, Size canvas, const Geometry& g, std::vector<float>& out) {
     const int P = g.patch, m = g.merge, gx = canvas.w / P, gy = canvas.h / P, groups = (n + 1) / 2;
     const size_t frame = (size_t) canvas.w * canvas.h * 3, row = (size_t) 3 * 2 * P * P;
@@ -228,6 +234,7 @@ struct Reader {
     int index = -1;
     bool eof = false;
     int64_t first_pts = ff::kNoPts, last_pts = ff::kNoPts;   // over the video packets read so far
+    Turn turn;                                               // of the frame in `frm`
 
     explicit Reader(const Ffmpeg& f) : F(f) {}
     Reader(const Reader&) = delete;
@@ -250,6 +257,8 @@ struct Reader {
                                        : "FFmpeg cannot open the video: " + F.error_text(r);
             return false;
         }
+        // FFmpeg 6.0 gives a stream's display matrix to its frames only when asked, and later releases always
+        if (F.av_format_inject_global_side_data != nullptr) F.av_format_inject_global_side_data(fmt);
         if ((r = F.avformat_find_stream_info(fmt, nullptr)) < 0) { err = "FFmpeg cannot read the video: " + F.error_text(r); return false; }
         const ff::AVCodec* dec = nullptr;
         index = F.av_find_best_stream(fmt, ff::kMediaTypeVideo, -1, -1, &dec, 0);
@@ -308,7 +317,16 @@ struct Reader {
         F.av_frame_unref(frm);
         for (;;) {
             const int r = F.avcodec_receive_frame(ctx, frm);
-            if (r >= 0) return 1;
+            if (r >= 0) {
+                // a frame without a matrix is turned as the one before it: FFmpeg 6.0 gives it to the first frame alone
+                const ff::AVFrameSideData* sd = F.av_frame_get_side_data(frm, ff::kDisplayMatrix);
+                int32_t m[9];
+                if (sd != nullptr && ff::field<size_t>(sd, ff::kSideDataSize) >= sizeof m) {
+                    std::memcpy(m, ff::field<const uint8_t*>(sd, ff::kSideDataData), sizeof m);
+                    turn = turn_of(m);
+                }
+                return 1;
+            }
             if (r == ff::kErrorEof) return 0;
             if (r != ff::kErrorEagain) { err = "FFmpeg cannot decode the video: " + F.error_text(r); return -1; }
             if (eof) return 0;
@@ -333,7 +351,7 @@ struct Reader {
 
 // The sampled frames' conversion: worker threads, each with its own swscale context, take (frame, slot) jobs from a
 // short queue (a few frames in flight bound the memory), convert to RGB with the frame's colour matrix and range as
-// PyAV does, resize to the canvas and write the slot. The first error stops the rest.
+// PyAV does, resize to the canvas and write the slot, upright. The first error stops the rest.
 class Converters {
 public:
     Converters(const Ffmpeg& f, const ff::AbiRow& a, Video& v, int n) : F(f), A(a), V(v), n_(n) {}
@@ -348,11 +366,11 @@ public:
         for (int t = 0; t < std::min(workers, n_); ++t) threads_.emplace_back([this] { run(); });
     }
 
-    void push(ff::AVFrame* f, size_t slot, int cs, int range) {
+    void push(ff::AVFrame* f, size_t slot, int cs, int range, Turn turn) {
         std::unique_lock<std::mutex> l(m_);
         room_.wait(l, [&] { return q_.size() < cap_ || !error_.empty(); });
         if (!error_.empty()) { F.av_frame_free(&f); return; }
-        q_.push_back({f, slot, cs, range});
+        q_.push_back({f, slot, cs, range, turn});
         ready_.notify_one();
     }
 
@@ -373,7 +391,7 @@ public:
     }
 
 private:
-    struct Job { ff::AVFrame* f; size_t slot; int cs, range; };
+    struct Job { ff::AVFrame* f; size_t slot; int cs, range; Turn turn; };
 
     void run() {
         ff::SwsContext* sws = nullptr;
@@ -490,8 +508,18 @@ private:
             for (int r = 1; r < h; ++r)   // row 0 is in place; a row's source and destination can overlap
                 std::memmove(img.rgb.data() + (size_t) r * w * 3, img.rgb.data() + (size_t) r * stride, (size_t) w * 3);
         img.rgb.resize((size_t) w * h * 3);
-        const Image c = video_frame_to_canvas(img, V.canvas);
-        std::memcpy(&V.frames[j.slot * c.rgb.size()], c.rgb.data(), c.rgb.size());
+        const Turn t = j.turn;
+        const Image c = video_frame_to_canvas(img, t.transpose ? Size{V.canvas.h, V.canvas.w} : V.canvas);
+        uint8_t* up = &V.frames[j.slot * c.rgb.size()];
+        if (!t.transpose && !t.flip_x && !t.flip_y) {
+            std::memcpy(up, c.rgb.data(), c.rgb.size());
+            return "";
+        }
+        for (int y = 0; y < V.canvas.h; ++y)
+            for (int x = 0; x < V.canvas.w; ++x, up += 3) {
+                const int cx = t.transpose ? y : x, cy = t.transpose ? x : y;
+                std::memcpy(up, &c.rgb[((size_t) (t.flip_y ? c.h - 1 - cy : cy) * c.w + (t.flip_x ? c.w - 1 - cx : cx)) * 3], 3);
+            }
         return "";
     }
 
@@ -606,13 +634,14 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.
     Converters conv(*F, a, out, (int) n);
     size_t k = 0;
-    // The next sample's slot takes frame `f`; false with `err` when it cannot.
-    const auto place = [&](ff::AVFrame* f) {
+    // The next sample's slot takes frame `f`, turned by `turn`; false with `err` when it cannot.
+    const auto place = [&](ff::AVFrame* f, Turn turn) {
         const int fw = ff::field<int>(f, ff::kFrameWidth), fh = ff::field<int>(f, ff::kFrameHeight);
         if (k == 0 && pw > 0 && (fw != pw || fh != ph)) { err = F->version + ": layout check failed"; return false; }
         if (frame_over_limit(fw, fh)) return false;
         F->av_frame_apply_cropping(f, 0);
-        const int w = ff::field<int>(f, ff::kFrameWidth), h = ff::field<int>(f, ff::kFrameHeight);
+        int w = ff::field<int>(f, ff::kFrameWidth), h = ff::field<int>(f, ff::kFrameHeight);
+        if (turn.transpose) std::swap(w, h);
         if (w <= 0 || h <= 0 || ff::field<int>(f, ff::kFrameFormat) < 0) { err = "FFmpeg returned an empty frame"; return false; }
         if (frame_over_limit(w, h)) return false;
         if (k == 0) {
@@ -644,7 +673,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
             job = F->av_frame_clone(f);
             if (job == nullptr) { err = "FFmpeg is out of memory"; return false; }
         }
-        conv.push(job, k, cs, range);
+        conv.push(job, k, cs, range, turn);
         ++k;
         return true;
     };
@@ -656,8 +685,9 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     struct Held {
         const Ffmpeg& F;
         ff::AVFrame* f;
+        Turn turn;
         ~Held() { if (f != nullptr) F.av_frame_free(&f); }
-    } shown{*F, F->av_frame_alloc()};   // the frame on screen: the one decoded before the frame in `rd.frm`
+    } shown{*F, F->av_frame_alloc(), {}};   // the frame on screen: the one decoded before the frame in `rd.frm`
     if (shown.f == nullptr) { err = "FFmpeg is out of memory"; return false; }
     const double tick = ff::q2d(tb), late = std::max(0.5 * tick, 0.5 / std::max(fps, rfr));
     const auto slot_time = [&](size_t s) { return (double) out.indices[s] / fps; };
@@ -670,15 +700,16 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         if (i == 0) first = pts;
         const double t = first != ff::kNoPts && pts != ff::kNoPts ? ((double) pts - (double) first) * tick : (double) i / fps;
         ++i;
-        while (on_screen && k < (size_t) n && slot_time(k) + late < t && place(shown.f)) {}
+        while (on_screen && k < (size_t) n && slot_time(k) + late < t && place(shown.f, shown.turn)) {}
         std::swap(rd.frm, shown.f);
+        shown.turn = rd.turn;
         on_screen = true;
         last = t;
     }
     // the stream's end: its last frame stays on screen for as long as the stream says it lasts
     if (err.empty() && r == 0 && on_screen) {
         const double end = std::max(last, sdur > 0 && sdur != ff::kNoPts ? (double) sdur * tick : 0.0) + late;
-        while (k < (size_t) n && slot_time(k) <= end && place(shown.f)) {}
+        while (k < (size_t) n && slot_time(k) <= end && place(shown.f, shown.turn)) {}
     }
     const std::string cerr = conv.finish();
     if (err.empty()) err = cerr;
