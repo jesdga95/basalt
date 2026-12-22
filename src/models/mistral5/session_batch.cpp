@@ -9,6 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 
@@ -61,7 +62,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
     }
-    key.push_back(any_head_ ? 1u : 0u);
+    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
