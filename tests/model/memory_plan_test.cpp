@@ -560,6 +560,7 @@ int main() {
         MemoryPlan p;
         plan_tier_card(c, t, 10, "made-up: not enough device memory for the expert tier", p);
         CHECK(p.why == "made-up: not enough device memory for the expert tier" && p.cards.size() == 1 && p.cards[0].experts == 0);
+        CHECK(p.cards[0].experts_full == 0 && p.host.experts == 0 && p.host.expert_bytes == 0);   // a refused plan counts no experts anywhere
     }
     // homes beside a prompt's staging of the experts they leave off the card (TierAsk::per_off, ExpertTier::Reserve::per_off):
     // h x 40 MiB and 8 MiB for each of the other 64 - h, beside the homes' 1000 MiB: room for 15 homes in 2000 MiB
@@ -646,6 +647,14 @@ int main() {
         CHECK(q.why.empty() && q.cards.size() == 4);
         for (size_t i = 1; i < q.cards.size(); ++i)
             CHECK(q.cards[i].reserve == peers.reserves[i - 1] && q.cards[i].used() + q.cards[i].reserve <= q.cards[i].free);
+        {   // the same placement refused (why preset): no card and no host side counts any experts
+            MemoryPlan rp;
+            rp.experts_total = 12 * 64;
+            rp.why = "made-up: not enough device memory for the expert tier";
+            plan_tier_card(c, t, 12, "made-up: not enough device memory for the expert tier", rp, &peers);
+            CHECK(rp.cards.size() == 4 && rp.host.experts == 0 && rp.host.expert_bytes == 0);
+            for (const CardMemory& card : rp.cards) CHECK(card.experts == 0 && card.experts_full == 0);
+        }
     }
     // the KV floor (--kv-pool): "on" backs what the start backs; "full" the slots' whole contexts; N tokens whole conversations
     // and the rest in one; a floor the card cannot hold is refused as the start refuses it, with the count that fits

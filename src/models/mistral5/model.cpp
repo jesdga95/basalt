@@ -10,11 +10,13 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/tier_policy.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -51,6 +53,17 @@ uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t
 
 }  // namespace
 
+core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, int rows, int64_t context, int sessions, uint64_t gran) {
+    const uint64_t per = cell_bytes(g, kv, mtp), state = state_bytes(g, mtp, rows);
+    core::KvFloorShape s;
+    s.plan.slots = std::max(sessions, 1);
+    s.plan.context = context;
+    s.plan.conv = [=](int64_t p) {
+        return p <= 0 ? uint64_t{0} : core::kv_pages(per * (uint64_t) std::min(p, context), gran) + core::kv_pages(state, gran);
+    };
+    return s;
+}
+
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req) {
     Sizing z;
     z.slots = std::max(1, req.sessions);
@@ -59,16 +72,53 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     if (z.slots == 1 && drafts == kMaxDrafts &&
         (req.gpus.mode == program::GpuMode::One || req.gpus.mode == program::GpuMode::Tensor))
         z.verify_rows = kSoloRows;
-    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    // Admission and the pool still count the whole context. A single card's automatic copies can use
+    const uint64_t slot_padding = (uint64_t) z.slots * (4ull << 20);
+    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + slot_padding;
+    // Admission still counts one whole context. A single card's automatic copies can use
     // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
+    if (!req.kv_floor && context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
         !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
-    z.pool = z.cells + (uint64_t) z.slots * state;
+    // The cap covers every slot at full context. Initial placement still reserves one conversation.
+    z.max_cells = z.cells + cell_bytes(g, kv, mtp) * (uint64_t) context * (uint64_t) (z.slots - 1);
+    z.graphs = (uint64_t) z.slots * (state - state_bytes(g, mtp, z.verify_rows));
+    z.pool = z.max_cells + (uint64_t) z.slots * state;
     z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    // The dry run reports one conversation's cells beside every slot's fixed state, and the separate all-slot
+    // logical ceiling. The pool's physical budget remains the cap above; pages still back as conversations grow.
+    z.single_context = z.cells + (uint64_t) z.slots * state_bytes(g, mtp, z.verify_rows);
+    if (z.slots > 1 || req.kv_floor != 0) {
+        const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+        if (gran != 0) {
+            z.pool_pages = kv_floor_shape(g, kv, mtp, z.verify_rows, context, z.slots, gran).plan.bytes(core::kKvFloorFull);
+        } else {
+            // Without virtual memory management every session backs its whole context at once, so the pool
+            // and the need count one whole context per slot instead of one shared conversation.
+            const uint64_t per_context = cell_bytes(g, kv, mtp) * (uint64_t) context;
+            z.pool = (uint64_t) z.slots * (per_context + state) + slot_padding;
+            z.need += (uint64_t) (z.slots - 1) * per_context;
+        }
+    }
     return z;
+}
+
+core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, const Sizing& sz, int64_t context,
+                                  uint64_t gran, int reserve_mib, const std::vector<ExpertLayer>& experts) {
+    auto shape = kv_floor_shape(g, kv, mtp, sz.verify_rows, context, sz.slots, gran);
+    core::ExpertTierSpec spec;
+    spec.vram_reserve_mib = reserve_mib;
+    spec.top_k = g.n_used;
+    for (const auto& el : experts) {
+        core::ExpertTierSpec::Layer layer;
+        layer.blob_bytes = el.blob_bytes;
+        spec.layers.push_back(layer);
+    }
+    // The held floor already backs the first conversation counted in the start's reserve.
+    core::ExpertTier::Reserve res;
+    res.copies = sz.need - std::min(sz.need, shape.plan.conv(context));
+    shape.after = core::ExpertTier::least_free(spec, res);
+    return shape;
 }
 
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
@@ -501,25 +551,36 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMistral5Reserve.mib, 0);
     program::log_vram_reserve("basalt mistral5", reserve);
     // the reserve is the tier's floor: free beside the tier and the session's bytes for good
-    if (req.kv_floor != 0) return fail("--kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor");
-    // the KV pool: one conversation of the whole context's cells and every slot's own state (a few allocation granules
-    // each beside). The start's placement leaves room for one slot's (continuous.md): the others' map as they run, out of
-    // the expert tier's slots when the card is short (Session::ensure), unless the tier is frozen and cannot give any up:
-    // then every slot's state is left free at the start.
+    // The start's placement leaves room for one whole context; the logical cap covers every slot. Other slots map
+    // pages as they run, using the expert tier's lendable slots when the card is short (Session::ensure). A frozen
+    // tier keeps every slot's state beside its experts. Only an explicit floor holds physical pages here.
     const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req);
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
     kv_pool_[0].pool.set_budget(sz.pool);
-    const uint64_t need = sz.need, cells = sz.cells;
+    const uint64_t need = sz.need;
     reserve_mib_ = reserve.mib;
-    basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
-                      slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
+    basalt::log::info("basalt mistral5",
+                      "%d slot%s: KV pool cap %.0f MiB (max cells %.0f, one conversation %.0f, a slot's state %.0f), "
+                      "shared scratch %.0f MiB, kv-pool %s",
+                      slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0,
+                      (double) sz.max_cells / 1048576.0, (double) sz.cells / 1048576.0,
+                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0,
+                      core::kv_floor_text(req.kv_floor).c_str());
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
                                                             " MiB available; lower --max-context or use --kv int8")};
+    if (req.kv_floor != 0) {
+        const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+        if (!gran)
+            return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
+        const auto floor_shape = kv_floor_shape(g, kv_, mtp_, sz, want, gran, reserve.mib, pack_.experts);
+        std::string e;
+        // The slots' graph allowance is fixed, so reject an impossible floor before loading the experts.
+        if (!core::hold_kv_floor(kv_pool_[0], req.kv_floor, floor_shape, sz.pool - sz.graphs, e)) return fail(e);
+    }
     ctx_ = want;
     if (!open_tier(req, sz, reads, err)) return fail(err);
     uint64_t on_card = 0;
@@ -567,6 +628,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     s.diag_tier_vram = req.diag_tier_vram;
     s.diag_tier_frozen = req.diag_tier_frozen;
     s.vram_reserve_mib = reserve_mib_;   // the floor the tier's copies never grow into
+    s.kv_floor_bytes = kv_pool_[0].reservoir.floor_bytes();
+    s.kv_floor_one_conv = kv_pool_[0].floor_one_conv;
     s.peer_reserve_mib = req.peer_reserve_mib;
     s.peer_reserves_mib = req.peer_reserves_mib;
     // Prompt passes stage every off-card expert. Leave room on the peer to map the RAM sources.
@@ -610,7 +673,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     }
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
-    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot);
+    auto res = tier_reserve(g, sizing, ctx_, slot);
+    res.caches = kv_pool_[0].floor_one_conv;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;

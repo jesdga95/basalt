@@ -36,10 +36,22 @@ uint8_t pattern(uint64_t i) { return (uint8_t) (i * 131u + 7u); }
 
 int main() {
     int n = 0;
-    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0 || !basalt::core::vmm::supported()) {
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         cudaGetLastError();
-        std::puts("no CUDA device with virtual memory management: skipped");
+        std::puts("no CUDA device: skipped");
         return 77;
+    }
+    if (!basalt::core::vmm::supported()) {   // plain path: the whole array is one allocation, backed at open
+        using basalt::core::ElasticArray;
+        ElasticArray a;
+        std::string err;
+        check(a.open(1 << 20, err), "plain open allocates the whole array");
+        check(a.plain() && a.backed() == a.capacity() && a.capacity() == (1u << 20), "plain array is backed whole at open");
+        check(a.growth(1) == 0 && a.growth(a.capacity() + 1) == 0, "plain array never grows");
+        check(a.ensure(a.capacity(), 0, err), "plain ensure of the backed extent");
+        a.trim(0);
+        check(a.backed() == a.capacity(), "plain trim gives nothing back");
+        return fails ? 1 : 0;
     }
     using basalt::core::ElasticArray;
     const uint64_t gran = basalt::core::vmm::granularity();

@@ -150,9 +150,17 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
     const int64_t give = f.one_each ? (int64_t) ((grow + f.one_each - 1) / f.one_each) : 0;
     c.experts_full = std::max<int64_t>(std::max<int64_t>(f.start - give, f.main), 0) * n_layers;
     p.cards[at] = c;
-    const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
-    p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * n_layers;
-    p.host.expert_bytes += (uint64_t) f.ram * f.one_each_ram;
+    if (p.why.empty()) {   // a refused plan holds experts nowhere: the host side must not count them either
+        const int64_t held = std::min<int64_t>(f.start + f.peer, t.n_expert);
+        p.host.experts += std::max<int64_t>(0, (int64_t) t.n_expert - held) * n_layers;
+        p.host.expert_bytes += (uint64_t) f.ram * f.one_each_ram;
+    } else {   // peer cards this call planned keep no experts in a refused plan either
+        for (size_t i = at + 1; i < p.cards.size(); ++i) {
+            p.cards[i].experts = 0;
+            p.cards[i].expert_bytes = 0;
+            p.cards[i].experts_full = 0;
+        }
+    }
 }
 
 int64_t largest_context(int64_t lo, int64_t hi, int64_t step, const std::function<bool(int64_t)>& ok) {
@@ -197,7 +205,8 @@ std::string card_json(const CardMemory& c, int64_t experts_total) {
     std::snprintf(share, sizeof share, "%.4f", experts_total > 0 ? (double) c.experts / (double) experts_total : 0.0);
     return "{\"device\":" + inum(c.device) + ",\"visible\":" + inum(c.visible) + ",\"role\":" + quote(c.role) + ",\"free\":" + num(c.free) + ",\"total\":" + num(c.total) +
            ",\"reclaimed\":" + num(c.reclaimed) + ",\"reserve\":" + num(c.reserve) + ",\"weights\":" + num(c.weights) + ",\"kv\":{\"bytes\":" + num(c.kv) +
-           ",\"per_token\":" + num(c.kv_per_token) + ",\"full\":" + num(c.kv_full) + "},\"workspace\":" + num(c.workspace) +
+           ",\"per_token\":" + num(c.kv_per_token) + ",\"full\":" + num(c.kv_full) +
+           (c.kv_pool ? ",\"pool\":" + num(c.kv_pool) : "") + "},\"workspace\":" + num(c.workspace) +
            ",\"runtime\":" + num(c.runtime) + ",\"vision\":" + num(c.vision) +
            ",\"experts\":{\"count\":" + inum(c.experts) + ",\"full\":" + inum(c.experts_full) + ",\"bytes\":" + num(c.expert_bytes) +
            ",\"share\":" + share + "},\"used\":" + num(c.used()) + "}";

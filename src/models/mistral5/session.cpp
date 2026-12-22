@@ -223,6 +223,8 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return sum;
 }
 
+uint64_t state_bytes(const Geometry& g, bool mtp, int rows) { return fixed_bytes(g, mtp, rows); }
+
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
     return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
 }
@@ -427,6 +429,9 @@ bool Session::init(std::string& err) {
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
     uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
     if (!fixed) return false;
+    // the windows' graphs, mapped outside the pool but counted in its budget beside the pages (the figure
+    // the floor calculation deducts): taken with the slot's first backing, given back when the slot trims to none
+    pk_.set_unmapped(slot_bytes(g_, mtp, w_.R) - state_bytes(g_, mtp, w_.R));
     Bump b{fixed, 0};
     Own o;
     lay_own(o, g_, w_.R, b);

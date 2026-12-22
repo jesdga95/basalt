@@ -9,6 +9,7 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/model/memory_plan.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/memory.hpp"
@@ -394,15 +395,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
     c.weights = d.bytes;
+    if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
+        if (p.why.empty())
+            p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
+        p.cards.push_back(c);
+        return;
+    }
 
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
-    } else if (req.kv_floor != 0) {
-        p.why = "mistral5: --kv-pool N|full: the pool holds one conversation of the context and the slots' state; no floor";
-    } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
-        p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
@@ -412,7 +415,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
-    c.kv_full = sz.pool;
+    c.kv_full = sz.single_context;
+    c.kv_pool = sz.pool_pages;
     c.kv_per_token = cell_bytes(g, kv, mtp);
     const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
 
@@ -426,6 +430,20 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.beside_homes = r.beside_homes;
     t.modules = r.modules;
     t.caches = r.caches;
+    if (p.why.empty() && req.kv_floor) {
+        const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+        if (!gran) {
+            p.why = "--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management";
+        } else {
+            const auto shape = kv_floor_shape(g, kv, mtp, sz, want, gran, reserve.mib, experts);
+            std::vector<model::KvFloorLaid> laid;
+            p.why = model::plan_kv_floor(req.kv_floor, {{shape, free_b, sz.pool, sz.graphs, 0}}, laid);
+            if (p.why.empty()) {
+                model::lay_kv_floor(c, laid.front(), &t);
+                t.caches = t.kv_floor_one_conv;
+            }
+        }
+    }
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
     platform::HostMemory hm;
@@ -449,7 +467,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     for (size_t i = 0; i < req.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) std::max(req.peer_reserves_mib[i], 0) << 20);
     c.runtime = kContextBytes;
     model::plan_tier_card(c, t, layers, "mistral5: not enough device memory for the expert tier", p,
-                          req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+                          p.why.empty() && req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
     m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);

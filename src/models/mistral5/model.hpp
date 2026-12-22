@@ -167,8 +167,7 @@ public:
     TpPromptPath& tp_prompt() const { return *tp_prompt_; }
     BatchScratch& batch(int rank = 0) const { return *batch_[rank]; }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: one conversation of the whole context's cells and every slot's state (continuous.md). In
-    /// --gpu-mode tensor each card of the pair has its own, of the same cells.
+    /// Slots share an elastic pool up to the all-slot cap. Tensor mode keeps one pool per rank.
     core::SharedKvPool& kv_pool(int rank = 0) const { return kv_pool_[rank]; }
     int reserve_mib() const { return reserve_mib_; }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
@@ -309,6 +308,8 @@ std::string& tensor_link_mode();
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
+/// The device bytes of one slot's own state, without its windows' graphs.
+uint64_t state_bytes(const Geometry& g, bool mtp, int rows);
 uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 /// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or
@@ -328,9 +329,14 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 /// and the kernel modules' room). One function sizes the start and its dry run.
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
-    uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
+    uint64_t cells = 0, max_cells = 0, graphs = 0, pool = 0, need = 0, lendable = 0;
+    uint64_t single_context = 0, pool_pages = 0;  ///< the single-conversation footprint and page-rounded all-slot ceiling
 };
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
+/// The page-rounded shape of one conversation beside every slot's fixed state, for logical pool reporting.
+core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, int rows, int64_t context, int sessions, uint64_t gran);
+core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, const Sizing& sz, int64_t context,
+                                  uint64_t gran, int reserve_mib, const std::vector<ExpertLayer>& experts);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.

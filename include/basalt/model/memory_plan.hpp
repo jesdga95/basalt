@@ -83,6 +83,7 @@ struct CardMemory {
     uint64_t kv = 0;               ///< KV cache and recurrent state the start backs
     uint64_t kv_per_token = 0;     ///< what one more position of context adds
     uint64_t kv_full = 0;          ///< the KV at the whole context (above `kv` when it grows into other room as used)
+    uint64_t kv_pool = 0;          ///< optional logical KV ceiling across all slots, not a physical fit estimate
     uint64_t workspace = 0;        ///< prompt and decode-window buffers the start holds beside the caches
     uint64_t runtime = 0;          ///< graphs, the CUDA runtime's own memory and what the first requests add
     uint64_t vision = 0;           ///< the image encoder (--vision)
