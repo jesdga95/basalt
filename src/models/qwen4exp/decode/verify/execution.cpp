@@ -237,7 +237,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
     last_batch_ = false;
-    if (T < 1 || T > solo_max_t()) { err = "verify: window size out of range"; return false; }
+    if (T < 1 || (T > solo_max_t() && T != series_rows_)) { err = "verify: window size out of range"; return false; }
     if (released_.load()) { err = "verify: an earlier window never finished on the GPU; restart the engine"; return false; }
     if (ss_ != nullptr && ss_->kv_disk != nullptr && ss_->kv_disk->has_error()) {
         err = "verify: kv_disk failed (" + ss_->kv_disk->last_error() + "); the window is discarded; restart the engine";
@@ -255,6 +255,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 kv_stream_reset(ss.qsa_states[ss.qsa_ord0 + j].map, cs_);
         }
     }
+    // Make room before refresh_ar selects the variant. The loan can move experts out of VRAM.
+    if (T == series_rows_ && !exec_[T] && !exec_nr_[T] && graph_room && !graph_room(kBatchGraphBytes, err)) return false;
     if (!refresh_ar(err) || !capture(T, err) || !capture_commit(T, err)) return false;
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
@@ -298,7 +300,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     // an async commit still running: the window's first node waits for it once the commit's begin kernel has run (the
     // device then knows the epoch); if that does not happen within moments, the window follows the commit on the device
-    if (!tail) order_after_commit(false);   // a host-planned window has no lazy node: the pending layers land here
+    // A host-planned window has no lazy node. A small graph also cannot claim the remaining
+    // work of a wider commit. In either case drain it on the commit stream before this window.
+    if (!tail || last_keep_ > std::max(solo_max_t(), T)) order_after_commit(false);
     else if (!finisher_on() || (commit_pending_ && !commit_begun()))
         order_after_commit(true);
     if (after != nullptr) cudaStreamWaitEvent(cs_, after, 0);   // behind another verifier's work on the same state
@@ -309,7 +313,9 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (tp_sync_ == nullptr) set_head_keep(head_keep());
+    // Match the recorded head. A wide series scores the whole vocabulary here, so it must
+    // neither launch the peer screen nor wait for a list from the ordinary split graph.
+    if (tp_sync_ == nullptr) set_head_keep(hs_two_ && T > solo_max_t() ? 0 : head_keep());
     if (!hs_launch(T, err)) {
         if (tail) { release_gpu_waits(5000); (void) peer_released(); }
         return false;

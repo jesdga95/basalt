@@ -201,6 +201,31 @@ struct SlotStart {
     const std::vector<Checkpoint>* chain = nullptr;
 };
 
+/// (opt-in) a short turn of `--tail-role-token`'s role right before `turn_at` stays out of the checkpoint.
+/// Two-token opener templates (`reply_role_token >= 0`) match `<turn_token><tail_role_token>`; single-token opener
+/// templates (`reply_role_token < 0`) match `<tail_role_token>` within 64 tokens before `turn_at`.
+inline int64_t tail_role_boundary(const std::vector<int64_t>& ids, int64_t turn_at, int64_t resume,
+                                  int64_t turn_token, int64_t reply_role_token, int64_t tail_role_token) {
+    if (turn_at <= 0 || tail_role_token < 0) return turn_at;
+    const int64_t lim = std::min<int64_t>(turn_at, (int64_t) ids.size());
+    const int64_t floor = std::max<int64_t>(0, resume);
+    if (turn_token >= 0 && reply_role_token >= 0) {
+        for (int64_t i = lim - 1; i > floor; --i) {
+            if (ids[(size_t) i] == turn_token) {
+                if (i + 1 < lim && ids[(size_t) i + 1] == tail_role_token) return i;
+                break;
+            }
+        }
+        return turn_at;
+    }
+    const int64_t min_single = std::max<int64_t>(floor + 1, lim - 64);
+    for (int64_t i = lim - 1; i >= min_single; --i) {
+        if (turn_token >= 0 && ids[(size_t) i] == turn_token) break;
+        if (ids[(size_t) i] == tail_role_token) return i;
+    }
+    return turn_at;
+}
+
 /// The longest start of the prompt past `floor` tokens that a slot other than `own` holds with the request's control
 /// vector `cvec`: a checkpoint of a slot that decodes or keeps its conversation (the cells below a checkpoint never
 /// change), or with `live_ends` an idle slot's whole conversation. `eligible(slot, ids, imgs)` checks the prompt match
