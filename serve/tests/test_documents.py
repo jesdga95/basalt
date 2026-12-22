@@ -75,6 +75,42 @@ def make_pdf(pages: list) -> bytes:
     return out.getvalue()
 
 
+def make_scans(pages: list, xobjects: dict | None = None) -> bytes:
+    """A PDF of scans. Each page is its content stream (bytes), and every page names the one resource dictionary that
+    holds `xobjects`, name -> a whole XObject (its dictionary and stream), as writers that keep one dictionary for the
+    file do."""
+    objects = {1: b"<< /Type /Catalog /Pages 2 0 R >>"}
+    names = sorted(xobjects or {})
+    for k, name in enumerate(names):
+        objects[4 + k] = xobjects[name]
+    objects[3] = ("<< /XObject << " + " ".join(f"/{name} {4 + k} 0 R" for k, name in enumerate(names)) + " >> >>").encode()
+    n, kids = 4 + len(names), []
+    for stream in pages:
+        objects[n] = f"<< /Length {len(stream)} >>\nstream\n".encode() + stream + b"\nendstream"
+        objects[n + 1] = (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {n} 0 R /Resources 3 0 R >>").encode()
+        kids.append(n + 1)
+        n += 2
+    objects[2] = f"<< /Type /Pages /Kids [{' '.join(f'{k} 0 R' for k in kids)}] /Count {len(kids)} >>".encode()
+    out, offsets = io.BytesIO(), {}
+    out.write(b"%PDF-1.4\n")
+    for k in sorted(objects):
+        offsets[k] = out.tell()
+        out.write(f"{k} 0 obj\n".encode() + objects[k] + b"\nendobj\n")
+    xref = out.tell()
+    out.write(f"xref\n0 {n}\n0000000000 65535 f \n".encode())
+    for k in range(1, n):
+        out.write(f"{offsets[k]:010d} 00000 n \n".encode())
+    out.write(f"trailer\n<< /Size {n} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    return out.getvalue()
+
+
+def jpeg_xobject(picture: bytes) -> bytes:
+    from PIL import Image
+    w, h = Image.open(io.BytesIO(picture)).size
+    return (f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+            f"/Filter /DCTDecode /Length {len(picture)} >>\nstream\n").encode() + picture + b"\nendstream"
+
+
 def jpeg(w: int = 160, h: int = 120) -> bytes:
     from PIL import Image
     out = io.BytesIO()
@@ -269,6 +305,36 @@ class Scans(unittest.TestCase):
         messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
             anthropic_doc(make_pdf([jpeg(16, 16)]))]}]})
         self.assertEqual(messages[0]["content"], '<document name="paper.pdf" pages="1">\n[page 1: no text]\n</document>')
+
+    def pictures(self, pdf: bytes) -> list[str]:
+        return [i["image_url"] for i in documents.expand_documents([anthropic_doc(pdf, "scan.pdf")]) if i["type"] == "image_url"]
+
+    def test_a_page_is_read_from_the_pictures_it_draws(self):
+        """A file whose pages share one resource dictionary: each page's scan is its own, not the file's largest."""
+        scans = [jpeg(200, 150), jpeg(640, 480), jpeg(320, 240)]
+        pdf = make_scans([f"q 612 0 0 792 0 0 cm /Im{k} Do Q".encode() for k in range(3)],
+                         {f"Im{k}": jpeg_xobject(scan) for k, scan in enumerate(scans)})
+        self.assertEqual(self.pictures(pdf), ["data:image/jpeg;base64," + b64(scan) for scan in scans])
+        # the page that draws none of them has no scan, and one that draws two has the larger
+        pdf = make_scans([b"", b"q 300 0 0 300 0 0 cm /Im0 Do Q q 300 0 0 300 300 0 cm /Im2 Do Q"],
+                         {f"Im{k}": jpeg_xobject(scan) for k, scan in enumerate(scans)})
+        items = documents.expand_documents([anthropic_doc(pdf, "scan.pdf")])
+        self.assertTrue(items[0]["text"].endswith("[page 1: no text]\n\n[page 2: scanned, as an image]\n"), items[0]["text"])
+        self.assertEqual(self.pictures(pdf), ["data:image/jpeg;base64," + b64(scans[2])])
+
+    def test_a_picture_inside_a_form_or_written_into_the_page_is_found(self):
+        scans = {"Im0": jpeg_xobject(jpeg(320, 240)), "Im1": jpeg_xobject(jpeg(640, 480))}
+        form = lambda content: (f"<< /Type /XObject /Subtype /Form /BBox [0 0 400 300] /Resources 3 0 R /Length {len(content)} >>\n"  # noqa: E731
+                                "stream\n").encode() + content + b"\nendstream"
+        # Fm0 draws Fm1, which draws Im0 and itself; nothing draws Im1
+        pdf = make_scans([b"q 1 0 0 1 72 100 cm /Fm0 Do Q"], {**scans, "Fm0": form(b"/Fm1 Do"), "Fm1": form(b"q 400 0 0 300 0 0 cm /Im0 Do Q /Fm1 Do")})
+        self.assertEqual(self.pictures(pdf), ["data:image/jpeg;base64," + b64(jpeg(320, 240))])
+        grey = bytes(range(256)) * 16                                        # 64 x 64, one byte a pixel
+        inline = b"q 400 0 0 400 100 200 cm BI /W 64 /H 64 /CS /G /BPC 8 ID " + grey + b" EI Q"
+        from PIL import Image
+        got = self.pictures(make_scans([inline], scans))
+        self.assertEqual(len(got), 1)
+        self.assertEqual(Image.open(io.BytesIO(base64.b64decode(got[0].split(",", 1)[1]))).size, (64, 64))
 
 
 class TextDocuments(unittest.TestCase):
