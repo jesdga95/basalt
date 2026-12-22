@@ -53,6 +53,7 @@ static int compact_parity() {
         bad += compare() != want;
         // The same counter and logits must give the same pick in a solo draw.
         p.top_k = -1;
+        check(cudaMemset(d.o, 0xfe, sizeof(int)), "clear solo nucleus pick");
         if (!draw(1, bytes)) ++bad;
         int solo = -1;
         check(cudaMemcpy(&solo, d.o, sizeof(solo), cudaMemcpyDeviceToHost), "solo nucleus pick");
