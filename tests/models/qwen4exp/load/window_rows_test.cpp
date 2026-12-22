@@ -183,6 +183,15 @@ int main() {
         }
     check(explicit_bound, "explicit partial rows are min(want, kVerifyHostMaxT), set only when that narrows (2..64 slots)");
     check(explicit_fits, "explicit partial rows hold every slot's row and every packed window (2..64 slots)");
+    // The splits' and streamed KV's bound: one window's rows, not the batch window's total
+    using basalt::kernels::solo_window_rows;
+    check(solo_window_rows(0, 8) == 8, "solo at spec 8: the whole width");
+    check(solo_window_rows(1, 16) == 16, "one slot at spec 16: the whole width");
+    check(solo_window_rows(0, 32) == 32, "wide solo spec keeps its rows");
+    check(solo_window_rows(1, 100) == 32, "solo clamps to the window's 32 rows");
+    check(solo_window_rows(4, 8) == 8, "a slot run resolves 8-row segments at spec 8");
+    check(solo_window_rows(4, 18) == 16, "a slot run resolves 16-row segments, not the 18-row bonus");
+    check(solo_window_rows(64, 32) == 16, "a batch run never exceeds kSegMaxT rows per resolve");
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

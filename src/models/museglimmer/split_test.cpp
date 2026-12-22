@@ -103,8 +103,11 @@ int main() {
     cut.first[1] = 50;
     check(split_ahead(pack, cut, true), "no later taps");
     pack.has_stq = true;
-    check(!split_ahead(pack, cut, true), "the normed inputs retain their space");
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "STQ keeps its normed inputs");
     pack.has_stq = false;
+    pack.mx8 = true;
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");
+    pack.mx8 = false;
     check(!split_ahead(pack, one, false), "no overlap on one card");
     cut.devices[1] = 0;
     check(!split_ahead(pack, cut, false), "no overlap on a repeated device");
@@ -176,6 +179,41 @@ int main() {
         }
         check(stq_decode_scratch_bytes(64, 19968, 19968) > stq_decode_scratch_bytes(16, 19968, 19968),
               "stq_decode_scratch_bytes scales with batch window rows");
+    }
+
+    // An 8-bit (MXFP8) pack's split sizing (CPU only): a layer's bytes are its four matrices and its cells, and the
+    // prompt path counts the 8-bit buffers.
+    {
+        Pack p8;
+        p8.mx8 = true;
+        p8.geo.n_layers = 4;
+        p8.geo.n_embd = 6656;
+        p8.geo.n_ff = 19968;
+        p8.geo.n_head = 32;
+        p8.geo.n_kv = 2;
+        p8.geo.hd = 128;
+        p8.geo.window = 2048;
+        p8.geo.n_vocab = 202048;
+        p8.geo.swa = {true, true, true, false};
+        for (int l = 0; l < 4; ++l) {
+            auto add = [&](const char* proj, int64_t rows, int64_t K) {
+                TensorRef t;
+                t.name = "blk." + std::to_string(l) + "." + proj + ".weight";
+                t.type = kTypeMxfp8;
+                t.bytes = mx8_bytes(rows, K);
+                p8.tensors[t.name] = t;
+            };
+            add("attn_qgkv", 8704, 6656);
+            add("attn_output", 6656, 4096);
+            add("ffn_gate_up", 2 * 19968, 6656);
+            add("ffn_down", 6656, 19968);
+        }
+        const uint64_t expected_layer = mx8_bytes(8704, 6656) + mx8_bytes(6656, 4096) + mx8_bytes(2 * 19968, 6656) + mx8_bytes(6656, 19968);
+        const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
+        const uint64_t gcell = (uint64_t) kv_cell_bytes(KvType::I8, 2, 128);
+        check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
+        const uint64_t pp_nv = PromptPath::bytes(p8.geo, false, false), pp_mx = PromptPath::bytes(p8.geo, false, false, 0, true);
+        check(pp_mx >= pp_nv + (uint64_t) kChunk * 19968 * 2, "PromptPath::bytes counts an 8-bit pack's fp16 SwiGLU rows");
     }
 
     // Wide-K (> kExl3MaxN = 8192) CPU PAIR1 reference parity: K = 19968 (ffn_down width), rows = 128, n = 48.

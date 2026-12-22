@@ -94,6 +94,23 @@ class DenseInt8Test(unittest.TestCase):
             self.assertEqual(two.read_bytes(), before)
 
     @needs_regex
+    def test_no_checkpoint_mtp_omits_draft_projections_from_dense_i8(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "ck"
+            d.mkdir()
+            spec, _ = build(d, "i8")
+            tokenizer_files(d, spec.vocab)
+            shape = (spec.hidden, spec.hidden)
+            projection = ("BF16", shape, bf16(np.ones(shape, dtype=np.float32)).tobytes())
+            write_safetensors(d / "draft.safetensors", {"mtp.fc_hidden.weight": projection})
+            out = Path(tmp) / "target.basalt"
+            self.convert(tmp, "--checkpoint", d, "--out", out, "--dense-i8", "both", "--no-checkpoint-mtp")
+            meta = json.loads(ModelFile(str(out)).read("meta"))
+            self.assertIsNone(meta["mtp"])
+            self.assertNotIn("mtp.fc_hidden.weight", meta["dense_i8"]["tensors"])
+            self.assertIn("blk.3.attn_q.weight", meta["dense_i8"]["tensors"])
+
+    @needs_regex
     def test_fp16_scales(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "ck"

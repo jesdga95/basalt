@@ -67,14 +67,13 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     basalt::kernels::wait_abort_release();   // the bounded device waits (mid chain, commit finisher) fall through
     if (tp_sync_ != nullptr) basalt::kernels::tp_sync_abort(*tp_sync_);
     if (dm_ != nullptr) {   // the peer window stops at its next ring; CUDA0's waits on it pass
-        *(volatile uint32_t*) (dm_->h_w + 0) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 16) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 48) = UINT32_MAX;   // the mixer's doorbell and done word
-        *(volatile uint32_t*) (dm_->h_w + 52) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 60) = UINT32_MAX;   // the release word the combine polls with further peers
+        auto release = [](uint32_t* word) {
+            std::atomic_ref<uint32_t>(*word).store(UINT32_MAX, std::memory_order_release);
+        };
+        for (int offset : {0, 16, 48, 52, 60}) release(dm_->h_w + offset);
         for (DecMoe::XPeer& x : dm_->xp) {
-            *(volatile uint32_t*) (x.h_w + 0) = UINT32_MAX;
-            *(volatile uint32_t*) (x.h_w + 16) = UINT32_MAX;
+            release(x.h_w);
+            release(x.h_w + 16);
         }
         dm_->tag_dirty = true;
     }
@@ -98,7 +97,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
 std::string Verifier::dm_note() const {
     const DecMoe* d = dm_;
     if (d == nullptr) return "";
-    auto rd = [](const uint32_t* p) { return *(const volatile uint32_t*) p; };
+    auto rd = [](const uint32_t* p) { return std::atomic_ref<const uint32_t>(*p).load(std::memory_order_acquire); };
     const uint32_t seq = rd(h_seq_);
     std::string s = "; device plan: ring " + std::to_string(seq) + " published";
     if (seq >= 1 && (int64_t) seq <= d->rings) {
