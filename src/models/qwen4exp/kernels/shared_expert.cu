@@ -103,8 +103,8 @@ constexpr bool fused_swiglu_q81_enabled() { return true; }
 // apart): the same bits as the four-row blocks, and the shared branch ends sooner after the router
 constexpr bool shared_tiles(int n_tok) { return n_tok >= 2 && n_tok <= 3; }
 // rows a shared_expert_multi call runs at once (the products' column cap); a chunk's down input takes its own rows of
-// x's q8_1 (n_ff <= n_embd)
-constexpr int kSharedMultiRows = 320;
+// x's q8_1 (n_ff <= n_embd). The number now lives in shared_expert.hpp as basalt::kernels::kSharedMultiRows,
+// because prefill/layout.cpp has to reserve the q8_1 plane for exactly this width.
 // silu(gate) * up into the down projection: one launch where the down rows are int8 (each block quantizes the input
 // itself, the same bits), else the q8_1 kernel and the projection
 void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
@@ -137,7 +137,11 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     if (n_tok > kSharedMultiRows) {   // a wider window by calls of kSharedMultiRows rows: every row's arithmetic is its own
         for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
             NativeSharedWeights c = nw;
-            c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
+            // the plane is scratch and every chunk reuses it from its start: the call quantizes its own
+            // rows into it and reads them back before the next chunk touches it, so an absolute advance
+            // walks past the reservation - prefill/layout.cpp reserves min(T, kSharedMultiRows) rows and
+            // native_q8_1_bytes throws above 320 columns. The row offsets live in x, gate, up, g and out.
+            c.q8_1 = nw.q8_1;
             shared_expert_multi(std::min(kSharedMultiRows, n_tok - t0), x + (size_t) t0 * n_embd, c, gate_inp_bf16,
                                 gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, g + t0, out + (size_t) t0 * n_embd, n_embd,
                                 n_ff, stream, g_ready, lora);
@@ -197,6 +201,10 @@ void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* g
                               int64_t n_embd, int64_t n_ff, void* stream, void* stream2, void* join) {
     if (n_tok > kSharedMultiRows) {   // by calls of kSharedMultiRows rows, each chunk's rows of nw.q8_1 its own
         for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows) {
+            // unlike shared_expert_multi, this one keeps its chunks on their own slices: it runs gate and
+            // up on two streams (`stream2`/`join`), so a chunk still reading its slice while the next one
+            // writes a reused plane would race. Its callers pass verify windows (n <= 8), so the split is
+            // never taken today; the plane for a wider caller is native_q8_1_bytes(N, 320) * ceil(n/320).
             NativeSharedWeights c = nw;
             c.q8_1 = static_cast<uint8_t*>(nw.q8_1) + (size_t) t0 * (size_t) (n_embd / 32) * 36;
             shared_expert_multi_rows(std::min(kSharedMultiRows, n_tok - t0), c, gate + (size_t) t0 * n_ff,

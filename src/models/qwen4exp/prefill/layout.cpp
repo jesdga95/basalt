@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"   // kSharedMultiRows: the width the q8_1 plane is reserved for
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -498,10 +499,15 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (sc != nullptr) m.loop_sc = basalt::kernels::loop_scratch_at(sc, m.loop_rows, HC, N, rank);
         m.lora_tmp = o.take<float>(T * (size_t) rank, ok);
         // the shared-expert LoRA route's q8_1 activation plane (shared_expert.cpp): x's rows, then the
-        // SwiGLU's rows of the same call, sized for the widest input (N) and one looped chunk. It must
-        // be m.loop_rows, not T: native_q8_1_bytes validates its column count against 320 and throws
-        // above it, and the staging pool's T is routinely larger than that.
-        if (sh_staging) m.sh_q8 = o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) m.loop_rows), ok);
+        // SwiGLU's rows of the same call, sized for the widest input (N) and the widest call the kernel
+        // makes, which is kSharedMultiRows rows: shared_expert_multi splits a wider window into calls of
+        // that many rows and every one of them reuses the plane from its start. It must NOT be
+        // m.loop_rows (kLoopRows = 256): a single prefill chunk runs wider than that routinely, and 256
+        // rows measured short at exactly 321 rows, where the split branch turns on and the model starts
+        // emitting token id 0 ("!"). native_q8_1_bytes throws above 320 columns, so min(T, 320) is the
+        // exact width - the plane can never be wider than one kernel call.
+        if (sh_staging) m.sh_q8 = o.take<uint8_t>(basalt::kernels::native_q8_1_bytes(
+                (int) N, (int) std::min<size_t>(T, (size_t) basalt::kernels::kSharedMultiRows)), ok);
     }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -729,11 +735,12 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         f(T * D); f(T * D);
         f(basalt::kernels::loop_scratch_floats((int64_t) std::min<size_t>(T, kLoopRows), HC, N, rank).total());
         f(T * (size_t) rank);
-        // carve's m.sh_q8, at the same place in the same order: for one looped chunk's rows
-        // exactly, because native_q8_1_bytes throws above its 320-column ceiling and this
-        // function's T is the whole staging pool
+        // carve's m.sh_q8, at the same place in the same order: for one kernel call's rows exactly, which
+        // is kSharedMultiRows (320) - the width shared_expert_multi splits a wider window into, and the
+        // ceiling native_q8_1_bytes throws above. Not kLoopRows (256): carve's T is a prefill CHUNK and a
+        // chunk routinely runs wider than 256, which is what under-ran the plane at 321 rows.
         if (sh_staging) o.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N,
-                                        (int) std::min<size_t>(T, (size_t) kLoopRows)), ok);
+                                        (int) std::min<size_t>(T, (size_t) basalt::kernels::kSharedMultiRows)), ok);
     }
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
