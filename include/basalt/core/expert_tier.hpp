@@ -146,6 +146,11 @@ struct ExpertTierSpec {
     /// table of the experts the GPUs hold that the model's decode windows route with (ExpertTier::publish_held).
     int route_tail_skip = 0;
     float route_prior = 0.0f;
+    /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
+    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM on an AVX2 + FMA or AVX-512 host.
+    bool sparse_down = false;
+    /// Target layers whose MXFP4 down planes may be packed in place when RAM and the main card each own experts.
+    int mxfp4_sector_layers = 0;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -231,6 +236,8 @@ public:
     /// Once the experts have landed: the RAM tier pinned, the main card's copies seeded, and the slots beside the base arena
     /// planned once (an exact --expert-cache that does not fit stops the start here) and opened.
     bool attach(std::string& err);
+    /// True when every expert's MXFP4 down matrix is stored in the unified column-major sparse layout.
+    bool sparse_down() const { return sparse_down_; }
 
     /// The tier's size is planned once, at the start (`attach`); nothing reads the free VRAM afterwards. A prompt
     /// borrows slots inside that total and gives the same number back.
@@ -330,11 +337,12 @@ public:
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
-    /// makes `main` wait for them.
+    /// makes `main` wait for them. A direct file fetch also marks cold CPU misses in `reading`: wait
+    /// with await_reads() and finish the CPU batch before the next lookup reuses the staging ring.
     int fetch(int layer, Lookup& lk, const Use* use = nullptr);
     /// fetch over a window of up to kMaxRows rows: expert i has the rows [start[i], start[i + 1]) of the window's entries.
     int fetch_rows(int layer, Lookup& lk, const int* start);
-    void await_fetch(cudaStream_t main);
+    bool await_fetch(cudaStream_t main, std::string& err);
     /// Marks the point on `main` after which the last fetch()'s non-evicting scratch slots may be overwritten by a
     /// subsequent layer's fetch(). No-op when fetch_scratch is 0 or the last fetch used no scratch slot.
     void release_fetch(cudaStream_t main);
@@ -352,6 +360,8 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// The expert at a position in this layer's startup profile, for read-ahead only.
+    int ranked(int layer, int r) const;
     /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
@@ -494,7 +504,6 @@ private:
     std::string peer_main() const override;
     float* peer_rows_ = nullptr;            ///< the mapped rows the second cards share with the CPU pool, while open() runs
     int main_homes_ = 0;                    ///< the homes the main card can hold, while open() runs
-    int ranked(int layer, int r) const;
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     bool seed_copies(int64_t n, bool base_shares = false);
@@ -690,7 +699,7 @@ private:
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
     std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
-    int64_t read_ = 0;                      ///< experts read into the RAM tier
+    int64_t read_ = 0;                      ///< experts read into the RAM tier or direct staging ring
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers
     std::vector<std::unique_ptr<prefill::PeerShare>> shares_; ///< [card] the prompt share on the same card
@@ -714,10 +723,43 @@ private:
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    bool sparse_down_ = false;
+    void init_sparse_down();
+    bool init_mxfp4_sectors(int layers, std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();
     int fetch_impl(int layer, Lookup& lk, const Use* use, const int* start);
+
+    // Unified-memory direct file->VRAM staging ring: bypasses the per-layer RAM LRU when file experts spill on a
+    // unified-memory GPU by reading misses via FileReads into a small shared device-accessible host ring and copying
+    // them inline on the caller's stream into permanent VRAM slots via copy_spans_sm.
+    struct DirectPending {
+        int layer = 0;
+        int expert = 0;
+        int32_t vram_slot = -1;
+        int stage_slot = 0;
+        uint64_t bytes = 0;
+    };
+    static constexpr int kStageSlots = 16;
+    bool direct_vram_ssd_ = false;
+    uint8_t* stage_buf_ = nullptr;
+    const uint8_t* stage_dev_ = nullptr;
+    uint64_t stage_mapped_ = 0;             ///< > 0 when backed by vmm::alloc_host; 0 when cudaHostAllocMapped
+    uint64_t stage_stride_ = 0;             ///< 4096-byte aligned slot stride for unbuffered file reads
+    uint64_t stage_bytes_ = 0;              ///< total ring bytes
+    int stage_head_ = 0;
+    cudaEvent_t stage_ev_[kStageSlots] = {};
+    bool stage_in_flight_[kStageSlots] = {};
+    std::vector<DirectPending> direct_pending_;
+    bool open_direct_staging(uint64_t max_blob);
+    void close_direct_staging();
+    void wait_stage_all();
+    void drain_direct_pending();
+    void seed_direct_ext();
+    int fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const int* start);
+    bool await_direct_ssd(cudaStream_t main, std::string& err);
+
     bool held(int layer, int e) const;
     int32_t* held_dev_ = nullptr;            ///< [layer * n_expert + e] 0 when a GPU holds it, else -1 (device)
     int32_t* held_pin_ = nullptr;            ///< its staging (pinned host)

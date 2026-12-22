@@ -36,10 +36,10 @@ class ServiceStatus:
         return self._rate_of(s, rate)
 
     @staticmethod
-    def _rate_of(s, rate):
+    def _rate_of(s, rate, now=None):
         if not s.get("busy") or not s.get("first_token"):
             return 0.0
-        now = time.time()
+        now = time.time() if now is None else now
         newest = rate[-1] if rate else None
         oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
@@ -341,7 +341,6 @@ class ServiceStatus:
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
-            "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
