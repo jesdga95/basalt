@@ -436,15 +436,37 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 #endif
 }
 
-template <int CT, int WPB = 16, int STAGES = 3>
+template <int CT, int WPB = 16, int STAGES = 3, int RPB = 16>
 __global__ void __launch_bounds__(32 * WPB)
 mx_mmvq_cpasync_kernel(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
-                       float* __restrict__ y_base, int n_in, int n_out, int ncols) {
+                       float* __restrict__ y_base, int n_in, int64_t ld_y, int ncols) {
     pdl_launch_dependents();
     pdl_wait();
-    mx_cpasync::mx_mmvq_cpasync_stage<CT, WPB, STAGES>(
-        w_base, x_base, y_base, n_in, n_out, ncols, (int) blockIdx.x * 16, (int) blockIdx.y * 8 * CT,
-        (int) threadIdx.x);
+    const int row0 = (int) blockIdx.x * RPB;
+    mx_cpasync::mx_mmvq_cpasync_stage<CT, WPB, STAGES, RPB>(
+        w_base, x_base, y_base + row0, n_in, ld_y, ncols, row0, (int) blockIdx.y * 8 * CT, (int) threadIdx.x);
+}
+
+// 32 rows per block as two sequential 16-row coalesced cp.async stages into shared memory, keeping static smem
+// small enough for three blocks per SM while preserving mx_mmvq_relu2_q8_1_kernel's exact bits.
+template <int CT, int WPB = 8, int STAGES = 3>
+__global__ void __launch_bounds__(32 * WPB)
+mx_mmvq_cpasync_relu2_q8_1_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X, uint8_t* q_out,
+                                  int n_in, int n_out, int ncols, float cap) {
+    constexpr int kR = 32;
+    __shared__ __align__(16) float s_y[kMxEpiMaxCols * kR];
+    pdl_launch_dependents();
+    pdl_wait();
+    const int tid = (int) threadIdx.x;
+    const int row0 = (int) blockIdx.x * kR;
+    for (int h = 0; h < 2; ++h) {
+        if (h > 0) __syncthreads();
+        mx_cpasync::mx_mmvq_cpasync_stage<CT, WPB, STAGES>(W, X, s_y + 16 * h, n_in, kR, ncols, row0 + 16 * h, 0, tid);
+    }
+    __syncthreads();
+    const int lane = tid & 31;
+    for (int c = tid >> 5; c < ncols; c += WPB)
+        mx_epi::relu2_q8_1_warp(s_y[c * kR + lane], cap, q_out + ((int64_t) c * (n_out / 32) + blockIdx.x) * 36, lane);
 }
 
 /// Rows [RPB * blockIdx.x, + RPB) times columns [8 CT blockIdx.y, + 8 CT) of the Q8_1 activations X (column c's blocks at
@@ -569,12 +591,16 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
     if constexpr (TY == 46) {
         const MxDeviceInfo dev = device_info(s);
         if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
-            if (ct == 1)
-                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
-            else if (ct == 2)
-                launch_pdl(mx_mmvq_cpasync_kernel<2, 16, 3>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ncols);
+            if (ct == 1) {
+                const dim3 grid8((unsigned) (n_out / 8), (unsigned) y_tiles);
+                launch_pdl(mx_mmvq_cpasync_kernel<1, 16, 3, 8>, grid8, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y,
+                           ncols);
+            } else if (ct == 2)
+                launch_pdl(mx_mmvq_cpasync_kernel<2, 16, 3, 16>, grid, dim3(512), 0, s, w, x, y, n_in, (int64_t) ld_y,
+                           ncols);
             else
-                launch_pdl(mx_mmvq_cpasync_kernel<4, 8, 3>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ncols);
+                launch_pdl(mx_mmvq_cpasync_kernel<4, 8, 3, 16>, grid, dim3(256), 0, s, w, x, y, n_in, (int64_t) ld_y,
+                           ncols);
             const cudaError_t e = cudaGetLastError();
             if (e != cudaSuccess)
                 throw std::runtime_error(std::string("native MXFP8 cp.async MMVQ launch: ") + cudaGetErrorString(e));
@@ -895,6 +921,19 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
     const auto* x = static_cast<const uint32_t*>(x_q8_1);
     auto* q = static_cast<uint8_t*>(q_out);
     const auto s = static_cast<cudaStream_t>(stream);
+    const MxDeviceInfo dev = device_info(s);
+    if (dev.integrated && (n_in % 512 == 0) && (reinterpret_cast<uintptr_t>(w) & 15) == 0) {
+        if (ncols <= 8)
+            launch_pdl(mx_mmvq_cpasync_relu2_q8_1_kernel<1, 8, 3>, dim3((unsigned) (n_out / 32)), dim3(256), 0, s, w,
+                       x, q, n_in, n_out, ncols, cap);
+        else
+            launch_pdl(mx_mmvq_cpasync_relu2_q8_1_kernel<2, 8, 3>, dim3((unsigned) (n_out / 32)), dim3(256), 0, s, w,
+                       x, q, n_in, n_out, ncols, cap);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess)
+            throw std::runtime_error(std::string("native MXFP8 cp.async relu2_q8_1 launch: ") + cudaGetErrorString(e));
+        return;
+    }
 #define RELU2_GO(CT, WPB) launch_pdl(mx_mmvq_relu2_q8_1_kernel<CT, WPB, 1>, dim3((unsigned) (n_out / 32)), \
                                      dim3(64 * WPB), 0, s, w, x, q, n_in, n_out, ncols, cap)
     // two 16-row groups of 16 warps (8 below 96 blocks of K)

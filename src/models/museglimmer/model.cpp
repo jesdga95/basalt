@@ -409,12 +409,13 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
         if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
         vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
-        vision_extra = vision_room(pack_, true, has_drafter());
+        const int64_t stage_cells = !cut_.split() && kv_ != KvType::F16 ? want : 0;
+        vision_extra = vision_room(pack_, true, has_drafter(), stage_cells);
         basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
                           "the prompt path's buffers",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
-                          (double) vis_.region_bytes() / (double) kGiB, (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq) / (double) kGiB);
+                          (double) vis_.region_bytes() / (double) kGiB, (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells) / (double) kGiB);
     }
 
     // the context: what the weights leave, less the card's spare
@@ -530,13 +531,13 @@ uint64_t MuseGlimmerModel::pool_room(int card) const {
 
 // The dry run of a start (memory_plan.hpp): plan()'s weights from the pack's tensor table and its context check against
 // what they leave.
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter) {
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells) {
     if (!vision) return 0;
     vision::Geometry vg;
     std::string err;
     const core::Json* kv = pack.file.meta().get("gguf_kv");
     if (!kv || !vision::read_geometry(*kv, pack.geo.n_embd, pack.geo.rms_eps, vg, err)) return 0;
-    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq);
+    const uint64_t region = vision::region_bytes(vg), lent = PromptPath::bytes(pack.geo, drafter, pack.has_stq, stage_cells);
     return region > lent ? region - lent : 0;
 }
 
@@ -587,7 +588,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
     const bool drafter = req.draft && g.draft.layers > 0;
-    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter);
+    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, kv != KvType::F16 ? want : 0);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, rows);
