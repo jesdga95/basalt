@@ -182,10 +182,13 @@ pinned host memory; the first card holds half of every expert and runs the draft
 It splits each layer's attention heads, KV heads and MLP width in half (each must be even), repeats the norms and input scales
 on both cards, and gives each card its half of every layer's KV cache. Every sharded projection must be NVFP4 on its tile
 boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local feed-forward width (`n_ff / 2`) must be
-multiples of 256 for the prompt products; other shapes are refused. Decode windows capture one graph per card and exchange
-partial sums through mapped page-locked memory; prompt chunks run both cards concurrently over sharded W4A4 projections with
-bf16 partial sums. The embedding, head, final norm and drafter stay on the main card; the image encoder runs there. Its output
-is not bitwise against one card.
+multiples of 256 for the prompt products; other shapes are refused. Decode windows launch their kernels directly, a layer on
+both cards at a time, and exchange partial sums as packed int8 rows through mapped page-locked memory; an exchange starts while
+the product that makes its values still runs. Prompts run two chunks at once over the sharded W4A4 projections, one computing
+while the other's rows cross: the attention's heads as NVFP4 rows, for which each card holds the whole output projection
+(0.37 GiB more a card), and the MLP's partial sums in four parts. The embedding, head, final norm and drafter stay on the main
+card; the image encoder runs there. The main card is the first of `--gpu`: with links of different speed, measure both orders.
+Its output is not bitwise against one card ([precision](../precision/museglimmer.md#tensor-parallel)).
 
 ## Which model runs what
 

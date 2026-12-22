@@ -16,8 +16,9 @@ Where Muse Glimmer 1.5 rounds and how its output compares. Guide: [Muse Glimmer 
   half again as fast ([guide](../models/museglimmer.md#arithmetic)).
 - **Against the BF16 model** over quality suite v2 (`--kv int8`, decode), split: mean KLD 0.0493, top-1 93.09%
   ([below](#quality-suite)).
-- **Tensor on two cards is not bitwise against one card and is opt-in:** over quality suite v2 (`--kv int8`, `--spec 0`), it
-  costs mean KLD +0.000101 +- 0.000085 and top-1 -0.0127% +- 0.0211% against split ([below](#tensor-parallel)).
+- **Tensor on two cards is not bitwise against one card and is opt-in:** on a sample of quality suite v2 it is as close to
+  the same weights with fp16 cells as split is, KLD 0.0093 +- 0.0007 and 0.0090 +- 0.0006 with `--kv nvfp4`
+  ([below](#tensor-parallel)).
 - **Greedy tokens do not depend on batching or drafting:** alone, in any slot and beside other slots, drafted or not, a
   request gives the same tokens; a split over several cards gives one card's.
 
@@ -71,11 +72,24 @@ Eight prompts as above, against A16:
 
 ## Tensor parallel
 
-Tensor on two cards is not bitwise against one card: decode sums the two cards' FP32 partials through the mapped page-locked
-slab, prompt chunks round each card's partials to BF16 before the sum, and each card's half-width attention output takes its
-own per-token scale. The tensor path is opt-in, not the default.
+Tensor on two cards is not bitwise against one card. In decode each card sends its partial sums as int8 codes with a BF16
+scale per 32 values, and both cards add the same coded partials, so they hold the same bits. In a prompt the attention's heads
+cross as the NVFP4 rows the output product reads and both cards hold its exact FP32 sum; the MLP's partial sums still cross
+rounded. The tensor path is opt-in, not the default.
 
-On the [Quality suite](#quality-suite) rows and reference (`--kv int8`, `--spec 0`, decode):
+71 conversations of the [Quality suite](#quality-suite) (58,083 scored rows, decode windows of 16 rows, `--kv nvfp4`), run on a
+fine-tune of the release (`Muse-Glimmer-1.5-30B-OBLITERATED`, NVFP4), each setup against split with `--kv fp16`:
+
+| | mean KLD from split fp16 | same top-1 |
+| --- | ---: | ---: |
+| split, `--kv nvfp4` | 0.00897 +- 0.00063 | 97.190% |
+| tensor, `--kv nvfp4` | 0.00926 +- 0.00072 | 97.125% |
+
+Tensor's output differs from split's (KLD 0.0080 between them, 97.51% the same top-1), by no more than either differs from the
+fp16 cells. This is a sample; the whole suite has not been run on this arithmetic.
+
+The whole suite on the exchange before it, which summed FP32 partials in decode and BF16 ones in prompts (`--kv int8`,
+`--spec 0`, decode, against the BF16 reference):
 
 | | mean KLD | top-1 | PPL ratio |
 | --- | ---: | ---: | ---: |
@@ -83,7 +97,7 @@ On the [Quality suite](#quality-suite) rows and reference (`--kv int8`, `--spec 
 | tensor | 0.049325 +- 0.001198 | 93.0855% +- 0.1635% | 1.071217 +- 0.001893 |
 
 Paired tensor minus split: KLD +0.000101 +- 0.000085, about 0.2% of the split KLD; top-1 -0.0127% +- 0.0211%
-(-0.000127 +- 0.000211 as fractions). That is the measured cost of the opt-in tensor path; it is not lossless against split.
+(-0.000127 +- 0.000211 as fractions).
 
 ## Quality suite
 

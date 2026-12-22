@@ -145,8 +145,8 @@ with fp16 cells), or two 16 GB cards for the pack.
 
 The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards; STQ-Trellis packs run on one card or
 with `--gpu-mode split` only. The shard is 50/50 (an explicit `--gpu-share` is refused):
-each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms and input
-scales are repeated on both cards. The embedding, head, final norm and drafter stay on the main card; the image encoder runs
+each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms, input scales
+and the attention's output projection are whole on both cards. The embedding, head, final norm and drafter stay on the main card; the image encoder runs
 there. Decode windows run both cards with their partial sums combined through mapped page-locked memory, and prompt chunks run
 both cards over the sharded W4A4 projections. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
 values (`fp16`, `int8`, `fp8` and
@@ -161,7 +161,10 @@ The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, i
 is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
+other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
+request's tools, or from a message that opens with `<atem`, so a tag cannot break off into `<|message|>` or lose its colon, and
+a framing token cannot stand in a parameter's value. The parser reads a call without an address, and with `--no-grammar` one
+with a lost colon or invoke line, as the call it is. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
