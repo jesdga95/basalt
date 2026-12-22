@@ -40,8 +40,8 @@ bool keep_full_speed();
 /// for it (`start /low`) keeps it. Returns whether anything was raised; false on every other OS.
 bool leave_background_priority();
 
-// Best effort for dedicated background threads. Linux schedulers may ignore the hint.
-void idle_thread_io();
+/// Request the lowest best-effort I/O priority for the calling thread on Linux.
+void low_priority_thread_io();
 
 /// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
 /// the end succeeds and the work using it stalls, instead of failing the allocation.

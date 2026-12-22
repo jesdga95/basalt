@@ -32,10 +32,10 @@ extern "C" { extern char** environ; }
 
 namespace basalt::platform {
 
-void idle_thread_io() {
+void low_priority_thread_io() {
 #if defined(SYS_ioprio_set)
     // A zero IOPRIO_WHO_PROCESS target selects only the calling thread.
-    (void)syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0));
+    (void)syscall(SYS_ioprio_set, IOPRIO_WHO_PROCESS, 0, IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 7));
 #endif
 }
 

@@ -94,6 +94,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         else dec_gdn_rec(ra, n, cs);
     };
     const bool gdnf_fork = gdnf >= 2 && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
+    // the forked z joins back into the split kernel's sequence only; the dense path recomputes z on its own stream
+    const bool gdnf_split = gdnf_fork && n <= kernels::kSegMaxT;
     auto gdnf_z_side = [&] {
         cudaEventRecord(v_.ev_fork_, cs);
         cudaStreamWaitEvent(v_.sh_cs_, v_.ev_fork_, 0);
@@ -156,7 +158,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         out_proj();
         goto gdn_done;
     }
-    if (gdnf_fork && gdnf == 3) gdnf_z_side();
+    if (gdnf_split && gdnf == 3) gdnf_z_side();   // its join is waited on only by the split path below
     dense_proj(1, wqkv->native_type, wqkv->native_data, v_.xq_, qkv, (int) N, (int) C, n, cs);
     stamp(l, 2);
     if (gdnf) {
@@ -167,7 +169,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
         ra.early_trigger = pdl;   // PDL2: the out projection stages its weights
-        if (gdnf_fork && n <= kernels::kSegMaxT) {   // the split kernel takes at most kSegMaxT rows
+        if (gdnf_split) {   // the split kernel takes at most kSegMaxT rows
             if (gdnf == 2) gdnf_z_side();
             ra.o = v_.y_;
             dec_gdn_rec_split(ra, n, cs);

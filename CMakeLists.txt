@@ -112,6 +112,7 @@ if(WIN32)
 endif()
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/cuda_host_flags.cmake)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/host_tuning.cmake)
 
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
