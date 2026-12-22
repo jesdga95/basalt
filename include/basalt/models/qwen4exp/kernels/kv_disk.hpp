@@ -30,6 +30,8 @@ inline constexpr uint64_t kKvDiskWaitTimeoutNs = 30000000000ull;
 /// Contiguous aligned DirectFile write batch (1 MiB) and the bounded async read queue depth (kv_disk.cpp).
 inline constexpr int64_t kKvDiskFlushBatchBlocks = 256;
 inline constexpr uint32_t kKvDiskMaxReadInFlight = 256;
+/// The longest run of blocks that stage_selected reads although no query selected them, to join two reads.
+inline constexpr int64_t kKvDiskMaxGapBlocks = 2;
 
 /// Pinned mapped host doorbell shared between the GPU disk-resolve kernels and the CPU I/O worker.
 /// Padded so req_seq and done_seq sit on separate 64-byte cache lines.
@@ -126,8 +128,19 @@ public:
     bool flush_from_stage(int layer, const QsaAttnPools& stage, int64_t b0, int64_t count, void* stream,
                           std::string& err);
 
-    /// Loads committed blocks `[0, n_blocks)` from disk/ring into GPU staging `stage[0..n_blocks)` for prefill.
-    bool stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream, std::string& err);
+    /// Loads committed blocks `[first_block, n_blocks)` from disk/ring into the same blocks of GPU staging `stage` for
+    /// prefill.
+    bool stage_to_device(int layer, const QsaAttnPools& stage, int64_t n_blocks, void* stream, std::string& err,
+                         int64_t first_block = 0);
+
+    /// Loads the blocks of `[0, n_blocks)` (all flushed) that the selections of `rows` queries name (ids and steps as in
+    /// kv_stage_selected) into the same blocks of `stage`: from `resident` where its page_table has the block, else from
+    /// disk. Of the other blocks, only those in gaps of up to kKvDiskMaxGapBlocks are loaded too. `block_mask` is
+    /// device scratch of `(n_blocks + 31) / 32` words. Runs on the prompt path, where no decode window has a disk
+    /// request in flight; returns with `stream` idle.
+    bool stage_selected(int layer, const QsaAttnPools& stage, const QsaAttnPools& resident, int64_t n_blocks,
+                        int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps, uint32_t* block_mask,
+                        void* stream, std::string& err);
 
     /// Copies one partial tail block `block_id` from GPU staging `stage` into layer's host circular ring.
     bool copy_tail_block_to_ring(int layer, const QsaAttnPools& stage, int64_t block_id, void* stream,
@@ -215,8 +228,8 @@ private:
 
     // 4KB-aligned host buffer for DirectFile write batching (safe under O_DIRECT / FILE_FLAG_NO_BUFFERING).
     uint8_t* h_flush_buf_ = nullptr;
-    std::vector<uint64_t> miss_scratch_;   ///< pre-reserved (blk, slot) pairs for worker_loop sorting
-    std::vector<uint64_t> run_scratch_;    ///< pre-reserved (start, n_blocks) runs for worker_loop coalescing
+    std::vector<uint64_t> miss_scratch_;   ///< pre-reserved (blk, slot) pairs for handle_read_batch's sort
+    std::vector<uint64_t> run_scratch_;    ///< pre-reserved (start, n_blocks) runs of handle_read_batch
 
     std::vector<LayerState> layers_;
 
@@ -248,5 +261,14 @@ void kv_disk_pack_from_stage(const QsaAttnPools& stage, int64_t stage_off, int64
 /// Unpacks `count` INT8 KV blocks from `disk.stage_codes` / `disk.stage_scales` into `stage[stage_off..stage_off+count)`.
 void kv_disk_unpack_to_stage(const QsaAttnPools& stage, int64_t stage_off, int64_t count, const KvDiskDev& disk,
                              void* stream);
+
+/// The same for scattered blocks: staged block `i` goes to `stage[disk.miss_slots[i]]`.
+void kv_disk_unpack_selected(const QsaAttnPools& stage, int64_t count, const KvDiskDev& disk, void* stream);
+
+/// Marks in `block_mask` the blocks of `[0, n_blocks)` that the selections name, then copies the marked blocks that
+/// `resident` holds into `stage` and unmarks them: the blocks left are the ones to read. False on a CUDA error.
+bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& resident, const QsaShapes& s,
+                           int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
+                           uint32_t* block_mask, void* stream);
 
 }  // namespace basalt::kernels
