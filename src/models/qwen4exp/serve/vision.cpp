@@ -278,16 +278,15 @@ void Engine::state_tp_vision_room() const {
     const int fit = tensor_image_tokens(free_b, geo.min_tokens, geo.max_tokens, bytes);
     if (fit == geo.max_tokens) return;
     if (!fit) {
-        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %.0f MiB free at startup, even a %d-token "
-                          "image needs %.0f MiB. Lower --max-running or --max-context",
-                          tp.dev, (double) free_b / 1048576.0, geo.min_tokens, (double) bytes(geo.min_tokens) / 1048576.0);
+        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB free at startup, even a %d-token "
+                          "image needs %zu MiB. Lower --max-running or --max-context",
+                          tp.dev, free_b >> 20, geo.min_tokens, bytes(geo.min_tokens) >> 20);
         return;
     }
     const int side = (int) std::sqrt((double) fit) * geo.patch * geo.merge;
-    basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %.0f MiB free at startup, %.0f MiB needed for "
+    basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB free at startup, %zu MiB needed for "
                       "%d image tokens. Estimated limit %d tokens (%dx%d square). Lower --max-running or --max-context",
-                      tp.dev, (double) free_b / 1048576.0, (double) bytes(geo.max_tokens) / 1048576.0,
-                      geo.max_tokens, fit, side, side);
+                      tp.dev, free_b >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit, side, side);
 }
 
 // Outside tensor mode the encoder works in the last slots of the expert cache: the experts there are marked
@@ -308,8 +307,9 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         void* buf = nullptr;
         if (cudaMalloc(&buf, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
-            e = "TP=2 dynamic vision: could not allocate " + std::to_string((long long) (bytes >> 20)) +
-                " MiB on CUDA" + std::to_string(tp.dev) + ". Use a smaller image or lower --max-running or --max-context";
+            e = "TP=2 dynamic vision: could not allocate " + std::to_string(bytes >> 20) + " MiB on CUDA" +
+                std::to_string(tp.dev) + ". Lower --max-running or --max-context";
+            if (tokens > vision_geometry().min_tokens) e += " or use a smaller image";
             return false;
         }
         std::string eerr;
