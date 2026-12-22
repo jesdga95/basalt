@@ -38,7 +38,7 @@ static bool qsa_reads_fp16_only(const core::LayerView& v) {
 // slice before the next hc read reuses those bytes, so the whole chunk must fit.
 bool Prefill::Run::Chunk::defer_output(const core::WeightRef* wo) {
     if (!m.tp_sync || !wo->i8 || wo->ne1 != N || wo->ne0 != ZV ||
-        !basalt::kernels::tp_sliced_fits(*m.tp_sync, (int) T, (int) N) ||
+        !basalt::kernels::tp_packed_fits(*m.tp_sync, (int) T, (int) N) ||
         basalt::kernels::tp_sliced_count((int) T) < 2) return false;
     sliced_out = wo;
     return true;
@@ -213,14 +213,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     tp_moe_combine32(tcb.Dm, tcb.Dm16, m.slot_dev + r * tcb.k, m.w + r * tcb.k, m.sg + r,
                                      m.tp_bo32 + r * N, nr, tcb.k, m.cs);
                 };
-                const basalt::kernels::TpSliced p = basalt::kernels::tp_sliced_begin(
+                const basalt::kernels::TpSliced p = basalt::kernels::tp_packed_begin(
                     m.tp_bo32 + a * N, m.bo + a * N, rows, (int) N, ts, m.cs,
                     (sliced_out || tcb.k > 0) ? std::function<void(int, int)>(produce) : std::function<void(int, int)>());
                 for (int s = 0; s < p.slices; ++s) {
                     int r0 = 0, nr = 0;
                     basalt::kernels::tp_sliced_rows(p, s, r0, nr);
                     const int64_t r = a + r0;
-                    const uint16_t* sum = basalt::kernels::tp_sliced_slice(p, s, ts, m.cs);
+                    const uint16_t* sum = basalt::kernels::tp_packed_slice(p, s, ts, m.cs);
                     if (!fuse) {
                         gr_write(m.Rb + r * D, sum, m.inj + r * HC, nr, m.cs);
                         continue;
@@ -251,7 +251,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                                  mixed32_n ? mixed32_n + r * N : nullptr, mixed_bf_n ? mixed_bf_n + r * N : nullptr,
                                  m.mixed_h + r * N, nr, m.cs);
                 }
-                basalt::kernels::tp_sliced_end(p, ts, m.cs);
+                basalt::kernels::tp_packed_end(p, ts, m.cs);
             }
             sliced_out = nullptr;
             normed = fuse;

@@ -72,6 +72,8 @@ struct TpSync {
     float* my_recv_ag_f32 = nullptr;        ///< [sl_elems / 2] FP32 all-gather inbox (allocated iff sliced_f32; then
                                             ///< my_recv_ag aliases it)
     float* peer_recv_ag_f32 = nullptr;      ///< the peer's my_recv_ag_f32
+    uint8_t* sl_send = nullptr;             ///< a packed pair (tp_packed_*): local VRAM, this rank's packed partial; the
+                                            ///< peer's lands in my_recv_sl (and sl_stage), and there is no all-gather area
     int64_t sl_elems = 0;
     static constexpr int kMaxSlices = 8;
     mutable uint64_t sl_epoch = 0;          ///< host epoch of the sliced all-reduces
@@ -95,9 +97,10 @@ struct TpSync {
 /// Allocates paired TP=2 sync buffers for dev0 (rank 0) and dev1 (rank 1) over `link`: all-reduce inboxes of
 /// `max_f32_elems` a slot and, with `sliced_elems` > 0 (the prompt path's pair), the sliced all-reduce's receive area,
 /// streams and events (with `sliced_f32`, an FP32 all-gather receive area instead of the BF16 one); a decode pair of
-/// 65536 or more a slot also has rank 0's head top-k inbox.
+/// 65536 or more a slot also has rank 0's head top-k inbox. `packed`: the prompt pair of the packed all-reduce
+/// (tp_packed_*), with a send area in place of the all-gather one.
 bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_t sliced_elems, TpLink link,
-                   std::string& err, bool sliced_f32 = false);
+                   std::string& err, bool sliced_f32 = false, bool packed = false);
 
 /// Frees paired TP=2 sync buffers.
 void tp_sync_free(TpSync pair[2]);
@@ -156,6 +159,17 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
                          void* stream, const std::function<void(int r0, int nr)>& produce = nullptr);
 const uint16_t* tp_sliced_slice(const TpSliced& p, int s, const TpSync& sync, void* stream);
 void tp_sliced_end(const TpSliced& p, const TpSync& sync, void* stream);
+
+/// The sliced all-reduce with packed partials, on a pair allocated `packed`, over either link. Each rank packs its FP32
+/// partial's rows into 12-bit codes with a BF16 scale per 32 values (tp_rows.hpp) and sends them to the peer, 25/16 bytes an
+/// element each way in place of three; each sums the two packed partials, rank 0's first, in FP32 and rounds to BF16 once, so
+/// both hold the same bits and nothing is gathered. `produce`, `out16`, the slices (tp_sliced_count, tp_sliced_rows) and the
+/// order of the calls are tp_sliced_*'s; row_elems is a multiple of 32.
+bool tp_packed_fits(const TpSync& sync, int rows, int row_elems);
+TpSliced tp_packed_begin(const float* in_local, uint16_t* out16, int rows, int row_elems, const TpSync& sync, void* stream,
+                         const std::function<void(int r0, int nr)>& produce = nullptr);
+const uint16_t* tp_packed_slice(const TpSliced& p, int s, const TpSync& sync, void* stream);
+void tp_packed_end(const TpSliced& p, const TpSync& sync, void* stream);
 
 /// Sliced prompt all-reduce (FP32 reduce-scatter + FP32 all-gather, exact FP32 sum into `out32`).
 struct TpSlicedF32 {

@@ -9,6 +9,9 @@
 // - the sliced prompt all-reduce (tp_sliced_*): 300 to 9,000 rows of 2,048, with and without a per-slice producer.
 //   Each rank's BF16 rows must equal the BF16 rounding of that float sum bit for bit, on both ranks, at every row
 //   count and slice count (so a row's bits do not depend on the call's rows or its place in them).
+// - the packed prompt all-reduce (tp_packed_*), the same calls: each rank's BF16 rows must equal, bit for bit, the BF16
+//   rounding of the float sum of the two partials' rows as a CPU codes them (tp_rows.hpp), on both ranks; the coded sums'
+//   error against the exact ones is printed.
 // - stress: 2,000 back-to-back all-reduces of mixed sizes with random spin delays on either rank before each one,
 //   decode and prompt calls interleaved (250 prompt calls with both ranks on one card).
 // - abort and reset: the host raises the abort word while rank 0 waits alone in a decode all-reduce, and while its
@@ -21,10 +24,11 @@
 //   against a CPU coding of the same partials bit for bit; and the BF16-output sliced all-reduce interleaved with them.
 // The two links must give the same bits (both are checked against the same reference).
 //
-// --bench: per link of the pair, µs per decode all-reduce at T 1 and 9 (graph replays), GB/s of the sliced all-reduce
+// --bench: per link of the pair, µs per decode all-reduce at T 1 and 9 (graph replays), GB/s of the sliced and packed all-reduces
 // at 8,192 rows (each rank's bytes on the link) and of plain copies of the same bytes both ways at once (into the
 // peer's VRAM over P2P, out to and in from pinned host memory over host memory): the rate the link gives the sliced
 // all-reduce.
+#include "basalt/kernels/tp_rows.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 
 #include <cuda_runtime.h>
@@ -84,6 +88,7 @@ __global__ void spin_kernel(long long cycles) {
 struct Pair {
     TpSync dec[2];
     TpSync pf[2];
+    TpSync pk[2];     // the packed prompt pair
     TpSync pf32[2];   // the prompt pair with the FP32 all-gather area (the packed and sequence-parallel variants)
     TpLink link;
     const char* name = "";
@@ -93,6 +98,7 @@ struct Pair {
         link = l;
         if (!tp_sync_alloc(dec, g_dev[0], g_dev[1], 64 * N, 0, l, err)) return false;
         if (!tp_sync_alloc(pf, g_dev[0], g_dev[1], 1 << 20, (int64_t) max_rows * N, l, err)) return false;
+        if (!tp_sync_alloc(pk, g_dev[0], g_dev[1], 4096, (int64_t) max_rows * N, l, err, false, true)) return false;
         if (!tp_sync_alloc(pf32, g_dev[0], g_dev[1], 4096, (int64_t) max_rows * N, l, err, true)) return false;
         for (int r = 0; r < 2; ++r) {
             CK(cudaSetDevice(g_dev[r]));
@@ -103,6 +109,7 @@ struct Pair {
     void close() {
         tp_sync_free(dec);
         tp_sync_free(pf);
+        tp_sync_free(pk);
         tp_sync_free(pf32);
         for (int r = 0; r < 2; ++r) {
             CK(cudaSetDevice(g_dev[r]));
@@ -224,6 +231,84 @@ void check_sliced(Pair& p, Dev d[2], int rows, bool produce, uint32_t seed, std:
                   p.name, rows, (long long) first);
     if (diff) fail("sliced rank 0 != rank 1", p.name, rows, (long long) diff);
     if (keep) *keep = o[0];
+}
+
+// A row as tp_pack_rows codes it: per 32 values a BF16 scale (the largest magnitude / 2047, rounded up) and 12-bit codes to
+// nearest, ties to even; a value comes back as code * scale.
+void coded_rows(const std::vector<float>& y, std::vector<float>& back) {
+    constexpr float kRound = 12582912.f;   // adding and taking it off rounds a small float to an integer, ties to even
+    back.resize(y.size());
+    for (size_t g = 0; g < y.size(); g += 32) {
+        const float* in = y.data() + g;
+        float* out = back.data() + g;
+        float m = 0.f;
+        for (int i = 0; i < 32; ++i) m = std::max(m, std::fabs(in[i]));
+        const float want = m * (1.0f / 2047.0f);
+        uint32_t b;
+        std::memcpy(&b, &want, 4);
+        if (b & 0xffffu) b = (b & 0xffff0000u) + 0x10000u;
+        float scale;
+        std::memcpy(&scale, &b, 4);
+        const float inv = scale > 0.f ? 1.0f / scale : 0.f;
+        float q[32];   // (a product of its own: no fused multiply-add)
+        for (int i = 0; i < 32; ++i) q[i] = in[i] * inv;
+        for (int i = 0; i < 32; ++i) out[i] = ((q[i] + kRound) - kRound) * scale;
+    }
+}
+
+// The packed sums against the exact ones, in double precision (the checks that ask for it).
+struct CodedError {
+    double most = 0, err = 0, all = 0;
+} g_coded;
+
+void check_packed(Pair& p, Dev d[2], int rows, bool produce, uint32_t seed, bool error = false, long long delay0 = 0,
+                  long long delay1 = 0) {
+    const size_t n = (size_t) rows * N;
+    std::vector<float> h[2] = {partial(n, seed), partial(n, seed + 1)};
+    for (int r = 0; r < 2; ++r) {
+        d[r].ensure(r, n);
+        CK(cudaSetDevice(g_dev[r]));
+        CK(cudaMemset(d[r].out16, 0xff, n * 2));
+        if (!produce) CK(cudaMemcpy(d[r].in, h[r].data(), n * 4, cudaMemcpyHostToDevice));
+        CK(cudaDeviceSynchronize());
+    }
+    both([&](int r) {
+        const long long dl = r == 0 ? delay0 : delay1;
+        if (dl > 0) spin_kernel<<<1, 1, 0, p.s[r]>>>(dl);
+        const auto prod = [&](int r0, int nr) {
+            CK(cudaMemcpyAsync(d[r].in + (size_t) r0 * N, h[r].data() + (size_t) r0 * N, (size_t) nr * N * 4,
+                               cudaMemcpyHostToDevice, p.s[r]));
+        };
+        const TpSliced t = produce ? tp_packed_begin(d[r].in, d[r].out16, rows, N, p.pk[r], p.s[r], prod)
+                                   : tp_packed_begin(d[r].in, d[r].out16, rows, N, p.pk[r], p.s[r]);
+        for (int sl = 0; sl < t.slices; ++sl) tp_packed_slice(t, sl, p.pk[r], p.s[r]);
+        tp_packed_end(t, p.pk[r], p.s[r]);
+        CK(cudaStreamSynchronize(p.s[r]));
+    });
+    std::vector<uint16_t> o[2] = {std::vector<uint16_t>(n), std::vector<uint16_t>(n)};
+    std::vector<float> c[2];
+    for (int r = 0; r < 2; ++r) {
+        CK(cudaSetDevice(g_dev[r]));
+        CK(cudaMemcpy(o[r].data(), d[r].out16, n * 2, cudaMemcpyDeviceToHost));
+        coded_rows(h[r], c[r]);
+    }
+    size_t bad = 0, diff = 0, first = n;
+    for (size_t i = 0; i < n; ++i) {
+        if (o[0][i] != bf16_rn(c[0][i] + c[1][i])) {
+            ++bad;
+            if (first == n) first = i;
+        }
+        if (o[0][i] != o[1][i]) ++diff;
+    }
+    if (bad) fail(produce ? "packed (producer) sum != bf16 of the coded partials" : "packed sum != bf16 of the coded partials",
+                  p.name, rows, (long long) first);
+    if (diff) fail("packed rank 0 != rank 1", p.name, rows, (long long) diff);
+    for (size_t i = 0; error && i < n; ++i) {
+        const double want = (double) h[0][i] + (double) h[1][i], e = (double) c[0][i] + (double) c[1][i] - want;
+        g_coded.most = std::max(g_coded.most, std::fabs(e));
+        g_coded.err += e * e;
+        g_coded.all += want * want;
+    }
 }
 
 // ---- the shared primitives the later models use: all-max, the FP32 / BF16 / INT8 sliced variants, the sequence-
@@ -724,7 +809,10 @@ void run_link(TpLink link, const char* name, bool bench) {
     for (int rows : {1, 2, 3, 9, 16, 17, 64, 65, 200})   // 65 and 200 rows: past the 64-row inbox, in pieces
         check_f32(p, d, rows, 100u + (uint32_t) rows);
     for (int rows : {300, 3800, 4096, 4097, 5000, 8192, 9000})
-        for (bool prod : {false, true}) check_sliced(p, d, rows, prod, 7000u + (uint32_t) rows);
+        for (bool prod : {false, true}) {
+            check_sliced(p, d, rows, prod, 7000u + (uint32_t) rows);
+            check_packed(p, d, rows, prod, 7500u + (uint32_t) rows, true);
+        }
     std::printf("%s: parity %s\n", p.name, fails == f0 ? "ok" : "FAILED");
     run_shared(p, d);
     // stress: mixed sizes, random delays on either rank, decode and prompt calls interleaved
@@ -736,7 +824,9 @@ void run_link(TpLink link, const char* name, bool bench) {
         const bool on0 = rng() & 1;
         if (rng() % 8 == 0 || one_card) {
             const int rows = 257 + (int) (rng() % 8000);
-            check_sliced(p, d, rows, rng() & 1, (uint32_t) i, nullptr, on0 ? dl : 0, on0 ? 0 : dl);
+            const bool prod = rng() & 1;
+            if (rng() & 1) check_sliced(p, d, rows, prod, (uint32_t) i, nullptr, on0 ? dl : 0, on0 ? 0 : dl);
+            else check_packed(p, d, rows, prod, (uint32_t) i, false, on0 ? dl : 0, on0 ? 0 : dl);
         } else {
             const int rows = 1 + (int) (rng() % 128);
             check_f32(p, d, rows, (uint32_t) i, on0 ? dl : 0, on0 ? 0 : dl);
@@ -744,37 +834,42 @@ void run_link(TpLink link, const char* name, bool bench) {
     }
     std::printf("%s: stress %s\n", p.name, fails == f1 ? "ok" : "FAILED");
     const int f2 = fails;
-    for (int mode = 0; mode < 3; ++mode) {   // 0: host abort (decode), 1: host abort (sliced), 2: decode timeout
+    for (int mode = 0; mode < 4; ++mode) {   // 0: host abort (decode), 1: (sliced), 2: decode timeout, 3: host abort (packed)
         d[0].ensure(0, (size_t) 64 * N);
         CK(cudaSetDevice(g_dev[0]));
         const auto t0 = std::chrono::steady_clock::now();
         std::thread raiser;
-        if (mode < 2) raiser = std::thread([&] {
+        if (mode != 2) raiser = std::thread([&] {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
             tp_sync_abort(p.dec[0]);
             tp_sync_abort(p.pf[0]);
+            tp_sync_abort(p.pk[0]);
         });
         if (mode == 1) {
             const TpSliced t = tp_sliced_begin(d[0].in, d[0].out16, 300, N, p.pf[0], p.s[0]);
             if (t.live) fail("sliced begin alone did not see the abort", p.name, 0, 0);
+        } else if (mode == 3) {
+            const TpSliced t = tp_packed_begin(d[0].in, d[0].out16, 300, N, p.pk[0], p.s[0]);
+            if (t.live) fail("packed begin alone did not see the abort", p.name, 0, 0);
         } else {
             tp_allreduce_f32(d[0].in, d[0].out, 9 * N, p.dec[0], p.s[0]);
         }
         CK(cudaStreamSynchronize(p.s[0]));
         if (raiser.joinable()) raiser.join();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        TpSync* pair = mode == 1 ? p.pf : p.dec;
+        TpSync* pair = mode == 1 ? p.pf : mode == 3 ? p.pk : p.dec;
         if (!tp_sync_timed_out(pair[0]) || !tp_sync_timed_out(pair[1])) fail("the failure is not reported", p.name, mode, 0);
         std::string e;
-        if (!tp_sync_recover(p.dec, 5000, e) || !tp_sync_recover(p.pf, 5000, e)) {
+        if (!tp_sync_recover(p.dec, 5000, e) || !tp_sync_recover(p.pf, 5000, e) || !tp_sync_recover(p.pk, 5000, e)) {
             fail("recover", p.name, mode, 0);
             std::printf("    %s\n", e.c_str());
         }
         if (tp_sync_timed_out(pair[0])) fail("still failed after recover", p.name, mode, 0);
         std::printf("%s: %s ended after %.0f ms, reset\n", p.name,
-                    mode == 0 ? "host abort (decode)" : mode == 1 ? "host abort (sliced)" : "lone decode all-reduce", ms);
+                    mode == 0 ? "host abort (decode)" : mode == 1 ? "host abort (sliced)" : mode == 3 ? "host abort (packed)" : "lone decode all-reduce", ms);
         for (int i = 0; i < 100; ++i) {
-            if (i % 10 == 0) check_sliced(p, d, 257 + i * 80, i & 1, 900u + (uint32_t) i);
+            if (i % 20 == 0) check_sliced(p, d, 257 + i * 80, i & 1, 900u + (uint32_t) i);
+            else if (i % 20 == 10) check_packed(p, d, 257 + i * 80, i & 1, 900u + (uint32_t) i);
             else check_f32(p, d, 1 + i % 64, 500u + (uint32_t) i);
         }
     }
@@ -813,27 +908,33 @@ void run_link(TpLink link, const char* name, bool bench) {
             std::printf("%s: bench decode all-reduce T=%d: %.2f us\n", p.name, rows, best);
         }
         const int rows = 8192;
-        double best = 1e30;
-        for (int rep = 0; rep < 5; ++rep) {
-            for (int r = 0; r < 2; ++r) d[r].ensure(r, (size_t) rows * N);
-            std::atomic<double> us{0};
-            both([&](int r) {
-                CK(cudaStreamSynchronize(p.s[r]));
-                const auto a = std::chrono::steady_clock::now();
-                const TpSliced t = tp_sliced_begin(d[r].in, d[r].out16, rows, N, p.pf[r], p.s[r]);
-                for (int sl = 0; sl < t.slices; ++sl) tp_sliced_slice(t, sl, p.pf[r], p.s[r]);
-                tp_sliced_end(t, p.pf[r], p.s[r]);
-                CK(cudaStreamSynchronize(p.s[r]));
-                if (r == 0) us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count();
-            });
-            best = std::min(best, us.load());
+        for (bool packed : {false, true}) {
+            double best = 1e30;
+            for (int rep = 0; rep < 5; ++rep) {
+                for (int r = 0; r < 2; ++r) d[r].ensure(r, (size_t) rows * N);
+                std::atomic<double> us{0};
+                both([&](int r) {
+                    TpSync& ps = packed ? p.pk[r] : p.pf[r];
+                    CK(cudaStreamSynchronize(p.s[r]));
+                    const auto a = std::chrono::steady_clock::now();
+                    const TpSliced t = packed ? tp_packed_begin(d[r].in, d[r].out16, rows, N, ps, p.s[r])
+                                              : tp_sliced_begin(d[r].in, d[r].out16, rows, N, ps, p.s[r]);
+                    for (int sl = 0; sl < t.slices; ++sl)
+                        packed ? tp_packed_slice(t, sl, ps, p.s[r]) : tp_sliced_slice(t, sl, ps, p.s[r]);
+                    if (packed) tp_packed_end(t, ps, p.s[r]);
+                    else tp_sliced_end(t, ps, p.s[r]);
+                    CK(cudaStreamSynchronize(p.s[r]));
+                    if (r == 0) us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - a).count();
+                });
+                best = std::min(best, us.load());
+            }
+            // each rank: its packed partial out, or half the FP32 partial and half the BF16 sums
+            const double bytes = packed ? (double) rows * (double) basalt::kernels::tp_row_bytes(N) : (double) rows * N * 3.0;
+            const double plain = plain_copy_us(p, (size_t) bytes);
+            std::printf("%s: bench plain copy %.0f MB: %.0f us, %.1f GB/s each way\n", p.name, bytes / 1e6, plain, bytes / plain / 1e3);
+            std::printf("%s: bench %s all-reduce %d rows: %.0f us, %.1f GB/s each way (%.0f%% of the plain copy)\n", p.name,
+                        packed ? "packed" : "sliced", rows, best, bytes / best / 1e3, 100.0 * plain / best);
         }
-        const double bytes = (double) rows * N * 3.0;   // each rank: half the FP32 partial out, half the BF16 sums out
-        const double plain = plain_copy_us(p, (size_t) bytes);
-        std::printf("%s: bench plain copy %.0f MB: %.0f us, %.1f GB/s each way\n", p.name, bytes / 1e6, plain,
-                    bytes / plain / 1e3);
-        std::printf("%s: bench sliced all-reduce %d rows: %.0f us, %.1f GB/s each way (%.0f%% of the plain copy)\n",
-                    p.name, rows, best, bytes / best / 1e3, 100.0 * plain / best);
     }
     for (int r = 0; r < 2; ++r) d[r].release(r);
     p.close();
@@ -860,6 +961,7 @@ int main(int argc, char** argv) {
         if (tp_link_choose(0, 1, "p2p", l, err)) run_link(TpLink::P2P, tp_link_name(TpLink::P2P), bench);
         else std::printf("p2p: not available (%s)\n", err.c_str());
     }
+    std::printf("packed sums against the exact sums: max abs %.3e, rms relative %.3e\n", g_coded.most, std::sqrt(g_coded.err / g_coded.all));
     std::printf("tp_allreduce_parity: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }

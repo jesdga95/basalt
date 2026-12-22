@@ -299,7 +299,7 @@ int Engine::init_prompt() {
         const int64_t pf_sliced_elems = pf_rows * (int64_t) g.n_embd;
         const int pf_f32_elems = tp_pf_f32_elems(o.prefill_chunk);
         if (!basalt::kernels::tp_sync_alloc(tp.dec_sync, 0, tp.dev, dec_max_elems, 0, tp.link, err) ||
-            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err)) {
+            !basalt::kernels::tp_sync_alloc(tp.pf_sync, 0, tp.dev, pf_f32_elems, pf_sliced_elems, tp.link, err, false, true)) {
             basalt::log::error("basalt serve", "TP=2 sync init failed: %s", err.c_str());
             return 1;
         }
