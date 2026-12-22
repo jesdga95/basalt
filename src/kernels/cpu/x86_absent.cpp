@@ -47,6 +47,9 @@ void quantize_q8_K_avx2(const float*, void*, int64_t) { absent("quantize_q8_K_av
 void iq512_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq512_gu_rows");
 }
+void iq512_novbmi_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
+    absent("iq512_novbmi_gu_rows");
+}
 void iq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("iq512_rows"); }
 void iq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("iq256_gu_rows");
@@ -99,6 +102,9 @@ void mxfp4_512_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const
 }
 void mxfp4_512_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("mxfp4_512_down_rows");
+}
+void mxfp4_512_sparse_down_rows(const uint8_t*, int, int, const float* const*, int, float* const*, int, int) {
+    absent("mxfp4_512_sparse_down_rows");
 }
 
 void kq256_gu_rows(int, const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int) {

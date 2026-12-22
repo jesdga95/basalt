@@ -678,6 +678,8 @@ bool i8_wide_identity(const Case& a, const Case* b, cudaStream_t s) {
         for (int offset : {4, 8, 12}) {
             auto* shifted = static_cast<uint8_t*>(xq) + (TM / 2) * qcol + offset;
             if (!ck(cudaMemcpyAsync(shifted, xq, cols * qcol, cudaMemcpyDeviceToDevice, s), "shift q8_1")) return false;
+            for (int t = 2; t <= 8; ++t)
+                if (!check_window(shifted, t)) return false;
             if (!check_window(shifted, cols)) return false;
         }
     }

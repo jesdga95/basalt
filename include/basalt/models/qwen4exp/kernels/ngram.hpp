@@ -189,6 +189,9 @@ public:
     PleTable(const PleTable&) = delete;
     PleTable& operator=(const PleTable&) = delete;
 
+    /// Returns the raw byte length of `per_layer_token_embd.weight` in `gguf_path`, or 0 when unreadable or unrecognized.
+    static uint64_t table_bytes(const std::string& gguf_path);
+
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
@@ -207,11 +210,11 @@ public:
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
-    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin = true);
     /// Same result as `gather_batch`, but it issues and collects only its own request: it never touches the
     /// prefetch ring or the single-token slot, so a prompt read on another thread cannot collect, or wait on,
     /// the decode path's prefetches. Safe to call concurrently with the decode path's methods.
-    bool gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    bool gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin = true);
     /// Reads the rows of `n_tokens` tokens (16 each) into the reader's row cache and discards them, so a later
     /// `gather_rows` of the same rows is served from memory.  Direct mode only (no-op otherwise); the gathered
     /// values are unchanged.  Safe to call concurrently with `gather_rows`.

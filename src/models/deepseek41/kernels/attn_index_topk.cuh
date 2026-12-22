@@ -356,22 +356,6 @@ __global__ void __launch_bounds__(kTopkThreads) topk_kernel(const float* __restr
     topk_block(s, n, K, out + (size_t) t * out_ld, out_ld, out_n + t);
 }
 
-// Level-2 compact top-k: reads compact scores[t * n_comp + 0..n_cand) and maps winning indices back to row IDs.
-__global__ void __launch_bounds__(kTopkThreads) topk_l2_kernel(
-    const float* __restrict__ scores, int n_comp, int K, int32_t* __restrict__ out, int out_ld,
-    int32_t* __restrict__ out_n, const int32_t* __restrict__ pos, int ratio, int block_size,
-    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n) {
-    const int t = blockIdx.x;
-    const int nv = (pos[t] + 1) / ratio;
-    const int n_blk = (n_comp + block_size - 1) / block_size;
-    const int cn = cand_n[t];
-    const float* s = scores + (size_t) t * n_comp;
-    const bool all_blks = cn >= n_blk;
-    topk_block_impl(s, all_blks ? min(nv, n_comp) : (cn * block_size), K,
-                    out + (size_t) t * out_ld, out_ld, out_n + t,
-                    all_blks ? nullptr : (cand_ids + (size_t) t * kMaxCandBlocks), block_size);
-}
-
 
 // ---- top-k of each token over many blocks ----------------------------------------------------------------------
 //
@@ -442,42 +426,53 @@ __device__ __forceinline__ int pick_bin(int c, int need, uint32_t prefix, int sh
 }
 
 __device__ void topk_one(const float* __restrict__ s, int n, int K, int32_t* __restrict__ out, int out_ld,
-                         int32_t* __restrict__ out_n) {
+                         int32_t* __restrict__ out_n, const int32_t* __restrict__ cids = nullptr, int block_size = 1,
+                         bool sort_out = false) {
     __shared__ uint32_t wh[kOneWarps][256];
     __shared__ int ws[kOneWarps];
     __shared__ uint32_t s_prefix;
     __shared__ int s_need, s_all, s_cnt;
     const int warp = threadIdx.x >> 5;
-    if (threadIdx.x == 0) {
-        s_prefix = 0;
-        s_need = K;
-        s_all = 0;
-    }
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - 8 * pass;
-        for (int i = threadIdx.x; i < kOneWarps * 256; i += kOneThreads) (&wh[0][0])[i] = 0;
-        __syncthreads();
-        if (s_all) break;
-        const uint32_t prefix = s_prefix;
-#pragma unroll 4
-        for (int i = threadIdx.x; i < n; i += kOneThreads) {
-            const float v = s[i];
-            if (!(v > -INFINITY)) continue;
-            const uint32_t key = order_key(v);
-            if (pass == 0 || (key >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&wh[warp][(key >> shift) & 255], 1u);
+    bool all = n <= K;
+    uint32_t thr = 0u;
+    int need_eq = 0;
+    if (!all) {
+        if (threadIdx.x == 0) {
+            s_prefix = 0;
+            s_need = K;
+            s_all = 0;
         }
         __syncthreads();
-        // bin b's count: the warps' histograms summed
-        int c = 0;
-        if (threadIdx.x < 256)
-            for (int w = 0; w < kOneWarps; ++w) c += (int) wh[w][threadIdx.x];
-        const int rows = pick_bin(c, s_need, prefix, shift, s_prefix, s_need, ws);
-        // pass 0 counted every valid row: all of them are kept when they are at most K
-        if (pass == 0 && threadIdx.x == 0 && rows <= K) s_all = 1;
+        for (int pass = 0; pass < 4; ++pass) {
+            if (s_all) break;
+            const int shift = 24 - 8 * pass;
+            for (int i = threadIdx.x; i < kOneWarps * 256; i += kOneThreads) (&wh[0][0])[i] = 0;
+            __syncthreads();
+            const uint32_t prefix = s_prefix;
+#pragma unroll 4
+            for (int i = threadIdx.x; i < n; i += kOneThreads) {
+                const float v = s[i];
+                if (!(v > -INFINITY)) continue;
+                const uint32_t key = order_key(v);
+                if (pass == 0 || (key >> (shift + 8)) == (prefix >> (shift + 8))) atomicAdd(&wh[warp][(key >> shift) & 255], 1u);
+            }
+            __syncthreads();
+            // bin b's count: the warps' histograms summed
+            int c = 0;
+            if (threadIdx.x < 256)
+                for (int w = 0; w < kOneWarps; ++w) c += (int) wh[w][threadIdx.x];
+            const int rows = pick_bin(c, s_need, prefix, shift, s_prefix, s_need, ws);
+            // pass 0 counted every valid row: all of them are kept when they are at most K
+            if (pass == 0 && rows <= K) {
+                if (threadIdx.x == 0) s_all = 1;
+                __syncthreads();
+                break;
+            }
+        }
+        all = s_all != 0;
+        thr = s_prefix;
+        need_eq = all ? 0 : s_need;
     }
-    const bool all = s_all != 0;
-    const uint32_t thr = s_prefix;
-    const int need_eq = all ? 0 : s_need;
     // each thread's run of rows: its rows above the threshold (every valid one when all are kept) and equal to it
     const int run = (n + kOneThreads - 1) / kOneThreads;
     const int r0 = min(n, (int) threadIdx.x * run), r1 = min(n, r0 + run);
@@ -494,22 +489,74 @@ __device__ void topk_one(const float* __restrict__ s, int n, int K, int32_t* __r
     const int gt_before = one_scan(gt, gt_total, ws);
     const int eq_before = one_scan(eq, eq_total, ws);
     int o = gt_before + min(eq_before, need_eq), r = eq_before;
+    auto map_id = [&](int i) { return cids ? cids[i / block_size] * block_size + (i % block_size) : i; };
+    int32_t* dst = sort_out ? reinterpret_cast<int32_t*>(&wh[0][0]) : out;
 #pragma unroll 4
     for (int i = r0; i < r1; ++i) {
         const float v = s[i];
         if (!(v > -INFINITY)) continue;
         const uint32_t key = order_key(v);
-        if (all || key > thr) out[o++] = i;
+        if (all || key > thr) dst[o++] = map_id(i);
         else if (key == thr) {
-            if (r < need_eq) out[o++] = i;
+            if (r < need_eq) dst[o++] = map_id(i);
             ++r;
         }
     }
     if (threadIdx.x == 0) s_cnt = gt_total + min(eq_total, need_eq);
     __syncthreads();
     const int cnt = s_cnt;
+    if (sort_out) {
+        int N = 1;
+        while (N < cnt) N <<= 1;
+        for (int i = cnt + (int) threadIdx.x; i < N; i += kOneThreads) dst[i] = INT32_MAX;
+        __syncthreads();
+        for (int k = 2; k <= N; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = (int) threadIdx.x; i < N; i += kOneThreads) {
+                    const int ix = i ^ j;
+                    if (ix > i) {
+                        const bool up = (i & k) == 0;
+                        const int a = dst[i], b = dst[ix];
+                        if ((a > b) == up) { dst[i] = b; dst[ix] = a; }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (int i = (int) threadIdx.x; i < cnt; i += kOneThreads) out[i] = dst[i];
+    }
     for (int i = cnt + threadIdx.x; i < out_ld; i += kOneThreads) out[i] = -1;
     if (threadIdx.x == 0) *out_n = cnt;
+}
+
+// Level-2 compact top-k: reads compact scores[t * n_comp + 0..n_cand) and maps winning indices back to row IDs.
+// Uses topk_one directly; only sorts output in shared memory when cand_ids are not strictly ascending.
+__global__ void __launch_bounds__(kTopkThreads) topk_l2_kernel(
+    const float* __restrict__ scores, int n_comp, int K, int32_t* __restrict__ out, int out_ld,
+    int32_t* __restrict__ out_n, const int32_t* __restrict__ pos, int ratio, int block_size,
+    const int32_t* __restrict__ cand_ids, const int32_t* __restrict__ cand_n) {
+    const int t = blockIdx.x;
+    const int nv = (pos[t] + 1) / ratio;
+    const int n_blk = (n_comp + block_size - 1) / block_size;
+    const int cn = cand_n[t];
+    const float* s = scores + (size_t) t * n_comp;
+    const bool all_blks = cn >= n_blk;
+    const int n_rows = all_blks ? min(nv, n_comp) : (cn * block_size);
+    const int32_t* cids = all_blks ? nullptr : (cand_ids + (size_t) t * kMaxCandBlocks);
+    bool sorted = true;
+    if (cids && cn > 1) {
+        __shared__ int s_sorted;
+        if (threadIdx.x < 32) {
+            bool ok = true;
+            for (int i = (int) threadIdx.x + 1; i < cn; i += 32)
+                if (cids[i] <= cids[i - 1]) ok = false;
+            ok = __all_sync(0xffffffffu, ok);
+            if (threadIdx.x == 0) s_sorted = ok ? 1 : 0;
+        }
+        __syncthreads();
+        sorted = s_sorted != 0;
+    }
+    topk_one(s, n_rows, K, out + (size_t) t * out_ld, out_ld, out_n + t, cids, block_size, !sorted);
 }
 
 // The same result as topk_kernel, which walks every row from one block. Each pass narrows the threshold by one byte of the

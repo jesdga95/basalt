@@ -224,7 +224,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
                     seen_carveouts.push_back(norm_id);
                     carveout_total_gib += carveout_gib;
                 }
-                g.power_enforced_w = o.power_label.empty() ? -1 : std::atof(o.power_label.c_str());
+                g.power_enforced_w = o.community_power_w;
                 g.pcie_gen = g.pcie_width = -1;   // no PCIe link: NVML's answer for one is not a link
                 if (g.power_enforced_w <= 0) {
                     gpu_err = "the GPU at " + id + " is integrated and NVML reads no power limit for it: pass --power-label W "
@@ -526,7 +526,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         std::printf("\nCOMMUNITY ROW:\n%s\n", (added ? edit.row_text : community_row).c_str());
         std::fflush(stdout);
         if (added && edit.replaced) {
-            basalt::log::info("basalt-bench", "%s already held a run of this setup (submitter, model, quant, GPUs, CPU, RAM, system): it was overwritten",
+            basalt::log::info("basalt-bench", "%s already held a run of this setup (submitter, model, quant, GPUs, mode, shares, CPU, RAM, system): it was overwritten",
                               edit.path.c_str());
             if (!edit.notes.empty())
                 basalt::log::info("basalt-bench", "its notes were kept: \"%s\". Check they still apply to this run", edit.notes.c_str());

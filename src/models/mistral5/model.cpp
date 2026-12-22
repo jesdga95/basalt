@@ -20,6 +20,8 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mx_screen.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
 #include "basalt/model/flag_defaults.hpp"
@@ -529,6 +531,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     core::ExpertTierSpec s;
     s.area = "basalt mistral5";
     s.name = "mistral5";
+    s.lead_quantizer = true;   // the decode experts' activations: bk::native_quantize_q8_1 (session_forward.cpp)
     s.n_layers = layers;
     s.n_expert = g.n_expert;
     s.top_k = g.n_used;
@@ -582,6 +585,11 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.profile_layer_lo = 0;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
+    s.sparse_down = true;
+    // The final layer is the drafter. Its weights keep the pack layout.
+    if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&
+        g.n_expert == 512 && g.n_used == 10 && (req.expert_cache <= 0 || req.diag_tier_frozen))
+        s.mxfp4_sector_layers = g.n_moe;
     if (cudaHostAlloc((void**) &tier_rows_, (size_t) window_rows() * g.n_used * g.n_latent * sizeof(float),
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
@@ -598,14 +606,59 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     return true;
 }
 
+bool Mistral5Model::pack_paired_downs(std::string& err) {
+    if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
+    namespace mx = basalt::prefill::mxfp8;
+    auto fits = [](const Mx8& m) {
+        if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+        return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
+    };
+    size_t max_b = 0;
+    auto check_m = [&](const Mx8& m) {
+        if (fits(m)) max_b = std::max(max_b, mx8_bytes(m.rows, m.K));
+    };
+    for (const BlockWeights& b : blocks_) {
+        if (b.b.kind == Kind::Mlp) check_m(b.down);
+        if (b.moe.layer >= 0) check_m(b.moe.sh_down);
+    }
+    if (mtp_) check_m(mtp_w_.moe.sh_down);
+    if (max_b == 0) return true;
+    void* scr = nullptr;
+    const size_t sb = max_b + 64;
+    if (cudaMalloc(&scr, sb) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "out of device memory packing paired MXFP8 down weights";
+        return false;
+    }
+    bool ok = true;
+    auto pack_m = [&](Mx8& m) {
+        if (!ok || !fits(m)) return;
+        bool packed = false;
+        if (!kernels::native_mxfp8_pairs(const_cast<uint8_t*>(m.w), (int) m.K, scr, sb, packed)) {
+            err = "paired MXFP8 down pack failed";
+            ok = false;
+            return;
+        }
+        m.paired = packed;
+    };
+    for (BlockWeights& b : blocks_) {
+        if (b.b.kind == Kind::Mlp) pack_m(b.down);
+        if (b.moe.layer >= 0) pack_m(b.moe.sh_down);
+    }
+    if (mtp_) pack_m(mtp_w_.moe.sh_down);
+    cudaFree(scr);
+    return ok;
+}
+
 model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
     if (!tier_->attach(err) || !(experts_ = TierExperts::make(*this, *tier_, tier_rows_, err)))
         return {model::Status::Error, "mistral5: " + err};
-    // With homes on the card nothing can be lent, so the KV growth keeps the prompt's room free beside them. Copies-only,
-    // a prompt borrows the copies (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts
-    // the card holds no copy of now: copies beside the homes that a shrink drops free far more than their staging takes
-    // (every layer against two).
+    if (!pack_paired_downs(err)) return {model::Status::Error, "mistral5: " + err};
+    // With homes on the card nothing can be lent, so KV growth tries to keep the prompt's room free beside them (and
+    // drops this reserve down to free_floor() before refusing a conversation). Copies-only, a prompt borrows the copies
+    // (PromptPath::begin) and the floor stays the tier's own. The staging counts the experts the card holds no copy of
+    // now: copies beside the homes that a shrink drops free far more than their staging takes (every layer against two).
     prompt_reserve_bytes_ = 0;
     if (tier_->main_card_homes() > 0) {
         int max_off = 0;
