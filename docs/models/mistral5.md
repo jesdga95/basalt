@@ -100,6 +100,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
+- **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
+  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. After restoring a system prompt of at least 256 tokens, the server
+  saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
+  question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
+  prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
@@ -158,8 +163,9 @@ rate that falls with the length.
 
 ## Two cards
 
-`--gpu-mode peer` puts the experts' blocks of layers on up to five peer cards beside the main one; the speed tables below
-use one peer. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
+`--gpu-mode peer` puts the experts on up to five peer cards beside the main one; the speed tables below use one peer. With
+one peer it holds every layer's experts it has room for. With two or more, each peer holds a share of every layer's experts, the
+bytes it would hold in a block of layers, so a layer's work runs on all the peers at once. A layer split (`--gpu-mode split`) is not available, and a start that asks for it or for a seventh card is refused.
 A peer trades activations with the main card over PCIe on every token, so its link sets what it adds: the tables below have
 both cards on PCIe 5.0 x8, where the peer adds about 7% to conversation decode, and a [community run](../community.md) with the
 peer on PCIe 4.0 x4 (6.8 GB/s) decoded 17% slower than the main card alone.
@@ -180,6 +186,10 @@ are copied to the main card at about half the rate in every prompt chunk and kee
 one peer and the default `--peer-reserve-mib`, the start leaves the peer enough extra headroom for the limit to cover the RAM
 tier, or as much of it as the host budget allows (the log line `peer headroom for prompt copies: N MiB extra`). On two 16 GB
 cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-reserve-mib` is used as given.
+
+With ample RAM the main card holds copies only, made from RAM. Beside a peer, RAM also holds the hottest experts the peer homes, as many a
+layer as the main card has copy slots and the free RAM at the start has room for, so every copy slot fills and the main card serves more
+lookups itself. That takes more RAM (the start line "RAM expert tier" gives it); a start with less free RAM holds fewer, and says so.
 
 ## Flags
 
