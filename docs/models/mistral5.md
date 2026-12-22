@@ -64,7 +64,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
   once for the pass while each chunk keeps its own residual streams and positions. If even one chunk cannot fit,
   the engine halves its width and tries to fit the extra streams again at that width.
-  A final tail of up to 320 rows stays on the decode windows.
+  A final tail of up to 320 rows stays on the decode windows (32 for fully resident TP2).
   A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
   chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
@@ -85,7 +85,9 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 
 - **Decode:** the card computes its resident experts from a table of their weights. When all experts are on the main
   card, windows skip the host hand-off and the copy of routing choices to the CPU. If the tier gives up slots,
-  subsequent windows resume the hand-off as needed. Rows routed to the CPU pool go
+  subsequent windows resume the hand-off as needed. Fully resident windows count one hit per selected
+  expert per verification row, including rejected rows. The host path counts each distinct expert once
+  per layer and window. Absolute lookup counts can therefore differ with drafting. Rows routed to the CPU pool go
   through mapped memory while the card computes its own. When there is room for copies, experts a conversation keeps
   routing to can replace cached copies of experts it stopped using.
 - **Prompt:** a chunk reads every expert on the card. Each layer's off-card experts are copied to staging on the card
@@ -102,6 +104,11 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384-row chunks run when more free memory is available. On a card where the reserve does not fit beside every
   expert, fewer experts keep VRAM homes and the rest move to RAM or the file tier; `--expert-cache` still caps the homes
   exactly. A card holding only copies keeps no such room: a prompt borrows the copies.
+- **Repeated documents** can use one extra checkpoint in a single text session with room for at least four checkpoints
+  (`--prompt-cache` at least 4) and `--prompt-cache-root` from 1 to 256. After restoring a system prompt of at least 256 tokens, the server
+  saves a repeated prefix of at least 256 more tokens when the changed suffix is 1 to 128 tokens long. A later
+  question can reuse that prefix if the tokens match exactly. This uses an existing cache slot and can change
+  prompt chunk boundaries, so reproducible mode skips the extra checkpoint.
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.

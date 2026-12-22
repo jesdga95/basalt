@@ -37,8 +37,6 @@ public:
     bool off_card() const;
     /// Every expert of every layer in the current tables resides on the main card.
     bool all_on_card() const;
-    /// Lookups in fully resident windows bypass the tier's host log. Every one is a hit.
-    int64_t resident_hits() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 

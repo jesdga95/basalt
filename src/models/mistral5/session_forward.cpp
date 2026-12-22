@@ -66,6 +66,11 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                 body(w_, rows, head, keys, true);
             } else {
+                // Keep only the active keys bucket's captured graphs so dead past buckets never pin VRAM.
+                bool stale_bucket = false;
+                for (const auto& kv : graphs_)
+                    if (single_window_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+                if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
                 core::CapturedGraph gr;
                 ok = gr.begin(stream_, err);
                 if (ok) {
@@ -79,7 +84,8 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
                 } else if (gr.status() == cudaErrorMemoryAllocation) {   // the graph found no device memory and nothing ran: run the window direct
                     (void) cudaGetLastError();
                     err.clear();
-                    graphs_.clear();
+                    (void) cudaStreamSynchronize(stream_);
+                    evict_graphs();
                     nocapture_.insert(key);
                     embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
                     body(w_, rows, head, keys, true);

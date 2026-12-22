@@ -213,9 +213,7 @@ Session::ExpertCounts Session::expert_counts() const {
     }
     const core::ExpertTier* t = m_.tier();
     if (!t) return {};
-    // Request statistics subtract two snapshots, even if the tier lent slots between them.
-    const int64_t resident = m_.experts()->resident_hits();
-    return {t->hits() + resident, t->lookups() + resident, t->offloaded(), t->file_lookups()};
+    return {t->hits(), t->lookups(), t->offloaded(), t->file_lookups()};
 }
 
 std::vector<Session::CardExperts> Session::experts_by_card() const {

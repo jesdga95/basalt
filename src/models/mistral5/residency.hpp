@@ -47,6 +47,8 @@ inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head
     return ((uint64_t) keys << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
 }
 
+inline int64_t single_window_graph_keys(uint64_t key) { return (int64_t) (key >> 17); }
+
 inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card) {
     key.push_back(any_head ? 1u : 0u);
     key.push_back(all_on_card ? 1u : 0u);
