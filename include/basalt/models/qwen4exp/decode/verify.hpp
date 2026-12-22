@@ -1,20 +1,26 @@
 // include/basalt/models/qwen4exp/decode/verify.hpp - the speculative VERIFY window.
 //
-// One captured graph runs the last accepted token and T-1 drafts at consecutive positions through all 48 layers.
-// Each argmax matches greedy decode bit for bit. Single-token kernels and their batched equivalents (exact MMVQ,
-// GDN, hit activation and CPU expert rows) preserve per-token arithmetic. The window reads dense weights once
-// and runs the union of missed experts on the CPU.
+// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48
+// layers in ONE captured graph, and the head's argmax is produced for every one of them.  Token t's argmax is
+// what plain greedy decode would produce after token t, BIT FOR BIT: every kernel here is either the single-token
+// kernel applied per token, or a multi-token kernel whose per-token arithmetic is the single-token kernel's
+// (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the multi-token CPU
+// expert rows).  So a draft is accepted exactly when greedy decode would have produced it.
 //
-// The window appends K/V and indexer keys for all T positions without changing GDN state. commit(n_keep)
-// replays the accepted inputs to advance GDN convolution and recurrence and restores PLE after token n_keep-1.
-// A rejected key may overwrite a slot still needed by this block, so commit restores the indexer tail snapshot
-// and appends only accepted keys. Later queries overwrite rejected K/V cells before reading them.
+// What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed
+// experts on the CPU.
+//
+// STATE.  The window appends K/V and indexer keys for all T positions and leaves the GDN state untouched.
+// `commit(n_keep)` then makes the first `n_keep` tokens permanent: the GDN conv history and recurrent state are
+// advanced by replaying those tokens from inputs the window stored, the indexer's key tail is restored from a
+// snapshot and the accepted keys re-appended (a rejected key can land in a slot the current block still needs),
+// and the PLE history is set to its snapshot after token n_keep-1.  K/V cells past the accepted prefix are simply
+// overwritten when those positions are processed again, before any query can read them.
 //
 // Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
 // selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
-#include "basalt/core/decode_host_timing.hpp"
 #include <functional>
 #include <cstdio>
 
@@ -24,6 +30,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/decode/verify_types.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -31,7 +38,6 @@
 
 #include <cuda_runtime.h>
 
-#include <array>
 #include <atomic>
 #include <chrono>
 #include <map>
@@ -48,69 +54,6 @@ class LoadPlan;
 class NativeHead;
 class PeerExperts;
 struct DecMoe;
-
-/// The CPU pool for a window: x_f (n_tok, n_embd), ids (n_tok, k) -> out (n_tok * k, n_embd), hit rows zeroed.
-using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k, float* out,
-                             int64_t layer);
-
-struct VerifyHits {
-    const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
-    const int32_t* h_res = nullptr;      ///< host [n_layers * n_expert] slot or -1 (when all >= 0 in stage: zero-doorbell)
-    const uint8_t* cache_base = nullptr; ///< slot 0 of the VRAM expert arena
-    const uint64_t* slot_off = nullptr;   // host per-slot offsets when slots differ in size (null: slot * blob)
-    int64_t n_slots = 0;   // how many (for the device copy)
-    int64_t blob = 0;
-};
-
-/// --profile: the GPU's idle time between a verify window and the draft round after it, and back (from globaltimer
-/// stamps of the window's first and last kernels and the drafter's), summed for profile_report.
-struct DecodeGaps {
-    unsigned long long verify_end = 0, draft_end = 0, verify_prev_end = 0;
-    double v2d = 0, d2v = 0, draft_gpu = 0;
-    long long n_v2d = 0, n_d2v = 0;
-    // host time between marks on the decode loop's path (mark(i) adds the time since the last mark to hms[i])
-    bool host_on = false;
-    double hms[32] = {};
-    std::chrono::steady_clock::time_point hlast{};
-    void mark(int i) {
-        DecodeHostTiming::mark(i);
-        if (!host_on) return;
-        const auto n = std::chrono::steady_clock::now();
-        if (i >= 0) hms[i] += std::chrono::duration<double, std::milli>(n - hlast).count();
-        hlast = n;
-    }
-};
-DecodeGaps& decode_gaps();
-
-/// --exp host_ev=1: stream events at the decode loop's graph launches (verify, commit, draft), resolved into GPU-side
-/// spans and idle gaps per window at the end of a request.
-struct DecodeEvents {
-    enum Kind { kVerifyPre, kVerifyPost, kCommitPre, kCommitPost, kDraftPre, kDraftPost, kRunEntry, kKinds };
-    bool on = false;
-    std::vector<cudaEvent_t> ev;     // [window * kKinds + kind]
-    std::vector<char> set;
-    size_t window = 0;
-    cudaEvent_t cal = nullptr;       // clock alignment: the host time of GPU time zero (ms)
-    double cal_host = 0;
-    std::vector<unsigned> tags;      // per window: what the host did around it (bit per kind of work)
-    void tag(unsigned bits) { if (on && window < tags.size()) tags[window] |= bits; }
-    std::vector<std::array<double, 10>> hs;   // per window: host times (ms) of the loop's stations
-    void stamp(int i) {
-        if (!on || window >= hs.size()) return;
-        hs[window][(size_t) i] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    }
-    void enable(size_t max_windows);
-    void next_window() { if (on) ++window; }
-    void record(Kind k, cudaStream_t s, size_t ahead = 0);
-    /// per-window medians and means (ms) of the spans and gaps; clears the trace
-    std::string report();
-};
-DecodeEvents& decode_events();
-
-/// The routed-expert counts of every verifier's zero-doorbell windows, summed into `out` ([n] counts, n = n_layers *
-/// n_expert; they only grow, wrapping at 2^32: a reader takes differences). False when no verifier keeps them. Copied
-/// on a stream of its own, beside any window in flight.
-bool route_tally_read(int64_t n, std::vector<uint32_t>& out);
 
 class Verifier {
 public:
@@ -135,31 +78,25 @@ public:
         }
         return n;
     }
-    /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
-    /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
+    /// Zero-doorbell graphs mask padded rows to reuse buckets. CPU experts require exact row counts.
     int batch_graph_rows(int R) const {
         return ar_on() ? batch_graph_bucket(R, max_t_) : R;
     }
     uint64_t batch_graph_charge() const;
-    /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
-    /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
+    /// Optional callback to free bytes above the VRAM reserve before on-demand graph capture.
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
     Verifier() = default;
     ~Verifier();
-    /// Frees the window's device graphs and arenas, so the card's room is back. The window cannot run again after it.
-    /// Each card's memory is freed on that card.
+    /// Free graphs and arenas on their owning cards. The verifier cannot run again.
     void give_back();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
-    /// The peer expert tier the window drives itself (persistent kernel, mapped rings) instead of the pool launching it
-    /// per layer.  Before init.
+    /// Before init, assign the expert tier that the verifier drives through a persistent kernel and mapped rings.
     void set_peer(PeerExperts* peer) { peer_ = peer; }
-    /// A further peer card's expert tier, served like the first by a persistent kernel of its own (its own ring,
-    /// doorbell and done word); only with the device-planned MoE tail.  Before init, after set_peer.
+    /// After set_peer and before init, add a peer with its own ring and kernel for the device-planned MoE tail.
     void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }
-    /// The CPU pool and the expert source the window's CPU tier runs on: between doorbells the parked workers predict
-    /// the next layer's CPU experts (its router on this layer's FFN input) and read the likeliest into their caches.
-    /// Before init; only with the device-planned MoE tail.
+    /// Before init, enable CPU expert prefetch for the device-planned tail. Between doorbells, parked workers use
+    /// the current FFN input to predict which experts the next layer will need.
     void set_cpu_warm(basalt::kernels::cpu::ExpertPool* pool, ExpertSource* src) { warm_pool_ = pool; warm_src_ = src; }
     /// Stops the warm-up batch if one is live.
     void stop_cpu_warm() { if (warm_pool_ != nullptr) warm_pool_->idle_stop(); }
@@ -188,26 +125,24 @@ public:
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err, int max_seg = basalt::kernels::kSegMaxT,
               int max_solo = basalt::kernels::kVerifySegMaxT);
-    /// The device arena init carves for windows of up to max_t rows over a session of `max_cells` cells and `k` routed
-    /// experts a token, with a head of this form (null: none) and `n_vocab` rows: what a start sizes its expert cache
-    /// beside, and what --gpu-plan counts, from the pack and the flags alone.
+    /// Device bytes for one session with max_cells cells, max_t rows and k experts per token. Both startup cache
+    /// sizing and --gpu-plan use this estimate from the model geometry, head format and flags.
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
                                 int64_t max_cells, int max_t);
-    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
-    /// rows with `k` routed experts a token.
+    /// Device bytes for the additional sessions in init_slots, with max_t rows and k experts per token.
     static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
-    /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
-    /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
+    /// Load kernel modules and tables before measuring free memory for the expert cache.
     static void prepare_device();
-    /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
-    /// kVerifyMaxT only bounds the graphs, not this verifier.
+    /// The planner must respect this verifier's capacity even when kVerifyMaxT is larger.
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
-    /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
+    /// Additional complete series width, captured on first use in a lone slot.
+    void enable_series() { allow_series_ = true; }
+    int series_rows() const { return series_rows_; }
+    /// Startup widths 1 through solo_max_t size the split vocabulary head. The series graph is separate.
     int solo_max_t() const { return max_t_ < solo_max_t_ ? max_t_ : solo_max_t_; }
-    /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
-    /// experts on the host).
+    /// Maximum rows planned on the device. The host plans larger windows, or all windows if zero.
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
     // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
     // Solo windows of more rows than the tail holds plan on the host; segmented windows have a device row limit.
@@ -734,6 +669,8 @@ private:
     bool head_on_ = false;
     int max_t_ = 0;
     int batch_seg_max_ = basalt::kernels::kSegMaxT;   // the widest segment a batch window commits (its slot window, at most kSegMaxT)
+    bool allow_series_ = false;
+    int series_rows_ = 0;
     int solo_max_t_ = basalt::kernels::kVerifySegMaxT;   // the widest solo window (the session's spec, at most kVerifySegMaxT)
     int last_t_ = 0;
     int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
