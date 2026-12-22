@@ -132,11 +132,17 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                           o.vram_reserve_given ? std::to_string(o.vram_reserve_mib).c_str() : "unset (the model's default)");
     }
     // a split hands a window's activations from one card to the next and a peer reads its experts device to device: both
-    // want peer access, which every pair opts into once per process
+    // want verified peer access, which every pair opts into once per process unless --no-p2p or BASALT_NO_P2P is set
+    basalt::core::set_peer_access_disabled(o.no_p2p);
     if (gc.cards.size() > 1) {
-        int tried = 0;
-        const int pairs = basalt::core::enable_peer_access((int) gc.cards.size(), tried);
-        if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
+        if (basalt::core::peer_access_disabled()) {
+            basalt::log::info("basalt", "peer access: disabled (%s); card-to-card copies will stage through host memory",
+                              o.no_p2p ? "--no-p2p" : "BASALT_NO_P2P");
+        } else {
+            int tried = 0;
+            const int pairs = basalt::core::enable_peer_access((int) gc.cards.size(), tried);
+            if (tried > 0) basalt::log::info("basalt", "peer access: %d of %d ordered pairs enabled", pairs, tried);
+        }
     }
     // Pre-allocate the 64-byte mapped wait-abort word on each chosen card before model loading claims VRAM/pinned RAM.
     // An opted-in model sets its stack limit before the load measures VRAM.

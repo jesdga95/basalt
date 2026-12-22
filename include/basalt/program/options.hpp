@@ -112,10 +112,11 @@ struct CommonOptions {
     int64_t ram_reserve_mib = model::flag_default::ram_reserve_mib;
     std::vector<int64_t> eos_ids;
     /// --gpu, --gpu-mode, --gpu-share: the cards this run uses, what they do together and their shares (gpu_select.hpp);
-    /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.
+    /// empty = GPU 0 alone.  --gpu-plan prints the choice and exits.  --no-p2p disables CUDA peer access.
     std::string gpu, gpu_mode, gpu_share;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
+    bool no_p2p = false;               ///< --no-p2p: disable CUDA peer-to-peer access; stage card-to-card copies via host memory
     /// --plan-reclaim-mib: memory --gpu-plan counts as free on top of the driver's figure, per card (a running server the
     /// planned start replaces holds it now)
     std::vector<GpuReclaim> plan_reclaim;

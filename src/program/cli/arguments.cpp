@@ -120,6 +120,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::gpu: o.gpu = text; break;
     case Flag::gpu_mode: o.gpu_mode = text; break;
     case Flag::gpu_share: o.gpu_share = text; break;
+    case Flag::no_p2p: o.no_p2p = true; break;
     case Flag::gpu_plan: o.gpu_plan = true; break;
     case Flag::plan_reclaim_mib: {
         std::string e;
