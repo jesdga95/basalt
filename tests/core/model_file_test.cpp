@@ -3,6 +3,7 @@
 // text, and the hc8 table round trip.  No model, no GPU.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/model_file.hpp"
+#include "basalt/platform/sha256.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/platform/file.hpp"
 
@@ -17,6 +18,7 @@
 
 namespace fs = std::filesystem;
 using namespace basalt::core;
+namespace bp = basalt::platform;
 
 namespace {
 int g_fail = 0;
@@ -53,6 +55,7 @@ std::string write_model(const fs::path& path, const std::vector<Sec>& secs, bool
         std::memcpy(e.name, secs[i].name.data(), secs[i].name.size());
         e.offset = off;
         e.bytes = secs[i].data.size();
+        bp::sha256(secs[i].data.data(), secs[i].data.size(), e.sha256);
         std::memcpy(file.data() + sizeof h + i * sizeof e, &e, sizeof e);
     }
     h.file_bytes = file.size();
@@ -100,6 +103,7 @@ void write_parts(const fs::path& first, const std::vector<PartSec>& secs, unsign
         e.offset = off;
         e.bytes = ps.data.size();
         e.part = ps.part;
+        bp::sha256(ps.data.data(), ps.data.size(), e.sha256);
         entries.push_back(e);
     }
     for (unsigned k = 0; k < n_parts; ++k) {
@@ -419,6 +423,75 @@ int main() {
         const bool solo_ok = sm.open(solo, e2);
         check(solo_ok && sm.part_paths().size() == 1 && sm.range("gguf").path == solo && sm.pack_bytes() == sm.file_bytes(),
               "a one-file pack is a one-part pack: " + e2);
+    }
+
+    // ---- the container's digest checks (sha256.hpp + ModelFile::open)
+    {
+        TempDir pd;
+        auto refusal = [](const std::string& path, bool allow) {
+            ModelFile f;
+            std::string e;
+            return f.open(path, e, allow) ? std::string() : e;
+        };
+        uint8_t d[32];
+        bp::sha256("abc", 3, d);
+        const char* hex = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        bool hex_ok = true;
+        for (int k = 0; k < 32; ++k) {
+            char t[3];
+            std::snprintf(t, sizeof t, "%02x", d[k]);
+            if (t[0] != hex[k * 2] || t[1] != hex[k * 2 + 1]) hex_ok = false;
+        }
+        check(hex_ok, "sha256: the \"abc\" vector");
+        bp::Sha256 h;
+        uint8_t d2[32];
+        h.update("ab", 2);
+        h.update("c", 1);
+        h.finish(d2);
+        bp::sha256("abc", 3, d);
+        check(std::memcmp(d, d2, 32) == 0, "sha256: streaming equals one-shot");
+
+        auto reject = [&](const std::string& name, const std::string& want_sub, const std::string& what) {
+            const std::string f = write_model(pd.path / name, {{"meta", meta}, {"dense", std::string(4096, 'x')}});
+            std::string body;
+            {
+                std::ifstream in(f, std::ios::binary);
+                body.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            }
+            if (name.find("tail") != std::string::npos) body += "junk-junk-junk";
+            std::ofstream(f, std::ios::binary).write(body.data(), (std::streamsize) body.size());
+            const std::string e = refusal(f, false);
+            check(!e.empty() && e.find(want_sub) != std::string::npos, what);
+        };
+        reject("tail.basalt", "bytes past the container", "bytes past the container's size are refused");
+
+        {   // a flipped byte inside a section is refused with the section's name
+            const std::string f = write_model(pd.path / "flip.basalt", {{"meta", meta}, {"dense", std::string(4096, 'x')}});
+            ModelFile good;
+            std::string ge;
+            if (!good.open(f, ge)) check(false, "flip: the clean pack opens: " + ge);
+            else {
+                const uint64_t at = good.find("dense")->offset + 17;
+                std::fstream io(f, std::ios::in | std::ios::out | std::ios::binary);
+                io.seekp((std::streamoff) at);
+                io.put('y');
+                io.close();
+                const std::string e = refusal(f, false);
+                check(!e.empty() && e.find("does not match its digest") != std::string::npos &&
+                          e.find("'dense'") != std::string::npos,
+                      "a flipped byte is refused with the section's name");
+            }
+        }
+        {   // a section entry with no digest is refused
+            const std::string f = write_model(pd.path / "nodigest.basalt", {{"meta", meta}});
+            std::fstream io(f, std::ios::in | std::ios::out | std::ios::binary);
+            io.seekp(sizeof(FileHeader) + 80);
+            const std::vector<char> zero(32, 0);
+            io.write(zero.data(), 32);
+            io.close();
+            const std::string e = refusal(f, false);
+            check(!e.empty() && e.find("carries no digest") != std::string::npos, "a section without a digest is refused");
+        }
     }
 
     std::printf("%s\n", g_fail ? "FAILED" : "all passed");

@@ -2,6 +2,8 @@
 // hc8 table.  Host only.  See the header.
 #include "basalt/core/model_file.hpp"
 
+#include "basalt/platform/sha256.hpp"
+
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -11,8 +13,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <string>
 
 namespace basalt::core {
@@ -34,6 +39,7 @@ uint64_t FileRange::size() const {
 }
 
 namespace {
+const uint8_t kZeroDigest[32] = {};   // a section entry with no digest: the container refuses it
 
 // A large read without the file cache: block-aligned unbuffered reads into an aligned bounce buffer, copied out.
 // False when the file system, the platform or the allocation refuses, and the caller takes the ordinary read.
@@ -369,6 +375,11 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
         err = path + ": truncated (" + std::to_string(actual) + " of " + std::to_string(h.file_bytes) + " bytes)";
         return false;
     }
+    if (actual > h.file_bytes) {
+        err = path + ": " + std::to_string(actual - h.file_bytes) + " bytes past the container's size (" +
+              std::to_string(h.file_bytes) + "): the file is not the pack the header describes";
+        return false;
+    }
     file_bytes_ = h.file_bytes;
     pack_bytes_ = h.file_bytes;
     part_paths_.push_back(path);
@@ -398,6 +409,7 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
                 return false;
             }
             if (have < pe.bytes) { err = pn + ": truncated"; return false; }
+            if (have > pe.bytes) { err = pn + ": " + std::to_string(have - pe.bytes) + " bytes past the part's size"; return false; }
             part_paths_.push_back(pp);
             part_bytes.push_back(pe.bytes);
             pack_bytes_ += pe.bytes;
@@ -418,6 +430,83 @@ bool ModelFile::open(const std::string& path, std::string& err, bool allow_parts
             return false;
         }
         sections_.push_back(std::move(s));
+    }
+    // Every section's digest, checked at load, the sections in parallel (a 130 GB pack hashes for a minute
+    // single-threaded, and startup waits for it).  The container names each section's SHA-256
+    // (SectionEntry::sha256); a pack that does not match its header is refused before any of it is used — a
+    // flipped byte or bytes appended past the container must stop the start, not feed the model.
+    {
+        std::atomic<uint32_t> next{0};
+        std::atomic<bool> failed{false};
+        std::string fail_what;
+        std::mutex fail_mu;
+        auto worker = [&]() {
+            for (;;) {
+                const uint32_t i = next.fetch_add(1);
+                if (i >= h.n_sections || failed.load(std::memory_order_relaxed)) return;
+                const Section& sec = sections_[i];
+                SectionEntry e;
+                std::memcpy(&e, head.data() + sizeof(FileHeader) + (size_t) i * sizeof(SectionEntry), sizeof e);
+                if (std::memcmp(e.sha256, kZeroDigest, 32) == 0) {
+                    std::lock_guard<std::mutex> lk(fail_mu);
+                    failed.store(true, std::memory_order_relaxed);
+                    fail_what = path + ": section '" + sec.name + "' carries no digest";
+                    return;
+                }
+                const int fd = platform::open_fd_utf8(sec.path);
+                if (fd < 0) {
+                    std::lock_guard<std::mutex> lk(fail_mu);
+                    failed.store(true, std::memory_order_relaxed);
+                    fail_what = path + ": cannot open section '" + sec.name + "' for its digest check";
+                    return;
+                }
+                basalt::platform::Sha256 hs;
+                uint8_t digest[32];
+                uint64_t done = 0;
+                bool read_ok = true;
+                while (read_ok && done < sec.bytes) {
+                    uint8_t buf[1 << 20];
+                    const uint64_t take = sec.bytes - done < sizeof buf ? sec.bytes - done : sizeof buf;
+                    read_ok = platform::pread_all(fd, buf, take, sec.offset + done);
+                    if (read_ok) hs.update(buf, (size_t) take);
+                    done += take;
+                }
+                platform::close_fd(fd);
+                if (!read_ok) {
+                    std::lock_guard<std::mutex> lk(fail_mu);
+                    failed.store(true, std::memory_order_relaxed);
+                    fail_what = path + ": cannot read section '" + sec.name + "' for its digest check";
+                    return;
+                }
+                hs.finish(digest);
+                if (std::memcmp(digest, e.sha256, 32) != 0) {
+                    std::string have, want;
+                    char t[3];
+                    for (int k = 0; k < 32; ++k) {
+                        std::snprintf(t, sizeof t, "%02x", digest[k]);
+                        have += t;
+                        std::snprintf(t, sizeof t, "%02x", e.sha256[k]);
+                        want += t;
+                    }
+                    std::lock_guard<std::mutex> lk(fail_mu);
+                    failed.store(true, std::memory_order_relaxed);
+                    fail_what = path + ": section '" + sec.name + "' does not match its digest (sha256 " + have +
+                                ", the header holds " + want +
+                                "): the file is damaged or is not the pack it claims to be";
+                    return;
+                }
+            }
+        };
+        unsigned workers = std::thread::hardware_concurrency();
+        if (workers > 8) workers = 8;
+        if (workers == 0) workers = 2;
+        std::vector<std::thread> threads;
+        for (unsigned k = 0; k < workers; ++k) threads.emplace_back(worker);
+        for (std::thread& t : threads) t.join();
+        if (failed.load(std::memory_order_relaxed)) {
+            err = std::move(fail_what);
+            return false;
+        }
     }
     return true;
 }
