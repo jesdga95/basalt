@@ -1,0 +1,20 @@
+// src/models/mistral5/queued_copy.hpp - a copy that has to be on its stream before anything reads what it brings.
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <stdexcept>
+#include <string>
+
+namespace basalt::models::mistral5 {
+
+/// Queues a copy on `st`, or throws. A refused copy leaves the bytes that were there before, and waiting for the stream
+/// does not tell. `what` names the copy in the error.
+inline void queue_copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind, cudaStream_t st, const char* what) {
+    const cudaError_t e = cudaMemcpyAsync(dst, src, bytes, kind, st);
+    if (e == cudaSuccess) return;
+    (void) cudaGetLastError();
+    throw std::runtime_error(std::string("mistral5 prompt: cannot copy ") + what + ": " + cudaGetErrorString(e));
+}
+
+}  // namespace basalt::models::mistral5

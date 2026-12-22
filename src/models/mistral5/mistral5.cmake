@@ -9,7 +9,7 @@ target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_link_libraries(mistral5_kernels PUBLIC kernels ${_gpu_runtime_target})
 set_target_properties(mistral5_kernels PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})   # the indexer's block-scaled mma
 add_library(model_mistral5 STATIC src/models/mistral5/adapter.cpp src/models/mistral5/places.cpp src/models/mistral5/pack.cpp src/models/mistral5/model.cpp
-  src/models/mistral5/model_tp2.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
+  src/models/mistral5/model_tp2.cpp src/models/mistral5/prompt.cpp src/models/mistral5/prompt_routed.cpp src/models/mistral5/prompt_scan_fork.cpp src/models/mistral5/prompt_tp2.cpp
   src/models/mistral5/experts.cpp src/models/mistral5/tp_experts.cpp src/models/mistral5/peer_direct.cpp src/models/mistral5/session.cpp src/models/mistral5/session_decode.cpp
   src/models/mistral5/session_tp2.cpp src/models/mistral5/session_tp2_draft.cpp
   src/models/mistral5/session_forward.cpp src/models/mistral5/session_mtp.cpp src/models/mistral5/session_batch.cpp src/models/mistral5/session_state.cpp
@@ -63,6 +63,13 @@ if(BUILD_TESTING)
   add_executable(mistral5_pass_plan_test src/models/mistral5/pass_plan_test.cpp)
   target_include_directories(mistral5_pass_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_pass_plan_test COMMAND mistral5_pass_plan_test)
+  add_executable(mistral5_routed_split_test src/models/mistral5/routed_split_test.cpp)
+  target_include_directories(mistral5_routed_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  basalt_cpu_test(NAME mistral5_routed_split_test COMMAND mistral5_routed_split_test)
+  add_executable(mistral5_queued_copy_test src/models/mistral5/queued_copy_test.cpp)
+  target_include_directories(mistral5_queued_copy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(mistral5_queued_copy_test PRIVATE ${_gpu_runtime_target})
+  basalt_cpu_test(NAME mistral5_queued_copy_test COMMAND mistral5_queued_copy_test)
   add_executable(mistral5_kv_ensure_test src/models/mistral5/kv_ensure_test.cpp)
   target_include_directories(mistral5_kv_ensure_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_kv_ensure_test COMMAND mistral5_kv_ensure_test)

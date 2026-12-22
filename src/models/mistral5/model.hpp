@@ -183,6 +183,8 @@ public:
     /// --gpu-mode tensor each card of the pair has its own, of the same cells.
     core::SharedKvPool& kv_pool(int rank = 0) const { return kv_pool_[rank]; }
     int reserve_mib() const { return reserve_mib_; }
+    /// The RAM the expert tier could take when it was sized (core::ram_tier_room); 0 without a reading of the free RAM.
+    uint64_t tier_ram_room() const { return tier_ram_room_; }
     // Unified memory can raise the initial floor above the configured VRAM reserve without a loan.
     bool vram_loan() const { return tier_->above_start_floor(); }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
@@ -312,7 +314,7 @@ private:
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
-    uint64_t prompt_reserve_bytes_ = 0;
+    uint64_t prompt_reserve_bytes_ = 0, tier_ram_room_ = 0;
     std::unique_ptr<core::ExpertTier> tier_;
     std::unique_ptr<TierExperts> experts_;
     std::unique_ptr<TpExpertStore> tp_experts_;
