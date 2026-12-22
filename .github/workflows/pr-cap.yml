@@ -1,9 +1,9 @@
 name: pr cap
 
 # Closes a pull request that is opened, reopened or marked ready while its author already has 5 or more other open pull
-# requests (drafts count). PRs that are already open are never touched. The owner, maintainers, bots and community
-# benchmark PRs are exempt (tools/pr_policy.py). Runs from the base commit and reads the pull request only as data through
-# the API: nothing from the head is checked out or run.
+# requests (drafts count). PRs that are already open are never touched. People with write access (read from the API),
+# bots and community benchmark PRs are exempt (tools/pr_policy.py). Runs from the base commit and reads the pull request
+# only as data through the API: nothing from the head is checked out or run.
 on:
   pull_request_target:
     types: [opened, reopened, ready_for_review]

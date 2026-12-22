@@ -152,7 +152,7 @@ struct ExpertTierSpec {
     int route_tail_skip = 0;
     float route_prior = 0.0f;
     /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
-    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM with AVX-512 available.
+    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM on an AVX2 + FMA or AVX-512 host.
     bool sparse_down = false;
 };
 
@@ -363,6 +363,8 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// The expert at a position in this layer's startup profile, for read-ahead only.
+    int ranked(int layer, int r) const;
     /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
@@ -505,7 +507,6 @@ private:
     std::string peer_main() const override;
     float* peer_rows_ = nullptr;            ///< the mapped rows the second cards share with the CPU pool, while open() runs
     int main_homes_ = 0;                    ///< the homes the main card can hold, while open() runs
-    int ranked(int layer, int r) const;
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     bool seed_copies(int64_t n, bool base_shares = false);

@@ -295,7 +295,11 @@ class Router(RouterStatus):
     def starting_frame(self) -> dict:
         """What the page shows before any model is registered: the configured models and how far their checks are."""
         return {"live": {"state": "starting"}, "engine": {}, "history": {}, "requests": [], "slots": [],
-                "models": self.models(), "swap": None, "startup": self.registry.status()}
+                "models": self.models(), "swap": None, "startup": self.registry.status(), "build": self.build()}
+
+    def build(self) -> dict | None:
+        """The engine binary's {"version", "commit"}, known before any model loads; None when it could not be read."""
+        return getattr(self.shared, "build", None)
 
     def swap_status(self) -> dict | None:
         """The swap under way, for /metrics and /health."""
