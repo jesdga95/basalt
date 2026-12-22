@@ -3,6 +3,7 @@
 // reserve and margin, the cut model::split_cut takes from them, KV pool budget/position caps, and which card runs a layer.
 #include "models/museglimmer/model.hpp"
 #include "models/museglimmer/split.hpp"
+#include "models/museglimmer/split_run.hpp"
 
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -33,6 +34,31 @@ int main() {
     constexpr uint64_t kGiB = 1ull << 30;
     constexpr uint64_t kCardSlack = 256 * kMiB;
 
+    // Fail each hand-off in turn. No consumer may run after a failed launch or wait.
+    for (int n = 2; n <= kSplitCards; ++n) {
+        bool ordered = true;
+        for (int stop = 0; stop <= 2 * n + 1; ++stop) {
+            int step = 0;
+            auto launch = [&](int c) {
+                ordered &= step == 2 * c;
+                return step++ != stop;
+            };
+            auto wait = [&](int from, int to) {
+                ordered &= step == 2 * from + 1 && to == (from + 1) % n;
+                return step++ != stop;
+            };
+            const bool ok = launch_split(n, launch, wait);
+            ordered &= ok == (stop == 2 * n + 1) && step == stop + !ok;
+        }
+        check(ordered, "only wait on submitted producers, including the return to the main card");
+    }
+    split_check(cudaSuccess, "copy");
+    try {
+        split_check(cudaErrorInvalidValue, "peer copy");
+        check(false, "peer copy error was lost");
+    } catch (const std::runtime_error& e) {
+        check(std::strstr(e.what(), "peer copy") != nullptr, "peer copy error identifies the operation");
+    }
     Pack p;
     p.geo.n_layers = 4;
     p.geo.n_kv = 2;
