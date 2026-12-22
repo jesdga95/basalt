@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <future>
 
 namespace basalt::models::museglimmer::vision {
 
@@ -253,15 +254,11 @@ uint64_t region_bytes(const Geometry& g, int cells) {
     return m.carve(nullptr, cells > 0 ? 4 * cells : g.max_patches()).bytes;
 }
 
-bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err) {
-    auto m = std::make_unique<Impl>();
-    m->g = g;
-    const std::vector<Want> globals = lay_out(*m);
+static bool read_weights(ImageEncoder::Impl* m, int fd, const TensorFind& find,
+                         const std::vector<Want>& globals, std::string& err) {
+    const Geometry& g = m->g;
     const Slices& ls = m->ls;
     const int W = g.width, F = g.ff;
-    m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
-    if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
-        return false;
     std::vector<uint16_t> tmp;
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst, bool widen) {
         int t = 0;
@@ -312,15 +309,36 @@ bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std:
         }
         m->up_scale[(size_t) l] = s2;
     }
+    return true;
+}
+
+bool ImageEncoder::stage(const Geometry& g, int fd, const TensorFind& find, std::string& err) {
+    auto m = std::make_unique<Impl>();
+    m->g = g;
+    const std::vector<Want> globals = lay_out(*m);
+    const Slices& ls = m->ls;
+    m->host_bytes = m->g_bytes + (uint64_t) g.layers * ls.bytes;
+    if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
+        return false;
+    // Only the caller touches CUDA. The CPU reader owns the pinned payload and scales
+    // until get() joins it, including when stream or cuBLAS setup fails.
+    auto weights = std::async(std::launch::async | std::launch::deferred, [&] {
+        return read_weights(m.get(), fd, find, globals, err);
+    });
+    std::string init_error;
     // the rotary frequencies as the reference makes them in float: 1 / theta^(2j / 48)
     for (int j = 0; j < 24; ++j) m->inv_freq[j] = 1.0f / std::pow(g.theta, (float) (2 * j) / 48.0f);
-    bool ok = cuda_ok(cudaStreamCreateWithFlags(&m->s, cudaStreamNonBlocking), "stream", err) &&
-              cuda_ok(cudaStreamCreateWithFlags(&m->cs, cudaStreamNonBlocking), "stream", err);
+    bool ok = cuda_ok(cudaStreamCreateWithFlags(&m->s, cudaStreamNonBlocking), "stream", init_error) &&
+              cuda_ok(cudaStreamCreateWithFlags(&m->cs, cudaStreamNonBlocking), "stream", init_error);
     for (int i = 0; ok && i < 2; ++i)
-        ok = cuda_ok(cudaEventCreateWithFlags(&m->ready[i], cudaEventDisableTiming), "event", err) &&
-             cuda_ok(cudaEventCreateWithFlags(&m->freed[i], cudaEventDisableTiming), "event", err);
-    ok = ok && blas_ok(cublasCreate(&m->blas), "cublasCreate", err);
-    if (!ok) return false;
+        ok = cuda_ok(cudaEventCreateWithFlags(&m->ready[i], cudaEventDisableTiming), "event", init_error) &&
+             cuda_ok(cudaEventCreateWithFlags(&m->freed[i], cudaEventDisableTiming), "event", init_error);
+    ok = ok && blas_ok(cublasCreate(&m->blas), "cublasCreate", init_error);
+    if (!weights.get()) return false;
+    if (!ok) {
+        err = init_error;
+        return false;
+    }
     cublasSetStream(m->blas, m->s);
     cublasSetMathMode(m->blas, CUBLAS_DEFAULT_MATH);
     impl_ = std::move(m);

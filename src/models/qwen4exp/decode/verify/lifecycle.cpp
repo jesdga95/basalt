@@ -107,6 +107,7 @@ Verifier::~Verifier() {
         Verifier* me = this;
         slot.compare_exchange_strong(me, nullptr);
     }
+    ple_async_stop();
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     if (cm_) cudaStreamSynchronize(cm_);
@@ -124,15 +125,17 @@ Verifier::~Verifier() {
         if (e) cudaGraphExecDestroy(e);
     for (auto& e : exec_nr_)
         if (e) cudaGraphExecDestroy(e);
-    for (auto& e : commit_exec_)
-        if (e) cudaGraphExecDestroy(e);
+    for (auto& f : commit_exec_)
+        for (auto& e : f)
+            if (e) cudaGraphExecDestroy(e);
     for (auto& kv : solo_sets_) {
         for (auto& e : kv.second.exec)
             if (e) cudaGraphExecDestroy(e);
         for (auto& e : kv.second.exec_nr)
             if (e) cudaGraphExecDestroy(e);
-        for (auto& e : kv.second.commit)
-            if (e) cudaGraphExecDestroy(e);
+        for (auto& row : kv.second.commit)
+            for (auto& e : row)
+                if (e) cudaGraphExecDestroy(e);
     }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
@@ -201,8 +204,9 @@ void Verifier::give_back() {
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& e : exec_nr_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
-    for (auto& e : commit_exec_)
-        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& f : commit_exec_)
+        for (auto& e : f)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -331,7 +335,7 @@ void Verifier::prepare_device() {
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
-                    const NativeHead* head, int max_t, std::string& err) {
+                    const NativeHead* head, int max_t, std::string& err, int max_seg, int max_solo) {
     g_diag_verifier.store(this);
     diag_verify_fn().store(&diag_active_verifier);
     for (auto& slot : g_live) {
@@ -351,6 +355,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     head_form_ = head != nullptr ? head->form() : NativeHead::Form{};
     max_t = plan_rows(g, ss.k, max_t);
     max_t_ = max_t;
+    batch_seg_max_ = std::clamp(max_seg, 1, (int) basalt::kernels::kSegMaxT);
+    solo_max_t_ = std::clamp(max_solo, 1, (int) basalt::kernels::kVerifySegMaxT);
     sampling_.greedy = true;      // a fresh verifier samples greedily until set_sampling says otherwise
     sampling_.temperature = 0.0f;
     if (max_t < 2 || max_t > basalt::kernels::kVerifyMaxT) {

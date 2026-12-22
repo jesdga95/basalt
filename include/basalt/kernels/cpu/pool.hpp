@@ -14,10 +14,9 @@
 // does not wait for the workers to park again, and the next batch does not wait for them either, because every claim
 // carries its batch: `head` is one 64-bit word `epoch | njobs | index`, a claim is a CAS that only succeeds for the
 // epoch the worker woke for, and a late worker's claim simply fails.  A worker still in the drain loop of a finished
-// batch, or one that wakes late from a sleep, touches nothing of the batch until a claim succeeds, and a claim that
-// succeeds belongs to the current batch, whose description the host cannot change until that job's `done` has
-// landed.  So a batch ends with its last job, not with its slowest worker's return to the park: a worker the OS
-// has descheduled between two claims holds up nobody.
+// batch, or one that wakes late from a sleep, reads the atomic mode to choose a queue. It reads job data only after a
+// successful claim. The host keeps the batch description intact until each claimed job signals `done`. A batch ends
+// with its last job, so a worker descheduled between claims holds up nobody.
 #pragma once
 
 #include "basalt/kernels/cpu/expert.hpp"
@@ -36,6 +35,7 @@
 #include <vector>
 
 namespace basalt::kernels::cpu {
+namespace sectors { struct Plan; }
 
 /// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output is bitwise the
 /// single-token job's.
@@ -170,6 +170,9 @@ public:
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     void idle_start(IdleFn fn, void* ctx, int jobs = 0);
     void idle_stop();
+    /// Wait for all the submitted idle jobs for ctx. False if they were preempted or never published.
+    /// Use only for bounded jobs that finish without a stop signal. A false result still drains claimed jobs.
+    bool idle_finish(const void* ctx);
     /// The native batches' time shared out by bytes, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -296,7 +299,7 @@ private:
     bool idle_live_ = false;
     alignas(64) std::atomic<bool> idle_halt_{false};
     int njobs_ = 0;
-    int mode_ = 0;   // 7 idle work, 8 the native batch
+    std::atomic<int> mode_{0};   // 7 idle work, 8 native, 9 grouped native
     ExpertJobMulti* mjobs_ = nullptr;
     struct SplitBufMulti {
         alignas(64) float ff[MAXT][kNativeMaxFF];
@@ -347,6 +350,8 @@ private:
     int pend_tasks_ = 0, pend_n_ = 0;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
+    std::unique_ptr<sectors::Plan[]> sector_plans_;
+    bool sector_plans_tried_ = false;
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
