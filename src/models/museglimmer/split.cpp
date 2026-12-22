@@ -198,7 +198,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
-        const uint64_t cell = (uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd);
+        const uint64_t cell = ((uint64_t) kv_cell_bytes(layer_kv(kv, ring), g.n_kv, g.hd) + 15) & ~(uint64_t) 15;
         const uint64_t at = 2 * cell * (ring ? (uint64_t) ring_cells(g) : (uint64_t) want);
         sk.layer.push_back(at);
         sk.layer_full.push_back(at);

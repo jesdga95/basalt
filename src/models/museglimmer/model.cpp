@@ -443,7 +443,6 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     for (int c = 0; c < cut_.cards(); ++c) pools_.push_back(std::make_unique<core::SharedKvPool>());
     if (cut_.split()) {
         const bool can_retry = split_auto_cut(split_cards);
-        const uint64_t reserve = split_main_reserve(flags_);
         for (int attempt = 0;; ++attempt) {
             core::LoadPlan layer_reads;
             if (!place_layers(layer_reads)) return fail(err);
@@ -455,7 +454,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             }
             if (!can_retry || miss.shortfall() == 0 || attempt + 1 >= g.n_layers) return fit;
             const model::SplitCut prev = split_placement();
-            if (!tighten_split_cards(split_cards, prev, reserve, miss.card, miss.shortfall())) return fit;
+            if (!tighten_split_cards(split_cards, prev, asked, miss.card, miss.shortfall())) return fit;
             release_dev_from(dev_mark);
             std::string retry_err;
             if (!split_open(split_cards, retry_err) || split_placement().first == prev.first) return fit;
