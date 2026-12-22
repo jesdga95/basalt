@@ -21,10 +21,14 @@
 
 #include <cuda_runtime.h>
 
+#include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::models::mistral5 {
@@ -46,6 +50,7 @@ struct Work {
     float *proj = nullptr;                                      // [R][max(gdp_in, attn_qkv) rows]
     float *conv = nullptr, *ab = nullptr;                       // a prompt slice's convolution and decay rows
     float* go = nullptr;                                        // [R][gdp out]
+    float* gn = nullptr;                                        // [R][gdp out]: a tensor-mode prompt chunk's scratch
     float *xln = nullptr, *iq = nullptr, *kw = nullptr, *qf = nullptr, *qw = nullptr;
     float *att = nullptr, *ffh = nullptr;
     void* xq = nullptr;                                         // q8_1 rows of the widest product input
@@ -120,11 +125,47 @@ struct BatchScratch {
     ~BatchScratch();
 };
 /// The shared scratch, the batch window's of `rows` rows for `context` positions (rows 0: none).
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err);
+/// Without `need_lp` / `need_draft_screen` / `need_draft_logits`, as batch_bytes.
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
+                bool need_lp = true, bool need_draft_screen = true, bool need_draft_logits = true);
+
+class Session;
+struct TpPrompt;
+
+/// --gpu-mode tensor: the pair's prompt path (prompt_tp2.cpp). Its buffers and staging are borrowed from the expert store's
+/// copies on both cards while prompts are read and given back when the conversation decodes again (end).
+class TpPromptPath {
+public:
+    static constexpr int kMaxChunk = 16384;
+    static constexpr int kMinChunk = 512;
+    static constexpr int kMaxPass = 64;
+    static uint64_t host_bytes(int rows) { return (uint64_t) (2 * kMaxChunk + kMaxPass * 2 * rows) * 4; }
+
+    explicit TpPromptPath(Mistral5Model& m);
+    ~TpPromptPath();
+    bool init(std::string& err);
+    bool began() const { return began_; }
+    /// The room back to the expert store (its copies refilled); before a window decodes.
+    bool end(std::string& err);
+    /// A pass of up to `rows` rows at pos0 (`rows` comes back as those taken); `windows` set when there is no room for the
+    /// path's buffers and the rows should be read in decode windows.
+    bool run_pass(Session& sess, const int32_t* tokens, int& rows, int64_t pos0, const std::function<bool()>& stop,
+                  bool& windows, std::string& err);
+
+private:
+    bool begin(int rows, bool& windows, std::string& err);
+    void destroy();
+
+    Mistral5Model& m_;
+    std::unique_ptr<TpPrompt> tp_;
+    bool began_ = false;
+    int rows_ = 0;           // the open buffers' rows
+    int fit_ = kMaxChunk;    // the widest buffers the cards had room for in this read
+};
 
 class Session final : public model::BatchSession {
 public:
-    explicit Session(Mistral5Model& m) : m_(m), g_(m.geo()) {}
+    explicit Session(Mistral5Model& m) : m_(m), g_(m.local_geo()) {}
     ~Session() override;
     bool init(std::string& err);
 
@@ -149,6 +190,9 @@ public:
         // Use only already mapped KV pages for extra lookup rows. Crossing a page belongs to the normal reservation.
         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
     }
+    bool window_cold() const override { return window_cold_; }
+    double window_capture_ms() const override { return capture_ms_; }
+    double off_card_expert_share() const override;
     // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
     int prompt_fold_window() const override { return kRows; }
     int prompt_fold_rows() const override { return kRows; }
@@ -219,6 +263,7 @@ protected:
 
 private:
     friend class PromptPath;
+    friend class TpPromptPath;
     /// A batch window's segment: its session's rows [row0, row0 + rows) at pos, its keys' bound.
     /// sdsa's `state` for each segment's MTP cache (a batch of drafts); -1: the caller's cache `c` for every row.
     static constexpr int kMtpState = -2;
@@ -275,8 +320,92 @@ private:
     model::Result draft_ready(int64_t pos, int& n);
     void draft_rows(int rows, int n, int64_t keys);
 
+    // session_tp2.cpp: --gpu-mode tensor; the second card's own buffers, streams and state (the first card's are the
+    // session's own members)
+    struct TpRank1 {
+        cudaStream_t stream = nullptr, side = nullptr;
+        cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
+        cudaEvent_t stage_ev[kStage] = {};
+        std::vector<void*> bufs;
+        Work w;
+        core::PooledKv pk;
+        uint8_t* cells = nullptr;
+        std::vector<SdsaCache> caches;
+        SdsaCache mtp_cache;
+        float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr;
+        float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
+        float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
+        int32_t* pick = nullptr;
+        Drafts ds;
+        std::map<uint64_t, core::CapturedGraph> graphs;
+        std::map<uint64_t, core::CapturedGraph> settle_graphs;
+    };
+    bool init_tp2(std::string& err);
+    void destroy_tp2();
+    bool ensure_tp2(int64_t positions, bool& refused, std::string& err);
+    void kv_trim_tp2(int64_t positions);
+    bool settle_tp2(int64_t pos, std::string& err);
+    bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
+                         int mtp_slot = -1);
+    bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
+                     bool exact_logits = false, bool div = false);
+    void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
+                  bool use_vhead = false);
+    void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
+                       const int32_t* pos, bool keys_only, bool xq = false);
+    void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
+                  const int32_t* pos, int64_t keys, float* out, bool xq = false);
+    void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
+    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
+    bool ensure_full_logits_tp2(std::string& err);
+    model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
+    model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
+    void draft_chain_tp2(int rank, int n, int64_t keys);
+    // session_tp2_draft.cpp: draft-in-verify, the verify window's MTP rows in one batched step after its head
+    void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
+    bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
+    bool prefill_tp2(const model::PrefillRequest& r, std::string& err);
+    model::Result set_low_memory_tp2(bool low, int64_t& expert_slots);
+
     Mistral5Model& m_;
     const Geometry& g_;
+    TpRank1 r1_;
+    int32_t* keep_d_[2] = {};                // device [1] per card: the head's keep mode (1 greedy, k > 1 top k, 0 all)
+    int32_t* keep_h_ = nullptr;              // portable pinned [kStage]
+    int32_t* mtp_io_h_ = nullptr;            // portable pinned [kStage][4 w_.R]: the MTP history's tokens and positions
+    cudaEvent_t mtp_io_ev_[2][kStage] = {};  // a staging slot's copy done, before it is written again
+    uint64_t mtp_stage_n_ = 0;
+    float* r1_logits_host_ = nullptr;        // host link: mapped [w_.R][second card's head rows]
+    float* r1_logits_dev0_ = nullptr;
+    float* r1_logits_dev1_ = nullptr;
+    float* r0_logits_ = nullptr;             // striped head: the first card's [w_.R][its head rows]
+    bool head_full_ = true;                  // false after a greedy head kept the second card's half: gathered when read
+    bool head_exact_ = true;                 // false when mx_vhead ran: the exact head runs when the logits are read
+    bool last_tp_greedy_ = false;            // the head's finish wrote the greedy picks into pick_
+    void* vhead_scr_[2] = {};                // mx_vhead's scratch per card (zeroed once)
+    std::unordered_set<uint32_t> tp_warmed_; // window shapes whose kernels a capture already loaded
+    std::unordered_map<uint64_t, uint64_t> graph_lru_;
+    uint64_t graph_use_ = 0;
+    bool window_cold_ = false;               // the last decode_window ran uncaptured (window_cold)
+    double capture_ms_ = 0.0;                // host ms the last round spent capturing graphs (window_capture_ms)
+    std::set<uint64_t> ds_nocapture_;        // drafter shapes whose capture found no device memory
+    std::map<uint64_t, core::CapturedGraph> settle_graphs_;
+    std::set<uint64_t> settle_nocapture_;
+    TpPromptPath* tp_prompt_ = nullptr;
+    // Draft-in-verify (tensor mode, greedy windows): a verify window whose MTP cache holds every position before it runs
+    // its rows' MTP step (tap[i], pick[i]) at its positions, so its settle needs no MTP history and the drafter's first
+    // step for the accepted row (the first whose pick is not the next row's token) is already made.
+    int64_t mtp_exact_ = -1;                 // one-shot, set by draft_begin_tp2: the next window at it with mtp_anchor_
+    int32_t mtp_anchor_ = -1;                // first has the MTP row of the position before it in the cache
+    bool div_win_ = false;                   // the last window ran its MTP rows; their picks:
+    std::vector<int32_t> div_pick_;
+    bool div_ready_ = false;                 // settled at div_pos_ with div_anchor_ the accepted row's pick: ds.hin holds
+    int64_t div_pos_ = -1;                   // that row's MTP state and div_tok_ / div_prob_ its draft
+    int32_t div_anchor_ = -1, div_a_ = -1, div_tok_ = -1;
+    float div_prob_ = 0.f;
+    int32_t* div_d_[2] = {};                 // device [4] per card: the accepted row, its draft, its probability (bits)
+    int32_t* div_h_ = nullptr;               // pinned [4]: the first card's
     cudaStream_t stream_ = nullptr;
     // a window's routed experts run beside the block's mixer and shared expert: forked to side_ after the block's
     // reads, joined before their merge
@@ -305,6 +434,7 @@ private:
     float* h_last_ = nullptr;                // [E] the previous state, immediately before tap_
     int64_t win_pos_ = 0;                    // the last window's first position and rows (0 rows: settled)
     int win_rows_ = 0;
+    bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     std::vector<int32_t> win_tok_;           // its tokens
     int64_t mtp_next_ = 0;                   // the MTP caches hold earlier positions, h_last_ holds this row

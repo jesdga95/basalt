@@ -50,6 +50,7 @@ public:
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
     int max_lookup_window() const override;
+    int solo_series_rows(const SeriesHistory& h) const override;
     int window_limit(int64_t pos) const override;
     bool skip_draft_for_series(int rows) const override;
     int prompt_fold_window() const override;
@@ -203,6 +204,7 @@ private:
     bool experts_all_resident() const;
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     float batch_scale_ = 1.0f;   ///< the factor on the slot's draft threshold in its last batch round
+    int64_t prior_rounds_ = 0;   ///< adaptive rankings before this slot started decoding
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
 };
 
