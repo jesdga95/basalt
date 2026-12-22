@@ -132,7 +132,7 @@ class VisionTower(unittest.TestCase):
         with self.assertRaisesRegex(S.ConvertError, "no pack counterpart"):
             build({"extra": {G.VISION + "encoder.layers.0.layer_scalar": (1,)}})
 
-    def test_clipped_linears_are_refused(self):
+    def test_clipped_linears_without_clamps_are_refused(self):
         with self.assertRaisesRegex(S.ConvertError, "use_clipped_linears"):
             build({"vision_cfg": {"use_clipped_linears": True}})
 

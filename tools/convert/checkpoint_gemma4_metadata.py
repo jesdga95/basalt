@@ -9,7 +9,7 @@ import checkpoint as C
 import checkpoint_qwen35 as Q
 import model_sections as S
 import numpy as np
-from checkpoint_gemma4_config import normalize_text_config as _normalize_text_config
+from checkpoint_gemma4_config import kv_sources, normalize_text_config as _normalize_text_config
 
 ARCH = "gemma4"
 BYTE = 6                      # llama.cpp's token type of a byte-fallback token
@@ -154,6 +154,12 @@ def model_config_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | 
     if tc.get("enable_moe_block"):
         kv.update({A + "expert_count": int(tc["num_experts"]), A + "expert_used_count": int(tc["top_k_experts"]),
                    A + "expert_feed_forward_length": int(tc["moe_intermediate_size"])})
+    src = kv_sources(tc)
+    if src != list(range(len(src))):   # layers that read an earlier layer's keys and values (E4B): the owner of each layer
+        kv[A + "attention.kv_source"] = src
+    if tc.get("hidden_size_per_layer_input"):   # per-layer embeddings (E4B): their width, and the token table's scale
+        n_ple = int(tc["hidden_size_per_layer_input"])
+        kv.update({A + "per_layer_input_length": n_ple, A + "per_layer_embedding_scale": _bf16_value(math.sqrt(n_ple))})
     if drafter is not None:
         dc, dt = drafter.config, _normalize_text_config(drafter.text)
         D = A + "assistant."
