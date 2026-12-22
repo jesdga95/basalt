@@ -369,6 +369,8 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
+    virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
     /// decode window holds). A model that reads its short prompts in windows of a set width returns it, so a folded prompt
     /// is cut where its solo read is.
