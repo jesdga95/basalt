@@ -28,10 +28,10 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     const bool tree = count == 1;
-    // A batch's blocks have the rows its longest ask needs, in steps of kBlockStep: eight slots that verify 7 drafts each take
-    // one pass, not two. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on (DFlash,
-    // arXiv 2602.06036, table 8); the drafts change, never the output.
-    constexpr int kBlockStep = 8;
+    // A batch's blocks have the rows its longest ask needs, an even number: eight slots that verify 4 drafts each take one pass
+    // of 48 rows, not two of 64. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on
+    // (DFlash, arXiv 2602.06036, table 8; 6 rows gave 8 rows' tokens here); the drafts change, never the output.
+    constexpr int kBlockStep = 2;
     const int ask = tree ? dg.block - 1 : *std::max_element(n, n + count);
     const int B = std::min(dg.block, (std::max(ask, 1) + kBlockStep) / kBlockStep * kBlockStep);
     struct Block {
