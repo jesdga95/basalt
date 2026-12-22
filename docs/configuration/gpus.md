@@ -179,8 +179,8 @@ When every replica is full, a request waits in the server's queue without a repl
 on its preferred replica when that one has room, else on the replica that freed it.
 
 With `--pool-spread` (config `"pool-spread": true` in `server`), requests without a session ID go to a replica with
-room, one reading no prompt first, then the least full by the same denominator (pool weight when set, else slots); if
-loads are equal, the longest shared prefix still wins. Session routing
+room, one reading no prompt first, then by load: the least full by pool weight when weights are set, else the fewest
+outstanding requests; if loads are equal, the longest shared prefix still wins. Session routing
 uses the same policy with or without this option. Spreading can require reading a prompt again on a colder replica.
 
 Each response is generated on one GPU. `/metrics` reports the aggregate generation rate and each replica's GPU and
