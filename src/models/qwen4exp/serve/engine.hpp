@@ -749,6 +749,7 @@ private:
     bool zero_slot(int b, std::string& e);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
+    bool trims_due() const;
     void trims_due_apply();
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);

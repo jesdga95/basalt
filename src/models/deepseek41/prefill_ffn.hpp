@@ -53,6 +53,8 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
+    /// Start a bounded set of file reads while the layer computes attention.
+    virtual bool prime_files(int layer, int rows, std::string& err) = 0;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
     /// ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids` transfers.
     virtual bool prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream, const float* x,
