@@ -43,6 +43,12 @@ struct Geometry {
     bool moe() const { return n_expert > 0; }
     int kv_owner(int l) const { return kv_src.empty() ? l : kv_src[(size_t) l]; }
     bool owns_kv(int l) const { return kv_owner(l) == l; }
+    /// The layers up to the last one that keeps its own caches: all a prompt's rows need when nothing reads their output.
+    int kv_layers() const {
+        int n = n_layers;
+        while (n > 0 && !owns_kv(n - 1)) --n;
+        return n;
+    }
     /// The layer whose caches the drafter's layers of a kind read: the owner of the model's last layer of that kind (-1:
     /// the model has none).
     int drafter_source(bool sliding) const {

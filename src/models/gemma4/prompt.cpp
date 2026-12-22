@@ -294,14 +294,15 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
     const int64_t F = m.n_ff_pad();
     const float eps = g.rms_eps;
     const int32_t* pos = io_ + kChunk;
+    const int n_layers = g.kv_layers();   // the layers after it write no caches, and no one reads a chunk's last state
     if (staging_)
-        for (int l = 0; l < std::min(2, g.n_layers); ++l) issue(l);
+        for (int l = 0; l < std::min(2, n_layers); ++l) issue(l);
     constexpr int kSlice = 4;   // layers a paced slice launches
-    for (int l = 0; l < g.n_layers; ++l) {
+    for (int l = 0; l < n_layers; ++l) {
         if (paced && l % kSlice == 0) {   // the slice's share of the step budget: its rows times its part of the layers
             const int i = l / kSlice;
             if (i >= 2) cudaEventSynchronize(pace_[i % 2]);   // the slice before the last has run
-            model::beside_take(((int64_t) rows * std::min(kSlice, g.n_layers - l) + g.n_layers - 1) / g.n_layers);
+            model::beside_take(((int64_t) rows * std::min(kSlice, n_layers - l) + n_layers - 1) / n_layers);
         }
         const LayerWeights& w = m.layer(l);
         const LayerShape& s = w.sh;
@@ -380,7 +381,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             }
             if (staging_) {   // the buffer is free for the layer after the next
                 cudaEventRecord(done_[l & 1], moe_);
-                if (l + 2 < g.n_layers) issue(l + 2);
+                if (l + 2 < n_layers) issue(l + 2);
             }
             cudaEventRecord(join_ev_, moe_);
             fe.experts = ex_, fe.weights = rw_, fe.k = k, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
@@ -411,7 +412,7 @@ void PromptPath::layers(int rows, int64_t pos0, bool span, const std::vector<Seg
             fe.x = x_, fe.mlp = mlp_, fe.n_post = w.ple_norm, fe.scalar = w.scalar, fe.eps = eps;
         }
         ffn_end(fe, rows, E, st);
-        if (paced && (l % kSlice == kSlice - 1 || l + 1 == g.n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
+        if (paced && (l % kSlice == kSlice - 1 || l + 1 == n_layers)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
 }
 
