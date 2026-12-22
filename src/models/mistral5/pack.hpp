@@ -92,4 +92,14 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
 /// does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
 
+// Expert cache admission policy and per-layer slot weights (28 routed layers, then the MTP block) shared by one-card
+// ExpertTier and tensor-mode TpExpertStore.
+constexpr int kAdmitUses = 2;
+constexpr int kClaimsPerRow = 128;
+constexpr int kVictimHalfLife = 256;
+constexpr int kAdmitMargin = 2;
+constexpr float kLayerSlotWeights[29] = {1.412f, 1.412f, 1.412f, 1.265f, 1.353f, 1.294f, 1.0f,   0.971f, 1.088f, 0.824f,
+                                         0.882f, 0.824f, 0.912f, 0.853f, 1.0f,   0.735f, 0.971f, 0.794f, 1.059f, 1.0f,
+                                         0.941f, 0.735f, 0.794f, 0.794f, 0.824f, 0.824f, 0.971f, 1.059f, 1.9f};
+
 }  // namespace basalt::models::mistral5

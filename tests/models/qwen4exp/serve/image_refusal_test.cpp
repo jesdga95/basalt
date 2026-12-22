@@ -26,5 +26,18 @@ int main() {
     // fits the live slots, but a floor of slots with no RAM copy keeps some: the slot counts are real
     const std::string floor = image_lend_refusal(300, 120, gib, 445, (int64_t) (2.5 * gib));
     check(has(floor, "needs 300 expert-cache slots (1.00 GiB) and 120 can be lent"), "an image above the floor", floor);
+    // Tensor mode uses free bytes. A fixed cost and rounded buffers give adjacent token counts the same size.
+    using basalt::models::qwen4exp::serve::tensor_image_tokens;
+    const auto arena = [](int n) { return (896ull << 20) + ((n + 3) / 4) * (680ull << 10); };
+    const auto room = [&](uint64_t free_bytes, int expected, const char* what) {
+        const int fit = tensor_image_tokens(free_bytes, 64, 16384, arena);
+        check(fit == expected, what, std::to_string(fit));
+    };
+    room(arena(64) - 1, 0, "below the smallest image");
+    room(arena(64), 64, "exactly the smallest image");
+    room(arena(8192) - 1, 8188, "one byte below a buffer boundary");
+    room(arena(8189), 8192, "last token on a buffer boundary");
+    room(arena(16384), 16384, "the largest image fits exactly");
+    room(8 * gib, 16384, "spare room does not raise the processor limit");
     return failures == 0 ? 0 : 1;
 }
