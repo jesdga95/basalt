@@ -291,7 +291,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     for section in (server, shared, *entries):
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
-                refuse(ValueError("api-key can't be set in a config file; pass --api-key on the command line"))
+                refuse(ValueError("api-key can't be set in a config file; pass --api-key or --api-key-file on the command line"))
     here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
@@ -397,6 +397,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
                        ("--cost-cache-write", "cost_cache_write"), ("--cost-cache-hit", "cost_cache_hit")):
         if any(w == flag or w.startswith(flag + "=") for w in cli):
             a.pricing_cli.add(attr)
+    if a.vision_cache_mib < 0:
+        ap.error("--vision-cache-mib must be nonnegative")
     if a.vision == "":                                     # a bare --vision
         ap.error(VISION_USAGE)
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
