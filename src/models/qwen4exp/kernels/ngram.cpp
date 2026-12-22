@@ -400,7 +400,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->data = nullptr;
         core::LoadPlan own;
         if (!impl_->ram.open(gguf_path, table_offset, n_rows * (uint64_t) impl_->rb, core::RamTable::kNgramPart,
-                             io.reads != nullptr ? *io.reads : own, err)) {
+                             io.reads != nullptr ? *io.reads : own, err, /*defer_attach=*/io.reads != nullptr)) {
             close();
             return false;
         }
@@ -486,6 +486,14 @@ void PleTable::close() {
     impl_->fmt = PleFormat::IQ4_NL;
     impl_->exl3_k = 0;
     impl_->head_bias.clear();
+}
+
+bool PleTable::await_ready(std::string& err) {
+    if (!ram_staged()) return true;
+    if (!impl_->ram.await_ready(err)) return false;
+    impl_->data = impl_->ram.data();   // a private fallback replaced the shared mapping
+    impl_->locked = impl_->ram.held();
+    return true;
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
@@ -661,13 +669,13 @@ GatherPool& gather_pool() { static GatherPool* p = new GatherPool; return *p; }
 void ple_gather_set_capture_delay_us(double us) { GatherPool::capture_delay_us.store(us); }
 #endif
 
-bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
         // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
-        if (!impl_->reader.collect(ticket, err)) return false;
+        if (!impl_->reader.collect(ticket, err, spin)) return false;
         for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
@@ -709,11 +717,11 @@ uint64_t PleTable::cache_rows() const {
     return impl_->mode == PleIo::Direct && impl_->reader.is_open() ? impl_->reader.cache_capacity() : 0;
 }
 
-bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
+bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode != PleIo::Direct) {
         if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
-        return gather_rows(rows, n_tokens, out, err);
+        return gather_rows(rows, n_tokens, out, err, spin);
     }
     // Fast path: the requested tokens are exactly the in-flight prefetches, so collect those instead of issuing
     // a second request. The tickets are claimed under the lock and collected outside it.
@@ -732,7 +740,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     }
     if (n_claimed > 0) {
         bool ok = true;
-        for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err) && ok;
+        for (size_t i = 0; i < n_claimed; ++i) ok = impl_->reader.collect(claimed[i], err, spin) && ok;
         if (!ok) return false;
         for (size_t i = 0; i < n; ++i)
             impl_->decode(impl_->prefetch_keys[i], impl_->prefetch_raw + i * impl_->rb, out + i * impl_->hd);
@@ -740,7 +748,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         return true;
     }
     wait_prefetches();
-    return gather_rows(rows, n_tokens, out, err);
+    return gather_rows(rows, n_tokens, out, err, spin);
 }
 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }

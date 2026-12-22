@@ -320,12 +320,6 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
     }
 }
 
-// --exp gu_rows2=1: two rows a warp for the small windows (native_gu_rows2_kernel)
-static bool gu_rows2_on() {
-    static const bool on = basalt::core::exp_flag("gu_rows2", 0) != 0;
-    return on;
-}
-
 // native_gu_multi_kernel<TG, false, KC> with two adjacent rows a warp: a group of one entry (every group of a one-token
 // window) issues both rows' weight loads before the first dot, half the blocks, so the launch is about one wave
 // instead of two.  Each row is row_dot_multi's: the same calls, lane-strided the same way, summed in the same order,

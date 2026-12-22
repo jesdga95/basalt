@@ -76,7 +76,7 @@ public:
     Ticket issue(const uint32_t* rows, size_t n, uint8_t* out_raw);
 
     /// Block until every row of the ticket is in `out_raw`. Returns false on an I/O error (message in `err`).
-    bool collect(Ticket t, std::string& err);
+    bool collect(Ticket t, std::string& err, bool spin = true);
     /// Whether every row of the ticket has landed, without waiting: `collect` would return at once. True for a ticket
     /// the reader does not know and while a read has failed, so the `collect` that follows reports either.
     bool ready(Ticket t) const;
