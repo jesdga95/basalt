@@ -114,6 +114,19 @@ int main(int argc, char** argv) {
     expect("museglimmer", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+    if (const auto* q = model::find_adapter("qwen35")) {
+        auto o = q->make_options();
+        check(q->max_slots() == 64 && q->pooled_slots(*o), "Qwen3.8-27B uses the shared KV pool by default");
+        check(std::string(q->pretokenizer().name) == "qwen35", "Qwen3.8-27B tokenizer");
+        o->gpu_mode = "split";
+        check(!q->pooled_slots(*o) && !q->reads_beside(*o), "a layer split keeps each card's cells local");
+        o->gpu_mode.clear();
+        o->kv_resident = 1;
+        check(!q->pooled_slots(*o), "streamed KV does not use the pool");
+        o->spec_given = true;
+        o->spec = 16;
+        check(q->planned_spec(*o) == 16, "dense draft windows allow 16 tokens");
+    }
     if (const model::ModelAdapter* ds = model::find_adapter("deepseek41")) {
         model::Started started;
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
