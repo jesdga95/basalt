@@ -714,8 +714,7 @@ int test_failed_mixed_ring_and_disk_reuse(const std::string& dir) {
         for (int c = 0; c < 4; ++c) hids[(size_t) n_sel++] = (int32_t) (b * 4 + c);
     const int32_t hst[4] = {(int32_t) (255 * 4 + 3), (int32_t) (256 * 4), (int32_t) n_blocks, (int32_t) n_sel};
 
-    int32_t* ids = dalloc<int32_t>((size_t) cap);
-    int32_t* steps = dalloc<int32_t>(4);
+    int32_t *ids = dalloc<int32_t>((size_t) cap), *steps = dalloc<int32_t>(4);
     ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "mix ids");
     ck(cudaMemcpy(steps, hst, sizeof(hst), cudaMemcpyHostToDevice), "mix steps");
 
