@@ -56,8 +56,8 @@ if(BUILD_TESTING)
 endif()
 
 add_library(kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu/pool.cpp src/kernels/cpu/pool_groups.cpp
-            src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp
-            src/kernels/cpu/q2_avx2_vnni.cpp)
+            src/kernels/cpu/pool_native.cpp src/kernels/cpu/cpu_quota.cpp src/kernels/cpu/expert_layout.cpp
+            src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/q2_avx2_vnni.cpp)
 target_include_directories(kernels_cpu PUBLIC include)
 # only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
@@ -287,6 +287,10 @@ if(BUILD_TESTING)
   target_link_libraries(q8_gemm_test PRIVATE prefill_q8 window_gemm kernels mmq ${_gpu_runtime_target})
   basalt_gpu_test(NAME q8_gemm_test COMMAND q8_gemm_test)
   set_tests_properties(q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(q8_gemm_long_test tests/kernels/q8_gemm_long_test.cpp)
+  target_link_libraries(q8_gemm_long_test PRIVATE prefill_q8 window_gemm kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME q8_gemm_long_test COMMAND q8_gemm_long_test)
+  set_tests_properties(q8_gemm_long_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 if(BASALT_MODEL_QWEN4EXP)
   target_link_libraries(model_qwen4exp_prefill PUBLIC prefill_fp4)

@@ -101,6 +101,14 @@ constexpr int kPeerPairs = kPeerRows * 16;   ///< its (row, slot) pairs at most
 // Every wait gives up after kPeerWaitNs and sets `lost` (mapped host memory), which releases every other wait.
 constexpr int kPeerFlagStride = 16;                   ///< u64 words between two layers' flags
 constexpr unsigned long long kPeerWaitNs = 10000000000ull;
+/// The wires of a layer's second card, when two second cards share the layer (PeerLink::has is then 1 or 2 a pair).
+struct PeerSide {
+    unsigned long long* go = nullptr;           ///< that card's flag for the layer
+    int32_t* ids = nullptr;                     ///< that card's [kPeerPairs] choices
+    float* lat = nullptr;                       ///< that card's [kPeerRows][width] latent rows
+    const unsigned long long* done = nullptr;   ///< this card's flag, raised by that card to the send count
+    const float* rows = nullptr;                ///< this card's [kPeerPairs][width], that card's rows by pair
+};
 /// One layer's wires as the main card's kernels see them.
 struct PeerLink {
     unsigned long long* go = nullptr;           ///< the peer's flag for the layer
@@ -110,8 +118,9 @@ struct PeerLink {
     unsigned* arrive = nullptr;                 ///< this card's block counter of the send
     const unsigned long long* done = nullptr;   ///< this card's flag, raised by the peer to the send count
     const float* rows = nullptr;                ///< this card's [kPeerPairs][width], the peer's rows by pair
-    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where the peer computes the expert
+    const uint8_t* has = nullptr;               ///< this card's [n_expert]: non-zero where a peer computes the expert (1: this link's card, 2: `second`)
     volatile int32_t* lost = nullptr;           ///< mapped: non-zero once a wait gave up
+    PeerSide second;                            ///< a second card for the same layer (go null: none)
 };
 /// One layer's wires as the peer card's kernels see them.
 struct PeerChain {

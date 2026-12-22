@@ -1,9 +1,10 @@
 // src/models/museglimmer/kernels/attn_prompt.cu - a prompt chunk's attention on the fp16 tensor cores, flash style, the
 // warps specialized: a producer stages each tile of keys and values with tensor copies (cp.async.bulk.tensor, a tile's
 // rows in a few copies) into a ring of stages, an mbarrier a stage full and one a stage free, and 7 consumer warps compute
-// without a block barrier a tile. A block takes the query heads of one key/value head over a run of positions: its rows
-// are (head, position) pairs, head-major, 16 a warp. Blocks are grouped by key/value head so concurrent blocks share the
-// same cache stream in L2. Long global quantized prompts dequantize the layer's cache once into a stream-ordered contiguous
+// without a block barrier a tile. Over fp16 tiles of 32 keys there is no producer: 12 warps compute, three a scheduler, and
+// the first lane issues the copies between its own tiles. A block takes the query heads of one key/value head over a run of
+// positions: its rows are (head, position) pairs, head-major, 16 a warp. Blocks are grouped by key/value head so concurrent
+// blocks share the same cache stream in L2. Long global quantized prompts dequantize the layer's cache once into a stream-ordered contiguous
 // fp16 buffer and run the direct fp16 tile path over the same tile width, giving the same bits as inline conversion.
 // The m16n8k16 fragment use (the scores' accumulators reused as the probabilities' A fragments, keys and values through
 // ldmatrix) follows FlashAttention-2 as llama.cpp's fattn-mma-f16 lays it out (MIT). The softmax is online, in fp32,
@@ -180,12 +181,15 @@ struct PromptArgs {
 };
 
 constexpr int kConsumers = 7;   // a block's computing warps; one more stages (fp16) or fetches and converts (int8, E4M3, NVFP4)
+constexpr int kSelfWarps = 12;  // or, over fp16 tiles of 32 keys, all of a block's warps compute and the first lane stages
 
 // KF: the cache format (KvType); kKeys keys a tile, kStages fp16 tile stages, kRawStages raw ones (int8, E4M3, NVFP4)
 template <int KF, int kKeys, int kStages, int kRawStages>
 struct Cfg {
     static constexpr bool kDirect = KF == (int) KvType::F16;
-    static constexpr int kThreads = (kConsumers + 1) * 32;
+    static constexpr bool kSelf = kDirect && kKeys == 32;
+    static constexpr int kCons = kSelf ? kSelfWarps : kConsumers;
+    static constexpr int kThreads = (kSelf ? kCons : kCons + 1) * 32;
     static constexpr int kStage = 2 * kKeys * HD * 2;   // bytes: a tile's keys then its values (fp16, swizzled)
     // a raw stage (int8, E4M3): the keys' codes, the values' codes, then (int8) each row's 16 bytes of scales
     // (NVFP4: a row's codes are HD / 2 bytes, and like int8 each row takes 16 bytes of scales: 8 a head)
@@ -225,7 +229,7 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         h = rem / small_per_h;
         j = rem - h * small_per_h;
     }
-    const int top = big ? rows : a.split, per = big ? 16 * kConsumers / G : a.small;
+    const int top = big ? rows : a.split, per = big ? 16 * C::kCons / G : a.small;
     const int last = top - 1 - j * per, first = max(0, top - (j + 1) * per);
     const int P = last - first + 1;                   // positions a block
     const int active = (P * G + 15) / 16;             // its consumers holding rows
@@ -245,18 +249,22 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
         const int c = tile * kKeys - kbase;
         return c >= cap ? c - cap : c;
     };
-    if (wp == kConsumers && C::kDirect) {
-        if (lane != 0) return;   // the producer: tile i into stage i % kStages once its last use is released
-        for (int i = 0; t0 + i <= t1; ++i) {
-            const int s = i % kStages, c0 = cell0(t0 + i);
-            if (i >= kStages) bar_wait(empty + s, (unsigned) ((i / kStages - 1) & 1));
-            uint8_t* st = sm + s * C::kStage;
-            bar_expect(full + s, C::kStage);
-            tma3(st, &a.kmap, 0, h, c0, full + s);
-            tma3(st + kKeys * 128, &a.kmap, 64, h, c0, full + s);
-            tma3(st + kKeys * HD * 2, &a.vmap, 0, h, c0, full + s);
-            tma3(st + kKeys * HD * 2 + kKeys * 128, &a.vmap, 64, h, c0, full + s);
-        }
+    const auto stage_tile = [&](int i) {   // tile i into stage i % kStages once its last use is released
+        const int s = i % kStages, c0 = cell0(t0 + i);
+        if (i >= kStages) bar_wait(empty + s, (unsigned) ((i / kStages - 1) & 1));
+        uint8_t* st = sm + s * C::kStage;
+        bar_expect(full + s, C::kStage);
+        tma3(st, &a.kmap, 0, h, c0, full + s);
+        tma3(st + kKeys * 128, &a.kmap, 64, h, c0, full + s);
+        tma3(st + kKeys * HD * 2, &a.vmap, 0, h, c0, full + s);
+        tma3(st + kKeys * HD * 2 + kKeys * 128, &a.vmap, 64, h, c0, full + s);
+    };
+    if constexpr (C::kSelf) {
+        if (tid == 0)
+            for (int i = 0; i < kStages && t0 + i <= t1; ++i) stage_tile(i);
+    } else if (wp == kConsumers && C::kDirect) {
+        if (lane != 0) return;   // the producer
+        for (int i = 0; t0 + i <= t1; ++i) stage_tile(i);
         return;
     }
     if constexpr (!C::kDirect) if (wp == kConsumers) {   // int8, E4M3, NVFP4: tile i's raw rows into raw stage i % kRawStages
@@ -356,9 +364,9 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     const auto keys_of = [&](int s) { return reinterpret_cast<const __half*>(sm + s * C::kStage); };
     const auto qk = [&](const __half* Kt, float (&s)[NK][4]) {
 #pragma unroll
-        for (int kb = 0; kb < kKeys / 16; ++kb)
+        for (int ks = 0; ks < KS; ++ks)
 #pragma unroll
-            for (int ks = 0; ks < KS; ++ks) {
+            for (int kb = 0; kb < kKeys / 16; ++kb) {   // the chains of every key tile in turn
                 unsigned b0, b1, b2, b3;
                 ldsm4(b0, b1, b2, b3,
                       Kt + sw<kKeys>(kb * 16 + (lane & 7) + ((lane >> 4) << 3), ks * 16 + ((lane >> 3) & 1) * 8));
@@ -426,6 +434,9 @@ __global__ void __launch_bounds__(Cfg<KF, kKeys, kStages, kRawStages>::kThreads,
     qk(keys_of(0), sc);
     for (int i = 0; t0 + i <= t1; ++i) {
         const int s = i % kStages, tile = t0 + i;
+        // the stage of the tile before the last one, which every warp has long left
+        if constexpr (C::kSelf)
+            if (tid == 0 && i >= 2 && tile + kStages - 2 <= t1) stage_tile(i + kStages - 2);
         float sn[NK][4] = {};
         if (tile < t1) {
             const int s1 = (i + 1) % kStages;
@@ -492,11 +503,11 @@ MapArg encode(CUtensorMapDataType type, int rank, const void* base, const cuuint
 // The blocks of a chunk: full ones while they fill whole waves of the card's SMs (one block an SM), then the remaining
 // positions in at most one wave of smaller blocks, so the last wave's positions spread over every SM (a consumer alone on
 // its scheduler runs faster than two sharing one).  Every row's arithmetic is the same in any block.
-int shape(PromptArgs& a, int rows, int G) {
+int shape(PromptArgs& a, int rows, int G, int warps) {
     int dev = 0, sms = 1;   // the card it runs on (a split's cards differ)
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    const int n_kv = a.sh.n_kv, per = 16 * kConsumers / G, full = n_kv * ((rows + per - 1) / per);
+    const int n_kv = a.sh.n_kv, per = 16 * warps / G, full = n_kv * ((rows + per - 1) / per);
     const int big = full / sms * sms / n_kv * n_kv;   // whole waves, whole kv heads
     const int covered = std::min(rows, big / n_kv * per);
     a.big = big, a.split = rows - covered;
@@ -539,7 +550,7 @@ void launch(PromptArgs a, int rows, int G, cudaStream_t st) {
             a.vsmap = encode(u8, 2, static_cast<const uint8_t*>(kv.v) + at, sdim, vss, sbox, CU_TENSOR_MAP_SWIZZLE_NONE);
         }
     }
-    const dim3 grid((unsigned) shape(a, rows, G));
+    const dim3 grid((unsigned) shape(a, rows, G, C::kCons));
     const auto kernel = attn_prompt_kernel<KF, kKeys, kStages, kRawStages>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) C::smem());
     bk::launch_pdl(kernel, grid, dim3(C::kThreads), C::smem(), st, a, rows);
@@ -577,7 +588,7 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     const int G = p.sh.n_kv > 0 ? p.sh.n_head / p.sh.n_kv : 0;
     // a block's 16 * kConsumers rows are whole positions' heads
     // an int8 cell's scales of every head in the 16 bytes a row stages
-    if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * kConsumers) % G ||
+    if (p.sh.hd != HD || G < 1 || p.sh.n_head % p.sh.n_kv || G > kMaxGroup || (16 * kConsumers) % G || (16 * kSelfWarps) % G ||
         p.sh.n_kv * (HD / kKvGroup) * 2 > 16 || p.sh.n_kv * (HD / kKvGroup4) > 16)
         throw std::invalid_argument("museglimmer attn_prompt: unsupported shape");
     PromptArgs a{p.q, p.pos0, p.gate, p.ld_gate, p.sh, p.kv, p.out, {}, {}, {}, {}, 0, 0, 0};
