@@ -23,6 +23,7 @@
 #include "basalt/prefill/mx8_dense.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/batch_rows.hpp"
+#include "basalt/model/control_vectors.hpp"
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
@@ -408,6 +409,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     desc_.n_ff_exp = g.n_ff_exp;
     desc_.n_expert_shared = 1;
     desc_.context_length = g.context_length;
+    // before the sessions: every graph captured from here on has the vector's kernels where it applies
+    if (flags_.cvec.given()) {
+        std::string cvec_summary, cvec_err;
+        if (!model::load_control_vectors(flags_.cvec, (int64_t) g.blocks.size(), g.n_embd, kStreams, "mistral5",
+                                         cvec_summary, cvec_err))
+            return fail("control vector: " + cvec_err);
+    }
     for (const ExpertLayer& e : pack_.experts) {
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);

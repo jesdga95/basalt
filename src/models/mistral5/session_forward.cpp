@@ -4,6 +4,7 @@
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/mx_vhead.hpp"
@@ -399,8 +400,9 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
 
 // The blocks and the head over `rows` rows (tokens and positions staged, the streams embedded): every row's final normed
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
-// sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
-// for a product also leave their q8_1 codes in w.xq.
+// sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a block the
+// vector steers takes it on its update, before the write distributes it; a window's reads for a product also
+// leave their q8_1 codes in w.xq.
 void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
@@ -408,10 +410,21 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
     void* xq = w.prompt_rows(rows) ? nullptr : w.xq;   // a window's, a batch window's too (w.xq holds its rows)
     const bool fork = !w.prompt_rows(rows);
     struct Write {
-        const float *u = nullptr, *u2 = nullptr, *write = nullptr, *retain = nullptr;
+        float *u = nullptr, *u2 = nullptr;
+        const float *write = nullptr, *retain = nullptr;
+        int layer = -1;   // the 1-based block whose write is pending (-1: none); the pack numbers sublayers, the vector keys by block
     } pend;
     const auto step = [&](StreamRead a, StreamRead b, int n) {
         const StreamRead rd[2] = {a, b};
+        if (bk::cvec().covers(pend.layer)) {
+            // the card's weight ablation of a writer is exactly a runtime projection of the update before the
+            // write distributes it, so the vector goes there: the pending update - the sublayer's output, one
+            // residual a row - projected before stream_step folds and distributes it over the streams, the fold
+            // and the reads keeping their one fused launch.  The buffer holds one residual a row, so the launch
+            // is one grid row per token (streams = 1), not one per stream.
+            if (pend.u) bk::cvec_apply(pend.u, pend.layer, rows, (int64_t) E, nullptr, 0, nullptr, 0, false, 1, stream_);
+            if (pend.u2) bk::cvec_apply(pend.u2, pend.layer, rows, (int64_t) E, nullptr, 0, nullptr, 0, false, 1, stream_);
+        }
         stream_step(w.streams, pend.u, pend.u2, pend.write, pend.retain, g_.max_forget, rd, n, eps, rows, E, stream_);
         pend = {};
     };
@@ -432,7 +445,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         const BlockWeights& b = blocks[bi];
         if (b.b.kind == Kind::Mlp) {
             ffn(b, b.up, b.down);
-            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain};
+            pend = {w.upd, nullptr, b.ffn.write, b.ffn.retain, (int) bi + 1};
             continue;
         }
         // After sparse attention the card's experts can finish before the shared MLP. Collect
@@ -485,7 +498,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         }
         if (b.b.kind == Kind::Gdp) gdp(w, b, rows, window, xq != nullptr);
         else sdsa(w, b.sdsa, caches_[(size_t) b.state], w.xa, rows, pos, keys, w.upd, xq != nullptr, b.state);
-        pend = {w.upd, nullptr, b.attn.write, b.attn.retain};
+        pend = {w.upd, nullptr, b.attn.write, b.attn.retain, (int) bi + 1};
         if (b.moe.layer < 0) continue;
         ffn(b, b.moe.sh_up, b.moe.sh_down);
         if (fork) {
@@ -493,7 +506,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             if (overlap) bk::pdl_state().plain = 1;   // the next residual reads both streams
             else finish();
         }
-        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain};
+        pend = {w.upd, w.routed, b.ffn.write, b.ffn.retain, (int) bi + 1};
     }
     if (only_block >= 0) {
         step({}, {}, 0);   // commit the pending residual before another chunk reuses the scratch
