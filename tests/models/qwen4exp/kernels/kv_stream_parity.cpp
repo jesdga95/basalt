@@ -255,6 +255,29 @@ bool run(int fmt) {
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
     if (c.overflow || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
 
+    // All query blocks race for one cold page, then hit it on every replay.
+    k::kv_stream_reset(m, nullptr);
+    ck(cudaMemset(ids, 0, NQ * cap * sizeof(*ids)), "shared page");
+    std::vector<int32_t> one(NQ * k::kStepCount);
+    for (int t = 0; t < NQ; ++t) one[t * k::kStepCount + k::kStepWidth] = 1;
+    ck(cudaMemcpy(steps, one.data(), one.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "shared steps");
+    constexpr int repeats = 16;
+    for (int i = 0; i < repeats; ++i)
+        k::kv_stream_resolve(m, slots.attn(m.page_table), host.p, fmt, ids, steps, NQ, cap, s, nullptr);
+    ck(cudaDeviceSynchronize(), "shared resolve");
+    const auto shared = k::kv_stream_counters(m);
+    int32_t slot = -1, stamp = 0, ref_bit = 0;
+    ck(cudaMemcpy(&slot, m.page_table, sizeof(slot), cudaMemcpyDeviceToHost), "shared slot");
+    if (slot >= 0 && slot < n_slots) {
+        ck(cudaMemcpy(&stamp, m.slot_stamp + slot, sizeof(stamp), cudaMemcpyDeviceToHost), "shared stamp");
+        ck(cudaMemcpy(&ref_bit, m.slot_ref + slot, sizeof(ref_bit), cudaMemcpyDeviceToHost), "shared ref");
+    }
+    if (shared.misses != 1 || shared.lookups != repeats * NQ || shared.calls != repeats || shared.overflow ||
+        stamp != repeats || ref_bit != 1) {
+        std::fprintf(stderr, "%s: shared page claim or hit state differs\n", name);
+        ++bad;
+    }
+
     // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
     {
         const int64_t R = 1500, b1 = n_blocks, b0 = b1 - R;
