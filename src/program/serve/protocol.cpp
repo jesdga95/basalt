@@ -130,7 +130,9 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
         disk_figures = &df;
     }
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
-                                                                    conversations->evictions(), parking_refusals.total(),
+                                                                    conversations->retained_bytes(),
+                                                                    conversations->evictions(), conversations->dropped(),
+                                                                    parking_refusals.total(),
                                                                     restored, restored_ms, disk_figures,
                                                                     (long long) (conversations->locked_bytes() >> 20),
                                                                     (long long) (conversations->lock_skipped_bytes() >> 20), &park_figures));

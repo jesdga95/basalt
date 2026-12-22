@@ -12,8 +12,10 @@ Protocol (one line each):
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
     message ends with the pool's reason); the server answers each as a request over the context (a 400).
-  * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X] [disk_*]`, the
-    conversation cache's figures after a park or a restore (never a reply line, like INFO).  With a disk tier the
+  * any time after READY: `CONV parked=N bytes=N retained=N evictions=N dropped=N refused=N [restored=N restored_ms=X] [disk_*]`, the
+    conversation cache's figures after a park or a restore (never a reply line, like INFO).  `bytes` is what the RAM
+    tier's budget is charged, `retained` (the K/V held back for the next turn, no parked conversation of its own)
+    included; `dropped` is the `evictions` destroyed rather than handed to the disk tier.  With a disk tier the
     `disk_*` words carry its own figures since the start, kept apart from the RAM tier's: `disk_files`, `disk_bytes`,
     `disk_counted` (what the budget holds) and `disk_budget`, totals `disk_written`, `disk_written_bytes`,
     `disk_whole_bytes`, `disk_read_bytes`, `disk_restored`, `disk_evicted`, `disk_dropped`, the streamed-path subset
