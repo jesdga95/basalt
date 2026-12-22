@@ -2,11 +2,14 @@
 // decode and batch windows launched on both cards in step, and concurrent sharded prompt chunks.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/tp_rows.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -63,7 +66,14 @@ TensorShared::~TensorShared() {
             if (a.stage[r]) cudaFreeHost(a.stage[r]);
         }
         if (ahead_stream[r]) cudaStreamDestroy(ahead_stream[r]);
+        for (cudaEvent_t e : r == 0 ? std::array{head.packed, head.left, head.merged} : std::array{head.taken, head.done, cudaEvent_t{}})
+            if (e) cudaEventDestroy(e);
+        for (float* p : r == 0 ? std::array{head.parts, (float*) nullptr} : std::array{head.logits1, head.parts1})
+            if (p) cudaFree(p);
+        if (r == 0 && head.out) cudaStreamDestroy(head.out);
     }
+    if (head.rows_h) cudaFreeHost(head.rows_h);
+    if (head.parts_h) cudaFreeHost(head.parts_h);
     {
         const core::OnDevice on(devs[0]);
         if (gen_dev[0]) cudaFree(gen_dev[0]);
@@ -86,6 +96,7 @@ bool TensorShared::sync() const {
         const core::OnDevice on(devs[r]);
         if (ahead_stream[r]) ok &= cudaStreamSynchronize(ahead_stream[r]) == cudaSuccess;
         if (r == 1) ok &= cudaStreamSynchronize(stream1) == cudaSuccess;
+        if (r == 0 && head.out) ok &= cudaStreamSynchronize(head.out) == cudaSuccess;
     }
     return ok;
 }
@@ -127,6 +138,33 @@ bool TensorShared::init_lanes(const MuseGlimmerModel& m, std::string& err) {
     lanes[0].path[1] = &sh1->prompt;
     lanes[0].stream[1] = stream1;   // (the main card's: the reading session's)
     return true;
+}
+
+bool TensorShared::init_head(const MuseGlimmerModel& m, int rows, std::string& err) {
+    const Geometry& g = m.geo();
+    const int64_t r1 = m.draft_head1().rows;
+    if (!m.has_drafter() || r1 == 0) return true;
+    const int nc = bk::row_logprobs_chunks(g.n_vocab), c1 = nc - (int) ((m.head().rows - r1) / bk::kLogprobChunk);
+    const size_t R = (size_t) std::max(rows, kBatchRows), part = (size_t) bk::logprob_part_floats(g.draft.top_k) * 4;
+    bool ok = true;
+    const auto event = [&](cudaEvent_t& e) { ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess; };
+    const auto dev = [&](float*& p, size_t bytes) { ok = ok && cudaMalloc((void**) &p, bytes) == cudaSuccess; };
+    {
+        const core::OnDevice on(devs[1]);
+        event(head.taken), event(head.done);
+        dev(head.logits1, R * (size_t) r1 * 4), dev(head.parts1, R * (size_t) c1 * part);
+    }
+    const core::OnDevice on(devs[0]);
+    event(head.packed), event(head.left), event(head.merged);
+    dev(head.parts, R * (size_t) nc * part);
+    ok = ok && cudaStreamCreateWithFlags(&head.out, cudaStreamNonBlocking) == cudaSuccess &&
+         cudaHostAlloc((void**) &head.rows_h, R * (size_t) g.n_embd * 2, cudaHostAllocPortable) == cudaSuccess &&
+         cudaHostAlloc((void**) &head.parts_h, R * (size_t) c1 * part, cudaHostAllocPortable) == cudaSuccess;
+    if (!ok) {
+        cudaGetLastError();
+        err = "out of memory for the drafts' head on two cards";
+    }
+    return ok;
 }
 
 // The slower link's speed, for the pace of the rows that cross beside a running product (TpEarly): both cards copy out and in at
@@ -241,7 +279,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     if (!p2p && !time_links(err)) return false;
     basalt::log::info("basalt museglimmer", "gpu-mode tensor: CUDA%d and CUDA%d link over %s", devs[0], devs[1],
                       p2p ? "P2P" : "host memory");
-    return init_lanes(m, err);
+    return init_head(m, tile, err) && init_lanes(m, err);
 }
 
 void TensorShared::send(PromptLane& a, int r, int part, void* dst, const void* src, size_t at, size_t bytes) const {
@@ -407,6 +445,48 @@ void Session::tensor_head(int rows, int head, float* logits) {
     const Mat& hm = m_.head();
     product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+}
+
+// The drafts' head over `rows` packed bf16 rows on both cards, into ts.head.parts: each card's product and its rows' chunks,
+// card 1's crossing through page-locked memory while card 0 runs its own. The rows' logits are read nowhere else.
+void Session::tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s) {
+    TensorShared& ts = *sh_->tensor;
+    DraftHead& h = ts.head;
+    const Mat &hm = m_.head(), &h1 = m_.draft_head1();
+    const int V = g_.n_vocab, top = m_.drafter().g.top_k, nc = bk::row_logprobs_chunks(V), pf = bk::logprob_part_floats(top);
+    const int64_t r0 = hm.rows - h1.rows;
+    const int c0 = (int) (r0 / bk::kLogprobChunk), c1 = nc - c0;
+    const size_t in = (size_t) rows * g_.n_embd * 2, back = (size_t) c1 * pf * 4;
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4;
+    c.K = g_.n_embd;
+    cudaEventRecord(h.packed, s);
+    cudaStreamWaitEvent(h.out, h.packed, 0);
+    cudaStreamWaitEvent(h.out, h.taken, 0);   // (a pass before this one has read the page-locked rows)
+    cudaMemcpyAsync(h.rows_h, packed, in, cudaMemcpyDeviceToHost, h.out);
+    cudaEventRecord(h.left, h.out);
+    {
+        const core::OnDevice on(ts.devs[1]);
+        const cudaStream_t s1 = ts.stream1;
+        cudaStreamWaitEvent(s1, h.left, 0);
+        cudaMemcpyAsync(ts.sh1->act, h.rows_h, in, cudaMemcpyHostToDevice, s1);
+        cudaEventRecord(h.taken, s1);
+        c.m[0] = {h1.w, h1.rows, h1.scale, h.logits1, h1.rows};
+        {
+            const bk::PdlScope pdl(true, true);
+            wg::gemm(c, ts.sh1->act, rows, ts.sh1->ws, s1);
+        }
+        bk::row_logprob_parts(h.logits1, rows, V, c0, c1, top, h.parts1, c1, s1, h1.rows);
+        cudaStreamWaitEvent(s1, h.merged, 0);
+        cudaMemcpyAsync(h.parts_h, h.parts1, (size_t) rows * back, cudaMemcpyDeviceToHost, s1);
+        cudaEventRecord(h.done, s1);
+    }
+    c.m[0] = {hm.w, r0, hm.scale, logits, r0, hm.w + bk::nvfp4p::scale_offset(hm.rows, hm.K)};
+    wg::gemm(c, packed, rows, sh_->ws, s);
+    bk::row_logprob_parts(logits, rows, V, 0, c0, top, h.parts, nc, s, r0);
+    cudaStreamWaitEvent(s, h.done, 0);
+    cudaMemcpy2DAsync(h.parts + (size_t) c0 * pf, (size_t) nc * pf * 4, h.parts_h, back, back, (size_t) rows, cudaMemcpyHostToDevice, s);
+    cudaEventRecord(h.merged, s);
 }
 
 // What names the kernels of the batch window in view_: its rows (the products') and the attention's groups of them (attn_rows

@@ -122,6 +122,26 @@ int run_width(int n_vocab, int top, int padding = 0) {
         CHECK(std::memcmp(alone.data(), o, (size_t) (2 + 2 * top) * sizeof(float)) == 0);
     }
     CHECK(max_abs < 2e-6);
+    // the rows' chunks in two parts, as two cards hold them, then merged: the same bits
+    if (top > 0) {
+        const int nc = row_logprobs_chunks(n_vocab), pf = logprob_part_floats(top);
+        float *d_parts, *d_merged;
+        CU(cudaMalloc((void**) &d_parts, (size_t) R * nc * pf * sizeof(float)));
+        CU(cudaMalloc((void**) &d_merged, (size_t) R * kLogprobStride * sizeof(float)));
+        for (const int c0 : {1, nc / 2, nc - 1}) {
+            if (c0 < 1 || c0 >= nc) continue;
+            row_logprob_parts(d_logits, R, n_vocab, 0, c0, top, d_parts, nc, nullptr, ld);
+            row_logprob_parts(d_logits + (size_t) c0 * kLogprobChunk, R, n_vocab, c0, nc - c0, top, d_parts + (size_t) c0 * pf, nc, nullptr, ld);
+            row_logprobs_from_parts(d_parts, R, n_vocab, top, d_merged, nullptr);
+            std::vector<float> m((size_t) R * kLogprobStride);
+            CU(cudaMemcpy(m.data(), d_merged, m.size() * sizeof(float), cudaMemcpyDeviceToHost));
+            for (int r = 0; r < R; ++r)
+                CHECK(std::memcmp(m.data() + (size_t) r * kLogprobStride + 1, out.data() + (size_t) r * kLogprobStride + 1,
+                                  (size_t) (1 + 2 * top) * sizeof(float)) == 0);
+        }
+        cudaFree(d_parts);
+        cudaFree(d_merged);
+    }
     std::printf("row_logprobs n_vocab=%d top=%d: vs the double reference max abs %.3g, max rel %.3g; ids exact; width-independent\n",
                 n_vocab, top, max_abs, max_rel);
 

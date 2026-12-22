@@ -16,6 +16,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/log.hpp"
@@ -45,6 +46,21 @@ uint64_t main_reserve(const model::LoadRequest& req) {
 uint64_t lane_bytes(const Geometry& g, bool drafter) { return core::cuda_malloc_bytes(PromptPath::bytes(g, drafter)); }
 
 }  // namespace
+
+int64_t draft_head_rows0(const Geometry& g) {
+    constexpr int kC = kernels::kLogprobChunk;
+    const int nc = kernels::row_logprobs_chunks(g.n_vocab);
+    if (g.draft.layers == 0 || nc < 8 || g.n_embd % 64 != 0) return 0;
+    return (int64_t) ((nc + 1) / 2 + nc / 64) * kC;
+}
+
+uint64_t draft_head_bytes1(const Geometry& g, int rows) {
+    const int64_t r0 = draft_head_rows0(g);
+    if (r0 == 0) return 0;
+    const uint64_t R = (uint64_t) std::max(rows, kBatchRows), chunks = (uint64_t) (kernels::row_logprobs_chunks(g.n_vocab) - r0 / kernels::kLogprobChunk);
+    return core::cuda_malloc_bytes(R * (uint64_t) (g.vocab_rows() - r0) * 4) +
+           core::cuda_malloc_bytes(R * chunks * (uint64_t) kernels::logprob_part_floats(g.draft.top_k) * 4);
+}
 
 bool tensor_fits(const Geometry& g, std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
@@ -290,7 +306,8 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own = lane_bytes(g, has_drafter()) +
                              (c == 0 ? shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.has_stq, rows) + kSessionOwn
-                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, wr) + kCardSlack);
+                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, wr) + kCardSlack +
+                                           (has_drafter() ? draft_head_bytes1(g, wr) : 0));
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
             const std::string& label = flags_.gpus.cards[(size_t) c].label;
@@ -365,6 +382,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         }
     }
     if (drafter) main_only_w += drafter_card_bytes(pack);
+    const int64_t head0 = drafter ? draft_head_rows0(g) : 0;
+    const uint64_t head1_w = head0 > 0 ? core::cuda_malloc_bytes(kernels::nvfp4p::bytes(g.vocab_rows() - head0, g.n_embd)) : 0;
     const uint64_t rope_w = core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
                             core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
 
@@ -375,10 +394,11 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.role = i == 0 ? "main" : "tensor";
         c.free = ask.cards[(size_t) i].free;
         c.total = ask.cards[(size_t) i].total;
-        c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : 0);
+        c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w);
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
         c.workspace = lane_bytes(g, drafter) + (i == 0 ? shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, rows)
-                                                      : later_card_bytes(g, n_sess, drafter, pack.has_stq, wr));
+                                                      : later_card_bytes(g, n_sess, drafter, pack.has_stq, wr) +
+                                                            (drafter ? draft_head_bytes1(g, wr) : 0));
         core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, rows, gran, 0, g.n_layers, i == 0, g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(c.device);
         const uint64_t conv = shape.plan.conv(want);

@@ -261,6 +261,7 @@ private:
     void tensor_begin(int rank, int rows);
     void tensor_layer(int l, int rank, int rows, int64_t full_keys, bool tree);
     void tensor_head(int rows, int head, float* logits);
+    void tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s);
     uint64_t batch_kernels(int64_t full_keys) const;
     bool tensor_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree = false);
     /// `drafted`, `kv_only`: as split_prompt takes them.
