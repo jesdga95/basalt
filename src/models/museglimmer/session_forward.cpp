@@ -222,7 +222,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
-        const size_t n = (size_t) kRows * history_len_;
+        const size_t n = (size_t) m_.verify_rows() * history_len_;
         if (d_hist_len_ < n) {
             bool ok = true;
             d_hist_ = (int32_t*) alloc(n * 4, ok);

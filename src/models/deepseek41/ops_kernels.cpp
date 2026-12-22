@@ -436,6 +436,20 @@ uint64_t KernelOps::kv_backing() const {
     return n;
 }
 
+uint64_t KernelOps::kv_pool_held() const {
+    uint64_t n = fixed_.pool_held();
+    for (const core::PooledKv& p : pk_) n += p.pool_held();
+    return n;
+}
+
+uint64_t KernelOps::kv_growth(int64_t positions) const {
+    if (positions <= backed_positions_) return 0;
+    uint64_t n = fixed_.growth(1);
+    for (int il = 0; il < g_.n_layers; ++il)
+        if (!pk_[(size_t) il].empty()) n += pk_[(size_t) il].growth(rows_of(il, positions));
+    return n;
+}
+
 bool KernelOps::stage_positions(int64_t pos0, int T, void* stream) {
     for (int il = 0; il < g_.n_layers; ++il) {
         const int ratio = g_.compress_ratio[(size_t) il];

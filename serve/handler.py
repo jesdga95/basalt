@@ -435,9 +435,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 self.wfile.write(body)
                 return
             if path == "/openapi.json":                          # the API's own document; inert without a client, like the page
-                shown = router.shown() if router.services else None
-                version = (getattr(shown.engine, "info", {}) or {}).get("version") if shown else None
-                return self._json(200, openapi_spec(str(version) if version else None))
+                build = router.build()
+                return self._json(200, openapi_spec(build["version"] if build else None))
             if path in ("/docs", "/redoc"):
                 return self._html(docs_page(path).encode())
             if path in ("", "/api-monitor"):                # one shell serves both views; it is inert without the data, so it needs no key
@@ -561,7 +560,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if self._authorized():
                     status = router.shown().v1_status() if router.services else {"service": "basalt"}
                     startup = {"startup": router.registry.status()} if router.registry is not None else {}
-                    self._json(200, {**status, "models": router.models(), "swap": router.swap_status(), **startup,
+                    build = router.build()
+                    self._json(200, {**status, "engine": build["version"] if build else None, "models": router.models(), "swap": router.swap_status(), **startup,
                                      **router.extra_fields()})
             elif path in POST_ONLY_PATHS:
                 self._json(405, {"error": {"type": "invalid_request_error",
@@ -684,7 +684,8 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                         finally:
                             target.fifo.release()
                         result = "loaded"
-                    self._json(200, {"status": result, **target.v1_status()})
+                    build = router.build()
+                    self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
                 if path == "/api/pricing":
                     shown = router.shown()
