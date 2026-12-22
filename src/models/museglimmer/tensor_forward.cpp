@@ -2,6 +2,7 @@
 // per-card CUDA graphs for decode and batch windows, and concurrent sharded prompt chunks.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/kernels/tp_rows.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
@@ -389,7 +390,7 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
             cudaStreamWaitEvent(a.copy[r], a.packed[0], 0);
             cudaStreamWaitEvent(a.copy[r], a.packed[1], 0);
             cudaMemcpyPeerAsync(a.path[1 - r]->inbox(attn), ts.devs[1 - r], a.path[r]->outbox(attn), ts.devs[r],
-                                (size_t) n * tp_row_bytes(E), a.copy[r]);
+                                (size_t) n * bk::tp_row_bytes(E), a.copy[r]);
             cudaEventRecord(a.sent[r], a.copy[r]);
         }
         for (int r = 0; r < kTensorCards; ++r) {
@@ -444,8 +445,8 @@ int Session::tensor_read(const model::PrefillRequest& r, int t0) {
             const int64_t at = r.pos + t;
             const int n = (int) std::min<int64_t>(r.n_tokens - t, (at / kChunk + 1) * kChunk - at);
             if ((at + n - 1) % kChunk < kRows) break;   // decode windows read it
-            if (t > t0 && r.stop && r.stop()) break;
             finish(k, rows[k], done);
+            if (t > t0 && r.stop && r.stop()) break;
             tensor_prompt(r.tokens + t, nullptr, n, at, k);
             rows[k] = n;
             t += n;

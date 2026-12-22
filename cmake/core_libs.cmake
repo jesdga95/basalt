@@ -129,6 +129,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
+                        src/kernels/cuda/tp_rows.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/tp_allreduce.cu
                         src/kernels/cuda/tp_allreduce_fp8.cu

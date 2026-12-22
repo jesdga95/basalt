@@ -7,6 +7,7 @@
 // than two GPUs; `--tensor` runs only the two-card tensor cases and exits 77 without two GPUs; the drafter's checks need
 // a pack that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
 #include "models/museglimmer/adapter.hpp"
+#include "models/museglimmer/model.hpp"
 
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/conversation_cache.hpp"
@@ -74,6 +75,59 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
 
 int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
 
+// Compare one pipelined read to the same grid one piece at a time. Stopping between chunks drains the one in flight.
+void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
+    using models::museglimmer::kChunk;
+    const bool drafter = m.has_drafter();
+    const auto rings = save(s, p.n_tokens);
+    std::vector<core::ConversationKv> cells;
+    need(s.save_cells(cells, p.n_tokens), "save cells");
+    const auto draft = [&] {
+        std::vector<int32_t> ids(15);
+        if (drafter) {
+            float conf[15]{};
+            int n = 0;
+            need(s.draft_begin(1000, p.n_tokens, 15), "draft_begin");
+            need(s.draft_end(ids.data(), conf, 15, n, {}), "draft_end");
+            check(n == 15, "full draft block");
+        }
+        return ids;
+    };
+    const auto expected = draft();
+    const auto compare = [&] {
+        check(save(s, p.n_tokens) == rings, "identical window rings");
+        std::vector<core::ConversationKv> got;
+        need(s.save_cells(got, p.n_tokens), "read cells");
+        check(cells.size() == got.size() && std::equal(cells.begin(), cells.end(), got.begin(), [](const auto& a, const auto& b) {
+            return a.k == b.k && a.v == b.v;
+        }), "identical global cells");
+        if (drafter) check(draft() == expected, "identical drafts");
+    };
+    model::PrefillRequest q = p;
+    for (int i = 0; i < p.n_tokens; i += q.n_tokens) {
+        q.pos = i, q.tokens = p.tokens + i, q.n_tokens = std::min(kChunk, p.n_tokens - i);
+        need(s.prefill_chunk(q), "one chunk at a time");
+    }
+    compare();
+    // A session can resume inside a grid chunk. The first and last pieces are then both short.
+    q = p;
+    q.n_tokens = 219;
+    need(s.prefill_chunk(q), "partial first chunk");
+    q.pos = q.n_tokens, q.tokens += q.n_tokens, q.n_tokens = p.n_tokens - q.n_tokens;
+    need(s.prefill_chunk(q), "resume inside the grid");
+    compare();
+    q = p;
+    int reached = 0;
+    q.progress = [&](int n) { reached = n; };
+    q.stop = [&] { return reached > 0; };
+    need(s.prefill_chunk(q), "stop a read");
+    check(reached == 2 * kChunk, "only the in-flight chunk drains after a stop");
+    q = p;
+    q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
+    need(s.prefill_chunk(q), "resume a read");
+    compare();
+}
+
 void run(const std::string& pack, const char* kv, bool drafter, bool tensor) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
@@ -107,6 +161,7 @@ void run(const std::string& pack, const char* kv, bool drafter, bool tensor) {
     p.n_tokens = kPrompt - 1;
     p.total_tokens = kPrompt - 1;
     need(s.prefill_chunk(p), "prefill");
+    if (tensor) pipelined_read(s, p, static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model));
     const std::vector<int32_t> lead = greedy(s, prompt.back(), kPrompt - 1, 8);
     const int64_t at = kPrompt - 1 + 8;
     int32_t ids[32] = {};
