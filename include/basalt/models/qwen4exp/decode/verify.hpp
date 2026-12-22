@@ -148,7 +148,7 @@ public:
         return ar_on() ? batch_graph_bucket(R, max_t_) : R;
     }
     uint64_t batch_graph_charge() const;
-    /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
+    /// Called before on-demand window graphs are captured (they take device memory): the engine makes `bytes` of room above
     /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
     Verifier() = default;
@@ -211,7 +211,11 @@ public:
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
-    /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
+    /// Additional complete series width, captured on first use in a lone slot.
+    void enable_series() { allow_series_ = true; }
+    int series_rows() const { return series_rows_; }
+    /// Ordinary solo widths are a contiguous range captured at startup. The optional series
+    /// graph is separate and must not change sizing or eligibility for the split vocabulary head.
     int solo_max_t() const { return max_t_ < solo_max_t_ ? max_t_ : solo_max_t_; }
     /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
     /// experts on the host).
@@ -741,6 +745,8 @@ private:
     bool head_on_ = false;
     int max_t_ = 0;
     int batch_seg_max_ = basalt::kernels::kSegMaxT;   // the widest segment a batch window commits (its slot window, at most kSegMaxT)
+    bool allow_series_ = false;
+    int series_rows_ = 0;
     int solo_max_t_ = basalt::kernels::kVerifySegMaxT;   // the widest solo window (the session's spec, at most kVerifySegMaxT)
     int last_t_ = 0;
     int last_cap_ = 0;   // captured row count of the last batch window (may round up from last_t_)
