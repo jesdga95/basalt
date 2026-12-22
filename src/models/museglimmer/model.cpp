@@ -740,15 +740,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm);
     const auto need_with = [&](int alloc_slots) {
         const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
-        return sh + c.reserve + c.kv_full;
+        return sh + c.reserve + conv;
     };
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
                           : (need_with(2) <= free_b ? 2 : (n_sess == 1 ? 0 : 1));
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
