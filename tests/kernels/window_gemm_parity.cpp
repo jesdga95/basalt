@@ -862,13 +862,15 @@ int main(int argc, char** argv) {
         bench_layer(argc > 2 ? std::atoi(argv[2]) : 16, argc > 3 ? std::atof(argv[3]) : 10.0);
         return 0;
     }
-    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights, a solo window
+    if (argc > 1 && std::strcmp(argv[1], "--bench-glimmer") == 0) {   // Muse Glimmer's layer, random weights
         const int reps = argc > 2 ? std::atoi(argv[2]) : 1;
         for (int i = 0; i < reps; ++i) {
-            bench_call("FP4 qgkv 8704x6656", wg::Format::Nvfp4, 8704, 6656, false, true, {8, 16});
-            bench_call("FP4 o 6656x4096", wg::Format::Nvfp4, 6656, 4096, false, true, {8, 16});
-            bench_call("FP4 gate+up 19968x6656", wg::Format::Nvfp4, 19968, 6656, true, true, {8, 16});
-            bench_call("FP4 down 6656x19968", wg::Format::Nvfp4, 6656, 19968, false, true, {8, 16});
+            for (const int h : {1, 2}) {   // the whole layer's, then a tensor card's half
+                bench_call("FP4 qgkv", wg::Format::Nvfp4, 8704 / h, 6656, false, true, {8, 16, 24, 32, 64});
+                bench_call("FP4 o", wg::Format::Nvfp4, 6656, 4096 / h, false, true, {8, 16, 24, 32, 64});
+                bench_call("FP4 gate+up", wg::Format::Nvfp4, 19968 / h, 6656, true, true, {8, 16, 24, 32, 64});
+                bench_call("FP4 down", wg::Format::Nvfp4, 6656, 19968 / h, false, true, {8, 16, 24, 32, 64});
+            }
         }
         return 0;
     }

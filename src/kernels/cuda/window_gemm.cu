@@ -10,6 +10,7 @@
 #include <cstring>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <map>
@@ -221,6 +222,7 @@ __global__ void __launch_bounds__(kPackThreads) norm_pack_kernel(const X* x, con
 struct Plan {
     const Kernel* k = nullptr;
     int tiles = 0, ks = 1, cps = 0, nchunks = 0, grid = 1;
+    int whole = 0;   // rows in tiles that go over the whole K, before the tiles in ks slices (NVFP4)
 };
 
 std::atomic<int> plan_dev{-1};   // plan_device
@@ -290,10 +292,53 @@ int k_chunk(Format f) {
 
 namespace {
 
+// NVFP4: every window runs a wide kernel, 128 rows an item (a 64-row kernel's two items a line take the line's slices). With
+// one slice count for every tile, 78 tiles on 36 blocks were three rounds, the last with 6 blocks at work, or gave each
+// round the slices' sums. So the tiles that fill whole rounds go over the whole K and only the rest is sliced, finer the
+// fewer they are. From the shapes and the device alone, as below: the same slices whatever T.
+Plan plan_nvfp4(const Call& c) {
+    static std::mutex mu;
+    static std::map<std::array<int64_t, 3>, std::array<int, 2>> known;   // lines, chunks, blocks: the whole lines, ks
+    constexpr int kLine = 128, kMaxSlices = 64;
+    const bool pair = c.epi == Epilogue::SwiGLU;
+    Plan p;
+    p.k = pair ? &detail::nvfp4_swiglu_wide(2) : &detail::nvfp4_wide(2);
+    int lines = 0;
+    for (int i = 0; i < (pair ? 1 : c.n); ++i) lines += (int) ((c.m[i].rows + kLine - 1) / kLine);
+    p.nchunks = (int) (c.K / p.k->ch);
+    const int R = resident(*p.k), nch = p.nchunks;
+    const bool one = pair || c.n == 1;   // the workspace leaves out the whole tiles of a single matrix (or pair)
+    int whole = 0;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        const auto [it, fresh] = known.try_emplace({one ? lines : -lines, nch, R});
+        if (fresh) {
+            // in chunks a block streams: an item's fixed cost, its pipeline turn and its slice's sums, then the last
+            // block's walk over the slices (plan_for's)
+            const double sums = 1.0 + 64.0 / (p.k->ch / 2);
+            double best = 1e30;
+            for (int r = 0; r * R <= (one ? lines : 0); ++r)
+                for (int ks = 1; ks <= std::min(nch, kMaxSlices); ++ks) {
+                    const int rest = lines - r * R, cps = (nch + ks - 1) / ks;
+                    if ((nch + cps - 1) / cps != ks) continue;
+                    const int rounds = (rest * ks + R - 1) / R;
+                    const double cost = (double) r * nch + rounds * (cps + (ks > 1 ? sums : 0.0)) + (ks > 1 && rest > 0 ? 0.25 * ks : 0.0);
+                    if (cost < best - 1e-9) best = cost, it->second = {r * R, ks};
+                }
+        }
+        whole = it->second[0], p.ks = it->second[1];
+    }
+    p.whole = whole * kLine;
+    p.tiles = lines;
+    p.cps = (nch + p.ks - 1) / p.ks;
+    return p;
+}
+
 // The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T and one group of
 // rows): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the
 // slices' sums.  A call of several groups takes the same slices, so a row's bits are those of a call of one group.
 Plan plan_for(const Call& c, int groups = 1) {
+    if (c.fmt == Format::Nvfp4) return plan_nvfp4(c);
     Plan p;
     p.k = &kernel_for(c, 1);
     const int nm = p.k->nm, rs = p.k->rs;
@@ -374,11 +419,12 @@ detail::WMap code_map(const Matrix& m, int64_t K, int rs) {
     return cache[key] = d;
 }
 
-int64_t part_rows(const Call& c) {
-    if (c.epi == Epilogue::SwiGLU) return 2 * c.m[0].rows;
+// the workspace's rows: the call's, without the `whole` first ones of a single matrix or of each of a pair
+int64_t part_rows(const Call& c, int64_t whole) {
+    if (c.epi == Epilogue::SwiGLU) return 2 * (c.m[0].rows - whole);
     int64_t r = 0;
     for (int i = 0; i < c.n; ++i) r += c.m[i].rows;
-    return r;
+    return r - whole;
 }
 
 // one thread per (row, 32-value block): the fp16 scale to the scale plane, the 32 codes to the code plane
@@ -448,8 +494,9 @@ void plan_device(int device) { plan_dev.store(device, std::memory_order_relaxed)
 
 void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tickets) {
     const Plan p = plan_for(c);
-    partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c) : 0;
-    tickets = p.ks > 1 ? (size_t) p.tiles : 0;
+    partial_floats = p.ks > 1 ? (size_t) p.ks * kRows * part_rows(c, p.whole) : 0;
+    // (an NVFP4 SwiGLU window of up to 8 rows runs 64-row tiles, two a planned one)
+    tickets = p.ks > 1 ? (size_t) p.tiles * (c.fmt == Format::Nvfp4 ? 2 : 1) : 0;
 }
 
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream) {
@@ -476,11 +523,11 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0) refuse("NVFP4 rows not a multiple of 128", c);
         if (c.m[i].row_scales && c.fmt != Format::F8) refuse("a scale per row on a matrix other than F8", c);
     }
-    const int64_t pr = part_rows(c);
+    const int64_t pr = part_rows(c, p.whole);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
     const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
-    // an NVFP4 window runs the wide blocks over the plan's slices (the same sums), its tiles their rows'
+    // an NVFP4 window's blocks take the plan's slices (the same sums) at any width, their tiles the kernel's rows
     const bool wide = c.fmt == Format::Nvfp4;
     const Kernel& k = !wide ? kernel_for(c, nt) : c.epi == Epilogue::SwiGLU ? detail::nvfp4_swiglu_wide(nt) : detail::nvfp4_wide(nt);
     const int64_t R = resident(k);   // (also its smem allowance)
@@ -490,9 +537,11 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         if (c.epi == Epilogue::SwiGLU) tiles = (int) ((c.m[0].rows + k.rs - 1) / k.rs);
         else
             for (int i = 0; i < c.n; ++i) tiles += (int) ((c.m[i].rows + k.rs - 1) / k.rs);
-        grid = (int) std::min<int64_t>((int64_t) tiles * p.ks * groups, R);
+        const int whole = p.whole / k.rs;
+        grid = (int) std::min<int64_t>((whole + (int64_t) (tiles - whole) * p.ks) * groups, R);
     }
     Args a{};
+    a.whole = wide ? p.whole / k.rs : 0;
     int t0 = 0;
     int64_t off = 0;
     for (int i = 0; i < c.n; ++i) {
@@ -506,7 +555,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         a.ld_y[i] = c.m[i].ld_y;
         a.row_off[i] = off;
         a.tile0[i] = t0;
-        off += c.m[i].rows;
+        off += c.m[i].rows - p.whole;   // (the workspace's rows: part_rows)
         if (c.epi != Epilogue::SwiGLU) t0 += (int) ((c.m[i].rows + k.rs - 1) / k.rs);
     }
     a.tile0[c.n] = c.epi == Epilogue::SwiGLU ? tiles : t0;

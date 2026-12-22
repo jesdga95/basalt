@@ -4,6 +4,7 @@
 // A work item is RS rows of each of NM matrices over one slice of K. Each warp owns MW tiles of 16 rows.
 // For SwiGLU it owns either gate or up rows, or matching tiles of both. The grid is at most one wave of blocks,
 // each taking items blockIdx.x, + gridDim.x, ...: their chunks of CH values stream through shared memory in order.
+// The tiles that fill whole rounds of the blocks may go over the whole K each (Args::whole), only the rest in slices.
 // The first copies issue before the PDL wait since weights are constant. Each warp runs its rows on mma m16n8k16
 // with the window's rows as the columns, NT tiles of 8. Thread (g, c) holds weight rows
 // g and g + 8 of its warp and activation column g of each tile; in every 64-value block of K it takes values
@@ -49,6 +50,7 @@ struct Args {
     int n;
     int64_t K, part_rows;
     int T, tiles, ks, cps, nchunks, epi;
+    int whole;             // the first tiles, each one item over the whole K; the others are cut into ks slices (TM kernels)
     int groups;            // kRows-row groups of the T rows: group j is rows 64j .. 64j + 63, with its own workspace part
     const uint16_t* act;   // bf16 rows
     uint16_t* act_out;     // SwiGLU: h as the next product's bf16 rows ([16][rows]), or null
@@ -193,8 +195,11 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
     // an item of the grid is (row tile, K slice, row group), the group fastest: the blocks that run together read the
     // same weights, so a call of several groups reads each weight tile once from memory
-    const int ks = a.ks, groups = a.groups, items = a.tiles * ks * groups, G = gridDim.x;
+    const int ks = a.ks, groups = a.groups, whole = a.whole, items = (whole + (a.tiles - whole) * ks) * groups, G = gridDim.x;
     const int64_t row_bytes = kQ8 ? a.K : kBf16 ? 2 * a.K : a.K / 2;
+    // unit u of the items (an item's row groups aside): its tile and its slice
+    auto tile_at = [&](int u) { return u < whole ? u : whole + (u - whole) / ks; };
+    auto slice_at = [&](int u) { return u < whole ? 0 : (u - whole) % ks; };
 
     // a work item is (row tile, K slice); a block takes items blockIdx.x, + G, ... and streams their chunks as one
     // sequence through the stages
@@ -204,7 +209,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             while (mi + 1 < a.n && tile >= a.tile0[mi + 1]) ++mi;
         return mi;
     };
-    auto chunks_of = [&](int item) { return min(a.cps, a.nchunks - ((item / groups) % ks) * a.cps); };
+    auto chunks_of = [&](int item) {
+        const int u = item / groups;
+        return u < whole ? a.nchunks : min(a.cps, a.nchunks - slice_at(u) * a.cps);
+    };
     // The tensor copy thread can reuse the same matrix and row through a slice. In the cooperative
     // copies, compute the addresses at the point of use to keep the per-thread register count down.
     struct Slice {
@@ -213,8 +221,8 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         int k0;
     };
     auto locate = [&](int item) {
-        const int unit = item / groups, tile = unit / ks, mi = matrix_of(tile);
-        return Slice{mi, (int64_t) (tile - a.tile0[mi]) * RS, (unit % ks) * a.cps};
+        const int unit = item / groups, tile = tile_at(unit), mi = matrix_of(tile);
+        return Slice{mi, (int64_t) (tile - a.tile0[mi]) * RS, slice_at(unit) * a.cps};
     };
     Slice slice{};
     auto issue = [&](int item, int i, int stage) {
@@ -309,7 +317,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
     int q = 0;   // chunks consumed
     for (int item = blockIdx.x; item < items; item += G) {
         const int grp = item % groups, wi = item / groups;
-        const int tile = wi / ks, slice = wi % ks, mi = matrix_of(tile);
+        const int tile = tile_at(wi), slice = slice_at(wi), mi = matrix_of(tile);
         const int T = min(kRows, a.T - grp * kRows), c0 = grp * kRows;   // the group's rows and its first row
         bool live[NT];
         const uint16_t* xcol[NT];
@@ -475,14 +483,15 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
         // gemm requires NVFP4 matrices to have whole 128-row lines. Every tensor copy fills the tile.
         const int64_t rows = a.rows[mat];
         bool final_block = true;
-        if (ks > 1) {
+        if (ks > 1 && wi >= whole) {
             float* const gpart = a.partial + (int64_t) grp * ks * kRows * a.part_rows;
             int32_t* const gtick = a.tickets + (int64_t) grp * a.tiles;
             // A tensor copy fills a whole row tile. Store every 16 x 8 fragment, including
             // its padding columns, as four contiguous runs of one float per lane.
             constexpr int width = NT * CS * 8;
             const auto fragment = [&](int mt, int t, int j) {
-                const int64_t row = row0 + tile_row(mt) - g + (kPair && mt >= kTiles ? rows : 0);
+                const int64_t skip = (int64_t) whole * RS;   // the workspace holds the sliced tiles' rows alone
+                const int64_t row = row0 - skip + tile_row(mt) - g + (kPair && mt >= kTiles ? rows - skip : 0);
                 return row * width + (ct0 + t * 8) * 16 + j * 32 + lane;
             };
             float* part = gpart + (int64_t) slice * kRows * a.part_rows + a.row_off[mat] * (TM ? width : 1);
@@ -505,7 +514,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             // and the last ticket acquires every preceding slice before the second barrier.
             __syncthreads();
             if (threadIdx.x == 0)
-                last = __nv_atomic_fetch_add(gtick + tile, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == ks - 1;
+                last = __nv_atomic_fetch_add(gtick + tile - whole, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == ks - 1;
             __syncthreads();
             final_block = last;
             if (final_block) {
@@ -536,7 +545,7 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                                 }
                             }
                 }
-                if (threadIdx.x == 0) gtick[tile] = 0;
+                if (threadIdx.x == 0) gtick[tile - whole] = 0;
             }
         }
         if (!final_block) continue;
