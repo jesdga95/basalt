@@ -496,14 +496,36 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
     if (base_ == nullptr || !basalt::platform::read_ahead_enabled()) return false;
-    for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
+    if (pairs == nullptr || n <= 0) return true;
+    struct Range {
+        const uint8_t* addr;
+        uint64_t bytes;
+    };
+    std::vector<Range> ranges;
+    ranges.reserve((size_t) n);
+    for (int64_t i = 0; i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
         // an expert held in RAM is not read from the file
         if (complement_ready_ && complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement)
             continue;
-        if (const uint8_t* b = mapped_blob(l, e)) basalt::platform::advise_willneed(b, blob_bytes_at(l, e));
+        if (const uint8_t* b = mapped_blob(l, e)) ranges.push_back({b, blob_bytes_at(l, e)});
     }
+    if (ranges.empty()) return true;
+    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.addr < b.addr; });
+    std::vector<const void*> addrs;
+    std::vector<uint64_t> sizes;
+    addrs.reserve(ranges.size());
+    sizes.reserve(ranges.size());
+    for (const Range& r : ranges) {
+        if (!addrs.empty() && addrs.back() == r.addr) {
+            if (r.bytes > sizes.back()) sizes.back() = r.bytes;
+            continue;
+        }
+        addrs.push_back(r.addr);
+        sizes.push_back(r.bytes);
+    }
+    basalt::platform::advise_willneed(addrs.data(), sizes.data(), addrs.size());
     return true;
 }
 

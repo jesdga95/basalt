@@ -11,6 +11,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -210,7 +211,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
-    const uint64_t key = ((uint64_t) keys << 9) | ((uint64_t) n << 1) | (m_.experts()->draft_ram_step0() ? 1ull : 0ull);
+    const uint64_t key = draft_graph_key(keys, n, m_.experts()->draft_ram_step0());
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
@@ -219,6 +220,10 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
         } else if (ds_.direct.insert(key).second) {
             draft_chain(n, keys);
         } else {
+            bool stale_bucket = false;
+            for (const auto& kv : ds_.graphs)
+                if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+            if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             draft_chain(n, keys);
