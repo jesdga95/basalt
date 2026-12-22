@@ -366,7 +366,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         // p.eb.xq_h = w.proj (dead after gdp_conv or sdsa_attend_rows); fused weighted scatter-add directly into w.lat.
         expert_products(g, p.eb, reinterpret_cast<const unsigned long long*>(p.up_ptrs + (size_t) l * NE),
                         reinterpret_cast<const unsigned long long*>(p.dn_ptrs + (size_t) l * NE), p.xq_lat, nr,
-                        p.ids_mine, nr, (int64_t) nr * k, w.lat, es, colmajor_dn, w.rw);
+                        p.ids_mine, nr, (int64_t) nr * k, w.lat, es, colmajor_dn, false, w.rw);
         if (p.staging && !c.hold_stage) {
             cudaEventRecord(p.done[l & 1], es);
             if (l + 2 < g.n_moe) issue_rank_pf(m, p, l + 2);
