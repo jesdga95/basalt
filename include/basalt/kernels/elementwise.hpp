@@ -106,6 +106,9 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream);
 /// be device memory or a mapped portable host pointer.  `cols` and `dst_ld` must be multiples of 4 and both pointers
 /// 16-byte aligned (float4 transfer).  Launched as a normal kernel node so it stays graph-safe.
 void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream);
+/// Converts `rows` contiguous rows of `cols` FP32 values from `src` into strided BF16 `dst` (`dst + r * dst_ld`),
+/// round-to-nearest-even. `cols` and `dst_ld` must be multiples of 4, `src` 16-byte aligned and `dst` 8-byte aligned.
+void copy_2d_f32_to_bf16(uint16_t* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream);
 /// `rows` rows of `width` floats from mapped memory, except the rows listed in hit_rows[0, *count) (device),
 /// which are written +0.0 instead (a verify window's GPU-computed entries: the pool leaves zeros there).
 /// multi-GPU: dst[rows[r] * width ..] = src[r * width ..] for r < n (float4; dst may be mapped host memory).  With

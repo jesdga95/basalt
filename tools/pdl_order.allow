@@ -57,7 +57,7 @@ basalt::kernels::swiglu_q8_1_entries_pdl_kernel p+16,p+24
 # the hc read's int8-row weights: the row scales that follow the codes (i8_down, i8_up), read ahead of the wait; every
 # load's base is one of those two parameters plus the scales' offset, the other roots are the item and slot indices
 # (apply and c_k bleed through the uniform-register reuse in the address chains; the loads themselves are the nc scale reads)
-basalt::kernels::hc_fused_kernel p+24,p+48,p+64,p+352,p+360,p+368,p+400,sym
+basalt::kernels::hc_fused_kernel p+24,p+48,p+64,p+352,p+360,p+384,p+416,sym
 
 # the int8-row gemv's weight rows (the first batch of steps, m.w[k] for the block's matrix) and the q8 planes chain's
 # codes base, row scales and segment words (weights; the activations x are read after the wait)

@@ -5,7 +5,9 @@
 
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/pdl.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -386,6 +388,41 @@ void copy_2d_to_mapped(float* dst, int64_t dst_ld, const float* src, int64_t col
     copy_2d_to_mapped_kernel<<<(unsigned) blocks, 256, 0, (cudaStream_t) stream>>>(
         (float4*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
     check_launch("copy_2d_to_mapped");
+}
+
+__global__ void copy_2d_f32_to_bf16_kernel(uint2* __restrict__ dst, const float4* __restrict__ src,
+                                           int64_t dst_ld4, int64_t cols4, int64_t total_f4) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const int64_t stride = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total_f4; i += stride) {
+        const int64_t r = i / cols4;
+        const int64_t c4 = i - r * cols4;
+        const float4 v = src[i];
+        const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
+        const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);
+        uint2 u;
+        u.x = *reinterpret_cast<const unsigned*>(&a);
+        u.y = *reinterpret_cast<const unsigned*>(&b);
+        dst[r * dst_ld4 + c4] = u;
+    }
+}
+
+void copy_2d_f32_to_bf16(uint16_t* dst, int64_t dst_ld, const float* src, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0 || cols <= 0) return;
+    if ((cols & 3) != 0 || (dst_ld & 3) != 0 || ((uintptr_t) dst & 7) != 0 || ((uintptr_t) src & 15) != 0) {
+        basalt::log::error("basalt", "copy_2d_f32_to_bf16: cols and dst_ld must be multiples of 4 and pointers aligned");
+        std::exit(1);
+    }
+    const int64_t cols4 = cols / 4;
+    const int64_t dst_ld4 = dst_ld / 4;
+    const int64_t total_f4 = rows * cols4;
+    int64_t blocks = (total_f4 + 255) / 256;
+    if (blocks > 64) blocks = 64;
+    if (blocks < 1) blocks = 1;
+    launch_pdl(copy_2d_f32_to_bf16_kernel, dim3((unsigned) blocks), dim3(256), 0, (cudaStream_t) stream,
+               (uint2*) dst, (const float4*) src, dst_ld4, cols4, total_f4);
+    check_launch("copy_2d_f32_to_bf16");
 }
 
 __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
