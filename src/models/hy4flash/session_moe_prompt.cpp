@@ -688,7 +688,7 @@ bool Session::moe_rows(int l, int tl, const kernels::NativeExpertLayout& lay, in
     if (n_fetched) {
         Plan& p2 = put.plan;   // put_words copied the first plan into its launch's parameters
         const int ng = make_plan(p2, true, ne);
-        tier_->await_fetch(st);
+        if (!tier_->await_fetch(st, err)) return false;
         put_words(&p2, ex_plan2_, (int) (sizeof(Plan) / 4), st);
         launch(ex_plan2_, ng, ne);
         tier_->release_fetch(st);
