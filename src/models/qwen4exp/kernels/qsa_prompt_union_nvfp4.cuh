@@ -101,21 +101,23 @@ __global__ void __launch_bounds__(256, 2)
     const auto make_row = [&](int cell, int page) {
         return cell != kNoCell ? (page * n_kv_heads + head) * page_size + (cell % page_size) : -1;
     };
+    // Each warp stages 72 bytes per row. The middle 16 bytes of the 144-byte row straddle
+    // the slices. Take eight of those bytes and four aligned 16-byte pieces on the outside.
+    // Offset the second slice by eight in its padded row to keep both ends of each copy aligned.
     auto stage_half = [&](bool key, int rows) {
-        const uint8_t* src = (key ? p.k_q4 : p.v_q4) + slice * 72;
-        uint8_t* dst_base = key ? s.c.k_raw[warp] : s.c.v_raw[warp];
+        const uint8_t* src = key ? p.k_q4 : p.v_q4;
+        uint8_t* dst = key ? s.c.k_raw[warp] : s.c.v_raw[warp];
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {
-            const int idx = j * 32 + lane;
-            const int k = (min(idx, 143) * 7282) >> 16;
+        for (int j = 0; j < 2; ++j) {
+            const int k = j * 8 + gid;
             const int r = __shfl_sync(0xffffffffu, rows, k);
-            if (idx < 144) {
-                const int pc = idx - k * 9;
-                const bool ok = r >= 0;
-                cp8_zfill(dst_base + k * S::HSTRIDE + pc * 8,
-                          src + (ok ? (size_t) r * UNV4_ROWB + pc * 8 : 0), ok);
-            }
+            const int pc = (slice + lid) * 16;
+            const uint8_t* from = src + (r >= 0 ? (size_t) r * UNV4_ROWB + slice * 64 + pc : 0);
+            cp_zfill<16>(dst + k * S::HSTRIDE + pc, from, r >= 0);
         }
+        if (lane < 16)
+            cp_zfill<8>(dst + lane * S::HSTRIDE + (slice ? 8 : 64),
+                        src + (rows >= 0 ? (size_t) rows * UNV4_ROWB + 64 + slice * 8 : 0), rows >= 0);
     };
 
     float acc[8][4];
@@ -139,7 +141,7 @@ __global__ void __launch_bounds__(256, 2)
         __syncwarp();
         float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float score_odd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        const uint8_t* kbase = s.c.k_raw[warp];
+        const uint8_t* kbase = s.c.k_raw[warp] + slice * 8;
         const int k_off = 2 + 4 * lid;
 #pragma unroll
         for (int bi = 0; bi < 4; ++bi) {
@@ -236,7 +238,7 @@ __global__ void __launch_bounds__(256, 2)
 
         cp_wait1();
         __syncwarp();
-        const uint8_t* vbase = s.c.v_raw[warp];
+        const uint8_t* vbase = s.c.v_raw[warp] + slice * 8;
         const int key = 2 * lid, v_off = 2 + 2 * gid;
 #pragma unroll
         for (int bi = 0; bi < 4; ++bi) {
