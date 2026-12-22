@@ -6,6 +6,7 @@
 
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/kv_floor.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/shipped_profiles.hpp"
@@ -449,7 +450,8 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.rope = o.rope;
     lreq.route = o.route;
     lreq.kv_resident = o.kv_resident;
-    lreq.kv_floor = o.kv_floor;
+    // auto is a model-side decision (qwen4exp reads the options directly); on the shared request it is elastic on
+    lreq.kv_floor = o.kv_floor == basalt::core::kKvFloorAuto ? 0 : o.kv_floor;
     lreq.diag_rows = o.diag_rows;
     return true;
 }
