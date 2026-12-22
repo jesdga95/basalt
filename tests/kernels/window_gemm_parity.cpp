@@ -866,10 +866,10 @@ int main(int argc, char** argv) {
         const int reps = argc > 2 ? std::atoi(argv[2]) : 1;
         for (int i = 0; i < reps; ++i) {
             for (const int h : {1, 2}) {   // the whole layer's, then a tensor card's half
-                bench_call("FP4 qgkv", wg::Format::Nvfp4, 8704 / h, 6656, false, true, {8, 16, 24, 32, 64});
-                bench_call("FP4 o", wg::Format::Nvfp4, 6656, 4096 / h, false, true, {8, 16, 24, 32, 64});
-                bench_call("FP4 gate+up", wg::Format::Nvfp4, 19968 / h, 6656, true, true, {8, 16, 24, 32, 64});
-                bench_call("FP4 down", wg::Format::Nvfp4, 6656, 19968 / h, false, true, {8, 16, 24, 32, 64});
+                bench_call("FP4 qgkv", wg::Format::Nvfp4, 8704 / h, 6656, false, true, {8, 16, 24, 32, 48, 64});
+                bench_call("FP4 o", wg::Format::Nvfp4, 6656, 4096 / h, false, true, {8, 16, 24, 32, 48, 64});
+                bench_call("FP4 gate+up", wg::Format::Nvfp4, 19968 / h, 6656, true, true, {8, 16, 24, 32, 48, 64});
+                bench_call("FP4 down", wg::Format::Nvfp4, 6656, 19968 / h, false, true, {8, 16, 24, 32, 48, 64});
             }
         }
         return 0;

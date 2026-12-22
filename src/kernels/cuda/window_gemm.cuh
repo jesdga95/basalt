@@ -335,10 +335,10 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
 #pragma unroll
             for (int t = 0; t < NT; ++t) acc[mt][t][0] = acc[mt][t][1] = acc[mt][t][2] = acc[mt][t][3] = 0.0f;
 
-        // Narrow windows can hold the current and next activations. At NT == 4 the tensor-copy
+        // Narrow windows can hold the current and next activations. At NT == 3 and 4 the tensor-copy
         // kernels recycle each slice as it is consumed, keeping just one chunk live.
         constexpr bool kAhead = NT <= 2;
-        constexpr bool kSlide = TM && NT == 4;
+        constexpr bool kSlide = TM && (NT == 3 || NT == 4);
         constexpr int kHoldB = NT <= 4 ? KB : 1;
         uint4 na[kHoldB][NT], nb[kHoldB][NT];
         auto load_x = [&](int i) {
