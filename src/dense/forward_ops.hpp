@@ -8,9 +8,6 @@
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
-#include "basalt/kernels/expert_plan.hpp"
-#include "basalt/kernels/moe_ffn.hpp"
-#include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -337,95 +334,10 @@ static inline void win_gdn(Model& m, SessionState& st, const Layer& L, int gi, i
     prod_add(m, L.out, on_wg(L.out.type) ? b.xq : wact(m, b.y, L.out.type, g.value_width(), T, s), b.x, T, s);
 }
 
-// The routed-expert FFN's second half for T rows whose normed FP32 rows are xn and whose shared expert's output is `shared`
-// [T][hidden]: the router picks the experts, which run in tiles of kMoeTile rows, and their sum and the gated shared expert
-// join the BF16 residual.  `chunk`: the rows are a prompt chunk's (grouped FP4 products on m.moe), else a decode window's
-// (W4A16 tensor-core products on m.wmoe, a pair's bits the same at any count), whatever their count.
-// `shared_ready`: the event the shared expert's output is complete at (made on another stream).
-static inline void moe_apply(Model& m, const Layer& L, uint16_t* resid, const float* xn, const float* shared, int T, bool chunk, cudaStream_t s,
-               cudaEvent_t shared_ready = nullptr) {
-    namespace mmq = prefill::mmq;
-    const Geometry& g = m.g;
-    MoeScratch& ms = chunk ? m.moe : m.wmoe;
-    const int H = g.n_embd, E = g.moe_experts, K = g.moe_used, F = g.moe_ff, ld = E + 1;
-    const kernels::moe::Experts ex{L.experts, kernels::moe::blob_bytes(H, F), E, H, F};
-    for (int t0 = 0; t0 < T; t0 += kMoeTile) {
-        const int n = std::min(kMoeTile, T - t0);
-        const float* x = xn + (size_t) t0 * H;
-        if (chunk) kernels::bf16_rows_dot(x, L.router, ms.logits, n, ld, H, s);   // a chunk: the tensor-core projection
-        else kernels::moe::router(x, L.router, n, H, ld, ms.logits, ld, s);
-        kernels::moe::top_k(ms.logits, ld, n, E, K, ms.idx, ms.wgt, s);
-        if (chunk) {   // a chunk: the pairs by expert through two FP4 block-scaled products
-            namespace fp4 = prefill::fp4;
-            const int pairs = n * K;
-            kernels::moe::group(ms.idx, n, K, E, ms.bounds, ms.tok, ms.dst, ms.exp, s);
-            fp4::plan_blocks(ms.bounds, E, ms.tile_off, ms.blk_off, s);
-            fp4::quantize_tokens(x, n, H, H, ms.a4x, ms.gsx, s, true);
-            fp4::Product p;
-            p.base = L.experts;
-            p.stride = ex.blob;
-            p.blk_off = ms.blk_off;
-            p.blocks = fp4::max_blocks(pairs, E);
-            p.n = E;
-            p.w_rows = 2 * F;
-            p.w_cols = H;
-            p.a4 = ms.a4x;
-            p.gs = ms.gsx;
-            p.bounds = ms.bounds;
-            p.ids = ms.tok;
-            p.tokens = n;
-            p.swiglu = true;   // each NVFP4 blob ends in its {s_gate, s_up, s_down, 0}: the SwiGLU applies them
-            p.tail_off = kernels::moe::tail_offset(H, F);
-            uint16_t* h16 = reinterpret_cast<uint16_t*>(ms.gu);
-            p.dst_f16 = h16;
-            p.ld_dst = F;
-            p.two = true;
-            fp4::run(p, s);
-            fp4::quantize_f16(h16, ms.bounds, ms.tile_off, E, ms.a4h, ms.gsh, F, F, pairs, s);
-            fp4::Product d = p;
-            d.swiglu = false;
-            d.ids = nullptr;
-            d.w_off = 2 * (size_t) F * ((size_t) H / 64 * 36);
-            d.w_rows = H;
-            d.w_cols = F;
-            d.a4 = ms.a4h;
-            d.gs = ms.gsh;
-            d.tile_off = ms.tile_off;
-            d.dst_f16 = reinterpret_cast<uint16_t*>(ms.y);   // the pairs' rows as FP16, half the traffic of the combine's reads
-            d.dst = nullptr;
-            d.dst_ids = ms.dst;
-            d.ld_dst = H;
-            fp4::run(d, s);
-            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-            kernels::moe::combine_f16(resid + (size_t) t0 * H, d.dst_f16, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
-        } else {
-            kernels::moe_plan(ms.idx, n, K, E, L.expert_blobs, ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, s);
-            const kernels::moe::TilePlan tp{ms.ptr, ms.start, ms.n_groups, ms.dst, ms.tok, n * K};
-            kernels::moe::gate_up_tile(ex, tp, x, n, ms.xh, ms.h16, s);
-            kernels::moe::down_tile(ex, tp, ms.h16, ms.y, s);
-            if (shared_ready) cudaStreamWaitEvent(s, shared_ready, 0);
-            kernels::moe::combine(resid + (size_t) t0 * H, ms.y, ms.wgt, ms.logits + E, ld, shared + (size_t) t0 * H, n, K, H, s);
-        }
-    }
-}
-
 static inline void win_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     WindowScratch& b = m.ws;
     const int H = g.n_embd;
-    if (g.moe_experts > 0) {   // the shared expert's product into tmp beside the router and the routed experts, then the gated sum
-        const void* xq = wnorm(m, b.x, L.ffn_norm, b.xn, L.gate.type, H, T, g.eps, s);
-        cudaEventRecord(m.ffn_fork, s);
-        cudaStreamWaitEvent(m.ffn_side, m.ffn_fork, 0);
-        {
-            kernels::PdlScope p(kernels::pdl_state().on, true);   // its first kernel follows the wait
-            prod_swiglu(m, L.gate, L.up, b.xn, xq, b.h, T, m.ffn_side);
-            prod(m, L.down, wact(m, b.h, L.down.type, g.n_ff, T, m.ffn_side), b.tmp, T, m.ffn_side);
-        }
-        cudaEventRecord(m.ffn_join, m.ffn_side);
-        moe_apply(m, L, b.x, b.xn, b.tmp, T, false, s, m.ffn_join);
-        return;
-    }
     const bool all_wg = on_wg(L.gate.type) && L.up.type == L.gate.type;
     const void* xq = wnorm(m, b.x, L.ffn_norm, all_wg ? nullptr : b.xn, L.gate.type, H, T, g.eps, s);
     if (on_wg(L.down.type)) {   // h straight into the down product's bf16 rows
@@ -662,21 +574,6 @@ static inline void chunk_ffn(Model& m, const Layer& L, int T, cudaStream_t s) {
     const Geometry& g = m.g;
     ChunkScratch& b = m.cs;
     const int H = g.n_embd;
-    if (g.moe_experts > 0) {   // the shared expert's product into tmp, then the routed experts and the gated sum
-        kernels::rms_norm_rows(residual(b), L.ffn_norm, b.xn, T, H, g.eps, s);
-        chunk_act(m, b.xn, L.gate.type, H, T, s);
-        gemm(m, L.gate, b.g, T, s);
-        if (L.up.type != L.gate.type) chunk_act(m, b.xn, L.up.type, H, T, s);
-        gemm(m, L.up, b.u, T, s);
-        // an F8 or NVFP4-planes product applies its tensor scale itself (post_scale is null for those), as the decode
-        // window's products do: applied again here it would square the scale and all but delete the shared expert
-        kernels::swiglu_scaled(b.g, b.u, post_scale(L.gate), post_scale(L.up), b.h, T, g.n_ff, g.n_ff, s);
-        chunk_act(m, b.h, L.down.type, g.n_ff, T, s);
-        gemm(m, L.down, b.tmp, T, s);
-        if (const float* ds = post_scale(L.down)) kernels::scale_values(b.tmp, ds, (int64_t) T * H, s);
-        moe_apply(m, L, residual(b), b.xn, b.tmp, T, true, s);
-        return;
-    }
     if (all_nvfp4({&L.gate, &L.up, &L.down})) {
         // NVFP4 planes: the norm in the quantizer, W4A4 on the TMA products, gate and up as one SwiGLU product, the residual
         // added by down's; H is BF16 (in b.h's buffer), read once by its quantizer
