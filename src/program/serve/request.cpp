@@ -1,4 +1,5 @@
 // src/program/serve/request.cpp - ordered execution of one request.
+#include "err_line.hpp"
 #include "request.hpp"
 
 namespace basalt::program::serve {
@@ -47,7 +48,7 @@ Flow Request::execute() {
         if (flow == Flow::next) {
             runtime_.admit_slot = -1;
             if (!leave_in_slot()) {
-                std::printf("ERR %s\n", runtime_.err.c_str());
+                emit_err("%s", runtime_.err.c_str());
                 std::fflush(stdout);
                 return Flow::error;
             }
