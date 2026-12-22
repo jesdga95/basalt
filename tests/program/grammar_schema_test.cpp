@@ -1006,6 +1006,7 @@ int run_grammar_schema_test() {
     test_section_lengths();
     test_ernie55_tool_form();
     test_message_per_call_form();
+    test_answer_header_form();
     test_shared_block_tool_form();
     test_text_unions();
     test_bare_type_unions();

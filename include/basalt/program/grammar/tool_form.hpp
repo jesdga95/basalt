@@ -21,6 +21,8 @@ struct ToolForm {
     /// grammar, which starts at the trigger.
     std::string call_join, call_join_end;
     std::string text_reopen;                          ///< CDATA opener for XML parameters accepting plain and wrapped values
+    /// Prefix before NAME + call_join_end on the first call when ToolGrammarOptions::include_head enforces a forced opening.
+    std::string call_head;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the
