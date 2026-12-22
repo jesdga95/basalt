@@ -60,6 +60,7 @@ int main() {
     eq(offsetof(AVFrame, width), ff::kFrameWidth, "AVFrame.width");
     eq(offsetof(AVFrame, height), ff::kFrameHeight, "AVFrame.height");
     eq(offsetof(AVFrame, format), ff::kFrameFormat, "AVFrame.format");
+    eq(offsetof(AVFrame, pts), ff::kFramePts, "AVFrame.pts");
     eq(offsetof(AVPacket, pts), ff::kPacketPts, "AVPacket.pts");
     eq(offsetof(AVPacket, stream_index), ff::kPacketStreamIndex, "AVPacket.stream_index");
     eq(AVMEDIA_TYPE_VIDEO, ff::kMediaTypeVideo, "AVMEDIA_TYPE_VIDEO");
