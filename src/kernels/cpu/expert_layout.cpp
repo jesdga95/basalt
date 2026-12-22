@@ -32,7 +32,7 @@ int cpu_isa_cap() { return 3; }   // no cap
 
 bool cpu_avx512_ok() {
     static const bool ok = [] {
-        if (cpu_isa_cap() < 3) return false;
+        if (cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;   // also requires FMA and F16C
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) { platform::cpuid(leaf, sub, r); };
         cpuid(0, 0);
@@ -43,9 +43,12 @@ bool cpu_avx512_ok() {
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
-        // F, BW, VL, VNNI, VBMI, and BMI2 (the i-quant rows' sign masks)
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u) &&
-               ((ebx >> 8) & 1u);
+#if defined(BASALT_REQUIRE_AVX512CD)
+        if (!(ebx & (1u << 28))) return false;   // /arch:AVX512 also permits AVX512CD
+#endif
+        // F, DQ, BW, VL, VNNI, VBMI, and BMI2 (the i-quant rows' sign masks)
+        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) &&
+               ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u) && ((ebx >> 8) & 1u);
     }();
     return ok;
 }
@@ -388,7 +391,7 @@ bool expert_layout_halve_ff(std::string& err) {
 
 // ---- the column-major MXFP4 W_down (mxfp4_avx512.hpp): plain bytes, so every build has it ----
 bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept {
-    constexpr int kMaxN = 16384;   // the AVX-512 sparse rows' per-token column masks
+    constexpr int kMaxN = 16384;   // the sparse rows' per-token column masks
     return n_embd > 0 && n_ff > 0 && n_embd % 64 == 0 && n_ff % 32 == 0 && n_embd <= kMaxN && n_ff <= kMaxN;
 }
 

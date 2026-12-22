@@ -182,6 +182,22 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pooled_.empty() || pooled_[0].empty()) return -1;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    std::vector<core::KvCardNeed> cards;
+    cards.reserve((size_t) m_.cut().cards());
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pooled_[(size_t) c];
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards.push_back({want > pk.backed() ? pk.growth(want) : 0, shared.pool.free(), other->pooled_[(size_t) c].pool_held()});
+    }
+    return core::kv_pool_fits_after(cards.data(), cards.size());
+}
+
 std::vector<Session::CardKv> Session::kv_by_card() const {
     std::vector<CardKv> v;
     for (int c = 0; c < m_.cut().cards(); ++c) v.push_back({m_.device_of(c), pooled_[(size_t) c].backing()});

@@ -40,7 +40,9 @@ class Up(unittest.TestCase):
 
     def setUp(self):
         self.registry = Registry(self.names)
-        self.router = Router([], shared=Shared(None), registry=self.registry)
+        shared = Shared(None)
+        shared.build = {"version": "0.10.0", "commit": "2b6848c5cb"}
+        self.router = Router([], shared=shared, registry=self.registry)
         self.httpd = handler.serve(self.router, port=0)
         self.port = self.httpd.server_address[1]
         self.addCleanup(self.httpd.shutdown)
@@ -79,6 +81,7 @@ class Loading(Up):
         self.registry.failed(1, "no such flag")
         self.registry.finish()
         body = self.call("GET", "/v1/status")[1]
+        self.assertEqual(body["engine"], "0.10.0")
         self.assertEqual(body["startup"], {"state": "ready", "total": 2, "checked": 2,
                                             "failed": [{"model": "Beta", "error": "no such flag"}]})
         rows = {m["id"]: m["status"] for m in body["models"]}
@@ -91,6 +94,8 @@ class Loading(Up):
         self.assertEqual(r.getheader("Retry-After"), "5")
         frame = self.router.starting_frame()
         self.assertEqual(frame["startup"]["checked"], 0)
+        self.assertEqual(frame["build"], {"version": "0.10.0", "commit": "2b6848c5cb"})   # the top bar's, with no model yet
+        self.assertEqual(self.call("GET", "/openapi.json")[1]["info"]["version"], "0.10.0")
         self.assertEqual(len(frame["models"]), 2)
 
     def test_a_route_that_needs_a_model_answers_503_with_retry_after(self):
@@ -439,6 +444,18 @@ class ListFlags(unittest.TestCase):
             with self.run_engine(out, code), self.assertRaisesRegex(ValueError, "does not list its flags"):
                 config.engine_flags_of("/e/basalt")
         self.assertIsNone(config.engine_flags_of("/no/such/engine"))
+
+    def test_the_build_is_what_the_engine_version_prints(self):
+        for out, want in (("v0.10.0 (2b6848c5cb)\n", {"version": "0.10.0", "commit": "2b6848c5cb"}),
+                          ("v0.10.0 (2b6848c5cb-dirty)\n", {"version": "0.10.0", "commit": "2b6848c5cb-dirty"}),
+                          ("v0.10.0\n", {"version": "0.10.0", "commit": None}),      # built outside a git checkout
+                          ("basalt\n", None), ("", None)):
+            with self.run_engine(out) as run:
+                self.assertEqual(config.engine_build_of("/e/basalt"), want, out)
+        self.assertEqual(run.call_args.args[0], ["/e/basalt", "--version"])
+        with self.run_engine("v0.10.0 (2b6848c5cb)\n", code=2):
+            self.assertIsNone(config.engine_build_of("/e/basalt"))
+        self.assertIsNone(config.engine_build_of("/no/such/engine"))
 
     def test_the_built_engine_lists_the_flags_its_parser_takes(self):
         binary = Path(__file__).resolve().parents[2] / "bin/basalt"

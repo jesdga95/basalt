@@ -18,7 +18,7 @@ using basalt::model::Status;
 
 bool Engine::solo_enter(int b, int64_t pos) {
     (void) pos;
-    if (solo_off_ || bslot_ss.empty() || !stages.empty() || ((slots_running_ > 1 || read_others_) && !turns)) return false;
+    if (!solo_allowed()) return false;
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     clear_solo_proposal();
@@ -203,7 +203,10 @@ Result Engine::solo_window(const Session& slot, const basalt::model::DecodeReque
     // the block drafter's commit of the window's rows starts from the graph's taps event, beside the window's head
     solo_early_ = false;
     solo_early_err_.clear();
-    if (((df_on && !df_early_off) || dm_on) && ver.df_taps_event() != nullptr) {
+    // A rejected suffix longer than a draft block can wrap the drafter's context ring.
+    // In that case wait for acceptance and commit only the kept rows.
+    const bool early_df = df_on && !df_early_off && r.n_tokens <= dflash2.config().block;
+    if ((early_df || dm_on) && ver.df_taps_event() != nullptr) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
         ver.set_taps_hook([this, sess, n, pos] {

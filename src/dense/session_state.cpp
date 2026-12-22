@@ -122,6 +122,13 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (st_.pooled.empty()) return -1;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    return st_.pooled.fits_after(std::min<int64_t>(positions, m_.o.max_context), m_.kv_pool, other->st_.pooled);
+}
+
 size_t Session::cells_bytes(int64_t positions) const {
     const size_t main = m_.o.kv_k8v5 ? q_row() + v_row()
                       : m_.o.kv_int8 ? 2 * (q_row() + q_row() / q_per_scale())
