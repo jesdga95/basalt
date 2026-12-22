@@ -60,6 +60,9 @@ struct ExpertTierSpec {
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals
     int n_layers = 0, n_expert = 0, top_k = 0;
+    /// The main card quantizes an expert's input with kernels::native_quantize_q8_1: a second card quantizes the same way, so an
+    /// expert gives the same rows on either card.
+    bool lead_quantizer = false;
     int n_embd = 0;     ///< width of an expert's input (the layer's input, or the latent a model projects it to)
     int n_ff = 0;       ///< width of an expert's hidden layer
     std::vector<Layer> layers;
@@ -124,6 +127,11 @@ struct ExpertTierSpec {
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
+    /// Copies-only beside a second card: also hold in RAM the experts the second card homes that the card's copy slots
+    /// take, within the free RAM the start saw, so every copy slot fills from RAM and a lend or a take-back restores it
+    /// from RAM. False: only the experts no card homes are in RAM, and the copy slots past them stay empty. Needs
+    /// per-expert layers; such a tier opens no extra slots beside the prompt workspaces (they could not be filled).
+    bool lead_copies = false;
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
@@ -147,8 +155,10 @@ struct ExpertTierSpec {
     int route_tail_skip = 0;
     float route_prior = 0.0f;
     /// Permute gateless MXFP4 down matrices column-major once in RAM before seeding card copies so CPU sparse down,
-    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM with AVX-512 available.
+    /// GPU sparse down, and prefill W4A8 share one layout when every expert fits in RAM on an AVX2 + FMA or AVX-512 host.
     bool sparse_down = false;
+    /// Target layers whose MXFP4 down planes may be packed in place when RAM and the main card each own experts.
+    int mxfp4_sector_layers = 0;
 };
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
@@ -358,6 +368,8 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// The expert at a position in this layer's startup profile, for read-ahead only.
+    int ranked(int layer, int r) const;
     /// The host bytes of (layer, e): its RAM place (possibly pageable), else the mapped file when it holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
@@ -500,7 +512,6 @@ private:
     std::string peer_main() const override;
     float* peer_rows_ = nullptr;            ///< the mapped rows the second cards share with the CPU pool, while open() runs
     int main_homes_ = 0;                    ///< the homes the main card can hold, while open() runs
-    int ranked(int layer, int r) const;
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     bool seed_copies(int64_t n, bool base_shares = false);
@@ -514,13 +525,15 @@ private:
     /// the copies (a placement the next lookup sees whatever the timing).
     bool restore(bool ranked_too);
     void restore_enqueue(bool ranked_too);
-    bool bulk_place(int layer, int e);
-    bool place_with_reloc(int layer, int e, bool allow_base);
+    bool bulk_place(int layer, int e, uint64_t stamp = 0);   ///< `stamp` 0: the next tick; else the recency the expert starts with
+    bool place_with_reloc(int layer, int e, bool allow_base, uint64_t stamp = 0);
     bool rebalance_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
     bool resize_weighted_base(uint64_t& free_b, uint64_t room, std::string& err);
     bool base_ready();
     bool finish_bulk();
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
+    /// A lead tier's expert only RAM homes (no second card holds it): a lend and a take-back favour its copy.
+    bool ram_homed(int layer, int e) const { return !ram_home_.empty() && ram_home_[(size_t) layer * n_expert_ + e] != 0; }
     bool cuda_pinned(int layer) const {
         return layer >= 0 && (size_t) layer < ram_pins_.size() && ram_pins_[(size_t) layer].registered_bytes > 0;
     }
@@ -688,6 +701,9 @@ private:
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
+    int ram_places_ = 0;                    ///< RAM places per layer the load holds for the lead copies (past the RAM head); 0: none
+    bool lead_on_ = false;                  ///< a lead-copies tier: the copy slots fill from RAM, so no extra slots open beside the prompt workspaces
+    std::vector<uint8_t> ram_home_;         ///< [layer * n_expert + e] 1 for an expert only RAM homes, in a lead tier; else empty
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
@@ -722,6 +738,7 @@ private:
     float route_prior_ = 0.0f;
     bool sparse_down_ = false;
     void init_sparse_down();
+    bool init_mxfp4_sectors(int layers, std::string& err);
     bool open_route(std::string& err);
     void open_fetch_scratch(bool after_reclaim = false);
     void close_fetch_scratch();

@@ -30,7 +30,7 @@ struct LookupCounts {
 };
 
 struct SlotTally {
-    static constexpr int kPositions = 16;
+    static constexpr int kPositions = 64 - 1;   // a lookup window can hold 64 rows including the anchor
     int64_t windows = 0, tokens = 0;
     LookupCounts look;
     int64_t offered[kPositions] = {}, accepted[kPositions] = {};

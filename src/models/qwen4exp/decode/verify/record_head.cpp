@@ -85,7 +85,7 @@ bool Verifier::WindowRecorder::head() {
         if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
         // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
-        const bool tp_topk_on = T <= TpSync::kHeadMaxT && v_.head_keep_d_ != nullptr;
+        const bool tp_topk_on = T <= kQwenHeadKeepMaxT && v_.head_keep_d_ != nullptr;
         if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 1 && v_.tp_head_w_ != nullptr) {
             try {
                 w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
@@ -196,7 +196,7 @@ bool Verifier::WindowRecorder::head() {
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
+                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kGlueMaxT && q80p_supported((int) N, T))   // (a wider window: every row exact, the plain head)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())

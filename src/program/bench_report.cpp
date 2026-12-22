@@ -526,7 +526,7 @@ int bench_report(const Options& o, const std::vector<std::string>& args, std::ma
         std::printf("\nCOMMUNITY ROW:\n%s\n", (added ? edit.row_text : community_row).c_str());
         std::fflush(stdout);
         if (added && edit.replaced) {
-            basalt::log::info("basalt-bench", "%s already held a run of this setup (submitter, model, quant, GPUs, CPU, RAM, system): it was overwritten",
+            basalt::log::info("basalt-bench", "%s already held a run of this setup (submitter, model, quant, GPUs, mode, shares, CPU, RAM, system): it was overwritten",
                               edit.path.c_str());
             if (!edit.notes.empty())
                 basalt::log::info("basalt-bench", "its notes were kept: \"%s\". Check they still apply to this run", edit.notes.c_str());

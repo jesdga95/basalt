@@ -20,6 +20,7 @@
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 #include "basalt/program/grammar/tool_form.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdint>
 #include <functional>
@@ -322,6 +323,10 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
+    struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
+    /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
+    virtual int solo_series_rows(const SeriesHistory&) const { return 0; }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.
@@ -347,6 +352,23 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
+    /// decode window holds). A model that reads its short prompts in windows of a set width returns it, so a folded prompt
+    /// is cut where its solo read is.
+    virtual int prompt_fold_rows() const { return 0; }
+    /// With prompt folding on: true when a prompt folds only beside company: the server says another request waits to be
+    /// admitted (BGEN more=1) or another slot still reads its prompt in the windows. A lone request or a one-at-a-time
+    /// refill then reads its prompt as it does without folding.
+    virtual bool prompt_fold_with_company() const { return false; }
+    /// With prompt folding on: the most rows before a prompt's last token that fold (default: no limit). A model whose own
+    /// read runs a longer prompt as chunks returns the rows its read runs as windows, so the fold takes only the prompts its
+    /// solo read cuts the same way.
+    virtual int64_t prompt_fold_read_limit() const { return INT64_MAX; }
+    /// With prompt folding on: true when a slot's forced prompt rows ask for no head (their picks are never used).
+    virtual bool prompt_fold_headless() const { return false; }
+    /// Rows the first decode window of a request may hold when it reads a prompt's tail (the rows past a turn checkpoint).
+    /// A session returning more than 1 reads `history` and draws by window row, also when only next_token is asked.
+    virtual int first_window_rows() const { return 1; }
     /// The most rows a decode window starting at `pos` may hold, so that it ends at a position where the session changes
     /// state between windows (0: no limit). Only drafted windows are shortened; a row gives the same bits in any window.
     virtual int window_limit(int64_t pos) const { (void) pos; return 0; }
@@ -359,6 +381,12 @@ public:
     /// are verified the same way, so only speed changes. Sessions returning false receive grammar draft pruning only
     /// by design, never forced appends.
     virtual bool copy_drafts() const { return false; }
+    virtual bool owns_side_table() const { return false; }
+    /// The proposals a window's prompt lookup may carry to replace a drafter's launch.
+    /// A model that owns a per-token side table has a drafter worth filling the
+    /// whole window for, so its lookup asks for the window's own room; every other model keeps
+    /// LONG_ORDER, which is what it asked for before.
+    virtual int lookup_fill_cap() const { return owns_side_table() ? max_window() : spec::SuffixDrafter::LONG_ORDER; }
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }

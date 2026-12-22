@@ -10,6 +10,7 @@
 #pragma once
 
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/file_reads.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
 
@@ -112,6 +113,7 @@ public:
     // prefill_ffn.cpp
     ~PrefillFfnImpl() override;
     bool init(std::string& err);
+    bool prime_files(int il, int rows, std::string& err) override;
     void chunk_layers(const std::vector<int>& tokens) override;
     bool prepare_routed(int il, int T, const int32_t* ids, void* stream, const float* x, std::string& err) override;
     bool routed(int il, int T, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
@@ -281,6 +283,14 @@ private:
     size_t stq_v8_plan_words_ = 0;
     int64_t stq_v8_max_rows_ = 0;
     uint64_t stq_stage_seq_ = 0, stq_dq_seq_ = 0;
+    // Only the STQ path uses these banks. A bank is writable after the last H2D
+    // from it, independently of the two device stages consumed by the kernels.
+    core::FileReads stq_reads_;
+    size_t file_stride_ = 0;
+    cudaEvent_t file_free_[prefillp::kFileBanks] = {};
+    std::vector<const uint8_t*> primed_;
+    bool acquire_bank(size_t bank, std::string& err);
+    const uint8_t* file_request(int il, int expert, size_t index, std::vector<core::FileReads::Blob>& reads);
     std::vector<std::unique_ptr<StqPeerPrefill>> stq_peers_;   // one per second card (--gpu-mode peer); null where open failed
 };
 
