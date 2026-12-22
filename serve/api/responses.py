@@ -35,7 +35,7 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
+from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, effort_kwargs, place_late_system, stable_tool_order
 
 ENCRYPTED_PREFIX = "basalt.r1:"                   # our own reasoning replay strings; others' are ignored
 COMPACTION_ITEMS = ("compaction", "context_compaction")
@@ -216,8 +216,8 @@ def _tool_output(item, param):
     return out if isinstance(out, str) else _content(out, param + ".output")
 
 
-def input_messages(req: dict) -> list[dict]:
-    """`instructions` + `input` -> the chat template's messages."""
+def input_messages(req: dict, late_system: bool = False) -> list[dict]:
+    """`instructions` + `input` -> the chat template's messages. `late_system`: as in frontend.openai_to_messages."""
     messages = []
     instructions = req.get("instructions")
     if instructions not in (None, ""):
@@ -344,7 +344,7 @@ def input_messages(req: dict) -> list[dict]:
         raise ResponsesError(f"no conversation remains after skipping unreadable {omitted}; "
                              "resend readable history or send a new message", "input", "unsupported_parameter")
     _order_tool_results(messages)
-    # leading system/developer messages merge into one system message; later ones become user messages
+    # leading system/developer messages merge into one system message; later ones stay in their place
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
         lead += 1
@@ -354,7 +354,7 @@ def input_messages(req: dict) -> list[dict]:
         lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
-    return _late_system_to_user(messages)
+    return place_late_system(messages, late_system)
 
 
 def _order_tool_results(messages):
@@ -387,6 +387,31 @@ def request_tools(req: dict):
     given = req.get("tools") or []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
+    declared = [(tool, f"tools[{i}]") for i, tool in enumerate(given)]
+    if "tools" not in req:
+        # Some clients (Codex with use_responses_lite) send the live tool set only inside an
+        # additional_tools input item and no top-level `tools` array. With the field omitted,
+        # those declarations are the live set; when a top-level array exists (even an empty one)
+        # they stay replayed history, skipped like any other input item. Exact replays are deduplicated.
+        seen = set()
+        input_items = req.get("input")
+        if isinstance(input_items, list):
+            for i, item in enumerate(input_items):
+                if not isinstance(item, dict) or item.get("type") != "additional_tools":
+                    continue
+                extra = item.get("tools")
+                if not isinstance(extra, list):
+                    raise ResponsesError("additional_tools tools must be an array", f"input[{i}].tools")
+                for j, tool in enumerate(extra):
+                    try:
+                        fingerprint = json.dumps(tool, sort_keys=True, default=str)
+                    except (TypeError, ValueError):
+                        fingerprint = None
+                    if fingerprint is not None:
+                        if fingerprint in seen:
+                            continue
+                        seen.add(fingerprint)
+                    declared.append((tool, f"input[{i}].tools[{j}]"))
 
     def add(tool, param, namespace=None, ns_description=""):
         kind = tool.get("type")
@@ -424,8 +449,7 @@ def request_tools(req: dict):
         tools.append({"name": flat, "description": description, "parameters": params})
         names[flat] = (namespace, name, kind)
 
-    for i, tool in enumerate(given):
-        param = f"tools[{i}]"
+    for tool, param in declared:
         if not isinstance(tool, dict):
             raise ResponsesError("expected a tool object", param)
         kind = tool.get("type")

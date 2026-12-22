@@ -41,6 +41,7 @@ inline bool call_ok(const std::shared_ptr<const Grammar>& g, const std::string& 
 void test_json_args();
 void test_ernie55_tool_form();
 void test_shared_block_tool_form();
+void test_message_per_call_form();
 void test_open_parameters();
 void test_empty_invoke_close();
 void test_optional_after_undeclared();

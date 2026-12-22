@@ -14,7 +14,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import ContextOverflow, primed
@@ -31,7 +31,7 @@ class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
     def _openai(self, req):
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
         kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
@@ -43,7 +43,8 @@ class ChatRoutes:
         checked_return_progress(req)                      # and a return_progress that is not a boolean
         max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")), tools)
+            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format"),
+            req.get("parallel_tool_calls") is not False), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
@@ -188,7 +189,7 @@ class ChatRoutes:
 
     def _responses_prepare(self, req):
         responses_api.check_request(req)
-        messages = responses_api.input_messages(req)
+        messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")
         if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
                 and any(item.get("type") in responses_api.COMPACTION_ITEMS for item in items)):
@@ -212,7 +213,8 @@ class ChatRoutes:
             raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
         try:
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-                tools, choice, req.get("tools"), responses_api.text_format(req)), tools)
+                tools, choice, req.get("tools"), responses_api.text_format(req),
+                req.get("parallel_tool_calls") is not False), tools)
         except ValueError as e:
             raise ResponsesError(str(e), "grammar") from None
         noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool (bounded)
@@ -260,7 +262,7 @@ class ChatRoutes:
         return ids, thinking, tools, max_new, asm, req, force
 
     def _anthropic(self, req):
-        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs

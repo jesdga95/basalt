@@ -80,14 +80,15 @@ class RouterStatus:
                 m["live"] = {**m["live"], "models": [{"model": s.model, **self._run_state(s)} for s in loaded]}
                 m["loaded_requests"] = sorted((dict(r, model=s.model) for s in loaded for r in self._requests_of(s)),
                                               key=lambda r: r["time"], reverse=True)[:REQUESTS_SHOWN]
-        now = time.time()
+        now = self.clock()
         with self.cv:
             waiting = [{"api": None, "model": t.svc.model, "prompt_tokens": None, "waited_s": round(now - t.at, 1)}
                        for t in self.queue if t.holds and (not model_queue or t.svc is svc)]
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting
         startup = {"startup": self.registry.status()} if self.registry is not None else {}
-        return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.extra_fields()}
+        return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.extra_fields(),
+                "build": self.build()}
 
     def _pool_slots(self, svc, reqs) -> list:
         """A pool's requests with their slots numbered across the pool, as its slot rows are."""

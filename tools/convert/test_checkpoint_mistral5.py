@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import json
+import multiprocessing
 import pathlib
 import shutil
 import struct
@@ -119,12 +120,12 @@ def make_release(root: pathlib.Path, rng: np.random.Generator) -> None:
 
 def convert(root: pathlib.Path, out: pathlib.Path, *extra: str):
     return subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(root), "--out", str(out), "--workers", "2",
-                           *extra], capture_output=True, text=True, check=False)
+                           *extra], capture_output=True, text=True, check=False, timeout=60)
 
 
 def verify(pack: pathlib.Path, root: pathlib.Path):
     return subprocess.run([sys.executable, str(HERE / "convert.py"), "--verify", str(pack), "--checkpoint", str(root), "--workers", "2"],
-                          capture_output=True, text=True, check=False)
+                          capture_output=True, text=True, check=False, timeout=60)
 
 
 @needs_regex
@@ -237,6 +238,15 @@ class TestMistral5Pack(unittest.TestCase):
 
 
 class Mxfp8ScaledValidation(unittest.TestCase):
+    def test_validation_error_drains_pending_results(self):
+        # Avoid forking a multithreaded test runner.
+        ctx = multiprocessing.get_context("spawn")
+        with self.assertRaisesRegex(S.ConvertError, "bad tensor"):
+            with M.drain_on_convert_error(ctx.Pool(1)) as pool:
+                pending = pool.apply_async(bytes, (65536,))
+                raise S.ConvertError("bad tensor")
+        self.assertEqual(pending.get(timeout=0), bytes(65536))
+
     def test_rejects_zero_inf_negative_and_nan_scales(self):
         x = np.ones((1, 128), dtype=np.float32)
         for bad in (0.0, np.inf, -1.0, np.nan):
@@ -284,6 +294,7 @@ class Mxfp8ScaledValidation(unittest.TestCase):
             self.assertIn("blk.1.attn_qkv", msg)
             self.assertIn("non-finite weight", msg)
             self.assertFalse(out.exists())
+            self.assertEqual(list(base.glob("*.partial")), [])
 
 
 if __name__ == "__main__":

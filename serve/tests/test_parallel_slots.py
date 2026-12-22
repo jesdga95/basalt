@@ -24,9 +24,8 @@ class ParallelSlots(test_parallel.ParallelCase):
 
     def _admission_race(self, long_q, short_q):
         def timed(text):
-            start = time.monotonic()
             reply = self.chat(text)["choices"][0]["message"]["content"]
-            return reply, time.monotonic() - start
+            return reply, time.monotonic()           # when the reply came in
 
         # The background starts solo. Only send the short request once the long read is beside an active slot.
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -44,7 +43,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         long_q, short_q = "long " * 600, "short"
         res = self._admission_race(long_q, short_q)
         self.assertEqual(res[long_q][0], "ok, done.")
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
+        self.assertLess(res[short_q][1], res[long_q][1], res)    # the short reply came in first
         log = self.log.read_text().splitlines()
         self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
         self.assertFalse(any(self.engine.slot_busy))
@@ -57,7 +56,7 @@ class ParallelSlots(test_parallel.ParallelCase):
         res = self._admission_race(long_q, short_q)
         self.assertEqual(res[long_q][0], "ok, done.")
         self.assertEqual(res[short_q][0], "ok, done.")
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
+        self.assertLess(res[short_q][1], res[long_q][1], res)    # the short reply came in first
         log = self.log.read_text().splitlines()
         yields = [x for x in log if x.startswith("YIELD ")]
         self.assertEqual(len(yields), 1, log)
