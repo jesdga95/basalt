@@ -583,6 +583,9 @@ max-queue.doc = {type = "integer", default = "off", text = "The most requests wa
 queue-timeout.flag = {value = "SECONDS", type = "float", default = 0}
 queue-timeout.help = "the longest a request waits for its model's turn; then it gets a 503 with Retry-After (0 = no limit, the default)"
 queue-timeout.doc = {type = "seconds", default = "off", text = "The longest a request waits for its model's turn; then it gets a 503 with `Retry-After`. [models](models.md#queue-limits)"}
+auto-change-model.flag = {action = "on-off", default = true}
+auto-change-model.help = "whether a request naming a model that is not loaded swaps it in (on by default); --no-auto-change-model refuses the request with 409 and leaves the loaded model alone: switch with POST /v1/load"
+auto-change-model.doc = {type = "switch (`--no-auto-change-model`)", default = "on", text = "Whether a request naming a model that is not loaded swaps it in. On: the request loads its model. Off: it is refused (a 409) and the loaded models stay; an explicit `POST /v1/load` still switches without restarting the server. [models](models.md#manual-model-switching)"}
 idle-sleep.flag = {value = "SECONDS", type = "float", scope = "entry"}
 idle-sleep.help = "put the model to sleep after this many seconds without requests: its VRAM is freed, its RAM copy, conversations and learned expert placement stay, and the next request wakes it in a few seconds (Linux; the driver suspends the engine's GPU state)"
 idle-sleep.doc = {type = "seconds", default = "off", text = "Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Linux only. [running](../running.md#sleep---idle-sleep)"}

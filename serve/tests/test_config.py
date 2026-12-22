@@ -434,6 +434,13 @@ class Precedence(unittest.TestCase):
         self.assertFalse(parse([], {"server": {"lazy": False}})[0].lazy)
         self.assertTrue(parse(["--lazy"], {"server": {"lazy": False}})[0].lazy)
 
+    def test_auto_change_model_switch(self):
+        self.assertTrue(parse([], {})[0].auto_change_model)
+        self.assertTrue(parse([], {"server": {"auto-change-model": True}})[0].auto_change_model)
+        self.assertFalse(parse([], {"server": {"auto-change-model": False}})[0].auto_change_model)
+        self.assertFalse(parse(["--no-auto-change-model"], {})[0].auto_change_model)
+        self.assertTrue(parse(["--auto-change-model"], {"server": {"auto-change-model": False}})[0].auto_change_model)
+
     def test_engine_flags(self):
         _, _, file_words, cli_words = parse(["--spec", "5", "--kv", "fp16", "--resident-experts"],
                                             {"engine": {"spec": 7, "max-context": 32768, "kv": "int8"}})
@@ -763,8 +770,9 @@ class EveryOption(unittest.TestCase):
     def test_every_server_option_by_both_paths(self):
         ap = build_parser()
         for name, act in server_options(ap).items():
-            # grammar and kv-pool are on by default: their no- forms differ (test_grammar, test_kv_pool_setting)
-            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool"):
+            # grammar, kv-pool and auto-change-model are on by default: their no- forms differ (test_grammar,
+            # test_kv_pool_setting, test_auto_change_model_switch)
+            if name in ("api-key", "api-key-file", "engine-bin", "grammar", "kv-pool", "auto-change-model"):
                 continue
             v = "localhost" if name == "host" else self.sample(act)
             if isinstance(act, argparse._AppendAction):

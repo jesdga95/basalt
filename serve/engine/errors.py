@@ -55,6 +55,11 @@ class ModelBusy(RuntimeError):
     """A model control was refused because requests are active or queued."""
 
 
+class ModelChangeRefused(RuntimeError):
+    """A request named a model that is not loaded while `auto-change-model` is off: a 409, and the loaded
+    models stay; an explicit load (`POST /v1/load`) switches them."""
+
+
 class EngineSilent(EngineDied):
     """The engine was silent too long (or ignored a STOP) and the server ended it; the next request restarts it."""
 
