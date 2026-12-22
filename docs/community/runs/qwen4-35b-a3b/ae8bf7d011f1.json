@@ -32,5 +32,5 @@
   "draft_len_struct": 6.9,
   "draft_len_prose": 2.1,
   "engine_args": "--gpu 0 --max-context 66661 --kv int8",
-  "notes": "Swift-Qwen4-35B-A3B NVFP4 pack (ukisai). Before/after accuracy tests and scripts: github.com/mick353/qwen4-rtx5090-local"
+  "notes": "Swift-Qwen4-35B-A3B NVFP4 pack (ukisai)."
 }
