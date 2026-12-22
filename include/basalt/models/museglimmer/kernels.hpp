@@ -230,11 +230,14 @@ struct alignas(128) TpFlag {
     uint64_t val;
 };
 
+/// How a row of partial sums crosses: FP32, BF16, or packed (kernels/tp_rows.hpp: int8 codes and a BF16 scale per 32 values).
+enum class TpWire : int { Fp32, Bf16, Packed };
+
 /// One card's end of the exchange. `rx` and `peer_flags` are this card's inbox, `tx` and `my_flags` the other card's: in the
 /// receiving card's VRAM with peer access, else in mapped page-locked memory.
 struct TpLink {
-    float* tx = nullptr;                ///< [2][tile_rows][width] FP32 (this rank writes)
-    const float* rx = nullptr;          ///< [2][tile_rows][width] FP32 (the peer writes)
+    float* tx = nullptr;                ///< [2][tile_rows][width], FP32 at most (this rank writes)
+    const float* rx = nullptr;          ///< [2][tile_rows][width], FP32 at most (the peer writes)
     float* bcast_x = nullptr;           ///< [2][tile_rows][width] FP32 (rank 0 -> rank 1)
     uint16_t* bcast_act = nullptr;      ///< [2][tile_rows][width] BF16 (rank 0 -> rank 1)
     TpFlag* my_flags = nullptr;         ///< [tile_rows] flags (this rank writes)
@@ -242,7 +245,7 @@ struct TpLink {
     uint64_t* gen = nullptr;            ///< [tile_rows] device-local monotonic generation counters
     uint32_t* err_flag = nullptr;       ///< mapped page-locked timeout flag
     int tile_rows = 0;                  ///< row slots in an inbox
-    bool bf16_exchange = false;         ///< exchange partial sums as BF16 (prompt prefill)
+    TpWire wire = TpWire::Fp32;         ///< the partial sums' format
 };
 
 void tp_broadcast_send(const float* x, const void* act, int rows, int width, const TpLink& link, void* stream);
