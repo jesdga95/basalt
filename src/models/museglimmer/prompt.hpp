@@ -75,9 +75,17 @@ public:
     const int32_t* tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     const int32_t* tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st);
     void tensor_attn_input(int l, int rank, int rows, cudaStream_t st);
-    void tensor_attn_sublayer(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache,
-                              const TpLink& link, cudaStream_t st);
-    void tensor_mlp_sublayer(int l, int rank, int rows, const TpLink& link, cudaStream_t st);
+    /// Layer l's attention up to this card's partial sum, packed into outbox(true). The keys and values go to their cells after
+    /// `before` (the chunk before has read the layer's cells); `read` is recorded once this chunk has.
+    void tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
+                     cudaEvent_t read, cudaStream_t st);
+    /// Its MLP up to this card's partial sum, packed into outbox(false).
+    void tensor_mlp(int l, int rank, int rows, cudaStream_t st);
+    /// The two cards' partials (this card's outbox, the other's rows in inbox) into the residual.
+    void tensor_sum(int l, int rank, bool attn, int rows, cudaStream_t st);
+    /// The partial sums' BF16 rows: in the projection output the sublayer leaves unused.
+    uint16_t* outbox(bool attn) const { return reinterpret_cast<uint16_t*>(attn ? mlp_ : tmp_); }
+    uint16_t* inbox(bool attn) const;
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
