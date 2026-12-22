@@ -1,6 +1,5 @@
 // src/program/grammar/schema.cpp - see schema.hpp. The JSON-schema conversion is a port of llama.cpp's
-// json-schema-to-grammar (schema_convert.cpp, json_schema.cpp); this file adds the entry point that turns a request
-// grammar into GBNF; schema_tool_call.cpp writes the tool-call grammar it calls for a tool list.
+// json-schema-to-grammar (schema_convert.cpp, json_schema.cpp); this file dispatches requests to the answer and tool-call grammars.
 #include "basalt/program/grammar/schema.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
 
@@ -10,24 +9,14 @@
 
 namespace basalt::program::grammar {
 
-namespace {
-
-using Type = JsonValue::Type;
-
-std::string literal(const std::string& s) { return gbnf_format_literal(s); }
-
-bool read_json(const std::string& text, JsonValue& v, std::string& err) { return JsonReader::parse(text, v, err); }
-
-}  // namespace
-
 std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err, const std::string& header) {
     JsonValue schema;
-    if (!read_json(schema_json, schema, err)) return "";
+    if (!JsonReader::parse(schema_json, schema, err)) return "";
     try {
         const SchemaDocument doc = build_schema_document(schema);
         if (header.empty()) return schema_document_to_gbnf(doc);
         SchemaConverter c;
-        c.add_rule("root", literal(header) + " " + c.add_schema("answer", *doc.root));
+        c.add_rule("root", gbnf_format_literal(header) + " " + c.add_schema("answer", *doc.root));
         c.check_errors();
         return c.format_grammar();
     } catch (const std::invalid_argument& e) {
@@ -39,6 +28,9 @@ std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err
 }
 
 namespace {
+
+using Type = JsonValue::Type;
+
 void collect_names(const JsonValue& tools, std::vector<std::string>& names) {
     for (const JsonValue& t : tools.items) {
         const JsonValue* f = t.is(Type::Object) && t.get("function") ? t.get("function") : &t;
@@ -58,7 +50,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
     err.clear();
     RequestGrammar out;
     JsonValue req;
-    if (!read_json(grammar_json, req, err)) return out;
+    if (!JsonReader::parse(grammar_json, req, err)) return out;
     const JsonValue* kind = req.is(Type::Object) ? req.get("kind") : nullptr;
     if (!kind || !kind->is(Type::String)) {
         err = "grammar: missing kind";
