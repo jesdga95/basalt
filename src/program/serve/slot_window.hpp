@@ -36,6 +36,7 @@ struct SlotWin {
     bool drafting = false;
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
+    bool headless = false;   // a reading window that asks for no head: no row of it is picked from
     bool emitted = false;    // the window's tokens are written (slot_window_emit)
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
     bool cost_planned = false;   // a DraftCost-priced window: keep its share without own_window() shortening it

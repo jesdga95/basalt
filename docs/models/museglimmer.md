@@ -165,6 +165,9 @@ other than a string read as JSON. The schema of a `json_schema` response format 
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
+A JSON response format holds the answer's message: the model reasons before it as always, with tools offered it may call one
+instead, and an update it writes first is returned with the reasoning, so the content is the JSON value alone.
+
 The server uses its local date on each render by default. To keep the same prompt prefix across midnight, send
 `"chat_template_kwargs": {"current_date": "2026-01-02"}` with the conversation's start date on each request to
 `/v1/chat/completions` or `/apply-template`. An omitted or null date uses the server clock. A supplied date must be
