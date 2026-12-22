@@ -38,7 +38,7 @@ A config file is one JSON object. Outside a quoted string, `//` starts a comment
   value, for an editor's completion and checks. The server's own checks of a value stay the server's.
 - A row that names its models (Flash-Next only, DeepSeek only, ...) stops the start in a model entry or on the command line of another model; in the top-level `engine` it is left out for that model, with a start line ([checks at start](models.md#checks-at-start)).
 - Precedence: command line, then config file, then defaults; `--model` and `--alias` do not go with `--config` (its entries name the models).
-  A wrong block or an unknown name stops the start. `api-key` cannot be in a file.
+  A wrong block or an unknown name stops the start. `api-key` and `api-key-file` cannot be in a file.
 - The defaults are the fastest settings that need no knowledge of the machine. The keys that change output or memory (8,192 context,
   fp16 KV) are kept for you to set.
 
@@ -130,7 +130,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `gpu` | entry or engine | `"0"`, `"0,1"`, `"all"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card; `all` is every visible card in order. Unset with more cards visible: one warning at start. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md) |
-| `gpu-mode` | entry or engine | `"peer"`, `"split"`, `"pool"` (server only); `"tensor"` parses but every model refuses it | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes) |
+| `gpu-mode` | entry or engine | `"peer"`, `"split"`, `"pool"` (server only); `"tensor"` (Qwen4-35B-A3B and Mistral 5 Nano, two cards) | none | What the cards do together. Required when `gpu` names two or more cards, an error with one. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#modes) |
 | `gpu-share` | entry or engine | `"3,1"` | by the mode | Relative shares, one positive number per card in the order of `gpu`. `basalt` and `basalt-bench` take it too. [GPUs](gpus.md#shares) |
 | `peer-reserve-mib` | entry or engine | MiB, or a list | 600 | VRAM each peer card keeps free (a list gives one value per peer, in `gpu` order) after its experts and prompt buffers. Raise it when the start says the peer's buffers do not fit. [GPUs](gpus.md#two-16-gb-cards) |
 
@@ -191,7 +191,7 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `spec` | entry or engine | integer | 8 (MTP; 4 on Mistral 5 Nano), 6 (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B), 8 (Inkling 2 Mini / ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
+| `spec` | entry or engine | integer | 8 (MTP; 4 on Mistral 5 Nano), 8 with `--suffix-draft` or 6 with `--suffix-draft 0` (DeepSeek DSpark / Hy4 DFly2), 16 (Qwen3.8-27B, Muse Glimmer 1.5 30B; Inkling 2 Mini with `--suffix-draft`, 8 with `--suffix-draft 0`), 8 (ERNIE-5.5 DSpark), else 0 | Verify windows of at most N tokens (Qwen3.8-27B: up to 16). `0` or `1` turns it off. |
 | `drafter` | entry or engine | `dmtp`, `dflash2`, `mtp` | `dmtp` on one card or beside a peer when the pack has its section, else `dflash2` | A pack with both an MTP and a DFlash 2 block drafter (Qwen4-35B-A3B): which one drafts. `dmtp`: the MTP drafts the first token and a DFlash 2 block the rest behind it; `dmtp` does not run with a layer split. |
 | `draft-vocab` | entry or engine | file or `none` | Inkling 2 Mini: the shipped `data/draft-vocab/inkling2-dflash2.txt`; Mistral 5 Nano: the shipped `data/draft-vocab/mistral5-mtp.txt`; Qwen4-35B-A3B: the pack's | The token list the drafter's head scores. Inkling 2 Mini and Mistral 5 Nano: a text list of ids (the DFlash 2 drafter's, the MTP block's), `none` scores the whole vocabulary. Qwen4-35B-A3B: int32 ids (the converter's `--draft-vocab` form, checked at start) in place of the pack's `mtp/draft_vocab`; a head that scores the whole vocabulary refuses it. [drafting](../models/qwen4-35b-a3b.md#drafting) |
 | `draft-experts` | entry or engine | DeepSeek: 32, 64, 96, 128, or 0; ERNIE-5.5-Flash: 0 to 128 | DeepSeek 32; ERNIE-5.5-Flash sized by the main card's free VRAM | DeepSeek and ERNIE-5.5-Flash. DeepSeek: experts each drafter stage keeps (`0` = all 128). ERNIE-5.5-Flash: hot drafter experts each stage caches on the main card (`0`: none; a larger value is 128; a negative one is the default). |
@@ -235,7 +235,7 @@ free memory when measured and `batch_slots_kept_mib` the amount set aside in the
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | entry or engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |
 | `checkpoint-pool-mib` | entry or engine | MiB | 4096 | Page-locked RAM the checkpoints of every slot share, held from start (never more than the slots can hold). The pool is capped by the host RAM the load leaves; Flash-Next holds one conversation's checkpoints before its RAM copy, so the slots never take RAM from the experts. Past it the least recently used checkpoint leaves. An asked pool below two checkpoints stops the start; one that the RAM cap leaves below two is turned off with a warning, and the start goes on without a pool. |
-| `prompt-cache-every` | entry or engine | tokens | 16384 (`0` = off) | Flash-Next only. Also checkpoint every N freshly read tokens (RAM only). |
+| `prompt-cache-every` | entry or engine | tokens | `0` (off) | Qwen4-exp packs (Flash-Next, Qwen4-35B-A3B). Also checkpoint a long message every N tokens, its deepest four (RAM only), so the same message with another ending is read from the checkpoint before the change. Needs the checkpoint pool (`--prompt-cache`) and an expert cache that holds every expert; a read across cards takes none. Off by default: a message read in parts cut at these checkpoints rounds differently from one read whole. |
 | `prompt-cache-root` | entry or engine | tokens | 2048 (`0` = never) | Checkpoint the end of the system prompt when it is at least this long. |
 | `turn-token` | entry or engine | token id | the pack's | The token that opens a chat turn; checkpoints go at the last one. |
 | `tail-role-token` | entry or engine | token id | -1 (off) | A short trailing turn that opens with this token keeps the checkpoint in front of it. |

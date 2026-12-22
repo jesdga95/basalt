@@ -122,22 +122,27 @@ bool Session::init(std::string& err) {
         }
         set_card(0);
     }
-    // the shared host rows (on the first card's WindowRows): the drafter's features on their way to it, and the split's
-    // hand-off staging, each made once
+    // Shared staging on card 0's WindowRows: pinned host buffers for drafter features, and two alternating split
+    // hand-off slots (device memory with a peer link or same-device split, pinned host memory otherwise), each made once.
     WindowRows& wr = *rows_[0];
     if (drafter_ && !wr.h_dfeat && !wr.host(wr.h_dfeat, (size_t) drafter_->feature_floats() * kDsparkWindow)) {
         err = "out of memory for the drafter's feature rows";
         return false;
     }
-    if (split_ && !wr.h_handoff &&
-        (!wr.host(wr.h_handoff, (size_t) m_.batch_rows() * kHcMult * g_.n_embd) || !wr.host(wr.h_coef, (size_t) m_.batch_rows() * kHcCoef) ||
-         (drafter_ && !wr.host(wr.h_feat, feat_layers_.size() * m_.batch_rows() * g_.n_embd)))) {
-        err = "out of pinned memory for the split hand-off";
-        return false;
+    if (split_) {
+        const size_t xn = (size_t) m_.batch_rows() * kHcMult * g_.n_embd, cn = (size_t) m_.batch_rows() * kHcCoef;
+        const bool on_dev = peer_ || cs_[0].dev == cs_[(size_t) head_].dev;
+        bool ok = !drafter_ || wr.h_feat || wr.host(wr.h_feat, feat_layers_.size() * m_.batch_rows() * g_.n_embd);
+        for (int k = 0; ok && k < 2; ++k) {
+            if (!wr.hand_x[k]) ok = on_dev ? wr.buf(wr.hand_x[k], xn) : wr.host(wr.hand_x[k], xn);
+            if (ok && !wr.hand_coef[k]) ok = on_dev ? wr.buf(wr.hand_coef[k], cn) : wr.host(wr.hand_coef[k], cn);
+        }
+        if (!ok) {
+            err = "out of memory for the split hand-off";
+            return false;
+        }
     }
     h_dfeat_ = wr.h_dfeat;
-    h_handoff_ = wr.h_handoff;
-    h_coef_ = wr.h_coef;
     h_feat_ = wr.h_feat;
     return true;
 }
@@ -321,18 +326,22 @@ void Session::set_card(int to) {
 // part of the window is its last, so the copy waits for nothing but its own stream. Over the peer link where the
 // cards reach each other's memory, as a plain copy where both stand on one device (--diag-gpu-same), or through
 // pinned staging. Call it with card 0 current, before switching to the head card.
-// Card-0 half of a split hand-off (called with card 0 current): drains card 0's stream and, when there is no
-// peer link, stages x_ and coef_f_ into pinned host memory before stage 1 reads them on card 1.
+// Card-0 half of a split hand-off (called with card 0 current): copies x_ and coef_f_ into the next hand-off slot and
+// drains card 0's stream. x_ and coef_f_ are every session's, and in the 2-stage pipeline the next window's stage 0
+// writes them while this window's stage 1 is still to read its rows: it reads the slot, never the live rows.
 bool Session::hand_off_out(int R) {
     const size_t n = (size_t) g_.n_embd;
     const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
     const int pf = (xcut_ - 1) & 1;
-    const CardState& o = cs_[(size_t) head_];
-    if (!peer_ && cs_[0].dev != o.dev) {
-        if (cudaMemcpyAsync(h_handoff_, x_, xb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-            cudaMemcpyAsync(h_coef_, coef_f_[pf], czb, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
-            return fail("the rows' copy to the hand-off staging failed");
-    }
+    WindowRows& wr = *rows_[0];
+    const bool on_dev = peer_ || cs_[0].dev == cs_[(size_t) head_].dev;
+    const cudaMemcpyKind kind = on_dev ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost;
+    hand_x_ = wr.hand_x[wr.hand_next];
+    hand_coef_ = wr.hand_coef[wr.hand_next];
+    wr.hand_next ^= 1;
+    if (cudaMemcpyAsync(hand_x_, x_, xb, kind, stream_) != cudaSuccess ||
+        cudaMemcpyAsync(hand_coef_, coef_f_[pf], czb, kind, stream_) != cudaSuccess)
+        return fail("the rows' copy to the hand-off slot failed");
     if (core::window_sync::host_sync(stream_) != cudaSuccess) return fail("the hand-off found card 0 still working");
     return true;
 }
@@ -346,16 +355,16 @@ bool Session::hand_off_in(int R) {
     const CardState& c0 = cs_[0];
     const int dst_dev = cs_[(size_t) head_].dev;
     if (peer_) {
-        if (cudaMemcpyPeerAsync(x_, dst_dev, c0.x, c0.dev, xb, stream_) != cudaSuccess ||
-            cudaMemcpyPeerAsync(coef_f_[pf], dst_dev, c0.coef_f[pf], c0.dev, czb, stream_) != cudaSuccess)
+        if (cudaMemcpyPeerAsync(x_, dst_dev, hand_x_, c0.dev, xb, stream_) != cudaSuccess ||
+            cudaMemcpyPeerAsync(coef_f_[pf], dst_dev, hand_coef_, c0.dev, czb, stream_) != cudaSuccess)
             return fail("the rows' copy over the card link failed");
     } else if (c0.dev == dst_dev) {
-        if (cudaMemcpyAsync(x_, c0.x, xb, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
-            cudaMemcpyAsync(coef_f_[pf], c0.coef_f[pf], czb, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
+        if (cudaMemcpyAsync(x_, hand_x_, xb, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(coef_f_[pf], hand_coef_, czb, cudaMemcpyDeviceToDevice, stream_) != cudaSuccess)
             return fail("the rows' copy across the cut failed");
     } else {
-        if (cudaMemcpyAsync(x_, h_handoff_, xb, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
-            cudaMemcpyAsync(coef_f_[pf], h_coef_, czb, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        if (cudaMemcpyAsync(x_, hand_x_, xb, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
+            cudaMemcpyAsync(coef_f_[pf], hand_coef_, czb, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
             return fail("the rows' copy from the hand-off staging failed");
     }
     return true;
@@ -368,17 +377,17 @@ bool Session::hand_off_rows(int R) {
     const size_t xb = (size_t) R * kHcMult * n * sizeof(float), czb = (size_t) R * kHcCoef * sizeof(float);
     const int pf = (xcut_ - 1) & 1;
     if (peer_) {
-        if (cudaMemcpyPeerAsync(o.x, o.dev, x_, cs_[(size_t) 0].dev, xb, o.stream) != cudaSuccess ||
-            cudaMemcpyPeerAsync(o.coef_f[pf], o.dev, coef_f_[pf], cs_[(size_t) 0].dev, czb, o.stream) != cudaSuccess)
+        if (cudaMemcpyPeerAsync(o.x, o.dev, hand_x_, cs_[(size_t) 0].dev, xb, o.stream) != cudaSuccess ||
+            cudaMemcpyPeerAsync(o.coef_f[pf], o.dev, hand_coef_, cs_[(size_t) 0].dev, czb, o.stream) != cudaSuccess)
             return fail("the rows' copy over the card link failed");
     } else if (cs_[(size_t) 0].dev == o.dev) {
-        if (cudaMemcpyAsync(o.x, x_, xb, cudaMemcpyDeviceToDevice, o.stream) != cudaSuccess ||
-            cudaMemcpyAsync(o.coef_f[pf], coef_f_[pf], czb, cudaMemcpyDeviceToDevice, o.stream) != cudaSuccess)
+        if (cudaMemcpyAsync(o.x, hand_x_, xb, cudaMemcpyDeviceToDevice, o.stream) != cudaSuccess ||
+            cudaMemcpyAsync(o.coef_f[pf], hand_coef_, czb, cudaMemcpyDeviceToDevice, o.stream) != cudaSuccess)
             return fail("the rows' copy across the cut failed");
     } else {
         core::OnDevice there(o.dev);
-        if (cudaMemcpyAsync(o.x, h_handoff_, xb, cudaMemcpyHostToDevice, o.stream) != cudaSuccess ||
-            cudaMemcpyAsync(o.coef_f[pf], h_coef_, czb, cudaMemcpyHostToDevice, o.stream) != cudaSuccess)
+        if (cudaMemcpyAsync(o.x, hand_x_, xb, cudaMemcpyHostToDevice, o.stream) != cudaSuccess ||
+            cudaMemcpyAsync(o.coef_f[pf], hand_coef_, czb, cudaMemcpyHostToDevice, o.stream) != cudaSuccess)
             return fail("the rows' copy from the hand-off staging failed");
     }
     return true;

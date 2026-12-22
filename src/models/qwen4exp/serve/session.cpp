@@ -2,6 +2,7 @@
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include "../load/window_rows.hpp"
@@ -69,7 +70,9 @@ void Session::reset() {
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int Session::round_rows(int slots) const {
     if (e_.ver.zero_doorbell()) {
-        const int b = batch_rows(), want = slots * max_window();
+        // Budget for lookup proposals up to the per-segment limit. The planner packs only the
+        // rows actually proposed, so a neural-only round still uses the drafter's block width.
+        const int b = batch_rows(), want = slots * std::min(max_lookup_window(), basalt::kernels::kSegMaxT);
         return b > 0 && want >= 2 * b ? want / b * b : b;
     }
     const int packed = batch_rows();
@@ -103,11 +106,56 @@ int Session::batch_capacity() const {
     if (e_.solo() || e_.turns) return 0;
     return std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t());
 }
-int Session::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+// A one-card DFlash start can reserve more verifier rows than the block supplies.
+// Ordinary decoding keeps its block width. The shared lookup policy uses the extra
+// rows only for greedy, unconstrained proposals.
+int Session::max_window() const {
+    const int capacity = max_lookup_window();
+    if (e_.wide_lookup())
+        return std::min(capacity, e_.dflash2.config().block);
+    return capacity;
+}
+
+bool Session::skip_draft_for_series(int rows) const {
+    return rows > max_window() && rows == max_lookup_window();
+}
+
+int Session::max_lookup_window() const {
+    // Request storage must fit the widest round even if several slots were active at admission.
+    if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
+    return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
+}
+
+int Session::solo_series_rows(const SeriesHistory& h) const {
+    if (!e_.ver.series_rows() || !h.solo_windows) return 0;
+    if (!e_.solo_allowed() || !e_.solo_bound_ || e_.solo_b_ != b_) return 0;
+    // A shared round breaks the solo run. A short tail cannot amortize another graph.
+    const bool peer = e_.peer.valid();
+    if ((!peer || h.solo_windows != h.windows) && !series::ready(h.solo_windows, h.offered, h.accepted)) return 0;
+    if (e_.batch_adapt && e_.o.adapt_every > 0) {
+        // Count only earlier requests for a peer. Widening partway through the initial tier
+        // placement leaves fewer ranking rounds for the next request. A single card instead
+        // learns each request's own working set over its consecutive solo windows.
+        const int64_t rounds = peer ? prior_rounds_ : h.solo_windows / e_.o.adapt_every;
+        const int64_t off_gpu = e_.g.n_layers * e_.g.n_expert - e_.gpu_slots();
+        if (!series::cache_ready(rounds, off_gpu, e_.o.adapt_swaps)) return 0;
+    }
+    return e_.ver.series_rows();
+}
+
+int Session::window_limit(int64_t) const {
+    // The first window may fall back to a segment if the slot cannot bind its solo graphs.
+    // Only an already bound slot can use the extra rows, and only while it runs alone.
+    if (e_.solo() || e_.S <= basalt::kernels::kSegMaxT) return 0;
+    return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ ? 0 : basalt::kernels::kSegMaxT;
+}
+
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {
-    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
+    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec
+               ? std::min(e_.S, basalt::kernels::kSegMaxT)
+               : 1;
 }
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
@@ -623,6 +671,12 @@ void Session::kv_trim(int64_t positions) {
 
 std::string Session::kv_pool_line() const { return e_.kv_line(b_); }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->e_ != &e_) return -1;
+    return e_.slot_kv_fits_after(b_, positions, other->b_);
+}
+
 std::vector<Session::CardKv> Session::kv_by_card() const { return e_.slot_kv_by_card(b_); }
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv_unmapped_by_card(); }
@@ -835,6 +889,13 @@ int Session::prefill_alone_rows() const {
     return kAloneRows;
 }
 
+// --prompt-cache-every, where the cache holds every expert: a shorter part costs little there. Else each chunk streams the experts
+// it routes, and a read across cards overlaps its chunks: both stay one part.
+int64_t Session::prompt_checkpoint_rows() const {
+    if (!e_.stages.empty() || e_.split_ready || e_.xcache.slots() < e_.g.n_layers * e_.g.n_expert) return 0;
+    return std::max<int64_t>(e_.o.prompt_cache_every, 0);
+}
+
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
@@ -864,6 +925,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
+    prior_rounds_ = e_.ba_rounds;
     if (!reading_) return;
     reading_ = false;
     std::string err;

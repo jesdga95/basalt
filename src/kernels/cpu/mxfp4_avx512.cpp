@@ -7,6 +7,7 @@
 // and the final reduction folds them with the same `hsum_float_8(accum1 + accum2)` as `ggml_vec_dot_mxfp4_q8_0`,
 // so every output float is bitwise identical to ggml's single-token dot.
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "sectors/down.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
 #include "basalt/platform/compiler.hpp"
 

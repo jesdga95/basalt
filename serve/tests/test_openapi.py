@@ -124,8 +124,8 @@ class OverHttp(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = MockEngine(tok, "Hi.", max_context=4096)
-        self.engine.info = {"version": "1.2.3"}
         self.svc = Service(self.engine, tok, ChatTemplate.from_file(TEMPLATE))
+        self.svc.build = {"version": "1.2.3", "commit": "4503d9a78a"}     # the binary's --version, read once at start
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -152,7 +152,7 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(status, 200)
         s = json.loads(body)
         self.assertEqual(s["openapi"], "3.1.0")
-        self.assertEqual(s["info"]["version"], "1.2.3")          # the engine's build, when it knows one
+        self.assertEqual(s["info"]["version"], "1.2.3")          # the binary's build, when the server read one
         self.assertIn("/v1/chat/completions", s["paths"])
         for path, marker in (("/docs", "swagger-ui-bundle"), ("/redoc", "redoc.standalone")):
             status, body = self.get(path)
