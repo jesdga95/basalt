@@ -34,7 +34,9 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         for (int t = 0; t <= a; ++t) ctx_note(tokens[t]);
         ctx_flush(cs_);
     }
-    const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    // the chain's steps: max_t_ - 1 rows hold past the window's first, the caller asks for at most max_drafts_, and
+    // the chain's own arrays hold kMtpChainMax - 1 drafts
+    const int max_steps = std::min(std::min(max_t_ - 1, max_drafts_), kMtpChainMax - 1);
     if (!tier2_.empty()) {   // every row for a while after a token only the added rows hold
         for (int t = 0; t < T; ++t)
             if (tokens[t] >= 0 && tokens[t] < (int32_t) tier2_.size() && tier2_[(size_t) tokens[t]]) tier2_recent_ = 32;

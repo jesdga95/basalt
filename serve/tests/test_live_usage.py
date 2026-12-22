@@ -117,6 +117,23 @@ class LiveRate(unittest.TestCase):
                          "[server] live | s1 tg=0/100 0.0t/s | total 0t/s")
         self.assertNotIn("acc=", self.live([(0, 454, 2048, 4.0, 150, 454)], now))      # exact figures only on the done line
 
+    def test_live_line_uses_the_last_two_seconds_not_the_mean_since_the_first_token(self):
+        from types import SimpleNamespace
+        now = time.time()
+        rate, n = [], 0
+        for i in range(2400):
+            n += 1
+            rate.append((now - 10 + i / 300, n))
+        for i in range(300):
+            n += 1
+            rate.append((now - 2 + (i + 1) / 150, n))
+        self.svc.engine = SimpleNamespace(batch=4)
+        self.svc.live_reqs = {0: ({"busy": True, "slot": 0, "generated": n, "max_tokens": 4096,
+                                   "started": now - 11, "first_token": now - 10}, rate)}
+        line = self.svc.live_line(now)
+        self.assertIn(" 150.0t/s", line)   # the last 2 s, not the 270 mean since the first token
+        self.assertIn("| total 150t/s", line)
+
     def test_window_stats_reuses_thread_storage(self):
         from unittest.mock import patch
         eng = ProcessEngine.__new__(ProcessEngine)
@@ -384,7 +401,9 @@ class WebApp(unittest.TestCase):
         self.assertIn(b"\"web/app.js\"", body)   # relative (works behind a path-prefixed proxy)
         for icon in (b'"web/favicon.svg"', b'"web/favicon-32.png"', b'"web/apple-touch-icon.png"'):
             self.assertIn(icon, body)
-        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/mark.svg", "image/svg+xml"),
+        self.assertLess(body.index(b'"web/app.css"'), body.index(b'"web/rtl.css"'))
+        for path, want in (("/web/app.js", "javascript"), ("/web/app.css", "text/css"), ("/web/rtl.css", "text/css"),
+                           ("/web/mark.svg", "image/svg+xml"),
                            ("/web/favicon.svg", "image/svg+xml"), ("/web/favicon-32.png", "image/png"),
                            ("/web/apple-touch-icon.png", "image/png"), ("/web/salty-card-wave.webp", "image/webp"),
                            ("/fonts/geist-latin-wght.woff2", "font/woff2"),

@@ -204,7 +204,8 @@ private:
 
     Gemma4Model& m_;
     const Geometry& g_;
-    cudaStream_t stream_ = nullptr;
+    cudaStream_t stream_ = nullptr, moe_stream_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]

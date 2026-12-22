@@ -54,6 +54,7 @@ public:
     int max_window() const override {
         return block_ || drafter_ ? std::clamp(m_.o.spec, 1, kWindow) : 1;
     }
+    int first_window_rows() const override { return std::min(kWindow, kernels::kDecMaxT); }   // what the GDN window kernels take
 
     bool copy_drafts() const override { return max_window() > 1; }
     MtpHist* hist_out_ = nullptr;   // set by a batched settle: the drafter's history is collected here, not run
@@ -78,7 +79,7 @@ protected:
     // session's stream, each session draws from its own logits
 
     const char* batch_name() const override { return m_.o.arch.c_str(); }
-    bool batch_ready() const override { return max_window() <= kernels::kDecMaxT; }
+    bool batch_ready() const override { return max_window() <= kernels::kSegMaxT; }   // the segmented kernels' rows, not the verify window's
     int64_t batch_context() const override { return m_.o.max_context; }
     model::BatchShared& batch_shared() override { return m_.batch; }
     cudaStream_t batch_stream() const override { return st_.stream; }
