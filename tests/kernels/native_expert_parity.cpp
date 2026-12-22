@@ -59,6 +59,8 @@ int main(int argc, char** argv) {
         failures += bench_down_sparse(gpu());
     } else if (mode == "--gu") {
         failures += bench_gu(gpu());
+    } else if (mode == "--lead-peer") {
+        failures += check_lead_peer(gpu());
     } else if (mode == "--mxfp4") {
         const int gu = argc > 2 ? type_of(argv[2]) : type_of("iq2_XXS");
         if (gu < 0) { std::printf("%s: not a gate type name\n", argc > 2 ? argv[2] : "?"); return 2; }
