@@ -793,7 +793,7 @@ private:
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     // ---- a prompt chunk read beside the windows
     BesideMail mail_{};                  ///< the chunk's work that runs on the serving thread (beside_mail.hpp)
-    std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers
+    std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers, or is about to (set on the serving thread)
     std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
     void* read_share_ = nullptr;          ///< the stream such a chunk runs on, on a share of the card's SMs; null: the prompt path's own
     /// Whether this start can read beside windows at all: several slots, the model on one card.
@@ -805,6 +805,8 @@ private:
     /// and no picture in the part of the slot the read keeps. Else `why` names the first condition that failed.
     /// b: the reading slot (-1: none in hand), reading from `from` (its pictures at or past it are dropped)
     bool read_beside_ok(std::string& why, int b = -1, int64_t from = INT64_MAX);
+    /// Logs where a chunk read while other slots run goes ("": beside their windows, else why between them), when it changes.
+    void note_beside(const std::string& why);
     /// A chunk read beside the windows (session.cpp's prefill_chunk with `r.beside`, on the worker): only the prompt
     /// path's layers run on this thread. 0: read; else an error in `e`.
     int64_t slot_read_beside(int b, const basalt::model::PrefillRequest& r, bool first_part, std::string& e);

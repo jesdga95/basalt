@@ -201,6 +201,7 @@ Flow SessionRequest::read_to(int64_t to) {
         ck_to = turn_at;
         to = n - 1;
     }
+    rt_.session().prefill_from(at, !blocks_.empty());
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before a parked read resumes,
     // or before a fresh multi-chunk between-rounds read would hold newly admitted slots behind chunk 1.
     const bool first_turn_resumed = at == read_from && resumed_partial && rt_.session().prefill_yieldable();
@@ -294,7 +295,6 @@ Flow SessionRequest::read_to(int64_t to) {
                                      ? (int64_t) rt_.session().prefill_mixed_chunk_rows()
                                      : 16384;
     const bool cap_span = can_yield || blocks_.size() > 64;
-    rt_.session().prefill_from(at);
     const bool one_part = to - at < rt_.session().prefill_between_min_rows();
     while (at < to) {
         const bool has_block_in_span = next_block_ < blocks_.size() && blocks_[next_block_].at < to &&
@@ -380,8 +380,8 @@ Flow SessionRequest::read_to(int64_t to) {
             const int alone_rows = gridded && !batch_running ? rt_.session().prefill_alone_rows() : 0;
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, gridded, batch_running, rt_.session().prefill_window_rows(), alone_rows,
-                blocks_.empty() ? rt_.session().prefill_beside_rows() : (std::numeric_limits<int>::max)(), one_part,   // pictures: between
-                rt_.session().prefill_alone_min_rows(), rt_.session().prefill_running_min_rows());
+                rt_.session().prefill_beside_rows(), one_part, rt_.session().prefill_alone_min_rows(),
+                rt_.session().prefill_running_min_rows());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             pr.tokens = ids32.data() + at;

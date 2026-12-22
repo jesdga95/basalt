@@ -628,6 +628,11 @@ bool PromptRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>
     rt_.mail_.run([&] {   // the loan, or the region of its own, is laid out on the serving thread
         split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
         ok = lend(b0 - a0, e, split.chunk, split.head);
+        // the layers may start as soon as this job ends: said here, on the serving thread, so that no window it runs next
+        // shrinks the expert cache before the worker is seen to be busy
+        bool lent = false;
+        for (const PfPart& p : rt_.pf_parts) lent = lent || !p.lent.empty();
+        if (rt_.mail_.on() && ok && split.chunk <= 0 && !lent) rt_.beside_busy_.store(true, std::memory_order_release);
     });
     bool ran = true;
     if (ok) {
@@ -705,14 +710,11 @@ bool PromptRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     if (rt_.mail_.on()) {
         // beside the windows: the layers run on this thread over buffers of the read's own, with no CPU pool (the windows'
         // own). A read that had to lend cache slots runs on the serving thread instead, the windows waiting for it.
-        bool lent = false;
-        for (const PfPart& p : rt_.pf_parts) lent = lent || !p.lent.empty();
-        if (lent) {
+        if (!rt_.beside_busy_.load(std::memory_order_acquire)) {   // (set with the loan, in read)
             bool ok = false;
             rt_.mail_.run([&] { ok = rt_.sp.run(ids + a0, b0 - a0, a0, e); });
             return ok;
         }
-        rt_.beside_busy_.store(true, std::memory_order_release);
         const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
         rt_.beside_busy_.store(false, std::memory_order_release);
         return ok;

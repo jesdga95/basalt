@@ -851,6 +851,7 @@ bool Engine::graph_room_side(const KvSide& sd, uint64_t bytes, std::string& e, c
             std::to_string(others) + " other slots (" + std::to_string(room >> 20) + " MiB free above the reserve)";
         return false;
     }
+    if (mail_.on()) mail_.drain(beside_busy_);   // a chunk beside the windows reads the experts the shrink takes (as kv_fit_side)
     if (!kv_drain(e)) return false;
     std::string ge;
     if (pipe_give_back(ge)) {   // chain B's memory is free now: the room is read again

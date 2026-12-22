@@ -90,12 +90,40 @@ void test_drain_serves_until_layers_done() {
     check(ran == 2, "work posted after the drain runs at the next service");
 }
 
+// PromptRead::read's order: the job that lays the buffers out marks the layers busy, so a drain right after it waits for them
+void test_busy_from_the_job_on() {
+    bool waited = true;
+    for (int i = 0; i < 200; ++i) {
+        BesideMail m;
+        std::atomic<bool> busy{false}, laid_out{false}, layers_done{false}, done{false};
+        std::thread worker([&] {
+            m.enter();
+            m.run([&] {
+                busy = true;
+                laid_out = true;
+            });
+            std::this_thread::sleep_for(std::chrono::microseconds(50));   // the layers
+            layers_done = true;
+            busy = false;
+            m.leave();
+            done = true;
+        });
+        while (!laid_out.load()) m.service();
+        m.drain(busy);
+        waited = waited && layers_done.load();
+        serve_until(m, done);
+        worker.join();
+    }
+    check(waited, "a drain right after the layout job waits for the layers");
+}
+
 }  // namespace
 
 int main() {
     test_posted_work_runs_on_server();
     test_inline_off_worker();
     test_drain_serves_until_layers_done();
+    test_busy_from_the_job_on();
     std::printf(failures ? "%d FAILED\n" : "all passed\n", failures);
     return failures ? 1 : 0;
 }

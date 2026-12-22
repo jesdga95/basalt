@@ -865,22 +865,27 @@ int Session::prefill_alone_rows() const {
     return kAloneRows;
 }
 
+bool Session::beside_ok(std::string& why) const {
+    if (read_pictures_) { why = "the read's pictures"; return false; }
+    return e_.read_beside_ok(why, b_, read_from_);
+}
+
 int Session::prefill_beside_rows() const {
     std::string why;
-    return e_.read_beside_ok(why, b_, read_from_) ? 1 : std::numeric_limits<int>::max();
+    return beside_ok(why) ? 1 : std::numeric_limits<int>::max();
 }
 
 // A chunk under kBesideMinRows runs the experts on another path, with other rounding: a read split beside the windows holds none.
 int Session::prefill_running_min_rows() const {
     static_assert(kBesideMinRows >= basalt::prefill::Prefill::kStreamAllMinDefault && 2 * kBesideMinRows < kBetweenRows);
     std::string why;
-    return e_.read_beside_ok(why, b_, read_from_) ? kBesideMinRows : 0;
+    return beside_ok(why) ? kBesideMinRows : 0;
 }
 
 // A read that goes whole stops the windows for all of it: beside them, only a short one does.
 int64_t Session::prefill_between_min_rows() const {
     std::string why;
-    if (e_.read_beside_ok(why, b_, read_from_)) return kBesideOnePartRows;
+    if (beside_ok(why)) return kBesideOnePartRows;
     const int w = prefill_window_rows();
     return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
 }
@@ -896,6 +901,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
         if (e_.slot_read_beside(b_, r, first, err) == 0) return {};
         return {Status::Error, err};
     }
+    if (std::string why; r.between && !beside_ok(why)) e_.note_beside(why);
     // any read that is not beside a round settles the last window's commit first: on a layer split the later stages commit at
     // the settle, and a commit that lands after a read writes the old window into the slot's state (at position 0 it zeroes it)
     if (!r.beside && !e_.commit_settle(err)) return {Status::Error, err};
@@ -921,6 +927,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 
 void Session::end_prompt() {
     read_from_ = INT64_MAX;
+    read_pictures_ = false;
     if (!reading_) return;
     reading_ = false;
     std::string err;
