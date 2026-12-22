@@ -312,7 +312,7 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
     }
     __syncthreads();
     stamp<DBG>(dbg, b, 4, tid);
-    const bool q8i = up_q8_inline(a, c0, nc);   // a warp's 32 values are one q8_1 block of one token
+    const bool q8i = up_q8_inline(a);
     for (int i = tid; i < T * nc; i += THREADS) {
         const int k = i / nc, col = i - k * nc;
         float s = 0.0f;
