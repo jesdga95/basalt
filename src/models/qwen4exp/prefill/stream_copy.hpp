@@ -1,7 +1,11 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <string>
+#include <thread>
 
 namespace basalt::prefill::detail {
 
@@ -16,6 +20,28 @@ struct StreamEntry {
     const uint8_t* blob;
     int job;
     const uint8_t* pdev;
+};
+
+// The issuer publishes each entry after its final slot access, including skipped copies.
+// A failed submission wakes consumers waiting for any later entry in the same group.
+class CopyProgress {
+public:
+    void publish(size_t count) { issued_.store(count, std::memory_order_release); }
+    void fail(const std::string& error) {
+        error_ = error;
+        publish(SIZE_MAX);
+    }
+    bool wait(size_t index, std::string& error) const {
+        size_t n;
+        while ((n = issued_.load(std::memory_order_acquire)) <= index) std::this_thread::yield();
+        if (n != SIZE_MAX) return true;
+        error = error_;
+        return false;
+    }
+
+private:
+    std::atomic<size_t> issued_{0};
+    std::string error_;
 };
 
 class PinnedCopyDecision {
