@@ -26,6 +26,7 @@ struct Shared {
     int kv_back_calls = 0;
     int room_take_calls = 0;
     int parks_needed = 0;
+    int prompt_rows = 0;
     int small_limit = 0;   // >0: kv_back fits only up to this many positions
     std::vector<int> restore_calls;
 };
@@ -35,6 +36,8 @@ struct FakeSession final : basalt::model::ModelSession {
     int slot = 0;
 
     FakeSession(Shared* s, int b) : sh(s), slot(b) {}
+    int max_window() const override { return sh->prompt_rows ? 4 : 1; }
+    int prompt_fold_rows() const override { return sh->prompt_rows; }
     basalt::model::Result decode_window(const basalt::model::DecodeRequest&) override { return {}; }
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest&) override { return {}; }
     basalt::model::Result kv_back(int64_t positions) override {
@@ -176,6 +179,20 @@ void test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit() {
     CHECK(!h.rt->bs[1].active && !h.rt->bs[1].swapped);  // slot 1 could not restore: its request ended with `room`
 }
 
+void test_resume_backs_the_next_prompt_window() {
+    Harness h(2);
+    h.swapped(0, 100);
+    h.sh->small_limit = 104;   // enough for decode, short of a full prompt window
+    h.sh->prompt_rows = 16;
+    auto& sl = h.rt->bs[0];
+    sl.pend.assign(16, 1);
+    CHECK(h.rt->next_batch_window());
+    CHECK(h.sh->restore_calls.empty());
+    sl.pend_check = 104;   // this time the read stops exactly at the checkpoint
+    CHECK(h.rt->next_batch_window());
+    CHECK(h.sh->restore_calls == std::vector<int>{0});
+}
+
 void test_swapped_slot_that_cannot_resume_ends_instead_of_spinning() {
     Harness h(1);
     h.swapped(0, 1000);
@@ -255,6 +272,7 @@ int main() {
     test_force_yield_parks_two_when_two_are_needed();
     test_normal_back_does_not_force_idle_when_experts_want_no_room();
     test_younger_swapped_slot_is_offered_after_an_older_one_cannot_fit();
+    test_resume_backs_the_next_prompt_window();
     test_swapped_slot_that_cannot_resume_ends_instead_of_spinning();
     test_new_batch_gets_a_fresh_grace_after_the_previous_batch_drains();
     test_release_inside_the_grace_offers_the_swapped_slots_again();

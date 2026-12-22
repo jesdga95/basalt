@@ -33,6 +33,14 @@ inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, 
     return (int) std::min<int64_t>(width, pending);
 }
 
+/// Reserve the rows the slot will actually feed. A forced read can be wider than the decode window.
+template <class Slot, class Session>
+int slot_window_reserve_rows(const Slot& sl, const Session& s) {
+    if (sl.pend.empty()) return s.max_window();
+    const int width = s.prompt_fold_rows();
+    return folded_prompt_rows(sl.p, (int64_t) sl.pend.size(), sl.pend_check, width > 0 ? width : s.max_window());
+}
+
 /// Keep a folded turn prefix on the model's single-window plan. Split only groups that include
 /// such a prefix, in their original order, without shortening any slot's forced window.
 template <class SlotAt>
