@@ -403,7 +403,7 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     const bool bounded = p.top_k > 32 && p.top_k <= kSamplerNarrowMax &&
                          p.top_p > 0.f && p.top_p <= 1.f && p.min_p >= 0.f && p.min_p <= 1.f;
     const bool floor = p.top_k <= 0 && p.top_p == 1.f && p.min_p > 0.f && p.min_p <= 1.f;
-    const bool nucleus = p.top_k == 0 && p.top_p > 0.f && p.top_p < 1.f && p.min_p >= 0.f &&
+    const bool nucleus = p.top_k <= 0 && p.top_p > 0.f && p.top_p < 1.f && p.min_p >= 0.f &&
                          p.min_p <= 1.f && p.min_keep == 1 && !p.logit_bias;
     const bool drawn = p.draw_drafts && p.n_drawn > 0 && p.n_drawn < rows && p.q_n == 4 &&
                        p.drafts && p.q_ids && p.q_p;

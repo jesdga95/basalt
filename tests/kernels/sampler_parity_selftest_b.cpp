@@ -65,9 +65,18 @@ static int compact_parity() {
     p.min_keep = 1;
     p.top_p = .9f;
     const auto sel = mirror_sorted(logits.data(), nv, {}, p);
-    for (float min_p : {0.f, .005f}) {
+    for (float min_p : {0.f, .005f, .75f}) {
         p.min_p = min_p;
-        bad += compare() != mirror_pick_any(sel, nv, p, 0);
+        const int want = mirror_pick_any(sel, nv, p, 0);
+        bad += compare() != want;
+        // The same counter and logits must give the same pick in a solo draw.
+        p.top_k = -1;
+        check(cudaMemset(d.o, 0xfe, sizeof(int)), "clear solo nucleus pick");
+        if (!draw(1, bytes)) ++bad;
+        int solo = -1;
+        check(cudaMemcpy(&solo, d.o, sizeof(solo), cudaMemcpyDeviceToHost), "solo nucleus pick");
+        bad += solo != want;
+        p.top_k = 0;
     }
     p = floor;
     // Sparse proposals with a guaranteed accept, an absent draft and a partial overlap.
