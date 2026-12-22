@@ -53,6 +53,7 @@ void launch_pair_rows(int n, dim3 grid, cudaStream_t s, const RowsArgs& a) {
     const int nb = a.n_in / kHad;
     if (nb % 4 == 0) launch_pair_rows_w<4>(n, grid, s, a);
     else if (nb % 5 == 0) launch_pair_rows_w<5>(n, grid, s, a);
+    else if (nb % 6 == 0) launch_pair_rows_w<6>(n, grid, s, a);
     else launch_pair_rows_w<8>(n, grid, s, a);
 }
 
@@ -74,6 +75,7 @@ void dispatch_pair_v8(const PairV8Args& a, bool low_rate, cudaStream_t s) {
     const int nb = a.n_in / kHad;
     if (nb % 4 == 0) launch_pair_v8_w<4>(grid, s, a, use_band_pair, low_rate);
     else if (nb % 5 == 0) launch_pair_v8_w<5>(grid, s, a, use_band_pair, low_rate);
+    else if (nb % 6 == 0) launch_pair_v8_w<6>(grid, s, a, use_band_pair, low_rate);
     else launch_pair_v8_w<8>(grid, s, a, use_band_pair, low_rate);
 }
 
