@@ -82,6 +82,7 @@ bool ExpertStaging::begin(ExpertTier& tier, unsigned long long* tabs, cudaStream
     if (cudaMemcpyAsync(tabs_, tab.data(), tab.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaStreamSynchronize(st) != cudaSuccess) {
         cudaGetLastError();
+        end();   // the staging this window took is given back
         err = "cannot write the prompt's expert tables";
         return false;
     }

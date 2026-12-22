@@ -140,6 +140,7 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
 
 Loaded::~Loaded() {
     model_.reset();
+    tier_.reset();   // the tier reads the pack's expert sections through its descriptor and writes into the rows
     for (auto& [dev, b] : blocks_) {
         const core::OnDevice on(dev);
         cudaFree(b.base);
@@ -150,6 +151,8 @@ Loaded::~Loaded() {
         cudaFree(embd_dev_);
     }
     if (experts_dev_) cudaFree(experts_dev_);
+    if (tier_rows_) cudaFreeHost(tier_rows_);
+    if (tier_fd_ >= 0) platform::close_fd(tier_fd_);
 }
 
 std::string Loaded::gpu_report(int card) const {
