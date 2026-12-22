@@ -460,10 +460,9 @@ __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const 
 }
 
 template <int N, int Warps = kScanWarps>
-__global__ void __launch_bounds__(Warps * 32) gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab,
-                                                                   int64_t ld_ab, const float* state,
-                                                                   float* state_out, int rows, int heads,
-                                                                   float* __restrict__ out) {
+__global__ void __launch_bounds__(Warps * 32)
+gdp_scan_kernel(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab, const float* state,
+                float* state_out, int rows, int heads, float* __restrict__ out) {
     bk::pdl_wait();
     scan_rows<N, Warps>(conv, ab, ld_ab, state, state_out, rows, heads, out);
 }
@@ -604,11 +603,9 @@ __device__ __forceinline__ void bulk_copy(void* dst, const void* src, uint32_t b
 }
 
 template <int N, int kScanBlkWarps>
-__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32) gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld,
-                                                                                   const float* __restrict__ ab,
-                                                                                   int64_t ld_ab, const float* state,
-                                                                                   float* state_out, int rows, int heads,
-                                                                                   float* __restrict__ out) {
+__global__ void __launch_bounds__((kScanBlkWarps + 1) * 32)
+gdp_scan_prompt_kernel(const float* __restrict__ conv, int64_t ld, const float* __restrict__ ab, int64_t ld_ab,
+                       const float* state, float* state_out, int rows, int heads, float* __restrict__ out) {
     constexpr int kScanBlkRows = kScanBlkWarps * kScanRowsWarp;
     constexpr int RS = kGdpK * (1 + N) + kScanRec + N * kScanBlkRows;   // a staged row's floats
     constexpr int REC = kGdpK * (1 + N), VOFF = REC + kScanRec;
