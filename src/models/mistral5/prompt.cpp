@@ -473,7 +473,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                         err = "expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place to copy from";
                         return false;
                     }
-                    x.peer = src.peer, x.card = tier->peer_card_index(l), x.bk = nb++;
+                    x.peer = src.peer, x.card = tier->home_card(l, e), x.bk = nb++;
                 }
                 ram_[(size_t) l].push_back(x);
             }
@@ -562,29 +562,28 @@ void PromptPath::issue_initial() {
 void PromptPath::issue(int l) {
     const int b = l & 1;
     require_stage(cudaStreamWaitEvent(copy_, done_[b], 0));
-    // a layer's second-card homes are all on one card; where it reaches the main card they go card to card (below)
-    int card = -1;
-    for (const Staged& x : ram_[(size_t) l])
-        if (!x.host) {
-            card = x.card;
-            break;
-        }
-    const bool direct = card >= 0 && !direct_.empty() && direct_[(size_t) card];
-    // otherwise a second card's homes go out to the bounce first, on its own link, once the copies in of this half before have landed
-    if (card >= 0 && !direct) {
-        core::OnDevice on_peer(m_.tier()->peers()[(size_t) card]->device());
-        require_stage(cudaStreamWaitEvent(bounce_.st[(size_t) card], copied_[b], 0));
-        for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
+    const auto& peers = m_.tier()->peers();
+    const auto& slots = ram_[(size_t) l];
+    std::vector<char> on_card(peers.size(), 0);
+    for (const Staged& x : slots)
+        if (!x.host) on_card[(size_t) x.card] = 1;
+    const auto direct_of = [&](size_t card) { return !direct_.empty() && direct_[card]; };
+    // Each peer without a direct link fills its part of the bounce buffer on its own stream.
+    for (size_t card = 0; card < peers.size(); ++card) {
+        if (!on_card[card] || direct_of(card)) continue;
+        core::OnDevice on_peer(peers[card]->device());
+        require_stage(cudaStreamWaitEvent(bounce_.st[card], copied_[b], 0));
+        for (const Staged& x : slots) {
+            if (x.host || x.card != (int) card) continue;
             batch_dst_.push_back(bounce_slot(b, x.bk));
             batch_src_.push_back(x.peer);
             batch_len_.push_back(x.bytes);
         }
-        flush_copies(cudaMemcpyDeviceToHost, bounce_.st[(size_t) card]);
-        require_stage(cudaEventRecord(bounce_.out[(size_t) card * 2 + b], bounce_.st[(size_t) card]));
+        flush_copies(cudaMemcpyDeviceToHost, bounce_.st[card]);
+        require_stage(cudaEventRecord(bounce_.out[card * 2 + b], bounce_.st[card]));
     }
     // the RAM homes: the page-locked ones in one call, any other (a file's memory) a call each
-    for (const Staged& x : ram_[(size_t) l]) {
+    for (const Staged& x : slots) {
         if (!x.host) continue;
         uint8_t* to = stage_ptr(b, x.k);
         if (x.batch) {
@@ -595,24 +594,18 @@ void PromptPath::issue(int l) {
             require_stage(cudaMemcpyAsync(to, x.host, x.bytes, cudaMemcpyHostToDevice, copy_));
         }
     }
-    flush_copies(cudaMemcpyHostToDevice, copy_);   // before the wait below: they run while the second card's leg out is on its link
-    if (direct) {   // one hop: the second card's memory into the staging, on the main card's copy stream
-        for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
+    flush_copies(cudaMemcpyHostToDevice, copy_);   // overlap RAM copies with the peers' outgoing transfers
+    for (size_t card = 0; card < peers.size(); ++card) {
+        if (!on_card[card]) continue;
+        const bool direct = direct_of(card);
+        if (!direct) require_stage(cudaStreamWaitEvent(copy_, bounce_.out[card * 2 + b], 0));
+        for (const Staged& x : slots) {
+            if (x.host || x.card != (int) card) continue;
             batch_dst_.push_back(stage_ptr(b, x.k));
-            batch_src_.push_back(x.peer);
+            batch_src_.push_back(direct ? x.peer : bounce_slot(b, x.bk));
             batch_len_.push_back(x.bytes);
         }
-        flush_copies(cudaMemcpyDeviceToDevice, copy_);
-    } else if (card >= 0) {
-        require_stage(cudaStreamWaitEvent(copy_, bounce_.out[(size_t) card * 2 + b], 0));
-        for (const Staged& x : ram_[(size_t) l]) {
-            if (x.host) continue;
-            batch_dst_.push_back(stage_ptr(b, x.k));
-            batch_src_.push_back(bounce_slot(b, x.bk));
-            batch_len_.push_back(x.bytes);
-        }
-        flush_copies(cudaMemcpyHostToDevice, copy_);
+        flush_copies(direct ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, copy_);
     }
     require_stage(cudaEventRecord(copied_[b], copy_));
 }
