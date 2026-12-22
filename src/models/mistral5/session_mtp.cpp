@@ -165,7 +165,7 @@ void Session::draft_chain(int n, int64_t keys) {
         cudaEventRecord(fork_ev_, stream_);
         cudaStreamWaitEvent(side_, fork_ev_, 0);
         std::swap(stream_, side_);
-        moe_start(w, mt.moe, w.xr, 1, ring);   // step 0 uses off-card RAM experts so 16 GB cards do not zero ~70% of draft routing
+        moe_start(w, mt.moe, w.xr, 1, ring);   // wait for RAM experts only on the first draft step
         std::swap(stream_, side_);
         cudaEventRecord(join_ev_, side_);
         bk::rms_norm_rows(ds_.x, mt.attn_norm, 1, E, eps, w.xa, stream_);
