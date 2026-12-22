@@ -503,20 +503,30 @@ class PoolRouting(Base):
         self.router.leave(turn)
 
     def test_overflow_queue_follows_slots_not_weights(self):
-        # every replica full: queued requests balance by slots, not by weight, so a 64:1 weight cannot strand the
-        # queue on one card while the other's slot sits idle
+        # every replica full: queued requests wait unbound and take the slot that frees, by slot rather than by
+        # weight, so a 64:1 weight cannot strand the queue on one card while the other's slot sits idle
         primary = self.svcs["A"]
         replica = self.router.pools[primary][1]
         primary.engine.batch, replica.engine.batch = 1, 1
         primary.pool_weight, replica.pool_weight = 64, 1
-        turns = []
-        for _ in range(65):
+        held = []
+        for _ in range(2):
             turn = self.router.join(primary, generation=True)
             self.assertTrue(self.router.wait(turn, 5))
-            turns.append(turn)
-        landed = [t.replica for t in turns]
-        self.assertEqual((landed.count(primary), landed.count(replica)), (33, 32))
-        for turn in turns:
+            held.append(turn)
+        self.assertEqual({t.replica for t in held}, {primary, replica})   # one slot each: both full
+        queued = []
+        for _ in range(2):
+            turn = self.router.join(primary, generation=True)
+            self.assertFalse(self.router.wait(turn, 0.2))   # both full: the turn waits unbound, on neither card
+            queued.append(turn)
+        self.router.leave(next(t for t in held if t.replica is replica))
+        self.assertTrue(self.router.wait(queued[0], 5))
+        self.assertIs(queued[0].replica, replica)   # the freed slot takes it, though its weight is 1 against 64
+        self.router.leave(next(t for t in held if t.replica is primary))
+        self.assertTrue(self.router.wait(queued[1], 5))
+        self.assertIs(queued[1].replica, primary)
+        for turn in queued:
             self.router.leave(turn)
 
     def test_partial_load_is_released_and_retried(self):
