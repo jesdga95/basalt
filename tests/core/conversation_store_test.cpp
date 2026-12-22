@@ -429,7 +429,7 @@ int main() {
         std::vector<int32_t> a(12000);
         for (size_t i = 0; i < a.size(); ++i) a[i] = (int32_t) (i * 11 + 5);
         const Src T = ConversationCheckpoint::kTurnEnd, P = ConversationCheckpoint::kPeriodic, R = ConversationCheckpoint::kRoot;
-        const SavedConversation sa = chat(a, {{1000, R}, {3000, P}, {4000, T}, {5000, P}, {6000, T}, {7000, T},
+        const SavedConversation sa = chat(a, {{1000, R}, {3000, Src::kDocument}, {4000, T}, {5000, P}, {6000, T}, {7000, T},
                                               {8000, T}, {9000, T}, {9500, P}});
         std::string err;
         {
@@ -496,6 +496,13 @@ int main() {
             CHECK(st.load(m, got, err));
             CHECK(same_state(got.live, sa.checkpoints[3]) && got.checkpoints.size() == 2 &&
                   got.checkpoints[0].source == R && got.checkpoints[1].source == P);
+            p.assign(a.begin(), a.begin() + 3200);
+            p.push_back(-5);
+            m = st.best(p.data(), p.size(), {}, true);
+            CHECK(m.tokens == 3000);
+            SavedConversation doc;
+            CHECK(st.load(m, doc, err));
+            CHECK(doc.checkpoints.size() == 2 && doc.checkpoints[1].source == Src::kDocument);
         }
         remove_dir(d2);
         // two chats that share a root: its state file is shared, and stays while either chat is stored

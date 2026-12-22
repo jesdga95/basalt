@@ -159,7 +159,8 @@ std::unique_ptr<ConversationStore::Entry> ConversationStore::index_file(const ba
                 e->checks.push_back(s.meta[0]);
                 e->check_keys.push_back((uint64_t) s.meta[2]);
                 e->sources.push_back(s.meta[3] == ConversationCheckpoint::kPeriodic ||
-                                             s.meta[3] == ConversationCheckpoint::kRoot
+                                             s.meta[3] == ConversationCheckpoint::kRoot ||
+                                             s.meta[3] == ConversationCheckpoint::kDocument
                                          ? (uint8_t) s.meta[3] : (uint8_t) ConversationCheckpoint::kTurnEnd);
             }
         }

@@ -266,7 +266,19 @@ bool SessionRuntime::park_current(basalt::core::ConversationCharge held, int64_t
     }
     size_t estimate = session().running_bytes() + cell_peak +
                       live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
+    StridesAside<ConvCheckpoint> aside(checks);   // back in the chain when the park is over, whatever it keeps
     for (const ConvCheckpoint& c : checks) estimate += c.bytes();
+    const auto floor = basalt::core::ConversationFloor::combine(
+        basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20),
+        disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
+    // the strides go along only to the RAM tier, and only where it has room for them beside what it and the request hold:
+    // not where --conversation-cache-park-mode stream writes the park from the session
+    if (const size_t more = aside.bytes(); more && ram_on && !(disk_wants && park_prefers_stream()) &&
+                                           estimate + more + held.bytes <= conversations->prefault_room() &&
+                                           capture_admit(estimate + more, floor)) {
+        estimate += more;
+        aside.put_back();
+    }
     size_t warm_extra = o.conversation_cache_prefault_mib > 0
         ? conversations->prefault_bytes() - warm_credit : 0;
     // Discard the optional reserve before it could displace a useful park.
@@ -274,9 +286,6 @@ bool SessionRuntime::park_current(basalt::core::ConversationCharge held, int64_t
         shed_park_pool();
         warm_credit = 0;
     }
-    const auto floor = basalt::core::ConversationFloor::combine(
-        basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20),
-        disk.enabled() ? disk_floor : basalt::core::ConversationFloor{});
     // what the disk tier needs held in RAM is only until the writer has it, so it asks the RAM guard's floor, not the
     // RAM tier's
     const basalt::core::ConversationFloor guard = guard_park_floor();
@@ -407,10 +416,15 @@ bool SessionRuntime::park_untiered(int64_t kept, bool exchanging) {
     size_t full_segments = 0;
     const size_t cells = session().park_cells_bytes((int64_t) live.size(), full_segments);
     size_t est = session().running_bytes() + cells + live.size() * sizeof(int32_t) + live_imgs.size() * sizeof(ImgKey);
+    StridesAside<ConvCheckpoint> aside(checks);
     for (const ConvCheckpoint& c : checks) est += c.bytes();
     est += park_prefault_inflight_bytes();   // cancellation can leave a segment in flight
     const basalt::core::ConversationFloor floor = untiered_park_floor();
     auto& pool = conversations->segment_pool();
+    if (const size_t more = aside.bytes(); more && capture_admit(est + more, floor)) {   // only where RAM has room for them too
+        est += more;
+        aside.put_back();
+    }
     constexpr size_t segment = basalt::core::ConversationBuffer::segment_bytes;
     const bool single = o.batch == 1 && session().document_checkpoints() && !o.reproducible && live_imgs.empty() && req_imgs.empty() &&
                         !disk.enabled() && !conversations->enabled();
