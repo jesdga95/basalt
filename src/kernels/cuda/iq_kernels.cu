@@ -42,11 +42,13 @@
 #include "iq_kernels_down.cuh"
 #include "mxfp4_cpasync.cuh"
 #include "mxfp4_expert_staged.cuh"
+#include "mxfp4_sectors.cuh"
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
 #include "mxfp4_down_sparse.cuh"   // after the launch helpers: its launches are programmatic dependents too
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
+#include "mxfp4_resident.cuh"
 #include "mx_mma.cuh"
 namespace basalt::kernels {
 #include "nvfp4_grouped_mma.cuh"
@@ -499,6 +501,13 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
+    // Validate both planes before launching any reader of a resident expert.
+    if (L.down_sectors && (L.colmajor_down || ACT != Act::Relu2 || L.relu2_cap != 16.f ||
+                           !mxfp4_gu_relu2_halfwarp_usable(L) || !mxfp4_down_staged_usable(L) ||
+                           L.up_off || L.down_off != 1671168 || L.bytes != 3342336)) {
+        basalt::log::error("basalt", "native_expert_grouped: invalid MXFP4 sector layout");
+        std::exit(1);
+    }
     // a column-major W_down: relu2 writes the nonzero-code masks into h's place (h is not used by the gateless path;
     // the masks are 1/32 of it) and the sparse down kernel reads them
     uint32_t* act_mask = (uint32_t*) h;
@@ -526,6 +535,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         Lh.up_off = L.up_off + (size_t) Lh.n_ff * L.up_row;
     }
     const NativeExpertLayout& Lg = Lh;
+    // For small resident groups the paired rows halve the gate/up grid. The PCIe grid strides over
+    // groups and wide windows benefit from decoding the weights once for several entries.
+    const bool rows2 = Lg.n_embd == 2048 && Lg.n_ff == 512 && cap_entries <= 64 && grid_groups <= 0;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
     if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
@@ -564,7 +576,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
-#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
+#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, rows2, mxfp4_cpasync); break;
         GU_FMTS(GU_CASE)
 #undef GU_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
@@ -628,6 +640,18 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+    if (L.down_sectors) {
+        const dim3 grid(24, (unsigned) gy);
+        // Both variants read sector weights. Use paired register lookups on narrow windows.
+        if (chain && cap_entries == cap_groups && cap_entries <= 30 && cap_entries % 10 == 0)
+            launch_dependent_smem<512>(sector_down<true>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else if (chain)
+            launch_dependent_smem<512>(sector_down<false>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        else
+            sector_down<false><<<grid, 512, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        check("native_expert_grouped/sectors");
+        return;
+    }
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     // The streamed NVFP4 down kernel uses a different reduction order. Mixed experts keep the per-entry order.

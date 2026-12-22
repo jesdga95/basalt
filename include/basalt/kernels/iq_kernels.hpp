@@ -76,6 +76,7 @@ struct NativeExpertLayout {
     /// cpu::mxfp4_permute_down_colmajor (the same bytes at down_off), and native_expert_grouped reads only the columns
     /// some entry's squared-ReLU value needs (n_embd a multiple of 64; not with the v1 or old kernels).
     bool colmajor_down = false;
+    bool down_sectors = false;          ///< resident MXFP4 down, 64 rows per tile, mutually exclusive with colmajor_down
 };
 /// `L` (from native_expert_layout) as a gateless expert: n_ff up rows at the blob's start, then the down rows; h =
 /// relu(cap tanh(u / cap))^2.
