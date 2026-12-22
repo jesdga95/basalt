@@ -254,6 +254,8 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
         }
         return !job.residency_pending;
     };
+    bool copy_failed = false;
+    std::string copy_error_text;
     if (!job.state.active()) {
         if (upload()) return true;
     } else {
@@ -261,6 +263,8 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
         const size_t total = job.state.entries.size();
         if (const auto restored = job.state.finish(wait, events, host_res, upload)) {
             const std::string& copy_error = job.copy_error.empty() ? events.error : job.copy_error;
+            copy_failed = !copy_error.empty();
+            copy_error_text = copy_error;
             if (!copy_error.empty() || upload_error != cudaSuccess) {
                 basalt::log::warn("basalt batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
                                   *restored, total, copy_error.empty() ? "ok" : copy_error.c_str(),
@@ -274,6 +278,12 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
             job.tail = nullptr;
             job.copy_error.clear();
         }
+    }
+    // A multi-slot window was promised the whole publication; a failed copy leaves experts missing, so the
+    // turn fails instead of routing around them (the single-slot partial path still warns and continues).
+    if (copy_failed && wait && o.batch > 1) {
+        e = "expert loan return failed: " + copy_error_text;
+        return false;
     }
     if (!job.residency_pending) return true;
     e = std::string("expert loan residency: ") + cudaGetErrorString(upload_error);
