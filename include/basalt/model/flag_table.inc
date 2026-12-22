@@ -1,5 +1,5 @@
 // Written by tools/flags/gen.py from data/flags.toml: edit the table and run it again.
-// table sha256 78367642fb39c8bbc2dfc9afa80ca17463eb95ea2b464f8c3c8806d44b2616c1
+// table sha256 9fd048b0400f941e2b7f63b31b9dd079726aebf83ebbc6d9915b8a7215f93e76
 // models sha256 8da994fe0592292e7c7495e7cb43c620003b2486c91f23dd4f61484972a11b07
 //
 // BASALT_FLAG(id, name, kind, common, eq, models, min_models, min, choices, error, area)
@@ -28,6 +28,7 @@ BASALT_FLAG(conversation_cache_park_mode, "--conversation-cache-park-mode", Choi
 BASALT_FLAG(conversation_cache_prefault_mib, "--conversation-cache-prefault-mib", CountMib, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_cache_slots, "--conversation-cache-slots", CountI32, true, false, 0x0, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(conversation_idle_seconds, "--conversation-idle-seconds", Int, true, false, 0x0, 0x0, 0, "", "", "basalt")
+BASALT_FLAG(copies_first, "--copies-first", Choice, false, false, 0x200, 0x0, 0, "on|off", "--copies-first: on or off", "basalt")
 BASALT_FLAG(cvec_dir, "--cvec-dir", Custom, false, false, 0x1, 0x0, 0, "", "", "basalt")
 BASALT_FLAG(cvec_mode, "--cvec-mode", Choice, false, false, 0x1, 0x0, 0, "project|add", "--cvec-mode: add or project, got '{value}'", "basalt")
 BASALT_FLAG(decode_timing, "--decode-timing", Switch, false, false, 0x1, 0x0, 0, "", "", "basalt")

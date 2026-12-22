@@ -315,7 +315,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     };
     int ram_slots = ram_in();
     // what the machine can give the tier whatever else runs: its RAM (or the container's) less the engine's own buffers.
-    // The home-versus-copies choice reads this alone, so the cache state at start never moves it.
+    // Without copies_first the home-versus-copies choice reads this alone, so the cache state at start never moves it.
     const uint64_t phys = platform::total_physical_memory();
     const platform::HostMemory total_hm = hm.capacity(phys);
     // In --gpu-mode split each card's tier holds only n_layers_ of s_.profile_layers MoE layers, so one_each_ram is
@@ -334,7 +334,16 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const int ram_cap = (unified || s_.keep_homes) ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
-    homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
+    bool copies_first = false;
+    if (s_.copies_first && !unified && !s_.keep_homes && !ram_given && peer_slots == 0) {
+        const uint64_t every = (uint64_t) (n_expert_ + 1) * one_each_ram;   // and the spare place each layer keeps
+        copies_first = core::copies_first_fits(usable, ram_reserve, every);
+        if (!copies_first)
+            basalt::log::warn(s_.area.c_str(), "copies only needs %.1f GiB of RAM for every expert, %.1f GiB are free for them: the card keeps homes",
+                              (double) every / 1073741824.0,
+                              (double) core::ram_tier_room(usable, core::plan_reserve(ram_reserve) - ram_reserve, true) / 1073741824.0);
+    }
+    homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap, copies_first);
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         usable = read_usable();

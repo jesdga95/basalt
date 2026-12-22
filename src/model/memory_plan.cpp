@@ -78,7 +78,7 @@ TierFit plan_tier(const TierAsk& a) {
         copies = (int) std::min<int64_t>(copies, a.cap);
         main_homes = (int) std::min<int64_t>(main_homes, a.cap);
     }
-    // the RAM tier: its places above the reserve and the spare each layer keeps; the machine's room decides homes or copies
+    // the RAM tier: its places above the reserve and the spare each layer keeps; the machine's room decides homes or copies (with copies_first, the free RAM)
     platform::HostMemory avail_hm;
     avail_hm.host_available = avail_hm.host_pinnable = a.host_available;
     avail_hm.cgroup_available = a.cgroup_available;
@@ -98,7 +98,11 @@ TierFit plan_tier(const TierAsk& a) {
     const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers);
     const uint64_t cap_places = whole / f.one_each_ram;
     const int ram_cap = (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
-    core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
+    // the start pins its own buffers before the tier reads the free RAM
+    const bool copies_first = a.copies_first && a.peer_slots == 0 &&
+                              core::copies_first_fits(usable > a.host_buffers ? usable - a.host_buffers : 0, a.ram_reserve,
+                                                      (uint64_t) (a.n_expert + 1) * f.one_each_ram);
+    core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap, copies_first);
     if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);

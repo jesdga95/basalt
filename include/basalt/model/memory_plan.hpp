@@ -154,6 +154,7 @@ struct TierAsk {
     uint64_t vram_floor = 0;        ///< --vram-reserve-mib (the model's default)
     uint64_t kv_floor = 0, kv_floor_one_conv = 0;   ///< a KV floor held before the tier, and one whole-context conversation of it
     int peer_slots = 0;             ///< homes per layer on the second cards
+    bool copies_first = false;      ///< ExpertTierSpec::copies_first
     int64_t cap = -1;               ///< --expert-cache's per-layer cap (-1: none)
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
     uint64_t cgroup_available = ~uint64_t{0}, cgroup_limit = ~uint64_t{0};

@@ -25,6 +25,8 @@
 #include "basalt/model/flag_defaults.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/spec/draft_vocab.hpp"
 
@@ -158,6 +160,16 @@ std::string& draft_vocab_file() {
 std::string& tensor_link_mode() {
     static std::string mode;
     return mode;
+}
+
+bool& copies_first_flag() {
+    static bool on = false;
+    return on;
+}
+
+bool copies_first(const model::LoadRequest& req) {
+    return copies_first_flag() && req.gpus.mode == program::GpuMode::One && !platform::kBoundHostRegistration &&
+           !platform::gpu_memory_pages();
 }
 
 // The MTP head's tokens: --draft-vocab, else the shipped list (one for another vocabulary is skipped); `none` or no list
@@ -596,6 +608,9 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
         s.profile_layer_lo = 0;
     }
     s.lend_segment = 128ull << 20;   // a long prompt borrows part of the copies (PromptPath::begin)
+    s.copies_first = copies_first(req);
+    if (copies_first_flag() && !s.copies_first)
+        basalt::log::warn(s.area.c_str(), "--copies-first on: only on one card, and not on Windows or WSL2; the start picks the placement");
     s.sparse_down = true;
     // The final layer is the drafter. Its weights keep the pack layout.
     if (slots_ == 1 && mtp_ && req.gpus.cards.size() <= 1 && g.n_moe == 28 && layers == g.n_moe + 1 &&

@@ -240,6 +240,14 @@ int main() {
         CHECK(h.main == 0 && h.ram == 384);
     }
 
+    // copies_first: the caller found RAM for every expert, so the card holds copies where ram_cap alone would keep homes
+    {
+        Homes h = plan_homes(384, 34, 0, 384, 400);
+        CHECK(h.main == 34 && h.ram == 350 && h.file == 0);
+        h = plan_homes(384, 34, 0, 384, 400, true);
+        CHECK(h.main == 0 && h.ram == 384 && h.file == 0);
+    }
+
     // promotion budget: copies come in pieces of at most kPieceBytes
     CHECK(pieces(7'300'000) == 7);
     CHECK(pieces(kPieceBytes) == 1);

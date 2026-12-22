@@ -11,6 +11,7 @@
 #include "pretok_cased.hpp"
 
 #include <algorithm>
+#include <string_view>
 
 namespace basalt::models::mistral5 {
 namespace {
@@ -75,7 +76,7 @@ public:
     bool reads_beside(const program::CommonOptions&) const override { return false; }
     // --kv: the sparse attention's caches, the release's FP8 rows or int8 rows of the same size
     model::KvFormats kv_formats() const override { return {{"fp8"}, {"int8"}}; }
-    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link
+    // --draft-vocab: the MTP head's tokens; --diag-tensor-link: the tensor pair's link; --copies-first: the experts' placement
     bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model::FlagArgs&, program::CommonOptions&, int&) const override {
         if (row.id == model::Flag::draft_vocab) {
             draft_vocab_file() = value.text;
@@ -83,6 +84,10 @@ public:
         }
         if (row.id == model::Flag::diag_tensor_link) {
             tensor_link_mode() = value.text;
+            return true;
+        }
+        if (row.id == model::Flag::copies_first) {
+            copies_first_flag() = std::string_view(value.text) == "on";
             return true;
         }
         return false;

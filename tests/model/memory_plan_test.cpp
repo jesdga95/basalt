@@ -533,6 +533,23 @@ int main() {
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram == 26 && f.file == 0);
         CHECK(f.base == 38 && f.start == 38 + (4096 - 38 * 40 - 1024 - 512) / 40);
+        // copies_first: RAM free for 65 places a layer, the reserve and what the engine takes later (2 GiB), pinned pages tracked
+        const uint64_t places = 65 * 40 * kMiB, room = places + (places + 35) / 36;
+        t.copies_first = true;
+        t.host_buffers = 100 * kMiB;   // pinned before the tier reads the free RAM
+        t.host_available = (4096 + 2048 + 100) * kMiB + room;
+        f = plan_tier(t);
+        CHECK(f.main == 0 && f.ram == 64 && f.file == 0 && f.base == 64 && f.start == 64);
+        t.host_available -= kMiB;   // a little short: homes, as without it
+        f = plan_tier(t);
+        CHECK(f.main == 38 && f.ram == 26 && f.file == 0);
+        t.host_available = 16384 * kMiB;
+        t.peer_slots = 2;   // a second card's homes: without effect (the machine's room is short of the rest and the homes again)
+        f = plan_tier(t);
+        CHECK(f.main == 38 && f.peer == 2 && f.ram == 24 && f.file == 0);
+        t.peer_slots = 0;
+        t.host_buffers = 0;
+        t.copies_first = false;
         t.host_available = 4096 * kMiB + 400 * kMiB;   // RAM for a few places past the reserve: the rest in the file
         f = plan_tier(t);
         CHECK(f.main == 38 && f.ram + f.file == 26 && f.file > 0);

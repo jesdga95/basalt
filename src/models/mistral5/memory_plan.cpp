@@ -428,6 +428,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     t.caches = r.caches;
     t.vram_floor = c.reserve;
     t.cap = req.expert_cache > 0 ? req.expert_cache / layers : -1;
+    t.copies_first = copies_first(req) && !req.resident_budget && req.diag_tier_ram < 0;   // a given RAM tier size decides alone
     platform::HostMemory hm;
     if (platform::host_available_memory(hm)) {
         t.host_available = hm.shared_room(true);

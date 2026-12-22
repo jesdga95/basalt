@@ -80,6 +80,13 @@ The projections, the head and the caches sit on the main card. The embedding sta
 can cache copies of experts held in RAM (about 270 of 512 a layer on a 32 GB card). With less RAM, the shared expert
 tier can give some experts a permanent home on the card.
 
+`--copies-first on` takes the first arrangement on one card as soon as the RAM free at start holds every expert (46.2 GiB
+with the drafter), the reserve of `--ram-reserve-mib` and 2 GiB for what the engine takes later: about 52 GiB free. It
+decodes faster than homes there. The copies follow how often each layer misses, a prompt borrows them, and the CPU's
+down rows read only the columns their squared ReLU leaves active. It takes about 20 GiB more RAM on a 32 GB card, and
+less is left for parked conversations and other programs. With less RAM free, the card keeps its homes and the log says
+how much was missing. It is off by default, and has no effect on two cards, on Windows or on WSL2.
+
 If the startup log shows expert homes on the main card and long prompts fall back to decode windows, a smaller
 `--expert-cache` can leave room for prompt staging. This can move more experts to the file tier and slow decode.
 
@@ -190,6 +197,7 @@ cards that is about 550 MiB, 174 fewer experts on the peer. An explicit `--peer-
   the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
   keeps only the matching prefix. Sampling and grammars keep the ordinary window.
 - `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--copies-first on|off`: on one card, hold every expert in RAM and only copies on the card (default off; [memory](#memory)).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 

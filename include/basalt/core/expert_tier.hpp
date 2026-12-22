@@ -127,6 +127,10 @@ struct ExpertTierSpec {
     /// The main card keeps its homes whatever room RAM has: for a model whose prompts stage the RAM experts on the card
     /// and never borrow its slots. False: where RAM is roomy the card holds copies only, which a long prompt borrows.
     bool keep_homes = false;
+    /// The user asked for copies-only on the main card: taken when the RAM free at open holds every expert
+    /// (copies_first_fits), else the card keeps its homes and the log says what was missing. Without effect beside
+    /// keep_homes, a given RAM tier size, unified memory or a second card's homes.
+    bool copies_first = false;
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;

@@ -27,6 +27,10 @@ CASES = [
     ("qwen4exp", ["--rope-scale", "2.5"], None, "rope.scale=2.5"),                    # a finite number
     ("qwen4exp", ["--rope-scale", "2.5x"], 2, "--rope-scale needs a finite number"),
     ("qwen4exp", ["--rope-scale", "nan"], 2, "--rope-scale needs a finite number"),
+    ("mistral5", ["--copies-first", "on"], None, "mistral5.copies_first=true"),       # a model's own choice, by its text
+    ("mistral5", ["--copies-first", "off"], None, "mistral5.copies_first=false"),
+    ("mistral5", [], None, "mistral5.copies_first=false"),
+    ("mistral5", ["--copies-first", "yes"], 2, "--copies-first: on or off"),
     ("-", ["--expert-cache", "auto"], None, "expert_cache=-1"),                       # a custom flag's number
     ("-", ["--expert-cache", "12x"], 2, "--expert-cache needs an integer within range"),
     ("qwen4exp", ["--prefill", "auto:16384x"], 2, "--prefill needs an integer within range"),

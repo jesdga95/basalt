@@ -305,6 +305,11 @@ private:
 std::string& draft_vocab_file();
 /// --diag-tensor-link p2p|host (empty: p2p when the cards reach each other), set while the flags are read.
 std::string& tensor_link_mode();
+/// --copies-first on|off, set while the flags are read.
+bool& copies_first_flag();
+/// Whether the start asks its tier for copies only: the flag, on one card, where the driver pins without a budget (a tier
+/// past one is partly pageable, and copies-only has no homes to fall back on).
+bool copies_first(const model::LoadRequest& req);
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.

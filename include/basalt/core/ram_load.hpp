@@ -141,6 +141,12 @@ inline uint64_t ram_tier_room(const platform::HostMemory& m, uint64_t reserve, b
     return ram_tier_room(platform::ram_usable(m, reserve, pinned), extra, pinned);
 }
 
+/// Whether the RAM free now takes a pinned tier of `tier_bytes` (every expert and its spare places) and what the engine takes
+/// after it (kPostPlanHostBytes): the test of a start asked to hold copies only. `usable`: the free RAM above `reserve`.
+inline bool copies_first_fits(uint64_t usable, uint64_t reserve, uint64_t tier_bytes) {
+    return ram_tier_room(usable, plan_reserve(reserve) - reserve, true) >= tier_bytes;
+}
+
 /// The bytes of experts a tier or copy of experts may pack into `room_bytes` when `spare_bytes` of free places, none
 /// larger than `max_spare_blob`, live beside them: `budget_bytes` when the room has that beside it, so a budget with
 /// room to spare keeps every expert it was given, else the room minus the places: the places stay whole beside the
