@@ -36,11 +36,7 @@ int main() {
     }
 
     // CPU-first split: the CPU keeps half (rounded up), the file-backed misses stay with it
-    CHECK(bus_count(0, 0) == 0);
-    CHECK(bus_count(1, 0) == 0);
-    CHECK(bus_count(2, 0) == 1);
-    CHECK(bus_count(3, 0) == 1);
-    CHECK(bus_count(4, 0) == 2);
+    for (int p = 0; p <= 16; ++p) CHECK(bus_count(p, 0) == p / 2);
     CHECK(bus_count(2, 1) == 1);
     CHECK(bus_count(1, 2) == 1);
     CHECK(bus_count(3, 3) == 3);
@@ -52,15 +48,7 @@ int main() {
         }
 
     // the second card's link: half the bus's misses, rounded down, whenever the bus takes at least two misses
-    CHECK(peer_bus_count(1, 0) == 0);
-    CHECK(peer_bus_count(2, 0) == 0);
-    CHECK(peer_bus_count(3, 0) == 0);
-    CHECK(peer_bus_count(4, 0) == 1);
-    CHECK(peer_bus_count(5, 0) == 1);
-    CHECK(peer_bus_count(6, 0) == 1);
-    CHECK(peer_bus_count(7, 0) == 1);
-    CHECK(peer_bus_count(8, 0) == 2);
-    CHECK(peer_bus_count(15, 0) == 3);
+    for (int p = 0; p <= 16; ++p) CHECK(peer_bus_count(p, 0) == p / 4);
     CHECK(peer_bus_count(3, 1) == 1);   // the file-backed miss and a pinned one on the CPU, two pinned on the bus
     CHECK(peer_bus_count(1, 3) == 0);
     for (int b = 0; b <= 24; ++b) {
