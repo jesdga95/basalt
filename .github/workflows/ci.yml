@@ -54,7 +54,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && 0 || 1 }}
+          fetch-depth: 0   # the diff against the base needs the history
           persist-credentials: false
       # the pull request's draft state and labels are read from GitHub, so a re-run sees a label added since the push
       - id: plan
