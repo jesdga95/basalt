@@ -457,9 +457,14 @@ the expert copies it lends while a picture is encoded. Muse Glimmer 1.5 30B read
 weights stay in page-locked RAM, and a request's pictures take the prompt path's buffers and the room it keeps free beside its caches. Which
 images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
 
+## Audio
+
+With `--vision dynamic`, Gemma 4 E4B reads audio: OpenAI `input_audio` parts, WAV directly and other formats through
+FFmpeg, up to 600 s a clip ([Gemma 4](models/gemma4.md#video-and-audio)).
+
 ## Video
 
-With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B and Muse Glimmer 1.5 30B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and Mistral 5 Nano do not). A user message or a tool result names a video as it names an
+With image input on, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Qwen3.8-27B, Muse Glimmer 1.5 30B and Gemma 4 E4B read video (DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, the other Gemma 4 sizes and Mistral 5 Nano do not). A user message or a tool result names a video as it names an
 image, from the same [sources](configuration/image-sources.md):
 
 | API | Part |

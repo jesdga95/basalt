@@ -114,6 +114,7 @@ the release archives do not include them). Linux: the distribution's runtime pac
 on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat-62.dll` for 8, `avformat-63.dll` for 9, and the rest, from gyan.dev or BtbN) beside
 `basalt.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
 `basalt doctor` prints `video input: <release> from <path>` when they load, or a warning with the reason when they do not.
+Audio input decodes WAV without them; other formats take libavformat, libavcodec, libavutil and libswresample of one release.
 GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
 frames decode on the CPU.
 

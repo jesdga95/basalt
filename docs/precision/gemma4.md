@@ -6,7 +6,8 @@ Where Gemma 4 rounds and how its output compares. Method: the [quality suite](qu
 ## Summary
 
 - **Against the BF16 model:** on the quality suite's full set the 12B (FP8) scores mean KLD 0.0126 and top-1 97.34%, the
-  26B A4B (NVFP4 experts) 0.0293 and 96.25%, the 31B (NVFP4 MLP) 0.0319 and 96.34% ([below](#against-the-reference)).
+  26B A4B (NVFP4 experts) 0.0293 and 96.25%, the 31B (NVFP4 MLP) 0.0319 and 96.34%, the E4B (FP8) 0.0066 and 97.35%
+  ([below](#against-the-reference)).
 - **Experts in RAM do not cost quality:** the 26B A4B on a 16 GB card, with a fifth of its experts on the CPU, scores as on
   a 32 GB card that holds them all.
 - **Greedy tokens (26B A4B):** on four prompts, greedy tokens follow HF transformers' BF16 model on the CPU until a
@@ -30,6 +31,9 @@ Where Gemma 4 rounds and how its output compares. Method: the [quality suite](qu
 | MLP projections with `--mlp-nvfp4` (the 31B) | NVFP4 planes (E2M1, an E4M3 scale per 16 values, an FP32 scale per matrix) | rounded once, as the experts |
 | Output head (tied embedding) | FP8 E4M3 rows, an FP32 scale per row | rounded once |
 | Token embedding | BF16, in page-locked RAM | as stored |
+| Per-layer embedding table (E4B) | BF16 | as stored |
+| Per-layer embedding projections (E4B) | FP8 E4M3, an FP32 scale per matrix | rounded once |
+| Vision and audio towers | BF16, their norms and clamp bounds F32 | as stored |
 | Router | F32, its input scale folded in | as stored |
 | Norms, layer scalars | F32 | as stored |
 | Assistant drafter's projections and head | FP8 E4M3 as above | drafting only: cannot change output |
@@ -45,9 +49,18 @@ Where Gemma 4 rounds and how its output compares. Method: the [quality suite](qu
 | Routed experts in RAM | NVFP4, MXFP8 | on the CPU: Q8_0 activations, fp32 sums, the GELU gate in fp32; against the card's q8_1 path within about 1e-7 relative (`native_expert_parity --gemma4`) |
 | Router | F32 | fp32 logits, softmax over the top 8 |
 | Attention | fp16 or E4M3 caches | fp16 tensor cores with fp32 scores, softmax and sums; decode: the query as two fp16 terms (fp32-precise scores), probabilities fp16; prompt chunks: queries and probabilities fp16; a full layer's keys rotated from its stored values in fp32, then rounded to fp16 |
+| Per-layer embeddings (E4B) | FP8 projections, BF16 table | the projections as above; the norm, the sum with the table's row and the gate in fp32 |
+| Vision tower | BF16 | bf16 activations (its queries, keys and values fp16), fp32 sums; the E4B's clamps in fp32 |
+| Audio tower (E4B) | BF16 | bf16 activations into each projection, fp32 sums; convolutions, attention and clamps in fp32 |
 | Norms, residual, softcap | F32 | fp32 |
 
 Prompt chunks round differently from decoded rows; a read of up to 16 tokens runs as decode windows and rounds as decoded rows.
+
+## Image, video and audio input (E4B)
+
+Against Transformers BF16 on its own greedy answers, small samples: images (5, 120 positions) mean KLD 0.007 to 0.018 and
+the same top token 94.2%, video (32 frames, 16 positions) 0.017 and 16 of 16, audio (2 clips, 27 positions) 0.012 or less
+and 26 of 27.
 
 ## Attention caches
 
@@ -66,6 +79,11 @@ at the default `--quality-max-context`.
 | 12B, FP8 | 410, 208,899 | 0.0126 ± 0.0006 | 97.34 ± 0.08% | 1.0138 |
 | 26B A4B, NVFP4 experts, FP8 attention and MLP | 410, 216,477 | 0.0293 ± 0.0015 | 96.25 ± 0.12% | 1.0284 |
 | 31B, NVFP4 MLP, FP8 attention | 410, 203,794 | 0.0319 ± 0.0014 | 96.34 ± 0.11% | 1.0338 |
+| E4B, FP8 | 410, 217,966 | 0.0066 ± 0.0002 | 97.35 ± 0.08% | 1.0067 |
+| E4B, FP8, `--kv fp8` | 410, 217,966 | 0.0076 ± 0.0002 | 97.15 ± 0.09% | 1.0079 |
+
+The E4B's rows are measured on a 16 GB card. For scale, the E4B's Q8_0 GGUF (llama.cpp) scores 0.0018 ± 0.0001 and
+98.64 ± 0.05% over all 417 conversations (221,985 rows).
 
 For scale, Unsloth's UD-Q4_K_M GGUF of the 26B A4B (llama.cpp) scores 0.0146 ± 0.0008 and 97.40 ± 0.08% over all 417
 conversations (220,423 rows): it includes the 7 long ones, so it is not the same row set.
