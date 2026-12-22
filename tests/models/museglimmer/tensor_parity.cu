@@ -1,5 +1,5 @@
 // tests/models/museglimmer/tensor_parity.cu - two-card Muse Glimmer TP parity test, plus optional TP kernel and
-// 104-node graph microbenches (--bench). Every TP kernel is checked at the model width against the FP32 fused kernel
+// 104-node graph microbenches (--bench). --p2p puts the exchange in the receiving card's VRAM. Every TP kernel is checked at the model width against the FP32 fused kernel
 // it replaces (where one exists) and a CPU double reference, at rows 1, 16, 64 and 512, with symmetry, row-position
 // and batch-width checks.
 #include "basalt/kernels/bf16_bits.hpp"
@@ -111,22 +111,31 @@ void zero_dev(T* dst, int rows, int dev, cudaStream_t stream, const char* what) 
     check_cuda(cudaMemsetAsync(dst, 0, (size_t) rows * kWidth * sizeof(T), stream), what);
 }
 
+// The two ends of the exchange. Each card's inbox (its peer_flags and rx) sits in one mapped page-locked slab, or with
+// `p2p` in the receiving card's VRAM, written through peer access.
 struct TestLinks {
     void* slab = nullptr;
+    void* inbox[2] = {};
     uint32_t* err_h = nullptr;
     uint64_t* gen[2] = {};
     mg::TpLink link[2];
 
     // exchange: tx/rx double buffers (allreduce); otherwise the broadcast x/act double buffers.
-    void init(int tile, bool exchange) {
+    void init(int tile, bool exchange, bool p2p) {
         const size_t flag_b = align128((size_t) tile * sizeof(mg::TpFlag));
         const size_t fp32_dbl = align128(2 * (size_t) tile * kWidth * sizeof(float));
         const size_t bf16_dbl = align128(2 * (size_t) tile * kWidth * sizeof(uint16_t));
-        const size_t body = exchange ? 2 * fp32_dbl : fp32_dbl + bf16_dbl;
-        const size_t total = 2 * flag_b + body + 128;
+        const size_t box = flag_b + fp32_dbl + (exchange ? 0 : bf16_dbl);
+        const size_t total = 128 + (p2p ? 0 : 2 * box);
         check_cuda(cudaHostAlloc(&slab, total, cudaHostAllocMapped | cudaHostAllocPortable), "cudaHostAlloc");
         std::memset(slab, 0, total);
-        err_h = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(slab) + 2 * flag_b + body);
+        err_h = static_cast<uint32_t*>(slab);
+        for (int r = 0; r < 2 && p2p; ++r) {
+            check_cuda(cudaSetDevice(r), "setDevice");
+            check_cuda(cudaMalloc(&inbox[r], box), "malloc inbox");
+            check_cuda(cudaMemset(inbox[r], 0, box), "memset inbox");
+            check_cuda(cudaDeviceSynchronize(), "devSync inbox");
+        }
         for (int r = 0; r < 2; ++r) {
             check_cuda(cudaSetDevice(r), "setDevice");
             void* dp = nullptr;
@@ -134,18 +143,18 @@ struct TestLinks {
             check_cuda(cudaMalloc(&gen[r], (size_t) tile * sizeof(uint64_t)), "malloc gen");
             check_cuda(cudaMemset(gen[r], 0, (size_t) tile * sizeof(uint64_t)), "memset gen");
             uint8_t* b = static_cast<uint8_t*>(dp);
-            const int p = 1 - r;
-            link[r].my_flags = reinterpret_cast<mg::TpFlag*>(b + (size_t) r * flag_b);
-            link[r].peer_flags = reinterpret_cast<const mg::TpFlag*>(b + (size_t) p * flag_b);
+            const auto box_of = [&](int c) { return p2p ? static_cast<uint8_t*>(inbox[c]) : b + 128 + (size_t) c * box; };
+            link[r].my_flags = reinterpret_cast<mg::TpFlag*>(box_of(1 - r));
+            link[r].peer_flags = reinterpret_cast<const mg::TpFlag*>(box_of(r));
             if (exchange) {
-                link[r].tx = reinterpret_cast<float*>(b + 2 * flag_b + (size_t) r * fp32_dbl);
-                link[r].rx = reinterpret_cast<const float*>(b + 2 * flag_b + (size_t) p * fp32_dbl);
+                link[r].tx = reinterpret_cast<float*>(box_of(1 - r) + flag_b);
+                link[r].rx = reinterpret_cast<const float*>(box_of(r) + flag_b);
             } else {
-                link[r].bcast_x = reinterpret_cast<float*>(b + 2 * flag_b);
-                link[r].bcast_act = reinterpret_cast<uint16_t*>(b + 2 * flag_b + fp32_dbl);
+                link[r].bcast_x = reinterpret_cast<float*>(box_of(1) + flag_b);
+                link[r].bcast_act = reinterpret_cast<uint16_t*>(box_of(1) + flag_b + fp32_dbl);
             }
             link[r].gen = gen[r];
-            link[r].err_flag = reinterpret_cast<uint32_t*>(b + 2 * flag_b + body);
+            link[r].err_flag = reinterpret_cast<uint32_t*>(b);
             link[r].tile_rows = tile;
         }
     }
@@ -154,6 +163,7 @@ struct TestLinks {
         for (int r = 0; r < 2; ++r) {
             cudaSetDevice(r);
             if (gen[r]) cudaFree(gen[r]);
+            if (inbox[r]) cudaFree(inbox[r]);
         }
         if (slab) cudaFreeHost(slab);
     }
@@ -228,14 +238,30 @@ void cpu_ffn_end(const float* x, const float* p0, const float* p1, const float* 
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool bench = false;
-    for (int i = 1; i < argc; ++i)
+    bool bench = false, p2p = false;
+    for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) bench = true;
+        if (std::strcmp(argv[i], "--p2p") == 0) p2p = true;
+    }
 
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
         std::printf("skip: need 2 CUDA devices (found %d)\n", ndev);
         return 77;
+    }
+
+    if (p2p) {
+        int fwd = 0, back = 0;
+        check_cuda(cudaDeviceCanAccessPeer(&fwd, 0, 1), "canAccessPeer 0->1");
+        check_cuda(cudaDeviceCanAccessPeer(&back, 1, 0), "canAccessPeer 1->0");
+        if (!fwd || !back) {
+            std::printf("skip: the cards have no peer access both ways (%d/%d)\n", fwd, back);
+            return 77;
+        }
+        for (int r = 0; r < 2; ++r) {
+            check_cuda(cudaSetDevice(r), "setDevice");
+            check_cuda(cudaDeviceEnablePeerAccess(1 - r, 0), "enablePeerAccess");
+        }
     }
 
     cudaStream_t st[2] = {};
@@ -245,9 +271,9 @@ int main(int argc, char** argv) {
     }
 
     TestLinks tl;
-    tl.init(kTileRows, true);
+    tl.init(kTileRows, true, p2p);
     TestLinks bl;
-    bl.init(kBroadcastTileRows, false);
+    bl.init(kBroadcastTileRows, false, p2p);
 
     std::mt19937 rng(42);
     std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
@@ -314,8 +340,8 @@ int main(int argc, char** argv) {
         }
     };
 
-    std::printf("Muse Glimmer TP parity: H=%d rows=1,16,64,512 tile_rows=%d (broadcast tile_rows=%d)\n", kWidth, kTileRows,
-                kBroadcastTileRows);
+    std::printf("Muse Glimmer TP parity: H=%d rows=1,16,64,512 tile_rows=%d (broadcast tile_rows=%d), inboxes in %s\n", kWidth,
+                kTileRows, kBroadcastTileRows, p2p ? "the receiving card (P2P)" : "host memory");
     std::printf("  ref = current FP32 fused Basalt kernel, cpu = CPU double reference; max rel denominator floor = %.0e\n",
                 kRelFloor);
     std::printf("  bf16-exchange cpu rounds each card's local partial to bf16 before summing\n");
