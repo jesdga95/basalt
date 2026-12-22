@@ -484,25 +484,19 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
 void mark_any_order_node(SchemaNode& node) {
     if ((node.kind == SchemaNode::Object || node.kind == SchemaNode::AllOf) && !node.keys_in_order)
         node.keys_any_order = true;
-    for (auto& prop : node.properties)
-        if (prop.schema) mark_any_order_node(*prop.schema);
+    for (auto& prop : node.properties) if (prop.schema) mark_any_order_node(*prop.schema);
     if (node.additional_properties) mark_any_order_node(*node.additional_properties);
     if (node.items) mark_any_order_node(*node.items);
-    for (auto& child : node.children)
-        if (child) mark_any_order_node(*child);
+    for (auto& child : node.children) if (child) mark_any_order_node(*child);
 }
 
 void mark_any_order(SchemaDocument& doc) {
     if (doc.root) mark_any_order_node(*doc.root);
-    for (auto& kv : doc.refs)
-        if (kv.second) mark_any_order_node(*kv.second);
+    for (auto& kv : doc.refs) if (kv.second) mark_any_order_node(*kv.second);
 }
 
-}  // namespace
-
-namespace {
 ToolForm g_tool_form;
-}
+}  // namespace
 
 void set_tool_form(const ToolForm& form) { g_tool_form = form; }
 const ToolForm& tool_form() { return g_tool_form; }
