@@ -531,6 +531,35 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
 
     // Without a layer split the solo session doubles as slot 0.
     size_sessions(c, g, want, kv_floor_elastic, o.serve ? sessions - 1 : 0);
+    if (o.kv_floor == core::kKvFloorAuto && o.kv_resident == 0 && !split) {
+        // auto: the whole context stays exact while every expert stays resident beside it; under that
+        // pressure the streamed working set takes what is left once the experts are resident, never below
+        // the streamed minimum. The serve path decides the same way (engine_run).
+        generate::LateAsk la0;
+        la0.g = &g;
+        la0.head = &head_form;
+        la0.n_vocab = n_vocab;
+        la0.k = g.n_expert_used;
+        la0.max_cells = want;
+        la0.serve = o.serve;
+        la0.one_card = true;
+        la0.mtp = mtp_on;
+        const generate::LateBytes bare0 = generate::late_bytes(la0, 0, 0, false);
+        const uint64_t runtime_est = serve::kPromptHandleBytes + bare0.held() + bare0.first;
+        const int64_t leftover = (int64_t) c.free - (int64_t) c.reserve - (int64_t) c.weights - (int64_t) c.workspace -
+                                 (int64_t) runtime_est - (int64_t) ((uint64_t) n_experts * slot);
+        const uint64_t per_session = leftover > 0 ? (uint64_t) leftover / (uint64_t) std::max(sessions, 1) : 0;
+        const int64_t page = std::max<int64_t>(basalt::core::qsa_shapes(g).page_size, 1);
+        int64_t cells = c.kv_per_token > 0 ? (int64_t) (per_session / c.kv_per_token) : want;
+        cells = cells / page * page;
+        const int64_t least = std::max(cells, basalt::core::qsa_kv_resident_min());
+        if (cells < want && cli::kv_streaming_error(ask.kv, least) == nullptr &&
+            (o.batch == 0 || cli::batch_slots_off_reason(o.serve, o.batch, false, split, ask.kv, (int) least) == nullptr)) {
+            o.kv_resident = std::min(want, least);
+            basalt::core::qsa_set_kv_resident(o.kv_resident);
+            size_sessions(c, g, want, 0, o.serve ? sessions - 1 : 0);
+        }
+    }
     // Streamed target K/V and the MTP ring's backing are page-locked in RAM. What one card's start has
     // registered by the time it sizes its cache (the n-gram table read from RAM, the embedding, the block drafter's
     // codebooks, those K/V copies) costs that card the mapping's page tables out of the free memory the cache is sized from.
@@ -631,7 +660,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // (with the whole context backed at start, the floor is held already)
         const int64_t least = g.n_expert_used * g.n_layers;
         const uint64_t headroom = serve::pool_graph_headroom(o.batch > 0, cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident));
-        if (o.kv_floor != 0 && kv_floor_elastic > 0) {
+        if (o.kv_floor != 0 && o.kv_floor != core::kKvFloorAuto && kv_floor_elastic > 0) {
             model::KvFloorAt fc = floor_at(o, g, draft_ptr, kv_floor_elastic, want, 0, -1, "");
             // the room the start's hold finds (pool_floor_room): its free memory above the reserve and the headroom, and the
             // cache down to the lowest segment that leaves a prompt loan its slots (lowest_cut); the cache's own size cancels
