@@ -423,13 +423,16 @@ template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 |
 // the grid formats and Q2_0 (the grouped launch and the peer kernel's Q2_0 build)
 template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
-// three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
-// IQ3_S's would spill); the 2560-value rows as they were
-template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;
+// At 5120 values, IQ2_XXS fits four blocks per SM at 64 registers
+// without spilling. The other formats need more registers, especially
+// IQ2_S and IQ3_S. Leave the shorter 2560-value rows unchanged.
+template<int TG, int TU, int KC>
+inline constexpr int kGu2MinBlocks = KC != 160 || TG == 21 || TG == 22 ? 1
+                                    : TG == 16 && TU == 16 ? 4 : 3;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>
-__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, KC>)
+__global__ void __launch_bounds__(256, kGu2MinBlocks<TG, TU, KC>)
 native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
                   const int32_t* __restrict__ grp_start,
                   const int32_t* __restrict__ n_groups,

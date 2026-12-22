@@ -581,6 +581,29 @@ int main() {
         t.per_off = 0;   // none: the homes alone beside their reserve
         CHECK(plan_tier(t).room == 25);
     }
+    // cgroup limit with a large host --ram-reserve-mib: 115 GiB host, 72 GiB cgroup, 32 GiB reserve keeps all cold
+    // experts in RAM (f.file == 0); a tight 40 GiB host with the same 72 GiB cgroup spills to file
+    {
+        TierAsk t;
+        t.blob.assign(10, 80 * kMiB);   // 800 MiB per slot across 10 layers; 64 experts = 50 GiB
+        t.n_expert = 64;
+        t.top_k = 8;
+        t.copies = 512 * kMiB;
+        t.homes = 2560 * kMiB;
+        t.beside_homes = 1024 * kMiB;
+        t.modules = 512 * kMiB;
+        t.free = 4096 * kMiB;
+        t.ram_reserve = 32 * kGiB;
+        t.host_total = 128 * kGiB;
+        t.host_available = 115 * kGiB;
+        t.cgroup_available = 72 * kGiB;
+        t.cgroup_limit = 72 * kGiB;
+        TierFit f = plan_tier(t);
+        CHECK(f.file == 0 && f.ram > 0);
+        t.host_available = 40 * kGiB;
+        f = plan_tier(t);
+        CHECK(f.file > 0);
+    }
     // gpu-mode peer of an expert tier over a main card and three second cards: each holds a block of layers, every layer's
     // homes the same on every second card, and the main card's tier leaves them to the second cards
     {

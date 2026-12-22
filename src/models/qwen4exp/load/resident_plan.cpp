@@ -246,11 +246,19 @@ int resident_plan(Context& context) {
         in.ram_total = basalt::platform::total_physical_memory();
         // the RAM copy is sized from the total RAM (a container's cap lowers it), not the free reading: the page
         // cache the load drops is not free RAM.  A pinned copy is sized from what may be pinned instead.
-        uint64_t base_ram = o.resident_pin ? basalt::platform::pinnable_memory() : in.ram_total;
-        if (base_ram == 0) base_ram = basalt::platform::available_memory();
-        if (basalt::platform::HostMemory hm; basalt::platform::host_available_memory(hm))
-            if (hm.cgroup_limit < base_ram) base_ram = hm.cgroup_limit;
-        in.ram_available = base_ram > 0 ? base_ram : basalt::platform::available_memory();
+        basalt::platform::HostMemory hm;
+        const bool have_hm = basalt::platform::host_available_memory(hm);
+        basalt::platform::HostMemory plan_hm = hm;
+        if (o.resident_pin) {
+            uint64_t base_ram = have_hm ? hm.pinnable : basalt::platform::pinnable_memory();
+            if (base_ram == 0) base_ram = basalt::platform::available_memory();
+            in.ram_available = base_ram;
+        } else {
+            const uint64_t host_tot = in.ram_total > 0 ? in.ram_total
+                                                       : (have_hm ? hm.host_available : basalt::platform::available_memory());
+            plan_hm = hm.capacity(host_tot);
+            in.ram_available = plan_hm.available > 0 ? plan_hm.available : basalt::platform::available_memory();
+        }
         in.peer = o.peer_devices.size() == 1 && o.resident_cpu_experts;   // peer-exclusive: one tier card
         in.serve = o.serve;
         in.worker_cores = (int) topo.worker_cores.size();
@@ -274,11 +282,15 @@ int resident_plan(Context& context) {
         // on an integrated GPU that already holds every expert in VRAM, duplicate copies and swap spares are omitted
         in.extra_full = skip_uma_resident ? 0 : lent_bytes + spares_full;
         in.extra_peer_excl = skip_uma_resident ? 0 : lent_bytes + spares_excl;
-        in.floor_bytes = in.ram_available - basalt::core::ram_tier_room(
-            in.ram_available,
-            std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())) +
-                basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()),
-            o.resident_pin);
+        const uint64_t ram_res = basalt::platform::ram_reserve();
+        const uint64_t headroom =
+            std::max(o.resident_headroom, basalt::core::plan_reserve(ram_res)) +
+            basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes());
+        const uint64_t extra = headroom > ram_res ? headroom - ram_res : 0;
+        const uint64_t room = have_hm
+            ? basalt::core::ram_tier_room(plan_hm, ram_res, o.resident_pin, extra)
+            : basalt::core::ram_tier_room(in.ram_available, headroom, o.resident_pin);
+        in.floor_bytes = in.ram_available > room ? in.ram_available - room : in.ram_available;
         bp::AutoGiven& gv = in.given;
         if (!(in.peer && in.serve) || o.peer_exclusive_given) {   // not applicable, or given
             gv.peer_exclusive = true;

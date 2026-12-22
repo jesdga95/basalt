@@ -209,6 +209,7 @@ int main() {
         CHECK(!basalt::core::elastic_kv_short(100000, 4, 400000));
         CHECK(!basalt::core::elastic_kv_short(-1, 1, 100000));
         CHECK(basalt::core::kv_room_word("cuda0", 99840ULL * 1000, 32768 + 99840) == "kv_room=cuda0:99840000:132608");
+        CHECK(basalt::core::kv_floor_word("cuda1", 4ULL << 30) == "kv_floor=cuda1:4294967296");
     }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
     return g_fail == 0 ? 0 : 1;
