@@ -78,7 +78,7 @@ inline Homes plan_homes(int n_expert, int main_slots, int peer_slots, int ram_sl
     h.peer = peer_slots < n_expert ? peer_slots : n_expert;
     const int left = n_expert - h.peer;
     const int homed = main_slots < left ? main_slots : left;
-    const bool roomy = ram_cap < 0 ? ram_slots >= left : ram_cap >= left + homed;
+    const bool roomy = ram_cap < 0 ? ram_slots >= left : (ram_cap >= left && ram_slots >= left);
     if (!roomy) h.main = homed;
     const int rest = left - h.main;
     h.ram = ram_slots < rest ? ram_slots : rest;
