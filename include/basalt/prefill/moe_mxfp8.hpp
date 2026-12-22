@@ -78,7 +78,6 @@ struct Product {
     /// columns: the w_rows scales, then 32 columns of w_rows / 2 bytes of row nibble pairs) instead of block rows; the
     /// same bytes, 16-byte aligned (base, stride, w_off, each blob), and the same results bit for bit.
     bool colmajor_w4 = false;
-    bool down_sectors = false;          ///< resident 768 x 4096 MXFP4 down weights, mutually exclusive with colmajor_w4
     /// The plain product's rows through the squared ReLU with a tanh soft clamp, h = max(c tanh(y / c), 0)^2 (c =
     /// relu2_cap), rounded into MXFP8 activation planes of `relu2_rows` rows of w_rows values (act_bytes(relu2_rows,
     /// w_rows)) in place of dst: the same planes as the FP32 rows followed by quantize_tokens.
