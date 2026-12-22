@@ -14,6 +14,16 @@ int g_fail = 0;
 }  // namespace
 
 int main() {
+    // A release can resolve a shortage on only one rank. Either rank staying short rules out the pair.
+    CHECK(kv_pair_fits_after(-1, -1) == -1);
+    CHECK(kv_pair_fits_after(1, -1) == 1);
+    CHECK(kv_pair_fits_after(-1, 1) == 1);
+    CHECK(kv_pair_fits_after(1, 1) == 1);
+    for (int other = -1; other <= 1; ++other) {
+        CHECK(kv_pair_fits_after(0, other) == 0);
+        CHECK(kv_pair_fits_after(other, 0) == 0);
+    }
+
     constexpr uint64_t kFloor = 1024ull << 20;
     constexpr uint64_t kPrompt = 4937ull << 20;
 
