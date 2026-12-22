@@ -259,24 +259,44 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     }
 }
 
-// Coalesced host NUMA VMM -> VRAM copy of `[0..cells-1]` keys and values into device staging so decode attention reads
-// from VRAM instead of issuing uncached/repeated PCIe loads.
+// Coalesced host NUMA VMM -> VRAM copy of global KV keys and values into device staging so attention reads from VRAM
+// instead of issuing uncached/repeated PCIe loads. Prefix copies `[0..first-1]` before attn_prep; Tail copies
+// `[first..last]` written by attn_prep; Full copies `[0..last]` (or `[0..max_cells-1]` when pos and tree are null).
 __device__ __forceinline__ void stage_host_kv_body(const StageHostKv& s) {
-    int64_t last = 0;
-    if (s.tree) {
-        last = (int64_t) s.tree[0] + s.rows - 1;
+    int64_t c0 = 0, c1 = 0;
+    if (!s.pos && !s.tree) {
+        c1 = s.max_cells;
     } else {
-        for (int r = 0; r < s.rows; ++r)
-            if ((int64_t) s.pos[r] > last) last = (int64_t) s.pos[r];
+        int64_t first = 0, last = 0;
+        if (s.tree) {
+            first = (int64_t) s.tree[0];
+            last = first + s.rows - 1;
+        } else {
+            first = last = (int64_t) s.pos[0];
+            for (int r = 1; r < s.rows; ++r) {
+                const int64_t p = (int64_t) s.pos[r];
+                if (p < first) first = p;
+                if (p > last) last = p;
+            }
+        }
+        if (s.mode == StageHostMode::Prefix) {
+            c0 = 0;
+            c1 = first < s.max_cells ? first : s.max_cells;
+        } else if (s.mode == StageHostMode::Tail) {
+            c0 = s.from_cell >= 0 ? s.from_cell : (first > 0 ? first : 0);
+            c1 = last + 1 < s.max_cells ? last + 1 : s.max_cells;
+        } else {
+            c0 = 0;
+            c1 = last + 1 < s.max_cells ? last + 1 : s.max_cells;
+        }
     }
-    int64_t cells = last + 1;
-    if (cells > s.max_cells) cells = s.max_cells;
-    if (cells <= 0) return;
+    if (c1 <= c0) return;
     const uint4* src = static_cast<const uint4*>(blockIdx.y ? s.v_src : s.k_src);
     uint4* dst = static_cast<uint4*>(blockIdx.y ? s.v_dst : s.k_dst);
-    const size_t n4 = (size_t) cells * (size_t) (s.cell_bytes / 16);
+    const size_t epc = (size_t) (s.cell_bytes / 16);
+    const size_t n4 = (size_t) c1 * epc;
     const size_t stride = (size_t) gridDim.x * blockDim.x;
-    size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    size_t i = (size_t) c0 * epc + (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     for (; i + 3 * stride < n4; i += 4 * stride) {
         const uint4 a0 = __ldg(src + i);
         const uint4 a1 = __ldg(src + i + stride);
@@ -337,9 +357,12 @@ void tree_compact(const TreeCompact& t, void* stream) {
 }
 
 void stage_host_kv(const StageHostKv& s, void* stream) {
-    if (!s.k_src || !s.v_src || !s.k_dst || !s.v_dst || s.rows <= 0 || s.cell_bytes <= 0 || s.cell_bytes % 16 != 0)
+    if (!s.k_src || !s.v_src || !s.k_dst || !s.v_dst || s.cell_bytes <= 0 || s.cell_bytes % 16 != 0 ||
+        ((s.pos || s.tree) && s.rows <= 0))
         throw std::invalid_argument("museglimmer stage_host_kv: invalid staging parameters");
-    bk::launch_pdl(stage_host_kv_kernel, dim3(256, 2), dim3(256), 0, (cudaStream_t) stream, s);
+    const unsigned gx = s.sm_blocks > 0 ? (unsigned) s.sm_blocks
+                                        : (s.mode == StageHostMode::Tail ? 32u : s.mode == StageHostMode::Prefix ? 64u : 256u);
+    bk::launch_pdl(stage_host_kv_kernel, dim3(gx, 2), dim3(256), 0, (cudaStream_t) stream, s);
     check("stage_host_kv");
 }
 

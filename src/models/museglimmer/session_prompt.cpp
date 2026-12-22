@@ -87,9 +87,7 @@ model::Result Session::lend_encoder() {
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();
     const uint64_t spare = m_.card_spare();
-    const bool drop_graphs = m_.kv_host_vmm() && alone();
-    enc.set_lender({[this, sh, spare, drop_graphs](uint64_t want, std::string& e) {
-                        if (drop_graphs) clear_graphs();
+    enc.set_lender({[sh, spare](uint64_t want, std::string& e) {
                         sh->prompt.park();
                         size_t free_b = 0, total_b = 0;
                         core::gpu_mem_info(&free_b, &total_b);
