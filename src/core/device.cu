@@ -4,6 +4,7 @@
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/dynlib.hpp"
+#include "basalt/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -19,7 +20,9 @@ namespace {
 
 void check(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        throw CudaError(std::string(what) + ": " + cudaGetErrorString(e), (int) e);
+        // the driver charges GPU memory to the commit charge, so a card with room can refuse for want of that
+        throw CudaError(std::string(what) + ": " + cudaGetErrorString(e) +
+                            (e == cudaErrorMemoryAllocation ? platform::commit_headroom_note() : ""), (int) e);
     }
 }
 
