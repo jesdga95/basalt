@@ -6,6 +6,11 @@
 // order (the last repeated for an odd count) and each pair becomes one group of 16x16x2 patches. A group is encoded as
 // its own two-frame picture and carries the mean time of its two frames. Decoding goes through the FFmpeg loaded at
 // run time (ffmpeg_api.hpp), from the first frame on, with no seeking.
+//
+// An index is a time, index / fps, and its sample is the frame on screen then. A source whose frames are evenly spaced
+// gives the frames at the indices, as the reference does; one whose frames are not (a recording that writes a frame
+// only when its picture changes) gives the frame each sample time shows, so a group's time is when its frames were
+// on screen.
 #pragma once
 
 #include <cstdint>
@@ -57,7 +62,7 @@ struct Video {
     int src_w = 0, src_h = 0;          ///< the decoded frames' size
     int64_t total = 0;                 ///< the source's frame count
     double fps = 0;                    ///< the source's frame rate
-    std::vector<int64_t> indices;      ///< the sampled source frames
+    std::vector<int64_t> indices;      ///< the samples: each the frame on screen at index / fps
     std::vector<uint8_t> frames;       ///< indices.size() frames of the canvas, RGB
     std::string decoder;               ///< "nvdec" or "cpu" (with why NVDEC did not, when it was asked)
     double ms_total = 0, ms_copy = 0, ms_convert = 0;   ///< all of read_video; GPU-to-host copies; the busiest converter
