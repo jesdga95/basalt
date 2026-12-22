@@ -8,12 +8,19 @@ inline bool CudaEncoder::Impl::stage(const Mmproj& m, bool pinned, std::string& 
     cls = m.find("v.class_embd") != nullptr;
     pool = m.find("mm.input_projection.weight") != nullptr;
     K = pool ? h.merge : 2;
-    if (pool && (K < 2 || h.rope_theta <= 0.f)) {
-        e = "unexpected projector hyper-parameters";
-        return false;
+    E = 1152; H = 16; F = 4304; D = 72; DP = 80; patch = 16; PV = 768;
+    pool_clamps.clear();
+    if (pool) {
+        if (K < 2 || h.rope_theta <= 0.f) {
+            e = "unexpected projector hyper-parameters";
+            return false;
+        }
+        if (h.embd == 768 && h.heads == 12 && h.ffn == 3072) {
+            E = 768; H = 12; F = 3072; D = 64; DP = 64;
+        }
     }
     if (cls) {
-        E = 1024; F = 4096; D = 64; DP = 64; patch = 20; PV = 3 * 20 * 20;
+        E = 1024; H = 16; F = 4096; D = 64; DP = 64; patch = 20; PV = 3 * 20 * 20;
         for (int c = 0; c < 3; ++c) {
             norm.clip_mean[c] = vision::kClipMean[c];
             norm.clip_std[c] = vision::kClipStd[c];
@@ -268,6 +275,7 @@ inline bool CudaEncoder::Impl::stage_pool(const Mmproj& m, bool pinned, std::str
     f32(o_stdb, "v.std_bias", E);
     f32(o_stds, "v.std_scale", E);
     b16(o_wm2, "mm.input_projection.weight", (int64_t) E * proj);
+    pool_clamps.assign(layers, {});
     for (int l = 0; ok && l < layers; ++l) {
         const std::string p = "v.blk." + std::to_string(l) + ".";
         const LayerOff& y = LO[l];
@@ -280,6 +288,7 @@ inline bool CudaEncoder::Impl::stage_pool(const Mmproj& m, bool pinned, std::str
         b16(y.wup, p + "ffn_gate.weight", (int64_t) F * E);
         b16(y.wup + (size_t) F * E * 2, p + "ffn_up.weight", (int64_t) F * E);
         b16(y.wdown, p + "ffn_down.weight", (int64_t) E * F);
+        ok = ok && read_pool_clamps(m, p, pool_clamps[l], er);
     }
     if (!ok) { e = er; release_image(); return false; }
     return true;

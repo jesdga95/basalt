@@ -19,6 +19,7 @@
 #include "basalt/vision/preprocess.hpp"
 #include "encoder_weights.hpp"
 #include "hy4_weights.hpp"
+#include "pool_clamps.hpp"
 #include "vision_kernels.cuh"
 
 namespace basalt::vision {
@@ -73,7 +74,6 @@ void* current_context() {
 }
 
 namespace {
-constexpr int H = 16;   // heads, every tower
 
 constexpr size_t kAlign = 256;
 // the product library's scratch: a fixed size, so the algorithm choice never depends on where the arena sits
@@ -99,8 +99,9 @@ struct CudaEncoder::Impl {
     };
     int layers = 0, proj = 0, nmax = 0;
     float eps = 1e-6f;
-    // the tower's width, MLP width, head width and its padded row in q, k and v, and the values of a patch row
-    int E = 1152, F = 4304, D = 72, DP = 80, PV = 768;
+    // the tower's width, heads, MLP width, head width and its padded row in q, k and v, and the values of a patch row
+    int E = 1152, H = 16, F = 4304, D = 72, DP = 80, PV = 768;
+    std::vector<PoolClamps> pool_clamps;
     // A SigLIP2-derived tower (projector hy_v4_flash): one patch tap, an edge x edge position table resampled per grid, no rotation,
     // an RMS norm then a 2x2 merge product with an erf GELU, and a newline row after each merged row
     bool hy4 = false;
@@ -237,7 +238,7 @@ struct CudaEncoder::Impl {
     Work work(size_t N) const {
         if (pool) {   // the picture's bytes, the patches' rows, the gate and up products side by side
             const size_t gcols = std::max({(size_t) 3 * E, (size_t) 2 * F}), acols = std::max({(size_t) E, (size_t) F, (size_t) PV});
-            return {up(N * (size_t) PV), up(N * E * 4), up(N * gcols * 4), up(N * acols * 2), up(N * 36 * 2 * 4),
+            return {up(N * (size_t) PV), up(N * E * 4), up(N * gcols * 4), up(N * acols * 2), up(N * (size_t) (D / 2) * 2 * 4),
                     up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2), up((size_t) H * N * DP * 2),
                     up(N / ((size_t) K * K) * (size_t) proj * 4), kBlasWorkspace};
         }
@@ -630,9 +631,9 @@ struct CudaEncoder::Impl {
         CK(cudaMemcpyAsync(d_patches, img.rgb.data(), img.rgb.size(), cudaMemcpyHostToDevice, stream));
         launch_pool_patch_rows(d_img, img.w, gx, K, act, n, stream);
         if (!gemm_bf16(act, wpatch16, x, n, E, PV)) return false;
-        launch_pool_embed(x, pos, n, gx, K, tables, stream);
+        launch_pool_embed(x, pos, n, gx, K, tables, stream, E);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
-        launch_rope_pool(rope, n, gx, K, theta, stream);
+        launch_rope_pool(rope, n, gx, K, theta, stream, D);
         const float scale_log2 = 1.4426950408889634f;   // unscaled scores
         // layer l into slot l % 2 once the layer before it there is spent
         auto issue = [&](int l) {
@@ -647,23 +648,24 @@ struct CudaEncoder::Impl {
         for (int l = 0; l < layers; ++l) {
             basalt::core::progress_beat();
             const Layer& y = L[l & 1];
+            const PoolClamps& pc = pool_clamps[l];
             CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
-            launch_rmsnorm(x, y.ln1w, act, n, eps, stream);
+            launch_rmsnorm(x, y.ln1w, act, n, eps, stream, E, pc.qkv_in);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
-            launch_qkv_normed(g, y.qn, y.kn, rope, qh, kh, vh, n, eps, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
+            launch_qkv_normed(g, y.qn, y.kn, rope, qh, kh, vh, n, eps, stream, E, H, D, pc.q_out, pc.k_out, pc.v_out);
+            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream, H, pc.o_in);
             if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
-            launch_norm_residual(x, g, y.apost, n, eps, stream);
-            launch_rmsnorm(x, y.ln2w, act, n, eps, stream);
+            launch_norm_residual(x, g, y.apost, n, eps, stream, E, pc.o_out);
+            launch_rmsnorm(x, y.ln2w, act, n, eps, stream, E, pc.ffn_in);
             if (!gemm_bf16(act, y.wup, g, n, 2 * F, E)) return false;
-            launch_gelu_gate(g, act, n, F, stream);
+            launch_gelu_gate(g, act, n, F, stream, pc.gate_out, pc.up_out, pc.down_in);
             if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
-            launch_norm_residual(x, g, y.fpost, n, eps, stream);
+            launch_norm_residual(x, g, y.fpost, n, eps, stream, E, pc.down_out);
             CK(cudaEventRecord(done[l & 1], stream));
             if (l + 2 < layers && !issue(l + 2)) return false;
             if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
         }
-        launch_pool_finish(x, stdb, stds, act, m, K, eps, stream);
+        launch_pool_finish(x, stdb, stds, act, m, K, eps, stream, E);
         if (!host_tap("pooled", act, (size_t) m * E, true)) return false;
         if (!gemm_bf16(act, wm2, d_out, m, proj, E)) return false;
         out.resize((size_t) m * proj);

@@ -22,6 +22,13 @@ __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+// x held in [lo, hi]; an infinite bound leaves it (and, known at compile time, costs nothing).
+__device__ __forceinline__ float clamp_val(float x, float lo, float hi) {
+    if (lo > -INFINITY) x = fmaxf(x, lo);
+    if (hi < INFINITY) x = fminf(x, hi);
+    return x;
+}
+
 // One block-wide copy. For a short key tile use a valid source and zero fill inactive vectors.
 template <int Width, int Stride>
 __device__ __forceinline__ void stage_tile(__half* dst, const __half* src, int first, int end) {
@@ -49,7 +56,8 @@ __device__ __forceinline__ void store_pair(float* out, float a, float b) {
 // Q.K uses all HDP (zero-padded) columns. P.V writes only the HD real columns.
 template <int HD, int HDP, class Out>
 __device__ __forceinline__ void run(const __half* Q, const __half* K, const __half* V, Out* O, int n, int heads, int h,
-                                    int q0, int q_end, int k_begin, int k_end, int out_begin, float scale_log2) {
+                                    int q0, int q_end, int k_begin, int k_end, int out_begin, float scale_log2,
+                                    float out_lo = -INFINITY, float out_hi = INFINITY) {
     static_assert(HDP % 16 == 0 && HD % 8 == 0 && HD <= HDP);
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
     constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8;
@@ -179,8 +187,12 @@ __device__ __forceinline__ void run(const __half* Q, const __half* K, const __ha
 #pragma unroll
     for (int dt = 0; dt < NT; ++dt) {
         const int col = h * HD + dt * 8 + tg * 2;
-        if (ra < q_end) store_pair(O + (size_t) (ra - out_begin) * OW + col, o[dt][0] * i0, o[dt][1] * i0);
-        if (rb < q_end) store_pair(O + (size_t) (rb - out_begin) * OW + col, o[dt][2] * i1, o[dt][3] * i1);
+        if (ra < q_end)
+            store_pair(O + (size_t) (ra - out_begin) * OW + col, clamp_val(o[dt][0] * i0, out_lo, out_hi),
+                       clamp_val(o[dt][1] * i0, out_lo, out_hi));
+        if (rb < q_end)
+            store_pair(O + (size_t) (rb - out_begin) * OW + col, clamp_val(o[dt][2] * i1, out_lo, out_hi),
+                       clamp_val(o[dt][3] * i1, out_lo, out_hi));
     }
 }
 
