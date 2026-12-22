@@ -385,6 +385,100 @@ __global__ void __launch_bounds__(256) native_gu_rows2_kernel(const unsigned lon
     }
 }
 
+// Four rows a warp for IQ rows of n_embd 768 (three IQ blocks: 3 * 8 = 24 calls a row); experiment gate --exp
+// gu_rows4=0 turns it off (the one-row native_gu_multi_kernel).  Three
+// passes of 32 lanes cover 4 * 24 = 96 calls, every lane busy (native_gu_multi_kernel's row leaves 8 of 32 lanes
+// idle); each call is row_dot_multi's (same load, same apply, same 0 start), the partials are routed to the lanes
+// row_dot_multi has them in and summed by the same warp_sum, so the bits are native_gu_multi_kernel's.
+static bool gu_rows4_on() {
+    return basalt::core::exp_flag("gu_rows4", 1) != 0;
+}
+
+template<int TG, bool STAGE_GRID, int NC, bool EXACT_N>
+__device__ __forceinline__ void gu_quad24_chunk(const uint8_t* __restrict__ base, const block_q8_1* __restrict__ xq,
+                                                const int (&off)[NC], int n, int lane, float* __restrict__ dst, int e0,
+                                                int64_t n_ff, int r0, float sc, const uint32_t* __restrict__ s_grid,
+                                                size_t gu_row) {
+    using F = Fmt<TG>;
+    using S = Split<TG>;
+    float acc[3][NC];
+#pragma unroll
+    for (int p = 0; p < 3; ++p) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[p][c] = 0.0f;
+        const int idx = p * 32 + lane, rr = idx / 24, k = idx - rr * 24;
+        const int kbx = k >> 3, iqs = F::step * (k & 7);
+        const uint8_t* wr = base + (size_t) rr * gu_row;
+        const typename S::W w = S::template load<STAGE_GRID>(wr, kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) acc[p][c] += S::apply(w, xq + off[c] + kbx * (F::qk / 32), iqs);
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        // the pass this lane supplies to row r's routing: its call idx = p * 32 + lane is in [24 r, 24 r + 24)
+        const int src_pass = r == 0 ? 0 : r == 1 ? (lane >= 24 ? 0 : 1) : r == 2 ? (lane < 8 ? 2 : 1) : 2;
+        const int t = lane < 24 ? lane : 0, idx = r * 24 + t;
+        const int sl = idx & 31;
+        float s[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const float supply = src_pass == 0 ? acc[0][c] : (src_pass == 1 ? acc[1][c] : acc[2][c]);
+                float v = __shfl_sync(0xffffffffu, supply, sl);
+                if (lane >= 24) v = 0.0f;
+                s[c] = warp_sum(v);
+            }
+        }
+        tail_scale<TG>(s, sc);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if ((EXACT_N || c < n) && lane == c) dst[(size_t) (e0 + c) * n_ff + r0 + r] = s[c];
+    }
+}
+
+template<int TG, bool STAGE_GRID = kStageIqGrid<TG>>
+__global__ void __launch_bounds__(256) native_gu_quad24_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                               const int32_t* __restrict__ grp_start,
+                                                               const int32_t* __restrict__ n_groups,
+                                                               const int32_t* __restrict__ ent_tok,
+                                                               const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                               float* __restrict__ gate, float* __restrict__ up) {
+    const int ng = *n_groups;
+    if (ng <= (int) gridDim.y) pdl_launch_dependents();   // as native_gu_multi_kernel's KC launch
+    if (blockIdx.y >= ng) return;
+    __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE_GRID>::value];
+    const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 256);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = 4 * (blockIdx.x * GU_ROWS + warp);      // rows row0 .. row0 + 3 (n_ff % 4 == 0: one side)
+    if (row0 >= 2 * L.n_ff) return;
+    const bool is_up = row0 >= L.n_ff;
+    const int r0 = is_up ? row0 - (int) L.n_ff : row0;
+    const size_t w_off = (is_up ? L.up_off : 0) + (size_t) r0 * L.gu_row;
+    const int xb = (int) (L.n_embd / 32);
+    float* dst = is_up ? up : gate;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* base = (const uint8_t*) grp_ptr[g] + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        [[maybe_unused]] const float sc = expert_out_scale<TG>(grp_ptr[g], L, is_up ? 1 : 0);
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if (n == 1) {
+                const int off1[1] = { ent_tok[e] * xb };
+                gu_quad24_chunk<TG, STAGE_GRID, 1, true>(base, xq, off1, 1, lane, dst, e, L.n_ff, r0, sc, s_grid, L.gu_row);
+            } else if (n == 2) {
+                const int off2[2] = { ent_tok[e] * xb, ent_tok[e + 1] * xb };
+                gu_quad24_chunk<TG, STAGE_GRID, 2, true>(base, xq, off2, 2, lane, dst, e, L.n_ff, r0, sc, s_grid, L.gu_row);
+            } else {
+                int off[GRP_NC];
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+                gu_quad24_chunk<TG, STAGE_GRID, GRP_NC, false>(base, xq, off, n, lane, dst, e, L.n_ff, r0, sc, s_grid, L.gu_row);
+            }
+        }
+    }
+}
+
 // native_gu_multi_kernel with the group's activations in shared memory, kGuStageT entries at a time: a q8_1 block
 // is 9 words, so the lanes' block-strided reads fall in distinct banks instead of spanning ~9 cache lines per load.
 // The same loads in the same order from shared memory, so the same bits.

@@ -26,6 +26,7 @@
 // Random bytes are valid codes for every format here (all grid indices are in range); only the fp16 block scales
 // are set, small enough that the grouped path's SwiGLU output keeps a finite fp16 q8_1 scale.
 #include "basalt/artifact/dequant.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -445,6 +446,33 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
     }
 }
 
+// --exp gu_rows4=1: the four-rows-a-warp gate/up kernel (IQ rows of n_embd 768, three IQ blocks): bitwise equal to
+// the default and to the old kernels, plain and gateless (relu2), for every group count of the test set.
+void check_grouped_rows4(int gu, int dt, int64_t H, int64_t FF, float relu2, cudaStream_t s, std::mt19937& rng) {
+    Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng);
+    G.L.relu2_cap = relu2;
+    auto& exp = basalt::core::diagnostics().exp;
+    exp["gu_rows4"] = 0;
+    const auto b0 = G.result(false, s);
+    exp["gu_rows4"] = 1;
+    const auto b1 = G.result(false, s);
+    exp.erase("gu_rows4");
+    const auto a = G.result(true, s);
+    size_t diff = 0;
+    bool finite = true;
+    for (size_t i = 0; i < a.size(); ++i) {
+        diff += std::memcmp(&a[i], &b0[i], 4) != 0 || std::memcmp(&a[i], &b1[i], 4) != 0;
+        if (i < (size_t) G.n_ent * H) finite = finite && std::isfinite(b1[i]);
+    }
+    const bool ok = diff == 0 && finite;
+    std::printf("%-8s/%-7s %5lld x %4lld  gu_rows4%s: %s\n", name_of(gu), name_of(dt), (long long) H, (long long) FF,
+                relu2 > 0.f ? " relu2" : "", ok ? "bitwise equal to old and default" : "FAIL");
+    if (!ok) {
+        std::printf("  %zu of %zu floats differ%s\n", diff, a.size(), finite ? "" : ", non-finite outputs");
+        ++g_fail;
+    }
+}
+
 // A double-precision reference of the whole grouped expert, for the down formats the real files carry (MXFP4,
 // IQ3_S) at their real shape: gate/up and IQ3_S down dequantized with the GPU dequantizer, MXFP4 down with its
 // host port (basalt::dequantize_mxfp4), the GPU MXFP4 dequantizer checked bitwise against it, the same
@@ -572,6 +600,24 @@ float time_ms(cudaStream_t s, int it, const auto& fn) {
 
 void bench(cudaStream_t s, std::mt19937& rng) {
     std::printf("\n--bench: microseconds per call, old (per-column decode) / new (decode once), idle GPU assumed\n");
+    {
+        // the nemochonk decode window: 768 x 4096 (three IQ blocks, 24 calls a row), 10 groups of m entries
+        auto& exp = basalt::core::diagnostics().exp;
+        for (int gu : {16, 17, 19}) {
+            std::printf("%-8s/%-5s nemochonk 768 x 4096, 10 groups: rows4 off/on", name_of(gu), "19");
+            for (int m : {1, 2, 4}) {
+                Grouped G(gu, 19, 768, 4096, std::vector<int>(10, m), m, rng);
+                float us[2];
+                for (int r4 = 0; r4 < 2; ++r4) {
+                    exp["gu_rows4"] = r4;
+                    us[r4] = 1e3f * time_ms(s, 200, [&] { G.run(false, s); });
+                }
+                exp.erase("gu_rows4");
+                std::printf("  m=%d: %.1f/%.1f", m, us[0], us[1]);
+            }
+            std::printf("\n");
+        }
+    }
     const int n_in = 2560, n_out = 8192, it = 200;
     for (int t : {16, 17, 18, 21, 22, 29, 12, 13, 7, 8}) {
         const auto w = random_rows(t, n_out, n_in, rng);
@@ -941,6 +987,11 @@ int main(int argc, char** argv) {
     check_q8_1_finite(s, rng);
     auto staged_rng = rng;
     check_grouped(39, 39, 768, 4096, s, staged_rng);   // staged MXFP4 rows, including the aligned last eight bytes
+    for (int gu : {16, 17, 22})   // the nemochonk IQ rows of n_embd 768, plain and gateless
+        for (int dt : {19, 22}) {
+            check_grouped_rows4(gu, dt, 768, 4096, 0.f, s, rng);
+            check_grouped_rows4(gu, dt, 768, 4096, 16.f, s, rng);
+        }
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);
