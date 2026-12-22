@@ -504,8 +504,7 @@ void test_shared_packed_fallback_sharing() {
     const uint64_t reserve = basalt::platform::ram_reserve();
     const uint64_t usable = basalt::platform::ram_usable(hm, reserve, false);
     const uint64_t target = 32 * blob;
-    if (usable <= target + reserve) return;
-    const uint64_t headroom = reserve + (usable - target);
+    if (usable <= target + reserve) return;   // the replica lambda re-reads at pin time to size its headroom
 
     const std::string group = "fes_packed_fallback_" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -521,7 +520,17 @@ void test_shared_packed_fallback_sharing() {
             require(sl >= 0 && cache.fill_slot(sl, src.blob(0, (int32_t) e), nullptr, err, (int64_t) blob),
                     std::string(who) + " cache fill failed: " + err);
         }
-        const bool pinned = src.pin_cache_complement(cache, err, /*pin=*/false, {}, -1, headroom, /*budget_bytes=*/0);
+        // Size the headroom from a reading taken here, after the fills above: pin_cache_complement derives its
+        // budget from its own live reading, and the fills' pinned buffers (plus any other load) move available RAM
+        // by far more than the packed complement between a reading taken before them and the pin's. Reading here
+        // keeps the two readings the same allocation apart, so the budget lands at the target on purpose.
+        basalt::platform::HostMemory hm_now;
+        require(basalt::platform::host_available_memory(hm_now), "packed fallback test: no host memory reading at pin");
+        const uint64_t usable_now = basalt::platform::ram_usable(hm_now, reserve, false);
+        require(usable_now > target + reserve, "packed fallback test: RAM dropped below the aimed budget at pin");
+        const uint64_t headroom_now = reserve + (usable_now - target);
+        const bool pinned =
+            src.pin_cache_complement(cache, err, /*pin=*/false, {}, -1, headroom_now, /*budget_bytes=*/0);
         require(pinned, std::string(who) + " pin_cache_complement failed: " + err);
     };
 

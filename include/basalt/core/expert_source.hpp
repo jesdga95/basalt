@@ -135,8 +135,8 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 /// This gives the loader and mutation APIs an explicit ownership contract.
 enum class ArenaKind {
     PrivatePacked,    // Private packed complement (no sharing)
-    SharedPacked,     // Shared packed complement (giveen's narrowing)
-    SharedCanonical   // Shared canonical layout (our contribution)
+    SharedPacked,     // Shared packed complement: one packed region for the pool
+    SharedCanonical   // Shared canonical layout: canonical slices shared across replicas
 };
 
 
