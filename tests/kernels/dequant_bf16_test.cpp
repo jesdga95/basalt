@@ -20,6 +20,13 @@
 
 namespace {
 
+float bf16_to_f32(uint16_t h) {
+    uint32_t u = (uint32_t) h << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
 bool cpu_block(int type, const uint8_t* b, float* out) {
     using namespace basalt;
     switch (type) {
@@ -34,15 +41,11 @@ bool cpu_block(int type, const uint8_t* b, float* out) {
     case 20: dequantize_iq4_nl(b, out); return true;
     case 23: dequantize_iq4_xs(b, out); return true;
     case 42: dequantize_q2_0(b, out); return true;
+    case 30:   // BF16: the block is 32 raw BF16 values
+        for (int j = 0; j < 32; ++j) out[j] = bf16_to_f32((uint16_t) (b[2 * j] | (b[2 * j + 1] << 8)));
+        return true;
     default: return false;
     }
-}
-
-float bf16_to_f32(uint16_t h) {
-    uint32_t u = (uint32_t) h << 16;
-    float f;
-    std::memcpy(&f, &u, 4);
-    return f;
 }
 
 }  // namespace

@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -152,6 +153,14 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
             put(out, l, d * (float) sc[is + 2 * qu] * (float) (q - 32));
         }
+    } else if constexpr (TYPE == 30) {                             // BF16: the block is the 32 raw BF16 values
+        const uint16_t* b = reinterpret_cast<const uint16_t*>(row_blocks + (size_t) gi_in_row * 64);
+        for (int j = 0; j < 32; ++j) {
+            uint32_t u = (uint32_t) b[j] << 16;
+            float v;
+            std::memcpy(&v, &u, 4);
+            put(out, j, v);
+        }
     } else if constexpr (TYPE == 23) {                             // IQ4_XS: d scales_h scales_l[4] qs[128]
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;
         const int ib = gi_in_row % 8;
@@ -202,6 +211,7 @@ bool geometry(int type, int& block_elems, int& block_bytes) {
     case 14: block_elems = 256; block_bytes = 210; return true;
     case 23: block_elems = 256; block_bytes = 136; return true;
     case 42: block_elems = 64; block_bytes = 18; return true;
+    case 30: block_elems = 32; block_bytes = 64; return true;   // BF16: raw 16-bit values, no scale
     default: return false;
     }
 }
@@ -235,6 +245,7 @@ const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
     case 20: DEQUANT_CASE(20);
     case 23: DEQUANT_CASE(23);
     case 42: DEQUANT_CASE(42);
+    case 30: DEQUANT_CASE(30);
     }
 #undef DEQUANT_CASE
     const cudaError_t e = cudaGetLastError();
