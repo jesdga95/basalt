@@ -374,10 +374,15 @@ def process_image_messages(
     messages: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Normalize image blocks and return their records in prompt order."""
-    processed: List[Dict[str, Any]] = []
+    return _process_owned_images([copy.deepcopy(msg) for msg in messages])
+
+
+def _process_owned_images(
+    messages: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Normalize private message copies in place, leaving caller-owned blocks untouched."""
     images: List[Dict[str, Any]] = []
     for msg in messages:
-        msg = copy.deepcopy(msg)
         _validate_no_image_sp_tokens(msg)
 
         if isinstance(msg.get("content"), list) and "content_blocks" not in msg:
@@ -395,8 +400,7 @@ def process_image_messages(
                 ]
                 msg["content"] = "\n\n".join(texts)
 
-        processed.append(msg)
-    return processed, images
+    return messages, images
 
 
 def _read_until_stop(index: int, text: str, stop: List[str]) -> Tuple[int, str, Optional[str]]:
@@ -590,6 +594,8 @@ def render_message(
     thinking_mode: str,
     drop_thinking: bool = True,
     reasoning_effort: Union[str, int, None] = None,
+    *,
+    last_user_idx: Optional[int] = None,
 ) -> str:
     """
     Render a single message at the given index into its V4.1 encoded string form.
@@ -600,7 +606,8 @@ def render_message(
         raise ValueError(f"Invalid thinking_mode `{thinking_mode}`")
 
     msg = messages[index]
-    last_user_idx = find_last_user_index(messages)
+    if last_user_idx is None:
+        last_user_idx = find_last_user_index(messages)
 
     role = msg.get("role")
     content = msg.get("content")
@@ -796,10 +803,13 @@ def _encode_messages_text(
         full_messages = _drop_thinking_messages(full_messages)
         num_to_render = len(full_messages) - len(_drop_thinking_messages(context))
         context_len = len(full_messages) - num_to_render
+        # Tool results do not start a turn. Scan past them once after filtering,
+        # rather than walking the same suffix for every rendered message.
+        last_user_idx = find_last_user_index(full_messages)
     else:
         num_to_render = len(messages)
         context_len = len(context)
-
+        last_user_idx = -1  # No reasoning is being dropped.
     for idx in range(num_to_render):
         prompt += render_message(
             idx + context_len,
@@ -807,6 +817,7 @@ def _encode_messages_text(
             thinking_mode=thinking_mode,
             drop_thinking=effective_drop_thinking,
             reasoning_effort=reasoning_effort,
+            last_user_idx=last_user_idx,
         )
 
     return prompt
@@ -834,8 +845,9 @@ def encode_messages(
     context = merge_tool_messages(context or [])
     messages = merge_tool_messages(messages)
     messages = sort_tool_results_by_call_order(context + messages)[len(context):]
-    processed_context, _ = process_image_messages(context) if context else ([], [])
-    processed_messages, images = process_image_messages(messages)
+    # merge_tool_messages already deep-copied each message, including nested media.
+    processed_context, _ = _process_owned_images(context)
+    processed_messages, images = _process_owned_images(messages)
     prompt = _encode_messages_text(
         processed_messages,
         thinking_mode=thinking_mode,

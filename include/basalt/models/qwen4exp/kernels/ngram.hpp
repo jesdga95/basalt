@@ -210,11 +210,11 @@ public:
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
-    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin = true);
     /// Same result as `gather_batch`, but it issues and collects only its own request: it never touches the
     /// prefetch ring or the single-token slot, so a prompt read on another thread cannot collect, or wait on,
     /// the decode path's prefetches. Safe to call concurrently with the decode path's methods.
-    bool gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    bool gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin = true);
     /// Reads the rows of `n_tokens` tokens (16 each) into the reader's row cache and discards them, so a later
     /// `gather_rows` of the same rows is served from memory.  Direct mode only (no-op otherwise); the gathered
     /// values are unchanged.  Safe to call concurrently with `gather_rows`.
@@ -234,6 +234,10 @@ public:
     /// plausible IQ4_NL, which is why the reader takes the offset from a real GGUF parse (`GgufFile`, the
     /// project's validated reader) and checks that the tensor exactly fills the rest of the file.
     bool open(const std::string& gguf_path, std::string& err);
+    /// Attacher (`--ple-io ram` pool replica): wait for the shared owner's bytes (private fallback
+    /// inside), deferred from open() so this engine's own load work overlaps the owner's. Call late in
+    /// the load, before anything reads the table. No-op in Direct mode and for owners/private tables.
+    bool await_ready(std::string& err);
     void close();
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the whole table was locked (false: pages only pre-touched).

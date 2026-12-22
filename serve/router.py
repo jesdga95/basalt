@@ -35,6 +35,7 @@ from serve.engine.errors import (EngineDied, EngineStartError, EngineStuck, GpuB
                                  QueueTimeout, ServerPaused, ServerStarting)
 from serve.live import LiveRequests
 from serve.parking import ModelCache
+from serve.pool_load import load_replicas_parallel, parallel_loads_admitted
 from serve.prometheus import Peaks, note_peaks
 from serve.router_status import RouterStatus
 from serve.service_core import Outcome
@@ -869,10 +870,13 @@ class Router(RouterStatus):
                     for v in victims:
                         self.active.pop(v, None)
                     self.swap["phase"] = "loading"
-            for replica in replicas:
-                replica.load()
-                loaded.append(replica)
-                replica.loading = False
+            if not parked and parallel_loads_admitted(new, replicas):
+                load_replicas_parallel(replicas, loaded)
+            else:
+                for replica in replicas:
+                    replica.load()
+                    loaded.append(replica)
+                    replica.loading = False
         except Exception as e:  # noqa: BLE001 - fail the waiting batch and leave the other models servable
             if not getattr(e, "shown", False):          # the replica's load printed an engine's start error already
                 print(f"[server] error: {new.model} did not load: {e}", flush=True)

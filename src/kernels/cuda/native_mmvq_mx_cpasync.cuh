@@ -31,14 +31,15 @@ __device__ __forceinline__ void mx_cp_async_wait() {
 // Requires n_in % 512 == 0 and 16-byte aligned weights so each 4-superblock chunk (528 B = 33 x 16 B)
 // stages contiguously per row into shared memory while preserving mx_mmvq_stage's exact MMA and FP32
 // reduction order.
-template <int CT, int WPB, int STAGES>
+template <int CT, int WPB, int STAGES, int RPB = 16>
 __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict__ w_base,
                                                       const uint32_t* __restrict__ x_base,
-                                                      float* __restrict__ y_base, int n_in, int n_out, int ncols,
+                                                      float* __restrict__ y_out, int n_in, int64_t ld_y, int ncols,
                                                       int row0, int col0, int tid) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     static_assert(WPB == 16 || WPB == 8);
-    constexpr int RPB = 16;
+    static_assert(RPB == 16 || RPB == 8);
+    constexpr int kQ = RPB == 16 ? 4 : 2;
     constexpr int kChunkBytes = 4 * kMxBlock;   // 528 B = 33 x 16 B
     constexpr int kStrideU32 = 140;             // 560 B: 16B-aligned, stride mod 32 == 12 avoids bank conflicts
     constexpr int kThreads = 32 * WPB;
@@ -105,16 +106,22 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
             const uint32_t* ba = smem.s_w[stage][g] + sb * 33;
             const uint32_t wa0 = ba[1 + 8 * sub + t];
             const uint32_t wa1 = ba[1 + 8 * sub + 4 + t];
-            const uint32_t* bb = smem.s_w[stage][8 + g] + sb * 33;
-            const uint32_t wb0 = bb[1 + 8 * sub + t];
-            const uint32_t wb1 = bb[1 + 8 * sub + 4 + t];
             uint32_t a0[4], a1[4];
             a0[0] = mxmma::e4m3x2_half2(wa0); a0[2] = mxmma::e4m3x2_half2(wa0 >> 16);
             a1[0] = mxmma::e4m3x2_half2(wa1); a1[2] = mxmma::e4m3x2_half2(wa1 >> 16);
-            a0[1] = mxmma::e4m3x2_half2(wb0); a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
-            a1[1] = mxmma::e4m3x2_half2(wb1); a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
             const float dwa = mxmma::ue8m0_f32((ba[0] >> (8 * sub)) & 0xffu);
-            const float dwb = mxmma::ue8m0_f32((bb[0] >> (8 * sub)) & 0xffu);
+            [[maybe_unused]] float dwb = 1.0f;
+            if constexpr (RPB == 16) {
+                const uint32_t* bb = smem.s_w[stage][8 + g] + sb * 33;
+                const uint32_t wb0 = bb[1 + 8 * sub + t];
+                const uint32_t wb1 = bb[1 + 8 * sub + 4 + t];
+                a0[1] = mxmma::e4m3x2_half2(wb0); a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
+                a1[1] = mxmma::e4m3x2_half2(wb1); a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
+                dwb = mxmma::ue8m0_f32((bb[0] >> (8 * sub)) & 0xffu);
+            } else {
+                a0[1] = 0u; a0[3] = 0u;
+                a1[1] = 0u; a1[3] = 0u;
+            }
 
 #pragma unroll
             for (int ct = 0; ct < CT; ++ct) {
@@ -136,25 +143,33 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
                     if ((ch & 1) == 0) {
                         acc[ct][0][0] = __fmaf_rn(s0, c[0], acc[ct][0][0]);
                         acc[ct][0][1] = __fmaf_rn(s1, c[1], acc[ct][0][1]);
-                        acc[ct][0][2] = __fmaf_rn(s2, c[2], acc[ct][0][2]);
-                        acc[ct][0][3] = __fmaf_rn(s3, c[3], acc[ct][0][3]);
+                        if constexpr (RPB == 16) {
+                            acc[ct][0][2] = __fmaf_rn(s2, c[2], acc[ct][0][2]);
+                            acc[ct][0][3] = __fmaf_rn(s3, c[3], acc[ct][0][3]);
+                        }
                     } else {
                         acc[ct][1][0] = __fmaf_rn(s0, c[0], acc[ct][1][0]);
                         acc[ct][1][1] = __fmaf_rn(s1, c[1], acc[ct][1][1]);
-                        acc[ct][1][2] = __fmaf_rn(s2, c[2], acc[ct][1][2]);
-                        acc[ct][1][3] = __fmaf_rn(s3, c[3], acc[ct][1][3]);
+                        if constexpr (RPB == 16) {
+                            acc[ct][1][2] = __fmaf_rn(s2, c[2], acc[ct][1][2]);
+                            acc[ct][1][3] = __fmaf_rn(s3, c[3], acc[ct][1][3]);
+                        }
                     }
                 } else {
                     if ((ch & 1) == 0) {
                         acc[ct][si][0] = __fmaf_rn(s0, c[0], acc[ct][si][0]);
                         acc[ct][si][1] = __fmaf_rn(s1, c[1], acc[ct][si][1]);
-                        acc[ct][si][2] = __fmaf_rn(s2, c[2], acc[ct][si][2]);
-                        acc[ct][si][3] = __fmaf_rn(s3, c[3], acc[ct][si][3]);
+                        if constexpr (RPB == 16) {
+                            acc[ct][si][2] = __fmaf_rn(s2, c[2], acc[ct][si][2]);
+                            acc[ct][si][3] = __fmaf_rn(s3, c[3], acc[ct][si][3]);
+                        }
                     } else {
                         acc[ct][2 + si][0] = __fmaf_rn(s0, c[0], acc[ct][2 + si][0]);
                         acc[ct][2 + si][1] = __fmaf_rn(s1, c[1], acc[ct][2 + si][1]);
-                        acc[ct][2 + si][2] = __fmaf_rn(s2, c[2], acc[ct][2 + si][2]);
-                        acc[ct][2 + si][3] = __fmaf_rn(s3, c[3], acc[ct][2 + si][3]);
+                        if constexpr (RPB == 16) {
+                            acc[ct][2 + si][2] = __fmaf_rn(s2, c[2], acc[ct][2 + si][2]);
+                            acc[ct][2 + si][3] = __fmaf_rn(s3, c[3], acc[ct][2 + si][3]);
+                        }
                     }
                 }
             }
@@ -168,7 +183,7 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
         if (ct > 0 && col0 + 8 * ct >= ncols) break;
         if (ct > 0) __syncthreads();
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
+        for (int q = 0; q < kQ; ++q) {
             const int col = 2 * t + (q & 1), row = 8 * (q >> 1) + g;
             float val;
             if constexpr (WPB == 8)
@@ -188,11 +203,11 @@ __device__ __forceinline__ void mx_mmvq_cpasync_stage(const uint8_t* __restrict_
                 wv[w] = (WPB == 8) ? p[w] : __fadd_rn(p[w], p[8 + w]);
             const float r0 = __fadd_rn(__fadd_rn(wv[0], wv[4]), __fadd_rn(wv[2], wv[6]));
             const float r1 = __fadd_rn(__fadd_rn(wv[1], wv[5]), __fadd_rn(wv[3], wv[7]));
-            y_base[(int64_t) (col0 + 8 * ct + col) * n_out + row0 + row] = __fadd_rn(r0, r1);
+            y_out[(int64_t) (col0 + 8 * ct + col) * ld_y + row] = __fadd_rn(r0, r1);
         }
     }
 #else
-    (void) w_base; (void) x_base; (void) y_base; (void) n_in; (void) n_out; (void) ncols;
+    (void) w_base; (void) x_base; (void) y_out; (void) n_in; (void) ld_y; (void) ncols;
     (void) row0; (void) col0; (void) tid;
     __trap();
 #endif

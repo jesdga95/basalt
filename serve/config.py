@@ -291,7 +291,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     for section in (server, shared, *entries):
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
-                refuse(ValueError("api-key can't be set in a config file; pass --api-key on the command line"))
+                refuse(ValueError("api-key can't be set in a config file; pass --api-key or --api-key-file on the command line"))
     here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
