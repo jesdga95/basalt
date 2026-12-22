@@ -87,7 +87,8 @@ function chatSnapshotInput(M, benchRaw, time, chat) {
   if (!M || typeof M !== "object") return v;
   const eng = M.engine || {}, live = M.live || {}, best = M.best || {}, hw = M.hardware || {}, st = M.hardware_static || {};
   const reqs = Array.isArray(M.requests) ? M.requests : [], r = reqs[0];
-  v.version = chatTxt(String(eng.version ?? "")); v.commit = eng.commit === "unknown" ? "" : chatTxt(String(eng.commit ?? ""));
+  const build = M.build || {};
+  v.version = chatTxt(String(build.version ?? "")); v.commit = chatTxt(String(build.commit ?? ""));
   v.model = chatTxt(eng.model); v.quant = chatTxt(eng.quant);
   const names = (st.gpus || []).map(g => chatTxt(g && g.name).replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, ""));
   const mib = b => chatOk(b) ? b / 1048576 : null;
@@ -601,9 +602,11 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function header() {
     const opts = choices(), many = opts.length > 1, model = streaming ? sending : target();
     const mdl = root.querySelector(".mdl"), pk = root.querySelector(".pk");
-    mdl.hidden = many; pk.hidden = !many;
+    if (mdl.hidden !== many) mdl.hidden = many;               // a same-value write still fires an attribute mutation every frame
+    if (pk.hidden !== !many) pk.hidden = !many;
     if (!many || streaming) picking = false;
-    mdl.textContent = many ? "" : model || t("chat.noModel");
+    const name = many ? "" : model || t("chat.noModel");
+    if (mdl.textContent !== name) mdl.textContent = name;
     const label = chatEsc(t("chat.pickModel"));
     const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
       + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`

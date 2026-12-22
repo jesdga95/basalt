@@ -9,12 +9,14 @@
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "../kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -36,9 +38,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         peer_owner_.assign((size_t) n_layers_ * homes_.peer, -1);
         for (size_t c = 0; c < peers_.size(); ++c) {
             std::vector<int64_t> sizes;
-            for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
+            for (int l = split_.on() ? 0 : blocks_.lo[c]; l < (split_.on() ? n_layers_ : blocks_.hi[c]); ++l) {
                 const int lead = homes_.main > 0 ? homes_.main : std::min((int) base_n(l), homes_.ram);
                 for (int s = 0; s < homes_.peer; ++s) {
+                    if (split_.on() && split_.card[(size_t) s] != c) continue;   // another card's slot
                     const int64_t sz = (peer_compact_ && has_per_expert(l))
                                            ? (int64_t) blob_bytes_at(l, ranked(l, lead + s))
                                            : (int64_t) s_.layers[(size_t) l].blob_bytes;
@@ -57,9 +60,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                   peers_[c]->device(), se.c_str());
         }
     }
+    // Copies-only beside a second card (ram_places_ > homes_.ram, set by open() only for a lead-copies tier): the hottest
+    // experts the second card homes are held in RAM as well, as many a layer as the estimate counted (lead_dup_in_layer).
+    int most = cover_;
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
@@ -94,10 +101,15 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                 }
                 case core::policy::Place::Peer: {
                     const int32_t slot = (int32_t) ((int64_t) l * homes_.peer + n_peer);   // global
-                    const int32_t local = core::policy::local_slot(blocks_, homes_.peer, l, n_peer++);
-                    peer_for(l)->admit(l, e, local);
+                    const int32_t local = peer_local_of(l, n_peer);
+                    peers_[(size_t) peer_card_of(l, n_peer)]->admit(l, e, local);
+                    ++n_peer;
                     peer_owner_[(size_t) slot] = e;
-                    device_home[idx] = local;   // the load sink finds the card from the layer
+                    device_home[idx] = local;   // the load sink finds the card from the expert (home_card)
+                    if (dup_left > 0) {   // the peer ranks come in routing order: the first ones past the RAM head
+                        held.push_back(e);
+                        --dup_left;
+                    }
                     break;
                 }
                 case core::policy::Place::Ram: held.push_back(e); break;
@@ -106,17 +118,20 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         }
         std::sort(held.begin(), held.end());
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
+        most = std::max(most, (int) held.size());
     }
+    cover_ = most;
     if (cover_ <= 0 && device_home.empty()) return true;
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
-            // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
-            // pack them contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
+            // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill, or the RAM tier also holds the
+            // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
+            // contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
             // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
-            if (has_per_expert(l) && homes_.file == 0) {
+            if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
                 spare_[(size_t) l] = -1;
                 uint64_t off = 0;
@@ -180,8 +195,9 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     it.dev = const_cast<uint8_t*>(slot_ptr(home));
                     it.device = main_device;
                 } else {
-                    it.dev = peer_for(l)->slot_ptr(home);
-                    it.device = peer_for(l)->device();
+                    core::PeerExperts* pc = peers_[(size_t) home_card(l, e)].get();
+                    it.dev = pc->slot_ptr(home);
+                    it.device = pc->device();
                 }
                 plan.add(it);
             }
@@ -190,8 +206,72 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     return true;
 }
 
+bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
+    using namespace kernels::cpu::sectors;
+    if (target_layers < 1 || target_layers >= n_layers_ || s_.n_embd != 768 || s_.n_ff != 4096 ||
+        homes_.file || !homes_.main || !cover_ || homes_.peer || !peers_.empty() || split_stage() || s_.shared_pool ||
+        s_.diag_tier_ram >= 0 || s_.diag_tier_vram >= 0 || !fmt_at_.empty() ||
+        !pool_ || pool_->active_workers() < 2 || !kernels::cpu::cpu_avx512_ok())
+        return true;
+    int device = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        err = "checking the resident MXFP4 device";
+        return false;
+    }
+    if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return true;
+    Placement plan;
+    // Nothing is rearranged until every plane in every target layer is accounted for.
+    for (int l = 0; l < target_layers; ++l) {
+        const auto& f = fmt_[(size_t) l];
+        if (f.down_sectors || f.sparse_down || f.bytes != 2 * kPlane || f.gu_type != GGML_TYPE_MXFP4 ||
+            f.d_type != GGML_TYPE_MXFP4 || f.up_type != GGML_TYPE_MXFP4 || f.relu2_cap != 16.f ||
+            f.up_off || f.up_row != 408 || f.down_off != kPlane || f.d_row != kStride || f.h_bytes != 4352 ||
+            f.act_bytes != 816 || f.tail || s_.layers[(size_t) l].has_per_expert() ||
+            s_.layers[(size_t) l].blob_bytes != f.bytes) return true;
+        for (int e = 0; e < n_expert_; ++e) {
+            const int32_t slot = res_[(size_t) l * n_expert_ + e];
+            if ((slot >= 0) == pinned(l, e)) return true;   // require exactly one private home
+            auto* p = slot >= 0 ? const_cast<uint8_t*>(slot_ptr(slot)) : ram_ptr(l, e);
+            if (!p) return true;
+            (slot >= 0 ? plan.device : plan.host).push_back(p + kPlane);
+        }
+    }
+    auto distinct = [](std::vector<uint8_t*>& planes) {
+        std::sort(planes.begin(), planes.end(), std::less<uint8_t*>{});
+        uintptr_t end = 0;
+        for (auto* p : planes) {
+            const uintptr_t address = reinterpret_cast<uintptr_t>(p);
+            if (address < end || address % 64 != 0) return false;
+            end = address + 2 * kPlane;
+        }
+        return true;
+    };
+    if (!distinct(plan.host) || !distinct(plan.device)) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!plan.apply(*pool_, false)) {
+        err = "arranging resident MXFP4 experts";
+        return false;
+    }
+    if (plan.rejected.load(std::memory_order_relaxed)) {
+        if (!plan.apply(*pool_, true)) {
+            err = "restoring resident MXFP4 experts";
+            return false;
+        }
+        basalt::log::info(s_.area.c_str(), "restored ordinary MXFP4 layout for extended exponent range");
+        return true;
+    }
+    for (int l = 0; l < target_layers; ++l) fmt_[(size_t) l].down_sectors = true;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    basalt::log::info(s_.area.c_str(), "MXFP4 sectors in %d target layers, %zu RAM, %zu GPU, %.3f s",
+                      target_layers, plan.host.size(), plan.device.size(), dt);
+    return true;
+}
+
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
+    // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
+    if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
     init_sparse_down();
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
@@ -207,7 +287,7 @@ bool ExpertTier::attach(std::string& err) {
 // prompt staging share one layout with no per-transfer unpermute.
 void ExpertTier::init_sparse_down() {
     namespace kc = kernels::cpu;
-    if (!s_.sparse_down || !kc::cpu_avx512_ok() || n_layers_ <= 0) return;
+    if (!s_.sparse_down || !(kc::cpu_avx512_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
     if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
     if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
     const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
@@ -241,7 +321,7 @@ void ExpertTier::init_sparse_down() {
 // Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
-    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
+    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr || reads_.is_open()) return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
@@ -315,7 +395,7 @@ void ExpertTier::close_fetch_scratch() {
 }
 
 bool ExpertTier::held(int layer, int e) const {
-    return res_[(size_t) layer * n_expert_ + e] >= 0 || (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e) != nullptr);
+    return res_[(size_t) layer * n_expert_ + e] >= 0 || peer_blob(layer, e) != nullptr;
 }
 
 // The lossy routing flags' table, counters and zero row, once the slots are placed; off when every expert is held.
@@ -625,18 +705,27 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     // Placement stamps each copy. Keep profile order so a later prompt loan
     // chooses survivors by recency independently of the expert sizes.
+    // A lead-copies tier stamps the hottest newest so a lend before any decode keeps them.
+    int64_t want_all = 0, got_all = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
-        for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
+        const uint64_t top = lead_on_ ? tick_ + (uint64_t) std::max<int64_t>(n, 0) : 0;
+        if (lead_on_) tick_ = top;
+        int64_t placed = 0;
+        for (int64_t r = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (!place_with_reloc(l, e, homes_.main == 0)) {
+            const uint64_t stamp = lead_on_ ? core::policy::seed_stamp(top, placed) : 0;
+            if (!place_with_reloc(l, e, homes_.main == 0, stamp)) {
                 if (sized) continue;
                 break;
             }
             ++placed;
         }
+        want_all += n, got_all += placed;
     }
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier seed: %lld of %lld copy slots filled from the %d experts a layer held in RAM",
+                      (long long) got_all, (long long) want_all, cover_);
 }
 
 bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {

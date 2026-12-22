@@ -12,9 +12,14 @@ int SessionRuntime::init_before_input() {
     // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
     // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
     const double off_card = session().off_card_expert_share();
-    policy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    bpolicy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+    const int lookup = session().max_lookup_window();
+    const bool timed = session().timed_windows() && !o.reproducible;
+    const bool stabilize = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
+                           lookup >= basalt::spec::DraftPolicy::kMaxT &&
+                           session().measured_rounds() && session().copy_drafts();
+    policy.emplace(lookup, 0.03, timed, off_card, stabilize);
+    bpolicy.emplace(lookup, 0.03, timed, off_card, stabilize);
+    if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);

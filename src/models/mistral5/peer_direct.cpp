@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -40,6 +41,7 @@ struct PeerDirect::Impl {
         volatile int32_t* lost = nullptr;   // the mapped word, as this card sees it
         std::vector<void*> bufs;
         std::vector<int> layers;
+        unsigned long long* h_tab = nullptr;   // pinned staging of this card's table
         struct Exec {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t exec = nullptr;
@@ -60,11 +62,14 @@ struct PeerDirect::Impl {
     int32_t* lost_h = nullptr;               // mapped host word
     volatile int32_t* lost = nullptr;        // as the main card sees it
     std::vector<void*> bufs;
-    uint8_t* h_has = nullptr;                // pinned staging of the tables
-    unsigned long long* h_ptab = nullptr;
-    std::vector<uint8_t> cur_has;            // the tables as set
-    std::vector<unsigned long long> cur_ptab;
+    uint8_t* h_has = nullptr;                // pinned staging of the main card's table
+    std::vector<uint8_t> cur_has;            // the main card's table: 0, or the slot (1, 2) of the link's card computing the expert
+    std::vector<unsigned long long> cur_ptab;   // the home card's blob of each expert, as set
     bool dirty = true;
+    // Split homes (the tier's PeerSplit): every card holds a share of every layer's experts, so every card runs a chain in every
+    // layer and each expert is computed by the card that holds it.
+    std::vector<int8_t> cur_card;            // [layer * E + e] the card holding the expert (as set)
+    std::vector<int> home_of;                // [layer] the layer's prompt-share card: its chain's flag rises first
     std::vector<Side> sides;
     // the thread that queues the chains of a window: one request at a time
     std::thread th;
@@ -97,7 +102,8 @@ struct PeerDirect::Impl {
         }
         for (void* b : bufs) cudaFree(b);
         if (h_has) cudaFreeHost(h_has);
-        if (h_ptab) cudaFreeHost(h_ptab);
+        for (Side& s : sides)
+            if (s.h_tab) cudaFreeHost(s.h_tab);
         if (lost_h) cudaFreeHost(lost_h);
         (void) cudaGetLastError();
     }
@@ -115,33 +121,60 @@ struct PeerDirect::Impl {
         return true;
     }
 
+    unsigned long long* done_of(size_t si) const { return done + si * (size_t) n_moe * kPeerFlagStride; }
+    float* rows_of(size_t si) const { return rows + si * (size_t) kPeerPairs * LT; }
+
+    bool active(size_t si, int l) const { return std::binary_search(sides[si].layers.begin(), sides[si].layers.end(), l); }
+    // the cards that take part in the layer, its home first (it has the heavier chain: its flag rises first)
+    std::vector<size_t> order(int l) const {
+        std::vector<size_t> o;
+        const size_t h = (size_t) home_of[(size_t) l];
+        if (active(h, l)) o.push_back(h);
+        for (size_t i = 0; i < sides.size(); ++i)
+            if (i != h && active(i, l)) o.push_back(i);
+        return o;
+    }
+    // the position among them
+    int slot_of(size_t si, int l) const {
+        const std::vector<size_t> o = order(l);
+        return (int) (std::find(o.begin(), o.end(), si) - o.begin());
+    }
+
     PeerLink link(int l) const {
-        const Side& s = sides[(size_t) side_of(l)];
         PeerLink x;
-        x.go = s.go + (size_t) l * kPeerFlagStride;
-        x.ids = s.ids + (size_t) l * kPeerPairs;
-        x.lat = s.lat + (size_t) l * kPeerRows * LT;
         x.sent = sent + l;
         x.arrive = arrive;
-        x.done = done + (size_t) l * kPeerFlagStride;
-        x.rows = rows;
         x.has = has + (size_t) l * E;
         x.lost = lost;
+        int slot = 0;
+        for (const size_t i : order(l)) {
+            const Side& s = sides[i];
+            if (slot == 0) {
+                x.go = s.go + (size_t) l * kPeerFlagStride;
+                x.ids = s.ids + (size_t) l * kPeerPairs;
+                x.lat = s.lat + (size_t) l * kPeerRows * LT;
+                x.done = done_of(i) + (size_t) l * kPeerFlagStride;
+                x.rows = rows_of(i);
+            } else if (slot == 1) {
+                x.second.go = s.go + (size_t) l * kPeerFlagStride;
+                x.second.ids = s.ids + (size_t) l * kPeerPairs;
+                x.second.lat = s.lat + (size_t) l * kPeerRows * LT;
+                x.second.done = done_of(i) + (size_t) l * kPeerFlagStride;
+                x.second.rows = rows_of(i);
+            }
+            ++slot;
+        }
         return x;
     }
 
-    int side_of(int l) const {
-        for (size_t i = 0; i < sides.size(); ++i)
-            if (std::binary_search(sides[i].layers.begin(), sides[i].layers.end(), l)) return (int) i;
-        return 0;
-    }
-
     PeerChain chain_of(const Side& s, int l, bool live) const {
+        const size_t si = (size_t) (&s - sides.data());
         PeerChain c;
         c.go = s.go + (size_t) l * kPeerFlagStride;
         c.last = s.last + l;
-        c.done = done + (size_t) l * kPeerFlagStride;
+        c.done = done_of(si) + (size_t) l * kPeerFlagStride;
         c.lost = s.lost;
+        c.arrive = s.arrive;
         c.layer = l;
         c.live = live ? 1 : 0;
         return c;
@@ -157,14 +190,15 @@ struct PeerDirect::Impl {
             for (int l : s.layers) {
                 const PeerChain c = chain_of(s, l, live);
                 peer_take(c, s.stream);
-                // the quantizer the host path's peer uses (its division is the IEEE one; native_quantize_q8_1's is fast-math, which
-                // rounds a few values of the row the other way): the rows are then bit for bit the host path's
-                bk::quantize_q8_1_rows(s.lat + (size_t) l * kPeerRows * LT, n, LT, s.exq, s.stream);
+                // the main card's quantizer (native_quantize_q8_1 is built with fast math, whose division rounds a few values of
+                // the row the other way from the plain kernel's): the rows are then bit for bit the main card's, and the host
+                // path's peer quantizes the same way (ExpertTierSpec::lead_quantizer)
+                bk::quantize_q8_1_rows(s.lat + (size_t) l * kPeerRows * LT, n, LT, s.exq, s.stream, /*lead_fm=*/true);
                 bk::moe_plan(s.ids + (size_t) l * kPeerPairs, n, k, E, s.tab + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok,
                              s.stream);
                 bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, s.exq, s.scr, s.out,
                                           s.stream, std::min<int64_t>(pairs, core::policy::peer_groups(n)));
-                peer_return(c, s.out, rows, (size_t) pairs * LT * sizeof(float), main_dev, s.dev, s.stream);
+                peer_return(c, s.out, rows_of((size_t) (&s - sides.data())), s.dst, s.start, s.ng, pairs, LT, s.stream);
             }
         } catch (const std::exception& e) {
             bk::native_grouped_set_dependents(dep);
@@ -227,7 +261,8 @@ struct PeerDirect::Impl {
         for (Side& s : sides) {
             auto it = s.graphs.find(rows);
             if (it == s.graphs.end()) {
-                if (s.graphs.size() >= kMaxGraphs) {   // the least recently launched goes (its last launch is done with: the exec's destroy waits)
+                // Evict the least recently launched graph. Its buffers stay alive until the side's stream drains.
+                if (s.graphs.size() >= kMaxGraphs) {
                     auto old = s.graphs.begin();
                     for (auto j = s.graphs.begin(); j != s.graphs.end(); ++j)
                         if (j->second.used < old->second.used) old = j;
@@ -247,6 +282,23 @@ struct PeerDirect::Impl {
             }
         }
         return true;
+    }
+
+    // The tables the cards and the main card read, from the experts' blobs and the cards holding them.
+    void derive() {
+        const size_t n = (size_t) n_moe * E;
+        for (Side& s : sides) std::fill(s.h_tab, s.h_tab + n, 0ull);
+        for (int l = 0; l < n_moe; ++l)
+            for (int e = 0; e < E; ++e) {
+                const size_t i = (size_t) l * E + e;
+                uint8_t v = 0;
+                if (cur_ptab[i]) {
+                    const size_t si = (size_t) cur_card[i];
+                    sides[si].h_tab[i] = cur_ptab[i];
+                    v = (uint8_t) (slot_of(si, l) + 1);
+                }
+                cur_has[i] = v;
+            }
     }
 
     // Spins for a while after a request (the next window is a few ms away), then sleeps.
@@ -301,13 +353,25 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     }
     p.sides.resize(peers.size());
     for (size_t c = 0; c < peers.size(); ++c) p.sides[c].dev = peers[c]->device();
+    p.home_of.assign((size_t) p.n_moe, 0);
     for (int l = 0; l < p.n_moe; ++l) {
         const int c = tier.peer_card_index(l);
         if (c < 0 || (size_t) c >= peers.size()) {
             why = "layer " + std::to_string(l) + " has no second card";
             return nullptr;
         }
+        p.home_of[(size_t) l] = c;
         p.sides[(size_t) c].layers.push_back(l);
+    }
+    if (tier.peer_split().on()) {   // every card holds a share of every layer: every layer runs a chain on each of them
+        if (peers.size() > 2) {
+            why = "more than two second cards share a layer";
+            return nullptr;
+        }
+        for (Impl::Side& s : p.sides) {
+            s.layers.resize((size_t) p.n_moe);
+            for (int l = 0; l < p.n_moe; ++l) s.layers[(size_t) l] = l;
+        }
     }
     for (Impl::Side& s : p.sides) {
         int a = 0, b = 0;
@@ -349,8 +413,11 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     bk::native_expert_gateless(p.L, g.clamp);
     // the main card's words and rows
     bool ok = cudaHostAlloc((void**) &p.lost_h, sizeof(int32_t), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-              cudaHostAlloc((void**) &p.h_has, tab_n, cudaHostAllocDefault) == cudaSuccess &&
-              cudaHostAlloc((void**) &p.h_ptab, tab_n * 8, cudaHostAllocDefault) == cudaSuccess;
+              cudaHostAlloc((void**) &p.h_has, tab_n, cudaHostAllocDefault) == cudaSuccess;
+    for (Impl::Side& s : p.sides) {
+        ok = ok && cudaHostAlloc((void**) &s.h_tab, tab_n * 8, cudaHostAllocDefault) == cudaSuccess;
+        if (ok) std::memset(s.h_tab, 0, tab_n * 8);
+    }
     if (!ok) {
         (void) cudaGetLastError();
         why = "no pinned room for the tables";
@@ -358,14 +425,14 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     }
     *p.lost_h = 0;
     std::memset(p.h_has, 0, tab_n);
-    std::memset(p.h_ptab, 0, tab_n * 8);
     p.cur_has.assign(tab_n, 0);
     p.cur_ptab.assign(tab_n, 0);
-    ok = p.take(p.bufs, p.done, (size_t) p.n_moe * kPeerFlagStride, why) && p.take(p.bufs, p.sent, (size_t) p.n_moe, why) &&
-         p.take(p.bufs, p.arrive, 1, why) && p.take(p.bufs, p.rows, (size_t) kPeerPairs * p.LT, why) && p.take(p.bufs, p.has, tab_n, why);
+    p.cur_card.assign(tab_n, 0);
+    ok = p.take(p.bufs, p.done, p.sides.size() * (size_t) p.n_moe * kPeerFlagStride, why) && p.take(p.bufs, p.sent, (size_t) p.n_moe, why) &&
+         p.take(p.bufs, p.arrive, 1, why) && p.take(p.bufs, p.rows, p.sides.size() * (size_t) kPeerPairs * p.LT, why) && p.take(p.bufs, p.has, tab_n, why);
     if (!ok) return nullptr;
-    if (cudaMemset(p.done, 0, (size_t) p.n_moe * kPeerFlagStride * 8) != cudaSuccess || cudaMemset(p.sent, 0, (size_t) p.n_moe * 8) != cudaSuccess ||
-        cudaMemset(p.arrive, 0, 4) != cudaSuccess || cudaMemset(p.rows, 0, (size_t) kPeerPairs * p.LT * 4) != cudaSuccess ||
+    if (cudaMemset(p.done, 0, p.sides.size() * (size_t) p.n_moe * kPeerFlagStride * 8) != cudaSuccess || cudaMemset(p.sent, 0, (size_t) p.n_moe * 8) != cudaSuccess ||
+        cudaMemset(p.arrive, 0, 4) != cudaSuccess || cudaMemset(p.rows, 0, p.sides.size() * (size_t) kPeerPairs * p.LT * 4) != cudaSuccess ||
         cudaMemset(p.has, 0, tab_n) != cudaSuccess || cudaHostGetDevicePointer((void**) &p.lost, p.lost_h, 0) != cudaSuccess) {
         (void) cudaGetLastError();
         why = "cannot clear the main card's words";
@@ -430,14 +497,15 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     return out;
 }
 
-bool PeerDirect::set(int layer, int e, const uint8_t* blob) {
+bool PeerDirect::set(int layer, int e, int card, const uint8_t* blob) {
     Impl& p = *impl_;
     if (layer < 0 || layer >= p.n_moe) return false;
     const size_t i = (size_t) layer * p.E + e;
     const unsigned long long a = (unsigned long long) blob;
+    if (blob != nullptr && (card < 0 || (size_t) card >= p.sides.size())) return false;
     if (p.cur_ptab[i] == a) return false;
     p.cur_ptab[i] = a;
-    p.cur_has[i] = blob != nullptr;
+    p.cur_card[i] = (int8_t) (blob != nullptr ? card : 0);
     p.dirty = true;
     return true;
 }
@@ -454,13 +522,13 @@ bool PeerDirect::push(cudaStream_t main, bool sync, std::string& err) {
             return false;
         }
     }
+    p.derive();
     std::memcpy(p.h_has, p.cur_has.data(), n);
-    std::memcpy(p.h_ptab, p.cur_ptab.data(), n * 8);
     cudaError_t ce = cudaMemcpyAsync(p.has, p.h_has, n, cudaMemcpyHostToDevice, main);
     for (Impl::Side& s : p.sides) {
         if (ce != cudaSuccess) break;
         core::OnDevice on(s.dev);
-        ce = cudaMemcpyAsync(s.tab, p.h_ptab, n * 8, cudaMemcpyHostToDevice, s.stream);
+        ce = cudaMemcpyAsync(s.tab, s.h_tab, n * 8, cudaMemcpyHostToDevice, s.stream);
     }
     if (ce == cudaSuccess && sync) {
         ce = cudaStreamSynchronize(main);
