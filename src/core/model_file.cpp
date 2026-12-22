@@ -488,6 +488,7 @@ bool ModelFile::register_gguf_view(std::string& err) const {
         return false;
     }
     auto view = std::make_shared<VirtualGguf>();
+    if (const auto* name = meta_.get("name"); name && name->is_string()) view->pack_name = name->s;
     for (const auto& [k, v] : kv->members) view->meta.emplace(k, meta_value(v));
     auto is_nonneg_int = [](const Json* j) { return j != nullptr && j->type == Json::Type::Int && !j->neg; };
     for (const auto& [name, t] : tensors->members) {

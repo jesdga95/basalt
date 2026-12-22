@@ -3,6 +3,7 @@
 // build with one model still reads another's pack the same way.
 #include "basalt/models/builtin.hpp"
 #include "basalt/program/model_registry.hpp"
+#include "qwen35/identity.hpp"
 
 #include <cstddef>
 
@@ -19,7 +20,7 @@ const ModelShape kShapes[] = {
     {"Qwen4-35B-A3B", "qwen4exp", "qwen4exp", 40, 2048, 256, "", nullptr},
     {"Qwen3.8-Flash-Next", "qwen4exp", "qwen4exp", 48, 2560, 512, "", nullptr},
     {"Qwen3.6-35B-A3B", "qwen35moe", "qwen35moe", 40, 2048, 256, "", nullptr},
-    {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, 0, "", nullptr},
+    {"Qwen3.8-27B", "qwen35", "qwen35", 64, 5120, 0, "", nullptr, qwen35::unsupported_27b},
     {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, "", nullptr},
     {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, 0, "", nullptr},
     {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, 0, "", nullptr},

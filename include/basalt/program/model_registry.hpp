@@ -5,7 +5,7 @@
 // the dense weights'). The UD packs quantize their blocks by difficulty, so their experts hold several types and no one
 // type names them: such a pack takes its quant from the UD tag in its name ("Model UD-IQ2_XS" is IQ2_XS),
 // the tag the converter read off the source GGUF's file name, and a mix with no tag and no majority type is "Unknown".
-// A plain pack's quant is its one expert type. The name is read for that UD tag and nothing else. A pack that matches
+// A plain pack's quant is its one expert type. An adapter may exclude a release with the same shape. A pack that matches
 // no entry is "Unknown".
 //
 // The table of models is not here: it is src/models/registry_table.cpp, one list of every supported model, registered at
@@ -41,6 +41,7 @@ struct ModelShape {
     int64_t layers, width, experts;
     const char* community_kv;   ///< the KV format a community row passes when the model takes no int8; empty: int8
     const char* alt_arch;       ///< a second general.architecture the same pack family carries, or nullptr
+    bool (*exclude)(const core::Json&, const std::string&) = nullptr;
 };
 
 /// Sets the models the registry knows (the array must outlive the program); a second call replaces the first.

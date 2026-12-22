@@ -6,6 +6,7 @@
 #include "basalt/dense/model.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/model/adapter.hpp"
+#include "identity.hpp"
 
 #include <initializer_list>
 #include <string>
@@ -46,6 +47,7 @@ inline std::string validate_meta(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     if (!arch) return "missing general.architecture";
     if (arch->s != "qwen35" && arch->s != "qwen35moe") return "architecture is '" + arch->s + "', this adapter requires 'qwen35' or 'qwen35moe'";
+    if (arch->s == "qwen35" && unsupported_27b(g, g.pack_name())) return "unsupported model: Qwen3.6-27B";
     static constexpr const char* kMoeKeys[] = {"expert_count", "expert_used_count", "expert_feed_forward_length",
                                                "expert_shared_feed_forward_length"};
     static constexpr const char* kDenseKeys[] = {"feed_forward_length"};

@@ -494,6 +494,7 @@ struct VirtualGguf {
     std::map<std::string, MetaValue> meta;
     std::vector<TensorInfo> tensors;   // offset: absolute, from the start of the data file
     std::string data_path;             // the file the offsets index; empty: the path it is registered under
+    std::string pack_name;            // optional model name from the enclosing pack
 };
 
 inline std::map<std::string, std::shared_ptr<const VirtualGguf>>& gguf_virtual_registry() {
@@ -527,6 +528,7 @@ public:
     uint64_t file_size() const { return size_; }
     uint64_t alignment() const { return alignment_; }
     const std::string& path() const { return path_; }
+    const std::string& pack_name() const { return pack_name_; }
     /// A view over a registered non-GGUF file (see VirtualGguf): tensor offsets are absolute, data_start() is 0.
     bool is_virtual() const { return virtual_; }
 
@@ -570,6 +572,7 @@ private:
         if (is_virtual) {
             virtual_ = true;
             meta_ = it->second->meta;
+            pack_name_ = it->second->pack_name;
             tensors_ = it->second->tensors;
             version_ = 3;
             data_start_ = 0;
@@ -642,6 +645,7 @@ private:
     uint32_t version_ = 0;
     platform::MappedFile map_;
     bool virtual_ = false;
+    std::string pack_name_;
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };
