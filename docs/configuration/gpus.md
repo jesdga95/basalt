@@ -177,7 +177,9 @@ state. When the router switches to another configured model, it waits for reques
 
 ## Shares
 
-Shares are normalized to sum to 1 and stay fixed for the run. What a share divides depends on the mode:
+Give one positive decimal weight per card. The engine reduces the ratio to whole numbers before normalizing the shares
+to sum to 1. Equivalent inputs such as `91,37` and `9.1,3.7` therefore give the same layer cut even at a rounding boundary.
+Shares stay fixed for the run. What a share divides depends on the mode.
 
 | Mode, part | What the share divides | Default without `gpu-share` |
 | --- | --- | --- |
@@ -270,7 +272,9 @@ model's experts or caches.
   chat's window can run beside the other chain's. A single chat runs as before. The pipeline is on by rule, with no flag. It
   starts only when every expert of both cards fits in VRAM with its reserve. If they do not fit, the start log says
   `pipe batch: off: experts would leave VRAM`, and the split runs as before. A new chat's prompt read drains the pipeline first.
-  In reproducible mode the second chain is not built, and the pipeline is off. The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
+  With `--vision cpu`, text batches can use the pipeline. It pauses while any slot holds pictures.
+  With the in-engine image encoder or in reproducible mode the second chain is not built.
+  The batch line reports it: `pipelined N (chain A a, chain B b)` counts the windows run
   through the pipeline, and `drains D (K for upkeep)` counts the drains, K of them from upkeep, which runs every 256 jobs.
   Measured on Qwen4-35B-A3B only, on two 16 GB cards: the batch identity check gave identical tokens at 2 and 4 slots. When the KV needs room for an expert slot, the second chain gives its VRAM back, and the pipeline stays off until a restart (the log line `pipe batch: off: chain B gave its VRAM to the KV` reports it).
 - **Hy4-flash:** two cards divide the layers (dense weights, KV caches, and one expert tier per card) over one shared CPU expert pool,

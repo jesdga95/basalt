@@ -33,8 +33,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
         if (!want) continue;
-        const int32_t* p = draw(r, t0, head, stream_, err);
+        bool compact = false;
+        const int32_t* p = draw(r, t0, head, stream_, err, &compact);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the pick failed"};
+        if (compact && std::any_of(p, p + head, [](int32_t id) { return id < 0; })) {
+            p = draw(r, t0, head, stream_, err, nullptr);
+            if (!p || core::window_sync::host_sync(stream_) != cudaSuccess)
+                return {model::Status::Error, "mistral5: the pick failed"};
+        }
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&

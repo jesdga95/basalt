@@ -131,6 +131,11 @@ under `/usr/lib/wsl/drivers/`).
 export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_*/libnvidia-ptxjitcompiler.so.1 | head -1)"):$LD_LIBRARY_PATH"
 ```
 
+- If startup spends most of its time on `placed   ram`, check where the `.basalt` file lives. A pack under `/mnt/c`
+  is read through the Windows mount even when the executable is on Linux. Try the same pack on the
+  [distribution's Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems), for example under
+  `~/models`. Check free space both inside the distribution and on the Windows drive holding its virtual disk before
+  copying. Keep the build and flags fixed and compare cold starts. A warm file cache can hide the difference.
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
 - WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications)
@@ -182,9 +187,16 @@ installed after it:
 cmake --workflow --preset release
 ```
 
-The preset uses the newest Visual Studio installed and the CUDA toolkit `CUDA_PATH` names (the toolset's `cuda=`), so it
-needs no Developer prompt; the configure stops with one line when the toolkit lacks its Visual Studio integration. A Ninja
-build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
+The preset uses the newest installed Visual Studio and needs no Developer prompt. Basalt checks the CUDA toolkit
+named by `CUDA_PATH` for Visual Studio integration. To select a specific toolkit, start with a fresh build directory
+and run the configure and build steps separately. Replace `<path>` with the toolkit directory.
+
+```bat
+cmake --preset release -T "cuda=<path>"
+cmake --build --preset release
+```
+
+A Ninja build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
 `vcvarsall.bat arm64` on an Arm64 machine):
 
 ```bat

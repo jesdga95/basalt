@@ -1,9 +1,11 @@
 // src/models/qwen4exp/serve/slots.cpp - what a slot's session asks of the engine: its state, cells, running state
 // and the facts the shared server reports.
+#include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/program/image_loan.hpp"
 #include "pool_floor_room.hpp"
 #include "regrow_refill.hpp"
 #include "session.hpp"
@@ -115,6 +117,7 @@ bool Engine::zero_slot(int b, std::string& e) {
             tp_solo_bound_->ple_token = -1;
         }
     }
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -222,6 +225,13 @@ void Engine::slot_kv_trim(int b, int64_t positions) {
     regrow_due_ = true;
 }
 
+// whether a trim waits for a loan to come back
+bool Engine::trims_due() const {
+    for (const int64_t keep : trim_due_)
+        if (keep >= 0) return true;
+    return false;
+}
+
 // the cache maps its tail again where the cells left room, on every side (best effort: a side that fails is logged, the others still map)
 // the trims a loan held back, once it is back (between rounds and before a slot backs cells)
 void Engine::trims_due_apply() {
@@ -321,6 +331,59 @@ std::string Engine::kv_line(int b) {
     std::vector<KvLineStage> later;
     for (const auto& st : stages) later.push_back({st->dev, st->cache.slots(), st->cache.full_slots()});
     return kv_line_text(cells, b, xcache.slots(), xcache.full_slots(), later);
+}
+
+int Engine::slot_kv_fits_after(int b, int64_t positions, int freed_b) {
+    if (kv_floor <= 0) return -1;
+    std::vector<basalt::core::KvCardNeed> cards;
+    cards.reserve(stages.size() + 2);
+    const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+    const uint64_t ring_need = df_on && !dflash2.has_rings(b) ? (dflash2.ring_set_bytes() + gran - 1) / gran * gran : 0;
+    for (int k = 0; k <= (int) stages.size(); ++k) {
+        const KvSide sd = kv_side(k);
+        const basalt::core::SessionState& u = stage_state((size_t) k, b);
+        const basalt::core::SessionState& u_freed = stage_state((size_t) k, freed_b);
+        const int64_t had = basalt::core::session_kv_cells(u);
+        const int64_t need_cells = cells_needed(u, positions);
+        const uint64_t kv_need = need_cells > had ? basalt::core::session_kv_grow_bytes(u, need_cells) : 0;
+        const uint64_t kv_freed = basalt::core::session_kv_unmap_bytes(u_freed, 0);
+        const int64_t read_new = std::max<int64_t>(0, need_cells - had);
+        const int64_t base_floor = cache_floor_slots_side(sd);
+        const int64_t split_floor = k == 0 && o.batch > 1 ? split_floor_slots() : 0;
+        const int peers_now = k == 0 && o.batch > 1 ? peers_with_cells(sd, u) : 0;
+        const int freed_peer = &u_freed != &u && basalt::core::session_kv_cells(u_freed) > 0 ? 1 : 0;
+        const int peers_after = std::max(0, peers_now - freed_peer);
+        const int64_t floor_now = admission_floor_slots(base_floor, split_floor, read_new, kReadCells, peers_now);
+        const int64_t floor_after = admission_floor_slots(base_floor, split_floor, read_new, kReadCells, peers_after);
+        const uint64_t spare_now = (uint64_t) kv_spare_bytes(sd, floor_now);
+        const uint64_t spare_after = (uint64_t) kv_spare_bytes(sd, floor_after);
+        const uint64_t extra_floor = spare_after > spare_now ? spare_after - spare_now : 0;
+        if (k == 0 && ring_need > 0) {
+            if (sd.cache->segmented()) {
+                // Drafter rings allocate via graph_room_side: driver VRAM only (never KV floor pages) and no cache
+                // eviction while resident peers remain.
+                const int64_t base_vram = read_kv_vram_room(0, (int64_t) o.vram_reserve_mib << 20);
+                const int64_t cache_spare = (int64_t) gran * basalt::program::kv_cache_spare_granules(
+                    sd.cache->mapped_bytes(), (int64_t) gran, std::min<int64_t>(base_floor, sd.cache->full_slots()),
+                    [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
+                const int res_now = resident_peers_side(sd, u);
+                const int res_after = res_now > 0 ? std::max(0, res_now - freed_peer) : 0;
+                const uint64_t ring_now = (uint64_t) std::max<int64_t>(0, base_vram + (res_now == 0 ? cache_spare : 0));
+                const uint64_t ring_after_cache = (uint64_t) std::max<int64_t>(0, base_vram + (res_after == 0 ? cache_spare : 0));
+                uint64_t freed_vram = kv_freed;
+                if (!kv_pools.empty() && kv_pools[0]->reservoir.active() && kv_pools[0]->reservoir.floor_bytes() > 0) {
+                    const uint64_t owned_b = kv_pools[0]->reservoir.owned_bytes(), floor_b = kv_pools[0]->reservoir.floor_bytes();
+                    freed_vram = std::min(kv_freed, owned_b > floor_b ? owned_b - floor_b : 0);
+                }
+                cards.push_back({ring_need, ring_now,
+                                 (ring_after_cache > ring_now ? ring_after_cache - ring_now : 0) + freed_vram});
+            }
+            if (kv_need > 0) cards.push_back({kv_need + ring_need, spare_now, extra_floor + kv_freed});
+        } else {
+            cards.push_back({kv_need, spare_now, extra_floor + kv_freed});
+        }
+    }
+    return basalt::core::kv_pool_fits_after(cards.data(), cards.size());
 }
 
 // ---- the running state and the cells
@@ -589,6 +652,7 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;
     }
     if (!cards_idle("restoring cells", e)) return false;
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }
@@ -697,6 +761,7 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (solo_rule_slot_ == b || solo()) reset_solo_rule(-1);
     if (df_on) dflash2.forget_before(b, 0);
     return true;
 }

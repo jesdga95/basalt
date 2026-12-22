@@ -2,6 +2,7 @@
 // 128 window rows and 512 selected rows, with the sink and the inverse RoPE), the packed cache rows bit for bit against
 // fp32 rows of their values, and the token's independence of the call's width. Prints microbench lines.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "test_util.hpp"
@@ -163,6 +164,19 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
         const auto v = o1.down();
         same = std::memcmp(v.data(), got.data() + (size_t) t * 64 * 512, v.size() * sizeof(float)) == 0;
     }
+
+    // fused Q8_1 merge output must match native_quantize_q8_1(out) byte for byte
+    const size_t q8_bytes = basalt::kernels::native_q8_1_bytes(64 * 512, c.T);
+    Dev<uint8_t> dq8_ref(q8_bytes), dq8_fused(q8_bytes);
+    basalt::kernels::native_quantize_q8_1(dout.p, dq8_ref.p, 64 * 512, c.T, s);
+    {
+        MqaArgs b = a;
+        b.out = nullptr;
+        b.xq_out = dq8_fused.p;
+        sparse_mqa(b, dws.p, s);
+    }
+    dstest::check(cudaStreamSynchronize(s), "q8_out");
+    const bool q8_ok = dq8_ref.down() == dq8_fused.down();
     if (bench) {
         const double us = dstest::bench_us([&] { sparse_mqa(a, dws.p, nullptr); });
         const auto row_bytes = [](LatentType t) {
@@ -173,11 +187,11 @@ Result run(const Case& c, uint32_t seed, bool bench, const char* name) {
     }
     uint64_t hash = 1469598103934665603ull;   // FNV-1a of the output bits: equal across kernel versions = bitwise
     for (float f : got) { uint32_t u; std::memcpy(&u, &f, 4); hash = (hash ^ u) * 1099511628211ull; }
-    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s  = fp32 rows %s  bits %016llx\n",
-                name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO",
+    std::printf("%-26s T=%d sel=%3d win=%3d  max_abs %.2e  rms_rel %.2e  token-independent %s  q8_out %s  = fp32 rows %s  bits %016llx\n",
+                name, c.T, c.n_sel, c.win_n[0], e.max_abs, e.rms_rel, same ? "yes" : "NO", q8_ok ? "yes" : "NO",
                 tc_path ? "tc" : (same_f32 ? "yes" : "NO"), (unsigned long long) hash);
     cudaStreamDestroy(s);
-    return {e.max_abs, e.rms_rel, same && same_f32};
+    return {e.max_abs, e.rms_rel, same && same_f32 && q8_ok};
 }
 
 }  // namespace
@@ -310,12 +324,29 @@ int main() {
         sparse_mqa_batch(ba, kMaxT, ws8.p, nullptr);
         ba.out = out_b32.p;
         sparse_mqa_batch(ba, 32, ws32.p, nullptr);
+        const size_t bq8_bytes = basalt::kernels::native_q8_1_bytes(kAttnHeads * kAttnHeadDim, R);
+        Dev<uint8_t> bq8_ref(bq8_bytes), bq8_8(bq8_bytes), bq8_32(bq8_bytes);
+        cudaStream_t bs;
+        cudaStreamCreate(&bs);
+        basalt::kernels::native_quantize_q8_1(out_ref.p, bq8_ref.p, kAttnHeads * kAttnHeadDim, R, bs);
+        {
+            ba.out = nullptr;
+            ba.xq_out = bq8_8.p;
+            sparse_mqa_batch(ba, kMaxT, ws8.p, bs);
+            ba.xq_out = bq8_32.p;
+            sparse_mqa_batch(ba, 32, ws32.p, bs);
+        }
+        cudaStreamSynchronize(bs);
+        cudaStreamDestroy(bs);
         cudaDeviceSynchronize();
         const auto r_ref = out_ref.down(), r_b8 = out_b8.down(), r_b32 = out_b32.down();
         const bool ok8 = std::memcmp(r_ref.data(), r_b8.data(), r_ref.size() * sizeof(float)) == 0;
         const bool ok32 = std::memcmp(r_ref.data(), r_b32.data(), r_ref.size() * sizeof(float)) == 0;
-        std::printf("ragged batch 8 segs R=%d fp8/fp4: ws8=%s ws32=%s\n", R, ok8 ? "bitwise" : "DIFF", ok32 ? "bitwise" : "DIFF");
-        v.expect(ok8 && ok32, "ragged sparse_mqa_batch bitwise parity");
+        const bool ok_q8 = (bq8_ref.down() == bq8_8.down()) && (bq8_ref.down() == bq8_32.down());
+        std::printf("ragged batch 8 segs R=%d fp8/fp4: ws8=%s ws32=%s q8=%s\n", R, ok8 ? "bitwise" : "DIFF",
+                    ok32 ? "bitwise" : "DIFF", ok_q8 ? "bitwise" : "DIFF");
+        v.expect(ok8 && ok32 && ok_q8, "ragged sparse_mqa_batch bitwise parity");
+        ba.xq_out = nullptr;
 
         const double bytes = (double) R * (kAttnWindow * kWinRowBytes + kSel * kCompRowBytes + 2 * kAttnHeads * kAttnHeadDim * 4);
         dstest::bench_line("mqa 8-seg seq R=36 fp8/fp4", dstest::bench_us([&] {
