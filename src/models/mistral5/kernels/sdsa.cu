@@ -497,6 +497,47 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_two_sweep_kernel(const f
         top_select_f32_stage(sm, s, n, (uint32_t) top_k, emit, resume);
 }
 
+// A long row's three launches with one cutoff for its chunks (sdsa_topk.cuh): count, filter, pick.
+__global__ void __launch_bounds__(kTopThreads) idx_topk_count_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                        const int32_t* __restrict__ pos, int top_k, int chunks,
+                                                                        uint16_t* __restrict__ hist) {
+    bk::pdl_wait();
+    const int c = blockIdx.x, r = blockIdx.y;
+    const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * kTopChunkKeys;
+    if (n <= top_k || c0 >= n) return;
+    __shared__ TopRadixShared sm;
+    cut_count_stage(sm, scores + (size_t) r * ld + c0, (int) min((int64_t) kTopChunkKeys, n - c0),
+                    hist + ((size_t) r * chunks + c) * kCutBins);
+}
+
+__global__ void __launch_bounds__(kTopThreads) idx_topk_filter_kernel(const float* __restrict__ scores, int64_t ld,
+                                                                         const int32_t* __restrict__ pos, int top_k, int chunks,
+                                                                         const uint16_t* __restrict__ hist,
+                                                                         uint64_t* __restrict__ cand, int* __restrict__ count) {
+    bk::pdl_wait();
+    const int c = blockIdx.x, r = blockIdx.y;
+    const int64_t n = (int64_t) pos[r] + 1, c0 = (int64_t) c * kTopChunkKeys;
+    if (n <= top_k || c0 >= n) return;
+    __shared__ TopRadixShared sm;
+    const size_t list = (size_t) r * chunks + c;
+    const int kept = cut_filter_stage(sm, scores + (size_t) r * ld + c0, (int) min((int64_t) kTopChunkKeys, n - c0), (uint32_t) c0,
+                                      hist + (size_t) r * chunks * kCutBins, (int) ((n + kTopChunkKeys - 1) / kTopChunkKeys),
+                                      (uint32_t) top_k, cand + list * top_k);
+    if (threadIdx.x == 0) count[list] = kept;
+}
+
+__global__ void __launch_bounds__(kTopThreads) idx_topk_pick_kernel(const int32_t* __restrict__ pos, int top_k, int chunks,
+                                                                       const uint64_t* __restrict__ cand, const int* __restrict__ count,
+                                                                       int32_t* __restrict__ sel) {
+    bk::pdl_wait();
+    const int r = blockIdx.x;
+    const int64_t n = (int64_t) pos[r] + 1;
+    if (n <= top_k) return;
+    __shared__ CutPickShared sh;
+    cut_pick_stage(sh, cand + (size_t) r * chunks * top_k, count + (size_t) r * chunks, (int) ((n + kTopChunkKeys - 1) / kTopChunkKeys),
+                   (uint32_t) top_k, sel + (size_t) r * top_k);
+}
+
 // TWO: the chunk is selected with two sweeps over it instead of four (top_select_f32_two_sweep, in dynamic shared memory), a chunk
 // whose threshold bin is too big for it going on in the four sweep stage. The candidates are the same either way.
 template <bool REG8K, bool TWO = false>
@@ -845,16 +886,31 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
     check("idx_scores");
 }
 
+// The chunks a row is split into for one shared cutoff, 0 where the rows and chunks are more than two blocks a
+// multiprocessor, or the row is short or longer than the chunks.
+static int cut_chunks(int rows, int top_k, int64_t max_keys, int sms) {
+    if (max_keys < kTopChunkMinKeys || max_keys > (int64_t) kTopMaxChunks * kTopChunkKeys || top_k > kTopChunkKeys) return 0;
+    const int chunks = (int) ((max_keys + kTopChunkKeys - 1) / kTopChunkKeys);
+    return (int64_t) rows * chunks <= 2 * (int64_t) sms ? chunks : 0;
+}
+// Its scratch: a candidate list, a count and a histogram a chunk of each row.
+static size_t cut_scratch_bytes(int rows, int top_k, int chunks) {
+    return (size_t) rows * chunks * (top_k * sizeof(uint64_t) + kCutBins * sizeof(uint16_t) + sizeof(int)) + 256;
+}
+
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     if (max_keys < kTopChunkMinKeys) return 0;
     const int sms = multiprocessors(nullptr);
+    // fewer rows, or a shorter row, may be split under this sizing: the most blocks a shared cutoff runs
+    const int64_t cut_blocks = std::min<int64_t>(2 * (int64_t) sms, (int64_t) rows * std::min<int64_t>((max_keys + kTopChunkKeys - 1) / kTopChunkKeys, kTopMaxChunks));
+    const size_t cut = top_k <= kTopChunkKeys ? cut_scratch_bytes(1, top_k, (int) cut_blocks) : 0;
     const int64_t min_chunk = std::max<int64_t>(kTopChunkKeys, top_k);
     const int64_t by_keys = std::min<int64_t>((max_keys + min_chunk - 1) / min_chunk, kTopMaxChunks);
-    if (by_keys < 2) return 0;   // any row count: a batch's segments, fewer rows each, split under its sizing
+    if (by_keys < 2) return cut;   // any row count: a batch's segments, fewer rows each, split under its sizing
     const int64_t blocks = std::min<int64_t>(sms, (int64_t) rows * by_keys);
     // the candidates, then (when the merge takes two levels) the lists of at most a quarter as many groups of chunks
     const int64_t group_lists = (blocks + 3) / 4;
-    return (size_t) (blocks + group_lists) * (top_k * sizeof(uint64_t) + sizeof(int)) + 512;
+    return std::max(cut, (size_t) (blocks + group_lists) * (top_k * sizeof(uint64_t) + sizeof(int)) + 512);
 }
 
 // Whether the current device lets the two sweep select have its shared memory, in its kernel and in the chunk kernel that uses
@@ -886,6 +942,20 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
               void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     const cudaStream_t st = (cudaStream_t) stream;
+    if (const int cut = scratch ? cut_chunks(rows, top_k, max_keys, multiprocessors(st)) : 0; cut > 0) {
+        const size_t lists = (size_t) rows * cut;
+        auto* cand = static_cast<uint64_t*>(scratch);
+        auto* count = reinterpret_cast<int*>(cand + lists * top_k);
+        auto* hist = reinterpret_cast<uint16_t*>(count + lists);
+        const dim3 grid((unsigned) cut, (unsigned) rows);
+        bk::launch_pdl(idx_topk_count_kernel, grid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, cut, hist);
+        bk::launch_pdl(idx_topk_filter_kernel, grid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, cut,
+                       (const uint16_t*) hist, cand, count);
+        bk::launch_pdl(idx_topk_pick_kernel, dim3(rows), dim3(kTopThreads), 0, st, pos, top_k, cut, (const uint64_t*) cand,
+                       (const int*) count, sel);
+        check("idx_topk");
+        return;
+    }
     const int chunks = top_chunks(rows, top_k, max_keys, st);
     const int chunk = chunks >= 2 ? (int) ((((max_keys + chunks - 1) / chunks) + 1023) / 1024 * 1024) : 0;
     if (chunks < 2 || !scratch || chunk < top_k) {
