@@ -75,6 +75,8 @@ struct Shared {
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
+    void *kv_k = nullptr, *kv_v = nullptr;                               // multi-session decode staging for host-VMM global KV
+    uint64_t kv_cap_bytes = 0;
     PromptPath prompt;
     std::unique_ptr<Shared> side;
     std::unique_ptr<SplitShared> split;                                  // [split] the later cards' (split_run.hpp)
@@ -212,6 +214,7 @@ public:
 
 private:
     model::Result lend_encoder();   // session_prompt.cpp: the encoder's room from the prompt path's buffers
+    void clear_graphs();
     static model::Result stale() {
         return {model::Status::Error, "museglimmer: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }

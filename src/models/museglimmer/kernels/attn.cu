@@ -259,6 +259,43 @@ __global__ void __launch_bounds__(256) tree_compact_kernel(TreeCompact t) {
     }
 }
 
+// Coalesced host NUMA VMM -> VRAM copy of `[0..cells-1]` keys and values into device staging so decode attention reads
+// from VRAM instead of issuing uncached/repeated PCIe loads.
+__device__ __forceinline__ void stage_host_kv_body(const StageHostKv& s) {
+    int64_t last = 0;
+    if (s.tree) {
+        last = (int64_t) s.tree[0] + s.rows - 1;
+    } else {
+        for (int r = 0; r < s.rows; ++r)
+            if ((int64_t) s.pos[r] > last) last = (int64_t) s.pos[r];
+    }
+    int64_t cells = last + 1;
+    if (cells > s.max_cells) cells = s.max_cells;
+    if (cells <= 0) return;
+    const uint4* src = static_cast<const uint4*>(blockIdx.y ? s.v_src : s.k_src);
+    uint4* dst = static_cast<uint4*>(blockIdx.y ? s.v_dst : s.k_dst);
+    const size_t n4 = (size_t) cells * (size_t) (s.cell_bytes / 16);
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    for (; i + 3 * stride < n4; i += 4 * stride) {
+        const uint4 a0 = __ldg(src + i);
+        const uint4 a1 = __ldg(src + i + stride);
+        const uint4 a2 = __ldg(src + i + 2 * stride);
+        const uint4 a3 = __ldg(src + i + 3 * stride);
+        dst[i] = a0;
+        dst[i + stride] = a1;
+        dst[i + 2 * stride] = a2;
+        dst[i + 3 * stride] = a3;
+    }
+    for (; i < n4; i += stride) dst[i] = __ldg(src + i);
+}
+
+__global__ void __launch_bounds__(256) stage_host_kv_kernel(StageHostKv s) {
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    stage_host_kv_body(s);
+}
+
 void check_shape(const LayerShape& sh) {
     if (sh.hd != kHeadDim || sh.n_kv < 1 || sh.n_head % sh.n_kv || sh.n_head > kMaxHeads || sh.n_head / sh.n_kv > kMaxGroup ||
         sh.rot < 0 || sh.rot > sh.hd / 2)
@@ -297,6 +334,13 @@ void tree_compact(const TreeCompact& t, void* stream) {
         if (t.cell_bytes[l] <= 0 || t.cell_bytes[l] % 4) throw std::invalid_argument("museglimmer tree_compact: unsupported caches");
     tree_compact_kernel<<<dim3((unsigned) t.n, 2), 256, 0, (cudaStream_t) stream>>>(t);
     check("tree_compact");
+}
+
+void stage_host_kv(const StageHostKv& s, void* stream) {
+    if (!s.k_src || !s.v_src || !s.k_dst || !s.v_dst || s.rows <= 0 || s.cell_bytes <= 0 || s.cell_bytes % 16 != 0)
+        throw std::invalid_argument("museglimmer stage_host_kv: invalid staging parameters");
+    bk::launch_pdl(stage_host_kv_kernel, dim3(256, 2), dim3(256), 0, (cudaStream_t) stream, s);
+    check("stage_host_kv");
 }
 
 size_t attn_scratch_floats(int rows, int n_head, int hd) { return (size_t) rows * n_head * kMaxChunks * (hd + 2); }

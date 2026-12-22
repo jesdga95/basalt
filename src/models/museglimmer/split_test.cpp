@@ -122,6 +122,8 @@ int main() {
     check(s.layer.size() == 4 && s.layer[0] == layer_alloc + 2 * cell * 2208,
           "a window layer: its allocated tensors and its ring (128 + 2048, whole 96s)");
     check(s.layer[3] == layer_alloc + 2 * cell * 4096, "a global layer: its allocated tensors and its cells at the context");
+    const basalt::model::SplitSpec sh = split_spec_of(p, 4096, KvType::F16, c, 3000, 200, reserve, /*kv_host_vmm=*/true);
+    check(sh.layer[0] == s.layer[0] && sh.layer[3] == layer_alloc, "host-VMM split excludes global KV from VRAM layer bytes while keeping SWA rings");
     check(s.fixed.size() == 2 && s.fixed[0] == 3200 && s.fixed[1] == 200, "the main card's fixed part and each card's own");
     check(s.room[0] == 100000 && s.room[1] == 50000, "card 0 keeps reserve only (no extra kSplitMargin) and card 1 keeps kSplitMargin");
 

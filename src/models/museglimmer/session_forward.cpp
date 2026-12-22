@@ -163,8 +163,53 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
         p.q_out = x.qp;
         p.kv = kv_segs(l);
         p.tree = tree ? x.tree : nullptr;
-        p.warm_keys = kWarmKeys;
+        p.warm_keys = (m_.kv_host_vmm() && s.window == 0) ? 0 : kWarmKeys;
         attn_prep(p, rows, st);
+        if (m_.kv_host_vmm() && s.window == 0) {
+            const int64_t cb = (int64_t) kv_cell_bytes(p.kv_type, s.n_kv, s.hd);
+            if (p.kv.at.n == 0) {
+                void* k_dst = alone() ? x.prompt.stage_k() : x.kv_k;
+                void* v_dst = alone() ? x.prompt.stage_v() : x.kv_v;
+                const int64_t max_cells = alone() ? m_.context() : (int64_t) (x.kv_cap_bytes / (uint64_t) cb);
+                if (k_dst && v_dst && max_cells > 0) {
+                    StageHostKv sk;
+                    sk.k_src = p.kv.c[0].k;
+                    sk.v_src = p.kv.c[0].v;
+                    sk.k_dst = k_dst;
+                    sk.v_dst = v_dst;
+                    sk.cell_bytes = cb;
+                    sk.pos = pos;
+                    sk.rows = rows;
+                    sk.tree = p.tree;
+                    sk.max_cells = max_cells;
+                    stage_host_kv(sk, st);
+                    p.kv.c[0].k = k_dst;
+                    p.kv.c[0].v = v_dst;
+                }
+            } else if (x.kv_k && x.kv_v && cb > 0) {
+                const int64_t seg_cap = std::min<int64_t>(full_keys, m_.context());
+                const uint64_t cap_cells = x.kv_cap_bytes / (uint64_t) cb;
+                if ((uint64_t) p.kv.at.n * (uint64_t) seg_cap <= cap_cells) {
+                    for (int k = 0; k < p.kv.at.n; ++k) {
+                        const int seg_rows = p.kv.at.row0[k + 1] - p.kv.at.row0[k];
+                        uint8_t* k_dst = static_cast<uint8_t*>(x.kv_k) + (size_t) k * (size_t) seg_cap * (size_t) cb;
+                        uint8_t* v_dst = static_cast<uint8_t*>(x.kv_v) + (size_t) k * (size_t) seg_cap * (size_t) cb;
+                        StageHostKv sk;
+                        sk.k_src = p.kv.c[k].k;
+                        sk.v_src = p.kv.c[k].v;
+                        sk.k_dst = k_dst;
+                        sk.v_dst = v_dst;
+                        sk.cell_bytes = cb;
+                        sk.pos = pos + p.kv.at.row0[k];
+                        sk.rows = seg_rows;
+                        sk.max_cells = seg_cap;
+                        stage_host_kv(sk, st);
+                        p.kv.c[k].k = k_dst;
+                        p.kv.c[k].v = v_dst;
+                    }
+                }
+            }
+        }
         Attn a;
         a.q = x.qp, a.pos = pos, a.gate = x.qg + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m_.layer_kv_type(l);
         a.kv = p.kv;

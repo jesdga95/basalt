@@ -78,6 +78,9 @@ public:
     float* xn_rows() const { return tmp_; }    ///< the next STQ or 8-bit layer's normed input rows [kChunk][E] (fp32)
     void* a4_rows() const { return a4_; }      ///< a product's input rows as NVFP4 (fp4_dense::act_bytes(rows, cols))
     float* gs_rows() const { return gs_; }     ///< and their token scales [kChunk]
+    void* stage_k() const { return tmp_; }
+    void* stage_v() const { return mlp_; }
+    size_t stage_bytes() const { return stage_bytes_; }
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
