@@ -19,24 +19,26 @@ const Kernel& nvfp4_swiglu() {
     return k;
 }
 
-// every window: RS_W rows a block, MW_W row tiles a warp, so a warp's activation loads serve MW_W tiles of weights (the
-// loads, not the products, set a card's power at these widths), the weights staged by tensor copies; past 16 rows two
-// warps split a tile's columns; the same sums in the same order
+// Each warp loads activations for two row tiles and uses the same weight fragments across up to
+// 32 columns. Wider windows use two warps per row tile. Each sum keeps its original K order.
 constexpr int RS_W = 128, MW_W = 2, RS_WG = 64;
 const Kernel& nvfp4_wide(int nt) {
     static const Kernel k1 = make_kernel<F, RS_W, 1, CH, ST, 1, MW_W, 1, true>(),
                         k2 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 1, true>(),
-                        k4 = make_kernel<F, RS_W, 1, CH, ST, 2, MW_W, 2, true>(),
+                        k4 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 1, true>(),
                         k8 = make_kernel<F, RS_W, 1, CH, ST, 4, MW_W, 2, true>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 
-// a SwiGLU pair: 64-row blocks of both matrices, each 128-row scale line read by two blocks
+// Above 8 columns the warp owns matching gate and up tiles. At 17..32 columns one pair per warp
+// keeps eight warps working on the 128-row line. The other paired widths use two pairs per warp.
+// Short windows through 8 columns split the line across two 64-row blocks.
 const Kernel& nvfp4_swiglu_wide(int nt) {
+    constexpr int pair_tiles = 4, pair_stages = 2;
     static const Kernel k1 = make_kernel<F, RS_WG, 2, CH, ST, 1, MW_W, 1, true>(),
-                        k2 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 1, true>(),
-                        k4 = make_kernel<F, RS_WG, 2, CH, ST, 2, MW_W, 2, true>(),
-                        k8 = make_kernel<F, RS_WG, 2, CH, ST, 4, MW_W, 2, true>();
+                        k2 = make_kernel<F, RS_W, 2, CH, pair_stages, 2, pair_tiles, 1, true>(),
+                        k4 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, 2, 1, true>(),
+                        k8 = make_kernel<F, RS_W, 2, CH, pair_stages, 4, pair_tiles, 2, true>();
     return nt > 4 ? k8 : nt > 2 ? k4 : nt > 1 ? k2 : k1;
 }
 

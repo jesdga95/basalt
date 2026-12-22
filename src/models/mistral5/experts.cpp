@@ -10,6 +10,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/peer_direct.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -26,6 +27,8 @@ namespace cpu = kernels::cpu;
 namespace {
 // The doorbell's thread spins this long after its last visit or window, then naps a step at a time until the next.
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
+// A new window wakes the thread. Keep polling for device writes, but less often after a quiet second.
+constexpr std::chrono::milliseconds kIdleAfter{1000}, kIdleNap{20};
 }  // namespace
 
 struct TierExperts::Impl {
@@ -33,10 +36,10 @@ struct TierExperts::Impl {
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    ResidencyState residency;            // on-card count, all_on_card flag, and [layer * n_expert + e] mask
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
-    std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     bool tables = false;
@@ -138,7 +141,7 @@ struct TierExperts::Impl {
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
-            if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+            if (peer_only || e < 0 || e >= n_expert || residency.on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -192,7 +195,8 @@ struct TierExperts::Impl {
             if (now - busy < kSpin) continue;
             std::unique_lock<std::mutex> lk(nap_mu);
             napping.store(true, std::memory_order_seq_cst);
-            nap_cv.wait_for(lk, kNap, [&] {
+            const auto nap = now - busy < kIdleAfter ? kNap : kIdleNap;
+            nap_cv.wait_for(lk, nap, [&] {
                 return wakes.load(std::memory_order_seq_cst) != seen || stop.load(std::memory_order_relaxed) ||
                        ring.load(std::memory_order_acquire) != 0;
             });
@@ -216,6 +220,7 @@ struct TierExperts::Impl {
         const bool incremental = window && tables && same_backing();
         if (incremental && res == seen_res) return true;
         bool changed = !tables;
+        size_t next_on_card = residency.begin_refresh(incremental);
         tables = false;   // a failed rebuild or upload must force a full write on retry
         for (int l = 0; l < n_layers; ++l) {
             const size_t base = (size_t) l * n_expert;
@@ -227,12 +232,14 @@ struct TierExperts::Impl {
                 if (s.dev) t = (unsigned long long) s.dev;
                 else if (!s.peer && !(hb = tier->host_blob(l, e))) {
                     err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
+                    residency.fail();
                     return false;
                 }
                 changed = changed || h_tab[base + e] != t;
                 if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
                 h_tab[base + e] = t;
-                on_card[base + e] = t != 0;
+                const uint8_t on = t != 0 ? 1 : 0;
+                residency.update_entry(base + e, on, incremental, next_on_card);
                 on_peer[base + e] = !s.dev && s.peer;
                 const unsigned long long r = on_peer[base + e] ? 0 : 1;
                 changed = changed || h_tab[tab_n() + base + e] != r;
@@ -240,7 +247,10 @@ struct TierExperts::Impl {
                 blob[base + e] = hb;
             }
         }
-        if (pd && !pd->push(stream, stream == nullptr, err)) return false;
+        if (pd && !pd->push(stream, stream == nullptr, err)) {
+            residency.fail();
+            return false;
+        }
         if (changed) {
             // With no peers the ring table stays all ones after the full upload.
             const size_t words = (incremental && tier->peers().empty() ? 1 : 2) * tab_n();
@@ -248,11 +258,13 @@ struct TierExperts::Impl {
                                                     cudaMemcpyHostToDevice, stream);
             if (ce != cudaSuccess) {
                 err = std::string("mistral5: expert tables: ") + cudaGetErrorString(ce);
+                residency.fail();
                 return false;
             }
         }
         if (incremental) seen_res = res;
         else remember();
+        residency.commit(tab_n(), next_on_card);
         tables = true;
         return true;
     }
@@ -344,7 +356,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.kind.assign((size_t) p.pairs, 0);
     p.uniq.assign((size_t) p.pairs, 0);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
-    p.on_card.assign(tab_n, 0);
+    p.residency.reset(tab_n);
     p.on_peer.assign(tab_n, 0);
     p.layout.resize((size_t) n_layers);
     for (int l = 0; l < n_layers; ++l) {
@@ -407,6 +419,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 }
 
 bool TierExperts::off_card() const { return impl_->off; }
+bool TierExperts::all_on_card() const { return impl_->residency.all_on_card; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
 int32_t* TierExperts::choices(int l, int rows) const { return impl_->d_log + (size_t) l * impl_->log_stride(rows); }
