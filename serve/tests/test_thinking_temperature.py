@@ -89,6 +89,28 @@ class ThinkingTemperatureKeys(unittest.TestCase):
         self.assertNotIn("thinking_temperature", engine.requests[1][1])
         self.assertEqual("".join(e.text for k, e in events if k == "event" and e.kind == "content"), "answer")
 
+    def test_a_reply_of_messages_thinks_at_its_own_temperature(self):
+        # Muse Glimmer opens its thinking itself, as a message to "self" after the header
+        from serve.models.museglimmer import EOM, EOT, MESSAGE, OWN_TOKENS, ROLE, START, MuseGlimmer
+
+        class Tok(ByteTokenizer):
+            SPECIALS = list(OWN_TOKENS)
+
+        class Plain:
+            source = ""
+
+            def render(self, messages, **kwargs):
+                return "prompt"
+        tok = Tok()
+        engine = MockEngine(tok, [" to=self" + MESSAGE + "plan" + EOM + "x" * 40, START + ROLE + " to=user" + MESSAGE + "answer" + EOT])
+        svc = Service(engine, tok, Plain(), dialect=MuseGlimmer())
+        request = {"temperature": 0.2, "thinking_temperature": 0.9}
+        events = list(svc.run(tok.encode("prompt"), True, None, 256, request, threading.Event()))
+        self.assertEqual([s["temperature"] for _, s in engine.requests], [0.9, 0.2])
+        self.assertNotIn("thinking_temperature", engine.requests[1][1])
+        text = {kind: "".join(e.text for k, e in events if k == "event" and e.kind == kind) for kind in ("reasoning", "content")}
+        self.assertEqual(text, {"reasoning": "plan", "content": "answer"})
+
     def test_request_and_default_temperature_get_closing_ids(self):
         for defaults, request, expected in (
             ({}, {"thinking_temperature": 0.9}, (0.9, 37, "12,34")),

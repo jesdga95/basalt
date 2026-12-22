@@ -294,6 +294,7 @@ window.BASALT_LOCALES.ar = {
   "topbar.address": "العنوان",
   "topbar.copyAddress": "نسخ العنوان",
   "topbar.copyModelTitle": "نسخ اسم النموذج",
+  "topbar.copyBuild": "نسخ الإصدار والإيداع",
   "topbar.language": "اللغة",
   "topbar.sleepModel": "سكون",
   "topbar.wakeModel": "إيقاظ",

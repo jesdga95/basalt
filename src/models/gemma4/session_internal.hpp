@@ -171,6 +171,7 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
     // it): its chunks read between the windows, which run on the whole tier
@@ -203,7 +204,8 @@ private:
 
     Gemma4Model& m_;
     const Geometry& g_;
-    cudaStream_t stream_ = nullptr;
+    cudaStream_t stream_ = nullptr, moe_stream_ = nullptr;
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
     std::vector<void*> bufs_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
