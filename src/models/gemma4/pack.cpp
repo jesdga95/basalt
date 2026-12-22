@@ -128,6 +128,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
 
     p.vision = p.file.range("vision/mmproj");
+    p.audio = p.file.range("audio/mmproj");
     if (const Json* hf = meta.get("hf_config")) {
         if (const Json* vc = hf->get("vision_config")) {
             const Json* n = vc->get("default_output_length");

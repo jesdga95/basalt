@@ -266,7 +266,7 @@ Flow Runtime::dispatch() {
         return Flow::next;
     }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
-    if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows
+    if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCM ", 0) == 0 || line.rfind("ENCV ", 0) == 0 || line.rfind("ENCA ", 0) == 0) {   // the in-engine encoder, between requests and windows
         const BusyScope busy_scope("encode");
         enc_command(line);
         return Flow::next;

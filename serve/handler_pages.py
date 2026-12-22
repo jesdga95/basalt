@@ -107,7 +107,7 @@ def page_routes(router, shared):
             props = {"default_generation_settings": {"n_ctx": svc.engine.max_context, "params": params},
                      "total_slots": sum(r.slot_stats()["total"] for r in router.replicas_for(svc)),
                      "model_alias": svc.model, "chat_template": svc.template.source,
-                     "modalities": {"vision": svc.vision is not None, "video": svc.video_on()},
+                     "modalities": {"vision": svc.vision is not None, "video": svc.video_on(), "audio": svc.audio_on()},
                      "models_autoload": hasattr(svc.engine, "restart"),
                      "is_sleeping": not svc.loaded(), "chat_template_caps": {**svc.dialect.caps, **svc.effort_caps()}}
             if getattr(svc.engine, "model_path", None):
@@ -118,7 +118,7 @@ def page_routes(router, shared):
                 props["build_info"] = "basalt " + str(version)
             # "video" only where a video can be read: image input on, a model that reads video, FFmpeg found
             props["basalt"] = {"version": str(version) if version else None,
-                               "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else [])}
+                               "capabilities": list(CAPABILITIES) + (["video"] if svc.video_on() else []) + (["audio"] if svc.audio_on() else [])}
             self._json(200, props)
 
         def _control_body(self) -> bool:

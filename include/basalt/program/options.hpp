@@ -172,6 +172,7 @@ struct CommonOptions {
     bool image_pad_given = false;
     int64_t image_pad_id = model::flag_default::image_pad_id;   ///< --image-pad-id: the prompt token that stands for a picture's rows (--serve)
     int64_t video_pad_id = -1;             ///< the token that stands for a video group's rows: the pack's own, -1 for none
+    int64_t audio_pad_id = -1;             ///< the token that stands for an audio chunk's rows: the pack's own, -1 for none
     /// Stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
     bool generates = true;             ///< false: this run produces no tokens (a model flag says so)
