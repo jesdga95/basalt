@@ -1,6 +1,5 @@
 // src/models/qwen4exp/serve/session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
-#include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
@@ -881,31 +880,6 @@ int Session::prefill_alone_rows() const {
     const int64_t chunk = e_.read_cap();
     if (chunk <= 0 || e_.own_chunk_shortfall(chunk) != std::optional<uint64_t>(0)) return 0;
     return kAloneRows;
-}
-
-bool Session::beside_ok(std::string& why) const {
-    if (read_pictures_) { why = "the read's pictures"; return false; }
-    return e_.read_beside_ok(why, b_, read_from_);
-}
-
-int Session::prefill_beside_rows() const {
-    std::string why;
-    return beside_ok(why) ? 1 : std::numeric_limits<int>::max();
-}
-
-// A chunk under kBesideMinRows runs the experts on another path, with other rounding: a read split beside the windows holds none.
-int Session::prefill_running_min_rows() const {
-    static_assert(kBesideMinRows >= basalt::prefill::Prefill::kStreamAllMinDefault && 2 * kBesideMinRows < kBetweenRows);
-    std::string why;
-    return beside_ok(why) ? kBesideMinRows : 0;
-}
-
-// A read that goes whole stops the windows for all of it: beside them, only a short one does.
-int64_t Session::prefill_between_min_rows() const {
-    std::string why;
-    if (beside_ok(why)) return kBesideOnePartRows;
-    const int w = prefill_window_rows();
-    return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
 }
 
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are

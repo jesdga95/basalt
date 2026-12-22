@@ -1,10 +1,12 @@
 // src/models/qwen4exp/serve/slot_read.cpp - prompt reads a slot's session asks of the engine (batched and short-window
-// reads, pause and loan release).
+// reads, pause and loan release), and how such a read splits beside the windows.
+#include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "prompt_read.hpp"
 #include "session.hpp"
 #include "slot_read.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -309,6 +311,31 @@ bool Engine::read_release(const std::vector<uint32_t>& hist, bool release_own, s
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);
     return ok;
+}
+
+bool Session::beside_ok(std::string& why) const {
+    if (read_pictures_) { why = "the read's pictures"; return false; }
+    return e_.read_beside_ok(why, b_, read_from_);
+}
+
+int Session::prefill_beside_rows() const {
+    std::string why;
+    return beside_ok(why) ? 1 : std::numeric_limits<int>::max();
+}
+
+// A chunk under kBesideMinRows runs the experts on another path, with other rounding: a read split beside the windows holds none.
+int Session::prefill_running_min_rows() const {
+    static_assert(kBesideMinRows >= basalt::prefill::Prefill::kStreamAllMinDefault && 2 * kBesideMinRows < kBetweenRows);
+    std::string why;
+    return beside_ok(why) ? kBesideMinRows : 0;
+}
+
+// A read that goes whole stops the windows for all of it: beside them, only a short one does.
+int64_t Session::prefill_between_min_rows() const {
+    std::string why;
+    if (beside_ok(why)) return kBesideOnePartRows;
+    const int w = prefill_window_rows();
+    return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
 }
 
 }  // namespace basalt::models::qwen4exp::serve
