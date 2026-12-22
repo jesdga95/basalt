@@ -92,6 +92,8 @@ void dump_common(const CommonOptions& o) {
     put("rope.freq_scale", o.rope.freq_scale); put("rope.orig_ctx", o.rope.orig_ctx); put("rope.ext_factor", o.rope.ext_factor);
     put("rope.attn_factor", o.rope.attn_factor); put("rope.beta_fast", o.rope.beta_fast); put("rope.beta_slow", o.rope.beta_slow);
     put("route.tail_skip", o.route.tail_skip); put("route.prior", o.route.prior);
+    put("cvec.files", o.cvec.files); put("cvec.first", o.cvec.first); put("cvec.last", o.cvec.last);
+    put("cvec.mode", o.cvec.mode); put("cvec.single", o.cvec.single);
     std::printf("lossy=[%zu]\n", o.lossy.size());
     for (size_t i = 0; i < o.lossy.size(); ++i)
         std::printf("lossy.%zu=\"%s\" \"%s\"\n", i, o.lossy[i].flag.c_str(), o.lossy[i].effect.c_str());
@@ -119,9 +121,8 @@ void dump_qwen4exp(const basalt::models::qwen4exp::Options& o) {
     put("qwen4exp.adapt_every_given", o.adapt_every_given); put("qwen4exp.peer_exclusive_given", o.peer_exclusive_given); put("qwen4exp.adapt_decay", o.adapt_decay);
     put("qwen4exp.adapt_decay_set", o.adapt_decay_set); put("qwen4exp.prefill_cpu_share", o.prefill_cpu_share); put("qwen4exp.diag_fixed_experts", o.diag_fixed_experts);
     put("qwen4exp.peer_device", o.peer_device); put("qwen4exp.peer_devices", o.peer_devices); put("qwen4exp.adapt_swaps", o.adapt_swaps);
-    put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read); put("qwen4exp.cvec_files", o.cvec_files);
-    put("qwen4exp.cvec_first", o.cvec_first); put("qwen4exp.cvec_last", o.cvec_last); put("qwen4exp.cvec_mode", o.cvec_mode);
-    put("qwen4exp.cvec_single", o.cvec_single); put("qwen4exp.prompt_cache_every", o.prompt_cache_every);
+    put("qwen4exp.adapt_swaps_given", o.adapt_swaps_given); put("qwen4exp.short_read", o.short_read);
+    put("qwen4exp.prompt_cache_every", o.prompt_cache_every);
 }
 #endif
 

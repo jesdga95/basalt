@@ -33,6 +33,9 @@ CASES = [
     ("qwen4exp", ["--prefill", "4096"], None, "qwen4exp.prefill_chunk=4096"),
     ("qwen4exp", ["--control-vector-layer-range", "4", "x"], 2, "--control-vector-layer-range needs an integer within range"),
     ("qwen4exp", ["--cvec-dir", "single:x"], 2, "--cvec-dir needs an integer within range"),
+    ("qwen4exp", ["--cvec-mode", "project", "--vram-reserve-mib", "128"], None, "cvec.mode=0"),   # a value is read once
+    ("qwen4exp", ["--cvec-mode", "bogus"], 2, "--cvec-mode: add or project, got 'bogus'"),
+    ("qwen4exp", ["--control-vector", "/tmp/x.gguf", "--vram-reserve-mib", "128"], None, 'cvec.files.0.file="/tmp/x.gguf"'),
     ("-", ["--prompt-cache", "-4"], None, "prompt_cache=0"),                          # raised to the flag's minimum
     ("qwen4exp", ["--suffix-draft", "-3"], None, "suffix_draft=0"),                   # a minimum some models have
     ("gemma4", ["--suffix-draft", "-3"], None, "suffix_draft=-3"),
