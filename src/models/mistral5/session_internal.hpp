@@ -144,6 +144,11 @@ struct BatchScratch {
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
+    float* r0_logits = nullptr;       // TP=2 striped rank-0 batch logits [rows, V/2]
+    float* r1_logits_host = nullptr;  // TP=2 non-P2P mapped host batch logits [rows, V/2]
+    float* r1_logits_dev0 = nullptr;
+    float* r1_logits_dev1 = nullptr;
+    int32_t* keep0_d = nullptr;       // TP=2 device int32(0): keep_mode = 0 for full batch logits
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
@@ -427,10 +432,11 @@ private:
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
                   bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    const SdsaCache& seg_cache_tp2(int rank, const Seg& sg, int state) const;
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                       const int32_t* pos, bool keys_only, bool xq = false);
+                       const int32_t* pos, bool keys_only, bool xq = false, int state = -1);
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                  const int32_t* pos, int64_t keys, float* out, bool xq = false,
+                  const int32_t* pos, int64_t keys, float* out, bool xq = false, int state = -1,
                   const basalt::kernels::TpSync* barrier = nullptr);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
     void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
@@ -438,6 +444,7 @@ private:
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
     void draft_chain_tp2(int rank, int n, int64_t keys);
+    void draft_rows_tp2(int rank, int rows, int n, int64_t keys);
     // session_tp2_draft.cpp: draft-in-verify, the verify window's MTP rows in one batched step after its head
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
