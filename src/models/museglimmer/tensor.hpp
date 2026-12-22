@@ -39,16 +39,17 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
 /// apart: the driver stages its peer copies too, but queues every lane's in one line, so a second chunk's first copy would
 /// wait for the first chunk's last one.
 struct PromptLane {
+    static constexpr int kParts = 4;                    ///< the MLP's rows cross in parts, each while the next one computes
     static constexpr int kPieces = 16;
     static constexpr size_t kPieceBytes = 4u << 20;     ///< (at least: a send has at most kPieces)
     PromptPath* path[kTensorCards] = {};
     cudaStream_t stream[kTensorCards] = {};
     cudaStream_t copy[kTensorCards] = {};
     cudaEvent_t packed[kTensorCards] = {};              ///< the card's rows to send are ready and its inbox is free
-    cudaEvent_t sent[kTensorCards] = {};                ///< the card's rows are on the other card
+    cudaEvent_t sent[kTensorCards][kParts] = {};        ///< the card's rows are on the other card
     cudaStream_t recv[kTensorCards] = {};               ///< without peer access: the copies in, on the receiving card
     void* stage[kTensorCards] = {};                     ///< and what the card sends, in page-locked memory
-    cudaEvent_t left[kTensorCards][kPieces] = {};       ///< and piece i of it there
+    cudaEvent_t left[kTensorCards][kParts][kPieces] = {};   ///< and piece i of it there
     std::vector<cudaEvent_t> read[kTensorCards];        ///< [layer] the chunk's attention has read the layer's cells
     cudaEvent_t committed = nullptr;                    ///< the chunk's rows are in the drafter's rings
 };
@@ -76,10 +77,13 @@ struct TensorShared {
     ~TensorShared();
     bool init(const MuseGlimmerModel& m, int rows, std::string& err);
     bool init_lanes(const MuseGlimmerModel& m, std::string& err);
-    /// Queues `bytes` at `src` on card `r` to `dst` on the other card behind packed[0] and packed[1]; sent[r] follows them.
-    void send(PromptLane& a, int r, void* dst, const void* src, size_t bytes) const;
-    /// Card `r`'s stream goes on once its last send no longer reads its memory.
-    void wait_left(PromptLane& a, int r) const;
+    /// Queues `bytes` at `src` on card `r` to `dst` on the other card behind packed[0] and packed[1]; sent[r][part] follows
+    /// them. `at`: where the part lies among what the card sends at once (page-locked memory holds it there).
+    void send(PromptLane& a, int r, int part, void* dst, const void* src, size_t at, size_t bytes) const;
+    /// Both cards' streams go on once a part is there and no longer read here.
+    void arrive(PromptLane& a, int part) const;
+    /// Card `r`'s stream goes on once its send of a part no longer reads its memory.
+    void wait_left(PromptLane& a, int r, int part) const;
     bool sync() const;
 };
 
