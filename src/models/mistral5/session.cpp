@@ -409,44 +409,58 @@ Session::~Session() {
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
 // Keep the resident layout intact. With a split, only the index range grows past the prefix.
-bool Session::init_cells(bool mtp, std::string& err) {
+bool Session::init_cells_rank(int rank, core::PooledKv& pk, int64_t& cs, uint8_t*& cells,
+                              std::vector<SdsaCache>& caches, SdsaCache& mtp_cache, bool mtp,
+                              std::vector<void*>& bufs, std::string& err) {
     const auto sizes = cell_sizes(g_, m_.kv_fmt(), mtp);
     const size_t layers = sizes.size() / 2;
-    caches_.resize((size_t) g_.sdsa_layers());
+    caches.resize((size_t) g_.sdsa_layers());
     std::vector<void*> at;
     if (m_.resident() == m_.context()) {
-        cs_ = pk_.add_cells(sizes, m_.context(), at, err);
-        if (!cs_) return false;
-        cells_ = (uint8_t*) at.front();
-        for (size_t i = 0; i < caches_.size(); ++i)
-            caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
-        if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
+        cs = pk.add_cells(sizes, m_.context(), at, err);
+        if (!cs) return false;
+        cells = (uint8_t*) at.front();
+        for (size_t i = 0; i < caches.size(); ++i)
+            caches[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs};
+        if (mtp) mtp_cache = SdsaCache{(uint8_t*) at[2 * caches.size()], (uint8_t*) at[2 * caches.size() + 1], KvFmt::Bf16, cs};
         return true;
     }
     std::vector<void*> idx;
-    const int64_t index_cs = pk_.add_cells(std::vector<uint64_t>(layers, kIdxRowBytes), m_.context(), idx, err);
+    const int64_t index_cs = pk.add_cells(std::vector<uint64_t>(layers, kIdxRowBytes), m_.context(), idx, err);
     if (!index_cs) return false;
     std::vector<uint64_t> kv;
     for (size_t i = 0; i < layers; ++i) kv.push_back(sizes[2 * i]);
-    const int64_t kv_cs = pk_.add_cells(kv, m_.resident(), at, err);
+    const int64_t kv_cs = pk.add_cells(kv, m_.resident(), at, err);
     if (!kv_cs) return false;
-    cells_ = (uint8_t*) idx.front();
-    cs_ = index_cs + kv_cs;
-    page_bytes_ = (size_t) kv_cs * kKvPage;
+    cells = (uint8_t*) idx.front();
+    cs = index_cs + kv_cs;
+    if (rank == 0) page_bytes_ = (size_t) kv_cs * kKvPage;
     const size_t pages = pages_for(m_.context());
     bool ok = true;
-    auto** table = (uint8_t**) alloc(layers * pages * sizeof(uint8_t*), ok);
+    auto** table = (uint8_t**) core::device_take(bufs, layers * pages * sizeof(uint8_t*), ok);
     if (!ok) {
         err = "cannot allocate the mapped KV page table";
         return false;
     }
+    const bool write_tail = (rank == 0);
     for (size_t i = 0; i < layers; ++i) {
-        const bool draft = i == caches_.size();
-        auto& c = draft ? mtp_cache_ : caches_[i];
-        c = SdsaCache{(uint8_t*) at[i], (uint8_t*) idx[i], draft ? KvFmt::Bf16 : m_.kv_fmt(), kv_cs,
-                      index_cs, (int) m_.resident(), table + i * pages};
+        const bool draft = i == caches.size();
+        auto& c = draft ? mtp_cache : caches[i];
+        const KvFmt fmt = draft ? KvFmt::Bf16 : m_.kv_fmt();
+        auto* tail_data = (uint8_t*) core::device_take(bufs, (size_t) kKvTailSlots * kv_row_bytes(fmt), ok);
+        auto* tail_tags = (int32_t*) core::device_take(bufs, (size_t) kKvTailSlots * sizeof(int32_t), ok);
+        if (!ok || cudaMemset(tail_tags, 0xff, (size_t) kKvTailSlots * sizeof(int32_t)) != cudaSuccess) {
+            err = "cannot allocate the streamed KV tail cache";
+            return false;
+        }
+        c = SdsaCache{(uint8_t*) at[i], (uint8_t*) idx[i], fmt, kv_cs, index_cs, (int) m_.resident(),
+                      table + i * pages, nullptr, tail_data, tail_tags, write_tail};
     }
     return true;
+}
+
+bool Session::init_cells(bool mtp, std::string& err) {
+    return init_cells_rank(0, pk_, cs_, cells_, caches_, mtp_cache_, mtp, bufs_, err);
 }
 
 bool Session::init(std::string& err) {

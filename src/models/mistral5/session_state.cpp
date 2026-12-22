@@ -41,19 +41,33 @@ size_t Session::layer_offset(int layer) const {
 
 bool Session::grow_tail(int64_t positions, std::string& err) {
     const size_t layers = caches_.size() + (mtp_cache_.pages ? 1 : 0);
+    const bool tp2 = m_.tp2();
+    const unsigned int flags = cudaHostAllocMapped | (tp2 ? cudaHostAllocPortable : 0u);
     while (mapped_.size() < pages_for(positions)) {
-        uint8_t *page = nullptr, *dev = nullptr;
-        cudaError_t e = cudaHostAlloc((void**) &page, page_bytes_, cudaHostAllocMapped);
+        uint8_t *page = nullptr, *dev = nullptr, *dev1 = nullptr;
+        cudaError_t e = cudaHostAlloc((void**) &page, page_bytes_, flags);
         if (e == cudaSuccess) {
             mapped_.push_back(page);
             std::memset(page, 0, page_bytes_);
             e = cudaHostGetDevicePointer((void**) &dev, page, 0);
             mapped_dev_.push_back(dev);
         }
+        const size_t slot = mapped_.size() - 1;
         for (size_t i = 0; e == cudaSuccess && i < layers; ++i) {
             auto& c = i == caches_.size() ? mtp_cache_ : caches_[i];
             uint8_t* p = dev + layer_offset((int) i);
-            e = core::device_copy(c.pages + mapped_.size() - 1, &p, sizeof p, cudaMemcpyHostToDevice);
+            e = core::device_copy(c.pages + slot, &p, sizeof p, cudaMemcpyHostToDevice);
+        }
+        if (tp2 && e == cudaSuccess) {
+            m_.tp_worker().run([&] {
+                e = cudaHostGetDevicePointer((void**) &dev1, page, 0);
+                r1_.mapped_dev.push_back(dev1);
+                for (size_t i = 0; e == cudaSuccess && i < layers; ++i) {
+                    auto& c = i == r1_.caches.size() ? r1_.mtp_cache : r1_.caches[i];
+                    uint8_t* p = dev1 + layer_offset((int) i);
+                    e = core::device_copy(c.pages + slot, &p, sizeof p, cudaMemcpyHostToDevice);
+                }
+            });
         }
         if (e != cudaSuccess) {
             err = std::string("cannot map a KV page: ") + cudaGetErrorString(e);
@@ -68,7 +82,20 @@ void Session::trim_tail(int64_t positions) {
         cudaFreeHost(mapped_.back());
         mapped_.pop_back();
         mapped_dev_.pop_back();
+        if (!r1_.mapped_dev.empty()) r1_.mapped_dev.pop_back();
     }
+}
+
+void Session::clear_tail_tags(int rank, cudaStream_t st, bool async) {
+    const auto& cs = rank == 0 ? caches_ : r1_.caches;
+    const auto& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
+    const auto clr = [&](int32_t* tags) {
+        if (!tags) return;
+        if (async) cudaMemsetAsync(tags, 0xff, (size_t) kKvTailSlots * sizeof(int32_t), st);
+        else cudaMemset(tags, 0xff, (size_t) kKvTailSlots * sizeof(int32_t));
+    };
+    for (const auto& c : cs) clr(c.tail_tags);
+    clr(mc.tail_tags);
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
@@ -273,6 +300,7 @@ void Session::kv_trim(int64_t positions) {
     }
     pk_.trim(positions, m_.kv_pool());
     trim_tail(positions);
+    clear_tail_tags(0, stream_, true);
     backed_ = positions;
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
 }
@@ -361,6 +389,7 @@ std::string Session::kv_pool_line() const {
                       (double) p0.free() / 1048576.0, (double) p1.free() / 1048576.0,
                       (double) p0.budget() / 1048576.0, (double) p1.budget() / 1048576.0,
                       (double) pk_.backing() / 1048576.0, (double) r1_.pk.backing() / 1048576.0);
+        if (page_bytes_) return std::string(line) + ", shared mapped KV " + std::to_string(mapped_.size() * page_bytes_ / 1048576) + " MiB";
         return line;
     }
     const core::KvPool& p = m_.kv_pool().pool;
@@ -565,8 +594,21 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
     cells_valid_ = 0;
+    if (m_.tp2()) {
+        bool ok1 = false;
+        m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+        if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
+        if (!image.transfer(kv, positions, r1_.cells, &r1_.caches, &r1_.mtp_cache,
+                            [&](auto&& fn) { m_.tp_worker().run(std::forward<decltype(fn)>(fn)); }))
+            return {model::Status::Error, "mistral5: writing the cells back failed"};
+        clear_tail_tags(0, nullptr, false);
+        m_.tp_worker().run([&] { clear_tail_tags(1, nullptr, false); });
+        cells_valid_ = positions;
+        return {};
+    }
     if (!image.transfer(kv, positions))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
+    clear_tail_tags(0, nullptr, false);
     cells_valid_ = positions;
     return {};
 }

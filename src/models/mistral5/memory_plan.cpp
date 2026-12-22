@@ -126,6 +126,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
     } else if (req.vision) {
         p.why = "mistral5: --gpu-mode tensor does not support --vision";
+    } else if (req.kv_resident < 0) {
+        p.why = "mistral5: --kv-resident must be >= 0";
     } else if (req.kv_floor != 0) {
         p.why = "mistral5: --kv-pool N|full is not supported with mistral5";
     } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
@@ -192,13 +194,17 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
+    const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, 0);
     const int vr = verify_window_rows(req, drafts);
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));
 
-    // plan_tp2's sums: each card's KV cells and slot state, its logits and its window scratch
-    const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want + (4ull << 20);
+    // plan_tp2's sums: each card's KV cells (index + resident K/V prefix) and slot state, its logits and its window scratch
+    const uint64_t kv_b = g.sdsa_layers() * kv_row_bytes(kv) + (mtp ? kv_row_bytes(KvFmt::Bf16) : 0);
+    const int64_t offload = std::max<int64_t>(0, want - sz.resident);
+    const uint64_t cells = cell_bytes(lg, kv, mtp) * (uint64_t) want - kv_b * (uint64_t) offload + (4ull << 20);
+    const uint64_t tail_cache = sz.resident < want ? kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
     const uint64_t slot_fixed = tp_slot_bytes(lg, mtp, vr);
     const uint64_t logits[2] = {(uint64_t) vr * (uint64_t) (V + V / 2) * 4, (uint64_t) vr * (uint64_t) (V / 2) * 4};
     const uint64_t scratch[2] = {batch_bytes(lg, 0, vr, want, true, true, false), batch_bytes(lg, 0, vr, want, false, true, false)};
@@ -214,7 +220,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         slot = std::max(slot, (e.blob_bytes + 255) / 256 * 256);
     }
     const uint64_t lendable =
-        (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
+        (sz.resident == want && want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
          !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
             ? cell_bytes(lg, kv, mtp) * (uint64_t) (want - kDefaultContext)
             : 0;
@@ -230,8 +236,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.weights = d.bytes[r];
         c.kv = cells - lendable + slot_fixed;
         c.kv_full = cells + slot_fixed;
-        c.kv_per_token = cell_bytes(lg, kv, mtp);
-        c.workspace = logits[r] + scratch[r] + vhead_scr;
+        c.kv_per_token = sz.kv_per_token;
+        c.workspace = logits[r] + scratch[r] + vhead_scr + tail_cache;
         c.runtime = kContextBytes + kTensorLinkBytes + (side - floor);
         const uint64_t at_open = c.free > c.weights + kContextBytes + kTensorLinkBytes ? c.free - c.weights - kContextBytes - kTensorLinkBytes : 0;
         const uint64_t need_full = c.kv_full + c.workspace;
@@ -249,7 +255,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.cards.push_back(c);
     }
     if (const TensorRef* t = pk.find("token_embd")) p.host.pinned += t->bytes;
-    p.host.pinned += TpPromptPath::host_bytes(vr);
+    p.host.pinned += TpPromptPath::host_bytes(vr) + sz.host_tail;
     platform::HostMemory hm;
     const uint64_t pin = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
     const bool store_mtp = layers == g.n_moe + 1;

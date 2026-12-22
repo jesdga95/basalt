@@ -88,6 +88,8 @@ struct SpCtx {
     float* rgs;
     float* rgconv;
     const std::vector<SdsaCache>& caches;
+    const std::vector<uint8_t*>* mapped_dev = nullptr;
+    size_t kv_layer_step = 0;
     int cur = 0;   // the plane holding the current consumer's input
     bool hold_stage = false;     // multi-pass: a later chunk still runs this block's experts from the staging slot
     bool own_proj_done = false;  // the next GDP in-proj / SDSA qkv of own slices is already in w.proj
@@ -451,7 +453,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
                     run_lat_up);
     } else {
         const SdsaWeights& sw = b.sdsa;
-        const SdsaCache& sc = c.caches[(size_t) b.state];
+        SdsaCache sc = c.caches[(size_t) b.state];
         const int64_t qd = (int64_t) g.n_head * g.head_dim, ld = sw.qkv.rows;
         const int H = g.idx_heads;
         const bool qkv_in_routed = ld <= E;
@@ -475,6 +477,18 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         float* q_panels = nullptr;
         prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack, (size_t) w.R * (size_t) kSpIdxPackBytes,
                               k_panels, q_panels, st);
+        const int64_t tail = c.pos_end - sc.resident;
+        if (sc.pages && tail > 0) {
+            tp_barrier(c.m.tp_dec(c.rank), st);
+            if (w.kv_stage && c.mapped_dev && tail <= (int64_t) nr * g.top_k) {
+                const int64_t first = w.kv_stage_layer == b.state ? w.kv_stage_end : 0;
+                stage_kv_rows(w.kv_stage, *c.mapped_dev, (size_t) b.state * c.kv_layer_step, kv_row_bytes(sc.fmt),
+                              first, tail, st);
+                w.kv_stage_layer = b.state;
+                w.kv_stage_end = tail;
+                sc.staged = w.kv_stage;
+            }
+        }
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
         const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));

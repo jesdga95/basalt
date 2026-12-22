@@ -104,11 +104,12 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
             z.lendable = full_row * (uint64_t) (context - kDefaultContext);
     }
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+    const uint64_t tail_cache = z.resident < context ? (uint64_t) z.slots * kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
     const uint64_t state_slack = kv_host_vmm ? (uint64_t) z.slots * (4ull << 20) : 0;
     const uint64_t all_states = (uint64_t) z.slots * state + state_slack;
     z.pool = z.cells + all_states;
     const uint64_t need_states = kv_host_vmm ? all_states : core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen);
-    z.need = z.cells + need_states + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    z.need = z.cells + need_states + tail_cache + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     uint64_t one_each = 0;
     for (const ExpertLayer& el : layers) {
         const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;

@@ -406,6 +406,7 @@ private:
         uint8_t* cells = nullptr;
         std::vector<SdsaCache> caches;
         SdsaCache mtp_cache;
+        std::vector<uint8_t*> mapped_dev;
         float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr;
         float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
         float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
@@ -429,7 +430,8 @@ private:
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
                        const int32_t* pos, bool keys_only, bool xq = false);
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                  const int32_t* pos, int64_t keys, float* out, bool xq = false);
+                  const int32_t* pos, int64_t keys, float* out, bool xq = false,
+                  const basalt::kernels::TpSync* barrier = nullptr);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
     void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);
@@ -505,8 +507,11 @@ private:
     std::vector<uint8_t*> mapped_, mapped_dev_;
     size_t page_bytes_ = 0;
     bool init_cells(bool mtp, std::string& err);
+    bool init_cells_rank(int rank, core::PooledKv& pk, int64_t& cs, uint8_t*& cells, std::vector<SdsaCache>& caches,
+                         SdsaCache& mtp_cache, bool mtp, std::vector<void*>& bufs, std::string& err);
     bool grow_tail(int64_t positions, std::string& err);
     void trim_tail(int64_t positions);
+    void clear_tail_tags(int rank, cudaStream_t st, bool async);
     size_t pages_for(int64_t positions) const;
     size_t layer_offset(int layer) const;
     CellImage cell_image() const;

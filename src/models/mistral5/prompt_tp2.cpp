@@ -495,6 +495,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
         const bool fp8_ag = tp_->fp8_ag;
 
         try {
+            p.w.kv_stage_layer = -1;
             int first_moe_bi = -1;
             for (int i = 0; i < (int) blocks.size(); ++i)
                 if (blocks[(size_t) i].moe.layer >= 0) { first_moe_bi = i; break; }
@@ -751,7 +752,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     shared_done = attn_did_sl && slice_shared;
                 } else {
                     const SdsaWeights& sw = b.sdsa;
-                    const SdsaCache& sc = caches[(size_t) b.state];
+                    SdsaCache sc = caches[(size_t) b.state];
                     const int64_t qd = (int64_t) g.n_head * g.head_dim, ld = sw.qkv.rows, kwr = sw.idx_kw.rows;
                     const int H = g.idx_heads;
                     mx8_pf(p, sw.qkv, w.xa, nr, w.proj, st);
@@ -764,6 +765,18 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     uint32_t* k_panels = nullptr;
                     float* q_panels = nullptr;
                     prepare_tp_idx_panels(g, w, sc, pos_end, w.qf, nr, H, nullptr, 0, k_panels, q_panels, st);
+                    const int64_t tail = pos_end - sc.resident;
+                    if (sc.pages && tail > 0) {
+                        tp_barrier(m_.tp_dec(rank), st);
+                        if (w.kv_stage && tail <= (int64_t) nr * g.top_k) {
+                            const int64_t first = w.kv_stage_layer == b.state ? w.kv_stage_end : 0;
+                            stage_kv_rows(w.kv_stage, rank == 0 ? sess.mapped_dev_ : sess.r1_.mapped_dev,
+                                          sess.layer_offset(b.state), kv_row_bytes(sc.fmt), first, tail, st);
+                            w.kv_stage_layer = b.state;
+                            w.kv_stage_end = tail;
+                            sc.staged = w.kv_stage;
+                        }
+                    }
                     const float scale = 1.0f / std::sqrt((float) g.head_dim);
                     const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
                     const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(kb, 1)));
@@ -808,6 +821,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
             };
 
             SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, 0, rgs, rgconv, caches};
+            c.mapped_dev = rank == 0 ? &sess.mapped_dev_ : &sess.r1_.mapped_dev;
+            c.kv_layer_step = (size_t) kKvPage * kv_row_bytes(m_.kv_fmt());
             if (sp && !sp_run_blocks(c, blocks, pf_start_bi, sp_plans, sp_kbs, sp_pos_ends, sync_stop, er)) return false;
             for (int bi = 0; !sp && bi < (int) blocks.size(); ++bi) {
                 if (sync_stop()) {

@@ -2,6 +2,8 @@
 // block-scaled FP8 sliced-AR stream_step_fp8_halves and rms_norm_fp8_halves_kshard).
 #include "basalt/models/mistral5/kernels.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/tp_allreduce.hpp"
+#include "basalt/kernels/tp_sync.cuh"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
 #include "q8_1_put.cuh"
 
@@ -892,7 +894,7 @@ void idx_prepare_unpack(const uint8_t* packed, const int32_t* pos, int rows, int
                         float* qf, float* qw, void* stream) {
     if (rows <= 0) return;
     if (heads < 0 || heads > 4) throw std::runtime_error("mistral5 idx_prepare_unpack: heads must be 0..4");
-    const int64_t cs = c.cs ? c.cs : (int64_t) kIdxRowBytes;
+    const int64_t cs = idx_stride(c);
     bk::launch_pdl(idx_prepare_unpack_kernel, dim3(rows), dim3(32 * (heads + 1)), 0, (cudaStream_t) stream, packed, pos,
                    heads, c.idx, cs, qf, qw);
     check("idx_prepare_unpack");
@@ -937,6 +939,27 @@ void gdp_gate_norm_mxfp8(const float* x, const float* gate, int64_t ld, const fl
     bk::launch_pdl(gdp_gate_norm_mxfp8_kernel, grid, dim3(kGateNormWarps * 32), 0, (cudaStream_t) stream, x, gate, ld, w,
                    eps, rows, s.heads, codes, scales);
     check("gdp_gate_norm_mxfp8");
+}
+
+__global__ void __launch_bounds__(32)
+tp_barrier_kernel(uint64_t* my_epoch, uint64_t* my_sig, uint64_t* peer_sig,
+                  const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    bk::pdl_wait();
+    if (threadIdx.x == 0) {
+        const uint64_t ep = *my_epoch + 1;
+        *my_epoch = ep;
+        __threadfence_system();
+        bk::tp_detail::st_release_sys_u64(peer_sig, ep);
+        bk::tp_detail::spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+    }
+}
+
+void tp_barrier(const basalt::kernels::TpSync& sync, void* stream) {
+    if (!sync.my_epoch || !sync.my_sig || !sync.peer_sig)
+        throw std::runtime_error("mistral5 tp_barrier: uninitialized TpSync");
+    bk::launch_pdl(tp_barrier_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream, sync.my_epoch, sync.my_sig,
+                   sync.peer_sig, sync.d_abort, sync.d_timeout);
+    check("tp_barrier");
 }
 
 }  // namespace basalt::models::mistral5

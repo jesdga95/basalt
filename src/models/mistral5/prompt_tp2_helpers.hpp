@@ -13,6 +13,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
+#include "models/mistral5/kv_stage.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -190,6 +191,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const int64_t xb_sl_cap = sp ? sl_cap : std::min<int64_t>(R, 4096);
     p.xb_slice = (uint16_t*) a((size_t) xb_sl_cap * E * 2);
     p.blas_ws = a(kBlasWorkspace);
+    if (m.tail_bytes()) p.w.kv_stage = (uint8_t*) a(m.tail_bytes());
     if (sp) {
         p.sp_plane[0] = a(sp_plane_bytes(R, E));
         p.sp_plane[1] = a(sp_plane_bytes(R, E));
@@ -721,6 +723,7 @@ inline void warm_tp_exchange(Mistral5Model& m, TpRankPf& rk0, TpRankPf& rk1) {
         const cudaStream_t st = m.stream(r);
         const bk::TpSync& sync = m.tp_pf(r);
         cudaMemsetAsync(p.w.upd, 0, (size_t) W * E * 4, st);
+        tp_barrier(m.tp_dec(r), st);
         if (bk::tp_sliced_bf16_fits(sync, W, LT)) {
             const bk::TpSlicedBf16 sl = bk::tp_sliced_begin_bf16(p.w.upd, W, LT, sync, st);
             for (int s = 0; s < sl.slices; ++s) {
