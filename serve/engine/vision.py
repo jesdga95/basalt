@@ -25,6 +25,7 @@ VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
 IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
+IMAGE_MIN_PIXELS = 1024                         # the smallest --vision-max-pixels cap
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
 VIDEO_REQUEST_BYTES = 1 << 30                   # one request's videos, as read
@@ -175,6 +176,7 @@ class Vision:
     mode = "cpu"
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True, owns_log: bool = False):
+        self.max_pixels = int(cfg.get("vision_max_pixels", 0) or 0)   # 0: no cap (--vision-max-pixels)
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
         self.mode = "gpu" if cfg.get("gpu") else "cpu"
@@ -343,7 +345,7 @@ class Vision:
                 if hit:
                     data = raw
                 else:
-                    data = self.normalize(raw)
+                    data = self.normalize(raw, getattr(self, "max_pixels", 0))
                     if data is not raw and rkey is not None and lock is not None and raw_keys is not None:
                         nkey = hashlib.sha256(data).hexdigest()[:32]
                         with lock:
@@ -369,10 +371,13 @@ class Vision:
             return False
 
     @staticmethod
-    def normalize(data: bytes) -> bytes:
+    def normalize(data: bytes, max_pixels: int = 0) -> bytes:
         """Formats the decoder reads pass through; others are converted to PNG. A JPEG with an EXIF Orientation
         other than 1 is turned upright first (needs Pillow). An image past IMAGE_MAX_PIXELS is refused before its
-        pixels are loaded; the decoder enforces the same budget for the formats it reads itself."""
+        pixels are loaded. With max_pixels set (--vision-max-pixels), an image past it is scaled down first."""
+        if max_pixels:
+            from serve.engine.vision_image import capped
+            return capped(data, max_pixels)
         jpeg = data[:3] == b"\xff\xd8\xff"
         if (jpeg and not Vision._exif_rotated(data)) or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:2] == b"BM" or \
                 data[:6] in (b"GIF87a", b"GIF89a"):
@@ -565,7 +570,7 @@ class Vision:
                     self._pin(nkey, pins)
                     return self._carried(nkey, blob)
         if nkey is not None:
-            data = self.normalize(data)
+            data = self.normalize(data, getattr(self, "max_pixels", 0))
             key = hashlib.sha256(data).hexdigest()[:32]
         else:
             key = rkey
@@ -716,6 +721,7 @@ class EngineVision(Vision):
         self.cache: dict[str, tuple[Path, int, int, str]] = {}
         self.cache_bytes = 0
         self.media_cache = bool(cfg.get("media_cache", False))
+        self.max_pixels = int(cfg.get("vision_max_pixels", 0) or 0)   # 0: no cap (--vision-max-pixels)
         self._verified_blobs: dict[str, bytes] = {}
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}
@@ -783,7 +789,7 @@ class EngineVision(Vision):
                 else:
                     keys.append(None)
                     need_norm.append((i, data, rkey))
-        normalized = [(i, rkey, self.normalize(data)) for i, data, rkey in need_norm]
+        normalized = [(i, rkey, self.normalize(data, getattr(self, "max_pixels", 0))) for i, data, rkey in need_norm]
         with self.lock:
             for i, rkey, data in normalized:
                 key = hashlib.sha256(data).hexdigest()[:32]

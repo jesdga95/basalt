@@ -426,6 +426,8 @@ last bits of the logits, so a greedy answer can fork after some tokens (`dynamic
 | `dynamic` | inside the engine, on the main GPU | none at rest (some pinned RAM) | GPU encode |
 | `cpu` | sidecar on the CPU | none | much slower |
 
+`--vision-max-pixels N` (config: `"vision-max-pixels"` in a model entry or `engine`; `0` = off, default) scales images larger than `N` pixels down proportionally through Pillow before encoding, while images at or below `N` pass through unchanged. The 64-megapixel pre-decode limit still refuses larger headers before pixels are decoded.
+
 `--vision-exe PATH` (config: `"vision-exe"` in a model entry) names the sidecar executable of a GPU-number or `cpu` mode; the
 default is `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary.
 

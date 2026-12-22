@@ -709,6 +709,19 @@ def vision_setting(text: str) -> str:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def vision_max_pixels(text: str) -> int:
+    """argparse type: an image pixel cap, 0 (off) or a whole number from 1024 to 64 megapixels."""
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"expected 0 or a whole number from 1024 to 67108864, not {text!r}") from None
+    if n != 0 and not 1024 <= n <= 64 << 20:
+        raise argparse.ArgumentTypeError(
+            f"expected 0 or a whole number from 1024 to 67108864, not {n}")
+    return n
+
+
 def image_url_host(text: str) -> str:
     """argparse type: HOST or HOST:PORT an image URL from another machine may name."""
     try:
@@ -795,7 +808,8 @@ def video_tokens(text: str) -> int:
 
 # the converters a server option's `type` names in the flag table
 CONVERTERS = {"int": int, "float": float, "lower": str.lower, "running-count": running_count, "kv-pool": kv_pool_setting,
-              "vision": vision_setting, "image-url-host": image_url_host, "budget": budget_count, "answer-room": answer_room,
+              "vision": vision_setting, "vision-max-pixels": vision_max_pixels, "image-url-host": image_url_host,
+              "budget": budget_count, "answer-room": answer_room,
               "cost": cost_rate, "video-tokens": video_tokens}
 ACTIONS = {"switch": "store_true", "append": "append", "on-off": argparse.BooleanOptionalAction}
 

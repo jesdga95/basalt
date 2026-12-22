@@ -38,6 +38,7 @@ from serve.config import (  # noqa: E402
     server_options,
     split_engine_extras,
     vision_setting,
+    vision_max_pixels,
     video_tokens,
 )
 from serve import flag_table  # noqa: E402
@@ -752,6 +753,8 @@ class EveryOption(unittest.TestCase):
             return "1"
         if act.type is video_tokens:
             return 1024
+        if act.type is vision_max_pixels:
+            return 2048
         if act.type is float or act.type is cost_rate:   # --cost-*: a price per million tokens
             return 0.25
         if act.dest in SAMPLING_KEYS:                      # the model file's checks apply

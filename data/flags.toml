@@ -487,6 +487,9 @@ vision.doc = {type = "`off`, `dynamic`, `cpu`, GPU number", default = "`off`", t
 vision-exe.flag = {value = "PATH", scope = "entry"}
 vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
 vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
+vision-max-pixels.flag = {value = "N", type = "vision-max-pixels", default = 0, scope = "entry"}
+vision-max-pixels.help = "scale images larger than N pixels down proportionally before encoding (0 = off, default; or 1024..67108864); images at or below N pass through unchanged. Needs Pillow; the 64-megapixel pre-decode limit still applies"
+vision-max-pixels.doc = {type = "`0` (off) or `1024` to `67108864`", default = "`0` (off)", text = "Scale images larger than `N` pixels down proportionally before encoding (needs Pillow); images at or below `N` pass through unchanged. The 64-megapixel pre-decode limit still applies. [running](../running.md#vision---vision)"}
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}

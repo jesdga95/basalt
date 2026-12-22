@@ -13,8 +13,8 @@ TYPES = {
     "engine": {"string", "int", "i64", "f64", "count", "choice", "custom"},
     "bench": {"string", "int", "choice", "custom"},
     "launcher": {"string"},
-    "server": {"int", "float", "lower", "sampling", "running-count", "kv-pool", "vision", "image-url-host", "budget",
-               "answer-room", "cost", "video-tokens"},
+    "server": {"int", "float", "lower", "sampling", "running-count", "kv-pool", "vision", "vision-max-pixels",
+               "image-url-host", "budget", "answer-room", "cost", "video-tokens"},
 }
 FLAG_KEYS = {
     "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
