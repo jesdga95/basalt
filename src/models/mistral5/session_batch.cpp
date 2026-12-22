@@ -9,6 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 
@@ -20,6 +21,10 @@ model::BatchShared& Session::batch_shared() { return m_.batch().shared; }
 
 // The session's last window settled and its prompt's room back, as a window of its own starts.
 bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
+    if (m_.tp2()) {   // a tensor pair runs one slot: its windows are the session's own (decode_window)
+        err = "--gpu-mode tensor runs no batch windows";
+        return false;
+    }
     if (stale_ && r.pos > 0) {
         err = "a failed read left the conversation's state unknown: start it over";
         return false;
@@ -57,7 +62,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
     }
-    key.push_back(any_head_ ? 1u : 0u);
+    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;

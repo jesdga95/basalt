@@ -165,14 +165,16 @@ struct Bump {
 };
 
 // The MTP chain's scratch (one row), shared by the sessions.
+// Without `need_logits` no head logits or their log probabilities' scratch, without `need_screen` no head screen scratch.
 template <class A>
-void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a) {
+void lay_drafts(Drafts& d, const Geometry& g, int64_t context, A&& a, bool need_screen = true, bool need_logits = true) {
     lay_work(d.w, g, 1, context, a);
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t E = g.n_embd;
-    d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E), d.logits = f(g.n_vocab);
-    d.lp_scr = f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab));
-    d.screen = a(bk::mx_screen_scratch_bytes(g.n_vocab));
+    d.hin = f(E), d.cat = f(2 * E), d.x = f(E), d.res = f(E);
+    d.logits = need_logits ? f(g.n_vocab) : nullptr;
+    d.lp_scr = need_logits ? f((int64_t) bk::row_logprobs_scratch_floats(1, g.n_vocab)) : nullptr;
+    d.screen = need_screen ? a(bk::mx_screen_scratch_bytes(g.n_vocab)) : nullptr;
 }
 // ... and each session's own: its chain's positions and tokens, its picks' log probabilities.
 template <class A>
@@ -245,7 +247,8 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
 }
 
-uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context) {
+uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool need_lp, bool need_draft_screen,
+                     bool need_draft_logits) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -255,8 +258,8 @@ uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t conte
     Work w;
     lay_work(w, g, verify_rows, context, count, true);   // a session window's
     Drafts d;
-    lay_drafts(d, g, context, count);
-    count(lp_floats(g, verify_rows) * 4);
+    lay_drafts(d, g, context, count, need_draft_screen, need_draft_logits);
+    if (need_lp) count(lp_floats(g, verify_rows) * 4);
     if (rows > 0) {
         lay_work(w, g, rows, context, count, true);
         count((size_t) rows * g.n_vocab * 4);
@@ -306,13 +309,14 @@ BatchScratch::~BatchScratch() {
     if (picks_h) cudaFreeHost(picks_h);
 }
 
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err) {
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,
+                bool need_lp, bool need_draft_screen, bool need_draft_logits) {
     b.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
     lay_work(b.solo, g, verify_rows, context, a, true);
-    if (mtp) lay_drafts(b.draft, g, context, a);
-    b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
+    if (mtp) lay_drafts(b.draft, g, context, a, need_draft_screen, need_draft_logits);
+    if (need_lp) b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
     if (ok && rows > 0) {
         lay_work(b.w, g, rows, context, a, true);
         b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
@@ -361,28 +365,33 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
 
 // The sessions' one stream, the prompt path and the batch window's scratch.
 bool Mistral5Model::shared_init(std::string& err) {
+    if (tp2_) return shared_init_tp2(err);
     int prio_least = 0, prio_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
     // On one card let the mixer's short kernels run between waves of the routed products.
     // A peer tier keeps the side stream at high priority for its handoffs.
     const bool peer = experts_->peer();
-    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
+    if (cudaStreamCreateWithPriority(&stream_[0], cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&side_[0], cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
-    if (cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess) {
+    if (cudaEventCreateWithFlags(&fork_ev_[0], cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&join_ev_[0], cudaEventDisableTiming) != cudaSuccess) {
         err = "cannot create an event";
         return false;
     }
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
-    batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err);
+    batch_[0] = std::make_unique<BatchScratch>();
+    return batch_init(*batch_[0], geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err);
 }
 
 Session::~Session() {
+    if (m_.tp2()) {
+        destroy_tp2();
+        return;
+    }
     if (stream_) cudaStreamSynchronize(stream_);
     if (backed_ > 0) pk_.trim(0, m_.kv_pool());
     for (cudaEvent_t& e : stage_ev_)
@@ -396,6 +405,7 @@ Session::~Session() {
 void* Session::alloc(size_t bytes, bool& ok) { return core::device_take(bufs_, bytes, ok); }
 
 bool Session::init(std::string& err) {
+    if (m_.tp2()) return init_tp2(err);
     stream_ = m_.stream();   // every session's: a slot's work never runs beside another's on the shared buffers
     side_ = m_.side(), fork_ev_ = m_.fork_ev(), join_ev_ = m_.join_ev();
     for (cudaEvent_t& e : stage_ev_)
@@ -466,6 +476,7 @@ int64_t Session::keys_of(int64_t last) const {
 // The last window's first `kept` rows (its position says how many) into the kept DeltaProduct states, and the MTP
 // block's caches of the positions whose next token is now known.
 bool Session::settle(int64_t pos, std::string& err) {
+    if (m_.tp2()) return settle_tp2(pos, err);
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
