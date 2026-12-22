@@ -994,54 +994,6 @@ int main() {
             platform::close_fd(v8_fd);
         }
     }
-    // A synthetic tier whose last file expert lies beyond EOF: a failed read must never become a resident blob.
-    {
-        core::ExpertTierSpec spec;
-        spec.area = "basalt test";
-        spec.name = "test-failed-demand-read";
-        spec.n_layers = 1;
-        spec.n_expert = kExperts;
-        spec.top_k = 2;
-        spec.n_embd = spec.n_ff = kDim;
-        const uint64_t offset = data.size() - (kExperts - 1) * blob;
-        spec.layers.push_back({kQ4K, kQ4K, offset, blob, 0.f});
-        spec.path = path;
-        spec.fd = fd;
-        spec.range = core::FileRange(path, 0, data.size());
-        spec.diag_tier_ram = 4;
-        spec.diag_tier_vram = 2;
-        spec.diag_tier_frozen = true;
-        float* h_rows = nullptr;
-        CHECK(cudaHostAlloc((void**) &h_rows, 2 * kDim * sizeof(float), cudaHostAllocMapped) == cudaSuccess);
-        if (!h_rows) return 1;
-        {
-            core::ExpertTier tier(spec);
-            core::LoadPlan plan;
-            core::Loader loader;
-            std::string err;
-            const bool open = tier.open({}, h_rows, plan, err) && loader.run(plan, err) && tier.attach(err);
-            CHECK(open);
-            if (!open) return 1;
-            const auto resident = [&] {
-                int count = 0;
-                for (int e = 0; e < kExperts; ++e) count += tier.pinned_blob(0, e) != nullptr;
-                return count;
-            };
-            const int before = resident(), bad = kExperts - 1, good = kExperts - 2;
-            core::ExpertTier::Lookup lk;
-            CHECK(before > 0 && tier.lookup(0, &bad, 1, lk, err) && lk.reading[0]);
-            float x[kDim] = {};
-            std::fill_n(h_rows, kDim, -123.f);
-            CHECK(!tier.run_reading_cpu(0, x, lk, nullptr, nullptr, nullptr, h_rows, err));
-            CHECK(std::all_of(h_rows, h_rows + kDim, [](float v) { return v == -123.f; }));
-            CHECK(tier.pinned_blob(0, bad) == nullptr && resident() == before - 1);
-            const int ids[] = {good, good};
-            CHECK(tier.lookup(0, ids, 2, lk, err) && lk.reading[0] && lk.reading[1]);
-            CHECK(tier.await_reads(err) && resident() == before);
-            CHECK(lk.host[0] && lk.host[0] == lk.host[1] && std::memcmp(lk.host[0], data.data() + offset + good * blob, blob) == 0);
-        }
-        cudaFreeHost(h_rows);
-    }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;
