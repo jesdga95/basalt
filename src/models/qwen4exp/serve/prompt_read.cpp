@@ -141,10 +141,12 @@ bool PromptRead::refill(std::string& e) {
 }
 
 bool Engine::begin_loan_return(PfPart& p, const std::vector<uint32_t>& hist) {
-    // Only the single-slot doorbell path is known to send a temporarily missing expert to the CPU.
+    // Only the doorbell path is known to send a temporarily missing expert to the CPU. A multi-slot server
+    // takes the async return too, but every window then waits for the return's full publication before it
+    // routes (batch.cpp, solo.cpp), so no window sees a temporarily missing expert.
     LoanReturn& job = loan_return_;
     if (!loan_return_ready_ || !loan_part_complete_ || o.reproducible || o.adapt_swaps == 0 ||
-        o.batch > 1 || o.no_pool || o.diag_fixed_experts ||
+        o.no_pool || o.diag_fixed_experts ||
         turns || !stages.empty() || peer.valid() || !xpeers.empty() || !ver.loan_cpu_misses() ||
         d_res == nullptr || p.cache != &xcache || p.own != nullptr || p.lent.empty() ||
         srcp != &src || ba_job || xq_stage != 0 || !pending.empty() || job.state.active() || job.residency_pending)
