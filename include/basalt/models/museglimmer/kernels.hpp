@@ -224,4 +224,36 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// into the logits (`n` apart).
 void softcap_rows(const float* in, int64_t ld_in, int rows, int64_t n, float mult, float cap, float* out, void* stream);
 
+// ---- two-card tensor-parallel exchange (kernels/tp_allreduce.cu) ------------------------------------------------------
+
+struct alignas(128) TpFlag {
+    uint64_t val;
+};
+
+/// One card's end of the exchange. `rx` and `peer_flags` are this card's inbox, `tx` and `my_flags` the other card's: in the
+/// receiving card's VRAM with peer access, else in mapped page-locked memory.
+struct TpLink {
+    float* tx = nullptr;                ///< [2][tile_rows][width] FP32 (this rank writes)
+    const float* rx = nullptr;          ///< [2][tile_rows][width] FP32 (the peer writes)
+    float* bcast_x = nullptr;           ///< [2][tile_rows][width] FP32 (rank 0 -> rank 1)
+    uint16_t* bcast_act = nullptr;      ///< [2][tile_rows][width] BF16 (rank 0 -> rank 1)
+    TpFlag* my_flags = nullptr;         ///< [tile_rows] flags (this rank writes)
+    const TpFlag* peer_flags = nullptr; ///< [tile_rows] flags (the peer writes)
+    uint64_t* gen = nullptr;            ///< [tile_rows] device-local monotonic generation counters
+    uint32_t* err_flag = nullptr;       ///< mapped page-locked timeout flag
+    int tile_rows = 0;                  ///< row slots in an inbox
+    bool bf16_exchange = false;         ///< exchange partial sums as BF16 (prompt prefill)
+};
+
+void tp_broadcast_send(const float* x, const void* act, int rows, int width, const TpLink& link, void* stream);
+void tp_broadcast_recv(float* x, void* act, int rows, int width, const TpLink& link, void* stream);
+void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, float eps, const float* w_next, float eps_next,
+                                void* act, int rows, int width, const TpLink& link, void* stream);
+void tp_allreduce_add_norm(float* x, const float* y_local, const float* w, float eps, int rows, int width, const TpLink& link,
+                           void* stream);
+/// x += rms_norm(y0 + y1, eps) * w: y0 card 0's packed partial
+/// rows (kernels/tp_rows.hpp), y1 card 1's, both in this card's VRAM. The same bits on both.
+void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream);
+void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream);
+
 }  // namespace basalt::models::museglimmer

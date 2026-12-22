@@ -354,6 +354,8 @@ GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& shar
     }
     if (mode == GpuMode::One)
         return refuse("gpu " + shown + " names " + std::to_string(count) + " cards: set gpu-mode to peer, split or tensor; see docs/configuration/gpus.md");
+    if (mode == GpuMode::Tensor && !trim(share_text).empty())
+        return refuse("gpu-share is unavailable with gpu-mode tensor: each card holds an equal half");
     c.mode = mode;
     if (!trim(share_text).empty()) {
         auto shares = parse_gpu_shares(share_text);
@@ -397,7 +399,7 @@ std::string check_gpu_modes(const GpuChoice& c, const std::string& model, const 
             if (takes[i] > 0) runs += (runs.empty() ? "" : " or ") + std::string(names[i]);
         // a model that takes no second card runs on one card only
         if (runs.empty()) return head + " does not run it; it runs on one card";
-        return head + " does not run it" + (c.mode == GpuMode::Tensor ? " (not built)" : "") + "; it runs " + runs;
+        return head + " does not run it; it runs " + runs;
     }
     if ((int) c.cards.size() > most)
         return head + " takes at most " + std::to_string(most) + " cards" +

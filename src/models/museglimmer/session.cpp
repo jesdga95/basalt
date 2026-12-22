@@ -85,7 +85,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, int rows) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -93,7 +93,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq);
+    lay_shared(s, g, std::max(rows, window_rows(sessions)), false, count, false, false, has_stq);
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq));
 }
 
@@ -129,8 +129,10 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
 Session::~Session() {
     if (stream_) cudaStreamSynchronize(stream_);
     split_sync();
+    tensor_sync();
     graphs_.clear();
     split_graphs_.clear();
+    tensor_graphs_.clear();
     for (void* p : bufs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
     for (cudaEvent_t e : stage_ev_)
@@ -148,24 +150,29 @@ bool Session::init(std::string& err) {
     // the caches come from the KV pool as the conversation grows: the global layers' cells side by side in one range of
     // the context, the window layers' rings side by side in one range of the ring; the logits are a fixed region, mapped
     // while the session holds a conversation. On a split each card's layers from its own pool.
+    if (m_.tensor()) tensor_caches_.assign((size_t) g_.n_layers, SegKv{});
     pooled_.clear();
-    pooled_.resize((size_t) m_.cut().cards());
+    pooled_.resize((size_t) m_.cards());
     uint8_t* fixed = (uint8_t*) pooled_[0].add_fixed(pool_fixed_bytes(g_, m_.has_drafter(), m_.verify_rows()), err);
     if (!fixed) return false;
-    for (int card = 0; card < m_.cut().cards(); ++card) {
+    for (int card = 0; card < m_.cards(); ++card) {
         const core::OnDevice on(m_.device_of(card));
         core::PooledKv& pooled = pooled_[(size_t) card];
+        const int l0 = m_.tensor() ? 0 : m_.cut().begin(card);
+        const int l1 = m_.tensor() ? g_.n_layers : m_.cut().end(card);
+        const int n_kv_ov = m_.tensor() ? g_.n_kv / 2 : 0;
         std::vector<void*> full_at, ring_at;
         int64_t full_cs = 0, ring_cs = 0, ring_cap = 0;
         {
             std::vector<uint64_t> full, ring;
-            pool_cells(g_, m_.kv_type(), full, ring, ring_cap, m_.cut().begin(card), m_.cut().end(card));
+            pool_cells(g_, m_.kv_type(), full, ring, ring_cap, l0, l1, n_kv_ov);
             if (!full.empty() && (full_cs = pooled.add_cells(full, m_.context(), full_at, err)) == 0) return false;
             if (!ring.empty() && (ring_cs = pooled.add_cells(ring, ring_cap, ring_at, err)) == 0) return false;
         }
         size_t full_next = 0, ring_next = 0;
-        for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l) {
-            SegKv& c = caches_[(size_t) l];
+        std::vector<SegKv>& dst = m_.tensor() && card == 1 ? tensor_caches_ : caches_;
+        for (int l = l0; l < l1; ++l) {
+            SegKv& c = dst[(size_t) l];
             if (g_.swa[(size_t) l]) {
                 c.cap = ring_cap;
                 c.k = ring_at[ring_next++];
@@ -225,6 +232,7 @@ bool Session::init(std::string& err) {
         m_.shared() = sh_;
     }
     x_ = sh_.get();
+    if (m_.tensor()) return tensor_init(err);
     return !m_.cut().split() || split_init(err);
 }
 

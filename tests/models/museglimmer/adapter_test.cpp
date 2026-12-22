@@ -39,7 +39,8 @@ int main(int argc, char** argv) {
     check(std::strcmp(a->pretokenizer().name, "museglimmer") == 0 && a->pretokenizer().ignore_merges,
           "its own split, ignoring merges as the release's tokenizer.json sets it");
     const program::GpuModes m = a->gpu_modes();
-    check(m.peer == 0 && m.split == 8 && m.tensor == 0 && m.split_main_first, "a split over up to 8 cards, the main card first");
+    check(m.peer == 0 && m.split == 8 && m.tensor == 2 && m.split_main_first,
+          "a split over up to 8 cards (main card first) and tensor over 2");
     const model::KvFormats kf = a->kv_formats();
     check(kf.size() == 4 && std::strcmp(kf[0].name, "fp16") == 0 && std::strcmp(kf[1].name, "fp8") == 0 &&
               std::strcmp(kf[2].name, "int8") == 0 && std::strcmp(kf[3].name, "nvfp4") == 0,

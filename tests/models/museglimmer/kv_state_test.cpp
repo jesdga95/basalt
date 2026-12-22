@@ -2,9 +2,10 @@
 // wrapped the window layers' rings, at --kv int8, fp16 and nvfp4: the drafter still offers its block on the wrapped cache, the
 // saved state is running_bytes() long, restored it saves to the same bytes and decodes the same greedy tokens; filled to
 // within 12 positions of the context end, fewer than a drafter block, the drafter offers nothing and the last positions
-// still decode. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either;
-// pass --split after the pack for the two-card hand-off, stop/resume and fp8 checks. The drafter checks need a pack
-// that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
+// still decode. Needs a Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) and a GPU; exits 77 without either. After
+// the pack, `--split` runs the two-card layer split and `--tensor` the two-card tensor mode instead, both with the
+// stop/resume checks of a read that keeps two chunks in flight and at fp8 too; they exit 77 without two GPUs. The drafter
+// checks need a pack that carries it. The cases follow PierpaoloPernici's community port (its kv_state_test).
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -75,34 +76,34 @@ bool restore(model::ModelSession& s, const std::vector<uint8_t>& bytes, int64_t 
 
 int32_t token_at(int64_t i) { return 1000 + (int32_t) ((i * 7919) % 100000); }
 
-// Compare one pipelined read to the same grid one piece at a time. Stopping between chunks drains the hand-off.
-void split_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
+// Compare one pipelined read to the same grid one piece at a time. Stopping between chunks drains the one in flight.
+void pipelined_read(model::ModelSession& s, const model::PrefillRequest& p, const models::museglimmer::MuseGlimmerModel& m) {
     using models::museglimmer::kChunk;
     const bool drafter = m.has_drafter();
-    const bool ahead = models::museglimmer::split_ahead(m.pack(), m.cut(), drafter);
+    const bool ahead = m.tensor() || models::museglimmer::split_ahead(m.pack(), m.cut(), drafter);
     const auto rings = save(s, p.n_tokens);
     std::vector<core::ConversationKv> cells;
-    need(s.save_cells(cells, p.n_tokens), "save split cells");
+    need(s.save_cells(cells, p.n_tokens), "save cells");
     const auto draft = [&] {
         std::vector<int32_t> ids(15);
         if (drafter) {
             float conf[15]{};
             int n = 0;
-            need(s.draft_begin(1000, p.n_tokens, 15), "split draft_begin");
-            need(s.draft_end(ids.data(), conf, 15, n, {}), "split draft_end");
-            check(n == 15, "full split draft block");
+            need(s.draft_begin(1000, p.n_tokens, 15), "draft_begin");
+            need(s.draft_end(ids.data(), conf, 15, n, {}), "draft_end");
+            check(n == 15, "full draft block");
         }
         return ids;
     };
     const auto expected = draft();
     const auto compare = [&] {
-        check(save(s, p.n_tokens) == rings, "identical split window rings");
+        check(save(s, p.n_tokens) == rings, "identical window rings");
         std::vector<core::ConversationKv> got;
-        need(s.save_cells(got, p.n_tokens), "read split cells");
+        need(s.save_cells(got, p.n_tokens), "read cells");
         check(cells.size() == got.size() && std::equal(cells.begin(), cells.end(), got.begin(), [](const auto& a, const auto& b) {
             return a.k == b.k && a.v == b.v;
-        }), "identical split global cells");
-        if (drafter) check(draft() == expected, "identical split drafts");
+        }), "identical global cells");
+        if (drafter) check(draft() == expected, "identical drafts");
     };
     model::PrefillRequest q = p;
     for (int i = 0; i < p.n_tokens; i += q.n_tokens) {
@@ -121,15 +122,17 @@ void split_read(model::ModelSession& s, const model::PrefillRequest& p, const mo
     int reached = 0;
     q.progress = [&](int n) { reached = n; };
     q.stop = [&] { return reached > 0; };
-    need(s.prefill_chunk(q), "stop a split read");
+    need(s.prefill_chunk(q), "stop a read");
     check(reached == (ahead ? 2 : 1) * kChunk, "only the in-flight chunk drains after a stop");
     q = p;
     q.pos = reached, q.tokens += reached, q.n_tokens -= reached;
-    need(s.prefill_chunk(q), "resume a split read");
+    need(s.prefill_chunk(q), "resume a read");
     compare();
 }
 
-void run(const std::string& pack, const char* kv, bool drafter, bool split) {
+enum class Cards { One, Split, Tensor };
+
+void run(const std::string& pack, const char* kv, bool drafter, Cards cards) {
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     constexpr int kContext = 8192, kPrompt = 6600;   // past a window layer's ring of 4128 cells: the prompt wraps it
     model::LoadRequest req;
@@ -139,9 +142,9 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     req.kv = kv;
     req.draft = drafter;
     req.spec = drafter ? 16 : 0;
-    if (split) {
-        req.gpus.mode = program::GpuMode::Split;
-        req.gpus.given = {0.5, 0.5};
+    if (cards != Cards::One) {
+        req.gpus.mode = cards == Cards::Split ? program::GpuMode::Split : program::GpuMode::Tensor;
+        if (cards == Cards::Split) req.gpus.given = {0.5, 0.5};
         for (int i = 0; i < 2; ++i) {
             model::GpuCards::Card c;
             c.device = c.index = i;
@@ -158,7 +161,7 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     model::ModelSession& s = *started.sessions.front();
     need(s.prepare(), "prepare");
     need(s.kv_back(kContext), "kv_back");
-    const std::string at_kv = std::string(" (--kv ") + kv + ")";
+    const std::string at_kv = std::string(" (") + (cards == Cards::Tensor ? "tensor, " : "") + "--kv " + kv + ")";
     std::vector<int32_t> prompt(kPrompt);
     for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i);
     model::PrefillRequest p;
@@ -166,7 +169,7 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     p.n_tokens = kPrompt - 1;
     p.total_tokens = kPrompt - 1;
     need(s.prefill_chunk(p), "prefill");
-    if (split) split_read(s, p, static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model));
+    if (cards != Cards::One) pipelined_read(s, p, static_cast<const models::museglimmer::MuseGlimmerModel&>(*started.model));
     const std::vector<int32_t> lead = greedy(s, prompt.back(), kPrompt - 1, 8);
     const int64_t at = kPrompt - 1 + 8;
     int32_t ids[32] = {};
@@ -191,6 +194,12 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     check(cells.size() == 13 && cells[0].k.size() == (size_t) at * cell && cells[0].v.size() == (size_t) at * cell,
           "a parked conversation holds " + std::to_string(cell) + " bytes a position and layer" + at_kv);
     need(s.restore_cells(cells, at), "restore_cells");
+    std::vector<core::ConversationKv> again;
+    need(s.save_cells(again, at), "save_cells after restore");
+    bool same = again.size() == cells.size();
+    for (size_t i = 0; same && i < cells.size(); ++i)
+        same = again[i].k == cells[i].k && again[i].v == cells[i].v;
+    check(same, "the parked cells save to the same bytes after a restore" + at_kv);
     check(restore(s, state, at) && greedy(s, lead.back(), at, 24) == first,
           "the same greedy tokens after parking and restoring the global cells" + at_kv);
     // within 12 positions of the context end: fewer than a drafter block remain
@@ -217,21 +226,30 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
 
 int main(int argc, char** argv) {
     const char* env = std::getenv("BASALT_MUSEGLIMMER_PACK");
-    const std::string pack = argc > 1 ? argv[1] : env ? env : "";
+    std::string pack;
+    Cards cards = Cards::One;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--split") == 0) cards = Cards::Split;
+        else if (std::strcmp(argv[i], "--tensor") == 0) cards = Cards::Tensor;
+        else if (pack.empty()) pack = argv[i];
+    }
+    if (pack.empty() && env) pack = env;
     int devices = 0;
     if (pack.empty() || cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("skip: no Muse Glimmer pack (argument or BASALT_MUSEGLIMMER_PACK) or no GPU\n");
+        return 77;
+    }
+    if (cards != Cards::One && devices < 2) {
+        std::printf("skip: %s needs two CUDA devices (found %d)\n", cards == Cards::Split ? "--split" : "--tensor", devices);
         return 77;
     }
     program::CommonOptions o;
     o.model = pack;
     const bool drafter = models::museglimmer::make_adapter()->planned_spec(o) > 0;
     if (!drafter) std::printf("note: %s carries no drafter; its checks are left out\n", pack.c_str());
-    const bool split = argc > 2 && std::string(argv[2]) == "--split";
-    if (split && devices < 2) return 77;
-    for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, split);
-    if (split) run(pack, "fp8", drafter, true);
-    if (split && drafter) run(pack, "int8", false, true);
+    for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, cards);
+    if (cards != Cards::One) run(pack, "fp8", drafter, cards);
+    if (cards == Cards::Split && drafter) run(pack, "int8", false, cards);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }

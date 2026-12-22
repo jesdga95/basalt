@@ -44,7 +44,8 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // out: the kept path is shorter, never wrong. On a split every card gets the key tables with the window's rows
 // (split_window) and runs the same attention over its own layers' cells, so a row's bits are still those of its path's
 // window; the kept path's cells then move on each card, on that card's stream. The later cards' taps come back with the
-// rows as in any window (split_main_body), so the tap sums, the logits and the draws stay on the main card.
+// rows as in any window (split_main_body), so the tap sums, the logits and the draws stay on the main card. In tensor mode
+// both cards run the tree's rows over their own half of the cells, and each moves the kept path's cells of its half.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
@@ -102,21 +103,33 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
         tc.w0 = r.pos;
-        // each card moves its own layers' cells, on its own stream: the main card's on the session's, a later card's
-        // ([split]) after its window's graph, and done before the call returns, so the later cards are idle between the
-        // windows as they are after a path window (kv_back, a prompt chunk and the next window count on it)
-        for (int card = 0; card < m_.cut().cards(); ++card) {
-            const core::OnDevice on(m_.device_of(card));
+        // each card moves its own cells, on its own stream: the main card's on the session's, a split's later card's after
+        // its window's graph, and done before the call returns, so the later cards are idle between the windows as they are
+        // after a path window (kv_back, a prompt chunk and the next window count on it)
+        const auto compact = [&](const std::vector<SegKv>& caches, int l0, int l1, int n_kv, cudaStream_t st) {
             tc.n = 0;
-            for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l, ++tc.n) {
-                tc.c[tc.n] = caches_[(size_t) l];
-                tc.cell_bytes[tc.n] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+            for (int l = l0; l < l1; ++l, ++tc.n) {
+                tc.c[tc.n] = caches[(size_t) l];
+                tc.cell_bytes[tc.n] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), n_kv, g_.hd);
             }
-            tree_compact(tc, card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
-        }
-        if (m_.cut().split() && !split_sync()) {
-            res = {model::Status::Error, "museglimmer: a card's stream failed"};
-            return true;
+            tree_compact(tc, st);
+        };
+        if (m_.tensor()) {
+            {
+                const core::OnDevice on(sh_->tensor->devs[1]);
+                compact(tensor_caches_, 0, g_.n_layers, g_.n_kv / 2, sh_->tensor->stream1);
+            }
+            compact(caches_, 0, g_.n_layers, g_.n_kv / 2, stream_);
+        } else {
+            for (int card = 0; card < m_.cut().cards(); ++card) {
+                const core::OnDevice on(m_.device_of(card));
+                compact(caches_, m_.cut().begin(card), m_.cut().end(card), g_.n_kv,
+                        card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
+            }
+            if (m_.cut().split() && !split_sync()) {
+                res = {model::Status::Error, "museglimmer: a card's stream failed"};
+                return true;
+            }
         }
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
@@ -164,7 +177,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
+    if (m_.tensor()) ok = tensor_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
+    else if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
     else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;

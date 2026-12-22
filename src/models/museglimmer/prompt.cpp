@@ -5,6 +5,7 @@
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/tp_rows.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "models/museglimmer/model.hpp"
@@ -22,6 +23,10 @@ namespace basalt::models::museglimmer {
 namespace wg = basalt::kernels::wgemm;
 namespace bk = basalt::kernels;
 namespace fp4d = basalt::prefill::fp4_dense;
+
+/// From these rows a chunk and cells read on, a quantized cache is expanded to fp16 once a chunk.
+constexpr int kExpandRows = 128;
+constexpr int64_t kExpandCells = 4096;
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct PromptPath::Carve {
@@ -167,7 +172,7 @@ bool PromptPath::unpark(std::string& err) {
     const bool use_draft = m_->has_drafter();
     const bool has_stq = m_->pack().has_stq;
     Carve c;
-    const int64_t cells = !m_->cut().split() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
+    const int64_t cells = !m_->multi_card() && m_->kv_type() != KvType::F16 ? m_->context() : 0;
     layout(c, m_->geo(), use_draft, has_stq, cells);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
@@ -274,7 +279,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= kExpandRows && pos0 + rows >= kExpandCells) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
@@ -307,6 +312,90 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             if (kTapLayers[j] == l) drafter_tap(j, x_, rows, st);
         if (paced && (l % kSlice == kSlice - 1 || l + 1 == l1)) cudaEventRecord(pace_[(l / kSlice) % 2], st);
     }
+}
+
+const int32_t* PromptPath::tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    cudaEventSynchronize(staged_);
+    for (int i = 0; i < rows; ++i) {
+        io_h_[i] = tokens[i];
+        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    }
+    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+    const Mat& em = m.embedding();
+    embed_rows(em.w, em.scale, em.rows, io_, rows, g.n_embd, g.rms_eps, x_, st);
+    return io_ + kChunk;
+}
+
+const int32_t* PromptPath::tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st) {
+    const int E = m_->geo().n_embd;
+    const int32_t* pos = positions(n, pos0, st);
+    cudaMemcpyAsync(x_, rows, (size_t) n * E * 4, cudaMemcpyHostToDevice, st);
+    cudaStreamSynchronize(st);
+    return pos;
+}
+
+void PromptPath::tensor_attn_input(int l, int rank, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    fp4d::rms_norm_quantize(x_, m_->layer(l, rank).attn_norm, g.rms_eps, rows, g.n_embd, a4_, gs_, nullptr, st);
+}
+
+uint8_t* PromptPath::inbox(bool attn) const { return outbox(attn) + (size_t) kChunk * m_->geo().n_embd * 2; }
+
+void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
+                             cudaEvent_t read, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l, rank);
+    const LayerShape& s = w.sh;
+    const int E = g.n_embd;
+    const int64_t qd = (int64_t) s.n_head * s.hd, kd = (int64_t) s.n_kv * s.hd, QG = 2 * qd + 2 * kd;
+    fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+    cudaStreamWaitEvent(st, before, 0);
+    Prep p;
+    p.q = qg_, p.k = qg_ + 2 * qd, p.v = qg_ + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG, p.pos = pos;
+    p.q_scale = g.q_scale / std::sqrt((float) g.hd), p.rope = w.rope, p.eps = g.rms_eps, p.sh = s, p.kv_type = m.layer_kv_type(l);
+    p.q_out = qp_;
+    p.kv.c[0] = cache;
+    attn_prep(p, rows, st);
+    AttnPrompt a;
+    a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = cache;
+    a.out = att_;
+    if (a.kv_type != KvType::F16 && rows >= kExpandRows && pos0 + rows >= kExpandCells) {
+        a.stage_k = tmp_;
+        a.stage_v = mlp_;
+        a.stage_bytes = stage_bytes_;
+    }
+    attn_prompt(a, rows, st);
+    cudaEventRecord(read, st);
+    fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
+    fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+    bk::tp_pack_rows(tmp_, outbox(true), rows, E, st);
+}
+
+void PromptPath::tensor_mlp(int l, int rank, int rows, cudaStream_t st) {
+    const MuseGlimmerModel& m = *m_;
+    const Geometry& g = m.geo();
+    const LayerWeights& w = m.layer(l, rank);
+    const int E = g.n_embd;
+    const int64_t F = w.gate.rows;
+    fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
+    fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
+    fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
+    bk::tp_pack_rows(mlp_, outbox(false), rows, E, st);
+}
+
+void PromptPath::tensor_sum(int l, int rank, bool attn, int rows, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    const LayerWeights& w = m_->layer(l, rank);
+    const uint8_t* mine = outbox(attn);
+    const uint8_t* other = inbox(attn);
+    tp_sum_add_norm(x_, rank == 0 ? mine : other, rank == 0 ? other : mine, attn ? w.post_attn : w.post_ffw, g.post_eps, rows, g.n_embd,
+                    st);
+    if (!attn && l + 1 < g.n_layers) tensor_attn_input(l + 1, rank, rows, st);
 }
 
 }  // namespace basalt::models::museglimmer
