@@ -60,8 +60,8 @@ themselves have the same bits solo and batched ([greedy identity](quality.md#gre
 | Dense projections | fp16 weights and activations, cuBLAS, fp32 accumulate | fp16 activations |
 | Routed experts, MMQ | q8_1 activations, int8 mma | int8 activation rounding (every MMQ format) |
 | Routed experts, FP4 tensor cores (NVFP4, chunks of 1,024 or more) | E2M1 activations with a UE4M3 scale per 16 values and one fp32 scale per token; `mma kind::mxf4nvf4` | W4A4; numerics change against MMQ |
-| Routed experts, fused int8 (native packs, chunks of 6,144 or more): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S gate/up with one format for gate and up, Q2_0 or IQ4_NL down | weights decoded to their exact int8 values in the mma fragments, int8 activations, int32 dot products, fp32 scales and sums | the same int8 activation rounding as MMQ, summed in another order (rel RMS 3e-5 to 6e-5 against the earlier fused kernels) |
-| Routed experts, CPU pool (chunks under 6,144 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
+| Routed experts, fused int8 (native packs, chunks of 2,048 or more): IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q4_K or Q8_0 gate/up (uniform, plus IQ2_S+IQ2_XXS on v1), Q2_0, IQ4_NL or Q8_0 down (plus Q4_K down where 256 divides expert width) | weights decoded to their exact int8 values in the mma fragments, int8 activations, int32 dot products, fp32 scales and sums | the same int8 activation rounding as MMQ, summed in another order (rel RMS 3e-5 to 6e-5 against the earlier fused kernels) |
+| Routed experts, CPU pool (chunks under 2,048 tokens) | ggml dot products, the same as decode's RAM tier | the CPU rounding above |
 | Attention | int8 and fp16 KV: q and p in fp16, one fp16 mma, fp32 accumulate | output within 1.5e-3 of an FP64 reference |
 | GDN | chunked delta rule, 16 tokens per chunk; state and gates fp32; BF16 and TF32 tensor cores | output depends on where the 16-token grid falls (about 1e-3 relative) |
 
@@ -79,6 +79,7 @@ Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8
 | FP4 vs MMQ speed, 400 W + 180 W, cold | MMQ 17 to 19% slower: 16K 6,456 against 7,807 tok/s; 64K 8,201 against 10,126 tok/s |
 | CPU share 0 (all GPU) against 1 (all CPU), NVFP4 DQ6_K, 20 chunks | PPL 2.3046 / 2.3068, KLD 0.07337 / 0.07085, top-1 93.04% / 93.12%; paired +0.0025 [-0.0005, +0.0055] |
 | Fused int8 kernels for every format of a native pack, against the earlier kernels (GSQ-RCO IQ3_XXS, RTX 5080, 360 W; wikitext-2 KLD against llama.cpp on the same GGUF, 4 chunks of 16,384, 8,192 prefilled, paired) | KLD +0.00003 [-0.00032, +0.00035]; top-1 -0.09 points [-0.27, +0.12]; within noise |
+| Streamed walk from 2,048-token chunks instead of 6,144 (same setup, 12 chunks of 4,096, 2,048 prefilled, paired) | KLD -0.00023 [-0.00069, +0.00018]; top-1 -0.02 points [-0.24, +0.18]; within noise |
 | K-quant MMQ against the FP16 path | rel RMS 1.08e-2 against 5e-4 (MMQ carries int8 activation rounding); 100-chunk gate within run noise |
 
 ## QAD checkpoint
@@ -96,6 +97,55 @@ MXFP8 projections and NVFP4 shared experts to Q6_K. Gate: 100 chunks, 400 W + 18
 QAD against NVFP4, paired: dKLD +0.0205 [+0.0175, +0.0236], dNLL -0.048 [-0.055, -0.041]. The Q6_K re-quantization is
 +0.0039 [+0.0025, +0.0053] of that KLD; the rest is the checkpoint, which the distillation made sharper on wikitext and
 further from the BF16 model. On one RTX 5090 decode is the same (355 against 357 tok/s).
+
+## Candidate expert quantization
+
+Not shipped. Measured for [#37](https://github.com/jesdga95/basalt/issues/37): experts-only candidates built by swapping the
+expert section of the NVFP4 pack (`tools/convert/convert.py --sections-from`); every other section byte-identical. Gate: 100
+wikitext-2 chunks, int8 KV, T=3. One KLD base per table; values do not compare across bases.
+
+Q8_0 base (base PPL 3.2306), calibration `llama-imatrix` over the same 100 chunks (per-expert `in_sum2`, 98% coverage), encoded
+from the BF16 checkpoint by `llama-quantize`. The GPTQ row ran ModelOpt's group update first, with a stand-in IQ2_S-shaped
+encoder in the loop rather than the real one. The NVFP4 row is re-measured on this base. The thread's GSQ Q2_0 and IQ3_S
+rows are not repeated here.
+
+| Pack | Experts | PPL | KLD mean | Same top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| NVFP4 (re-measured) | 63.3 GiB | 3.2643 | 0.06979 | 91.45% |
+| IQ2_S gate/up, Q2_0 down, imatrix only | 34.6 GiB | 3.7118 | 0.34419 | 80.97% |
+| IQ2_S gate/up, Q2_0 down, GPTQ + imatrix | 34.6 GiB | 3.9290 | 0.39327 | 79.53% |
+| IQ3_XXS gate/up, Q2_0 down, imatrix only | 39.3 GiB | 3.5880 | 0.30202 | 82.50% |
+| GSQ-RCO IQ3_XXS | 40.0 GiB | 3.470 | 0.2434 | 83.96% |
+
+- The down projection cannot take an IQ2_S (or any block-256) type: at `n_ff = 640` the rows are not whole 256-value blocks,
+  and the native expert format rejects non-whole blocks. Down takes a 64-block (Q2_0, 2.25 bpw) or 32-block (IQ4_NL, 4.5 bpw)
+  type, which matches the shipped native packs, pairing IQ gate/up with Q2_0 or IQ4_NL down.
+- Encode with `llama-quantize`, not ModelOpt's Python encoder: the same 48x512 experts take about 7 minutes in C++ against
+  about 30 h in Python. Any GPTQ step runs in Python first; `llama-quantize` encodes.
+- The GSQ-RCO IQ3_XXS row is not allocation-matched to the candidates. Its allocation file
+  ([ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF/tree/main/tensor-allocation)) gives down
+  IQ4_NL on 18 of 48 layers and Q2_0 on 30, where the candidates are Q2_0 throughout, and mixes gate/up over IQ2_XXS (18),
+  IQ2_XS (20), IQ2_S (20), IQ3_XXS (12) and IQ3_S (26) across the 96 fused-expert tensors, where the candidates are uniform
+  IQ3_XXS. The 0.06 KLD gap at near-equal bytes (39.3 against 40.0 GiB) includes that allocation difference on top of the
+  calibration difference. The GPTQ row used a stand-in encoder, so it does not settle faithful GPTQ; on this gate the cheap
+  version loses to imatrix alone (0.39327 against 0.34419). No candidate replaces a shipped pack: at 34.6 GiB of experts
+  under the NVFP4 dense side the file is 93 GiB in the thread's measurement, larger than the GSQ-RCO IQ3_S pack it would
+  displace.
+
+Matched-allocation rerun on the BF16 base (base PPL 3.2733): candidate encoded from BF16 with `llama-quantize` at GSQ's
+per-tensor types for all 144 fused expert tensors, using the unsloth repo's imatrix for this model (45 calibration chunks)
+instead of the wikitext-2 imatrix above, which was not available for the rerun. Only `experts` and `experts.layout` were
+swapped into the NVFP4-DQ6_K base pack, so every other section is byte-identical to that base. The GSQ comparator was built
+from the ISTA IQ3_XXS GGUF against the same base pack. Both packs carry 39.9658 GiB of experts.
+
+| Pack | Experts | PPL | KLD mean | Same top-1 |
+| --- | ---: | ---: | ---: | ---: |
+| Matched allocation, unsloth imatrix | 39.9658 GiB | 4.210 | 0.4560 | 78.10% |
+| GSQ-RCO IQ3_XXS | 39.9658 GiB | 3.475 | 0.2405 | 84.04% |
+
+Matching the allocation did not close the gap in this run: mean KLD 0.4560 against 0.2405 (gap 0.22), median 0.1309 against
+0.0584 (gap 0.07). A faithful GPTQ run in this setup would have to beat GSQ at matched allocation by more than the 0.07
+median gap (0.22 mean), with the imatrix source held fixed. Paired intervals were not recorded for either table.
 
 ## Measured costs
 
@@ -188,7 +238,8 @@ Quality: the Q6_K against Q8_0 dense row of [measured costs](#measured-costs).
 ## Drafting does not change output
 
 The drafter proposes; verify decides. A window runs T rows (default 8) through the same kernels. Each row's logits equal plain decode's
-at any width, and a rejected row leaves no trace.
+at any width, and a rejected row leaves no trace. Solo windows of 17 to 32 rows use `rec_tree32_kernel` for the recurrence.
+The wide cases in `dec_gdn_parity` check bitwise agreement across window widths from 1 to 32.
 
 - **Exactness:** 275 prompts, 256 greedy tokens, `--spec 0` against `--spec 7`, tiers pinned. IQ3_XXS: 275 identical, 62,271 of 62,271
   logit rows bit-identical, 69.9% of drafts accepted, 183.9 to 319.8 tok/s. IQ3_S: 275 identical, 60,878 of 60,878 rows, 70.1% accepted,

@@ -150,7 +150,8 @@ public:
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     void images_done() override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid,
+                                     const model::PrefillCallbacks&) override;
     // session.cpp
     model::Result prepare() override;
     bool drafter_init(std::string& e);
@@ -165,6 +166,7 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     // device bytes a sparse layer's pooled keys take a position (a key of idx_dim fp16 values per idx_pool positions)
@@ -423,6 +425,7 @@ private:
     bool ffn(int l, int R, std::string& err, bool fuse_tail = false);
     // What a card's expert tier leaves free beside its slots.
     static core::ExpertTier::Reserve tier_reserve() { return expert_tier_reserve(); }
+    bool ensure_tier_staging(std::string& err);
     bool ensure_tier(std::string& err);
     bool moe(int l, int R, std::string& err, bool fuse_tail = false);
     void moe_head(int l, int R, bool prompt);

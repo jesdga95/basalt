@@ -4,6 +4,7 @@
 #include "help.hpp"
 #include "serve.hpp"
 
+#include "basalt_git.h"
 #include "basalt_version.h"
 #include "basalt/core/model_file.hpp"
 #include "basalt/log.hpp"
@@ -110,7 +111,9 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
-        std::printf("v%s\n", BASALT_VERSION);
+        // the release and the commit it was built from (none outside a git checkout); the server reads both from here
+        if (std::strcmp(BASALT_BENCH_GIT, "unknown") == 0) std::printf("v%s\n", BASALT_VERSION);
+        else std::printf("v%s (%s%s)\n", BASALT_VERSION, BASALT_BENCH_GIT, BASALT_BENCH_DIRTY ? "-dirty" : "");
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--list-flags") == 0) {   // the server's flag check: before anything touches CUDA
@@ -126,6 +129,10 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     // the CPU expert pool keeps its speed while the window is in the background
     if (!basalt::platform::keep_full_speed())
         basalt::log::warn("basalt", "full-speed scheduling refused: decode slows while the window is in the background");
+    // a scheduled task starts its program at below-normal priority, and its pages are then the first to go to the page
+    // file when memory runs short
+    if (basalt::platform::leave_background_priority())
+        basalt::log::info("basalt", "started at background priority (a scheduled task's default): raised to normal");
     // Kernels load on first use: loading every kernel of the engine and of cuBLAS at context creation holds a few
     // hundred MiB of device memory for code that never runs.  The expert cache's sizing keeps back room for what loads
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).

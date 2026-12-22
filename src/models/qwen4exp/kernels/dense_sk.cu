@@ -56,7 +56,9 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     constexpr int K = C::K, NB = C::NB, NBL = C::NBL;
     __shared__ __align__(16) int8_t codes[T][K];
     __shared__ float dsc[T][NB];
-    __shared__ float part[kRowsPerCta][T][32];
+    // Lane t finishes column t by reading the same logical lane in
+    // each column. Offset successive columns by one bank for that read.
+    __shared__ float part[kRowsPerCta][T][T == 1 ? 32 : 33];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     // blockIdx.y: the window's tile of T columns (a column's dots and sums are its own: its bits do not depend on the tile)
     x += (size_t) blockIdx.y * T * NB * kQ81B;
@@ -369,7 +371,8 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
-    if (ncols > kMmaWideFrom && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
+    // The MMA path copies q8_1 blocks with cp16z. The smaller tiles need only four-byte alignment.
+    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
         if (rows >= 4096 && by128) {
             if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
             else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);

@@ -173,7 +173,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 ================================================================================
-stb_image (https://github.com/nothings/stb), v2.30, in src/vision/stb_image.h
+stb_image (https://github.com/nothings/stb), v2.34, in src/vision/stb_image.h
+Includes the upstream progressive JPEG fix (nothings/stb@f6021840fdbf09260046eb4b67b53cc7c644869a).
 Dual-licensed by its author (MIT or public domain); used here under the MIT licence.
 ================================================================================
 
@@ -562,6 +563,22 @@ tools/convert/dspark_ernie55_attach.py) and chat/tool dialect (serve/models/erni
 ERNIE-5.5-Flash-Preview reference architecture, prompt encoding/decoding protocol (encoding_ernie.py,
 decoding_ernie.py) and vLLM-ERNIE reference kernels as the reference design, not its code. Licensed under
 the Apache License, Version 2.0, reproduced above.
+
+================================================================================
+Mistral 5 Nano Preview (https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview,
+https://github.com/mistral/Mistral5-NemoChonk-Preview), Apache License 2.0
+Copyright 2026 Mistral AI.
+================================================================================
+
+The Mistral 5 Nano runtime (src/models/mistral5/), converter (tools/convert/checkpoint_mistral5.py), float reference
+(tools/mistral5_reference.py) and chat/tool dialect (serve/models/mistral5.py) follow Mistral's reference
+implementation (the wide residual's streams, the DeltaProduct mixer, the sparse attention and its indexer, the latent
+experts, the MTP block, the Pixtral encoder and its preprocessing, the v15 chat format) as the reference design, not
+its code. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Mistral 5 Nano weights are not under that license: they carry the Mistral 5 Ecosystem Open-Weight License (a modified
+MIT; LICENSE.md in the checkpoint), which requires the notice to be kept and a commercial license from Mistral for
+Model-as-a-Service businesses and for organizations above 1 billion US dollars of revenue. Basalt's own license is unaffected.
 
 ================================================================================
 DeepSeek-V4.1 chat encoding (https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017), in

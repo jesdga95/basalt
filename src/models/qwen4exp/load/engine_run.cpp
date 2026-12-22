@@ -15,8 +15,10 @@
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
 #include "dense_i8.hpp"
+#include "pipe_batch_gate.hpp"
 #include "../../../program/generate/run.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
@@ -44,15 +46,28 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // a dense model (no qwen4exp.expert_count) has no experts section; the pack's metadata says which it is
         {
             basalt::core::ModelGeometry gm;
+            int64_t n_vocab = 0;   // the vocabulary: the embedding's rows
             try {
                 const basalt::GgufFile pack_meta(o.native_shards.front());
                 if (const std::string refused = geometry_from_meta(pack_meta, gm); !refused.empty())
                     return fatal_start_error(o.model + ": " + refused);
+                const basalt::TensorInfo* embd = pack_meta.find("token_embd.weight");
+                if (embd != nullptr && embd->shape.size() == 2) n_vocab = (int64_t) embd->shape[1];
             } catch (const std::exception& e) {
                 return fatal_start_error(o.model + ": " + e.what());
             }
             dense_pack = gm.dense();
             a3b_pack = shape_of(gm) == kA3bShape;
+            // --draft-vocab FILE: read and checked once, whether or not a drafter runs; the drafters read these bytes
+            // where they would read the pack's mtp/draft_vocab section
+            if (!o.draft_vocab.empty()) {
+                std::string verr = n_vocab > 0 ? "" : "the pack has no token_embd.weight to size the vocabulary";
+                if (verr.empty() && !basalt::core::draft_list_read(o.draft_vocab, n_vocab, srcs.mtp_draft_vocab, verr))
+                    verr = verr.empty() ? "cannot be read" : verr;
+                if (!verr.empty()) return fatal_start_error("--draft-vocab " + o.draft_vocab + ": " + verr);
+                basalt::log::info("basalt generate", "draft vocabulary: %llu tokens from %s",
+                                  (unsigned long long) (srcs.mtp_draft_vocab.size() / 4), o.draft_vocab.c_str());
+            }
             if (dense_pack) {   // nothing of the expert machinery exists: its options mean nothing
                 o.expert_cache = 0;
                 o.no_pool = true;
@@ -75,14 +90,16 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             return fatal_start_error(o.model + " is a dense model (no expert_count) and has an experts section");
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
         // the DMTP drafter: the MTP proposes T1 and the pack's dmtp section drafts T2..T7 behind it; it takes precedence
-        // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split)
+        // over the plain block drafter's auto-pick (the taps are read on the card that runs the whole stack, so no split/tensor)
         const bool has_dmtp = !srcs.dmtp.empty();
         // CUDA0 runs the whole stack on one card and beside a peer (the peer holds expert copies only), so the block
         // drafters' taps are read there in both; a layer split puts the stack on several cards
         const bool whole_stack = o.gpus.mode == basalt::program::GpuMode::One || o.gpus.mode == basalt::program::GpuMode::Peer;
-        const bool dmtp_on = has_dmtp && has_mtp && o.gpus.mode != basalt::program::GpuMode::Split &&
+        const bool dmtp_on = has_dmtp && has_mtp &&
+                             o.gpus.mode != basalt::program::GpuMode::Split &&
+                             o.gpus.mode != basalt::program::GpuMode::Tensor &&
                              (o.drafter == "dmtp" || (o.drafter.empty() && whole_stack));
-        // the pack's plain block drafter (one card, beside a peer, or across a layer split), or the MTP when --drafter mtp asks for it
+        // the pack's plain block drafter (one card, beside a peer, TP=2, or across a layer split), or the MTP when --drafter mtp asks for it
         const bool block = !dmtp_on && !srcs.dflash2.empty() &&
                            (o.drafter == "dflash2" || o.drafter.empty());
         if (o.drafter == "dflash2" && !block)
@@ -91,6 +108,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             if (!has_dmtp) return fatal_start_error(o.model + " has no dmtp section");
             if (!has_mtp) return fatal_start_error(o.model + " has no MTP drafter: the dmtp drafter needs it for its first token");
             if (o.gpus.mode == basalt::program::GpuMode::Split) return fatal_start_error("--drafter dmtp runs without a layer split");
+            if (o.gpus.mode == basalt::program::GpuMode::Tensor) return fatal_start_error("--drafter dmtp runs without gpu-mode tensor");
         }
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
         if (dmtp_on) {
@@ -165,8 +183,34 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // touched). Peer: the cards after the main one hold the expert tier and read prompt stages; split: they run the later
     // layers, cut by the shares once the weights' sizes are known (layer_plan).
     const bool split_mode = o.gpus.mode == basalt::program::GpuMode::Split;
+    const bool tensor_mode = o.gpus.mode == basalt::program::GpuMode::Tensor;
+    engine_local::TpPeer tp;
     if (dense_pack && o.gpus.mode != basalt::program::GpuMode::One)
         return fatal_start_error(o.model + " is a dense model: it runs on one GPU (--gpu-mode peer places experts, and layer split is not built for it yet)");
+    if (tensor_mode) {
+        if (o.gpus.cards.size() != 2)
+            return fatal_start_error("gpu-mode tensor requires exactly 2 GPUs");
+        if (!o.serve)
+            return fatal_start_error("gpu-mode tensor runs Qwen4 with --serve");
+        if (dense_i8.empty() || !basalt::core::hc_fp8_loaded())
+            return fatal_start_error("gpu-mode tensor requires a pack with dense_i8 and hc_fp8 (e.g. Qwen4-35B-A3B-NVFP4)");
+        tp.active = true;
+        tp.dev = o.gpus.cards[1].device;
+        // both halves run the main card's kernels: any two cards of the build's architecture
+        for (const int d : {0, tp.dev}) {
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess ||
+                !basalt::core::cuda_cc_is_ours(major, minor))
+                return fatal_start_error("gpu-mode tensor: CUDA" + std::to_string(d) + " is sm_" +
+                                         std::to_string(major * 10 + minor) + ", the build's kernels are " +
+                                         basalt::core::cuda_cc_name() + " only");
+        }
+        // TP=2 holds 100% of experts across the 2 GPUs (50% each): adaptive swaps are not needed
+        o.adapt_every = 0;
+        o.adapt_swaps = 0;
+        o.peer_adapt_swaps = 0;
+    }
     // --diag-main-card-bits (the bitwise A/B against one card): a split card divides its kernels' work as the main card
     // (CUDA0) does, so a stage on a smaller card computes its bits. Otherwise every card plans by its own SM count
     if (split_mode && basalt::core::diagnostics().main_card_bits) basalt::core::plan_sms_device(0);
@@ -193,10 +237,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     basalt::core::PeerExperts::set_min_scratch((size_t) basalt::kernels::moe_hit_grouped_scratch_bytes(basalt::kernels::cpu::MAXT * 10, basalt::kernels::cpu::H, basalt::kernels::cpu::FF));
     basalt::core::PeerExperts::set_capacity(64 * 10);   // a wide window's peer entries (64 rows of 10 routed experts)
-    basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
-    // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks
-    basalt::prefill::Prefill::set_stream_all_min(o.peer_device >= 1 || split_mode ? basalt::prefill::Prefill::kStreamAllMinPeer
-                                                                                  : basalt::prefill::Prefill::kStreamAllMinDefault);
+    basalt::core::set_peer_portable(o.peer_device >= 1 || split_mode || tensor_mode);   // multi-GPU: the Portable flag on mapped host buffers only with a peer device (before any allocation)
+    // the prompt chunk size from which every expert streams: a second card keeps its share of the shorter chunks.
+    // TP=2 holds 100% of half-experts VRAM-resident on both GPUs (no peer streaming), so use 1024 (FP4_MIN_TOKENS)
+    // to unlock the GPU-grouped TMA NVFP4 prefill kernel on every chunk >= 1024.
+    basalt::prefill::Prefill::set_stream_all_min(tensor_mode ? 1024
+                                                             : (o.peer_device >= 1 || split_mode ? basalt::prefill::Prefill::kStreamAllMinPeer
+                                                                                                 : basalt::prefill::Prefill::kStreamAllMinDefault));
     if (o.serve && o.conversation_cache_disk_mib > 0 && o.conversation_cache_dir.empty()) {
         basalt::log::error("basalt", "--conversation-cache-disk-mib needs --conversation-cache-dir");
         return 2;
@@ -249,9 +296,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     if (const auto code = cli::resolve_model_options(o, multi_gpu)) return *code;
     // chain B for batch windows (batch > 1 takes no pair): on by rule, no flag. The first-card reserve is added here
     // and taken back by chain_b_off when the experts would not fit beside it.
-    bool pipe_batch_want = multi_gpu && o.gpus.cards.size() == 2 && (!o.mtp.empty() || !o.dflash2.empty()) && o.serve && o.batch > 1 &&
-                           o.dmtp.empty() && !o.reproducible && !o.vision &&
-                           cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    const PipeBatchStart pipe_start{o.serve, multi_gpu, o.gpus.cards.size(), o.batch, !o.mtp.empty() || !o.dflash2.empty(), !o.dmtp.empty(),
+                                    o.reproducible, o.vision_in_engine, cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident)};
+    bool pipe_batch_want = pipe_batch_wanted(pipe_start);
+    if (const char* why = pipe_batch_off_reason(pipe_start)) basalt::log::info("basalt generate", "pipe batch: off: %s", why);
     if (pipe_batch_want) o.vram_reserve_mib += kPairMib0;
     if (o.serve) basalt::platform::watch_resident_ram(o.resident_cpu_experts, 0);
     if (multi_gpu) {
@@ -269,7 +317,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
     if (const auto code = cli::validate_kv_streaming(o)) return *code;
+    if (const auto code = cli::validate_kv_disk(o, split_mode)) return *code;
+    if (!o.kv_disk.empty()) o.conversation_cache_slots = 0;
     basalt::core::qsa_set_kv_resident(o.kv_resident);
+    basalt::core::qsa_set_kv_disk_dir(o.kv_disk);
+    struct KvDiskDirGuard {
+        ~KvDiskDirGuard() { basalt::core::qsa_set_kv_disk_dir(""); }
+    } kv_disk_dir_guard;
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {
@@ -375,10 +429,10 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
                     }
                 }
             }
-            if ((o.peer_device >= 1 || split_mode) && exl3) {   // peer or split
+            if ((o.peer_device >= 1 || split_mode || tensor_mode) && exl3) {   // peer, split, or tensor
                 char msg[224];
                 std::snprintf(msg, sizeof msg, "layer %lld's experts are %s/%s: EXL3/STQ experts run on one GPU only "
-                                               "(not with peer or split)",
+                                               "(not with peer, split, or tensor)",
                               (long long) l, basalt::ggml_type_name((uint32_t) f.gu_type),
                               basalt::ggml_type_name((uint32_t) f.d_type));
                 return fatal_start_error(msg);
@@ -453,14 +507,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         }
     }
     // a server on one card: the adaptive round's swaps follow the probed link (their copies share it with the windows)
-    if (o.serve && !o.adapt_swaps_given && !(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
+    if (o.serve && !o.adapt_swaps_given && !(o.peer_device >= 1 || split_mode || tensor_mode) && main_link_gbps > 0.0) {
         const int swaps = adapt_swaps_for_gbps(main_link_gbps, o.adapt_swaps, 8);
         if (swaps != o.adapt_swaps)
             basalt::log::info("basalt generate", "adaptive tier: at most %d swaps a round (%.1f GB/s link)", swaps, main_link_gbps);
         o.adapt_swaps = swaps;
     }
     // one card: the chunk size from which every expert streams follows the probed link (a second card keeps its own)
-    if (!(o.peer_device >= 1 || split_mode) && main_link_gbps > 0.0) {
+    if (!(o.peer_device >= 1 || split_mode || tensor_mode) && main_link_gbps > 0.0) {
         const int64_t sam = stream_all_min_for_gbps(main_link_gbps, basalt::prefill::Prefill::kStreamAllMinDefault,
                                                     basalt::prefill::Prefill::kStreamAllMinCap);
         basalt::prefill::Prefill::set_stream_all_min(sam);
@@ -486,6 +540,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     context.split_devs = &split_devs;
     context.split_same = &split_same;
     context.split = &split;
+    context.tp = &tp;
     context.dense_i8 = &dense_i8;
     context.multi_gpu = &multi_gpu;
     context.pipe_batch_want = &pipe_batch_want;

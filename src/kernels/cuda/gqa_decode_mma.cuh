@@ -276,7 +276,10 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : (NTL == 2 ? 2 : 1))
     }
     pdl_wait();
     // the float4 query loads need a 16-byte aligned base (the rows' offsets are whole multiples of 4 floats)
-    if (!burst || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
+    // Two tiles of INT8-cache queries benefit from wide loads too. The
+    // cache itself keeps the original one-at-a-time staging above.
+    const bool vector_q = burst || (kDyn && I8 && !F4);
+    if (!vector_q || reinterpret_cast<uintptr_t>(q) % 16 != 0) {
         for (int idx = tid; idx < R * HD; idx += 128) {
             const int i = idx / HD, d = idx - i * HD, m = m0 + i;
             const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
@@ -588,6 +591,7 @@ bool ensure_decode_dyn_smem(size_t smem) {
 template <int HD>
 void launch_segs(const float* q, int n_head, int n_kv, DecSegs& segs, float* scratch, int n_chunks, float* out, cudaStream_t s,
                  const float* gate_q = nullptr, uint16_t* gated16 = nullptr, bool wide = false) {
+    check_prior("gqa decode attention");
     const float scale = 1.4426950408889634f / sqrtf((float) HD);
     const int gx = decode_splits(wide ? std::max(1, n_chunks / 4) : n_chunks);
     int tiles_max = 0;

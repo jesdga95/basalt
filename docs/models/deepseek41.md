@@ -47,7 +47,18 @@ python3 tools/convert/convert.py --checkpoint DeepSeek-V4.1-Flash-1214 --stream-
 
 ### Community STQ packs
 
-STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw while keeping a Q8_0 trunk, Q6_K output head, Q5_K Engram table (read from disk), Q8_0 DSpark drafter and vision projector. Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) ([precision](../precision/deepseek41.md#where-each-stage-rounds)):
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs use Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) to reduce loaded RAM + VRAM footprint while keeping KLD low (see measured WikiText-2 KLD and sizes in [precision](../precision/deepseek41.md#1214-stq-packs)).
+
+**1214 checkpoint packs** — directly quantized from `deepseek-ai/DeepSeek-V4.1-Flash-1214`, keeping the native `MXFP8/BF16` trunk, `BF16` vision projector, `Q8_0` DSpark drafter and a `Q6_K` Engram table (`150.2 GiB`, streamed directly from NVMe with `--ple-io direct`, `0 GiB` RAM). Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1214-STQ-Basalt) ([precision](../precision/deepseek41.md#1214-stq-packs)):
+
+| Pack | Routed experts avg bpw | Disk *(incl. `150.2 GiB` Engram)* | Loaded (RAM + VRAM) | Target system RAM |
+|---|---:|---:|---:|---|
+| `DeepSeek-V4.1-Flash-1214-STQ-3.250bpw.basalt` | 3.25 | 374.4 GiB | ~217 GiB | 256 GB+ / multi-GPU |
+| `DeepSeek-V4.1-Flash-1214-STQ-2.750bpw.basalt` | 2.75 | 342.8 GiB | ~185 GiB | 192 to 256 GB |
+| `DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt` | 2.25 | 311.1 GiB | ~154 GiB | 192 GB |
+| `DeepSeek-V4.1-Flash-1214-STQ-1.750bpw.basalt` | 1.75 | 279.5 GiB | 122.1 GiB | 128 to 192 GB (Linux) |
+
+**1017 checkpoint packs** — Q8_0 trunk, Q6_K output head, Q5_K Engram table (read from disk), Q8_0 DSpark drafter and vision projector. Published on [Hugging Face](https://huggingface.co/florian862-art/DeepSeek-V4.1-Flash-1017-STQ-Basalt) ([precision](../precision/deepseek41.md#against-the-bf16-reference)):
 
 | Pack | Routed experts avg bpw | Disk | Loaded (RAM + VRAM) | System RAM |
 |---|---:|---:|---:|---|
@@ -57,9 +68,9 @@ STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert ind
 Run on one GPU, two GPUs in `split` mode (matched pairs), or two or more GPUs in `peer` mode (asymmetric pairs or 3+ cards):
 
 ```sh
-bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt
-bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 --gpu-mode split
-bin/basalt serve DeepSeek-V4.1-Flash-1017-STQ-1.75bpw-Q8Trunk.basalt --gpu 0,1 --gpu-mode peer
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --ple-io direct
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode split --ple-io direct
+bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mode peer --ple-io direct
 ```
 
 ## Memory
@@ -115,7 +126,7 @@ modes it runs.
 - **Peer:** each card after the main one holds the second-card experts of one contiguous block of layers, the blocks sized to each
   card's free memory (or by `gpu-share`) so that every layer keeps the same number of peer slots. A peer that would hold nothing is
   refused. The peer computes its experts in every decode window and its share of each prompt chunk. An sm_89 peer is taken in a
-  `-DPEER_ADA=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
+  `-DPEER_ADA=ON` build, and an sm_86 or sm_80 peer in a `-DPEER_AMPERE=ON` build ([older peer card](../configuration/gpus.md#an-older-peer-card)). Best for strongly asymmetric pairs (such as a large main card with a smaller/slower peer) or
   three to five cards.
 - **Split:** a two-card layer split: the first card runs embeddings, vision, and layers `0..cut-1`, the second runs layers `cut..39`
   with the output head and sampling; each card runs its own expert tier over one shared CPU expert pool, and the DSpark drafter is
@@ -125,7 +136,7 @@ modes it runs.
   `peer` stays faster because the slower card paces its layers.
 - **Quality:** against one card a peer differs at CPU-against-GPU expert rounding (KLD 0.01 on the reference's own picks, BF16 KLD gate
   0.2805 against 0.2794); the same text with the tier frozen.
-- **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
+- **STQ (`v8`) packs:** supported on single GPU, two-GPU `split`, and multi-GPU `peer` (including `-DPEER_ADA=ON` for sm_89 and `-DPEER_AMPERE=ON` for sm_86 / sm_80 peer cards). When host RAM holds the remaining experts with zero file spill, peer slots pack to each expert's exact 256-byte-aligned blob size; prompts >= 64 tokens split peer-homed and rate-balanced RAM experts across the cards in parallel (`StqPeerPrefill`), falling back to single-card staging if peer VRAM is tight.
 
 ## Long prompts
 
@@ -148,6 +159,16 @@ modes it runs.
   at layer 20 (the math is the same; rounding differs; [precision](../precision/deepseek41.md#prompt-skip)).
 - A next turn that starts with the held tokens (or the checkpoint) reads only the new tail. `pp=N/Mc` in the `done` line shows how many
   tokens were kept.
+
+## Tool calls
+
+With tools offered, the server discards a DSML call block whose first parameter has no enclosing invocation.
+Text after the block remains visible. An unrecognized opening marker can still arrive as text. Never execute
+tool syntax extracted from prose. Use the API's structured calls and validate the tool name and arguments.
+
+Use `tool_choice: "required"` only on turns that must call a tool. With automatic choice, prose remains valid.
+Setting `strict: true` enables the tools grammar when it is off. It adds no second grammar when already on.
+`--force-call-on-reopen` applies to block-based thinking dialects and has no effect here.
 
 ## Drafting
 

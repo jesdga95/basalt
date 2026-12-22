@@ -1,23 +1,8 @@
-// tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter tests and an offline simulation.
-//
-//   suffix_drafter_test                      unit tests
-//   suffix_drafter_test --simulate [--k K] FILE.ids ...
-//
-// The simulation replays text as if a model had produced it: each step drafts up to K tokens, accepts the
-// prefix that matches the true next tokens, and commits that prefix plus one model token (the verify pass's
-// bonus). tokens/step is the lookup drafter's ceiling speedup on that text when a K+1-token verify costs the same
-// as a 1-token step. Two regimes per file:
-//   continue  history = first half of the prompt; generate its second half (natural continuation)
-//   copy      history = the whole prompt; generate its middle third again (output quoting input: edits)
-// No model runs; this measures the drafter on text, not on the model's own outputs.
+// tests/spec/suffix_drafter_test.cpp - suffix-lookup drafter unit tests.
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <fstream>
-#include <sstream>
-#include <string>
 #include <vector>
 
 using basalt::spec::SuffixDrafter;
@@ -28,39 +13,54 @@ void check(bool ok, const char* what) {
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", what); ++g_fail; }
 }
 
-std::vector<int32_t> read_ids(const char* path) {
-    std::ifstream f(path);
-    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    for (char& c : text) if (c == ',') c = ' ';
-    std::istringstream in(text);
-    std::vector<int32_t> ids;
-    for (int32_t v; in >> v;) ids.push_back(v);
-    return ids;
-}
-
-struct Sim { long steps = 0, tokens = 0, proposals = 0, accepted = 0; };
-
-Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& target, int K) {
-    SuffixDrafter d(3, 32, history.size() + target.size() + 16);
-    d.append(history.data(), history.size());
-    Sim s;
-    std::vector<int32_t> draft(K);
-    size_t i = 0;
-    while (i < target.size()) {
-        const int n = d.propose(K, draft.data());
-        int a = 0;
-        while (a < n && i + a < target.size() && draft[a] == target[i + a]) ++a;
-        if (n > 0) { ++s.proposals; s.accepted += a; }
-        const size_t commit = std::min(target.size() - i, (size_t) a + 1);
-        d.append(&target[i], commit);
-        i += commit;
-        s.tokens += (long) commit;
-        ++s.steps;
-    }
-    return s;
-}
-
 void unit_tests() {
+    {   // Mixed cycles and ascending or descending counters, with no knowledge of the text's format.
+        const std::string_view pieces[] = {"", "[", "]", "x", "y", "11", "16", "21", "26", "31", "36", "41"};
+        auto bytes = [&](int32_t id) { return pieces[id]; };
+        auto piece = [&](std::string_view s) {
+            for (int i = 1; i < 12; ++i) if (pieces[i] == s) return i;
+            return -1;
+        };
+        SuffixDrafter d;
+        int32_t out[17] = {};
+        for (int i = 0; i < 4; ++i) {
+            const int32_t line[] = {1, 5 + i, 2, 1, 3 + i % 2, 2, 1, 11 - i, 2, 1, 1, 2};
+            d.append(line, 12);
+        }
+        check(!d.propose_series(23, 16, out, bytes, piece), "earlier requests cannot supply evidence for a series");
+        check(!d.propose_series(d.size(), 7, out, bytes, piece), "short tails keep ordinary proposals");
+        check(d.propose_series(d.size(), 16, out, bytes, piece) == 16 && out[1] == 9 && out[4] == 3 &&
+              out[7] == 7 && out[13] == 10 && out[16] == 0, "series advances both counters and repeats a cycle within budget");
+        d.append(0);
+        check(!d.propose_series(d.size(), 16, out, bytes, piece), "a break in the pattern leaves no pending proposal");
+    }
+    {
+        SuffixDrafter d;
+        const int32_t cycle[] = {1, 2, 3, 4};
+        for (int i = 0; i < 10; ++i) d.append(cycle, 4);
+        int32_t out[64] = {};
+        const auto bytes = [](int32_t) { return std::string_view("x"); };
+        const auto piece = [](std::string_view) { return -1; };
+        const int k = d.propose_series(d.size(), 63, out, bytes, piece);
+        bool exact = k == 63 && out[63] == 0;
+        for (int i = 0; i < 63; ++i) exact &= out[i] == cycle[i % 4];
+        check(exact, "a repeating series fills a wide target window within its proposal budget");
+    }
+    {   // Single-digit tokens, a carry, a borrow, and a window that ends inside the next counter.
+        const std::string_view tokens[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "x", "y", "z"};
+        const auto bytes = [&](int32_t id) { return tokens[id]; };
+        const auto piece = [](std::string_view s) { return s.size() == 1 ? s[0] - '0' : -1; };
+        SuffixDrafter d;
+        for (int i = 0; i < 4; ++i) {
+            const int32_t row[] = {10, 1, 9, 6 + i, 11, 2, 0, 3 - i, 12, 11, 12, 10};
+            d.append(row, 12);
+        }
+        int32_t out[16] = {};
+        const int32_t want[] = {10, 2, 0, 0, 11, 1, 9, 9, 12, 11, 12, 10, 10, 2, 0};
+        const int n = d.propose_series(d.size(), 15, out, bytes, piece);
+        check(n == 15 && std::memcmp(out, want, sizeof want) == 0 && out[15] == 0,
+              "series carries across adjacent digit tokens and stops within the budget");
+    }
     {   // a repeated passage is proposed verbatim
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
@@ -256,11 +256,13 @@ void unit_tests() {
         init_slot(prompt, pick, false, "a matching slot prefix extends without copying tables");
         compare();
     }
-    {   // the shortcut's token test is the window's own room: a window of 8 needs 7 proposals, which it can carry
-        check(SuffixDrafter::fill_tokens(8) == 7, "a window of 8 asks for 7 proposals");
-        check(SuffixDrafter::fill_tokens(9) == 8 && SuffixDrafter::fill_tokens(16) == SuffixDrafter::LONG_ORDER,
-              "a wider window asks for at most LONG_ORDER");
-        check(SuffixDrafter::fill_tokens(4) == 3 && SuffixDrafter::fill_tokens(2) == 1, "a narrow window asks for its own room");
+    {   // the shortcut's token test is the drafter's fill cap: the window's own room up to the cap, LONG_ORDER unless
+        // the model raises it (a model with a per-token side table raises it to its window's rows)
+        SuffixDrafter d;
+        check(d.fill_tokens(8) == 7 && d.fill_tokens(9) == 8, "a narrow window asks for its own room");
+        check(d.fill_tokens(16) == SuffixDrafter::LONG_ORDER && d.fill_tokens(32) == SuffixDrafter::LONG_ORDER,
+              "a window past LONG_ORDER + 1 asks the cap, not its own room");
+        check(d.fill_tokens(4) == 3 && d.fill_tokens(2) == 1, "the cap never binds a narrow window");
     }
     {   // the cursor reads on from the position it found, one accepted token at a time
         SuffixDrafter d;
@@ -473,23 +475,40 @@ void unit_tests() {
         d.append(doc.data(), doc.size());
         int32_t out[16] = {};
         int match = 0;
-        const int k = d.propose_after(nullptr, 0, SuffixDrafter::fill_tokens(8), out, &match);
+        const int k = d.propose_after(nullptr, 0, d.fill_tokens(8), out, &match);
         check(match == 16 && k == 7, "a window of 8 carries 7 proposals behind a 16-token match");
         check(k < SuffixDrafter::LONG_ORDER, "the fixed LONG_ORDER test could not pass in a window of 8");
         check(out[0] == 7016 && out[6] == 7022, "the proposals are the quoted stretch's continuation");
+        // a model with a per-token side table raises the cap to its window
+        SuffixDrafter wide(3, 32, 1u << 19, 32);
+        check(wide.fill_tokens(8) == 7 && wide.fill_tokens(16) == 15 && wide.fill_tokens(32) == 31,
+              "a raised cap asks for the window's own room at every width");
     }
     {   // the shortcut's own test: a long match, proposals that fill the window, a trusting policy, and no grammar
         using S = SuffixDrafter;
-        check(S::replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
-        check(S::replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
-        check(!S::replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
-        check(!S::replaces_launch(16, 7, 16, true, false), "a wider window asks for LONG_ORDER proposals, not its own room");
-        check(S::replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
-        check(!S::replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
-        check(!S::replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
-        check(!S::replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
-        check(!S::replaces_launch(16, 0, 1, true, false) && !S::replaces_launch(16, 0, 0, true, false),
+        check(S::lookup_rows(4, 16, 100, true, false) == 16, "a lookup can fill the verifier beyond a short neural chain");
+        check(S::lookup_rows(4, 16, 100, false, false) == 4, "sampled continuations keep the normal width");
+        check(S::lookup_rows(4, 16, 9, true, false) == 9, "a copied tail respects the remaining output budget");
+        check(S::lookup_rows(4, 16, 4, true, false) == 4, "a KV boundary keeps the normal width");
+        check(S::lookup_rows(4, 16, 16, true, true) == 4, "constrained requests keep the normal width");
+        check(S::lookup_rows(1, 1, 100, true, false) == 1, "disabled drafting stays disabled");
+        SuffixDrafter d;   // the default cap: every model without a per-token side table runs this
+        check(d.replaces_launch(16, 7, 8, true, false), "a window of 8 with 7 proposals skips the launch");
+        check(d.replaces_launch(16, 8, 9, true, false), "a window of 9 with 8 proposals also skips: the old fixed test passed here");
+        check(!d.replaces_launch(16, 6, 8, true, false), "one proposal short of the window's fill does not skip");
+        check(!d.replaces_launch(16, 7, 16, true, false), "a wider window asks for LONG_ORDER proposals, not its own room");
+        check(d.replaces_launch(16, 8, 16, true, false), "a wider window with LONG_ORDER proposals skips");
+        check(!d.replaces_launch(15, 7, 8, true, false), "a match under twice LONG_ORDER does not skip");
+        check(!d.replaces_launch(16, 7, 8, false, false), "a policy that distrusts the lookup does not skip");
+        check(!d.replaces_launch(16, 7, 8, true, true), "a grammar request never skips: its prune needs the neural drafts");
+        check(!d.replaces_launch(16, 0, 1, true, false) && !d.replaces_launch(16, 0, 0, true, false),
               "a window of one or none never skips: it carries no proposal");
+        // the raised cap (a model with a per-token side table): the window's whole room at every width
+        SuffixDrafter wide(3, 32, 1u << 19, 32);
+        check(wide.replaces_launch(16, 15, 16, true, false), "a raised cap lets a window of 16 with 15 proposals skip");
+        check(!wide.replaces_launch(16, 14, 16, true, false), "one proposal short of a wide window's room does not skip");
+        check(wide.replaces_launch(31, 31, 32, true, false), "a window of 32 with 31 proposals skips");
+        check(!wide.replaces_launch(31, 30, 32, true, false), "a window of 32 with 30 proposals does not skip");
     }
     {   // min_match < 3 clamps both min_match_ and max_match_ to at least 3
         SuffixDrafter d(1, 2, 1024);

@@ -35,7 +35,6 @@ struct TestRuntime final : Runtime {
     bool next_batch_window() override { return false; }
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
-    void between_requests(const std::string&) override {}
     Flow run_request() override { return Flow::quit; }
     bool park_current(size_t, int64_t) override { return false; }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
@@ -111,8 +110,37 @@ void test_slot_meets_turn() {
 
 }  // namespace
 
+/// A trim while write_beside reads the checkpoints where they lie waits until the write is over.
+void test_trim_waits_for_read() {
+    basalt::program::CommonOptions opts{};
+    opts.prompt_cache = 2;
+    basalt::core::ModelFile model_file{};
+    std::string err_s{};
+    int64_t nv = 0;
+    std::optional<basalt::program::grammar::PackVocab> pv{};
+    TestRuntime rt(opts, model_file, err_s, nv, pv);
+    const auto state = [](ConvCheckpoint c) {
+        c.state_a.resize(100);
+        return c;
+    };
+    rt.bs.resize(1);
+    rt.check_pool = 2;
+    rt.check_bytes = 100;
+    rt.checks = {state(make_cp(ConvCheckpoint::kRoot, {1})), state(make_cp(ConvCheckpoint::kTurnEnd, {1, 2})),
+                 state(make_cp(ConvCheckpoint::kTurnEnd, {1, 2, 3}))};
+    for (size_t i = 0; i < rt.checks.size(); ++i) rt.checks[i].used = i + 1;
+    const ConvCheckpoint* first = rt.checks.data();
+    rt.checks_read = true;
+    rt.trim_check_pool();
+    CHECK(rt.checks.size() == 3 && rt.checks.data() == first);
+    rt.checks_read = false;
+    rt.trim_check_pool();
+    CHECK(rt.checks.size() == 2);
+}
+
 int main() {
     test_slot_meets_turn();
+    test_trim_waits_for_read();
     if (g_fail) return 1;
     std::printf("slot_meets_test: ok\n");
     return 0;

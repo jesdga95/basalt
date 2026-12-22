@@ -6,11 +6,10 @@ namespace basalt::models::deepseek41 {
 // Asks for the rows of the `n` tokens at window rows from.. (positions pos..) with read `slot` (0: row 0, from
 // prepare_row0; 1: the window's others) on the first Engram layer (`first`), whose rows are read soonest, or on the
 // others.
-void Session::engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first) {
+void Session::engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first,
+                                const int32_t* prev) {
     const EngramInfo& en = m_.pack().engram;
     const size_t cols = (size_t) en.hash.n_cols();
-    int32_t prev[8] = {0};
-    engram_prev(pos, prev);
     for (size_t k = 0; k < en.layers.size(); ++k) {
         if ((k == efirst_) != first) continue;
         ngram::PleReader::Ticket& t = eread_[k][(size_t) slot];
@@ -19,6 +18,18 @@ void Session::engram_issue(const int32_t* tokens, int n, int64_t pos, int from, 
         std::copy(eids_.begin(), eids_.begin() + (ptrdiff_t) (cols * n), erows_.begin());
         t = m_.engram_reader().issue(erows_.data(), cols * n, eraw_[k].data() + (size_t) from * cols * en.row_bytes);
     }
+}
+
+void Session::engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first) {
+    int32_t prev[8] = {0};
+    engram_prev(pos, prev);
+    engram_issue_prev(tokens, n, pos, from, slot, first, prev);
+}
+
+bool Session::engram_ready(size_t k) const {
+    for (const ngram::PleReader::Ticket& t : eread_[k])
+        if (t.id && !m_.engram_reader().ready(t)) return false;
+    return true;
 }
 
 // A read whose rows no window takes ends before eraw_ is filled again.
@@ -56,10 +67,8 @@ bool Session::engram_project_of(int il, int T, void* s, float* erow, void* q8, f
 void Session::prepare_row0(int32_t token, int64_t pos) {
     drop_row0();
     if ((int64_t) hist_.size() < pos) return;
-    const size_t n = (size_t) g_.n_embd;
     std::string e;
-    if (!m_.embedding_row(token, h_emb4_, e)) return;   // the window reads it again and reports why
-    for (int s = 1; s < kHcMult; ++s) std::copy(h_emb4_, h_emb4_ + n, h_emb4_ + (size_t) s * n);
+    if (!m_.embedding_row(token, h_emb_, e)) return;   // the window reads it again and reports why
     if (!m_.pack().engram.layers.empty()) {
         engram_issue(&token, 1, pos, 0, 0, true);
         engram_issue(&token, 1, pos, 0, 0, false);
@@ -85,7 +94,9 @@ bool Session::take_row0(int32_t token, int64_t pos) {
 
 void Session::drop_row0() {
     row0_ = false;
-    for (auto& reads : eread_) finish_read(reads[0]);
+    // A failed window can leave slot 1 writing the same rows as a new row-0 read.
+    for (auto& reads : eread_)
+        for (ngram::PleReader::Ticket& t : reads) finish_read(t);
 }
 
 // The layer's work up to the router and the expert inputs' copy to the host, optionally behind the previous
@@ -129,13 +140,16 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     // graph launch starts the collapse's branch first)
     DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
     if (pre_prev) {
-        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+        hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps,
+                        dump_dir_.empty() ? nullptr : cur_, normed_, st);
     } else {
-        // the collapse of layer 0 is stream 0 of each row (kernels: a graph's copy nodes start late)
-        for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
+        // Layer 0's Engram, if present, updated x_ before the head. Otherwise cur_ already holds the embeddings.
+        if (engram_at(0))
+            for (int t = 0; t < T; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
         rms_norm(cur_, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, normed_, st);
     }
     DS_CUDA(cudaStreamWaitEvent(mix_st_, mix_ev_[0], 0));
+    if (!pre_prev && !need_x0()) broadcast_streams(cur_, x_, T, (int) n, mix_st_);
     hc_mixes(x_, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"), wf(il, "hc_attn_base.weight"), T, hca,
              hc_ws_, coef_a_, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[1], mix_st_));
@@ -155,7 +169,8 @@ bool Session::enqueue_head(int il, int64_t pos, int32_t token, void* st, bool wi
     hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), T, hca,
              hc_ws_, coef_f, mix_st_);
     DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps, cur_, normed_, st);
+    hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), T, (int) n, g_.rms_eps,
+                        dump_dir_.empty() ? nullptr : cur_, normed_, st);
     dump("hc_ffn_pre", il, pos, cur_, n * sizeof(float));
     // the routed experts' rows go out beside the router; the ids follow both
     DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
@@ -222,7 +237,18 @@ bool Session::step(const int32_t* tokens, int T, int64_t pos, bool want_out, int
         feat_pos0_ = pos;
         feat_n_ = T;
     }
-    if (!ok) err = err_.empty() ? "deepseek41: step failed" : err_;
+    if (!ok) {
+        // Early reads and their deferred projection may have started before the failing operation.
+        for (int c = 0; c < nc_; ++c) {
+            ToCard there(*this, c);
+            (void) cudaStreamSynchronize(stream_);
+            (void) cudaStreamSynchronize(mix_st_);
+            (void) cudaStreamSynchronize(eng_st_);
+            (void) cudaStreamSynchronize(row_st_);
+        }
+        drop_row0();
+        err = err_.empty() ? "deepseek41: step failed" : err_;
+    }
     return ok;
 }
 
@@ -264,6 +290,21 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->reset();
         if (drafter_) drafter_->reset(dwin_);
     }
+    // Issue the first Engram layer's SSD reads immediately at window entry (before stage_token and embedding upload)
+    // so they overlap both window setup and layer 0; defer later Engram layers until after the first Engram layer's
+    // head launches so they never contend with it on the SSD queue.
+    const int from = take_row0(tokens[0], pos) ? 1 : 0;
+    const EngramInfo& en = m_.pack().engram;
+    const int n_cols = en.hash.n_cols();
+    if (!en.layers.empty() && from < T) {
+        int32_t prev[8] = {0};
+        const int np = en.hash.n_gram - 1;
+        for (int j = 0; j < np; ++j) {
+            const int64_t q = pos + from - np + j;
+            prev[j] = q < 0 ? 0 : q >= pos ? tokens[q - pos] : hist_[(size_t) q];
+        }
+        engram_issue_prev(tokens + from, T - from, pos + from, from, 1, true, prev);
+    }
     {
         std::string se;
         for (int c = 0; c < nc_; ++c)
@@ -275,29 +316,22 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
         dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
     fused_ = graphs;
 
-    // embeddings, each repeated into the four streams; row 0's may have been made while the drafter ran
-    const int from = take_row0(tokens[0], pos) ? 1 : 0;
+    // Upload 1x embeddings to cur_; layer 0 broadcasts cur_ -> x_ (four streams) on device in parallel with rms_norm.
     for (int t = from; t < T; ++t) {
-        float* row = h_emb4_ + (size_t) t * kHcMult * n;
+        float* row = h_emb_ + (size_t) t * n;
         std::string e;
         if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
-        for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
     }
-    DS_CUDA(cudaMemcpyAsync(x_, h_emb4_, n * kHcMult * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    DS_CUDA(cudaMemcpyAsync(cur_, h_emb_, n * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    if (need_x0()) broadcast_streams(cur_, x_, T, (int) n, stream_);
     hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
     hist_.insert(hist_.end(), tokens, tokens + T);
     kv_valid_ = (int64_t) hist_.size();
     dump("hc_init", -1, pos, x_, 4 * n * sizeof(float));
 
-    // Engram rows of the window's rows not asked for with the drafts, requested now so the SSD reads overlap layer 0:
-    // the first Engram layer's before layer 0's head; the others' once it is launched, since a request right after
-    // another waits while the reader hands out that one's reads.
-    const EngramInfo& en = m_.pack().engram;
-    const int n_cols = en.hash.n_cols();
     const auto engram_ask = [&](bool first) {
         if (!en.layers.empty() && from < T) engram_issue(tokens + from, T - from, pos + from, from, 1, first);
     };
-    engram_ask(true);
 
     const int32_t token = tokens[0];
     bool tail_pending = false;
@@ -353,16 +387,16 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
             dump("engram_out", il, pos, x_, 4 * n * sizeof(float));
         }
 
-        // the later Engram layers' reads and the tier's bookkeeping (promotions that land) run while the first head does
+        // later Engram layers' reads launch behind the first Engram layer's head so they never contend with it on the SSD queue
         if (!graphs) {
             if (!enqueue_head(il, pos, token, st, false)) return false;
-            if (il == 0) engram_ask(false);
+            if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             if (!ops_->routed_experts_staged(il, normed_, ids_, rw_, moe_out_, st, err_)) return false;
             if (!enqueue_tail(il, pos, st)) return false;
         } else {
             if (!run_head(il, pos, token, tail_pending, T)) return false;
-            if (il == 0) engram_ask(false);
+            if (!en.layers.empty() && il == en.layers[efirst_]) engram_ask(false);
             if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(pos, T);
             tail_pending = true;
             if (drafter_ && il == feat_last_) {   // every target row of the window is in the drafter's rows: their latents are made beside it
@@ -381,10 +415,20 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     if (!se.empty()) return fail(se);
                 }
             }
+            size_t deferred_eng = en.layers.size();
             {
                 ToCard ahead(*this, m_.card_of(il + 1));   // the projection's rows, scratch and wait stand on the card that runs the layer
                 for (size_t k = 0; k < en.layers.size(); ++k) {
                     if (en.layers[k] != il + 1 || !engram_ahead(il + 1)) continue;
+                    if (il == 0 && !engram_ready(k)) {
+                        // Layer 1's SSD reads may still be in flight: avoid blocking layer 0's MoE dispatch; collect
+                        // and launch the projection on eng_st_ once layer 0's GPU/peer/CPU experts are already running.
+                        // Queue the same head-to-projection dependency before dispatch, ahead of its CPU join.
+                        DS_CUDA(cudaEventRecord(eng_go_, stream_));
+                        DS_CUDA(cudaStreamWaitEvent(eng_st_, eng_go_, 0));
+                        deferred_eng = k;
+                        continue;
+                    }
                     if (!engram_rows(k)) return fail(err);
                     DS_CUDA(cudaEventRecord(eng_go_, stream_));
                     DS_CUDA(cudaStreamWaitEvent(eng_st_, eng_go_, 0));
@@ -392,9 +436,39 @@ bool Session::step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out
                     DS_CUDA(cudaEventRecord(eng_ev_[k], eng_st_));
                 }
             }
-            if (T == 1 ? !ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
-                       : !ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_))
-                return false;
+            struct DeferredEngram {
+                Session* self;
+                size_t k;
+                int il_next;
+                int T;
+                std::string* err;
+                bool ran;
+                bool failed;
+            } def_eng{this, deferred_eng, il + 1, T, &err, false, false};
+            const auto run_deferred = [](void* ctx) -> bool {
+                auto* d = static_cast<DeferredEngram*>(ctx);
+                d->ran = true;
+                Session& s = *d->self;
+                ToCard ahead(s, s.m_.card_of(d->il_next));
+                if (!s.engram_rows_of(d->k, d->T, *d->err)) { d->failed = true; return false; }
+                if (!s.engram_project_of(d->il_next, d->T, s.eng_st_, s.erow_d_[d->k], s.eq8_[d->k], s.ekv_[d->k])) {
+                    *d->err = "layer " + std::to_string(d->il_next) + " has no Engram tensors";
+                    d->failed = true;
+                    return false;
+                }
+                if (cudaEventRecord(s.eng_ev_[d->k], s.eng_st_) != cudaSuccess) {
+                    *d->err = "cudaEventRecord(eng_ev_): failed";
+                    d->failed = true;
+                    return false;
+                }
+                return true;
+            };
+            if (deferred_eng < en.layers.size()) ops_->set_routed_overlap(run_deferred, &def_eng);
+            const bool routed_ok = T == 1 ? ops_->routed_and_shared_staged(il, normed_, ids_, rw_, ffn_sum_, sh_out_, st, err_)
+                                          : ops_->routed_shared_window(il, T, rw_, ffn_sum_, sh_out_, st, err_);
+            ops_->set_routed_overlap(nullptr, nullptr);
+            if (!routed_ok) return def_eng.failed ? fail(err) : false;
+            if (deferred_eng < en.layers.size() && !def_eng.ran && !run_deferred(&def_eng)) return fail(err);
         }
     }
     if (tail_pending && !run_tail(g_.n_layers - 1, pos, T)) return false;

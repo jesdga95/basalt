@@ -12,6 +12,7 @@ from serve.frontend import openai_to_messages
 from serve.models import dialect_for
 from serve.models.gemma4 import (BOS, CALL, CALL_END, CHANNEL, CLOSE, END_TURN, EOS, HEAD, IMAGE, IMAGE_END, IMAGE_PAD,
                                  OWN_TOKENS, QUOTE, RESPONSE, Gemma4, Gemma4Parser)
+from serve.prompt import PromptText
 from serve.service import Service
 from serve.tests.support import merged
 from serve.util.text import ByteTokenizer
@@ -48,9 +49,10 @@ def render(messages, tools=None, **kwargs):
     return service().render_prompt(messages, tools, kwargs)
 
 
-def parse(text, chunk=None, tools=TOOLS, thinking=False, stream_tools=True):
+def parse(text, chunk=None, tools=TOOLS, thinking=False, stream_tools=True, reply_opens_think=False):
     """The events of `text`: fed whole, in pieces of `chunk` characters, or (a random.Random) in pieces of random size."""
-    p = Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+    p = Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools,
+                     reply_opens_think=reply_opens_think)
     events = []
     if chunk is None:
         events += p.feed(text)
@@ -221,6 +223,23 @@ class Parse(unittest.TestCase):
         self.agree("1 < 2 " + CHANNEL + "tho", [("content", "1 < 2 " + CHANNEL + "tho")])
         self.agree("why <|tool_call>x", [("content", "why <|tool_call>x")], tools=None)
 
+    def test_an_empty_thought_without_a_newline(self):
+        header = HEAD.rstrip("\n")
+        weather = call("get_weather", 'city:<|"|>Paris<|"|>')
+        want = [("args", '{"city":"Paris"}'), ("call", "get_weather", {"city": "Paris"})]
+        for options in ({}, {"thinking": True}, {"thinking": True, "reply_opens_think": True}):
+            self.agree(header + weather, want, **options)
+            self.agree(header + CLOSE + weather, want, **options)
+            self.agree(header + CALL_END, [], **options)
+        self.agree("On it." + header + weather, [("content", "On it.")] + want)
+
+    def test_an_empty_thought_keeps_unoffered_calls_as_text(self):
+        header = HEAD.rstrip("\n")
+        self.agree(header + CALL + "x", [("content", CALL + "x")], tools=None)
+        self.agree(header + "s\nx", [("content", header + "s\nx")])
+        self.agree(header + " " + CLOSE, [("content", header + " " + CLOSE)])
+        self.agree(header + "<|too", [("content", header + "<|too")])
+
     def test_one_call(self):
         reply = HEAD + "Search." + CLOSE + call("get_weather", 'city:<|"|>Paris<|"|>,n:3')
         want = [("reasoning", "Search."), ("args", '{"city":"Paris","n":3}'), ("call", "get_weather", {"city": "Paris", "n": 3})]
@@ -245,6 +264,25 @@ class Parse(unittest.TestCase):
     def test_object_keys_the_model_wraps_are_read(self):
         reply = call("f", 'o:{<|"|>a b<|"|>:1,c:<|"|>d<|"|>}')
         self.agree(reply, [("args", '{"o":{"a b":1,"c":"d"}}'), ("call", "f", {"o": {"a b": 1, "c": "d"}})])
+
+    def test_json_quoted_array_and_whitespace_values(self):
+        # Regression for #2791: Gemma 4 can emit JSON-quoted array items and whitespace inside calls.
+        for body, args in (
+            ('tool_names:["m365read__check_new_unread"]', {"tool_names": ["m365read__check_new_unread"]}),
+            ('tool_names: ["a", "b"]', {"tool_names": ["a", "b"]}),
+            ('o:{"k": ["v1", "v2"]}', {"o": {"k": ["v1", "v2"]}}),
+            (r'o:{"caf\u00e9": ["r\u00E9sum\u00e9"]}', {"o": {"café": ["résumé"]}}),
+            (r'tool_names:["\uD83D\ude00"]', {"tool_names": ["\U0001f600"]}),
+        ):
+            for chunk in splits(body):
+                events = parse(call("enable_tools", body), chunk)
+                streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                self.assertEqual(json.loads(streamed), args, (body, chunk))
+                self.assertEqual(
+                    [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                    [("enable_tools", args)],
+                    (body, chunk),
+                )
 
     def test_a_string_is_streamed_as_it_arrives(self):
         reply = call("f", 'a:<|"|>one two<|"|>')
@@ -296,7 +334,7 @@ class Parse(unittest.TestCase):
 
     def test_a_call_that_makes_no_sense_is_dropped_and_the_answer_goes_on(self):
         for body, args in (("a:1,b:what", {"a": 1}), ("a:[1;2]", {}), ('a:1 b:2', {}), ("a:{x 1}", {}),
-                           ('a:<|"|>x<|"|> junk', {"a": "x"})):
+                           ('a:<|"|>x<|"|> junk', {"a": "x"}), (r'a:"\u12zz"', {}), (r'a:"\u12"', {})):
             reply = "Before." + call("f", body) + "After."
             for chunk in splits(reply):
                 events = parse(reply, chunk)
@@ -401,6 +439,39 @@ class Run(unittest.TestCase):
         events = [item for kind, item in out if kind == "event"]
         self.assertEqual(merged(events), [("reasoning", "Look."), ("content", "On it."), ("args", '{"city":"Paris"}'),
                                           ("call", "get_weather", {"city": "Paris"})])
+
+    def test_json_schema_grammar_think_flag(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        for thinking, want in ((True, {"kind": "json_schema", "schema": schema}),
+                               (False, {"kind": "json_schema", "schema": schema, "think": False})):
+            svc = service('{"a":1}')
+            svc.grammar_engine = True
+            list(svc.run(svc.tok.encode("x"), thinking, None, 64,
+                         {"_grammar": {"kind": "json_schema", "schema": schema}}, threading.Event()))
+            self.assertEqual(svc.engine.requests[-1][1]["_grammar"], want, thinking)
+
+    def test_structured_reply_with_optional_thought_channel(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        answer = '{"a":1}'
+        thought = '{"considered":true}'
+        for grammar in ({"kind": "json_schema", "schema": schema}, {"kind": "json_object"}):
+            for prefix, script, want in (
+                ("<|turn>model\n", answer, [("content", answer)]),
+                ("<|turn>model\n", HEAD + thought + CLOSE + answer, [("reasoning", thought), ("content", answer)]),
+                ("<|turn>model\n" + HEAD, thought + CLOSE + answer, [("reasoning", thought), ("content", answer)]),
+            ):
+                for text_prompt in (False, True):
+                    with self.subTest(grammar=grammar["kind"], prefix=prefix, script=script, text_prompt=text_prompt):
+                        svc = service(script)
+                        svc.grammar_engine = True
+                        prompt = (PromptText(svc.tok, prefix) if text_prompt else
+                                  svc.tok.encode(prefix, parse_special=True))
+                        out = list(svc.run(prompt, True, None, 128, {"_grammar": grammar}, threading.Event()))
+                        self.assertEqual(merged([item for kind, item in out if kind == "event"]), want)
+                        self.assertEqual(len(svc.engine.requests), 1)
+                        done = out[-1][1]
+                        self.assertEqual(done["finish"], "stop")
+                        self.assertEqual(done["reasoning_tokens"] > 0, want[0][0] == "reasoning")
 
 
 if __name__ == "__main__":

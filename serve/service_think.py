@@ -90,34 +90,34 @@ class ServiceThink:
         return max_new, cap, budget, budget_ready
 
     def _continuation(self, *, ended_thinking, wrap, resumed, quoted, force, room_left, parser, tail, n, thought,
-                      thinking_n, looped, asked, reopened, loop_reason, run_n, marker):
+                      thinking_n, looped, asked, reopened, loop_reason, run_n, marker, answer_lead=None):
         """The token ids a pass that stopped early goes on with: the thinking closed (the turn ended in it, the budget
         or a loop or answer now wrapped it up), nothing (the pass stopped at a split tag or character), a quoted
         marker, or the forced call's opening. The next prompt extends this one, so the engine keeps its prefix.
         Returns (extra, close_n, force, stop): `close_n` the ids that close the thinking, `force` what is left to
         force, `stop` "stop" or "room" when the continuation leaves no room to answer, else None."""
         close_n = 0
+        lead = self.dialect.answer_lead if answer_lead is None else answer_lead
         if ended_thinking:
-            if self.dialect.thinks_in_blocks and force:
+            if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
             else:
-                extra = self.tok.encode(self.dialect.reasoning_close + (force or self.dialect.answer_lead),
-                                        parse_special=True)
+                extra = self.tok.encode(self.dialect.reasoning_close + (force or lead), parse_special=True)
             force = None
             if room_left - len(extra) < 1:
                 return extra, close_n, force, "stop"
             print("[server] the model ended while thinking, closing it for an answer", flush=True)
         elif wrap:
             close = self.dialect.reasoning_close if looped or asked else \
-                (self.dialect.reasoning_wrap_up or self.dialect.reasoning_close)
+                (self.wrap_up_text() or self.dialect.reasoning_close)
 
             def closing(text):
-                if self.dialect.thinks_in_blocks and force:
+                if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                     ids = self.tok.encode(text, parse_special=True)
                     return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
-                return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
+                return [], 0, self.tok.encode(text + (force or lead), parse_special=True)
             close_ids, close_n, extra = closing(close)
             if close != self.dialect.reasoning_close and (
                     room_left - len(extra) < 1 or not self.wrap_up_fits(n + room_left)):
@@ -145,8 +145,13 @@ class ServiceThink:
         else:
             # the thinking closed itself: the call opens after the blank line the template puts
             # before a call (or after closing an open block on a block-structured dialect)
-            if self.dialect.thinks_in_blocks and parser.state == "content":
+            if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and parser.state == "content":
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
+                close_n = len(close_ids)
+                extra = close_ids + self.tok.encode(force, parse_special=True)
+            elif self.dialect.closes_message_for_call and parser.state == "header":
+                prefix = parser.message_prefix()
+                close_ids = self.tok.encode(prefix, parse_special=True) if prefix else []
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
             else:

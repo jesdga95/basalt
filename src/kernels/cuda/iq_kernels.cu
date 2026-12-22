@@ -40,8 +40,11 @@
 #include "iq_kernels_multi.cuh"
 #include "iq_kernels_mma.cuh"
 #include "iq_kernels_down.cuh"
+#include "mxfp4_cpasync.cuh"
+#include "mxfp4_expert_staged.cuh"
 #include "iq_kernels_quant.cuh"
 #include "iq_kernels_launch.cuh"
+#include "mxfp4_down_sparse.cuh"   // after the launch helpers: its launches are programmatic dependents too
 
 #ifndef IQ_DEV_ONLY   // host side: another translation unit takes only the device code above
 #include "mx_mma.cuh"
@@ -144,6 +147,12 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 int native_grouped_gu2() { return g_gu2; }
 void native_grouped_set_gu2(int mode) { g_gu2 = mode; }
+static thread_local bool t_relu2_fused = true;
+bool native_grouped_set_relu2_fused(bool on) {
+    const bool prev = t_relu2_fused;
+    t_relu2_fused = on;
+    return prev;
+}
 bool native_grouped_set_dependents(bool on) {
     const bool prev = t_dependents;
     t_dependents = on;
@@ -276,6 +285,7 @@ void native_expert_act_rows(const cpu::NativeFmt& f, const float* x, int64_t row
 }
 
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) noexcept {
+    if (!cpu::native_scales_supported(gu_type, up_type, d_type)) return false;
     const int qg = gu_qk(gu_type), qd = d_qk(d_type);
     bool mix = up_type < 0 || up_type == gu_type;
     switch (gu_type * 100 + up_type) {
@@ -310,8 +320,15 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_row = iq_row_bytes(d_type, down_k(d_type, n_ff));
     L.up_off = (size_t) n_ff * L.gu_row;
     L.down_off = L.up_off + (size_t) n_ff * L.up_row;
-    L.bytes = L.down_off + (size_t) n_embd * L.d_row + (gu_type == 40 ? kNvfp4Tail : 0);   // NVFP4's scale tail
+    L.bytes = L.down_off + (size_t) n_embd * L.d_row + cpu::native_scale_bytes(gu_type, d_type);
     return L;
+}
+
+void native_expert_gateless(NativeExpertLayout& L, float cap) {
+    L.relu2_cap = cap;
+    L.up_off = 0;
+    L.down_off = (size_t) L.n_ff * L.up_row;
+    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row + cpu::native_scale_bytes(L.gu_type, L.d_type);
 }
 
 uint64_t native_expert_stride(int type, uint64_t blob) {
@@ -421,7 +438,38 @@ __global__ void __launch_bounds__(256) gelu_q8_1_entries_kernel(const float* __r
     }
 }
 
-enum class Act { Plain, Clamp, Softcap, Gelu };
+// A gateless expert's squared ReLU, then the q8_1 blocks: entry e's up rows [0, n_ff / 2) are in gate, the rest in up
+// (each [entries][n_ff / 2], the gate/up kernels run over the rows as two halves); h = relu(cap tanh(u / cap))^2 in fp32
+// (u <= 0 skips the tanh: its h is +0 either way). MASK: also act_mask[i / 32], bit i % 32 set where value i's code is
+// not zero - the words the column-major sparse down reads (n_ff a multiple of 32 and the call's entries from a whole
+// block, so a warp is one q8_1 block).
+template<bool PDL, bool MASK = false>
+__global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                                 const int32_t* __restrict__ grp_start,
+                                                                 const int32_t* __restrict__ n_groups, int n_ff, float cap,
+                                                                 block_q8_1* __restrict__ hq,
+                                                                 uint32_t* __restrict__ act_mask) {
+    if constexpr (PDL) pdl_trigger();
+    const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
+    if constexpr (PDL) pdl_wait();
+    const int half = n_ff / 2;
+    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long e = i / n_ff;
+        const int c = (int) (i - e * n_ff);
+        const float u = c < half ? gate[e * half + c] : up[e * half + c - half];
+        const float r = u <= 0.0f ? 0.0f : fmaxf(cap * tanhf(u / cap), 0.0f);
+        if constexpr (MASK) {
+            const int8_t q = q8_1_store_code(__fmul_rn(r, r), hq, i);
+            const uint32_t b = __ballot_sync(0xffffffffu, q != 0);
+            if ((i & 31) == 0) act_mask[i >> 5] = b;
+        } else {
+            q8_1_store(__fmul_rn(r, r), hq, i);
+        }
+    }
+}
+
+enum class Act { Plain, Clamp, Softcap, Gelu, Relu2 };
 
 // native_expert_grouped's body; ACT selects the activation at compile time, so the plain instantiation is the original
 // launch sequence.
@@ -445,12 +493,53 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
-    const bool chain = g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents
+    // a column-major W_down: relu2 writes the nonzero-code masks into h's place (h is not used by the gateless path;
+    // the masks are 1/32 of it) and the sparse down kernel reads them
+    uint32_t* act_mask = (uint32_t*) h;
+    const bool sparse_dn = ACT == Act::Relu2 && L.colmajor_down;
+    if (L.colmajor_down && (ACT != Act::Relu2 || v1 || g_old_kernels || !mxfp4_down_sparse_usable(L))) {
+        basalt::log::error("basalt", "native_expert_grouped: a column-major MXFP4 down (n_embd %lld, n_ff %lld, type %d) "
+                           "needs the gateless sparse kernel and the default kernels", (long long) L.n_embd,
+                           (long long) L.n_ff, L.d_type);
+        std::exit(1);
+    }
+    const bool sm90 = sm90_usable((const void*) native_gu_stream_kernel<40, 2>);
+    const bool chain = sm90 && g_gu2 >= 2 && !v1 && !g_old_kernels && t_dependents;   // SwiGLU and down as dependents (sm_90+)
+    // Small group envelopes favor the cache-resident legacy MXFP4 path. Bound the decision by the host plan's
+    // capacities, including entry capacity so padded small plans with few entries still fall back.
+    const bool mxfp4_cpasync = cap_groups >= 2 && cap_entries >= 8 &&
+                              (cap_groups >= 4 || cap_entries >= 4 * cap_groups);
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
-    const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+    // a gateless expert's up rows run through the gate/up kernels as two halves: rows [0, n_ff / 2) as the "gate", the
+    // rest as the "up"
+    NativeExpertLayout Lh = L;
+    if constexpr (ACT == Act::Relu2) {
+        Lh.n_ff = L.n_ff / 2;
+        Lh.gu_row = L.up_row;
+        Lh.up_off = L.up_off + (size_t) Lh.n_ff * L.up_row;
+    }
+    const NativeExpertLayout& Lg = Lh;
+    // For small resident groups the paired rows halve the gate/up grid. The PCIe grid strides over
+    // groups and wide windows benefit from decoding the weights once for several entries.
+    const bool rows2 = Lg.n_embd == 2048 && Lg.n_ff == 512 && cap_entries <= 64 && grid_groups <= 0;
+    const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
-    if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
+    if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
+        basalt::log::error("basalt", "native_expert_grouped: a gateless expert needs one type and n_ff %% 64 == 0");
+        std::exit(1);
+    }
+    // a gateless MXFP4 expert of latent 768: up rows, squared ReLU and q8_1 (and the sparse down's masks) in one kernel
+    const bool fused_relu2 = ACT == Act::Relu2 && t_relu2_fused && !v1 && !g_old_kernels && mxfp4_gu_relu2_halfwarp_usable(L);
+    if (fused_relu2) {
+        const dim3 ghw((unsigned) (L.n_ff / 32), (unsigned) gy);
+        if (sparse_dn)
+            launch_pdl(native_gu_relu2_halfwarp_kernel<true>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
+                       ent_tok, X, L, hq, act_mask);
+        else
+            launch_pdl(native_gu_relu2_halfwarp_kernel<false>, ghw, dim3(256), 0, s, grp_ptr, grp_start, n_groups,
+                       ent_tok, X, L, hq, (uint32_t*) nullptr);
+    } else if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
             basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d rows need the default kernels",
                                L.gu_type, L.up_type);
@@ -464,14 +553,15 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
-    } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
-               L.n_embd == 2304 && L.n_ff % 16 == 0) {
+    } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide &&
+               cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-    } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
+    } else if (ACT != Act::Relu2 && sm90 && !v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups &&
+               L.n_embd == 2304 && L.n_ff % 16 == 0) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
-#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1, gu_rows2_on() && cap_entries <= 16); break;
+#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, rows2, mxfp4_cpasync); break;
         GU_FMTS(GU_CASE)
 #undef GU_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
@@ -484,7 +574,23 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     const long long nh = (long long) cap_entries * (ACT == Act::Gelu ? n_ffk : L.n_ff);
     const bool sw_v1 = v1;
-    if constexpr (ACT == Act::Gelu) {
+    if constexpr (ACT == Act::Relu2) {
+        if (!fused_relu2) {
+            const dim3 gr((unsigned) ((nh + 255) / 256));
+            if (sparse_dn && chain)
+                launch_dependent(relu2_q8_1_entries_kernel<true, true>, gr, s, (const float*) gate, (const float*) up, grp_start,
+                                 n_groups, (int) L.n_ff, L.relu2_cap, hq, act_mask);
+            else if (sparse_dn)
+                relu2_q8_1_entries_kernel<false, true><<<gr, 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff,
+                                                                          L.relu2_cap, hq, act_mask);
+            else if (chain)
+                launch_dependent(relu2_q8_1_entries_kernel<true>, gr, s, (const float*) gate, (const float*) up, grp_start,
+                                 n_groups, (int) L.n_ff, L.relu2_cap, hq, (uint32_t*) nullptr);
+            else
+                relu2_q8_1_entries_kernel<false><<<gr, 256, 0, s>>>(gate, up, grp_start, n_groups, (int) L.n_ff, L.relu2_cap,
+                                                                    hq, nullptr);
+        }
+    } else if constexpr (ACT == Act::Gelu) {
         if (chain)
             launch_dependent(gelu_q8_1_entries_kernel<true>, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
                              (const float*) up, grp_start, n_groups, (int) L.n_ff, (int) n_ffk, hq);
@@ -521,12 +627,18 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     if (g_exp_phase == 1) return;
     const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
-    if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
+    // The streamed NVFP4 down kernel uses a different reduction order. Mixed experts keep the per-entry order.
+    if (sparse_dn) {
+        // a block row an entry (striding past kSpMaxRows): the call's entries, not its groups, are the work
+        launch_down_sparse((unsigned) std::min<int64_t>(cap_entries, kSpMaxRows), s, chain, grp_ptr, grp_start, n_groups,
+                           ent_dst, hq, act_mask, L, out);
+    } else if (sm90 && !v1 && !g_old_kernels && L.d_type == GGML_TYPE_NVFP4 && L.gu_type == L.d_type &&
+        cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0) {
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
-    } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
+    } else if (sm90 && !v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
     } else switch (L.d_type) {
-#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
+#define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain, mxfp4_cpasync); break;
         D_FMTS(DOWN_CASE)
 #undef DOWN_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: down type %d", L.d_type); std::exit(1);
@@ -541,15 +653,19 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
                            int64_t grid_groups) {
     if (exl3_family(L.gu_type)) {   // x_q8_1 holds the tokens' float rows (native_expert_act_rows)
-        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f) {
-            basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate or softcap", L.gu_type);
+        if (L.gelu || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.relu2_cap > 0.0f) {
+            basalt::log::error("basalt", "native_expert_grouped: EXL3 type %d has no GELU gate, softcap or gateless form",
+                               L.gu_type);
             std::exit(1);
         }
         exl3_expert_grouped(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries,
                             (const float*) x_q8_1, scratch, out, stream, grid_groups, L.swiglu_limit);
         return;
     }
-    if (L.gelu)
+    if (L.relu2_cap > 0.0f)
+        grouped_impl<Act::Relu2>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1,
+                                 scratch, out, stream, grid_groups, 0.0f);
+    else if (L.gelu)
         grouped_impl<Act::Gelu>(L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1,
                                 scratch, out, stream, grid_groups, 0.0f);
     else if (L.gate_softcap > 0.0f || L.up_softcap > 0.0f)

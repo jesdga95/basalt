@@ -11,8 +11,9 @@
 // physical pages without queueing a second read.
 #pragma once
 
+#include "basalt/core/shared_ram.hpp"
+
 #include <cstdint>
-#include <memory>
 #include <string>
 
 namespace basalt::core {
@@ -24,8 +25,8 @@ public:
     /// The part of a start's total an n-gram table is (load_progress.hpp: `share`, `into`).
     static constexpr const char* kNgramPart = "n-gram table";
 
-    RamTable();
-    ~RamTable();
+    RamTable() = default;
+    ~RamTable() { close(); }
     RamTable(const RamTable&) = delete;
     RamTable& operator=(const RamTable&) = delete;
 
@@ -60,8 +61,6 @@ public:
     const uint8_t* device() const;
 
 private:
-    struct SharedImpl;
-
     uint8_t* data_ = nullptr;
     uint64_t bytes_ = 0;
     void* mapping_base_ = nullptr;
@@ -69,8 +68,8 @@ private:
     uint64_t hold_bytes_ = 0;   // of data_, which hold_ram holds and close() releases (0: none)
     bool held_ = false;
     bool attached_ = false;
-    std::unique_ptr<SharedImpl> shared_;
-    bool pending_attach_ = false;   // mapped attacher whose owner bytes are not yet awaited
+    SharedRamRegion shared_;
+    bool pending_attach_ = false;
     std::string pending_path_;
     std::string pending_part_;
     uint64_t pending_offset_ = 0;

@@ -216,12 +216,18 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     case Flag::conversation_cache_disk_mib: o.conversation_cache_disk_mib = v.number; break;
     case Flag::conversation_cache_disk_queue_mib: o.conversation_cache_disk_queue_mib = v.number; break;
     case Flag::conversation_cache_min_tokens: o.conversation_cache_min_tokens = (int) v.number; break;
+    case Flag::conversation_idle_seconds: o.conversation_idle_seconds = (int) v.number; break;
     case Flag::conversation_cache_disk_min_tokens: o.conversation_cache_disk_min_tokens = (int) v.number; break;
     case Flag::ram_reserve_mib: o.ram_reserve_mib = v.number; break;
     case Flag::checkpoint_pool_mib: o.checkpoint_pool_mib = v.number; break;
     case Flag::conversation_cache_slots: o.conversation_cache_slots = (int) v.number; break;
     case Flag::conversation_cache_eviction:
         o.conversation_cache_eviction = text == "lru" ? CommonOptions::ConversationEviction::Lru : CommonOptions::ConversationEviction::Value;
+        break;
+    case Flag::conversation_cache_park_mode:
+        o.conversation_cache_park_mode = text == "stream" ? CommonOptions::ConversationParkMode::Stream
+                                        : text == "image" ? CommonOptions::ConversationParkMode::Image
+                                                          : CommonOptions::ConversationParkMode::Auto;
         break;
     case Flag::prompt_cache_root: o.prompt_cache_root = v.number; break;
     case Flag::stall_seconds: o.stall_seconds = (int) v.number; break;
@@ -256,6 +262,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             return 2;
         }
         o.peer_reserve_mib = vals[0];
+        o.peer_reserve_given = true;
         o.peer_reserves_mib.clear();
         if (vals.size() > 1) o.peer_reserves_mib = std::move(vals);
         break;
@@ -276,7 +283,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     // the flags of several models that the common options hold: the table names the models that take each
     case Flag::kv: o.kv = text; break;
     case Flag::kv_resident: o.kv_resident = v.number; break;
-    case Flag::ple_io: o.ple_io = text; break;
+    case Flag::ple_io: o.ple_io = text; o.ple_io_given = true; break;
     case Flag::spec: o.spec = (int) v.number; o.spec_given = true; break;
     case Flag::spec_oracle: o.spec_oracle = text; break;
     case Flag::suffix_draft: o.suffix_draft = (int) v.number; break;

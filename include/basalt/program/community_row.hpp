@@ -12,6 +12,7 @@ struct CommunityGpu {
     double vram_gib = 0, power_w = 0;
     std::string pcie;          ///< maximum generation and current width, e.g. "5.0 x16"; omitted when empty
     double h2d_gbps = 0;       ///< pinned host-to-device copy speed; omitted when 0
+    int sm_mhz = 0, mem_mhz = 0;   ///< highest SM and memory clock samples after measured requests (MHz); omitted when 0
 };
 
 /// One decode fixture of the preset. Each figure is omitted from the row when 0.
@@ -50,8 +51,9 @@ std::vector<int> engine_gpu_order(int peer_device, const std::vector<int>& peer_
 std::vector<std::string> split_gpu_ids(const std::string& csv);
 
 /// True when the two rows are one setup: submitter (ASCII letters compared without case), model, quant, every GPU
-/// (name, vram_gib, power_w, in order), cpu, ram_gib and os all match. A field empty or 0 in either row matches; kv is
-/// not compared. tools/check_benchmarks.py (same_setup) applies the same rule and refuses two files holding such rows.
+/// (name, vram_gib, power_w, in order), cpu, ram_gib, os and the GPU mode and share ratio in engine_args all match.
+/// Missing hardware fields match either value. An omitted mode or share matches only another omission. The checker
+/// (tools/check_benchmarks.py, same_setup) applies the same rule. Neither compares kv.
 bool community_same_setup(const CommunityRow& a, const CommunityRow& b);
 
 /// The lowercase hex SHA-256 of `data`.
@@ -60,7 +62,7 @@ std::string sha256_hex(const std::string& data);
 /// The folder name of a model's runs: the model's name with its ASCII letters in lower case.
 std::string community_model_slug(const std::string& model);
 
-/// The file name (without ".json") of a run: the first 12 hex digits of the SHA-256 of the setup the rule above
+/// The file name (without ".json") of a new run: the first 12 hex digits of the SHA-256 of the setup the rule above
 /// compares, taken as exact values. tools/check_benchmarks.py (row_id) spells the same text and computes the same id.
 std::string community_run_id(const CommunityRow& row);
 
@@ -79,9 +81,10 @@ struct CommunityEdit {
     std::string row_text;    ///< the row as the file holds it now
 };
 
-/// Writes the row to <dir>/runs/<model slug>/<id>.json, where `dir` is the community folder (docs/community). A file
-/// already there is this setup's earlier run: it is overwritten and, when `row` has no notes of its own, its notes are
-/// kept. False with `err` set on any failure.
+/// Writes the row to <dir>/runs/<model slug>/<id>.json, where `dir` is the community folder (docs/community).
+/// Updates the same setup in place even if its id omits the GPU layout or uses unreduced weights.
+/// Keeps existing notes when `row` has none, and the spelling of the weights if the filename depends on it.
+/// False with `err` set on any failure.
 bool community_write_run(const std::string& dir, const CommunityRow& row, std::string& err, CommunityEdit* edit = nullptr);
 
 }  // namespace basalt::program

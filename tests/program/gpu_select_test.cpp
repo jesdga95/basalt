@@ -125,6 +125,14 @@ int main() {
         // shares: normalized, in the order of gpu
         c = pick("0,1", v, "peer", "3,1");
         CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.75 && c.shares[1] == 0.25);
+        for (const char* ratio : {"6,2", "0.3,0.1", "3e0,1E+0", "+3,1", "3e-300,1e-300"})
+            CHECK(pick("0,1", v, "peer", ratio).shares == c.shares);
+        // 64 prompt layers put the first cut exactly at 45.5. Rounding the inputs separately lost one layer.
+        for (const char* ratio : {"91,37", "9.1,3.7", "910e-2,37e-1"}) {
+            const auto shares = pick("0,1", v, "peer", ratio).shares;
+            CHECK(shares.size() == 2 && shares[0] * 64 == 45.5 && shares[1] * 64 == 18.5);
+        }
+        CHECK(pick("0,1", v, "split", "1e308,1e308").shares == pick("0,1", v, "split", "1,1").shares);
         c = pick("1,0", v, "split", " 1 , 1 ");
         CHECK(c.error.empty() && c.shares.size() == 2 && c.shares[0] == 0.5);
         c = pick("all", v, "tensor", "2.5,7.5");
@@ -167,7 +175,8 @@ int main() {
         CHECK_STR(pick("", v, "", "3,1").error, "gpu-share: gpu names one card (gpu \"0\"); shares need two or more");
         CHECK_STR(pick("0,1", v, "peer", "3").error, "gpu-share \"3\": expected one positive number per card of gpu (2 cards), like 3,1");
         CHECK_STR(pick("0,1", v, "peer", "3,1,1").error, "gpu-share \"3,1,1\": expected one positive number per card of gpu (2 cards), like 3,1");
-        for (const char* bad : {"0,1", "-1,2", "a,b", "3,", ",1", "nan,1", "inf,1", "1 2"}) {
+        for (const char* bad : {"0,1", "-1,2", "a,b", "3,", ",1", "nan,1", "inf,1", "1 2", "1e,2", "1e999,2",
+                                "1e-999,1", "1e-308,1e308", "0x1,2", "++1,2"}) {
             char b[160];
             std::snprintf(b, sizeof b, "gpu-share \"%s\": expected one positive number per card of gpu (2 cards), like 3,1", bad);
             CHECK_STR(pick("0,1", v, "split", bad).error, b);
@@ -201,6 +210,10 @@ int main() {
         CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Qwen3.8-27B", dense),
                   "gpu-mode tensor: Qwen3.8-27B does not run it (not built); it runs peer or split");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Hy4-flash", hy4), "gpu-mode tensor: Hy4-flash does not run it (not built); it runs peer");
+        // a model that runs no multi-card mode (Gemma 4) still names what it runs
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "split"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode split: Gemma-4-31B does not run it; it runs on one card");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode peer: Gemma-4-31B does not run it; it runs on one card");
+        CHECK_STR(check_gpu_modes(pick("0,1", v, "tensor"), "Gemma-4-31B", GpuModes{0, 0, 0}), "gpu-mode tensor: Gemma-4-31B does not run it; it runs on one card");
         CHECK_STR(check_gpu_modes(pick("0,1", v, "peer"), "Inkling-2-Mini", GpuModes{0, 2, 0}), "gpu-mode peer: Inkling-2-Mini does not run it; it runs split");
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "peer"), "Hy4-flash", hy4),
                   "gpu-mode peer: Hy4-flash takes at most 4 cards (the main card and 3 peers); gpu names 5");

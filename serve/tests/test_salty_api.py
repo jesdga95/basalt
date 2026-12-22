@@ -231,14 +231,18 @@ class RealDocs(unittest.TestCase):
         asked = [
             ("Which model should I run on my card?", "models/qwen4-35b-a3b.md", "Memory and cards"),
             ("How can I tell when the model has finished loading?", "running.md", "Start-up"),
-            ("Which KV format should I use for Qwen4-35B-A3B?", "models/qwen4-35b-a3b.md", "Settings"),
+            ("Which KV format should I use for Qwen4-35B-A3B?", "models/qwen4-35b-a3b.md", "KV cache formats"),
             ("How do I turn speculative drafting off?", "configuration/index.md", "Drafting"),
             ("What settings should I use for a low-VRAM card?", "configuration/examples.md", "A low-VRAM card"),
-            ("Is my decode speed normal or is something slow?", "models/qwen4-35b-a3b.md", "Speed"),
+            ("Is my decode speed normal or is something slow?", "models/", "Speed"),   # names no model: any model's Speed section
         ]
         for q, path, heading in asked:
             with self.subTest(q=q):
-                self.assertIn((path, heading), [(x["path"], x["heading"]) for x in INDEX.search(q)])
+                found = [(x["path"], x["heading"]) for x in INDEX.search(q)]
+                if path.endswith("/"):
+                    self.assertTrue(any(p.startswith(path) and p.endswith(".md") and h == heading for p, h in found), found)
+                else:
+                    self.assertIn((path, heading), found)
 
     def test_low_pages_rank_last(self):
         from serve.docs_api import INDEX

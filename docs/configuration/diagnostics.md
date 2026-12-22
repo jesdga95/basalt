@@ -3,6 +3,29 @@
 Flags for measuring, debugging and testing the engine. All are off by default and are not settings.
 Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` engine, **bench** = `basalt-bench`.
 
+## A native crash in the Python server
+
+Check which process exited. If stderr shows `Fatal Python error` and frames from
+`serve.server`, save the traceback from the server. The server enables Python's
+`faulthandler` at import. A failing allocation in the tokenizer may be where the
+allocator detected damage from an earlier write. An instrumented engine binary
+cannot check the separate Python process's heap.
+
+For a short reproduction from a Linux checkout, use the same Python environment,
+engine and configuration as the failing run. Start the server with CPython's
+debug allocator and allocation traces enabled.
+
+```sh
+PYTHONMALLOC=debug PYTHONTRACEMALLOC=5 python -m serve.server --engine-bin bin/basalt --config basalt_config.json
+```
+
+Replay a synthetic request with the same image count, approximate token count and
+concurrency. Compare it with a text-only request and a single client. Save the first
+allocator diagnostic, Python version, package versions and server revision. Tracing adds
+memory and CPU overhead. The checks only cover Python-managed allocations and cannot
+rule out errors in native libraries. Keep core dumps private because they can contain
+credentials and prompt data. Review any backtraces for sensitive values before sharing.
+
 ## One-shot generation
 
 <!-- flag rows: engine -->
@@ -38,9 +61,18 @@ Binary: **CLI** = `bin/basalt` one-shot (`--tokens IDS`), **serve** = `--serve` 
 | `--trace-ring[=S]` | serve | Flight recorder: keeps the last S s of trace events in RAM (default 10, at most 60), dumped to a JSON file by `POST /v1/trace`; the dumps open in [ui.perfetto.dev](https://ui.perfetto.dev). `basalt serve --debug` turns it on. |
 | `--trace-dir DIR` | serve | Where the trace dumps go (default `basalt-traces`). |
 | `--trace-gap-ms MS` | serve | A decode gap of MS ms or more dumps the flight recorder on its own too, at most once a minute. |
-| `--decode-timing` | serve | Qwen4: decode windows, host phases and adaptive swap bytes. |
+| `--decode-timing` | serve | Qwen4: decode windows, host phases, adaptive swap bytes and the time to the first token by phase. |
 | `--draft-log FILE` | serve | One line per verify window (width, accepted, time), and a `K` line each time prompt lookup skips the drafter launch (match, proposals, window). |
 | `--reproducible` | serve | Decisions that otherwise follow measured times use fixed costs: the draft policy prices a window by its size's prior shape, batch rounds take their fixed rules, the adaptive tier takes each step at a fixed round (waiting for its copies), the prompt split keeps its first cut, and the expert split plans with the link rate the driver reports (generation and width, not probed) and the pool's prior cost. Greedy requests replayed one at a time from the same start then repeat their text and expert placement; concurrent requests repeat only when they are admitted at the same windows. The elastic KV plans its expert-cache cuts from the free VRAM after startup checkpoint reservation (rounded to 32 MiB). If that query fails, it uses live room; otherwise only live room more than 256 MiB below the plan overrides it. Both fallbacks warn. It changes which path computes an expert (GPU or CPU), not the arithmetic of either. `qwen4exp` packs (Flash-Next, Qwen4-MoE) have all of these; other models the draft policy and batch rounds. For benchmarks. Config: `"reproducible": true` under `engine`. |
+
+For `--reproducible` replays with a partially resident [adaptive expert tier](adaptive.md), check the expert
+cache slot count in the startup log. With [`--expert-cache auto`](index.md#expert-cache-and-memory), available
+VRAM can change that count between starts. For a fresh-start comparison, choose an explicit count that fits
+both runs and replay the same requests in the same order, one at a time.
+
+Repeating a prompt later in a session can give a different result because earlier requests may have moved
+experts. To exclude adaptive swaps from an identity check, set `--adapt-swaps 0` and, for a peer tier,
+`--peer-adapt-swaps 0`.
 
 On the Qwen4 request decode loop, `--decode-timing` prints `basalt decode timing` and `basalt decode host`.
 The first summarizes verify, commit/emit and drafting; the second breaks out host phases at the loop's timing
@@ -49,6 +81,16 @@ time overlaps the loop. Swap MiB count submitted expert copies into devices that
 promotions from peers) and evictions back to RAM, not refills of the peer cache. Batch slot reports use
 shared verify timings and the engine's adaptive totals while the slot was active. These may include
 other slots' work and must not be summed across slots.
+
+Each request pass also prints `basalt serve: to the first token`, ahead of its `prompt` line: the time from the
+engine taking the request to the first token it writes, from the request's own loop or the batch slot it moves to.
+The phases sum to the total: `wait` (a save the previous request left), `match` (prefix matching), `ram` (the RAM
+guard), `disk` (a stored conversation's read), `park` (the current and idle conversations parked for room), `restore` (a slot's,
+a parked or a checkpointed conversation mounted), `kv` (the prompt's KV room), `read` (prompt chunks and pictures,
+including slot windows run beside a chunk), `slots` (slot windows between chunks), `windows` (the prompt tail read
+as decode windows, their count in parentheses), `commit`, `checkpoint`, `prompt end` (the prompt buffers given
+back) and `other`; then `decode setup` and `first window`. A request that waits for room or gives way starts a new
+pass; the server's queue is not counted.
 
 ## Dumps and speculation tests
 
@@ -72,9 +114,14 @@ other slots' work and must not be summed across slots.
 | `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
+| `--diag-tensor-link host\|p2p` | CLI, serve | With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box. |
 | `--diag-tier-frozen` | CLI, serve | Expert tier: no bus fetches and no promotions, so which experts run on the card never changes after load. A repeatability knob for reproducing or bisecting a run, not a way to fit more or go faster. One flag for every model. |
 | `--diag-drafter-gpu DEV` | CLI, serve | DeepSeek: the card the drafter runs on. |
 | `--force-zero-doorbell` | serve | Scheduling test on a card that cannot hold every expert. The output is wrong by design. |
+
+With `--decode-timing`, each new image encode reports its grid, row count and elapsed time.
+A prompt part containing media reports media rows, total tokens and wall time for the whole part,
+including text and any interleaved work. Reusing cached embeddings skips the encode.
 
 ## Experts and n-gram table
 
@@ -83,6 +130,14 @@ other slots' work and must not be summed across slots.
 |---|---|---|---|
 | `--ple-delay-us U` | engine | 0 | Fault injection: each n-gram row read completes no earlier than U microseconds. Settings of the table's reads (`ple-io`, `ple-row-cache`, `ple-inflight`) are in [configuration](index.md#expert-cache-and-memory). |
 | `--diag-tier-ram N`, `--diag-tier-vram N` | CLI, serve | off | Hold N experts per layer in the RAM tier, and at most N per layer in the VRAM tier, whatever fits. For reproducing and bisecting placements. |
+
+### CPU expert pool measurements
+
+On a hybrid CPU, look in the engine log for `expert pool: comparing`. The comparison counts
+CPU decode batches that have work. A generated token can account for several batches or none.
+The final `active workers` line names the chosen count. If the pool shuts down early, the log
+gives the batch count reached. Qwen4's `pool_workers` in the startup information counts created
+threads and stays the same when the comparison parks some of them.
 
 ## Quality suite, KLD gate and bench
 
@@ -103,13 +158,16 @@ other slots' work and must not be summed across slots.
 | `ppl_score`, `ppl_force` | request keys | `1`, `0` | Timing modes on a `ppl=` request. `ppl_score=0` forces the same tokens through the same windows without scoring or writing rows, so a run's cost can be read apart from its scoring. `ppl_force=1` drafts and sizes windows as decoding does and judges the drafts against the chunk's tokens, so every drafting rule writes the same text and the runs are comparable by speed alone; the rows are not scored, and relaxed drafting and grammar enforcement are off for the replay. |
 | `score=N`, `score_top=K` | request keys | | Teacher-force the request's own ids and write the rows from position N to `--ppl-out` with their K likeliest ids (0: the whole row). [quality suite](../precision/quality-suite.md) |
 
+To inspect the engine command before a run, use `bin/basalt-bench --config basalt_config.json --print-command`.
+
 <!-- flag rows: bench -->
 | Bench flag | Default | What it does |
 |---|---|---|
 | `-t conv,struct,prose[,grammar]` | `conv,struct,prose` | Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden. |
 | `-p DEPTHS` | `-p 16384` with no `-t` or `-p` | Prefill depths, e.g. `32k`. |
 | `-r N` | 1 | Repetitions; above 1 the table shows mean and deviation. |
-| `--seed N` | | Seed every decode request. |
+| `--seed N` | | Seed decode requests and the random part of prefill prompts. `-o json` records the explicit seed as a decimal string for these runs. It does not control quality or KLD checks. |
+| `--config FILE` | | Read the model, GPUs and engine flags from a [serve config](index.md#how-settings-are-given) with exactly one model (requires Python). The model path is relative to the file. Server and sampling settings are ignored. Model settings override `engine`, and command-line flags override both. The engine rejects flags the model does not accept, even in `engine`. Use without `--model`, `--community` or `--hardware`. |
 | `--set "FLAG VALUE"` | | Replace or add engine arguments (repeatable). |
 | `--engine PATH`, `--fixtures DIR` | `basalt` beside the bench, `data/bench` | Binary and fixtures. |
 | `-o md` or `json` | md | Output format. |

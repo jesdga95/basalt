@@ -5,6 +5,7 @@
 #include "iq_kernels_vecdot.cuh"
 
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -68,14 +69,11 @@ template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 4, step = 1;
 template<> struct Fmt<46> { static constexpr int qk = 128, ipb = 16, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_mxfp8_q8_1(v, y, kbx, iqs); } };
 
-// NVFP4 experts end in a 16-byte tail {s_gate, s_up, s_down, 0}: the FP32 scale of each matrix, on its output.
-constexpr size_t kNvfp4Tail = 16;
-
 // The width a down row's blocks cover: an MXFP8 down row holds whole 128-value blocks (the columns past n_ff are zero in
 // the pack), so its activation entry is padded with zero q8_1 blocks to the same width.  Every other type: n_ff.
 __host__ __device__ inline int64_t down_k(int d_type, int64_t n_ff) { return d_type == 46 ? (n_ff + 127) / 128 * 128 : n_ff; }
 __device__ __forceinline__ const float* nvfp4_tail(const void* blob, const NativeExpertLayout& L) {
-    return (const float*) ((const uint8_t*) blob + L.bytes - kNvfp4Tail);
+    return (const float*) ((const uint8_t*) blob + L.bytes - cpu::kNvfp4Tail);
 }
 // The output scale of an expert's matrix m (0 gate, 1 up, 2 down): NVFP4's tail, 1 for the other formats.  The
 // decode-once kernels apply it as the per-entry ones do, one multiply of each finished dot, so the bits match.
@@ -429,22 +427,15 @@ template<> struct Split<39> {   // MXFP4
     template<bool STAGE_GRID = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_mxfp4* bq4 = (const block_mxfp4*) vbq + kbx;
-        const uintptr_t p = reinterpret_cast<uintptr_t>(bq4->qs + 4 * iqs);
-        const unsigned rem = (unsigned) (p & 3u);
-        const uint32_t* wp = reinterpret_cast<const uint32_t*>(p & ~(uintptr_t) 3u);
-        int q0, q1;
-        uint8_t e;
-        if (rem == 0u) {
-            q0 = (int) wp[0];
-            q1 = (int) wp[1];
-            e = bq4->e;
-        } else {
-            const uint32_t sh = rem * 8u;
-            const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
-            q0 = (int) __funnelshift_r(w0, w1, sh);
-            q1 = (int) __funnelshift_r(w1, w2, sh);
-            e = (iqs == 0 && rem == 1u) ? (uint8_t) (w0 & 0xffu) : bq4->e;
-        }
+        // Align the byte before this half's eight payload bytes. They always fit in three words,
+        // at offset 1..4. Even the aligned last half ends at the last byte of the third word.
+        const uintptr_t p = reinterpret_cast<uintptr_t>(bq4) + 4 * iqs;
+        const uint32_t* wp = reinterpret_cast<const uint32_t*>(p & ~uintptr_t{3});
+        const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+        const uint8_t e = bq4->e;
+        const unsigned sh = 8 * (1 + (p & 3));
+        const int q0 = (int) __funnelshift_rc(w0, w1, sh);
+        const int q1 = (int) __funnelshift_rc(w1, w2, sh);
         W r;
         r.v[0] = get_int_from_table_16(q0, kvalues_mxfp4);
         r.v[1] = get_int_from_table_16(q1, kvalues_mxfp4);

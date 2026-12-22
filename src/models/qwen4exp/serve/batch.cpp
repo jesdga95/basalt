@@ -7,6 +7,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::serve {
 
 uint64_t Engine::row_hash(int c, int t) {
@@ -78,6 +80,7 @@ bool Engine::round_begin(int running, std::string& e) {
         std::string ge;
         if (!pipe_give_back(ge) && !ge.empty()) basalt::log::warn("basalt serve", "pipe batch: chain B keeps its VRAM (%s)", ge.c_str());
     }
+    trims_due_apply();
     room_take();
     using Host = basalt::core::DecodeHostTiming;
     Host::mark(-1);
@@ -165,7 +168,7 @@ bool Engine::round_begin(int running, std::string& e) {
         // held captures nothing)
         int why = 0, why_v = -1, why_r = 0;
         if (!pipe_batch_on || n_stages != 2) why = 1;
-        else if (!mrope_host.empty()) why = 2;
+        else if (std::any_of(vis_slot.begin(), vis_slot.end(), [](const SlotVision& s) { return !s.imgs.empty(); })) why = 2;
         else if (xq_stage != 0 || ba_job || !pending.empty()) why = 3;
         else if (!pipe_experts_home()) why = 7;
         else {
@@ -211,6 +214,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         s.clear_drawn();
     }
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
+    tp_recover(false);
     solo_leave(e);
     // both chains settle: the other chain's open commit must land before this window reads the slot state
     if (!commit_settle(e)) return false;
@@ -230,9 +234,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         s.chain_ = c & 1;
         slots[i] = s.b_;
         {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
-            basalt::kernels::SamplerParams sp;
-            sp.greedy = true;
-            if (r.sampling != nullptr) sp = *r.sampling;
+            basalt::kernels::SamplerParams sp = s.sampling(r);
             s.last_sp_ = sp;
             sp.n_drawn = 0;
             sp.drafts = nullptr;

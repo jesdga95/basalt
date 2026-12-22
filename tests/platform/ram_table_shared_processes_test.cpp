@@ -82,7 +82,7 @@ int proc_child_table(const TestFile& f, uint64_t off, uint64_t bytes, const std:
     RamTable t;
     LoadPlan plan;
     std::string err;
-    if (!t.open_shared(f.path, off, bytes, RamTable::kNgramPart, plan, group, err)) return 3;
+    if (!t.open_shared(f.path, off, bytes, RamTable::kNgramPart, plan, group, err, /*defer_attach=*/true)) return 3;
     if (!t.await_ready(err)) return 6;   // deferred attach: bytes are readable only from here on
     const uint64_t counted = plan.counted();
     const int attached = t.attached() ? 1 : 0;
@@ -165,7 +165,7 @@ void ram_table_shared_owner_death(const TestFile& f) {
     check(owner > 0 && proc_exit_code(owner) == 9, "proc death: owner died with its code");
     check(attacher > 0 && proc_exit_code(attacher) == 0, "proc death: attacher still succeeds");
     const std::string r = proc_read_file(result);
-    check(r.find("attached=0 ") != std::string::npos,
+    check(r.find("attached=0 counted=0 ") != std::string::npos,
           "proc death: attacher fell back to a private copy inside await_ready");
     check(r.find("ok=1") != std::string::npos, "proc death: fallback bytes are exact");
     std::filesystem::remove(sig, ec);
@@ -260,7 +260,7 @@ void ram_table_shared_owner_zombie(const TestFile& f) {
     check(attacher > 0 && proc_exit_code(attacher) == 0, "proc zombie: attacher succeeds without a reap");
     check(owner > 0 && proc_exit_code(owner) == 9, "proc zombie: owner died with its code");
     const std::string r = proc_read_file(result);
-    check(r.find("attached=0 ") != std::string::npos,
+    check(r.find("attached=0 counted=0 ") != std::string::npos,
           "proc zombie: attacher fell back to a private copy inside await_ready");
     check(r.find("ok=1") != std::string::npos, "proc zombie: fallback bytes are exact");
     std::filesystem::remove(sig, ec);

@@ -224,7 +224,8 @@ public:
     model::Result read_windows(const model::PrefillRequest& r, int t0, int n);
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override;
     void images_done() override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                     const model::PrefillCallbacks&) override;
     model::Result set_logit_bias(const float* bias) override;
     bool slot_logit_bias() const override { return true; }
     // session_decode.cpp
@@ -336,6 +337,7 @@ public:
         if (positions < backed_) trim_to(kept_positions(positions, kv_step(), 0, m_.context()));
     }
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t positions) override;
     void kv_room_take() override;
     ExpertCounts expert_counts() const override;

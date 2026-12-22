@@ -36,10 +36,10 @@ class ServiceStatus:
         return self._rate_of(s, rate)
 
     @staticmethod
-    def _rate_of(s, rate):
+    def _rate_of(s, rate, now=None):
         if not s.get("busy") or not s.get("first_token"):
             return 0.0
-        now = time.time()
+        now = time.time() if now is None else now
         newest = rate[-1] if rate else None
         oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:
@@ -122,10 +122,19 @@ class ServiceStatus:
             for r in self.history:
                 if r.get("slot") is not None and r.get("gpu") == self.pool_gpu:
                     last_start[r["slot"]] = r["time"]
+        snap = getattr(self.engine, "get_slot_drafts", None)
+        if callable(snap):
+            drafts = snap()                     # one snapshot per call: every row reads a single dict generation
+        else:
+            raw = getattr(self.engine, "slot_drafts", None)
+            try:
+                drafts = dict(raw or {})
+            except (TypeError, ValueError):     # a mock engine's slot_drafts need not be a mapping
+                drafts = {}
         rows = []
         for i in range(total):
             held = dict(last.get(i, {}))
-            bd = (getattr(self.engine, "slot_drafts", None) or {}).get(i)
+            bd = drafts.get(i)
             if bd and bd[2] >= held.get("at", 0):      # a batch slot's own counts, when newer than a solo request's
                 held.update(accepted=bd[0], offered=bd[1])
             cons = console.slot(i, by_slot[i][0].get("started") if i in by_slot else last_start.get(i)) \
@@ -312,10 +321,9 @@ class ServiceStatus:
         with self.status_lock:
             s = dict(self.status)
             last_t, last_at = (dict(self.last_timings) if self.last_timings else None), self.last_request_at
-        tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "static": {}}
-        gpus, gpus_static = (tel.get("now") or {}).get("gpus") or [], (tel.get("static") or {}).get("gpus") or []
+        now, static = self.telemetry.current() if getattr(self, "telemetry", None) else ({}, {})
+        gpus, gpus_static = now.get("gpus") or [], static.get("gpus") or []
         hw, name = (gpus[0] if gpus else {}), (gpus_static[0].get("name") if gpus_static else None)
-        ram = tel.get("now") or {}
 
         def scaled(v, unit, digits=0):
             return round(v / unit, digits) if isinstance(v, (int, float)) else None
@@ -333,7 +341,6 @@ class ServiceStatus:
             "external_sleep": self.external_sleep,
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
-            "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
@@ -353,5 +360,5 @@ class ServiceStatus:
                 "gpu": {"name": name, "used_mib": scaled(hw.get("mem_used"), 2 ** 20),
                         "total_mib": scaled(hw.get("mem_total"), 2 ** 20), "util_pct": hw.get("util"),
                         "temp_c": hw.get("temp"), "power_w": hw.get("power")} if name else None,
-                "ram": {"used_gib": scaled(ram.get("ram_used"), 2 ** 30, 1),
-                        "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
+                "ram": {"used_gib": scaled(now.get("ram_used"), 2 ** 30, 1),
+                        "total_gib": scaled(now.get("ram_total"), 2 ** 30, 1)} if now.get("ram_total") else None}}

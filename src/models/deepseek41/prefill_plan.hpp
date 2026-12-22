@@ -23,6 +23,8 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
+constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
+constexpr size_t kFileBanks = 4;                   // two for read-ahead, two for the router's remaining misses
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
@@ -45,6 +47,64 @@ inline int64_t whole_from(int64_t stop, int window) { return stop > window ? sto
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
 /// `held`: the positions read. Forward and the start need nothing behind them.
 inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
+
+// A direct read can land in a pinned slot if both ends round out inside the expert
+// section. Otherwise FileReads handles the unaligned ends in its own scratch.
+struct FileSpan { uint64_t offset, bytes, skip; };
+
+inline FileSpan file_span(uint64_t section, uint64_t length, uint64_t offset, uint64_t bytes, uint64_t align) {
+    const uint64_t skip = offset % align, start = offset - skip;
+    const uint64_t whole = (skip + bytes + align - 1) / align * align;
+    if (start >= section && whole <= length && start - section <= length - whole) return {start, whole, skip};
+    return {offset, bytes, 0};
+}
+
+inline uint64_t file_stride(uint64_t largest, uint64_t align) {
+    return ((largest + align - 1) / align + 1) * align;
+}
+
+// Two launches share these slots. A short layer leaves less time to copy before its first product.
+struct EarlyExperts {
+    static constexpr int kSlots = 2 * kStageExperts;
+    // An early copy uses the layer's blob size. A per-expert layout can pack a smaller blob at the end of RAM.
+    static int limit(int rows, bool per_expert) { return per_expert ? 0 : std::clamp(rows / 32, 0, kSlots); }
+
+    struct Slot {
+        int expert = -1;
+        const uint8_t* src = nullptr;
+        uint8_t* dst = nullptr;
+
+        bool ready(uint64_t group, int e, const uint8_t* pinned) const {
+            return group < 2 && expert == e && src == pinned;
+        }
+    };
+    Slot slots[kSlots];
+
+    // Match both groups before assigning misses. A hit in the second group may occupy the first buffer.
+    void match(const std::vector<int>& used, int first) {
+        const auto end = used.begin() + std::min<size_t>(used.size(), first + kStageExperts);
+        Slot ordered[kSlots];
+        uint8_t* spare[kSlots];
+        int n = 0;
+        for (const Slot& s : slots) {
+            // An empty slot has expert -1, which no routed ID equals.
+            const auto it = std::lower_bound(used.begin(), end, s.expert);
+            if (it != end && *it == s.expert) {
+                const int i = (int) (it - used.begin());
+                Slot& dest = ordered[i < first ? i : kStageExperts + i - first];
+                if (!dest.src) {
+                    dest = s;
+                    continue;
+                }
+            }
+            spare[n++] = s.dst;
+        }
+        for (int i = kSlots - 1; i >= 0; --i) {
+            slots[i] = ordered[i];
+            if (!slots[i].src) slots[i].dst = spare[--n];
+        }
+    }
+};
 
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
@@ -268,6 +328,7 @@ inline StqPeerSplit plan_stq_peer_split(double link0, double link1, double rows0
 
 constexpr int kStqPeerFusedRows = 24;
 constexpr int64_t kStqPeerMinChunkRows = 512;
+constexpr int64_t kStqPeerChunkCandidates[3] = {2048, 1024, kStqPeerMinChunkRows};
 constexpr uint64_t kStqPeerSlackBytes = 64ull << 20;       // streams, events and driver headroom checked in open()
 constexpr uint64_t kStqPeerTierSlackBytes = 64ull << 20;   // peer slot/scratch allocation granularity between plan and open()
 
@@ -279,31 +340,65 @@ struct StqPeerDims {
     uint64_t fused_plan_bytes = 0;
 };
 
+struct StqPeerConfig {
+    int64_t chunk_rows = 0;
+    bool with_acc = false;
+    bool fp16_x = false;
+};
+
 /// Exact peer-device buffer footprint of StqPeerPrefill for one `chunk_rows` candidate (clamped to `max_rows`).
 /// When `with_acc` is true, adds the optional peer-side weighted-sum reduction buffers (`d_acc_`, `d_w_`, `d_pair_`).
-inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, bool with_acc = false) {
+/// When `fp16_x` is true, allocates `d_x_` in FP16 (half size) and omits the FP32-only fused-kernel scratch/plan.
+inline uint64_t stq_peer_footprint(const StqPeerDims& d, int64_t chunk_rows, bool with_acc = false,
+                                   bool fp16_x = false) {
     if (d.n_embd <= 0 || d.n_ff <= 0 || d.max_tokens <= 0 || d.max_rows <= 0) return 0;
     const int64_t cr = std::max<int64_t>(1, std::min<int64_t>(chunk_rows, d.max_rows));
     const uint64_t n = (uint64_t) d.n_embd, ff = (uint64_t) d.n_ff;
     uint64_t b = 0;
-    b += (uint64_t) d.max_tokens * n * 4;     // d_x_
-    b += (uint64_t) d.max_rows * 4;           // d_tok_
-    b += (uint64_t) cr * 4;                   // d_ident_
-    b += (uint64_t) cr * n * 2;               // d_xq1_
-    b += (uint64_t) cr * ff * 2;              // d_xq2_
-    b += (uint64_t) cr * 2 * ff * 4;          // d_gu_
-    b += 2 * d.max_blob_bytes;                // d_blob_[2]
-    b += 2 * 2 * ff * n * 2;                  // dq_gu_[2]
-    b += 2 * n * ff * 2;                      // dq_dn_[2]
-    b += 2 * (uint64_t) cr * n * 4;           // d_out_[2]
-    b += d.fused_scratch_bytes;               // d_fused_scr_
-    b += d.fused_plan_bytes;                  // d_fused_plan_[2]
+    b += (uint64_t) d.max_tokens * n * (fp16_x ? 2 : 4);   // d_x_
+    b += (uint64_t) d.max_rows * 4;                         // d_tok_
+    b += (uint64_t) cr * 4;                                 // d_ident_
+    b += (uint64_t) cr * n * 2;                             // d_xq1_
+    b += (uint64_t) cr * ff * 2;                            // d_xq2_
+    b += (uint64_t) cr * 2 * ff * 4;                        // d_gu_
+    b += 2 * d.max_blob_bytes;                              // d_blob_[2]
+    b += 2 * 2 * ff * n * 2;                                // dq_gu_[2]
+    b += 2 * n * ff * 2;                                    // dq_dn_[2]
+    b += 2 * (uint64_t) cr * n * 4;                         // d_out_[2]
+    if (!fp16_x) {
+        b += d.fused_scratch_bytes;                         // d_fused_scr_
+        b += d.fused_plan_bytes;                            // d_fused_plan_[2]
+    }
     if (with_acc) {
-        b += (uint64_t) d.max_tokens * n * 4; // d_acc_
-        b += (uint64_t) d.max_rows * 4;       // d_w_
-        b += (uint64_t) d.max_rows * 4;       // d_pair_
+        b += (uint64_t) d.max_tokens * n * 4;               // d_acc_
+        b += (uint64_t) d.max_rows * 4;                     // d_w_
+        b += (uint64_t) d.max_rows * 4;                     // d_pair_
     }
     return b;
+}
+
+/// Picks the best StqPeerPrefill buffer configuration whose footprint + `kStqPeerSlackBytes` fits in `avail`.
+/// Prefers peer-side reduction (when enabled) and full FP32 `d_x_`, falling back to half-size FP16 `d_x_` when
+/// `allow_fp16_x` is true and tight peer VRAM leaves less than the FP32 footprint (e.g. post-plan driver overhead).
+inline StqPeerConfig stq_peer_pick_config(const StqPeerDims& d, uint64_t avail, bool enable_reduce,
+                                          bool allow_fp16_x) {
+    StqPeerConfig cfg;
+    for (const bool try_acc : {true, false}) {
+        if (try_acc && (!enable_reduce || (d.n_embd & 3) != 0)) continue;
+        for (const bool try_fp16 : {false, true}) {
+            if (try_fp16 && !allow_fp16_x) continue;
+            for (const int64_t c : kStqPeerChunkCandidates) {
+                const uint64_t need = stq_peer_footprint(d, c, try_acc, try_fp16);
+                if (need > 0 && need + kStqPeerSlackBytes <= avail) {
+                    cfg.chunk_rows = std::min<int64_t>(c, d.max_rows);
+                    cfg.with_acc = try_acc;
+                    cfg.fp16_x = try_fp16;
+                    return cfg;
+                }
+            }
+        }
+    }
+    return cfg;
 }
 
 /// Peer VRAM ExpertTier must hold back beside peer-reserve-mib so StqPeerPrefill::open() fits at least its smallest
