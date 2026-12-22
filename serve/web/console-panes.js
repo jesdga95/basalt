@@ -246,7 +246,15 @@ function cacheList(conv, live) {
   const evicted = num(conv.evictions) ? conv.evictions : 0;
   const dropped = num(conv.dropped) ? conv.dropped : 0;
   const retained = num(conv.retained) ? conv.retained : 0;
-  if (!ram && !diskN && !refused && !evicted && !dropped && !retained && !ramOff && !diskOff) return "";
+  const restored = num(conv.restored) ? conv.restored : 0;      // num() asks "is a number", so the value is what counts
+  // the disk tier's own activity, summed here because the panel's own visibility depends on it: a tier that has
+  // streamed parks and trimmed files but holds none right now has done work, and a quiet RAM tier must not hide it.
+  // num() is a predicate (true/false, not the value), so the sums add the raw metrics: a zero counter sums to zero
+  const io = (conv.disk_read_bytes || 0) + (conv.disk_written_bytes || 0) + (conv.disk_streamed_bytes || 0);
+  const lost = (conv.disk_evicted || 0) + (conv.disk_dropped || 0);
+  const declined = (conv.disk_refused_budget || 0) + (conv.disk_refused_queue || 0) + (conv.disk_refused_volume || 0);
+  const active = ram || diskN || refused || evicted || dropped || retained || io || lost || declined || restored;
+  if (!active && !ramOff && !diskOff) return "";
   // the GiB is what the tier's budget is charged, and the K/V retained for the next turn is part of it without being
   // a parked conversation: said on its own row, so an emptied tier does not read as 0 chats holding 0.3 GiB
   let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
@@ -264,17 +272,12 @@ function cacheList(conv, live) {
                       n: diskN, gib: gib(num(conv.disk_counted) ? conv.disk_counted : conv.disk_bytes), budget: gib(conv.disk_budget) })))
                            : "";
   if (diskOn) {
-    // the tier's own counters: what moved, what was lost, and what admission turned away
-    // num() is a predicate here (it yields true/false, not the value), so the sums add the raw
-    // metrics: a zero counter must sum to zero and hide its row, a missing one to zero too
-    const io = (conv.disk_read_bytes || 0) + (conv.disk_written_bytes || 0) + (conv.disk_streamed_bytes || 0);
+    // the tier's own counters, already summed above: what moved, what was lost, and what admission turned away
     if (io) rows += kv(esc(BTI18N.t('requests.diskIo')), esc(BTI18N.t('requests.diskIoLine', { read: gib(conv.disk_read_bytes), written: gib(conv.disk_written_bytes), streamed: gib(conv.disk_streamed_bytes) })));
-    const lost = (conv.disk_evicted || 0) + (conv.disk_dropped || 0);
     if (lost) rows += kv(esc(BTI18N.t('requests.diskEvictions')), esc(BTI18N.t('requests.diskEvictionsLine', { evicted: fmt(conv.disk_evicted), dropped: fmt(conv.disk_dropped) })));
-    const declined = (conv.disk_refused_budget || 0) + (conv.disk_refused_queue || 0) + (conv.disk_refused_volume || 0);
     if (declined) rows += kv(esc(BTI18N.t('requests.diskTierDeclines')), esc(BTI18N.t('requests.diskTierDeclinesLine', { budget: fmt(conv.disk_refused_budget), queue: fmt(conv.disk_refused_queue), volume: fmt(conv.disk_refused_volume) })));
   }
-  if (num(conv.restored)) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
+  if (restored) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
   return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${rows}</dl>`;
 }
 // the pane's skeleton is built once and the queue and the table below it are patched in place, so a running request

@@ -209,6 +209,44 @@ class MissingFieldsHide(unittest.TestCase):
         for renamed in ("Evicted to make room", "Disk losses", "Disk tier eviction"):
             self.assertNotIn(renamed, row)                               # the RAM row is not the disk tier's
 
+    def test_a_quiet_tier_says_nothing_and_a_counters_row_belongs_to_its_own_tier(self):
+        """The panel stays out of the way: every activity row is its tier's own, and a cache that has done nothing
+        shows no activity row at all. Only a configured-off tier is said (`off`), never a quiet one."""
+        quiet = {"parked": 0, "bytes": 0, "retained": 0, "evictions": 0, "dropped": 0, "refused": 0,
+                 "restored": 0, "restored_ms": 0,
+                 "disk_files": 0, "disk_bytes": 0, "disk_counted": 0, "disk_budget": 137438953472,
+                 "disk_read_bytes": 0, "disk_written_bytes": 0, "disk_streamed_bytes": 0,
+                 "disk_evicted": 0, "disk_dropped": 0, "disk_refused_budget": 0, "disk_refused_queue": 0,
+                 "disk_refused_volume": 0}
+        rows = ("<dt>Retained K/V</dt>", "<dt>RAM tier eviction</dt>", "<dt>RAM tier declines</dt>",
+                "<dt>Disk I/O</dt>", "<dt>Disk tier eviction</dt>", "<dt>Disk tier declines</dt>")
+        both_on = {"cache_mib": 12288, "cache_slots": 4, "disk_mib": 131072, **quiet}
+        self.assertEqual(self.draw(self.slot, self.gpu, both_on)["cache"], "")     # both tiers up, nothing happened
+        ram_off = self.draw(self.slot, self.gpu, {**both_on, "cache_mib": 0, "retained": 322122547})["cache"]
+        self.assertIn('<dt>RAM tier</dt>', ram_off)                                # the off tier is said, not hidden
+        self.assertIn('<dd class="off">off</dd>', ram_off)
+        self.assertIn("<dt>Disk tier</dt>", ram_off)
+        for gone in rows + ("<dt>Last restore</dt>",):                             # every counter here is zero
+            self.assertNotIn(gone, ram_off)                                        # retained follows the RAM tier's state
+        ram_only = self.draw(self.slot, self.gpu, {**both_on, "evictions": 3, "dropped": 1, "refused": 2,
+                                                   "retained": 322122547})["cache"]
+        self.assertIn("<dt>RAM tier eviction</dt>", ram_only)
+        self.assertIn("<dt>RAM tier declines</dt>", ram_only)
+        self.assertIn("<dt>Retained K/V</dt>", ram_only)
+        for gone in ("<dt>Disk I/O</dt>", "<dt>Disk tier eviction</dt>", "<dt>Disk tier declines</dt>"):
+            self.assertNotIn(gone, ram_only)                                       # the RAM tier's counts stay on its rows
+        disk_only = self.draw(self.slot, self.gpu, {**both_on, "disk_read_bytes": 1073741824, "disk_evicted": 2,
+                                                    "disk_refused_volume": 1})["cache"]
+        self.assertIn("<dt>Disk I/O</dt>", disk_only)
+        self.assertIn("<dt>Disk tier eviction</dt>", disk_only)
+        self.assertIn("<dt>Disk tier declines</dt>", disk_only)
+        for gone in ("<dt>Retained K/V</dt>", "<dt>RAM tier eviction</dt>", "<dt>RAM tier declines</dt>"):
+            self.assertNotIn(gone, disk_only)
+        restored = self.draw(self.slot, self.gpu, {**both_on, "restored": 1812, "restored_ms": 41.2})["cache"]
+        self.assertIn("<dt>Last restore</dt>", restored)                 # a tier that only ever restored is still active
+        for gone in rows:
+            self.assertNotIn(gone, restored)
+
     def test_the_expert_map_without_a_per_expert_map_is_the_tier_split(self):
         out = self.draw(self.slot, self.gpu)
         self.assertEqual(out["split"], ["t0 flat"] * 9 + ["t2 flat"])
