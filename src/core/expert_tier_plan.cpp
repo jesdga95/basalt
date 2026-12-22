@@ -916,10 +916,7 @@ void ExpertTier::grow_start() {
 
 bool ExpertTier::grow_finish() { return finish_bulk(); }
 
-void ExpertTier::grow() {
-    grow_start();
-    grow_finish();
-}
+void ExpertTier::grow() { grow_start(); grow_finish(); }
 
 bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
     if (!await_reads(err)) return false;
