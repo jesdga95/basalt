@@ -79,6 +79,9 @@ kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480; from
 kv-disk.flag = {value = "DIR", type = "string", models = ["qwen4exp"], by_hand = false}
 kv-disk.help = "disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\nholding the full K/V in RAM (requires --kv int8, explicit --kv-resident N\nabove the window's minimum, single active conversation)"
 kv-disk.doc = {type = "directory", default = "none (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Back streamed INT8 K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, compact scales, and a small staging ring in RAM. Requires `--kv int8`, an explicit positive `--kv-resident N` (min 20,480; from 10 verify rows, 2,056 cells a row), and a single active conversation."}
+kv-host-vmm.flag = {models = ["museglimmer"], by_hand = false}
+kv-host-vmm.help = "back the global layers' elastic KV cache cells with NVIDIA host NUMA VMM\n(pinned host RAM mapped into the GPU) instead of VRAM"
+kv-host-vmm.doc = {type = "switch", default = "off", text = "Muse Glimmer 1.5. Back the 13 global layers' elastic KV cache cells with NVIDIA host NUMA VMM (pinned host RAM mapped into the GPU) while keeping the sliding-window rings in VRAM."}
 serve.flag = {by_hand = true}
 serve.help = "stay resident and take requests on stdin (the server's mode)"
 exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"], by_hand = true}
