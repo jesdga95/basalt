@@ -95,5 +95,20 @@ int main() {
     check("missing route snapshot", bypass, complete, cold, false, true, false, "");
     check("staged copy bypasses route probing", bypass, complete, staged, true, true, false, "");
     check("peer copy bypasses route probing", bypass, complete, peer, true, true, false, "");
+    // A group waits for its last entry even if the first upload fails.
+    basalt::prefill::detail::CopyProgress copies;
+    std::string error;
+    int slot = 0;
+    std::thread issuer([&] {
+        slot = 1;
+        copies.publish(1);
+    });
+    const bool issued = copies.wait(0, error);
+    if (!issued || slot != 1 || !error.empty()) ++failures;
+    issuer.join();
+    std::thread failed([&] { copies.fail("expert upload failed"); });
+    if (copies.wait(15, error) || error != "expert upload failed") ++failures;
+    failed.join();
+    if (copies.wait(1, error)) ++failures;
     return failures != 0;
 }

@@ -58,6 +58,14 @@ inline int verify_window_rows(int slots, int spec) {
     const int r = slots > 1 ? basalt::model::batch_window_rows(slots, per_slot, kVerifyMaxT) : 0;
     return r > spec ? (r > 2 ? r : 2) : (spec > 2 ? spec : 2);
 }
+/// Rows of the widest single-sequence window the verifier submits for `slots` slots and `spec`: a slot run's
+/// windows arrive as segments (at most kSegMaxT), a solo or single-slot run the whole width (at most
+/// kVerifySegMaxT). The splits sized on one sequence's window - the head by vocabulary, the GDN mixer by key
+/// head, the streamed KV's residency - size on this, never the batch window's total.
+inline int solo_window_rows(int slots, int spec) {
+    const int s = spec < 1 ? 1 : spec;
+    return slots > 1 ? (s > kSegMaxT ? kSegMaxT : s) : (s > kVerifySegMaxT ? kVerifySegMaxT : s);
+}
 static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].

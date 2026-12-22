@@ -5,6 +5,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "context.hpp"
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -417,6 +418,7 @@ int sessions(Context& context) {
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "%d slots are off: %s", o.batch, off);
             o.batch = 0;
+            cli::narrow_kv_window_to_sessions(o);   // solo windows must fit the KV sized for the slot run
         }
     }
     if (o.batch > 0) {
@@ -605,8 +607,10 @@ int sessions(Context& context) {
             o.batch = 0;
             slot0_is_solo = false;
             slot0_shared = false;
+            cli::narrow_kv_window_to_sessions(o);   // as above: the one window left fits the KV that was sized
         } else {
             o.batch = fit;
+            cli::narrow_kv_window_to_sessions(o);   // one slot left is the solo window again: it must fit too
             for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session's state, the solo one's included
                 for (int b = 0; b < o.batch; ++b)
                 {
