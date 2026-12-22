@@ -721,14 +721,17 @@ int sm_count() {
 }
 
 // The gate rows' blocks of the register-cached path for `nt` tokens in groups of `group`: a prompt's table; a batch window's (at
-// most kBatchRows tokens) as many as keep the grid to about two blocks an SM, in powers of two from 8 to 64, and from 32 up to a
-// window of kRowsMinTok tokens (fewer, longer blocks measure slower there).
-int xreg_blocks(int nt, int group) {
+// most kBatchRows tokens) as many powers of two from 8 to 64 (32 for the five-vector tile) as fit one wave of blocks on the device
+// while giving each block at least one sub-batch of `32 / group` experts.
+int xreg_blocks(int nt, int group, int n_expert, bool xreg3) {
     if (nt > kBatchRows) return nt >= 1024 ? 1 : nt >= 512 ? 2 : nt >= 256 ? 4 : 8;
+    const int k_eb = 32 / group;
+    const int sub_batches = n_expert / k_eb;
+    const int cap = (xreg3 ? 3 : 2) * sm_count();
+    const int max_b = xreg3 ? 64 : 32;
     const int groups = (nt + group - 1) / group;
     int blocks = 8;
-    while (blocks < 64 && groups * (blocks * 2) <= 2 * sm_count()) blocks *= 2;
-    if (nt <= kRowsMinTok && blocks < 32) blocks = 32;
+    while (blocks < max_b && blocks * 2 <= sub_batches && groups * (blocks * 2) <= cap) blocks *= 2;
     return blocks;
 }
 
@@ -757,7 +760,7 @@ void router_logits_impl(const float* x, const W* gate, int n_tokens, const Route
         const bool use_xreg = blocks_force > 0 ? true : blocks_force < 0 ? false
                               : nt >= kRowsMinTok || (std::is_same_v<W, uint16_t> && nt >= kXregWindowTok && !fast_3072_bf16);
         if (xreg_ok && use_xreg) {
-            const int blocks_e = blocks_force > 0 ? blocks_force : xreg_blocks(nt, kXregTok);
+            const int blocks_e = blocks_force > 0 ? blocks_force : xreg_blocks(nt, kXregTok, a.n_expert, xreg3);
             const int e_per_block = (a.n_expert + blocks_e - 1) / blocks_e;
             const int gx = (a.n_expert + e_per_block - 1) / e_per_block;
             const dim3 grid(gx, (nt + kXregTok - 1) / kXregTok);
