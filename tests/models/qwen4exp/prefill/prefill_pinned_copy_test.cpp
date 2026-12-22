@@ -49,6 +49,17 @@ int main() {
     const StreamEntry staged{layer, 0, &blob, 0, nullptr};
     const StreamEntry peer{layer, 0, nullptr, -1, &blob};
     int failures = 0;
+    using basalt::prefill::detail::needs_route_guess;
+    int32_t slots[] = {-1, 3, 0, 2, 1, -1};
+    if (!needs_route_guess(slots, 0, 2) || needs_route_guess(slots, 1, 2) || !needs_route_guess(slots, 2, 2)) {
+        std::printf("FAIL route guesses must depend only on the target layer's missing experts\n");
+        ++failures;
+    }
+    slots[2] = -1;
+    if (!needs_route_guess(slots, 1, 2)) {
+        std::printf("FAIL a lent slot must re-enable route guesses\n");
+        ++failures;
+    }
     auto check = [&](const char* name, PinnedCopyDecision& decision, Routing& routing,
                      const StreamEntry& entry, bool snapshot, bool slot_live,
                      bool expected_skip, std::string_view expected_calls) {

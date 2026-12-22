@@ -121,6 +121,9 @@ a restart; with no config file and no `totals-file` they last until the server s
 as `.prev.json`. The same prices can be set at start, where the command line wins over the saved ones, or changed with
 `POST /api/pricing`: the `cost-*` and `totals-*` [settings](configuration/index.md).
 
+If access to the totals file is denied, the server warns once and tries again after each completed request.
+The next successful save includes the counts accumulated while the file was unavailable.
+
 ## The Requests page
 
 Requests in the top bar (`/api-monitor`) is the request monitor: the recent API calls, with a count of those running. Pick one to
