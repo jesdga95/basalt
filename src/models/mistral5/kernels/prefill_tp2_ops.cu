@@ -10,6 +10,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -439,28 +440,37 @@ rms_norm_fp8_halves_kshard_kernel(const uint8_t* __restrict__ lo_codes, const ui
     }
 }
 
+// Keyed by (device, Householder steps n, BlkWarps slot) so separate kernel instantiations do not share an opt-in cache.
+std::atomic<int> g_gdp_scan_tp2_smem[64][5][2];
+
 template <int BlkWarps, int LanesRow>
 void launch_gdp_scan_tp2(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out,
                          int rows, const GdpShape& s, float* out, cudaStream_t st) {
     constexpr int RowsWarp = 32 / LanesRow;
     constexpr int BlkRows = BlkWarps * RowsWarp;
+    constexpr int kWarpSlot = (BlkWarps == 2) ? 0 : (BlkWarps == 4 ? 1 : -1);
     const dim3 grid((unsigned) (s.heads * (kGdpV / BlkRows)));
     const auto go = [&](auto kernel, int n) {
         const size_t smem =
             (size_t) kScanStages * kScanBatchRows * (kGdpK * (1 + n) + kScanRec + n * BlkRows) * sizeof(float) +
             2 * kScanStages * 8;
         if (smem > 48 * 1024) {
-            static int set_smem[16][5] = {};
             int dev = 0;
-            cudaGetDevice(&dev);
-            const int di = (dev >= 0 && dev < 16) ? dev : 0;
-            const int ni = (n >= 1 && n <= 4) ? n : 0;
-            if ((int) smem > set_smem[di][ni]) {
+            const bool dev_ok = (cudaGetDevice(&dev) == cudaSuccess) && dev >= 0 && dev < 64 && n >= 1 && n <= 4;
+            bool need_set = true;
+            if constexpr (kWarpSlot >= 0 && LanesRow == 8) {
+                if (dev_ok && (int) smem <= g_gdp_scan_tp2_smem[dev][n][kWarpSlot].load(std::memory_order_acquire))
+                    need_set = false;
+            }
+            if (need_set) {
                 if (const cudaError_t e =
                         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
                     e != cudaSuccess)
-                    throw std::runtime_error(std::string("mistral5 gdp_scan_prompt_tp2 smem: ") + cudaGetErrorString(e));
-                set_smem[di][ni] = (int) smem;
+                    throw std::runtime_error(std::string("mistral5 gdp_scan_prompt_tp2 smem: ") +
+                                             cudaGetErrorString(e));
+                if constexpr (kWarpSlot >= 0 && LanesRow == 8) {
+                    if (dev_ok) g_gdp_scan_tp2_smem[dev][n][kWarpSlot].store((int) smem, std::memory_order_release);
+                }
             }
         }
         bk::launch_pdl(kernel, grid, dim3((BlkWarps + 1) * 32), smem, st, conv, ab, ld_ab, state, state_out, rows,

@@ -1,6 +1,6 @@
 // src/models/mistral5/kernels/prefill_tp2_ops_test.cpp - unit tests for TP=2 prefill kernels:
-//   Test 1: gdp_scan_prompt_tp2 vs gdp_scan_prompt (N=4 first, then 3, 2, 1 to verify per-device/N smem tracking),
-//           heads in {8, 12}, rows in {1, 17, 129, 256}, in-place state & separate state_out, out == nullptr and
+//   Test 1: gdp_scan_prompt_tp2 vs gdp_scan_prompt (N=4..1, heads in {12, 8} to verify per-(device, N, BlkWarps)
+//           smem opt-in tracking), rows in {1, 17, 129, 256}, in-place state & separate state_out, out == nullptr and
 //           non-null -> bit-exact (0 byte diffs / 0.0 max abs diff).
 //   Test 2: 2-GPU P2P tp_sliced_{begin,slice,end}_fp8 + stream_step_fp8_halves (width 3072) +
 //           rms_norm_fp8_halves_kshard (width 3072 and 768) at ragged rows in {129, 2047, 14856, 16383} ->
@@ -136,9 +136,9 @@ void test_gdp_scan_prompt_tp2() {
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
     Rng rng{0x123456789abcdef0ull};
-    // Test N=4 first, then 3, 2, 1 to verify per-device/N dynamic shared-memory attribute updates.
+    // Descending N and heads verify dynamic shared-memory opt-in is cached per (device, N, BlkWarps).
     for (int n : {4, 3, 2, 1}) {
-        for (int heads : {8, 12}) {
+        for (int heads : {12, 8}) {
             m5::GdpShape s{};
             s.heads = heads;
             s.n = n;
