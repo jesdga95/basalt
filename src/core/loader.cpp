@@ -312,7 +312,8 @@ std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
             gpu.emplace(std::make_pair(it.file, it.off), i);
             continue;
         }
-        if (it.count != it.bytes) continue;
+        // Only host read tasks count down the group's completion.
+        if (it.ready || it.count != it.bytes) continue;
         run.clear();
         uint64_t offset = 0;
         while (offset < it.bytes) {

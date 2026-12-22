@@ -146,18 +146,26 @@ void device(const TestFile& f) {
         // The host run covers the same blobs in file order, unlike the device slots.
         // A second destination for one blob and a partially covered range need their own reads.
         std::vector<uint8_t> mirror(kCount * kBlob), duplicate(kBlob), partial(kBlob + 1);
-        auto host = [&](uint64_t off, std::vector<uint8_t>& dst) {
+        auto host = [&](uint64_t off, std::vector<uint8_t>& dst, LoadItem::Completion ready = {}) {
             LoadItem it;
             it.file = file;
             it.off = off;
             it.bytes = dst.size();
             it.host = dst.data();
+            it.ready = ready;
             plan.add(it);
         };
+        // This range could mirror the first blob. Its completion needs a host read.
+        std::vector<uint8_t> watched(kBlob);
+        int completed = 0;
+        host(kBase, watched, std::make_shared<std::function<void()>>([&] {
+            if (std::memcmp(watched.data(), f.bytes.data() + kBase, kBlob) == 0) ++completed;
+        }));
         host(kBase, mirror);
         host(kBase, duplicate);
         host(kBase + (kCount - 1) * kBlob, partial);
         plan.after_reads([&](std::string&) {
+            check(completed == 1, "host completion before steps for a range also read by the device");
             check(std::memcmp(mirror.data(), f.bytes.data() + kBase, mirror.size()) == 0, "host mirror before steps");
             check(std::memcmp(duplicate.data(), f.bytes.data() + kBase, duplicate.size()) == 0, "second host copy");
             check(std::memcmp(partial.data(), f.bytes.data() + kBase + (kCount - 1) * kBlob, partial.size()) == 0,
