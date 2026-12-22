@@ -157,9 +157,13 @@ void Verifier::diag(std::FILE* f) const {
     // outside a verify stage these are the last window's numbers (it finished), not the stalled work's
     const char* where = progress().where.load();
     const bool current = where != nullptr && std::strncmp(where, "verify window", 13) == 0;
+    // Staging clears the ring before the first poll updates cur_layer_. A host
+    // step ahead of the GPU's last ring belongs to the previous window.
+    const uint32_t rang = rd(h_seq_);
+    const uint32_t step = cur_layer_ + 1;
     std::fprintf(f, "  verify window%s (layers %lld-%lld, device %d): %d tokens at position %lld, host at layer step %u; the GPU rang %u; flags: "
                     "served %u, plan (A) %u, copies (B) %u, hand-off %u\n", current ? "" : " (last window, not the current stage)",
-                 (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_),
+                 (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, step <= rang ? step : 0, rang, rd(h_flag_),
                  rd(h_flagA_), rd(h_flagB_), rd(h_flag_ + 12));
     if (tail_on()) std::fprintf(f, "  %s\n", dm_note().c_str() + 2);
 }
