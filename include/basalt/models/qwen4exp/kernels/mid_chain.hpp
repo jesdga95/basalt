@@ -39,11 +39,15 @@ struct MidChainArgs {
     bool in_place = false;
     /// The rec heads start on per-tile readiness flags of their own qkv rows instead of the grid-wide pair count (bitwise).
     bool rec_flags = false;
+    /// Skip the ord==0 counter clear when the caller guarantees an even launch count and zeroed initial counters.
+    bool no_clear = false;
 };
 constexpr int kMidStampCtas = 170, kMidStampPts = 24;
 
 /// Allocate the kernel's scratch on the current device (outside a stream capture, once).
 void mid_chain_init();
+/// Zero the persistent hand-off counters on `stream` (outside a stream capture, before recording a no_clear graph).
+void mid_chain_clear_counters(void* stream);
 /// Load the kernel for a layer width and projection type triple on the current device, every window width (stamps: the
 /// bench's stamping instances); outside a stream capture, after mid_chain_init.  Only readied triples run the kernel.
 void mid_chain_ready(int n_embd, int type_q, int type_z, int type_o, bool stamps = false);

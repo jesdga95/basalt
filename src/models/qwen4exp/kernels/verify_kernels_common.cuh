@@ -12,6 +12,7 @@
 
 namespace basalt::kernels {
 using gdn_dev::CommitPre;
+using gdn_dev::CommitSmem;
 using gdn_dev::commit_pre_load;
 using gdn_dev::commit_pre_run;
 using gdn_dev::commit_layers_body;
