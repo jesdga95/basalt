@@ -43,12 +43,13 @@ struct ResidencyState {
     }
 };
 
-inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows) {
-    return ((uint64_t) keys << 17) | ((uint64_t) all_on_card << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+inline uint64_t single_window_graph_key(int64_t keys, bool all_on_card, int head, int rows, bool use_vhead = false) {
+    return ((uint64_t) use_vhead << 56) | ((uint64_t) keys << 17) | ((uint64_t) all_on_card << 16) |
+           ((uint64_t) head << 8) | (uint64_t) rows;
 }
 
-inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card) {
-    key.push_back(any_head ? 1u : 0u);
+inline void append_batch_graph_key(std::vector<uint64_t>& key, bool any_head, bool all_on_card, bool vhead = false) {
+    key.push_back(any_head ? (vhead ? 2u : 1u) : 0u);
     key.push_back(all_on_card ? 1u : 0u);
 }
 

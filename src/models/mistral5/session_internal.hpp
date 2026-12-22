@@ -18,6 +18,7 @@
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/vhead_policy.hpp"
 
 #include <cuda_runtime.h>
 
@@ -115,6 +116,7 @@ struct BatchScratch {
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
     uint64_t stage_n = 0;
+    bool vhead = false;
     std::vector<void*> bufs;
     model::BatchShared shared;
     ~BatchScratch();
@@ -239,15 +241,19 @@ private:
     bool ensure(int64_t positions, bool& refused, std::string& err);
     model::Result ensured(int64_t positions);
     int64_t keys_of(int64_t last) const;
+    // session_decode.cpp
+    bool can_use_vhead(const model::DecodeRequest& r, int ncols, bool want_logits) const;
+    bool ensure_exact_head(std::string& err);
     // session_forward.cpp
     void stage(Work& w, const int32_t* tokens, int rows, int64_t pos0);
-    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err);
+    bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err,
+                 bool use_vhead = false);
     bool check(std::string& err);
     /// When x is null the previous kernel wrote the input codes to w.xq or the prompt's input planes.
     void mx8(Work& w, const Mx8& m, const float* x, int rows, float* y);
     /// y [rows][ld_y] = x [rows][K] . w^T, w BF16 [n_out][K]: a window's on the BF16 GEMV, a prompt chunk's on the tensor cores.
     void bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K, const float* x, int rows, float* y, int64_t ld_y);
-    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1);
+    void body(Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1, bool use_vhead = false);
     // `xq`: the input's q8_1 codes are in w.xq already (a window's stream_step wrote them)
     void gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq);
     void sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos, int64_t keys,
@@ -320,6 +326,7 @@ private:
     int history_len_ = 0;
     kernels::SamplerParams sampling_;
     int head_rows_ = 0;
+    VheadLazyState vhead_;
     int64_t lookups_ = 0;
     PromptPath* prompt_ = nullptr;
     std::vector<Seg> segs_;                  // the leader's, while a batch window is staged and run

@@ -6,12 +6,48 @@
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
+#include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
+
+bool Session::can_use_vhead(const model::DecodeRequest& r, int ncols, bool want_logits) const {
+    bk::SamplerParams sp;
+    if (r.sampling) sp = *r.sampling;
+    else {
+        sp.greedy = true;
+        sp.temperature = 0.0f;
+    }
+    VheadEligibility e;
+    e.want_logits = want_logits;
+    e.has_proxy = m_.head_vproxy() != nullptr;
+    e.has_ws = m_.vhead_ws() != nullptr;
+    e.shape_supported = bk::mx_vhead_supported((int) g_.n_embd, (int) g_.n_vocab, ncols);
+    e.bias_on = draws_.bias_on() || sp.logit_bias != nullptr;
+    e.has_mask = sp.allow_mask != nullptr;
+    e.has_penalties = r.history != nullptr && r.history_len > 0 &&
+                      (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f);
+    e.greedy = sp.greedy || sp.temperature <= 0.0f;
+    e.narrow_top_k = bk::sampler_list_len(sp.top_k, (int) g_.n_vocab) <= bk::kSamplerNarrowMax;
+    return vhead_eligible(e);
+}
+
+bool Session::ensure_exact_head(std::string& err) {
+    return vhead_.ensure_exact(
+        [&](int n_rows, std::string& e) {
+            if (!tap_ || win_rows_ < n_rows) {
+                e = "cannot recompute exact head logits";
+                return false;
+            }
+            mx8(w_, m_.head(), tap_ + (size_t) (win_rows_ - n_rows) * g_.n_embd, n_rows, logits_);
+            return check(e);
+        },
+        err);
+}
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "mistral5: an empty window"};
@@ -29,9 +65,12 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         if (t0 > 0 && !settle(r.pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err)) return {model::Status::Error, "mistral5: " + err};
+        const bool use_vhead = head > 0 && can_use_vhead(r, head, last && r.logits != nullptr);
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, use_vhead))
+            return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;
+        vhead_.record(use_vhead, head);
         if (!want) continue;
         bool compact = false;
         const int32_t* p = draw(r, t0, head, stream_, err, &compact);
@@ -62,6 +101,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: the row is not in the last window"};
+    if (!ensure_exact_head(e)) return {model::Status::Error, "mistral5: " + e};
     int32_t t = 0;
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (!draws_.redraw(h, row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e)) return {model::Status::Error, "mistral5: " + e};
@@ -72,6 +112,8 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_)
         return {model::Status::Error, "mistral5: the session keeps the last window's logits only"};
+    std::string e;
+    if (!ensure_exact_head(e)) return {model::Status::Error, "mistral5: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     const core::HeadRows h{logits_, stream_, d_hist_, history_len_};
     if (draws_.logprobs(h, row0, n, picks, top, lp_, d_out, pick_ + w_.R, out) != core::HeadDraws::Logprobs::ok)
@@ -81,6 +123,10 @@ model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int t
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "mistral5: no logits for that row"};
+    std::string e;
+    if (!ensure_exact_head(e)) return {model::Status::Error, "mistral5: " + e};
+    if (cudaStreamSynchronize(stream_) != cudaSuccess)
+        return {model::Status::Error, "mistral5: the session stream failed"};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "mistral5: copying the logits failed"};
     return {};

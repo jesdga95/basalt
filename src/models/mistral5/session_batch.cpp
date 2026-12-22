@@ -6,6 +6,7 @@
 #include "models/mistral5/session_internal.hpp"
 
 #include "basalt/core/window_sync.hpp"
+#include "basalt/kernels/mx_vhead.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -50,6 +51,7 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
     if (!m_.experts()->begin_window(stream_, err) || !m_.experts()->launch_peers(v.w.rows, err)) return false;
     segs_.clear();
     any_head_ = false;
+    VheadBatchSlot bslots[kBatchCap];
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
@@ -57,8 +59,12 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
         segs_.push_back({s, sg.row0, sg.rows, sg.pos0, keys});
         key.push_back((uint64_t) keys);
         any_head_ = any_head_ || v.head[i] > 0;
+        bslots[i] = {v.head[i], v.head[i] > 0 && s->can_use_vhead(v.reqs[i], v.w.rows, v.reqs[i].logits != nullptr)};
     }
-    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card());
+    b.vhead = any_head_ &&
+              vhead_batch_eligible(m_.head_vproxy() != nullptr, m_.vhead_ws() != nullptr,
+                                   bk::mx_vhead_supported((int) g_.n_embd, (int) g_.n_vocab, v.w.rows), bslots, v.n);
+    append_batch_graph_key(key, any_head_, m_.experts()->all_on_card(), b.vhead);
     const int slot = (int) (b.stage_n++ % kStage);
     core::window_sync::host_sync(b.stage_ev[slot]);
     int32_t* io = b.io_h + (size_t) slot * 2 * b.w.R;
@@ -100,7 +106,7 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     try {
         const bk::PdlScope pdl(true, true);   // the window's kernels launch in the shadow of the ones before them
         embed_streams(m_.embedding(), w.io, v.w.rows, g_.n_embd, w.streams, stream_);
-        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true);
+        body(w, v.w.rows, any_head_ ? v.w.rows : 0, 0, true, -1, m_.batch().vhead);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -124,6 +130,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     lookups_ += (int64_t) sg.rows * g_.n_used * g_.n_moe;
     const int h = v.head[i];
     head_rows_ = h;
+    vhead_.record(m_.batch().vhead && h > 0, h);
     if (h == 0) return;
     const size_t V = (size_t) g_.n_vocab;
     cudaMemcpyAsync(logits_, m_.batch().logits + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4,
@@ -194,6 +201,7 @@ bool Session::batch_end(std::optional<cudaError_t> synced) {
         for (const Seg& sg : segs_) sg.s->stale_ = false;
     segs_.clear();
     any_head_ = false;
+    m_.batch().vhead = false;
     return ok;
 }
 

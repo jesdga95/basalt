@@ -203,6 +203,7 @@ model::Result Session::running_restored(int64_t pos, const uint8_t*) {
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
+    vhead_.record(false, 0);
     stale_ = false;
     return {};
 }
