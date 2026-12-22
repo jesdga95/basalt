@@ -102,6 +102,17 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
     return -1;
 }
 
+/// After restoring the system root, look for a repeated document followed by a different short question.
+/// The previous tokens only locate a cut. The checkpoint comes from reading the current prompt.
+inline int64_t repeated_document_boundary(const std::vector<int32_t>& previous, const std::vector<int32_t>& prompt,
+                                          int64_t root, int64_t turn) {
+    if (root < 256 || turn <= root || turn > (int64_t) prompt.size()) return -1;
+    const int64_t limit = std::min<int64_t>(turn, previous.size());
+    if (limit - root <= 256) return -1;
+    const int64_t same = std::mismatch(previous.begin(), previous.begin() + limit, prompt.begin()).first - previous.begin();
+    return same >= root + 256 && same < limit && turn - same <= 128 ? same : -1;
+}
+
 /// The exact edge of the final projected media block, using the same pad run as prefill.
 template <class ImageKey, class Token>
 int64_t media_end_boundary(const std::vector<ImageKey>& imgs, const std::vector<Token>& ids,

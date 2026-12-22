@@ -64,10 +64,20 @@ Flow Request::read_prompt() {
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
-    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
-                  ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
-                                  runtime_.o.system_role_token)
-                  : -1;
+    const auto system_root = [&] {
+        return root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
+                             runtime_.o.system_role_token);
+    };
+    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0) ? system_root() : -1;
+    // Keep the pinned root and the normal turn checkpoint. The extra stop uses an ordinary slot.
+    document_at = -1;
+    if (read_from >= 256 && !from_live && !resumed_partial && !resumed_from0 && runtime_.o.batch == 1 &&
+        runtime_.o.prompt_cache >= 4 && runtime_.check_pool >= 4 &&
+        runtime_.o.prompt_cache_root > 0 && runtime_.o.prompt_cache_root <= 256 &&
+        !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
+        runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints() &&
+        read_from == system_root())
+        document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at);
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that
     // ends where the question begins.
@@ -92,7 +102,7 @@ Flow Request::read_prompt() {
     fold_p0 = n - 1;
     defer_read = -1;
     prompt_parts_begin();
-    for (const int64_t to : {root_at, media_prefix_at, media_at, turn_at, n - 1}) {
+    for (const int64_t to : {root_at, document_at, media_prefix_at, media_at, turn_at, n - 1}) {
         if (to <= at) continue;
         const bool time_media = first_token_timing && !runtime_.req_imgs.empty();
         const auto start = time_media ? Clock::now() : Clock::time_point{};
