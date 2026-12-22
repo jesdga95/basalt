@@ -397,6 +397,7 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
     const uint64_t off = complement_offsets_[i];
+    if (complement_shared_.valid() && off < complement_bytes_) return false;
     uint64_t cap = blob_bytes_at(layer, in);
     if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
         cap = it->second;
@@ -432,6 +433,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
     if (!has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    if (complement_shared_.valid() && complement_offsets_[i_in] < complement_bytes_) return false;
     const uint64_t out_bytes = blob_bytes_at(layer, out);
     uint64_t in_cap = blob_bytes_at(layer, in);
     if (auto it = spare_cap_.find(complement_offsets_[i_in]); it != spare_cap_.end()) in_cap = it->second;
