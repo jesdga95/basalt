@@ -366,7 +366,8 @@ void FileExpertSource::close() {
             if (complement_partial_) unregister_complement();
             if (complement_locked_ > 0)
                 basalt::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
-            if (complement_allocation_.data()) complement_allocation_.reset();
+            if (complement_shared_.valid()) complement_shared_.close();
+            else if (complement_allocation_.data()) complement_allocation_.reset();
             else basalt::platform::free_aligned(complement_arena_);
         }
     }
