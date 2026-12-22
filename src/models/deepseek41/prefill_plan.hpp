@@ -105,6 +105,12 @@ struct EarlyExperts {
             if (!slots[i].src) slots[i].dst = spare[--n];
         }
     }
+    bool staged(int e, const uint8_t* pinned) const {
+        if (!pinned) return false;
+        for (const Slot& s : slots)
+            if (s.expert == e && s.src == pinned) return true;
+        return false;
+    }
 };
 
 /// The model sizes the prompt workspaces depend on.

@@ -82,6 +82,10 @@ static void early_experts() {
             CHECK(!slot.ready(group, i + 1, src + i));  // short first launch
             CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
         }
+        CHECK(early.staged(0, src));
+        CHECK(!early.staged(0, src + 1));
+        CHECK(!early.staged(0, nullptr));
+        CHECK(!early.staged(1, src + 1));
     }
 }
 

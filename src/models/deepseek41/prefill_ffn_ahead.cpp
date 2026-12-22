@@ -221,12 +221,13 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         int64_t main_rows = 0;
         double main_bytes = 0;
         const double blob = (double) m_.pack().experts[(size_t) il].blob_bytes;
+        const bool has_early = il == early_layer_;
         for (int e : used) {
             const auto src = tier_->locate(tl, e);
-            if (src.pinned) ram.push_back(e);
+            if (src.pinned && (!has_early || !early_.staged(e, src.pinned))) ram.push_back(e);
             else {
                 main_rows += (int64_t) by[(size_t) e].size();
-                if (!src.dev) main_bytes += blob;
+                if (!src.dev && !src.pinned) main_bytes += blob;
             }
         }
         std::sort(ram.begin(), ram.end(), [&](int a, int b) {
