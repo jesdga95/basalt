@@ -247,12 +247,12 @@ def test_row_ci_files_build_everything(own, path):
     assert plan.everything
     assert sorted(e["os"] for e in matrix if e["models"] == "all") == sorted(cp.FULL_RUNNERS)
     assert sorted((e["os"], e["models"]) for e in matrix if e["models"] != "all") == \
-        sorted((r, m) for m in MODELS for r in X64)
+        sorted(("ubuntu-24.04", m) for m in MODELS)
 
 
 def test_events_other_than_pull_requests_build_everything(own):
     plan, matrix = plan_of([], own, event_everything=True)
-    assert len(matrix) == len(cp.FULL_RUNNERS) + len(MODELS) * len(X64)
+    assert len(matrix) == len(cp.FULL_RUNNERS) + len(MODELS)
     full = [e for e in matrix if e["models"] == "all"]
     assert all(e["save"] == "true" for e in full) and all(e["save"] == "false" for e in matrix if e not in full)
 
@@ -352,26 +352,48 @@ def run_plan(monkeypatch, tmp_path, tree, event, files=(), draft=False, labels=(
         argv += ["--repo", "o/r", "--pr", "7", "--base", "a" * 40, "--head", "b" * 40]
     assert cp.main(argv) == 0
     kv = dict(line.split("=", 1) for line in out.read_text().splitlines())
+    run_plan.held = kv["held"]
     return kv["builds"], json.loads(kv["matrix"])["include"]
 
 
 @pytest.mark.parametrize("event", ["push", "schedule", "workflow_dispatch"])
 def test_command_builds_everything_outside_pull_requests(monkeypatch, tmp_path, tree, event):
     builds, matrix = run_plan(monkeypatch, tmp_path, tree, event)
-    assert builds == "true" and len(matrix) == len(cp.FULL_RUNNERS) + len(MODELS) * len(X64)
+    assert builds == "true" and len(matrix) == len(cp.FULL_RUNNERS) + len(MODELS)
+    assert all(e["os"] == "ubuntu-24.04" for e in matrix if e["models"] != "all")
 
 
 def test_command_full_ci_label_builds_everything_and_keeps_applying(monkeypatch, tmp_path, tree):
     for _ in range(2):   # the label is read on every run, so a later push keeps it
         builds, matrix = run_plan(monkeypatch, tmp_path, tree, "pull_request", ["serve/x.py"], labels=["full-ci", "bug"])
-        assert builds == "true" and len(matrix) == len(cp.FULL_RUNNERS) + len(MODELS) * len(X64)
+        assert builds == "true" and len(matrix) == len(cp.FULL_RUNNERS) + len(MODELS)
     builds, matrix = run_plan(monkeypatch, tmp_path, tree, "pull_request", ["serve/x.py"], labels=["bug"])
     assert builds == "false" and matrix == []
 
 
 def test_command_draft_builds_nothing_even_with_the_label(monkeypatch, tmp_path, tree):
     builds, matrix = run_plan(monkeypatch, tmp_path, tree, "pull_request", ["src/core/a.cpp"], draft=True, labels=["full-ci"])
-    assert builds == "false" and matrix == []
+    assert builds == "false" and matrix == [] and run_plan.held == "true"
+
+
+@pytest.mark.parametrize("files,labels,draft,held", [
+    (["src/core/a.cpp"], [], True, "true"),                 # a draft that needs builds: held
+    (["src/models/alpha/model.cpp"], [], True, "true"),
+    (["serve/x.py", "docs/a.md"], [], True, "false"),       # a draft that needs none stays green
+    ([], [], True, "false"),
+    (["serve/x.py"], ["full-ci"], True, "true"),            # the label counts as held
+    (["src/core/a.cpp"], [], False, "false"),               # a ready pull request is never held
+    (["serve/x.py"], ["full-ci"], False, "false"),
+])
+def test_command_held_is_a_draft_whose_builds_were_held_back(monkeypatch, tmp_path, tree, files, labels, draft, held):
+    builds, matrix = run_plan(monkeypatch, tmp_path, tree, "pull_request", files, draft=draft, labels=labels)
+    assert run_plan.held == held
+    assert (builds == "true") == (not draft and (bool(matrix)))
+
+
+def test_held_is_false_outside_pull_requests(monkeypatch, tmp_path, tree):
+    run_plan(monkeypatch, tmp_path, tree, "push")
+    assert run_plan.held == "false"
 
 
 def test_command_pull_request_needs_its_arguments():
@@ -454,3 +476,40 @@ def test_repo_every_cmake_referenced_path_under_src_models_is_a_file_or_folder_t
     missing = [p for p in repo_own.refs if p.startswith(("src/models/", "include/basalt/models/", "tests/models/"))
                and not (REPO / p).exists()]
     assert missing == []
+
+
+@pytest.mark.parametrize("path", [
+    "assets/basalt-lockup-light.png",       # read by the hy4flash and inkling2 vision CPU tests
+    "tools/check_model_layering.sh",        # run by the model_layering test
+])
+def test_repo_a_file_cmake_names_under_assets_and_tools_builds(repo_own, path):
+    plan = cp.classify([path], repo_own)
+    assert plan.shared or plan.models, path
+
+
+def test_repo_the_lockup_image_belongs_to_the_models_whose_tests_read_it(repo_own):
+    plan = cp.classify(["assets/basalt-lockup-light.png"], repo_own)
+    assert plan.models == {"hy4flash", "inkling2"} and not plan.shared
+
+
+@pytest.mark.parametrize("path", [
+    "tools/check_isa_isolation.py",         # the build job runs it
+    "tools/tokenizer.py", "tools/check_benchmarks.py", "tools/iq_fixture.py",
+])
+def test_repo_tools_the_cpu_tests_or_the_build_run_are_shared(repo_own, path):
+    assert cp.classify([path], repo_own).shared
+
+
+def test_repo_python_under_tools_stays_exempt_though_cmake_names_it(repo_own):
+    named = [p for p in repo_own.refs if p.startswith("tools/") and p.endswith(".py") and p not in cp.TOOLS_RUN_BY_CPU_TESTS]
+    assert "tools/test_bench_flags.py" in named
+    for path in named + ["tools/convert/anything.py", "tools/migrations/m.py", "tools/flags/gen.py", "tools/check_ci.py"]:
+        plan = cp.classify([path], repo_own)
+        assert not (plan.shared or plan.models or plan.everything), path
+
+
+@pytest.mark.parametrize("path", ["docs/configuration/index.md", "docs/assets/basalt-format.png", "serve/service.py",
+                                  "pyproject.toml", "uv.lock", "README.md"])
+def test_repo_docs_and_server_files_tests_read_stay_no_build(repo_own, path):
+    plan = cp.classify([path], repo_own)
+    assert not (plan.shared or plan.models or plan.everything)

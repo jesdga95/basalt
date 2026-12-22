@@ -5,7 +5,7 @@
     ci_plan.py explain PATH...                                                        (what each path would run)
 
 Everything outside a pull request builds everything: 4 full builds (ubuntu-24.04, ubuntu-24.04-arm, windows-2022,
-windows-11-arm) and every model alone on ubuntu-24.04 and windows-2022. A pull request builds what its changed files
+windows-11-arm) and every model alone on ubuntu-24.04. A pull request builds what its changed files
 could break:
 
     Python server, UI, tools, docs only        no build
@@ -15,7 +15,8 @@ could break:
     ci.yml, the toolchain action, this file,
     cmake/models.cmake, or the `full-ci` label everything, as outside a pull request
 
-A draft pull request builds nothing. Which source files belong to which model is read from the CMake files: a file that is
+A draft pull request builds nothing; when a build was held back for that reason the plan says held=true, and ci-ok
+fails until the pull request is marked ready and its new run has passed. Which source files belong to which model is read from the CMake files: a file that is
 compiled only under `if(BASALT_MODEL_<X>)` belongs to model X (`if(A OR B)` to both), a file any other build compiles is
 shared, and an uncompiled file takes the owner of the files around it. A path nothing explains is shared.
 
@@ -47,8 +48,9 @@ CUDA_VERSIONS = {"windows-11-arm": "13.5.0"}   # CUDA's windows-arm64 packages b
 # A change to one of these builds everything.
 EVERYTHING = ("cmake/models.cmake", ".github/workflows/ci.yml", ".github/actions/toolchain/", "tools/ci_plan.py")
 
-# Python and documentation that no build compiles or runs. CMake's own references win over these, and so does a tool a
-# CPU test runs (below).
+# Python and documentation that no build compiles or runs. A few CPU tests read files in docs/ and serve/ (for example
+# docs/configuration/index.md); main's full run covers those. An exact CMake reference wins under assets/ and tools/
+# (below), except for Python files, which stay here unless they are in TOOLS_RUN_BY_CPU_TESTS.
 NO_BUILD = ("serve/", "docs/", "assets/", ".github/", "pytest.ini", "pyproject.toml", "uv.lock", "conftest.py",
             "LICENSE", "THIRD_PARTY_LICENSES", ".gitignore", ".gitattributes")
 NO_BUILD_SUFFIXES = (".md",)
@@ -56,7 +58,11 @@ NO_BUILD_SUFFIXES = (".md",)
 NO_BUILD_TOOL_SUFFIXES = (".py", ".sh", ".allow", ".json", ".txt", ".toml")
 
 # Tools the CPU tests run: a change builds and tests like shared code.
-TOOLS_RUN_BY_CPU_TESTS = ("tools/tokenizer.py", "tools/check_benchmarks.py", "tools/iq_fixture.py")
+# check_isa_isolation.py is run by the build job itself.
+TOOLS_RUN_BY_CPU_TESTS = ("tools/tokenizer.py", "tools/check_benchmarks.py", "tools/iq_fixture.py",
+                          "tools/check_isa_isolation.py")
+# Under these, a file CMake names exactly (a test's input image, a check script a test runs) takes its owner from CMake.
+CMAKE_NAMED_PREFIXES = ("assets/", "tools/")
 
 # Shared code that the Arm64 builds compile differently: the CPU kernels, the platform layer, CMake. The Arm64 builds
 # join a shared change only when it touches one of these.
@@ -363,6 +369,7 @@ class Plan:
         self.shared = False
         self.arm = False
         self.models = set()
+        self.held = False    # a build was held back because the pull request is a draft
         self.reasons = []    # (path, why) of the paths that made it shared or everything
 
     def note(self, path, why):
@@ -380,6 +387,13 @@ def classify(files, own):
             continue
         if path in TOOLS_RUN_BY_CPU_TESTS:
             shared, why = True, "a CPU test runs it"
+        elif path.startswith(CMAKE_NAMED_PREFIXES) and not path.endswith(".py") and path in own.refs:
+            owner = own.owner(path)
+            if owner is SHARED:
+                shared, why = True, "a CMake test or target names it"
+            else:
+                plan.models |= owner
+                continue
         elif path.startswith(NO_BUILD) or path.endswith(NO_BUILD_SUFFIXES) or \
                 (path.startswith("tools/") and path.endswith(NO_BUILD_TOOL_SUFFIXES) and not path.endswith("CMakeLists.txt")):
             continue
@@ -409,11 +423,17 @@ def entry(os_name, model):
 
 
 def matrix(plan, models, event_everything, draft):
-    """The builds to run, as a list of entries."""
+    """The builds to run, as a list of entries. A draft runs none: the plan's `held` says whether it would have run any."""
+    wanted = _matrix(plan, models, event_everything)
     if draft:
+        plan.held = bool(wanted)
         return []
+    return wanted
+
+
+def _matrix(plan, models, event_everything):
     if event_everything or plan.everything:
-        return [entry(r, "all") for r in FULL_RUNNERS] + [entry(r, m) for m in models for r in X64_RUNNERS]
+        return [entry(r, "all") for r in FULL_RUNNERS] + [entry("ubuntu-24.04", m) for m in models]
     if plan.shared:
         runners = FULL_RUNNERS if plan.arm else X64_RUNNERS
         return [entry(r, "all") for r in runners]
@@ -442,9 +462,9 @@ def gh_pull(repo, number):
     return bool(pr["draft"]), {label["name"] for label in pr["labels"]}
 
 
-def output(plan_matrix, summary):
+def output(plan_matrix, held, summary):
     lines = {"matrix": json.dumps({"include": plan_matrix}, separators=(",", ":")),
-             "builds": "true" if plan_matrix else "false"}
+             "builds": "true" if plan_matrix else "false", "held": "true" if held else "false"}
     path = os.environ.get("GITHUB_OUTPUT")
     for k, v in lines.items():
         if path:
@@ -475,10 +495,10 @@ def cmd_plan(args):
             everything = True
         print(f"{len(files)} changed file(s); draft={draft}; {FULL_CI_LABEL} label={FULL_CI_LABEL in labels}")
     build = matrix(plan, models, everything, draft)
-    if everything:
+    if draft:
+        tier = "draft: its builds run once it is marked ready" if plan.held else "draft: no build needed"
+    elif everything:
         tier = why or "everything"
-    elif draft:
-        tier = "draft: no builds until it is marked ready"
     elif plan.shared:
         tier = "shared code: full build" + (" and the Arm64 builds" if plan.arm else "")
     elif plan.models:
@@ -490,7 +510,7 @@ def cmd_plan(args):
         print(f"{reason}:")
         print(safe(path))
     print(f"{tier}; {len(build)} build job(s)")
-    output(build, f"### ci plan\n\n{tier}: {len(build)} build job(s)\n")
+    output(build, plan.held, f"### ci plan\n\n{tier}: {len(build)} build job(s)\n")
     return 0
 
 
