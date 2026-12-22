@@ -318,9 +318,6 @@ public:
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
-    /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
-    /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
-    virtual void set_control_vector(bool on) { (void) on; }
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
     /// (`(n_vocab + 31) / 32` words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the
