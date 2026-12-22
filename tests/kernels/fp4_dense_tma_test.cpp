@@ -332,6 +332,41 @@ int main(int argc, char** argv) {
         ck(cudaDeviceSynchronize(), "sync swiglu_quantize_static");
         q_same = host_copy((const uint8_t*) a5, fd::act_bytes(T, R)) == host_copy((const uint8_t*) a6, fd::act_bytes(T, R)) &&
                  host_copy(gs5, T) == host_copy(gs6, T);
+        fd::product_bf16(dwg, dsc, R, K, act, gs, T, yh, R, nullptr);
+        const auto bf = host_copy(yh, (size_t) T * R);
+        fd::product_add_bf16(dwg, dsc, R, K, act, gs, T, yh, R, nullptr);
+        const auto bf_add = host_copy(yh, (size_t) T * R);
+        // Cross the short tile boundary. Compare against the long call's prefix, including
+        // the packed scale padding that a short SwiGLU must overwrite.
+        for (int n : {1, 31, 32, 33, 64, 127, 128, 129}) {
+            fd::quantize(dx, n, K, K, act, gs, nullptr);
+            const size_t count = (size_t) n * R;
+            fd::product_bf16(dwg, dsc, R, K, act, gs, n, yh, R, nullptr);
+            const auto short_bf = host_copy(yh, count);
+            fd::product_add_bf16(dwg, dsc, R, K, act, gs, n, yh, R, nullptr);
+            const auto short_add = host_copy(yh, count);
+            ck(cudaMemcpy(dres, res.data(), count * sizeof(float), cudaMemcpyHostToDevice), "short residual");
+            fd::product(dwg, dsc, R, K, act, gs, n, dres, R, true, nullptr);
+            fd::product(dwg, dsc, R, K, act, gs, n, y2, R, false, nullptr);
+            fd::swiglu_f32(dwg, dwu, dsc, dsc + 1, R, K, act, gs, n, y, R, nullptr);
+            fd::swiglu(dwg, dwu, dsc, dsc + 1, R, K, act, gs, n, yh, R, nullptr);
+            const size_t bytes = fd::act_bytes(n, R);
+            ck(cudaMemset(a6, 0xff, bytes), "short scale sentinel");
+            fd::quantize_static(yf, n, R, R, in_scale, a5, gs5, nullptr);
+            fd::swiglu_quantize_static(dwg, dwu, dsc, dsc + 1, R, K, act, gs, n, in_scale, a6, gs6, nullptr);
+            ck(cudaDeviceSynchronize(), "sync short tile");
+            if (std::memcmp(short_bf.data(), bf.data(), count * sizeof(uint16_t)) != 0 ||
+                std::memcmp(short_add.data(), bf_add.data(), count * sizeof(uint16_t)) != 0 ||
+                std::memcmp(host_copy(dres, count).data(), hres.data(), count * sizeof(float)) != 0 ||
+                std::memcmp(host_copy(y, count).data(), hf.data(), count * sizeof(float)) != 0 ||
+                std::memcmp(host_copy(y2, count).data(), hy.data(), count * sizeof(float)) != 0 ||
+                std::memcmp(host_copy(yh, count).data(), hh.data(), count * sizeof(uint16_t)) != 0 ||
+                host_copy((const uint8_t*) a5, bytes) != host_copy((const uint8_t*) a6, bytes) ||
+                host_copy(gs5, n) != host_copy(gs6, n)) {
+                std::printf("fp4 dense short tile: DIFFER at %d tokens\n", n);
+                return 1;
+            }
+        }
         std::printf("fp4 dense swiglu_quantize_static: %s\n", q_same ? "bitwise quantize_static's of swiglu_f32" : "DIFFER");
     }
     const bool same = std::memcmp(hy.data(), hy2.data(), (size_t) T2 * R * 4) == 0;
@@ -392,7 +427,7 @@ int bench() {
     std::mt19937 rng(3);
     std::normal_distribution<float> nd;
     int rc = 0;
-    for (const int64_t T : {2048, 4096}) {
+    for (const int64_t T : {32, 64, 128, 256, 2048, 4096}) {
         std::vector<float> x1((size_t) T * K1), x2((size_t) T * K2);
         for (auto& v : x1) v = nd(rng);
         for (auto& v : x2) v = nd(rng);
