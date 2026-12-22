@@ -147,8 +147,9 @@ with fp16 cells), or two 16 GB cards for the pack.
 The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards; STQ-Trellis packs run on one card or
 with `--gpu-mode split` only. The shard is 50/50 (an explicit `--gpu-share` is refused):
 each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms, input scales
-and the attention's output projection are whole on both cards. The embedding, head, final norm and drafter stay on the main card; the image encoder runs
-there. Decode windows run both cards with their partial sums combined through mapped page-locked memory, and prompt chunks run
+and the attention's output projection are whole on both cards. The embedding, head, final norm and drafter stay on the main card, but for half of the drafter's MLPs
+and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB); the image encoder runs on the
+main card. Decode windows run both cards with their partial sums combined through mapped page-locked memory, and prompt chunks run
 both cards over the sharded W4A4 projections. Weights stay the pack's NVFP4, and decode stays A16. It takes the same `--kv`
 values (`fp16`, `int8`, `fp8` and
 `nvfp4`); the halves' partial sums meet with a different rounding, so it is not bitwise against one card. The sharded
