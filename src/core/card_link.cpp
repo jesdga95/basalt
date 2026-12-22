@@ -343,11 +343,13 @@ int enable_peer_access(int n, int& tried) {
         for (int b = 0; b < n; ++b) {
             if (a == b) continue;
             bool driver_can = false;
-            const bool ok = enable_pair_locked(a, b, &driver_can);
+            (void) enable_pair_locked(a, b, &driver_can);
             if (driver_can) ++tried;
-            if (ok) ++pairs;
         }
     }
+    // counted at the end: a pair whose second direction fails the probe loses both
+    for (const auto& [pair, state] : g_pair_state)
+        if (state == PairState::Verified && pair.first < n && pair.second < n) ++pairs;
     return pairs;
 }
 
