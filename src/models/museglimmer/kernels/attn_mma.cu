@@ -304,9 +304,8 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         if constexpr (KF == (int) KvType::N4) {
             const uint32_t c0 = (raw[r0 * C::kRowF + (d0 >> 1)] >> ((d0 & 1) * 4)) & 15u;
             const uint32_t c1 = (raw[r1 * C::kRowF + (d1 >> 1)] >> ((d1 & 1) * 4)) & 15u;
-            const float s0 = kv4_scale_value(raw[r0 * C::kRowF + HD / 2 + d0 / kKvGroup4]);
-            const float s1 = kv4_scale_value(raw[r1 * C::kRowF + HD / 2 + d1 / kKvGroup4]);
-            return pack_h2(kv4_value(c0) * s0, kv4_value(c1) * s1);
+            return kv4_decode2(c0 | (c1 << 4), raw[r0 * C::kRowF + HD / 2 + d0 / kKvGroup4],
+                               raw[r1 * C::kRowF + HD / 2 + d1 / kKvGroup4]);
         } else {
             const unsigned u0 = raw[r0 * C::kRowF + d0], u1 = raw[r1 * C::kRowF + d1];
             if constexpr (KF == (int) KvType::F8) {

@@ -102,6 +102,9 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
         tc.w0 = r.pos;
+        // each card moves its own layers' cells, on its own stream: the main card's on the session's, a later card's
+        // ([split]) after its window's graph, and done before the call returns, so the later cards are idle between the
+        // windows as they are after a path window (kv_back, a prompt chunk and the next window count on it)
         for (int card = 0; card < m_.cut().cards(); ++card) {
             const core::OnDevice on(m_.device_of(card));
             tc.n = 0;
