@@ -5,7 +5,9 @@
 //      map inversion invariants, zero overflow, non-zero disk reads & writes, un-flushed tail served from host ring.
 //   2. Full verification window (n_q = 8 queries selecting >4096 distinct blocks) packed via flush_from_stage:
 //      no dropped blocks, bitwise equal attention output, unpack roundtrip parity.
-//   3. Failed disk read / out-of-range read error handling: latches error, sets wait_abort + doorbell->failed, and never
+//   3. Prompt staging of the selected blocks: they equal the pool byte for byte, only the ones that are not resident and
+//      the short gaps between them are read, the rest of the stage stays untouched, and a failed read is reported.
+//   4. Failed disk read / out-of-range read error handling: latches error, sets wait_abort + doorbell->failed, and never
 //      overwrites VRAM slots with zeroed/stale data.
 #include "basalt/kernels/wait_abort.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_disk.hpp"
@@ -446,6 +448,137 @@ int test_verify_window_and_stage(const std::string& dir) {
     return bad;
 }
 
+int test_stage_selected(const std::string& dir) {
+    k::wait_abort_clear();
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t n_blocks = 4099, past_blocks = 4001, n_slots = 1024, ring_blocks = 64, staging = 1024, rows = 24;
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const size_t code = 2048, scale = 64;   // bytes of one block's K (or V) codes and scales
+    std::mt19937 rng(7);
+
+    Int8Pools ref, slots, stage, host_ring;
+    ref.alloc(n_blocks, s, false);
+    slots.alloc(n_slots, s, false);
+    stage.alloc(n_blocks, s, false);
+    host_ring.alloc(ring_blocks, s, true, ring_blocks);
+    std::vector<std::vector<uint8_t>> want(4);
+    void* const ref_planes[4] = {ref.dev.k_q, ref.dev.v_q, ref.dev.k_scale, ref.dev.v_scale};
+    void* const stage_planes[4] = {stage.dev.k_q, stage.dev.v_q, stage.dev.k_scale, stage.dev.v_scale};
+    const size_t len[4] = {code, code, scale, scale};
+    for (int a = 0; a < 4; ++a) {
+        want[a].resize((size_t) n_blocks * len[a]);
+        for (uint8_t& b : want[a]) b = (uint8_t) rng();
+        ck(cudaMemcpy(ref_planes[a], want[a].data(), want[a].size(), cudaMemcpyHostToDevice), "ref plane");
+    }
+
+    k::KvDiskBacking disk;
+    std::string err;
+    int32_t* ident = dalloc<int32_t>((size_t) n_blocks);
+    std::vector<int32_t> t((size_t) n_blocks);
+    for (int64_t i = 0; i < n_blocks; ++i) t[(size_t) i] = (int32_t) i;
+    ck(cudaMemcpy(ident, t.data(), t.size() * 4, cudaMemcpyHostToDevice), "ident");
+    if (!disk.init(dir, 1, n_blocks, s, err, ring_blocks, staging) ||
+        !disk.register_layer(0, host_ring.h_kq, host_ring.h_vq, host_ring.h_ks, host_ring.h_vs, err) ||
+        !disk.flush_from_stage(0, ref.attn(ident), 0, n_blocks, nullptr, err)) {
+        std::fprintf(stderr, "stage_selected setup failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    // each row selects from its own context length, the longest past the staged range
+    std::vector<int32_t> hids((size_t) (rows * cap), -1), hst((size_t) (rows * k::kStepCount), 0);
+    std::set<int32_t> selected;
+    for (int64_t r = 0; r < rows; ++r) {
+        const std::vector<int32_t> sel = selection(r + 1 == rows ? n_blocks * 4 : 9000 + r * 300, cap - 3, rng);
+        std::copy(sel.begin(), sel.end(), hids.begin() + r * cap);
+        hst[(size_t) (r * k::kStepCount + k::kStepWidth)] = (int32_t) sel.size();
+        for (int32_t c : sel)
+            if (c / 4 < past_blocks) selected.insert(c / 4);
+    }
+    int32_t* ids = dalloc<int32_t>(hids.size());
+    int32_t* steps = dalloc<int32_t>(hst.size());
+    uint32_t* mask = dalloc<uint32_t>((size_t) ((past_blocks + 31) / 32));
+    ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ids");
+    ck(cudaMemcpy(steps, hst.data(), hst.size() * 4, cudaMemcpyHostToDevice), "steps");
+
+    // the first row's blocks become resident
+    k::KvStreamMap m = alloc_map(n_blocks, n_slots);
+    k::kv_stream_resolve_disk(m, slots.attn(m.page_table), host_ring.dev, disk.dev_for_layer(0), 0, ids, steps, 1, cap, s,
+                              nullptr);
+    ck(cudaDeviceSynchronize(), "resident sync");
+    std::vector<int32_t> table((size_t) n_blocks);
+    ck(cudaMemcpy(table.data(), m.page_table, table.size() * 4, cudaMemcpyDeviceToHost), "table");
+    size_t resident = 0;
+    for (int32_t b : selected) resident += table[(size_t) b] >= 0;
+
+    int bad = 0;
+    auto run = [&](bool with_resident) {
+        // what has to come from disk: the selected blocks that are not resident, and the short gaps between them
+        std::set<int32_t> from_disk;
+        int32_t last = -1;
+        for (int32_t b : selected) {
+            if (with_resident && table[(size_t) b] >= 0) continue;
+            if (last >= 0 && b - last - 1 <= k::kKvDiskMaxGapBlocks)
+                for (int32_t g = last + 1; g < b; ++g) from_disk.insert(g);
+            from_disk.insert(b);
+            last = b;
+        }
+        const size_t want_reads = from_disk.size();
+        for (int a = 0; a < 4; ++a) ck(cudaMemset(stage_planes[a], 0x5A, want[a].size()), "stage sentinel");
+        disk.reset_counters();
+        if (!disk.stage_selected(0, stage.attn(ident), slots.attn(with_resident ? m.page_table : nullptr), past_blocks,
+                                 rows, cap, ids, steps, mask, nullptr, err)) {
+            std::fprintf(stderr, "  stage_selected failed: %s\n", err.c_str());
+            ++bad;
+            return;
+        }
+        size_t wrong = 0, touched = 0;
+        for (int a = 0; a < 4; ++a) {
+            std::vector<uint8_t> got(want[a].size());
+            ck(cudaMemcpy(got.data(), stage_planes[a], got.size(), cudaMemcpyDeviceToHost), "stage read");
+            for (int64_t b = 0; b < n_blocks; ++b) {
+                const uint8_t* g = got.data() + (size_t) b * len[a];
+                if (selected.count((int32_t) b) || from_disk.count((int32_t) b)) wrong += std::memcmp(g, want[a].data() + (size_t) b * len[a], len[a]) != 0;
+                else touched += std::any_of(g, g + len[a], [](uint8_t v) { return v != 0x5A; });
+            }
+        }
+        const uint64_t reads = disk.counters().disk_reads;
+        std::printf("  stage selected (%zu of %lld blocks, resident %s): disk_reads=%llu (want %zu) wrong=%zu touched=%zu\n",
+                    selected.size(), (long long) past_blocks, with_resident ? "used" : "off", (unsigned long long) reads,
+                    want_reads, wrong, touched);
+        if (wrong != 0 || touched != 0 || reads != want_reads) ++bad;
+    };
+    if (resident == 0 || selected.size() <= (size_t) staging || selected.size() == (size_t) past_blocks) ++bad;
+    run(false);
+    run(true);
+
+    // more blocks than are on disk, then a read past the end of the file
+    if (disk.stage_selected(0, stage.attn(ident), slots.attn(nullptr), n_blocks + 1, rows, cap, ids, steps, mask, nullptr, err))
+        ++bad;
+    if (!disk.truncate_backing_for_test(4096, err)) ++bad;
+    err.clear();
+    const bool failed = !disk.stage_selected(0, stage.attn(ident), slots.attn(nullptr), past_blocks, rows, cap, ids, steps,
+                                             mask, nullptr, err);
+    std::printf("  stage selected, truncated file: %s (%s)\n", failed ? "reported" : "NOT REPORTED", err.c_str());
+    if (!failed || err.empty() || !disk.has_error()) ++bad;
+    // the failure stays: a selection that needs no disk read is refused too
+    const std::vector<int32_t> all_resident((size_t) n_blocks, 0);
+    ck(cudaMemcpy(m.page_table, all_resident.data(), all_resident.size() * 4, cudaMemcpyHostToDevice), "table");
+    if (disk.stage_selected(0, stage.attn(ident), slots.attn(m.page_table), past_blocks, rows, cap, ids, steps, mask, nullptr,
+                            err)) {
+        std::fprintf(stderr, "  stage_selected ran after a failed request\n");
+        ++bad;
+    }
+
+    disk.release();
+    free_map(m);
+    for (void* p : {(void*) ident, (void*) ids, (void*) steps, (void*) mask}) cudaFree(p);
+    ref.free_all();
+    slots.free_all();
+    stage.free_all();
+    host_ring.free_all();
+    return bad;
+}
+
 int test_scratch_file_safety(const std::string& dir) {
     const k::QsaShapes s = k::qsa_real_shapes();
     std::string err;
@@ -671,6 +804,7 @@ int main() {
     std::printf("kv_stream_disk_parity:\n");
     bad += test_decode_parity(dir);
     bad += test_verify_window_and_stage(dir);
+    bad += test_stage_selected(dir);
     bad += test_scratch_file_safety(dir);
     bad += test_failed_read_aborts(dir);
     std::printf("%s\n", bad == 0 ? "PASS" : "FAIL");

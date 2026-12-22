@@ -33,11 +33,14 @@ void Request::respell_prompt() {
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
     int64_t best_cap = 0;
+    int64_t longest_shared = -1;
     HeldMeet left;            // the longest spelling the cells alone left
     std::string left_from;
     const auto offer = [&](const std::vector<int32_t>& held, const auto& name) {
         if ((int64_t) held.size() <= meet.held) return false;
-        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
+        int64_t shared;
+        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes, &shared);
+        longest_shared = std::max(longest_shared, shared);
         const RespellRefusal refusal = respell_refusal(m, meet, n, want, ctx, req_clip, first_image, runtime_.admit_backed);
         if (refusal == RespellRefusal::PastCells && m.held > left.held) {
             left = m;
@@ -82,6 +85,13 @@ void Request::respell_prompt() {
                           "a held spelling of %s was left: the respell grows the prompt to %lld tokens, "
                           "past the %lld the admission backed",
                           left_from.c_str(), (long long) respell_grown(left, n), (long long) runtime_.admit_backed);
+    if (first_token_timing) {
+        const char* outcome = best ? (meet.exact ? "exact" : "same bytes") :
+                              longest_shared < 0 ? "no candidate" : "no eligible continuation";
+        basalt::log::info("basalt serve", "prompt continuation: %s, longest shared ID prefix %lld, "
+                          "eligible held tokens %lld", outcome, (long long) std::max<int64_t>(0, longest_shared),
+                          (long long) meet.held);
+    }
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
     const int64_t grown = respell_grown(meet, n);
     want = best_cap;
@@ -426,7 +436,7 @@ Flow Request::restore() {
             if (slot_ck == nullptr && runtime_.bs[(size_t) slot_source].partial && runtime_.admit_slot == slot_source) {
                 resumed_from0 = runtime_.bs[(size_t) slot_source].partial_from0;
                 resumed_chunk = runtime_.bs[(size_t) slot_source].partial_chunk;
-                for (const ConvCheckpoint& c : runtime_.bs[(size_t) slot_source].checks) runtime_.checks.push_back(c);
+                runtime_.checks = share_chain(runtime_.bs[(size_t) slot_source].checks);
                 runtime_.bs[(size_t) slot_source].end_partial();
             }
             // the slot's root comes along (slot_root_checkpoint), ahead of the point the resume starts at; a read
@@ -474,12 +484,12 @@ Flow Request::restore() {
     }
     if (incoming && incoming_lent) {
         // another conversation that shares this prompt's start: the request takes copies of the checkpoints up to
-        // where it leaves, and the conversation goes back to the cache if it has room
+        // where it leaves (of the strides the one it resumes at), and the conversation goes back to the cache if it has room
         runtime_.live = incoming->live.ids;
         runtime_.live_imgs = incoming->live.imgs;
         runtime_.checks.clear();
         for (const ConvCheckpoint& c : incoming->checkpoints)
-            if ((int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
+            if (is_stride(c) ? (int64_t) c.ids.size() == in_tokens : (int64_t) c.ids.size() <= in_tokens) runtime_.checks.push_back(c);
         runtime_.cvec_cached = incoming->cvec;
         resume = in_tokens;
         from_live = in_live;
@@ -550,6 +560,7 @@ Flow Request::restore() {
         if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     }
+    runtime_.trim_check_pool(/*strides_only=*/true);   // the copies a slot or a parked conversation gave count too
     draft_begin();
     mark_first_phase(FirstTokenTiming::Restore);
     // a request that continues the conversation it found exactly (tool calls: the client sends every reply back as it

@@ -1,0 +1,37 @@
+{
+  "submitter": "HCube00",
+  "date": "2026-12-22",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Muse-Glimmer-1.5-30B",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.2,
+      "sm_mhz": 2541
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 100.6,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 2693.0,
+  "prefill_64k_tps": 2138.3,
+  "decode_tps": 87.8,
+  "decode_conv_tps": 47.0,
+  "decode_struct_tps": 169.8,
+  "decode_prose_tps": 33.1,
+  "accept_conv_pct": 21.5,
+  "accept_struct_pct": 97.1,
+  "accept_prose_pct": 13.1,
+  "draft_len_conv": 14.8,
+  "draft_len_struct": 15.0,
+  "draft_len_prose": 15.0,
+  "engine_args": "--gpu 0 --max-context 65742 --kv int8",
+  "notes": "ASUS Ascent GX10 (GB10, sm_121), 121 GiB UMA; integrated GPU exposes no NVML limit, 140 W SoC TDP via --power-label 140; dense model, all weights resident."
+}

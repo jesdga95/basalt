@@ -49,8 +49,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     for (int s = 0; s < S; ++s) {
         bool dup = false;
         for (int u = 0; u < s; ++u) dup = dup || slots[u] == slots[s];
-        if (slots[s] < 0 || slots[s] >= (int) slots_.size() || dup || (lens != nullptr && lens[s] < 1)) {
-            err = "verify: a batch segment's slot is out of range or twice, or its length is empty";
+        // a segment never takes more rows than its kernel holds: the start clamps windows to kSegMaxT
+        // (session.cpp's max_window), so this catches a wider segment where it is staged
+        if (slots[s] < 0 || slots[s] >= (int) slots_.size() || dup ||
+            (lens != nullptr && (lens[s] < 1 || lens[s] > kSegMaxT))) {
+            err = "verify: a batch segment's slot is out of range or twice, or its length is outside 1..kSegMaxT";
             return false;
         }
     }
@@ -444,7 +447,7 @@ bool Verifier::commit_slots_end(std::string& err) {
 
 int Verifier::batch_head_keep(int S) const {
     using namespace basalt::kernels;
-    if (S <= 0 || last_cap_ > TpSync::kHeadMaxT) return 0;
+    if (S <= 0 || last_cap_ > kQwenHeadKeepMaxT) return 0;
     bool all_greedy = true;
     bool any_greedy = false;
     int max_k = 1;
