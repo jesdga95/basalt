@@ -1,5 +1,6 @@
 // src/models/deepseek41/ops_kernels_attn.cpp - KernelOps attention: compressor arguments, attention rows and the tier check.
 #include "models/deepseek41/ops_kernels_internal.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -91,55 +92,9 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     // window latents, beside the query path: one product over every row, each segment's rows into its ring
     kernels::native_quantize_q8_1(x, xq_, kAttnEmbd, R, stream);
     if (!after(ms, br_[0], br_ev_[0])) return failed("attention branch");
-    kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
-    adapt(il, {{At::Kv, kvraw_}}, x, R, 1, br_[0]);
-    if (n_segs == 1) {
-        kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
-                  seg[0]->ring_[il], fmt_, br_[0]);
-    } else {
-        KvWindowBatch kb;
-        for (int i = 0; i < n_segs; ++i) {
-            kb.ring[i] = seg[i]->ring_[il];
-            for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
-        }
-        kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
-    }
-
-    // the compressor and the indexer's head weights read only x: beside the query path as well
     const int ks = ratio ? kv_source(il) : -1;
     const bool compressing = ratio && ks == il, indexing = ratio && index_source(il) == il;
-    if (compressing || indexing) {
-        if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
-    }
-    if (compressing) {
-        if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
-            (ratio == 2 && !W("attn_compressor_gate.weight"))) {
-            err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
-            return false;
-        }
-        for (int i = 0; i < n_segs; ++i) {
-            const CompressArgs ca = seg[i]->compress_args(il);
-            const float* xs = x + (size_t) row0[i] * kAttnEmbd;
-            if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
-            else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
-        }
-    }
     IndexerArgs ia;
-    if (indexing) {
-        const DevTensor *iqb = W("indexer.attn_q_b.weight"), *ipj = W("indexer.proj.weight");
-        if (!iqb || !ipj) {
-            err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
-            return false;
-        }
-        ia.mode = index_mode(il);
-        ia.ratio = ratio;
-        ia.format = fmt_;
-        ia.n_embd = kAttnEmbd;
-        ia.n_comp = ctx_ / ratio + 1;   // the buffers' row capacity; only the visible rows are scored
-        ia.w_q = (const uint16_t*) iqb->ptr;
-        ia.w_proj = (const uint16_t*) ipj->ptr;
-        ia.rope_freq = freq_[1];
-    }
     const auto index_seg = [&](int i) {   // the indexer's head weights then its selection share one workspace
         ia.comp_ik = seg[i]->comp_ik_[ks];
         ia.cand_ids = cand_ + (size_t) row0[i] * kMaxCandBlocks;
@@ -148,7 +103,56 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ia.out_n = idn_ + row0[i];
         indexer_weights(ia, x + (size_t) row0[i] * kAttnEmbd, nr[i], iws_, br_[1]);
     };
-    if (indexing) index_seg(0);
+    {
+        const kernels::PdlScope pdl_off(false);
+        kernels::native_mmvq(wkv->type, wkv->ptr, xq_, kvraw_, kAttnEmbd, kLatent, R, br_[0]);
+        adapt(il, {{At::Kv, kvraw_}}, x, R, 1, br_[0]);
+        if (n_segs == 1) {
+            kv_window(kvraw_, (const float*) kvn->ptr, dpos(0), nr[0], g_.rms_eps, freq_[kind], nullptr,
+                      seg[0]->ring_[il], fmt_, br_[0]);
+        } else {
+            KvWindowBatch kb;
+            for (int i = 0; i < n_segs; ++i) {
+                kb.ring[i] = seg[i]->ring_[il];
+                for (int t = 0; t < nr[i]; ++t) kb.row_seg[row0[i] + t] = (uint8_t) i;
+            }
+            kv_window_batch(kvraw_, (const float*) kvn->ptr, qpos, R, g_.rms_eps, freq_[kind], kb, fmt_, br_[0]);
+        }
+
+        // the compressor and the indexer's head weights read only x: beside the query path as well
+        if (compressing || indexing) {
+            if (!after(ms, br_[1], br_ev_[1])) return failed("attention branch");
+        }
+        if (compressing) {
+            if (!W("attn_compressor_kv.weight") || !W("attn_compressor_norm.weight") ||
+                (ratio == 2 && !W("attn_compressor_gate.weight"))) {
+                err = "deepseek41: layer " + std::to_string(il) + " lacks compressor tensors";
+                return false;
+            }
+            for (int i = 0; i < n_segs; ++i) {
+                const CompressArgs ca = seg[i]->compress_args(il);
+                const float* xs = x + (size_t) row0[i] * kAttnEmbd;
+                if (nr[i] > 1) compress_window(ca, xs, dpos(i), nr[i], seg[i]->cws_l_[il], br_[1]);
+                else compress(ca, xs, dpos(i), 1, cws_, br_[1]);
+            }
+        }
+        if (indexing) {
+            const DevTensor *iqb = W("indexer.attn_q_b.weight"), *ipj = W("indexer.proj.weight");
+            if (!iqb || !ipj) {
+                err = "deepseek41: layer " + std::to_string(il) + " lacks indexer tensors";
+                return false;
+            }
+            ia.mode = index_mode(il);
+            ia.ratio = ratio;
+            ia.format = fmt_;
+            ia.n_embd = kAttnEmbd;
+            ia.n_comp = ctx_ / ratio + 1;   // the buffers' row capacity; only the visible rows are scored
+            ia.w_q = (const uint16_t*) iqb->ptr;
+            ia.w_proj = (const uint16_t*) ipj->ptr;
+            ia.rope_freq = freq_[1];
+            index_seg(0);
+        }
+    }
 
     // query path; its latent is also the indexer's input
     QPathWeights qw{qa->ptr, qa->type, (const float*) qan->ptr, qb->ptr, qb->type, g_.rms_eps};
@@ -160,6 +164,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         q_latent(xq_, qw, R, qr_, xq2_, stream);
     }
     if (indexing) {
+        const kernels::PdlScope pdl_off(false);
         // the selection waits for the latent, the head weights and the layer's index keys; each later segment's
         // head weights follow the last selection on the same branch (one workspace)
         if (!after(ms, br_[1], br_ev_[2])) return failed("attention branch");
@@ -337,6 +342,10 @@ bool KernelOps::ensure_tier(std::string& err) {
 
 // Kernels write the mapped activation and ids: no copy-engine job queues behind the copies of experts.
 void KernelOps::stage_rows(int T, const float* x, void* stream) {
+    if (ex_xq_ && !ex_xf32_) {
+        stage_rows_q8_1(x, d_x_host_, ex_xq_, T, g_.n_embd, stream);
+        return;
+    }
     copy_rows(x, d_x_host_, T * g_.n_embd, stream);
     if (ex_xq_) kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
     if (ex_xf32_) kernels::exl3_copy_rows(x, (float*) ex_xf32_, (int64_t) T * g_.n_embd, stream);

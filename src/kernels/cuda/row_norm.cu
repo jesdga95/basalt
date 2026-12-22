@@ -4,6 +4,7 @@
 #include "basalt/kernels/row_norm.hpp"
 
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
 
@@ -56,8 +57,10 @@ __device__ __forceinline__ void rms_scale_store(float4 (&v)[kMaxVec], int n, con
 }
 
 __global__ void __launch_bounds__(kThreads)
-rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int n, float eps,
+rms_norm_rows_kernel(const float* x, const float* __restrict__ w, int n, float eps,
                      float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float red[kThreads / 32];
     const int n4 = n >> 2;
     const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.x * n);
@@ -97,9 +100,11 @@ add_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ y, co
 // the collapsed row when requested, and normalise it.
 template<bool SaveCur>
 __global__ void __launch_bounds__(kThreads)
-hc_pre_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ pre, int pre_stride,
+hc_pre_rms_norm_kernel(const float* x, const float* pre, int pre_stride,
                        const float* __restrict__ w, int n, float eps, float* __restrict__ cur,
                        float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float red[kThreads / 32];
     const int t = blockIdx.x, n4 = n >> 2;
     float p[kHcMult];
@@ -206,7 +211,7 @@ void check_geometry(int n) {
 
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
     check_geometry(n);
-    rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    launch_pdl(rms_norm_rows_kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x, w, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -221,7 +226,8 @@ void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const flo
                      float* cur, float* out, void* stream) {
     check_geometry(n);
     const auto kernel = cur ? hc_pre_rms_norm_kernel<true> : hc_pre_rms_norm_kernel<false>;
-    kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
+    launch_pdl(kernel, dim3(n_tokens), dim3(kThreads), 0, (cudaStream_t) stream, x, pre, pre_stride, w, n, eps, cur,
+               out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
