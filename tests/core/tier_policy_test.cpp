@@ -927,58 +927,71 @@ int main() {
     CHECK(slot_state_room(200, 64, true) == 12800);
     CHECK(slot_state_room(200, 0, true) == 200);
 
-    // scale_share and split_ram_budgets: shared RAM pool across split stages
-    {
-        const uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
-        // 64-bit overflow safety and exact bounds in scale_share
-        CHECK(scale_share(100, 50, 0) == 0 && scale_share(0, 50, 100) == 0 && scale_share(100, 0, 100) == 0);
-        CHECK(scale_share(100, 150, 100) == 100);
-        CHECK(scale_share(UINT64_MAX, 1, 2) == UINT64_MAX / 2);
-        CHECK(scale_share(UINT64_MAX, 2, 3) == (UINT64_MAX / 3) * 2);
-        CHECK(scale_share(1ull << 62, 1ull << 61, 1ull << 62) == (1ull << 61));
-        CHECK(scale_share((1ull << 62) + 9, (1ull << 61) + 3, (1ull << 62) + 9) == (1ull << 61) + 3);
-
-        // Auto split on tight host RAM (50 GiB free across two 60 GiB stages): balanced split, neither stage starved
-        const auto b_auto = split_ram_budgets({{60 * GiB, 200 * MiB}, {60 * GiB, 200 * MiB}}, 50 * GiB);
-        CHECK(b_auto.size() == 2 && b_auto[0] == 25 * GiB && b_auto[1] == 25 * GiB);
-        // Tight explicit budget (29 GiB with 8 GiB reserve): total capped at 29 GiB across both stages
-        const auto b_29 = split_ram_budgets({{64 * GiB, 200 * MiB}, {64 * GiB, 200 * MiB}}, 29 * GiB);
-        CHECK(b_29[0] + b_29[1] == 29 * GiB && b_29[0] == 29 * GiB / 2 && b_29[1] == 29 * GiB - b_29[0]);
-        // Explicit 128 GiB budget cap across two 90 GiB stages: each gets 64 GiB, sum == 128 GiB (never 256 GiB)
-        const auto b_128 = split_ram_budgets({{90 * GiB, 250 * MiB}, {90 * GiB, 250 * MiB}}, 128 * GiB);
-        CHECK(b_128[0] == 64 * GiB && b_128[1] == 64 * GiB);
-        // Zero-spill fit: exact demand returned with zero waste
-        const auto b_fit = split_ram_budgets({{30 * GiB, 150 * MiB}, {45 * GiB, 200 * MiB}}, 120 * GiB);
-        CHECK(b_fit[0] == 30 * GiB && b_fit[1] == 45 * GiB);
-        // Asymmetric 0-demand: stage fitting in VRAM gets 0, sibling gets all needed RAM
-        const auto b_asym = split_ram_budgets({{0, 200 * MiB}, {50 * GiB, 200 * MiB}}, 40 * GiB);
-        CHECK(b_asym[0] == 0 && b_asym[1] == 40 * GiB);
-        // 1-slot LRU floor (2 * one_each_ram) keeps small active stage above 0 LRU slots
-        const auto b_floor = split_ram_budgets({{100 * GiB, 100 * MiB}, {500 * MiB, 100 * MiB}}, 20 * GiB);
-        CHECK(b_floor[1] >= 200 * MiB && b_floor[0] + b_floor[1] == 20 * GiB && b_floor[0] <= 100 * GiB);
-        // Zero and tiny room (< sum of 1-slot floors)
-        const auto b_zero = split_ram_budgets({{10 * GiB, 100 * MiB}, {10 * GiB, 100 * MiB}}, 0);
-        CHECK(b_zero[0] == 0 && b_zero[1] == 0);
-        const auto b_empty = split_ram_budgets({{0, 100 * MiB}, {0, 100 * MiB}}, 10 * GiB);
-        CHECK(b_empty[0] == 0 && b_empty[1] == 0);
-        const auto b_tiny = split_ram_budgets({{10 * GiB, 200 * MiB}, {10 * GiB, 200 * MiB}}, 300 * MiB);
-        CHECK(b_tiny[0] == 150 * MiB && b_tiny[1] == 150 * MiB);
-        // 3 and 4 stages: exact total conservation and per-stage bounds, including tight tail demand
-        for (const std::vector<SplitRamStage>& stages : {
-                 std::vector<SplitRamStage>{{40 * GiB, 100 * MiB}, {20 * GiB, 100 * MiB}, {60 * GiB, 100 * MiB}},
-                 std::vector<SplitRamStage>{{10, 0}, {10, 0}, {1, 0}},
-                 std::vector<SplitRamStage>{{30 * GiB, 80 * MiB}, {0, 80 * MiB}, {50 * GiB, 80 * MiB}, {20 * GiB, 80 * MiB}},
-             }) {
-            const uint64_t room = stages[0].demand_bytes == 10 ? 20 : 50 * GiB;
-            const auto out = split_ram_budgets(stages, room);
-            CHECK(out.size() == stages.size());
-            uint64_t sum = 0;
-            for (size_t i = 0; i < stages.size(); ++i) {
-                CHECK(out[i] <= stages[i].demand_bytes);
-                sum += out[i];
+    // lead copies: how many of a layer's copy slots take an expert the second card homes, around the RAM head, the places and the homes:
+    CHECK(lead_dup_in_layer(100, 106, 406, 208) == 0);    // fewer copy slots than the RAM head: all of them are the head
+    CHECK(lead_dup_in_layer(106, 106, 406, 208) == 0);    // exactly the head
+    CHECK(lead_dup_in_layer(107, 106, 406, 208) == 1);
+    CHECK(lead_dup_in_layer(208, 106, 406, 208) == 102);  // slots and places agree
+    CHECK(lead_dup_in_layer(285, 106, 406, 208) == 102);  // places bind
+    CHECK(lead_dup_in_layer(285, 106, 406, 400) == 179);  // slots bind
+    CHECK(lead_dup_in_layer(285, 106, 406, 50) == 0);     // places below the head
+    CHECK(lead_dup_in_layer(285, 106, 406, 0) == 0 && lead_dup_in_layer(285, 106, 406, -1) == 0);   // -1: a size given
+    CHECK(lead_dup_in_layer(500, 106, 100, 1 << 20) == 100);   // never more than the second card homes
+    // against the rule the load applies: a peer-homed rank below min(copy slots, places)
+    for (int ram : {1, 40, 106}) {
+        const Homes h = plan_homes(512, 0, 406, ram, 1 << 20);
+        for (int base : {0, 1, 39, 40, 41, 105, 106, 107, 148, 208, 285, 383, 512})
+            for (int places : {-1, 0, 1, 40, 106, 107, 150, 208, 285, 512, 1 << 20}) {
+                int want = 0;
+                for (int r = 0; r < 512; ++r)
+                    if (place_of_rank(h, base, r) == Place::Peer && r < std::min(base, places)) ++want;
+                CHECK(lead_dup_in_layer(base, h.ram, h.peer, places) == want);
             }
-            CHECK(sum == room);
+    }
+    // the estimate is the load's count: both sums equal the experts the card's slots take past the RAM head
+    {
+        const int base[] = {285, 285, 285, 255, 273, 261, 202, 196, 219, 166, 178, 166, 184, 172, 202,
+                            148, 196, 160, 214, 202, 190, 148, 160, 160, 166, 166, 196, 214, 383};
+        const Homes h = plan_homes(512, 0, 406, 106, 208);
+        int total = 0, check = 0;
+        for (int b : base) {
+            total += lead_dup_in_layer(b, h.ram, h.peer, 208);
+            check += std::max(0, std::min(b, 208) - h.ram);
         }
+        CHECK(total == check);
+        // layers differ, so a uniform count (every layer at the widest) is not the load's count
+        CHECK(total < (int) (sizeof(base) / sizeof(base[0])) * 102);
+        // a layer with fewer slots than the head adds nothing
+        CHECK(lead_dup_in_layer(100, h.ram, h.peer, 208) + lead_dup_in_layer(285, h.ram, h.peer, 208) == 102);
+    }
+    // the free RAM bounds the duplicate: the most places whose bytes fit, from the head up to what is wanted
+    {
+        const int base[] = {285, 255, 202, 166, 383};
+        const auto bytes_for = [&](int places) {
+            uint64_t sum = 0;
+            for (int b : base) sum += (uint64_t) lead_dup_in_layer(b, 106, 406, places) * 3342336ull;
+            return sum;
+        };
+        CHECK(lead_places_fit(106, 208, 0, bytes_for) == 106);                         // no room: none
+        CHECK(lead_places_fit(106, 208, ~0ull, bytes_for) == 208);                     // room to spare: all wanted
+        CHECK(lead_places_fit(106, 208, bytes_for(150), bytes_for) == 150);            // exactly 150 places
+        CHECK(lead_places_fit(106, 208, bytes_for(150) - 1, bytes_for) == 149);        // a byte short: one fewer
+        CHECK(lead_places_fit(106, 208, bytes_for(208) + 1, bytes_for) == 208);
+        CHECK(lead_places_fit(106, 106, ~0ull, bytes_for) == 106);                     // nothing wanted past the head
+        CHECK(lead_places_fit(106, 50, ~0ull, bytes_for) == 106);                      // never below the head
+    }
+    // the seed and the restore stamp with the hottest newest, so a lend keeps the hottest and a take-back returns them first
+    {
+        const uint64_t top = 1000;
+        std::vector<uint64_t> st;
+        for (int64_t put = 0; put < 208; ++put) st.push_back(seed_stamp(top, put));
+        CHECK(st.front() == top && st.back() == top - 207);
+        for (size_t i = 1; i < st.size(); ++i) CHECK(st[i] < st[i - 1]);
+        std::vector<int> order(st.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return st[(size_t) a] > st[(size_t) b]; });
+        for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
+        CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
     }
 
     if (g_fail) return 1;

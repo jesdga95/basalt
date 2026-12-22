@@ -1,6 +1,6 @@
 # Running the server
 
-Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. The engine version: `bin/basalt --version`. Several models: [models and the router](configuration/models.md).
+Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. The engine version and the commit it was built from: `bin/basalt --version`. Several models: [models and the router](configuration/models.md).
 
 ## Start-up
 
@@ -50,9 +50,12 @@ with a 400 that names the length.
 
 Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
-from the turn before it. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another
-prefix moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of
-`--conversation-cache-min-free-mib` (default 2560) and `--ram-reserve-mib`. The conversation's
+from the turn before it. With `--prompt-cache-every N` (off by default) and an expert cache that holds every expert, qwen4exp packs (Flash-Next, Qwen4-35B-A3B)
+also keep up to four checkpoints inside a long message, at multiples of N: the same document with another question or a changed line is read again only from the checkpoint
+before the change. They take what the checkpoint pool has left (none with `--prompt-cache 0`) and are the first to leave it. A message read in parts cut at them rounds differently
+from one read whole, so a reply can differ where two tokens are nearly tied. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
+moves the conversation it displaces to RAM, one at a time, if free RAM stays above the larger of `--conversation-cache-min-free-mib`
+(default 2560) and `--ram-reserve-mib`. The conversation's
 next turn resumes from it.
 
 A park the RAM tier has no room for sheds parked conversations first, the ones the eviction policy picks, until its own physical-RAM
@@ -111,6 +114,8 @@ context from the start prints its size and tokens. A model whose KV grows with t
 - `ceiling`: the tokens all slots hold together at that ceiling, the value `/v1/status` gives as
   `context.elastic_kv_ceiling` and keeps current as other allocations take or free VRAM. A slot's first conversation also
   backs the slot's own state, so conversations spread over many slots hold somewhat fewer tokens than one long one.
+- With `--kv-pool` the line reads `held 4.0/4.0GiB` instead of `backed/ceiling`: the first figure is the floor the card
+  holds from the start, the second its ceiling, and `elastic` appears only when the ceiling is above the held floor.
 - DeepSeek's line states the caches of one whole conversation.
 
 The configured `--max-context` limits one conversation. It does not reserve that many tokens. If the elastic KV

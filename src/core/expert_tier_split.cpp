@@ -41,6 +41,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
     // One machine-wide host memory probe before any stage commits RAM in load_ram().
     platform::HostMemory hm;
     const uint64_t ram_reserve = platform::ram_reserve();
+    const uint64_t plan_extra = core::plan_reserve(ram_reserve) - ram_reserve;
     uint64_t free_raw = 0, avail = 0;
     auto read_usable = [&] {
         const bool ok = platform::host_available_memory(hm);
@@ -69,7 +70,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
     const bool ram_given = shared_budget > 0 || any_diag_ram;
 
     const uint64_t whole_room = core::ram_tier_room(hm.capacity(platform::total_physical_memory()), ram_reserve, true,
-                                                    total_host_bytes);
+                                                    total_host_bytes + plan_extra);
 
     std::vector<int> ram_cap(ns, 0);
     for (size_t c = 0; c < ns; ++c) {
@@ -82,20 +83,40 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
                 ? core::policy::v8_cap_places(t->n_expert_, p.main_homes, p.peer_slots, slice_room, p.compact_ram_total,
                                               p.one_each_ram, t->main_homes_bytes(p, eff_main))
                 : (p.one_each_ram > 0 ? slice_room / p.one_each_ram : 0);
-        ram_cap[c] = (p.unified || t->s_.keep_homes) ? 0
+        ram_cap[c] = t->s_.keep_homes ? 0
+                     : t->s_.diag_tier_ram >= 0 ? -1
+                     : p.unified ? 0
                      : ram_given ? -1
                      : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     }
 
+    auto pool_room = [&](int dev) -> uint64_t {
+        const core::OnDevice on(dev);
+        size_t own_free = 0, own_total = 0;
+        if (!core::nvml_device_memory(own_free, own_total)) return usable;
+        size_t rt_free = 0, rt_total = 0;
+        if (cudaMemGetInfo(&rt_free, &rt_total) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return usable;
+        }
+        const uint64_t shared = rt_total > own_total ? rt_total - own_total : 0;
+        const uint64_t pool = core::unified_pool_available(std::min(shared, avail), std::min(own_free, own_total),
+                                                           platform::available_commit());
+        const uint64_t free = std::min<uint64_t>(pool, rt_free);
+        const uint64_t eff_res = platform::effective_ram_reserve(hm, ram_reserve, true);
+        return free > eff_res ? free - eff_res : 0;
+    };
     auto ram_avail_host = [&]() -> uint64_t {
         if (!any_unified) return usable;
         uint64_t commit = 0, ures = 0;
+        int udev = stages[0].device;
         for (size_t c = 0; c < ns; ++c) {
             if (!probes[c].unified) continue;
+            udev = stages[c].device;
             commit += stages[c].tier->homes_commit(probes[c], probes[c].main_homes);
             ures = std::max(ures, probes[c].unified_gpu_reserve);
         }
-        return core::policy::unified_ram_available_bytes(usable, commit, ures);
+        return std::min(usable, core::policy::unified_ram_available_bytes(pool_room(udev), commit, ures));
     };
 
     auto demand_for_stage = [&](size_t c, bool want_copies) -> uint64_t {
@@ -143,7 +164,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
     std::vector<core::policy::Homes> homes(ns);
 
     auto plan_ram = [&]() {
-        const uint64_t avail_room = core::ram_tier_room(ram_avail_host(), tier_extra, true);
+        const uint64_t avail_room = core::ram_tier_room(ram_avail_host(), plan_extra + tier_extra, true);
         const uint64_t effective_room = shared_budget > 0 ? std::min(avail_room, shared_budget) : avail_room;
 
         bool explicit_copies_fit = false;
@@ -216,7 +237,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
         if (!ram_given) {
             const uint64_t ram_avail = ram_avail_host();
             const uint64_t keep = core::pinned_cache_keep(
-                core::file_cache_keep(ram_avail, 0, true, total_want, cache),
+                core::file_cache_keep(ram_avail, plan_extra, true, total_want, cache),
                 hm.available - hm.pinnable);
             uint64_t extra = keep;
             if (any_unified) {
@@ -248,7 +269,7 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
     }
     const uint64_t eff_ram_reserve = platform::effective_ram_reserve(hm, ram_reserve, true);
     const uint64_t ram_floor =
-        eff_ram_reserve + tier_extra + (total_est_ram > 0 ? core::pin_tracking_bytes(total_est_ram) : 0);
+        eff_ram_reserve + plan_extra + tier_extra + (total_est_ram > 0 ? core::pin_tracking_bytes(total_est_ram) : 0);
     const uint64_t planned_before = reads.planned_ram_bytes;
     reads.planned_ram_bytes += total_est_ram;
     if (reads.planned_ram_bytes > free_raw)
@@ -262,8 +283,8 @@ bool ExpertTier::open_split(const std::vector<SplitStage>& stages, core::LoadPla
 
     for (size_t c = 0; c < ns; ++c) {
         const core::OnDevice on(stages[c].device);
-        if (!stages[c].tier->finish_open(probes[c], homes[c], ram_slots[c], avail, usable, eff_ram_reserve, tier_extra,
-                                         est_ram[c], ram_given, /*log_ram_floor=*/false, reads, err))
+        if (!stages[c].tier->finish_open(probes[c], homes[c], ram_slots[c], ram_cap[c], avail, usable, eff_ram_reserve,
+                                         tier_extra, est_ram[c], ram_given, /*log_ram_floor=*/false, reads, err))
             return false;
     }
     return true;
