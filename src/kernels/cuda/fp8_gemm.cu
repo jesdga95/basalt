@@ -6,6 +6,7 @@
 
 #include <cuda.h>
 
+#include <atomic>
 #include <type_traits>
 
 namespace basalt::kernels {
@@ -118,6 +119,21 @@ using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
 // CTAs a SM, a token tile's two row tiles launched next to each other (the second can find the activations in L2); the
 // same K order per output
 using Narrow = Fp8A8TmaMmaSchedule<64, 128, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
+// Narrower 64-row companion (same BlockK=128 and K order) when Narrow's 2 row tiles underfill the SMs on sliced calls.
+using Narrow64 = Fp8A8TmaMmaSchedule<64, 64, 128, 1, 4, 2, 2, Fp8MmaRaster::RowFast>;
+
+int device_sm_count() {
+    static std::atomic<int> sms[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return 0;
+    int n = sms[dev].load(std::memory_order_relaxed);
+    if (!n) {
+        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        sms[dev].store(n, std::memory_order_relaxed);
+    }
+    return n;
+}
 
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
@@ -127,9 +143,14 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     else if (g.tokens <= 256)
         launch_fp8_a8_tma_mma<Mid>(p, out, LinearIdentityEpilogue{}, s);
     else if constexpr (std::is_same_v<Output, LinearF32Output>) {
-        if (g.rows == 256)
-            launch_fp8_a8_tma_mma<Narrow>(p, out, LinearIdentityEpilogue{}, s);
-        else
+        if (g.rows == 256) {
+            const int narrow_blocks = ((g.tokens + 63) / 64) * 2;
+            const int n_sms = device_sm_count();
+            if (n_sms > 0 && narrow_blocks < n_sms)
+                launch_fp8_a8_tma_mma<Narrow64>(p, out, LinearIdentityEpilogue{}, s);
+            else
+                launch_fp8_a8_tma_mma<Narrow>(p, out, LinearIdentityEpilogue{}, s);
+        } else
             launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
     } else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);

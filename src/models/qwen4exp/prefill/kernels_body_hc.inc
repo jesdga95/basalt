@@ -327,10 +327,14 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             // the column order of the weight rows (um_col) puts four adjacent columns d in one lane's accumulators
             // (db 0: d, d + 1; db 1: d + 2, d + 3), so every read and write of the rows is one 8-byte access
             const int d = d0 + wn * 16 + 4 * q;
+            uint2 ru_all[HC];
+#pragma unroll
+            for (int c = 0; c < HC; ++c)
+                ru_all[c] = __ldcs(reinterpret_cast<const uint2*>(R + t * D + c * N + d));
             float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
-                const uint2 ru = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
+                const uint2 ru = ru_all[c];
                 const float4 wv = *reinterpret_cast<const float4*>(w + c * N + d);
                 float sw[4];
                 if constexpr (F8) {
@@ -361,11 +365,13 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                 *reinterpret_cast<float2*>(mixed + i + 2) = make_float2(s4[2], s4[3]);
             }
             if (mixed16)
-                *reinterpret_cast<uint2*>(mixed16 + i) = make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
-                                                                    (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16));
+                __stcs(reinterpret_cast<uint2*>(mixed16 + i),
+                       make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
+                                  (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16)));
             if (mixed_h)
-                *reinterpret_cast<uint2*>(mixed_h + i) = make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
-                                                                    (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16));
+                __stcs(reinterpret_cast<uint2*>(mixed_h + i),
+                       make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
+                                  (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16)));
         }
 }
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token
@@ -440,7 +446,8 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
             uint32_t raw[KMAX];
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
-                if (k < cb.k) raw[k] = reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * cb.k + k] * N)[d2];
+                if (k < cb.k)
+                    raw[k] = __ldcs(reinterpret_cast<const uint32_t*>(cb.Dm + (int64_t) cb.slot[t * cb.k + k] * N) + d2);
             float s0 = 0.0f, s1 = 0.0f;
 #pragma unroll
             for (int k = 0; k < KMAX; ++k)
@@ -449,7 +456,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
                     s0 = fmaf(wk, __uint_as_float(raw[k] << 16), s0);
                     s1 = fmaf(wk, __uint_as_float(raw[k] & 0xffff0000u), s1);
                 }
-            const uint32_t shw = reinterpret_cast<const uint32_t*>(cb.shared + t * N)[d2];
+            const uint32_t shw = __ldcs(reinterpret_cast<const uint32_t*>(cb.shared + t * N) + d2);
             // rounded to BF16 as moe_combine16_kernel stores it
             *reinterpret_cast<float2*>(sh_bo + d2 * 2) =
                 make_float2(bfv(bf(s0 + __uint_as_float(shw << 16) * gsh)), bfv(bf(s1 + __uint_as_float(shw & 0xffff0000u) * gsh)));
@@ -475,7 +482,7 @@ __global__ void __launch_bounds__(256 * HC) hc_read_kernel(uint16_t* __restrict_
                 const float4 b1 = *reinterpret_cast<const float4*>(sh_bo + i * 8 + 4);
                 bb[0] = b0.x; bb[1] = b0.y; bb[2] = b0.z; bb[3] = b0.w; bb[4] = b1.x; bb[5] = b1.y; bb[6] = b1.z; bb[7] = b1.w;
             } else {
-                const uint4 bu = *reinterpret_cast<const uint4*>(bo + t * N + i * 8);
+                const uint4 bu = __ldcs(reinterpret_cast<const uint4*>(bo + t * N + i * 8));
                 const uint32_t bw[4] = {bu.x, bu.y, bu.z, bu.w};
 #pragma unroll
                 for (int e = 0; e < 8; ++e) bb[e] = bfv((uint16_t) (bw[e >> 1] >> ((e & 1) * 16)));
