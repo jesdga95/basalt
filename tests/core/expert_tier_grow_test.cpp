@@ -309,7 +309,8 @@ int main() {
         CHECK(cudaSetDevice(1) == cudaSuccess);
         const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
         CHECK(cudaSetDevice(0) == cudaSuccess);
-        const uint64_t keep1 = (uint64_t) 24 * one_each + (4ull << 20);
+        // The peer allocates its worker buffers before measuring expert room.
+        const uint64_t keep1 = (uint64_t) 24 * one_each + (12ull << 20);
         if (mem1_ok && free1 > keep1) {
             core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "lead-copies");
             sp.lead_copies = true;
@@ -328,13 +329,16 @@ int main() {
             core::ExpertTier::Reserve res;
             bool ok = tier.open(res, h_rows, plan, err);
             if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            if (!ok) std::fprintf(stderr, "lead copies: %s\n", err.c_str());
             CHECK(ok);
             if (ok) {
                 std::vector<int> ram_only, both;
+                // locate returns the main copy first. Query peer residency independently for duplicates.
+                const auto* peer = tier.peer_for(0);
                 for (int e = 0; e < kExperts; ++e) {
-                    const core::ExpertTier::Source s = tier.locate(0, e);
-                    if (s.dev && !s.peer) ram_only.push_back(e);
-                    else if (s.dev && s.peer) both.push_back(e);
+                    if (!tier.locate(0, e).dev) continue;
+                    if (peer && peer->has(0, e)) both.push_back(e);
+                    else ram_only.push_back(e);
                 }
                 CHECK(!ram_only.empty() && !both.empty());
                 if (ram_only.size() >= 2) {
