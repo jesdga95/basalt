@@ -114,6 +114,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/q6k_vhead.cu
                         src/kernels/cuda/q80_screen.cu
                         src/kernels/cuda/mx_screen.cu
+                        src/kernels/cuda/mx_vhead.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/dequant_bf16.cu
                         src/kernels/cuda/wait_abort.cu
@@ -130,6 +131,9 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/route_tail_skip.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/exl3_kernels.cu
+                        src/kernels/cuda/tp_allreduce.cu
+                        src/kernels/cuda/tp_allreduce_fp8.cu
+                        src/kernels/cuda/tp_head.cu
                         src/ngram/ple_reader.cpp)
 # Tensor-core tiles and GQA's packed E2M1 KV conversion require architecture-specific instructions.
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu src/kernels/cuda/head_topk.cu src/kernels/cuda/q8_mma.cu

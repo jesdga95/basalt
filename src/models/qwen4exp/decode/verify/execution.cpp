@@ -173,7 +173,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (!tp_peer_->refresh_ar(err)) return false;
             if (!tp_peer_->capture(T, err) || !tp_peer_->capture_commit(T, err)) return false;
         }
-        set_head_keep(T <= basalt::kernels::TpSync::kHeadMaxT ? head_keep() : 0);
+        set_head_keep(T <= basalt::kernels::kQwenHeadKeepMaxT ? head_keep() : 0);
         if (!tp_peer_->run_begin(T, tokens, pos0, err)) {
             tp_peer_->release_gpu_waits(5000);
             return false;
