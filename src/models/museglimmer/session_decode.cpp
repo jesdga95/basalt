@@ -41,13 +41,15 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
 // pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window of the kept drafts
 // leaves it, and the output is the plain decode's. Rows after the tree's (a lookup's tokens the engine appended) are left
-// out: the kept path is shorter, never wrong. A split's windows run on several cards, which hold no tree: they verify
-// the path.
+// out: the kept path is shorter, never wrong. On a split every card gets the key tables with the window's rows
+// (split_window) and runs the same attention over its own layers' cells, so a row's bits are still those of its path's
+// window; the kept path's cells then move on each card, on that card's stream. The later cards' taps come back with the
+// rows as in any window (split_main_body), so the tap sums, the logits and the draws stay on the main card.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
@@ -99,13 +101,20 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
-        tc.n = g_.n_layers;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            tc.c[l] = caches_[(size_t) l];
-            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
-        }
         tc.w0 = r.pos;
-        tree_compact(tc, stream_);
+        for (int card = 0; card < m_.cut().cards(); ++card) {
+            const core::OnDevice on(m_.device_of(card));
+            tc.n = 0;
+            for (int l = m_.cut().begin(card); l < m_.cut().end(card); ++l, ++tc.n) {
+                tc.c[tc.n] = caches_[(size_t) l];
+                tc.cell_bytes[tc.n] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+            }
+            tree_compact(tc, card == 0 ? stream_ : sh_->split->cards[(size_t) card].stream);
+        }
+        if (m_.cut().split() && !split_sync()) {
+            res = {model::Status::Error, "museglimmer: a card's stream failed"};
+            return true;
+        }
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {

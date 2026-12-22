@@ -240,11 +240,12 @@ private:
     void draft_commit(const float* dacc, int n, int64_t pos, cudaStream_t s);
     void draft_reset(int64_t pos);
     // [split] split_forward.cpp: the session's part of the split, a window's graphs over the cards (`key`: the window's
-    // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths
+    // shape, or the batch's composition from view_), a prompt chunk's or a picture's rows over the cards' prompt paths.
+    // `tree`: a tree window's rows (forward): every card's layers read the key tables, each card from its own copy
     bool split_init(std::string& err);
-    bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err);
-    void split_card_body(int card, int rows, int64_t full_keys);
-    void split_main_body(int rows, int head, int64_t full_keys, float* logits);
+    bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err, bool tree = false);
+    void split_card_body(int card, int rows, int64_t full_keys, bool tree = false);
+    void split_main_body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool taps, bool kv_only,
                       bool staged = false, int next = 0, bool next_taps = true, bool next_kv_only = false);
     bool split_sync() const;
