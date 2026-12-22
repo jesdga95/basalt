@@ -24,6 +24,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>   // std::min for the production-size plane
 #include <cmath>
 #include <stdexcept>
 #include <cstdio>
@@ -557,7 +558,9 @@ int main(int argc, char** argv) {
             };
             const std::vector<uint8_t> wg = q6k(ne, nf), wu = q6k(ne, nf), wd = q6k(nf, ne);
             std::printf("  CHK weights built wg=%zu wu=%zu wd=%zu\n", wg.size(), wu.size(), wd.size());
-            const int wmax = 321;   // past kSharedMultiRows: the kernel's own row split
+            const int wmax = 641;   // two calls of kSharedMultiRows plus one row: the kernel's own row
+                                    // split, taken twice, which is what a production prefill chunk does
+                                    // (a chunk of 641 rows is two 320-row calls and one 1-row call)
             // Every row must be the SAME token: the sweep's point is that rows 1..w-1 come out bitwise
             // equal to the one-token reference, and independent draws per row made that comparison
             // meaningless (it counted 2048 of 4097, 320 of 321 rows as differing - correctly so).
@@ -588,19 +591,30 @@ int main(int argc, char** argv) {
                 check(cudaMemcpy(d_b[i], p.second.data(), p.second.size() * 4, cudaMemcpyHostToDevice), "lora cb");
             }
             std::printf("  CHK lora uploaded\n");
-            // `native_q8_1_bytes` validates its column count against MAX_QUANT_NCOLS = 320 (it throws
-            // std::invalid_argument, not a CUDA error), and 320 is the same ceiling as kSharedMultiRows:
-            // shared_expert_multi serves a wider window by calls of 320 rows and advances its q8_1 plane
-            // by t0 * (n_embd/32) * 36 bytes. So the plane for 321 tokens is two legal calls' worth, and
-            // asking for one 321-row call aborts the process before any kernel runs.
-            const size_t q_bytes = basalt::kernels::native_q8_1_bytes(ne, 320) * ((size_t) (wmax + 319) / 320);
+            // The plane is sized the way `prefill/layout.cpp` reserves it in production: one kernel
+            // call's rows, `native_q8_1_bytes(N, min(T, kSharedMultiRows))`. `native_q8_1_bytes`
+            // validates its column count against MAX_QUANT_NCOLS = 320 (it throws
+            // std::invalid_argument, not a CUDA error), and 320 is the same ceiling as
+            // kSharedMultiRows, which now lives in shared_expert.hpp for exactly that reason. This is
+            // the regression half of the check: `shared_expert_multi` used to advance its plane by
+            // t0 * (n_embd/32) * 36 bytes per 320-row chunk, so a chunk of 321 rows wrote one row past
+            // a plane of this size and a chunk of 641 rows wrote 321 past it - and `layout.cpp`
+            // reserved only min(T, kLoopRows = 256) rows, which is where the cycle of token id 0 came
+            // from. The bytes past the plane are guarded: they are poisoned, and a width that writes
+            // into them fails the test even if its outputs happen to look right.
+            const size_t q_bytes = basalt::kernels::native_q8_1_bytes(
+                ne, std::min(wmax, basalt::kernels::kSharedMultiRows));
+            const size_t guard_bytes = basalt::kernels::native_q8_1_bytes(ne, basalt::kernels::kSharedMultiRows);
             void *d_wg, *d_wu, *d_wd, *d_q;
             float *d_x, *d_gate, *d_up, *d_g, *d_out, *d_tmp;
             uint16_t* d_gi;
             check(cudaMalloc(&d_wg, wg.size()), "lx wg"); std::printf("  CHK a1 wg\n");
             check(cudaMalloc(&d_wu, wu.size()), "lx wu"); std::printf("  CHK a2 wu\n");
             check(cudaMalloc(&d_wd, wd.size()), "lx wd"); std::printf("  CHK a3 wd\n");
-            check(cudaMalloc(&d_q, q_bytes), "lx q"); std::printf("  CHK a4 q\n");
+            check(cudaMalloc(&d_q, q_bytes + guard_bytes), "lx q");
+            std::printf("  CHK a4 q plane=%llu guard=%llu\n", (unsigned long long) q_bytes,
+                        (unsigned long long) guard_bytes);
+            check(cudaMemset((char*)d_q + q_bytes, 0xA5, guard_bytes), "lx guard");
             check(cudaMalloc(&d_x, xall.size() * 4), "lx x"); std::printf("  CHK a5 x\n");
             check(cudaMalloc(&d_gi, gi.size() * 2), "lx gi"); std::printf("  CHK a6 gi\n");
             check(cudaMalloc(&d_gate, (size_t) wmax * nf * 4), "lx gate"); std::printf("  CHK a7 gate\n");
@@ -641,9 +655,10 @@ int main(int argc, char** argv) {
             check(cudaMemcpy(ref_g.data(), d_g, 4, cudaMemcpyDeviceToHost), "lx cg");
             std::printf("  CHK ref copies done, ref[0]=%.6g g[0]=%.6g\n", ref_out[0], ref_g[0]);
             int fails = 0;
-            for (const int w : {2, 7, 320, 321}) {
+            for (const int w : {2, 7, 320, 321, 640, 641}) {
                 check(cudaMemset(d_out, 0, (size_t) w * ne * 4), "lx zero");
                 check(cudaMemset(d_g, 0, (size_t) w * 4), "lx zerog");
+                check(cudaMemset((char*)d_q + q_bytes, 0xA5, guard_bytes), "lx repp");   // fresh poison
                 std::printf("  CHK width %4d calling\n", w);
                 try {
                     basalt::kernels::shared_expert_multi(w, d_x, nw, d_gi, d_gate, d_up, d_g, d_out, ne, nf, st, nullptr, &sl);
@@ -659,9 +674,17 @@ int main(int argc, char** argv) {
                     for (int i = 0; i < ne; ++i)
                         diff += std::memcmp(&got[(size_t) t * ne + i], &ref_out[(size_t) i], 4) != 0;
                 diff += std::memcmp(&g[0], &ref_g[0], 4) != 0;   // token 0's gate too
-                const bool ok = diff == 0;
-                std::printf("  n_embd %5d n_ff %5d width %4d: %d of %d outputs differ %s\n", ne, nf, w, diff,
-                            w * ne + 1, ok ? "ok" : "*** FAIL ***");
+                // the plane half: bytes past min(w, kSharedMultiRows) rows must still be poison. Under
+                // the old kernel they were written by the second and later 320-row calls, which is the
+                // overrun `layout.cpp`'s min(T, kLoopRows) reservation never covered.
+                std::vector<unsigned char> gd(guard_bytes);
+                check(cudaMemcpy(gd.data(), (const char*)d_q + q_bytes, guard_bytes, cudaMemcpyDeviceToHost), "lx cguard");
+                int overrun = 0;
+                for (size_t b = 0; b < guard_bytes; ++b) overrun += gd[b] != 0xA5;
+                std::printf("  CHK width %4d plane overrun %d of %zu guard bytes\n", w, overrun, guard_bytes);
+                const bool ok = diff == 0 && overrun == 0;
+                std::printf("  n_embd %5d n_ff %5d width %4d: %d of %d outputs differ, %d of %zu plane bytes overrun %s\n",
+                            ne, nf, w, diff, w * ne + 1, overrun, guard_bytes, ok ? "ok" : "*** FAIL ***");
                 if (!ok) ++fails;
             }
             // the prompt path's chain on top: r_narrow of the FP32 rows, then the combine over them
