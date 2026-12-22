@@ -441,7 +441,7 @@ struct SpExperts {
             std::vector<uint8_t> blob_c = blob;
             const std::vector<uint8_t> dc = permute_down_colmajor_ref(blob.data() + f.down_off, (int) GH, (int) GF);
             std::memcpy(blob_c.data() + f.down_off, dc.data(), dc.size());
-            if (b == 0 && cpu::cpu_avx512_ok() && cpu::mxfp4_sparse_down_fits((int) GH, (int) GF)) {   // the CPU tier's permute
+            if (b == 0 && cpu::mxfp4_sparse_down_fits((int) GH, (int) GF)) {   // the CPU tier's permute
                 std::vector<uint8_t> cpu_c(blob.begin() + (long) f.down_off, blob.begin() + (long) f.down_off + (long) dc.size());
                 cpu::mxfp4_permute_down_colmajor(cpu_c.data(), (int) GH, (int) GF);
                 if (cpu_c != dc) { std::printf("down colmajor: the test's permute and the CPU tier's disagree\n"); return; }
