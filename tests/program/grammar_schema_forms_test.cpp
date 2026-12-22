@@ -118,6 +118,7 @@ void test_message_per_call_form() {
     f.param_close = "</p>\n";
     f.text_end = "</p>";
     f.trigger = "<fc>";
+    f.call_head = " to=";
     f.call_join = "<eom><start>to=";
     f.call_join_end = "<msg>";
     set_tool_form(f);
@@ -127,9 +128,16 @@ void test_message_per_call_form() {
     ToolGrammarOptions single;
     single.multiple_calls = false;
     auto one = Grammar::parse(tool_call_gbnf(tools, single, err), err);
+    ToolGrammarOptions head_multi;
+    head_multi.include_head = true;
+    auto g_head = Grammar::parse(tool_call_gbnf(tools, head_multi, err), err);
+    ToolGrammarOptions head_single;
+    head_single.multiple_calls = false;
+    head_single.include_head = true;
+    auto one_head = Grammar::parse(tool_call_gbnf(tools, head_single, err), err);
     set_tool_form(saved);
-    CHECK(g && one);
-    if (!g || !one) return;
+    CHECK(g && one && g_head && one_head);
+    if (!g || !one || !g_head || !one_head) return;
     const std::string fact5 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">5</p>\n</inv>\n</fc>";
     const std::string fact7 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">7</p>\n</inv>\n</fc>";
     const std::string ping = "<fc>\n<inv name=\"ping\">\n</inv>\n</fc>";
@@ -140,6 +148,13 @@ void test_message_per_call_form() {
     CHECK(!pre(g, fact5 + "<eom><start>to=ping<msg>" + fact7));      // the header names the call's tool
     CHECK(!pre(g, fact5 + "<eom><start>to=other"));                  // a tool of the request
     CHECK(ok(one, fact5) && !pre(one, fact5 + "<eom>"));              // parallel calls off: one call
+    CHECK(ok(g_head, " to=fact<msg>" + fact5));
+    CHECK(ok(g_head, " to=fact<msg>" + fact5 + "<eom><start>to=ping<msg>" + ping));
+    CHECK(!pre(g_head, " to=user<msg>hi"));
+    CHECK(!pre(g_head, " to=self<msg>plan"));
+    CHECK(!pre(g_head, " to=commentary<msg>wait"));
+    CHECK(!pre(g_head, " to=ping<msg>" + fact5));
+    CHECK(ok(one_head, " to=fact<msg>" + fact5) && !pre(one_head, " to=fact<msg>" + fact5 + "<eom>"));
 }
 
 // A reply of messages with their recipients in front: a JSON answer is held from its message's header on, the thinking
