@@ -62,7 +62,8 @@ int main(int argc, char** argv) {
 #else
     expect("qwen35", false);
 #endif
-    expect("qwen35moe", false);
+    check(!model::find_adapter("qwen35moe") && model::unavailable_architecture("qwen35moe").find("BASALT_MODELS=") == std::string::npos,
+          "an unsupported architecture cannot be added by reconfiguring the build");
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries
