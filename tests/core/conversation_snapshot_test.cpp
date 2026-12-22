@@ -1,5 +1,6 @@
 #include <algorithm>
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
@@ -550,12 +551,16 @@ int main() {
             f.fill(13);
             ConversationKv a,b,restored;
             cuda_check(cudaDeviceSynchronize());
+            auto beats = progress().beats.load();
             check(conversation_kv_save(a,f.state,f.g,upto,index,err),"save A");
+            check(!upto || progress().beats.load() > beats + 1,"save reports progress across KV buffers");
             check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"size estimate equals snapshot payload");
             f.fill(177);
             check(conversation_kv_save(b,f.state,f.g,upto,index,err),"save B");
             check(upto==0 || !equal(a,b),"fixture changes state");
+            beats = progress().beats.load();
             check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"restore A over B");
+            check(!upto || progress().beats.load() > beats + 1,"restore reports progress across KV buffers");
             cuda_check(cudaDeviceSynchronize());
             check(conversation_kv_save(restored,f.state,f.g,upto,index,err),"read back restored A");
             check(equal(a,restored),"A/B/A byte-exact K/V and indexer state");
