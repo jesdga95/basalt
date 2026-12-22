@@ -199,6 +199,7 @@ model::Result Session::draft_ready(int64_t pos, int& n) {
 }
 
 model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
+    if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
@@ -237,6 +238,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 }
 
 model::Result Session::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
+    if (m_.tp2()) return draft_end_tp2(ids, conf, max_n, n);
     n = 0;
     if (!m_.mtp()) return {model::Status::NotImplemented, "mistral5: drafting is off (--spec below 2)"};
     if (ds_.pending == 0) return {};

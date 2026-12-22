@@ -117,7 +117,16 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         }
         check(cudaStreamSynchronize(qs), "batch moe live");
         const auto bo = bdout.down(), so = sdout.down();
-        const bool mok = bo == so;
+        bool mok = bo == so;
+        // Also verify grouped cp.async MoE with per-slot live_stride (S=4, pairs=60 -> block grouping path)
+        Dev<uint8_t> bgws(dspark_moe_group_workspace_bytes()), gdhq(bdhq.n);
+        Dev<float> gdout(bdout.n);
+        check(cudaMemset(gdout.p, 0x55, gdout.n * sizeof(float)), "gdout poison");
+        dspark_moe_group(dbid.p, kMS * kT, kK, dlive_s.p, kT, bgws.p, qs);
+        dspark_moe_gate_up_grouped(dg.p, du.p, kIn, kFF, dbxq.p, bgws.p, kMS * kT * kK, 10.f, gdhq.p, qs);
+        dspark_moe_down_grouped(dd.p, kFF, kOut, gdhq.p, bgws.p, kMS * kT * kK, true, gdout.p, qs);
+        check(cudaStreamSynchronize(qs), "batch grouped moe live");
+        mok = mok && gdout.down() == so;
         std::printf("%-22s %s\n", "batch moe live_stride", mok ? "bitwise" : "FAIL");
         if (!mok) ++failures;
     }
@@ -197,6 +206,55 @@ void dspark_parity_batch(std::mt19937& rng, std::normal_distribution<float>& nd,
         }
         std::printf("%-22s %s\n", "batch markov+argmax", ok ? "bitwise" : "FAIL");
         if (!ok) ++failures;
+
+        // 4b. Fused batched Markov + conf + argmax and bias_conf across S = 1..8 (both reg and lane-owned paths)
+        {
+            Dev<float> dchp_b((size_t) kS * kT * 256), dfconf((size_t) kS * kT), dfcol((size_t) kS * kV);
+            Dev<uint8_t> dfws(dspark_markov_workspace_bytes());
+            check(cudaMemset(dfws.p, 0, dfws.n), "fws zero");
+            bool fok = true;
+            for (int ns : {1, 2, 3, 4, 5, 6, 7, 8}) {
+                Dev<int32_t> dftok(btok);
+                check(cudaMemset(dfconf.p, 0, dfconf.n * sizeof(float)), "fconf zero");
+                cudaGraph_t fg = nullptr;
+                cudaGraphExec_t fge = nullptr;
+                check(cudaStreamBeginCapture(qs, cudaStreamCaptureModeThreadLocal), "fused batch capture begin");
+                dspark_conf_h(dcw.p, dbhc.p, kT, kSteps, kIn, ns, kT, dchp_b.p, qs);
+                for (int i = 0; i < kSteps; ++i) {
+                    dspark_markov_step_greedy_batch(dw2.p, dw2.p, dblog.p, dcw.p + kIn, dchp_b.p, dftok.p, kT + 1, i,
+                                                    kV, ns, kSteps, kT, dfconf.p, dfws.p, qs);
+                }
+                check(cudaStreamEndCapture(qs, &fg), "fused batch capture end");
+                check(cudaGraphInstantiateWithFlags(&fge, fg, 0), "fused batch instantiate");
+                cudaGraphDestroy(fg);
+                check(cudaGraphLaunch(fge, qs), "fused batch launch");
+                check(cudaStreamSynchronize(qs), "fused batch sync");
+                cudaGraphExecDestroy(fge);
+
+                const auto ft = dftok.down();
+                const auto fc = dfconf.down();
+                for (int s = 0; s < ns && fok; ++s) {
+                    for (int i = 0; i <= kSteps && fok; ++i)
+                        fok = ft[(size_t) s * (kT + 1) + i] == got_tok[(size_t) s * (kT + 1) + i];
+                    for (int i = 0; i < kSteps && fok; ++i)
+                        fok = std::memcmp(&fc[(size_t) s * kT + i], &got_conf[(size_t) s * kT + i], sizeof(float)) ==
+                              0;
+                }
+                // Also verify dspark_markov_bias_conf_batch on the last step against got_col_last
+                dspark_markov_bias_conf_batch(dw2.p, dw2.p, dblog.p, dcw.p + kIn, dchp_b.p, dftok.p, kT + 1,
+                                              kSteps - 1, kV, ns, kSteps, kT, dfcol.p, dfconf.p, qs);
+                check(cudaStreamSynchronize(qs), "fused batch bias_conf");
+                const auto fcol = dfcol.down(), fc2 = dfconf.down();
+                for (int s = 0; s < ns && fok; ++s) {
+                    fok = std::memcmp(fcol.data() + (size_t) s * kV, got_col_last.data() + (size_t) s * kV,
+                                      (size_t) kV * sizeof(float)) == 0;
+                    fok = fok && std::memcmp(&fc2[(size_t) s * kT + (kSteps - 1)],
+                                             &got_conf[(size_t) s * kT + (kSteps - 1)], sizeof(float)) == 0;
+                }
+            }
+            std::printf("%-22s %s\n", "batch markov fused", fok ? "bitwise" : "FAIL");
+            if (!fok) ++failures;
+        }
 
         // 5. dspark_sample_batch (mixed greedy + stochastic slots, graph-captured) vs solo dspark_sample_row
         {

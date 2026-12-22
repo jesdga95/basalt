@@ -21,9 +21,11 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
-  scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations in
-  the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
-  experts sit where.
+  scale per 32 values), quantized from the FP32 rows once a product. CPU experts use 8-bit inputs for the up projection.
+  With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
+  reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
+  A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
+  either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
   fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
@@ -67,6 +69,49 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+## Tensor mode
+
+`--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each layer between two cards and sums the halves:
+
+- **Decode sums:** over P2P each card rounds its FP32 partial to BF16 the same way and the two are added card 0's first,
+  so both cards hold the same bits after every sum; over the host link the partials cross in FP32 and add card 0's first.
+  The halves split each product's dot products in another order than one card's kernels, so a few elements land one BF16 ulp
+  apart from a one-card run, and later layers carry that as any reordering would.
+- **Experts:** each routed expert is computed whole on the card or the CPU that holds it (the same q8_1 up activations and,
+  on an AVX2 or AVX-512 host with column-major sparse `W_down`, direct FP32 down accumulation as on one card), so which experts sit
+  where changes the rounding as it does on one card.
+- **Prompt:** chunks of 64 rows or more scan the DeltaProduct state in BF16 on the tensor cores, 16 rows at a time (about
+  3e-3 relative state error against FP64, where one card's FP32 scan is within 1e-6); smaller chunks and strip tails under
+  64 rows fall back to the FP32 scalar scan. Over P2P the residual is split by rows: each card adds its own FP32 partial to
+  the other's 8-bit (block-32) partial, one rounding per update; over the host link the partials cross in BF16. The latent
+  scatter-add of the routed experts uses FP32 atomics, so two runs of the same prompt can differ below 2e-6 while both cards
+  stay bitwise the same within a run.
+- **Drafting:** greedy output is the same with drafting on or off; `mistral5_tp2_parity` checks `--spec 4` against
+  `--spec 0` token for token, including a full 32-row verify window, and one card against two on the logits.
+
+Scored on the full 417-conversation suite (`--gpu 0,1 --gpu-mode tensor --kv fp8 --spec 0`, 491,059 assistant rows,
+`--quality-max-context 34000`): mean KLD **0.006056 ± 0.000162**, top-1 agreement **97.29 ± 0.06%**, PPL ratio
+**1.005346 ± 0.000207** (within 0.2σ of one card's 0.00601 ± 0.00016). On the 21-conversation `--smoke` subset (26,133 rows),
+`--kv int8 --spec 0` scores KLD **0.004800 ± 0.000390** (top-1 97.44 ± 0.23%, PPL ratio 1.003986 ± 0.000701) in tensor mode
+and **0.004842 ± 0.000395** (top-1 97.39 ± 0.21%) on one card; one-card `--kv fp8 --spec 0` with column-major sparse `W_down`
+scores **0.005252 ± 0.000405** (top-1 97.35 ± 0.20%) against **0.005370 ± 0.000414** (top-1 97.32 ± 0.25%) with q8_1 CPU down
+activations.
+
+### AVX2 CPU experts
+
+On a Core Ultra 9 285K and one RTX 5090 at 475 W, the same 417 conversations were scored with 5,600 GPU expert
+copies across 28 layers, FP8 KV, `--spec 0` and a 34,000-token context. The comparison uses the assistant reference,
+top 256 and 2,000 conversation bootstrap resamples. Each ± is one standard error.
+
+| CPU down projection | Mean KLD | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| Dense Q8_0 | 0.006014 ± 0.000158 | 97.279% ± 0.061% | 1.005329 ± 0.000206 |
+| Sparse FP32 | 0.005993 ± 0.000162 | 97.294% ± 0.060% | 1.005337 ± 0.000196 |
+
+The paired changes were −0.000020 ± 0.000022 KLD and +0.015 ± 0.020 percentage points of top-1 agreement.
+The scorer bounds missing reference IDs by the last logged probability on each row. The column-major layout also
+changes the GPU decode and prompt kernels, so these scores cover the complete layout change.
 
 ## Reproduce
 
