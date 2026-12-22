@@ -49,7 +49,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Experts:** 512 a layer, sigmoid router, top 10. The experts work in a latent of 768 values: the input projected down,
   each chosen expert's up rows, a capped squared ReLU, its down rows, the weighted sum normed and projected back up,
   beside a shared expert.
-- **Head:** the final norm and an untied output head.
+- **Head:** the final norm and an untied output head. A one-request decode window that needs only a greedy pick or a list of
+  at most 64 tokens scores every row from a 2-bit copy (240 MiB on the card), then scores exactly the rows within 4 logits
+  of each position's 64th best ([precision](../precision/mistral5.md)). Other requests, batch windows, log probabilities
+  and grammar redraws read the whole head. The start skips the copy where the experts, or a given `--expert-cache`, would
+  not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
   layer of its own, the same head; it chains up to three drafts.
 - **Vision:** Pixtral: 30 layers of 2,048 wide on 14 x 14 patches with 2D rotary positions; each 2 x 2 block of patches
