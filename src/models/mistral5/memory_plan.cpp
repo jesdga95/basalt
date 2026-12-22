@@ -191,8 +191,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
     }
-    const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
-    const int vr = sz.verify_rows;
+    const int vr = verify_window_rows(req, drafts);
     // the head's 2-bit verify proxy, split as the head is
     const bool vhead = basalt::kernels::mx_vhead_supported((int) E, (int) (V / 2), vr);
     if (vhead) d.add(basalt::kernels::mx_vproxy_bytes((int) E, V / 2), basalt::kernels::mx_vproxy_bytes((int) E, V / 2));

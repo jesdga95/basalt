@@ -331,6 +331,7 @@ struct Sizing {
     uint64_t cells = 0, pool = 0, need = 0, lendable = 0;
     uint64_t slot = 0, prompt_room = 0;
 };
+int verify_window_rows(const model::LoadRequest& req, int drafts);
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req,
                   const std::vector<ExpertLayer>& layers, uint64_t free_b);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve).
