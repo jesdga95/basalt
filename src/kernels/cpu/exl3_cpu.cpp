@@ -216,18 +216,22 @@ void exl3_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3A
 }
 
 void stq_prep(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int n, Exl3Act& a) {
+    stq_prep_blocks(isa, x, suh_f16, 0, n / kExl3Had, a);
+}
+
+void stq_prep_blocks(Exl3Isa isa, const float* x, const uint8_t* suh_f16, int b0, int b1, Exl3Act& a) {
     if constexpr (platform::kArm64) {
         if (isa == Exl3Isa::neon) {
-            exl3_detail::prep_stq_neon(x, suh_f16, n, a);
+            exl3_detail::prep_stq_neon(x, suh_f16, b0, b1, a);
             return;
         }
     }
     if (isa == Exl3Isa::avx2 || isa == Exl3Isa::avx512) {
-        exl3_detail::prep_stq_avx2(x, suh_f16, n, a);
+        exl3_detail::prep_stq_avx2(x, suh_f16, b0, b1, a);
         return;
     }
     alignas(64) float vb[kExl3Had];
-    for (int b = 0; b < n / kExl3Had; ++b) {
+    for (int b = b0; b < b1; ++b) {
         for (int i = 0; i < kExl3Had; ++i) vb[i] = x[b * kExl3Had + i] * f16(suh_f16, b * kExl3Had + i);
         hadamard128(vb, kExl3Had);
         float amax = 0.0f;
