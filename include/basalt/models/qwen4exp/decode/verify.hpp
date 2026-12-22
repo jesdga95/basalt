@@ -847,7 +847,6 @@ private:
     // and lists its scored entries; CUDA0 screens the rest and writes the list into its columns.  The cards meet in
     // host memory (the link, the input and the list blocks), the peer's part queued behind its persistent window.
     bool hs_two_ = false;
-    uint32_t hs_seq_ = 0;             // the last window number written to the link
     int* hs_k_ = nullptr;             // peer: the list length fetched with the input
     void* hs_scr_ = nullptr;          // peer: its two-stage scratch
     void* hs_link_ = nullptr;         // pinned, both cards: the window number and each card's words

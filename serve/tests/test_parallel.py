@@ -428,6 +428,19 @@ class GiveWayCancel(unittest.TestCase):
         e.pick_slot = lambda meet, size, session=None, pin_session=False, turns=None, prefer=None: picked
         return e
 
+    def test_first_admission_notices_a_prompt_being_submitted(self):
+        for busy, waiting, incoming in [(False, 0, True), (False, 0, False), (True, 0, True), (False, 1, False)]:
+            with self.subTest(busy=busy, waiting=waiting, incoming=incoming):
+                e = self.engine([busy, False], 1, None)
+                e.info["continuous"] = 1
+                e.waiting = waiting
+                if incoming:
+                    e.prompt_lock.acquire()
+                    self.addCleanup(e.prompt_lock.release)
+                list(e._generate_batched([1, 2], {"handle": 1, "gen": 1}, 2, 4, {}, threading.Event(), None, None, None))
+                command, = [x for x in self.sent if x.startswith("BGEN ")]
+                self.assertEqual(" more=1" in command, bool(waiting or (incoming and not busy)))
+
     def test_a_given_way_read_that_is_cancelled_clears_its_yield(self):
         """The read gave way, the client left: `_yielded` is cleared, so the next admission is its own."""
         e = self.engine([True, False], 1, (1, 40))
