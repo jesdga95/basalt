@@ -105,3 +105,22 @@ def normalize_text_config(tc: dict) -> dict:
     if out.get("attention_k_eq_v") and out.get("num_global_key_value_heads") is None:
         raise S.ConvertError("config.json: missing num_global_key_value_heads")
     return out
+
+
+def kv_sources(tc: dict) -> list[int]:
+    """Per layer, the layer whose keys and values it reads: itself, or from `num_hidden_layers - num_kv_shared_layers` on
+    the last layer of its kind before that one (transformers' kv_sharing_modes: that layer stores, the later ones reuse)."""
+    n = _as_int(tc["num_hidden_layers"], "num_hidden_layers")
+    shared = _as_int(tc.get("num_kv_shared_layers") or 0, "num_kv_shared_layers")
+    kinds = list(tc["layer_types"])
+    if not 0 <= shared < n:
+        raise S.ConvertError(f"config.json: num_kv_shared_layers = {shared}; the engine runs 0 to {n - 1}")
+    first = n - shared
+    src = list(range(first))
+    for l in range(first, n):
+        owners = [i for i in range(first) if kinds[i] == kinds[l]]
+        if not owners:
+            raise S.ConvertError(f"config.json: layer {l} reads the keys of a {kinds[l]} layer before layer {first}, "
+                                 "and there is none")
+        src.append(owners[-1])
+    return src
