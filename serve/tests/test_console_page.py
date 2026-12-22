@@ -31,7 +31,8 @@ class PageContract(unittest.TestCase):
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = MockEngine(tok, "Hi.")
-        self.engine.conversation = {"parked": 2, "bytes": 5, "evictions": 1, "refused": 3, "restored": 9, "restored_ms": 1.5,
+        self.engine.conversation = {"parked": 2, "bytes": 5, "retained": 1, "evictions": 1, "dropped": 0, "refused": 3,
+                                    "restored": 9, "restored_ms": 1.5,
                                     "cache_mib": 6144, "cache_slots": 4, "disk_mib": 131072,
                                     "disk_files": 0, "disk_bytes": 0, "disk_counted": 0, "disk_budget": 0, "disk_read_bytes": 0,
                                     "disk_written_bytes": 0, "disk_streamed_bytes": 0, "disk_evicted": 0,
@@ -195,6 +196,18 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertNotIn("127.3 GiB", row)                   # not the figure with a queued park inside it
         old = {k: v for k, v in conv.items() if k != "disk_counted"}
         self.assertIn("127.3 GiB / 128.0 GiB", self.draw(self.slot, self.gpu, old)["cache"])   # an older engine
+
+    def test_the_ram_tier_says_what_its_occupied_gib_is(self):
+        """`bytes` is what the tier's budget is charged, and the retained K/V of a live session is part of it without
+        being a parked conversation: an emptied tier must not read as 0 chats holding 0.3 GiB."""
+        conv = {"cache_mib": 12288, "cache_slots": 4, "disk_mib": 0, "parked": 0,
+                "bytes": 322122547, "retained": 322122547, "evictions": 8, "dropped": 3, "refused": 0}
+        row = self.draw(self.slot, self.gpu, conv)["cache"]
+        self.assertIn("0 chat · 0.3 GiB / 12.0 GiB", row)                # the tier's occupancy beside its own cap
+        self.assertIn("Retained K/V</dt><dd>0.3 GiB", row)               # the part of it that is not a chat
+        self.assertIn("RAM tier eviction</dt><dd>8 evicted · 3 dropped", row)
+        for renamed in ("Evicted to make room", "Disk losses", "Disk tier eviction"):
+            self.assertNotIn(renamed, row)                               # the RAM row is not the disk tier's
 
     def test_the_expert_map_without_a_per_expert_map_is_the_tier_split(self):
         out = self.draw(self.slot, self.gpu)

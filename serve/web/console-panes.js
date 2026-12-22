@@ -239,9 +239,18 @@ function cacheList(conv, live) {
   const diskN = diskOn ? conv.disk_files : 0;
   const refused = num(conv.refused) ? conv.refused : 0;
   const evicted = num(conv.evictions) ? conv.evictions : 0;
-  if (!ram && !diskN && !refused && !evicted && !ramOff && !diskOff) return "";
+  const dropped = num(conv.dropped) ? conv.dropped : 0;
+  const retained = num(conv.retained) ? conv.retained : 0;
+  if (!ram && !diskN && !refused && !evicted && !dropped && !retained && !ramOff && !diskOff) return "";
+  // the GiB is what the tier's budget is charged, and the K/V retained for the next turn is part of it without being
+  // a parked conversation: said on its own row, so an emptied tier does not read as 0 chats holding 0.3 GiB
   let rows = ramOff ? kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.tierOff')), "off")
-                    : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.chatCachedLine', { n: ram, gib: gib(conv.bytes) })));
+                    : kv(esc(BTI18N.t('requests.ramTier')), esc(BTI18N.t('requests.ramTierLine', {
+                        n: ram, gib: gib(conv.bytes), budget: gib((conv.cache_mib || 0) * 1024 * 1024) })));
+  if (!ramOff && retained) rows += kv(esc(BTI18N.t('requests.kvRetained')), esc(BTI18N.t('requests.kvRetainedLine', { gib: gib(retained) })));
+  // both tiers' evictions say the same pair: what left the tier, and what of that was lost rather than handed down
+  if (evicted || dropped) rows += kv(esc(BTI18N.t('requests.ramEvictions')), esc(BTI18N.t('requests.ramEvictionsLine', { evicted: fmt(evicted), dropped: fmt(dropped) })));
+  if (refused) rows += `<div title="${esc(BTI18N.t('requests.ramDeclinedTip'))}"><dt>${esc(BTI18N.t('requests.ramDeclined'))}</dt><dd>${fmt(refused)}</dd></div>`;
   // the GiB beside the budget is the figure the tier's cap is enforced against: disk_bytes counts the conversations
   // queued for the writer too, whose files do not exist yet, so one park in flight read as a tier near its cap while
   // the trim's own figure sat well under it (#2581). An engine too old to report the counted figure keeps its number.
@@ -256,12 +265,10 @@ function cacheList(conv, live) {
     const io = (conv.disk_read_bytes || 0) + (conv.disk_written_bytes || 0) + (conv.disk_streamed_bytes || 0);
     if (io) rows += kv(esc(BTI18N.t('requests.diskIo')), esc(BTI18N.t('requests.diskIoLine', { read: gib(conv.disk_read_bytes), written: gib(conv.disk_written_bytes), streamed: gib(conv.disk_streamed_bytes) })));
     const lost = (conv.disk_evicted || 0) + (conv.disk_dropped || 0);
-    if (lost) rows += kv(esc(BTI18N.t('requests.diskLost')), esc(BTI18N.t('requests.diskLostLine', { evicted: fmt(conv.disk_evicted), dropped: fmt(conv.disk_dropped) })));
+    if (lost) rows += kv(esc(BTI18N.t('requests.diskEvictions')), esc(BTI18N.t('requests.diskEvictionsLine', { evicted: fmt(conv.disk_evicted), dropped: fmt(conv.disk_dropped) })));
     const declined = (conv.disk_refused_budget || 0) + (conv.disk_refused_queue || 0) + (conv.disk_refused_volume || 0);
     if (declined) rows += kv(esc(BTI18N.t('requests.diskRefused')), esc(BTI18N.t('requests.diskRefusedLine', { budget: fmt(conv.disk_refused_budget), queue: fmt(conv.disk_refused_queue), volume: fmt(conv.disk_refused_volume) })));
   }
-  if (evicted) rows += kv(esc(BTI18N.t('requests.evictedToMakeRoom')), fmt(evicted));
-  if (refused) rows += `<div title="${esc(BTI18N.t('requests.ramDeclinedTip'))}"><dt>${esc(BTI18N.t('requests.ramDeclined'))}</dt><dd>${fmt(refused)}</dd></div>`;
   if (num(conv.restored)) rows += kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) })));
   return `<h3>${esc(BTI18N.t('requests.conversationCache'))}</h3><dl class="kv">${rows}</dl>`;
 }
