@@ -128,6 +128,14 @@ def main():
                     if not 0 < two - streamed < streamed or four - streamed != 3 * (two - streamed):
                         print(f"FAIL {pack}: KV bytes for 1, 2 and 4 slots: {streamed}, {two}, {four}")
                         failed += 1
+                if sparse["arch"] == "mistral5":
+                    for floor in ("on", "full", "100k"):
+                        invalid, _ = plan(basalt, copy, env, "--kv", "fp8", "--spec", "0",
+                                          "--max-context", "1023", "--kv-pool", floor)
+                        memory = invalid.get("memory") or {}
+                        if memory.get("verdict") != "no" or "--max-context 1023 is outside" not in memory.get("why", ""):
+                            print(f"FAIL {pack}: --kv-pool {floor} did not report the invalid context")
+                            failed += 1
             os.remove(copy)
     return 1 if failed else 0
 
