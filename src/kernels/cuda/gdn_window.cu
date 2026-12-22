@@ -875,6 +875,19 @@ static void by_width(int n_embd, int max_t, L launch) {
     else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
     else by_rows<K, 10>(max_t, launch);
 }
+// The over-48-KB dynamic smem opt-in of cudaFuncSetAttribute holds per (kernel, device): one process-wide flag
+// skips it on a second card, where the launch then fails, so remember it per device.
+constexpr int kSmemOptInDevices = 64;   // device ordinals the remembered arrays cover
+template <class K>
+void opt_in_smem(K kernel, size_t smem, bool* seen) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kSmemOptInDevices) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        return;
+    }
+    if (bool& set = seen[dev]; !set && cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) == cudaSuccess)
+        set = true;   // only a success is remembered: a refused opt-in is retried at the next launch
+}
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
 template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
@@ -898,8 +911,8 @@ static bool pair_heads() {
 template<int NJ>
 static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
     constexpr size_t smem = sizeof(RecSmem<NJ, 32>);
-    static const auto status = cudaFuncSetAttribute(rec_tree32_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-    if (status != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(status)); std::exit(1); }
+    static bool seen[kSmemOptInDevices] = {};
+    opt_in_smem(rec_tree32_kernel<NJ>, smem, seen);
     launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
 }
 
