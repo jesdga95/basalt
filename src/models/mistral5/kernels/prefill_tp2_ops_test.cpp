@@ -647,6 +647,14 @@ void test_gdp_scan_tc_tp2() {
             m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st.p, rows, s, d_ot.p, st, d_scr.p, 64ull << 20);
             CK(cudaStreamSynchronize(st));
             const auto sr = d_sr.down(), stc = d_st.down(), oor = d_or.down(), oot = d_ot.down();
+            if (rows == 17 || rows == 100) {   // fallback and tensor-core scans
+                m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st0.p, rows, s, d_or.p, st, d_scr.p, 64ull << 20);
+                CK(cudaStreamSynchronize(st));
+                const auto state = d_st0.down(), out = d_or.down();
+                expect(std::memcmp(state.data(), stc.data(), st_sz * sizeof(float)) == 0 &&
+                           std::memcmp(out.data(), oot.data(), out_sz * sizeof(float)) == 0,
+                       "gdp_scan_tc_tp2 in-place state and output H=%d R=%d", heads, rows);
+            }
             double scos = 0, srel = 0, ocos = 0, orel = 0;
             check_rel(sr, stc, scos, srel);
             check_rel(oor, oot, ocos, orel);
