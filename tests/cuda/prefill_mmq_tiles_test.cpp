@@ -221,7 +221,7 @@ struct Rig {
             ck(cudaStreamSynchronize(s), "launch");
         }
         if (compare_words && std::memcmp(out[0].data(), out[2].data(), out[0].size() * 4) != 0)
-            throw std::runtime_error("paired and word activation loads differ");
+            throw std::runtime_error("aligned and shifted activation loads differ");
         const std::vector<float>& d = out[0];
         // the reference, and what was written
         std::vector<int32_t> expert((size_t) rows);

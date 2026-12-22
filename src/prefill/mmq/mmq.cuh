@@ -377,7 +377,7 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 // sum formed before the K loop is one more value held through it.  The offset into y is an int with the K step's
 // added (y holds fewer than 2^31 ints, 8 GiB of activations a launch).
 template <ggml_type type, int J, bool fallback>
-static constexpr bool mmq_pair_y = !fallback && J == 128 && (type == GGML_TYPE_IQ1_S || type == GGML_TYPE_Q8_0);
+static constexpr bool mmq_pair_y = !fallback && J == 128 && type == GGML_TYPE_IQ1_S;
 
 template <ggml_type type, int J, bool fallback>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
