@@ -45,7 +45,7 @@ CASES = [
     ("-", ["--pool-affinity", "pcores"], 2, "unknown --pool-affinity value 'pcores' (expected auto, p-cores, or all)"),
     ("-", ["--pool-affinity", "p-cores"], None, "pool_affinity=1"),
     ("-", ["--kv-pool", "full"], None, "kv_floor=-1"),
-    ("-", ["--kv-pool", "off"], 2, "--kv-pool: on, full or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)"),
+    ("-", ["--kv-pool", "off"], 2, "--kv-pool: on, full, auto or a count of tokens (300000, 300k, 1M: k is x1000, M is x1000000)"),
     ("-", ["--gap-warnings=5"], None, "diag.gap_warnings_bar_ms=5"),                  # --flag=VALUE where the flag reads it
     ("-", ["--max-new=5"], 2, "unknown argument: --max-new=5"),
     ("-", ["-h"], 0, "basalt --model FILE.basalt"),
