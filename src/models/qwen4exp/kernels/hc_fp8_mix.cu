@@ -137,7 +137,6 @@ void launch_stream_down(const Read& r, Mode mode, Scratch s, cudaStream_t stream
         const auto submit = [&]<int Columns, bool Inject>() {
             constexpr auto kernel = combine_stream_down<Columns, M, Inject>;
             const int bytes = prepare_shared<stream_down_shared_bytes<Columns>(), kernel, true>();
-            // the caller's PdlScope says whether the read follows a kernel (and takes its plain launch here)
             launch_pdl(kernel, dim3(G::kRank / kDownRowsPerCta), dim3(1024), (std::size_t) bytes, stream, r.in,
                        (const std::uint8_t*) r.down.codes, reinterpret_cast<const Bf*>(r.down.scales), r.inject,
                        stage ? s.staged : nullptr, s.normalized, values, r.inject_out);
@@ -157,31 +156,48 @@ void launch_stream_down(const Read& r, Mode mode, Scratch s, cudaStream_t stream
 }
 
 // a programmatic dependent of the down kernel, or (`plain`) a plain launch
-void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bool plain) {
+void launch_stream_up(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bool plain, void* xq = nullptr) {
     const int m = r.in.columns;
     const bool stage = stream_stages(r, mode);
     const float* values = s.partials;
     using Sg = Segment<16, 16>;
-    using S = GroupedUpSchedule<Sg, 16>;
-    constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
-    const int bytes = prepare_shared<S::kSharedBytes, kernel>();
-    const dim3 grid(G::kTotal / S::kBlockRows);
     const UpOutput output{s.normalized, r.mixed, m};
     const float* staged = stage ? s.staged : nullptr;
-    if (plain)
-        kernel<<<grid, S::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
-                                                     reinterpret_cast<const Bf*>(r.up.scales), output, values, staged,
-                                                     r.in.R_out);
-    else
-        FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(S::kThreads), std::size_t(bytes), stream}, kernel,
-                                            (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
-                                            reinterpret_cast<const Bf*>(r.up.scales), output, values, staged, r.in.R_out));
+    if (xq != nullptr) {
+        using SQ = GroupedUpQ8Schedule<Sg>;
+        constexpr auto kernel = grouped_up_q8_kernel<Sg, true>;
+        const int bytes = prepare_shared<SQ::kSharedBytes, kernel>();
+        const dim3 grid(G::kTotal / SQ::kBlockRows);
+        if (plain)
+            kernel<<<grid, SQ::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr,
+                                                          r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output,
+                                                          values, staged, r.in.R_out, xq);
+        else
+            FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(SQ::kThreads), std::size_t(bytes), stream}, kernel,
+                                                (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
+                                                reinterpret_cast<const Bf*>(r.up.scales), output, values, staged,
+                                                r.in.R_out, xq));
+    } else {
+        using S = GroupedUpSchedule<Sg, 16>;
+        constexpr auto kernel = grouped_up_kernel<Sg, 16, true>;
+        const int bytes = prepare_shared<S::kSharedBytes, kernel>();
+        const dim3 grid(G::kTotal / S::kBlockRows);
+        if (plain)
+            kernel<<<grid, S::kThreads, bytes, stream>>>((const std::uint8_t*) nullptr, (const float*) nullptr,
+                                                         r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output,
+                                                         values, staged, r.in.R_out);
+        else
+            FP8_TMA_CUDA_CHECK(launch_dependent({grid, dim3(S::kThreads), std::size_t(bytes), stream}, kernel,
+                                                (const std::uint8_t*) nullptr, (const float*) nullptr, r.up.codes,
+                                                reinterpret_cast<const Bf*>(r.up.scales), output, values, staged,
+                                                r.in.R_out));
+    }
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
 }
 
-void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
+void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream, void* xq = nullptr) {
     launch_stream_down(r, mode, s, stream);
-    launch_stream_up(r, mode, s, stream, false);
+    launch_stream_up(r, mode, s, stream, false, xq);
 }
 
 // `dependent`: down_small starts during the combine (its weight tiles load while the combine runs); otherwise it is a
@@ -208,7 +224,7 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream, bool
                                    s.controls + controls, r.inject_out, m));
 }
 
-void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bool dependent_down) {
+void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bool dependent_down, void* xq = nullptr) {
     const int m = r.in.columns;
     const bool inject = r.inject != nullptr;
     with_mode(mode, [&]<Mode M>() {
@@ -233,7 +249,15 @@ void launch_encoded(const Read& r, Mode mode, Scratch s, cudaStream_t stream, bo
     // the up product in tiles of 16 columns (or 4x16 weight-cached for m > 16), for every window width the same bits a column
     using Sg = Segment<16, 16>;
     using S = GroupedUpSchedule<Sg, 16>;
-    if (m <= 80) {
+    if (m <= 16 && xq != nullptr) {
+        using SQ = GroupedUpQ8Schedule<Sg>;
+        constexpr auto kernel = grouped_up_q8_kernel<Sg, false>;
+        const int bytes = prepare_shared<SQ::kSharedBytes, kernel>();
+        FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / SQ::kBlockRows), dim3(SQ::kThreads),
+                                             std::size_t(bytes), stream},
+                                            kernel, ucodes, uscales, r.up.codes, reinterpret_cast<const Bf*>(r.up.scales), output,
+                                            (const float*) nullptr, (const float*) nullptr, (float*) nullptr, xq));
+    } else if (m <= 80) {
         constexpr auto kernel = grouped_up_kernel<Sg, 16, false>;
         const int bytes = prepare_shared<S::kSharedBytes, kernel>();
         FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kTotal / S::kBlockRows, (unsigned) div_up(m, 16)), dim3(S::kThreads),
@@ -297,11 +321,12 @@ bool hc_fp8_mix_read(const HcFusedArgs& a, void* stream_) {
     Mode mode{};
     if (!prepare_read(a, r, mode)) return false;
     const Scratch s = scratch();
+    const bool fused_q8 = a.xq != nullptr && a.T <= 16;
     if (a.T <= kStreamColumns)
-        launch_stream(r, mode, s, stream);
+        launch_stream(r, mode, s, stream, fused_q8 ? a.xq : nullptr);
     else
-        launch_encoded(r, mode, s, stream, true);
-    if (a.xq != nullptr) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
+        launch_encoded(r, mode, s, stream, true, fused_q8 ? a.xq : nullptr);
+    if (a.xq != nullptr && !fused_q8) native_quantize_q8_1(a.mixed, a.xq, a.n_embd, a.T, stream);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
     return true;
 }
