@@ -51,6 +51,12 @@ _INVOKE_HEAD = re.compile(r'^<atem:invoke\b[^>]*?\bname="([^"]+)">')
 _PARAM_HEAD = re.compile(r'^<atem:parameter\b[^>]*?\bname="([^"]+)"[^>]*?>')
 _INVOKE_START = "<atem:invoke"
 _PARAM_START = "<atem:parameter"
+_CALL_STARTS = (CALLS, _INVOKE_START, _PARAM_START)
+# The model leaves the colon out of a tag now and then (2% of an agent's calls), or writes `<|message|>` for the rest of the
+# block's opening tag: read as the tag it is.
+_NO_COLON = re.compile(r"(</?atem)(?=function_calls|invoke|parameter)")
+_CUT_OPENING = re.compile(rf"<atem{M_MESSAGE}+")
+_NO_COLON_TAGS = tuple(f"<{end}atem{tag}" for end in ("", "/") for tag in ("function_calls", "invoke", "parameter"))
 _HEADER_STOPS = (MESSAGE, EOM, EOT, START)
 _RECIPIENT = r"[A-Za-z_][A-Za-z0-9_\-]*(?:\.[A-Za-z0-9_\-]+)*"
 _IDENT = r"[A-Za-z0-9_\-]+"
@@ -61,6 +67,16 @@ _BARE_HEADER = re.compile(rf"\s?(?<![A-Za-z0-9_])to={_RECIPIENT}(?:{_CONSTRAIN}{
 _BARE_START = re.compile(r"\s\Z|\s?(?<![A-Za-z0-9_])t")
 _BARE_RECIP = re.compile(rf"\s?to={_RECIPIENT}")
 _BARE_IDENT = re.compile(_IDENT)
+# A message without an address that is a call opens with the block or with the tool's name as a second header.
+_NAME_HEADER = re.compile(rf"({_RECIPIENT}){M_MESSAGE}")
+_NAME = re.compile(_RECIPIENT + r"\.?")
+
+
+def _spelled(text: str) -> str:
+    """`text` with each framing token's mark as the token's own characters: inside a parameter's value it is no framing."""
+    for tag in FRAMING:
+        text = text.replace(MARK[tag], tag)
+    return text
 
 
 def _is_word(ch: str) -> bool:
@@ -145,9 +161,9 @@ def parse_calls(body: str, tools: dict) -> list[tuple[str, dict]] | None:
 
 class GlimmerParser:
     """The reply's messages. `state` is "header" (a message's header is arriving), "reasoning" or "content" (a text
-    message's body) or "call" (a tool message's body). Fed the Detokenizer's marks for the framing tokens
-    (MuseGlimmer.marked_controls): the same characters written as ordinary text are text, so a message that quotes a
-    marker keeps it."""
+    message's body), "call" (a tool message's body) or "auto" (the body of a message that names no recipient, before it
+    shows which of the two it is). Fed the Detokenizer's marks for the framing tokens (MuseGlimmer.marked_controls): the
+    same characters written as ordinary text are text, so a message that quotes a marker keeps it."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "header"
@@ -158,6 +174,8 @@ class GlimmerParser:
         self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
         self._prev_word = False
         self.header_prefix = ""   # the initial prompt already ends in <|start|>assistant
+        self.held = ""            # the end of the text so far, which may grow into a tag without its colon
+        self.sniff = False        # a text message without an address, which may still open a calls block
         self._reset_call()
 
     def message_prefix(self) -> str:
@@ -225,8 +243,8 @@ class GlimmerParser:
             return False
         if self.call is not None:
             self._close_cut(out, "")
-        elif not self.block_called and self.buf[:i]:
-            out.append(Event("content", self.buf[:i]))
+        elif not self.block_called and (text := self.buf[:i].replace(M_MESSAGE, "")):
+            out.append(Event("content", text))
         self.buf, self.state = self.buf[i + n:], "header"
         self._reset_call()
         self.header_prefix = START + ROLE
@@ -252,14 +270,32 @@ class GlimmerParser:
         recipient = head[3:].split(_CONSTRAIN, 1)[0].strip() if head.startswith("to=") else head
         self.buf = b[at + 1:]
         self.recipient = recipient
-        self._prev_word = False
+        self._prev_word = self.sniff = False
         if recipient == "self" or recipient == "commentary" and self.json_answer:
             self.state = "reasoning"
+        elif not recipient and self.tools:
+            self.state = "auto"
         elif recipient in ("user", "commentary", "") or not self.tools:
             self.state = "content"
         else:
             self.state = "call"
             self._reset_call()
+        return True
+
+    def _auto(self) -> bool:
+        """A message without an address (one call in five of an agent's): a call when its body opens with the block, or with
+        the tool's name and a second `<|message|>`, else the answer's text, which may still lead up to a block."""
+        b = self.buf.lstrip()
+        name = _NAME_HEADER.match(b)
+        if name or b.startswith(_CALL_STARTS):
+            self.buf = b[name.end():] if name else b
+            self.recipient = name.group(1) if name else ""
+            self.state = "call"
+            self._reset_call()
+            return True
+        if not b or any(t.startswith(b) for t in _CALL_STARTS) or len(b) <= 64 and _NAME.fullmatch(b):
+            return False
+        self.state, self.sniff = "content", True
         return True
 
     def _end(self) -> tuple[int, int]:
@@ -281,25 +317,57 @@ class GlimmerParser:
     def _text(self, out: list) -> bool:
         i, n = self._end()
         kind = self.state
+        # the framing token inside an answer is a slip of the model's, not text; the same characters spelled out are
+        said = "" if kind == "content" else MESSAGE
+        if self.sniff:
+            j = min((k for tag in _CALL_STARTS if (k := self.buf.find(tag)) >= 0), default=-1)
+            if j >= 0 and (i < 0 or j < i):
+                if text := self.buf[:j].replace(M_MESSAGE, "").rstrip():
+                    out.append(Event(kind, text))
+                self.buf, self.state, self.sniff = self.buf[j:], "call", False
+                self._reset_call()
+                return True
         if i >= 0:
-            if i:
-                out.append(Event(kind, self.buf[:i].replace(M_MESSAGE, MESSAGE)))
+            if text := self.buf[:i].replace(M_MESSAGE, said):
+                out.append(Event(kind, text))
             self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
             self.header_prefix = START + ROLE
             return True
         keep = _bare_tail(self.buf, self._prev_word)
+        if self.sniff:
+            keep = max(keep, frontend.hold_back(self.buf, _CALL_STARTS))
         if len(self.buf) > keep:
             chunk = self.buf[:len(self.buf) - keep]
-            out.append(Event(kind, chunk.replace(M_MESSAGE, MESSAGE)))
+            if text := chunk.replace(M_MESSAGE, said):
+                out.append(Event(kind, text))
             self._prev_word = _is_word(chunk[-1])
             self.buf = self.buf[len(self.buf) - keep:]
         return False
 
-    def _emit_calls(self, out: list, body: str) -> None:
+    def _orphan(self, body: str) -> tuple[str, dict] | None:
+        """The call of parameters whose `<atem:invoke name=...>` line the model lost: to the tool the message names, else to the
+        first declared one that takes exactly these parameters. None when there is no such tool."""
+        params = [(_unattr(p.group(1)), p.group(2)) for p in _PARAM.finditer(body)]
+        keys = {key for key, _ in params}
+        name = self.recipient if self.recipient in self.tools else None
+        for tool, t in self.tools.items() if keys and name is None else ():
+            schema = t.get("parameters") if isinstance(t.get("parameters"), dict) else {}
+            if keys <= set(schema.get("properties") or {}) and set(schema.get("required") or []) <= keys:
+                name = tool
+                break
+        if not keys or name is None:
+            return None
+        props = frontend._tool_properties(self.tools[name])
+        return name, {key: frontend._decode_param(value, props.get(key)) for key, value in params}
+
+    def _emit_calls(self, out: list, marked: str) -> None:
+        body = marked.replace(M_MESSAGE, MESSAGE)
         calls = parse_calls(body, self.tools)
+        if calls is None and (call := self._orphan(body)):
+            calls = [call]
         if calls is None:                   # a message to a tool with no call in it: text
-            if body:
-                out.append(Event("content", body))
+            if text := marked.replace(M_MESSAGE, ""):
+                out.append(Event("content", text))
             return
         for name, args in calls:
             call = ToolCall(name=name, arguments=args)
@@ -313,7 +381,7 @@ class GlimmerParser:
             i, n = self._end()
             if i < 0:
                 return False
-            self._emit_calls(out, self.buf[:i].replace(M_MESSAGE, MESSAGE))
+            self._emit_calls(out, self.buf[:i])
             self.buf, self.state = self.buf[i + n:], "header"
             self._reset_call()
             self.header_prefix = START + ROLE
@@ -323,12 +391,12 @@ class GlimmerParser:
             end = self.buf.find(PARAM_END)
             if end < 0:
                 keep = frontend.hold_back(self.buf, (PARAM_END,))
-                text, self.buf = self.buf[:len(self.buf) - keep], self.buf[len(self.buf) - keep:]
+                text, self.buf = _spelled(self.buf[:len(self.buf) - keep]), self.buf[len(self.buf) - keep:]
                 self.raw += text
                 if self.text_value:
                     self._args(out, json.dumps(text, ensure_ascii=False)[1:-1])
                 return False
-            chunk = self.buf[:end]
+            chunk = _spelled(self.buf[:end])
             self.raw += chunk
             self.args[self.key] = frontend._decode_param(self.raw, self.schema)
             if self.text_value:
@@ -351,10 +419,30 @@ class GlimmerParser:
                 self.after_calls = True
                 return True
             rest = s
+            while True:   # the block's opening tag, which a slip repeats, with or without the tool's name as a header after it
+                rest = rest.lstrip(" \n" + M_MESSAGE)
+                if rest.startswith(CALLS):
+                    rest = rest[len(CALLS):]
+                elif not self.block_called and (name := _NAME_HEADER.match(rest)):
+                    self.recipient, rest = name.group(1), rest[name.end():]
+                else:
+                    break
             m = _INVOKE_HEAD.match(rest)
-            if not m and rest.startswith(CALLS):
-                rest = rest[len(CALLS):].lstrip()
-                m = _INVOKE_HEAD.match(rest)
+            if not m and not self.block_called and not rest.startswith(_CALL_STARTS):   # what is left of a lost line
+                starts = [i for tag in (_PARAM_START, _INVOKE_START) if (i := rest.find(tag)) >= 0]
+                ends = [i for tag in (M_EOM, M_EOT, M_START) if (i := rest.find(tag)) >= 0]
+                if starts and min(starts) < min(ends, default=len(rest)):
+                    left, rest = rest[:min(starts)], rest[min(starts):]
+                    self.recipient = next((t for t in self.tools if re.search(rf"\b{re.escape(t)}\b", left)), self.recipient)
+                    self.buf = rest
+                    return True
+            if rest.startswith(_PARAM_START):   # the invoke line is lost: whole, once its parameters are in
+                end = min((i for tag in (INVOKE_END, CALLS_END) if (i := rest.find(tag)) >= 0), default=-1)
+                if end >= 0 and (call := self._orphan(rest[:end])):
+                    self._emit_calls(out, rest[:end])
+                    self.block_called = True
+                    self.buf = rest[end + len(INVOKE_END):] if rest.startswith(INVOKE_END, end) else rest[end:]
+                    return True
             if m:
                 self.call = ToolCall(name=_unattr(m.group(1)), arguments={})
                 self.args = {}
@@ -421,11 +509,20 @@ class GlimmerParser:
         return True
 
     def feed(self, delta: str) -> list[Event]:
-        self.buf += delta
+        text = _CUT_OPENING.sub(CALLS, _NO_COLON.sub(r"\1:", self.held + delta))
+        at = text.rfind("<", max(0, len(text) - 24))
+        cut = at if at >= 0 and any(t.startswith(text[at:]) for t in _NO_COLON_TAGS) else len(text)
+        self.buf += text[:cut]
+        self.held = text[cut:]
+        return self._parse()
+
+    def _parse(self) -> list[Event]:
         out: list[Event] = []
         while True:
             if self.state == "header":
                 more = self._header(out)
+            elif self.state == "auto":
+                more = self._auto()
             elif self.state == "call":
                 more = self._call(out)
             else:
@@ -436,17 +533,20 @@ class GlimmerParser:
     def finish(self) -> list[Event]:
         """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
         cut before that is dropped, not sent as text."""
-        out: list[Event] = []
+        self.buf += self.held
+        self.held = ""
+        out = self._parse()
+        if self.state == "auto":
+            self.state = "content"
         if self.state == "call":
             if not self.stream_tools:
-                body = self.buf.replace(M_MESSAGE, MESSAGE)
-                if parse_calls(body, self.tools):
-                    self._emit_calls(out, body)
+                if parse_calls(self.buf.replace(M_MESSAGE, MESSAGE), self.tools):
+                    self._emit_calls(out, self.buf)
             elif self.call is not None:
                 self._close_cut(out, self.buf)
         elif self.state in ("reasoning", "content"):
-            if self.buf:
-                out.append(Event(self.state, self.buf))
+            if text := self.buf.replace(M_MESSAGE, "" if self.state == "content" else MESSAGE):
+                out.append(Event(self.state, text))
         elif self.buf.strip() and M_MESSAGE not in self.buf:
             text = self.buf
             if text.startswith(M_START):
