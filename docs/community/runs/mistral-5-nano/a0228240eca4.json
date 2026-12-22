@@ -1,0 +1,47 @@
+{
+  "submitter": "R6DJO",
+  "date": "2026-12-22",
+  "commit": "1d54da99ff",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 6.9,
+      "sm_mhz": 2820,
+      "mem_mhz": 15001
+    },
+    {
+      "name": "RTX 5060 Ti",
+      "vram_gib": 16,
+      "power_w": 180,
+      "pcie": "3.0 x8",
+      "h2d_gbps": 6.9,
+      "sm_mhz": 2812,
+      "mem_mhz": 15001
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "Intel Xeon CPU E5-2690 v4, 14 cores",
+  "ram_gbps": 53.8,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 4234.9,
+  "prefill_64k_tps": 7336.6,
+  "decode_tps": 453.6,
+  "decode_conv_tps": 190.4,
+  "decode_struct_tps": 823.3,
+  "decode_prose_tps": 188.5,
+  "accept_conv_pct": 52.5,
+  "accept_struct_pct": 97.6,
+  "accept_prose_pct": 51.7,
+  "draft_len_conv": 2.1,
+  "draft_len_struct": 17.0,
+  "draft_len_prose": 1.4,
+  "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 59375 --kv int8"
+}
