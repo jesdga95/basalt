@@ -10,10 +10,10 @@ window kept it.  The prompt path was therefore a different model from the decode
 The measurement, on a single build, needs no second binary:
 
   * `score=1`      every row's context is built by the decode verify windows
-  * `score=L-65`   all but the last 65 tokens are read as a PROMPT through the chunk path
+  * `score=L-65`   the prompt includes position L-65, leaving 64 scored rows
 
-Both score the identical teacher-forced stream, so any difference is the placement's.
-The engine's `score=N` mode writes "pos<TAB>target<TAB>nll<TAB>lse<TAB>id:logprob...".
+Use score_top=0 for full-vocabulary KL. Allow (12 + 4 * vocabulary size) bytes
+of temporary storage per scored row, including the first pass over the whole text.
 
 Usage:
   python3 tools/chunk_window_agreement.py BIN --model FILE.basalt [--texts FILE ...]
@@ -28,6 +28,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import numpy as np
+
 
 def session(binary: str, args: list[str], out_path: Path, script: list[str]) -> None:
     """One engine session: the script lines in, the engine's stdout back.
@@ -35,84 +37,64 @@ def session(binary: str, args: list[str], out_path: Path, script: list[str]) -> 
     The session stays open until the engine has answered (DONE or ERR), then QUIT: closing
     stdin first would end the session before the request ran.
     """
-    err = open(str(out_path) + ".err", "w")
-    proc = subprocess.Popen([binary, "--serve", *args], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=err, text=True, bufsize=1)
-    try:
-        assert proc.stdin is not None and proc.stdout is not None
-        proc.stdin.write("\n".join(script) + "\n")
-        proc.stdin.flush()
-        for line in proc.stdout:
-            if line.startswith("DONE") or line.startswith("ERR"):
-                break
-        proc.stdin.write("QUIT\n")
-        proc.stdin.flush()
-    except (BrokenPipeError, subprocess.TimeoutExpired):
-        pass
-    finally:
+    with open(str(out_path) + ".err", "w") as err, subprocess.Popen(
+            [binary, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=err, text=True, bufsize=1) as proc:
         try:
-            proc.wait(timeout=600)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        err.close()
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write("\n".join(script) + "\n")
+            proc.stdin.flush()
+            for line in proc.stdout:
+                if line.startswith("ERR"):
+                    raise RuntimeError(line.strip())
+                if line.startswith("DONE"):
+                    break
+            else:
+                raise RuntimeError("engine ended before DONE")
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+            if proc.wait(timeout=600):
+                raise RuntimeError(f"engine exited with status {proc.returncode}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def score_stream(binary: str, model: str, ids: list[int], score_from: int,
-                 scratch: Path, tag: str, engine_args: list[str]) -> dict[int, dict]:
-    """Score the stream from `score_from`; return pos -> {target, nll, alts}."""
-    keep = os.environ.get("CW_KEEP_DIR")
-    out_file = (Path(keep) / f"chunk-window-{tag}.tsv") if keep else (scratch / f"chunk-window-{tag}.tsv")
+                 scratch: Path, tag: str, engine_args: list[str]) -> np.ndarray:
+    """Read the last 64 complete rows from PplGate::stream_row."""
+    out_file = Path(os.environ.get("CW_KEEP_DIR") or scratch) / f"chunk-window-{tag}.bin"
     out_file.parent.mkdir(parents=True, exist_ok=True)
-    if out_file.exists():
-        out_file.unlink()
+    out_file.unlink(missing_ok=True)
     args = ["--model", model, *engine_args, "--ppl-out", str(out_file)]
     session(binary, args, scratch / f"chunk-window-{tag}.out",
-            [f"GEN 1 temperature=0 score={score_from} score_top=256 "
+            [f"GEN 1 temperature=0 score={score_from} score_top=0 "
              + ",".join(str(i) for i in ids)])
-    got: dict[int, dict] = {}
-    if not out_file.exists():
-        return got
-    for line in out_file.read_text().splitlines():
-        parts = line.split("\t")
-        if len(parts) < 4:
-            continue
-        pos = int(parts[0])
-        alts: dict[int, float] = {}
-        for f in parts[4:]:
-            if ":" in f:
-                tid, _, val = f.partition(":")
-                alts[int(tid)] = float(val)
-        got[pos] = {"target": int(parts[1]), "nll": float(parts[2]), "alts": alts}
-    return got
+    count = len(ids) - 1 - score_from
+    stride, extra = divmod(out_file.stat().st_size, count)
+    if extra or stride <= 12 or stride % 4:
+        raise ValueError(f"{tag}: incomplete score data")
+    dtype = np.dtype([("pos", "=i8"), ("target", "=i4"), ("lp", "=f4", (stride - 12) // 4)])
+    rows = np.fromfile(out_file, dtype=dtype, offset=(count - 64) * stride)
+    if (not np.array_equal(rows["pos"], np.arange(len(ids) - 65, len(ids) - 1))
+            or not np.array_equal(rows["target"], ids[-64:])
+            or not np.isfinite(rows["lp"]).all()):
+        raise ValueError(f"{tag}: invalid positions, targets or log probabilities")
+    return rows["lp"]
 
 
-def kl(ref_alts: dict[int, float], new_alts: dict[int, float], top: int = 256) -> float:
-    """KL(new || ref) over the reference's top-`top` ids, in nats."""
-    ids = sorted(ref_alts)[:top]
-    if not ids:
-        return float("nan")
-    # log-softmax over the reference's listed ids, and over the new's, restricted to them
-    import math
-    r = [ref_alts[i] for i in ids]
-    n = [new_alts.get(i, ref_alts[i]) for i in ids]
-    mr = max(r) if r else 0.0
-    mn = max(n) if n else 0.0
-    zr = sum(math.exp(x - mr) for x in r) or 1.0
-    zn = sum(math.exp(x - mn) for x in n) or 1.0
-    total = 0.0
-    for i, rv, nv in zip(ids, r, n):
-        pr = math.exp(rv - mr) / zr
-        pn = math.exp(nv - mn) / zn
-        if pr > 0:
-            total += pr * math.log(pr / pn) if pn > 0 else 0.0
-    return total
+def kl(win: np.ndarray, chunk: np.ndarray) -> np.ndarray:
+    """Full KL(chunk || window) in nats per row."""
+    if win.shape != chunk.shape:
+        raise ValueError("different score shapes")
+    return np.sum(np.exp(chunk, dtype=np.float64) * np.subtract(chunk, win, dtype=np.float64), axis=1)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("binary")
     ap.add_argument("--model", required=True)
-    ap.add_argument("--texts", action="append", default=[],
+    ap.add_argument("--texts", action="append", required=True,
                     help="a file of token ids (comma or space separated)")
     ap.add_argument("--engine-args", default="")
     ap.add_argument("--out", default="")
@@ -123,37 +105,24 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         scratch = Path(td)
         for textfile in args.texts:
-            ids = [int(x) for x in Path(textfile).read_text().strip().replace("\n", ",").split(",")
-                   if x.strip()]
+            ids = [int(x) for x in Path(textfile).read_text().replace(",", " ").split()]
             L = len(ids)
+            if L <= 66:
+                ap.error("need more than 66 tokens for distinct scoring starts")
             print(f"\n=== {textfile}: {L} tokens ===")
             # the window path: every row's context built by the decode verify windows
             win = score_stream(args.binary, args.model, ids, 1, scratch, "win", engine_args)
-            # the chunk path: all but the last 65 tokens read as a prompt
-            chunk = score_stream(args.binary, args.model, ids, max(1, L - 65), scratch, "chunk",
+            # The chunk prompt includes position L-65.
+            chunk = score_stream(args.binary, args.model, ids, L - 65, scratch, "chunk",
                                  engine_args)
-            common = sorted(set(win) & set(chunk))
-            common = [p for p in common if p >= max(1, L - 65) - 1]
-            if not common:
-                print("  no common positions")
-                continue
-            kls, agree, dnll = [], 0, []
-            worst = (0.0, None)
-            for p in common:
-                k = kl(win[p]["alts"], chunk[p]["alts"])
-                if k == k:  # not NaN
-                    kls.append(k)
-                    if k > worst[0]:
-                        worst = (k, p)
-                if win[p]["alts"] and chunk[p]["alts"]:
-                    # the two rows' most likely token: the same one means the paths agree
-                    top_ref = max(win[p]["alts"], key=lambda i: win[p]["alts"][i])
-                    top_new = max(chunk[p]["alts"], key=lambda i: chunk[p]["alts"][i])
-                    if top_ref == top_new:
-                        agree += 1
-                dnll.append(chunk[p]["nll"] - win[p]["nll"])
-            mean_kl = sum(kls) / len(kls) if kls else float("nan")
-            top1 = 100.0 * agree / len(common) if common else 0.0
+            common = range(L - 65, L - 1)
+            kls = kl(win, chunk)
+            worst_index = int(kls.argmax())
+            worst = (float(kls[worst_index]), common[worst_index])
+            targets = (np.arange(len(common)), ids[-64:])
+            dnll = (win[targets] - chunk[targets]).tolist()
+            mean_kl = float(kls.mean())
+            top1 = 100.0 * float(np.mean(win.argmax(axis=1) == chunk.argmax(axis=1)))
             print(f"  positions compared : {len(common)}")
             print(f"  mean KL (chunk||window) : {mean_kl:.4f}")
             print(f"  worst-row KL             : {worst[0]:.4f} (at pos {worst[1]})")
