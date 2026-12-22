@@ -169,7 +169,7 @@ private:
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter);
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
