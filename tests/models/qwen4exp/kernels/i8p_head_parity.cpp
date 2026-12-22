@@ -244,6 +244,50 @@ int main(int argc, char** argv) {
         CK(cudaFree(h.plane));
         CK(cudaFree(h.planes));
     }
+    if (!bench) {
+        // Explicit survivor-cap overflow fallback (> 65536 tied rows) and non-multiple-of-4 tail across NC = 1..8.
+        constexpr int n_ovf = 65603;
+        Head hf;
+        hf.n_out = n_ovf;
+        const size_t bytes = w8a8_plane_bytes(n_ovf, K);
+        std::vector<int8_t> codes((size_t) n_ovf * K, 1);
+        std::vector<float> scales(n_ovf, 1.0f / 127.0f);
+        CK(cudaMalloc(&hf.plane, bytes));
+        CK(cudaMalloc(&hf.planes, bytes));
+        CK(cudaMemcpy(hf.plane, codes.data(), codes.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(i8::plane_scales(hf.plane, n_ovf, K), scales.data(), scales.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(hf.planes, hf.plane, bytes, cudaMemcpyDeviceToDevice));
+        i8p_pack(hf.planes, K, n_ovf, nullptr);
+        float *yo, *yro;
+        CK(cudaMalloc(&yo, (size_t) TM * n_ovf * 4));
+        CK(cudaMalloc(&yro, (size_t) TM * n_ovf * 4));
+        std::mt19937 rng(99);
+        std::vector<float> xs((size_t) TM * K);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        for (float& v : xs) v = nd(rng);
+        CK(cudaMemcpy(x, xs.data(), xs.size() * 4, cudaMemcpyHostToDevice));
+        size_t ovf_d = 0;
+        for (int T = 1; T <= TM; ++T) {
+            w8a8_quantize(x, key, K, T, s);
+            reference(hf, key, T, yro, s);
+            CK(cudaStreamSynchronize(s));
+            const std::vector<float> ref = down(yro, (size_t) T * n_ovf);
+            for (int keep : {1, 20, 64, 0}) {
+                CK(cudaMemcpyAsync(kd, &keep, 4, cudaMemcpyHostToDevice, s));
+                CK(cudaMemsetAsync(yo, 0x7f, (size_t) T * n_ovf * 4, s));
+                i8p_vhead(hf.planes, K, n_ovf, key, T, yo, kd, scratch, s);
+                CK(cudaStreamSynchronize(s));
+                const size_t d = differ(down(yo, (size_t) T * n_ovf), ref);
+                ovf_d += d;
+                if (d != 0) fail("i8p_vhead overflow fallback", T, keep, (long) d);
+            }
+        }
+        std::printf("overflow fallback n_out %d (NC 1..%d, keep 1/20/64/0): %zu diffs\n", n_ovf, TM, ovf_d);
+        CK(cudaFree(yo));
+        CK(cudaFree(yro));
+        CK(cudaFree(hf.plane));
+        CK(cudaFree(hf.planes));
+    }
     if (bench) {
         std::mt19937 rng(7);
         Head h = make_head(nb, rng);

@@ -42,6 +42,8 @@ void i8p_vhead(const void* planes, int n_in, int n_out, const void* x_key, int n
 /// Screened two-stage head over the first `n_rows` rows of an `n_out`-row plane (`y[t * ld_y + r]`).
 void i8p_vhead_slice(const void* planes, int n_in, int n_out, int n_rows, const void* x_key, int ncols, float* y,
                      int ld_y, const int* k, void* scratch, void* stream);
+/// Device pointer to the per-column lower-bound thresholds written by the last i8p_vhead call (null if scratch is null).
+const float* i8p_vhead_thresholds(const void* scratch);
 /// The widest exact list the two-stage head keeps.
 constexpr int kI8pKeepMax = 64;
 

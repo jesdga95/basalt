@@ -532,4 +532,55 @@ void gpu_stamp(unsigned long long* buf, int i, void* stream) {
     gpu_stamp_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(buf, i);
 }
 
+namespace {
+__global__ void signal_release_sys_kernel(uint32_t* done, uint32_t seq) {
+    pdl_wait();
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(done), "r"(seq) : "memory");
+}
+__global__ void signal_release_sys_if_kernel(uint32_t* done, const uint32_t* seq_src, const uint32_t* run_flag) {
+    pdl_wait();
+    if (run_flag != nullptr && *run_flag == 0u) return;
+    const uint32_t seq = *seq_src;
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(done), "r"(seq) : "memory");
+}
+__global__ void copy_bytes_from_mapped_kernel(unsigned char* dst, const unsigned char* src, size_t n) {
+    pdl_wait();
+    for (size_t i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+}
+__global__ void dflash2_finish_signal_kernel(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst,
+                                             float* conf_dst, int n, uint32_t* done, const uint32_t* seq_src) {
+    pdl_wait();
+    for (int i = 0; i < n; ++i) {
+        ids_dst[i] = ids_src[i];
+        conf_dst[i] = conf_src[i];
+    }
+    const uint32_t seq = *(const volatile uint32_t*) seq_src;
+    asm volatile("fence.acq_rel.sys;" ::: "memory");
+    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(done), "r"(seq) : "memory");
+}
+}  // namespace
+
+void signal_release_sys(uint32_t* done, uint32_t seq, void* stream) {
+    launch_pdl(signal_release_sys_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, done, seq);
+    check("signal_release_sys");
+}
+void signal_release_sys_if(uint32_t* done, const uint32_t* seq_src, const uint32_t* run_flag, void* stream) {
+    launch_pdl(signal_release_sys_if_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, done, seq_src, run_flag);
+    check("signal_release_sys_if");
+}
+void copy_bytes_from_mapped(void* dst, const void* src, size_t n, void* stream) {
+    if (n == 0) return;
+    launch_pdl(copy_bytes_from_mapped_kernel, dim3(1), dim3(32), 0, (cudaStream_t) stream,
+               static_cast<unsigned char*>(dst), static_cast<const unsigned char*>(src), n);
+    check("copy_bytes_from_mapped");
+}
+void dflash2_finish_signal(const int32_t* ids_src, const float* conf_src, int32_t* ids_dst, float* conf_dst, int n,
+                           uint32_t* done, const uint32_t* seq_src, void* stream) {
+    launch_pdl(dflash2_finish_signal_kernel, dim3(1), dim3(1), 0, (cudaStream_t) stream, ids_src, conf_src, ids_dst,
+               conf_dst, n, done, seq_src);
+    check("dflash2_finish_signal");
+}
+
 }  // namespace basalt::kernels
