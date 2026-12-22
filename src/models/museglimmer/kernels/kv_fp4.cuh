@@ -62,7 +62,7 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
 
 /// Two codes (a byte, the first in its low nibble), each under a scale byte of its own, as an fp16 pair: kv4_decode8's values.
 __device__ __forceinline__ uint32_t kv4_decode2(uint32_t codes, uint32_t scale_code0, uint32_t scale_code1) {
-    const unsigned sc2 = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (scale_code0 | (scale_code1 << 8)), __NV_E4M3).x;
+    const __half2 sc = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (scale_code0 | (scale_code1 << 8)), __NV_E4M3));
     uint32_t out;
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"
@@ -72,7 +72,7 @@ __device__ __forceinline__ uint32_t kv4_decode2(uint32_t codes, uint32_t scale_c
         "mul.rn.f16x2 %0, t, %2;\n"
         "}\n"
         : "=r"(out)
-        : "r"(codes), "r"(sc2));
+        : "r"(codes), "r"(*reinterpret_cast<const uint32_t*>(&sc)));
     return out;
 }
 
