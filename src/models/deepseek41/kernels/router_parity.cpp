@@ -114,9 +114,9 @@ int main(int argc, char** argv) {
     v.expect(worst_w < 1e-4, "weights rel error");
     v.expect(id_mismatch == near_ties, "ids differ beyond near-ties");
 
-    // ---- window width and position independence: bitwise, across the width where the prompt xreg path starts (64)
+    // ---- window width and position independence: bitwise, across all decode widths (1..8) and the xreg threshold (64)
     bool bitwise = true;
-    for (int T : {1, 2, 3, 4, 64, 65}) {
+    for (int T : {1, 2, 3, 4, 5, 6, 7, 8, 64, 65}) {
         for (int start : {0, 3, 7}) {
             if (start + T > Tmax) continue;
             std::vector<float> xs(x_h.begin() + (size_t) start * ND, x_h.begin() + (size_t)(start + T) * ND);
@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- microbench (68 crosses the width where the prompt xreg path starts, 64)
-    for (int T : {1, 4, 68}) {
+    for (int T : {1, 4, 6, 8, 68}) {
         Dev<float> dx(std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND)), dl((size_t) T * NE), dw((size_t) T * K);
         Dev<int32_t> di((size_t) T * K);
         const double us = bench_stream_us([&](void* st) { router(dx.p, gate.p, bias.p, T, a, dl.p, di.p, dw.p, st); });
@@ -258,7 +258,7 @@ int main(int argc, char** argv) {
             check(cudaMalloc(&g, (size_t) NE * ND * 4), "cudaMalloc");
             check(basalt::core::device_copy(g, gate.p, (size_t) NE * ND * 4, cudaMemcpyDeviceToDevice), "copy");
         }
-        for (int T : {1, 4, 68, 256, 512, 1024, 4096}) {
+        for (int T : {1, 4, 6, 8, 68, 256, 512, 1024, 4096}) {
             auto xt = T <= Tmax ? std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * ND) : randn((size_t) T * ND, 77);
             Dev<float> dx(xt), dl((size_t) T * NE), dw((size_t) T * K);
             Dev<int32_t> di((size_t) T * K);

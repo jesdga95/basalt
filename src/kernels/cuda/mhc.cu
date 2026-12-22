@@ -22,6 +22,8 @@
 // SOFTWARE.
 #include "basalt/kernels/mhc.hpp"
 
+#include "basalt/kernels/pdl.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -141,11 +143,99 @@ __global__ void __launch_bounds__(kThreads) hc_partial_tok_kernel(const float* _
     }
 }
 
+__device__ __forceinline__ float4 ld_cs_f4(const void* p) {
+    float4 v;
+    asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w) : "l"(p));
+    return v;
+}
+
+// Exact inline IEEE-754 RN division for positive normal Sinkhorn denominators, avoiding the __nv_fdiv_rn subroutine
+// call inside the 20-iteration loop.
+__device__ __forceinline__ float div_rn_fast(float a, float b) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(b));
+    r = fmaf(fmaf(-b, r, 1.f), r, r);
+    const float q = __fmul_rn(a, r);
+    return fmaf(fmaf(-b, q, a), r, q);
+}
+
+// Decode-width streaming partials (1..8 tokens): c-outer loop reads each x float4 once for M mixes and each hc_fn
+// float4 once for NT tokens (with cache-streaming loads). Preserves hc_partial's exact per-thread, warp, and block
+// reduction order bit-for-bit.
+template <int M, int NT>
+__global__ void __launch_bounds__(kThreads)
+hc_partial_decode_stream_kernel(const float* x, const float* __restrict__ fn, int flat, float* __restrict__ ws) {
+    static_assert(kHcCoef % M == 0, "kHcCoef must divide by M");
+    constexpr int kWarps = kThreads / 32;
+    __shared__ float red[M + 1][NT][kWarps];
+    pdl_wait();
+    pdl_launch_dependents();
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int split = (int) blockIdx.x, mix0 = (int) blockIdx.y * M;
+    const int len = flat / kHcSplits, base = split * len, n4 = len / 4;
+    float dot[M][NT] = {};
+    float ss[NT] = {};
+#pragma unroll
+    for (int c = 0; c < kHcMaxV; ++c) {
+        const int i = tid + c * kThreads;
+        if (i < n4) {
+            float4 vx[NT];
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4 a = reinterpret_cast<const float4*>(x + (size_t) t * flat + base)[i];
+                vx[t] = a;
+                if (mix0 == 0) {
+                    ss[t] = fmaf(a.x, a.x, ss[t]); ss[t] = fmaf(a.y, a.y, ss[t]);
+                    ss[t] = fmaf(a.z, a.z, ss[t]); ss[t] = fmaf(a.w, a.w, ss[t]);
+                }
+            }
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                const float4 wm =
+                    ld_cs_f4(reinterpret_cast<const float4*>(fn + (size_t) (mix0 + m) * flat + base) + i);
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    dot[m][t] = fmaf(vx[t].x, wm.x, dot[m][t]);
+                    dot[m][t] = fmaf(vx[t].y, wm.y, dot[m][t]);
+                    dot[m][t] = fmaf(vx[t].z, wm.z, dot[m][t]);
+                    dot[m][t] = fmaf(vx[t].w, wm.w, dot[m][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float s = warp_sum(dot[m][t]);
+            if (lane == 0) red[m][t][warp] = s;
+        }
+    }
+    if (mix0 == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float s = warp_sum(ss[t]);
+            if (lane == 0) red[M][t][warp] = s;
+        }
+    }
+    __syncthreads();
+    const int n_out = mix0 == 0 ? (M + 1) : M;
+    if (tid < NT * n_out) {
+        const int t = tid / n_out, m = tid % n_out;
+        float r = 0.f;
+#pragma unroll
+        for (int i = 0; i < kWarps; ++i) r += red[m][t][i];
+        float* part = ws + ((size_t) t * kHcSplits + split) * kSlots;
+        part[m < M ? (mix0 + m) : kHcCoef] = r;
+    }
+}
+
 // Decode-width partials (2..12 tokens): one CTA per (split, mix) keeps 192 CTAs (one full wave) while reading each
 // hc_fn slice once for all tokens instead of n_tokens times. Preserves hc_partial's exact per-thread/warp sum order.
 constexpr int kHcDec1MaxT = 12;
 __global__ void __launch_bounds__(kThreads)
-hc_partial_decode_1mix_kernel(const float* __restrict__ x, const float* __restrict__ fn, int flat, int n_tokens,
+hc_partial_decode_1mix_kernel(const float* x, const float* __restrict__ fn, int flat, int n_tokens,
                               float* __restrict__ ws) {
     __shared__ float red[kHcDec1MaxT][kThreads / 32];
     __shared__ float red_ss[kHcDec1MaxT][kThreads / 32];
@@ -160,6 +250,8 @@ hc_partial_decode_1mix_kernel(const float* __restrict__ x, const float* __restri
         const int i = tid + c * kThreads;
         if (i < n4) w[c] = wv[i];
     }
+    pdl_wait();
+    pdl_launch_dependents();
     for (int t = 0; t < n_tokens; ++t) {
         const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * flat + base);
         float dot = 0.f, ss = 0.f;
@@ -406,23 +498,28 @@ __device__ void hc_coef_token(const float* __restrict__ ws, const float* __restr
     v = expf(v - mx);
     float sm = v + __shfl_xor_sync(0xffffffffu, v, 1);
     sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-    v = v / sm + hc_eps;
+    const bool fast_div = hc_eps >= 1e-20f && hc_eps <= 1.f;
+    v = (fast_div ? div_rn_fast(v, sm) : v / sm) + hc_eps;
     for (int it = 0; it < iters; ++it) {
         if (it > 0) {
             float r = v + __shfl_xor_sync(0xffffffffu, v, 1);
             r += __shfl_xor_sync(0xffffffffu, r, 2);
-            v = v / (r + hc_eps);
+            const float rd = r + hc_eps;
+            v = fast_div ? div_rn_fast(v, rd) : v / rd;
         }
         float c = v + __shfl_xor_sync(0xffffffffu, v, 4);
         c += __shfl_xor_sync(0xffffffffu, c, 8);
-        v = v / (c + hc_eps);
+        const float cd = c + hc_eps;
+        v = fast_div ? div_rn_fast(v, cd) : v / cd;
     }
     if (lane < 16) coef[8 + e] = v;
 }
 
 __global__ void __launch_bounds__(128)
-hc_coef_kernel(const float* __restrict__ ws, const float* __restrict__ scale, const float* __restrict__ base,
+hc_coef_kernel(const float* ws, const float* __restrict__ scale, const float* __restrict__ base,
                int flat, int n_tokens, float rms_eps, float hc_eps, int iters, float* __restrict__ coef) {
+    pdl_wait();
+    pdl_launch_dependents();
     __shared__ float mix_s[4][32];
     const int warp = (int) (threadIdx.x >> 5);
     const int t = (int) blockIdx.x * 4 + warp;
@@ -447,8 +544,10 @@ __device__ __forceinline__ void hc_pre_col(const float* __restrict__ x, const fl
     reinterpret_cast<float4*>(out)[i] = acc;
 }
 
-__global__ void hc_pre_kernel(const float* __restrict__ x, const float* __restrict__ pre, int pre_stride, int n_embd,
+__global__ void hc_pre_kernel(const float* x, const float* pre, int pre_stride, int n_embd,
                               float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (n_embd >> 2)) return;
@@ -481,13 +580,32 @@ __device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const f
     }
 }
 
-__global__ void hc_post_kernel(const float* __restrict__ f, const float* __restrict__ x,
-                               const float* __restrict__ coef, int coef_stride, int n_embd, float* __restrict__ out) {
+__global__ void hc_post_kernel(const float* f, const float* x,
+                               const float* coef, int coef_stride, int n_embd, float* __restrict__ out) {
+    pdl_wait();
+    pdl_launch_dependents();
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (n_embd >> 2)) return;
     hc_post_col(f + (size_t) t * n_embd, x + (size_t) t * kHcMult * n_embd, coef + (size_t) t * coef_stride, n_embd,
                 i, out + (size_t) t * kHcMult * n_embd);
+}
+
+void launch_hc_decode_stream(const float* x, const float* hc_fn, int flat, int n_tokens, float* ws, cudaStream_t st) {
+    const auto go = [&]<int M, int NT>() {
+        launch_pdl(hc_partial_decode_stream_kernel<M, NT>, dim3(kHcSplits, kHcCoef / M), dim3(kThreads), 0, st,
+                   x, hc_fn, flat, ws);
+    };
+    switch (n_tokens) {
+        case 1: go.template operator()<1, 1>(); break;
+        case 2: go.template operator()<1, 2>(); break;
+        case 3: go.template operator()<1, 3>(); break;
+        case 4: go.template operator()<2, 4>(); break;
+        case 5: go.template operator()<2, 5>(); break;
+        case 6: go.template operator()<2, 6>(); break;
+        case 7: go.template operator()<2, 7>(); break;
+        default: go.template operator()<2, 8>(); break;
+    }
 }
 
 }  // namespace
@@ -502,13 +620,31 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
         const int full = n_tokens / kHcTok, rem = n_tokens - full * kHcTok;   // whole blocks, then the tail
         hc_partial_tok_kernel<<<dim3(kHcSplits, full), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
         if (rem)
-            hc_partial_decode_1mix_kernel<<<dim3(kHcSplits, kHcCoef), kThreads, 0, st>>>(
-                x + (size_t) full * kHcTok * flat, hc_fn, flat, rem,
-                workspace + (size_t) full * kHcTok * kHcSplits * kSlots);
+            launch_hc_decode_stream(x + (size_t) full * kHcTok * flat, hc_fn, flat, rem,
+                                    workspace + (size_t) full * kHcTok * kHcSplits * kSlots, st);
+    } else if (n_tokens <= 8 && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
+        if (!pdl_state().on) {
+            const PdlScope pdl_hc(true, true);
+            launch_hc_decode_stream(x, hc_fn, flat, n_tokens, workspace, st);
+            launch_pdl(hc_coef_kernel, dim3((n_tokens + 3) / 4), dim3(128), 0, st, workspace, hc_scale, hc_base, flat,
+                       n_tokens, a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef);
+            if (!stream) cudaStreamSynchronize(nullptr);
+            return;
+        }
+        launch_hc_decode_stream(x, hc_fn, flat, n_tokens, workspace, st);
     } else if (n_tokens >= 2 && flat / kHcSplits / 4 <= kHcMaxV * kThreads) {
         if (n_tokens <= kHcDec1MaxT) {
-            hc_partial_decode_1mix_kernel<<<dim3(kHcSplits, kHcCoef), kThreads, 0, st>>>(x, hc_fn, flat, n_tokens,
-                                                                                         workspace);
+            if (!pdl_state().on) {
+                const PdlScope pdl_hc(true, true);
+                launch_pdl(hc_partial_decode_1mix_kernel, dim3(kHcSplits, kHcCoef), dim3(kThreads), 0, st, x, hc_fn,
+                           flat, n_tokens, workspace);
+                launch_pdl(hc_coef_kernel, dim3((n_tokens + 3) / 4), dim3(128), 0, st, workspace, hc_scale, hc_base,
+                           flat, n_tokens, a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef);
+                if (!stream) cudaStreamSynchronize(nullptr);
+                return;
+            }
+            launch_pdl(hc_partial_decode_1mix_kernel, dim3(kHcSplits, kHcCoef), dim3(kThreads), 0, st, x, hc_fn, flat,
+                       n_tokens, workspace);
         } else {
             hc_partial_decode_3mix_kernel<<<dim3(kHcSplits, kHcCoef / kHcDec3Mix, (n_tokens + kHcDec3Tok - 1) / kHcDec3Tok),
                                             kThreads, 0, st>>>(x, hc_fn, flat, n_tokens, workspace);
@@ -516,8 +652,8 @@ void hc_mixes(const float* x, const float* hc_fn, const float* hc_scale, const f
     } else {
         hc_partial_kernel<<<dim3(kHcSplits, kHcCoef, n_tokens), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
     }
-    hc_coef_kernel<<<(n_tokens + 3) / 4, 128, 0, st>>>(workspace, hc_scale, hc_base, flat, n_tokens, a.rms_eps, a.hc_eps,
-                                                       a.sinkhorn_iters, coef);
+    launch_pdl(hc_coef_kernel, dim3((n_tokens + 3) / 4), dim3(128), 0, st, workspace, hc_scale, hc_base, flat, n_tokens,
+               a.rms_eps, a.hc_eps, a.sinkhorn_iters, coef);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -545,16 +681,16 @@ void hc_mixes_prompt(const float* x, const float* hc_fn, const float* hc_scale, 
 
 void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int n_embd, float* out, void* stream) {
     const int n4 = n_embd / 4;
-    hc_pre_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, n_embd,
-                                                                                         out);
+    launch_pdl(hc_pre_kernel, dim3((n4 + 127) / 128, n_tokens), dim3(128), 0, (cudaStream_t) stream, x, pre, pre_stride,
+               n_embd, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
              float* out, void* stream) {
     const int n4 = n_embd / 4;
-    hc_post_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t) stream>>>(f, x, coef, coef_stride,
-                                                                                         n_embd, out);
+    launch_pdl(hc_post_kernel, dim3((n4 + 127) / 128, n_tokens), dim3(128), 0, (cudaStream_t) stream, f, x, coef,
+               coef_stride, n_embd, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
