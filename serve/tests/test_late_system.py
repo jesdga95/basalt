@@ -106,16 +106,25 @@ class SystemPromptAnywhere(unittest.TestCase):
         self.assertTrue(prompt.endswith('[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]S2[/INST]'), prompt)
 
     def test_after_a_reply_or_a_result(self):
-        # the instruct tokenizer refuses a system message here; the server takes it, and it is not the user's
+        # the instruct tokenizer refuses a system message at both: after a reply it stays one, after a result it is the user's
         tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {}}}}]
         call = {"role": "assistant", "content": None, "tool_calls": [{"id": "a", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}
         turns = [self.S1, {"role": "user", "content": "hi"}, {"role": "assistant", "content": "yo"},
                  {"role": "developer", "content": "S2"}, {"role": "user", "content": "q"}]
         self.assertTrue(self.prompt(*turns).endswith("[INST]hi[/INST]yo</s>[SYSTEM_PROMPT]S2[/SYSTEM_PROMPT][INST]q[/INST]"))
         turns = [self.S1, {"role": "user", "content": "hi"}, call, {"role": "tool", "tool_call_id": "a", "content": "R"}, self.S2]
-        messages = openai_to_messages({"messages": turns, "tools": tools}, self.dialect.late_system)[0]
-        self.assertTrue(self.dialect.template("").render(messages, [t["function"] for t in tools]).endswith(
-            "[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]R[/TOOL_RESULTS][SYSTEM_PROMPT]S2[/SYSTEM_PROMPT]"))
+        result = "[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]R[/TOOL_RESULTS]"
+        s3, q = {"role": "system", "content": "S3"}, {"role": "user", "content": "q"}
+        later = "[SYSTEM_PROMPT]S3[/SYSTEM_PROMPT]"
+        for after, end in (([], "[INST]S2[/INST]"), ([s3], "[INST]S2[/INST]" + later), ([q], "[INST]S2\n\nq[/INST]"),
+                           ([{"role": "assistant", "content": "yo"}, s3, q], "[INST]S2[/INST]yo</s>" + later + "[INST]q[/INST]")):
+            messages = openai_to_messages({"messages": turns + after, "tools": tools}, self.dialect.late_system)[0]
+            prompt = self.dialect.template("").render(messages, [t["function"] for t in tools])
+            self.assertTrue(prompt.endswith(result + end), prompt)
+        # the first message is no later one, also when the last is a result
+        self.assertTrue(self.dialect.template("").render(turns[:-1]).startswith(self.HEAD))
+        call["reasoning_content"] = "T"     # it is no new turn of the user's: the reasoning before it stays
+        self.assertIn("[THINK]T[/THINK]", self.dialect.template("").render(turns, preserve_thinking=False))
 
     def test_the_other_apis_keep_the_role_too(self):
         turns = [{"role": "user", "content": "u1"}, self.S2, {"role": "user", "content": "u2"}]
