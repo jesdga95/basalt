@@ -1,0 +1,39 @@
+{
+  "submitter": "slow4cyl",
+  "date": "2026-12-22",
+  "commit": "a6fe1b6061",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.2,
+      "sm_mhz": 3187,
+      "mem_mhz": 16801
+    }
+  ],
+  "ram_gib": 47,
+  "cpu": "AMD EPYC 4585PX, 16 cores",
+  "ram_gbps": 101.9,
+  "os": "Linux",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 21624.5,
+  "prefill_64k_tps": 21748.9,
+  "decode_tps": 1088.7,
+  "decode_conv_tps": 465.5,
+  "decode_struct_tps": 1951.6,
+  "decode_prose_tps": 428.0,
+  "accept_conv_pct": 54.3,
+  "accept_struct_pct": 96.6,
+  "accept_prose_pct": 49.0,
+  "draft_len_conv": 1.9,
+  "draft_len_struct": 15.3,
+  "draft_len_prose": 1.6,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "Heretic MXFP4 MTP. Custom Basalt based on a6fe1b6061 with tuned CUDA kernels, adaptive drafting and expert caching. PGO and BOLT enabled. GPU and DDR5 overclocked."
+}
