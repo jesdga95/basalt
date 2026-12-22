@@ -333,8 +333,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             round = -1;
             continue;
         }
-        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them
-            extra = 0;
+        if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them: one chunk fewer
+            extra -= std::min<uint64_t>(extra, rows_ * pass_row_bytes(g));
             round = -1;
             continue;
         }
