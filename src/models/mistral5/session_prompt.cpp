@@ -5,6 +5,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 
 #include <algorithm>
@@ -34,8 +35,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
     const int R = prompt_->chunk_rows();
-    int S = std::max(1, std::min(prompt_->pass_cap(), (rows + R - 1) / R));
-    if (S > 1 && rows - (S - 1) * R <= kRows) --S;   // a window-sized tail uses the window kernels
+    const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);   // (a window-sized tail uses the window kernels)
     rows = std::min(rows, S * R);
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
@@ -150,6 +150,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
     bool windows = false;
+    // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
+    const int last = r.n_tokens % PromptPath::kMaxChunk;
+    prompt_->ride(r.n_tokens > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0);
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
@@ -159,9 +162,12 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // Keep a short final read on the same window kernels as a single-chunk pass.
         const int tail = left % PromptPath::kMaxChunk;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
-        const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        // the short last piece rides in the last pass, so it is not spread as a chunk of its own
+        const int rem = bulk % PromptPath::kMaxChunk;
+        const int ride = bulk > rem && rem > 0 && rem <= prompt_->tail_ride() ? rem : 0;
+        const int chunks = (bulk - ride + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
-        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
+        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
@@ -202,30 +208,42 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
             std::memcpy(o + i, &u, 4);
         }
     }
-    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends for the encode
-    // and maps again after it (idea from #3055 by fortun8te)
+    // the encoder's buffers: what the card has free above the tier's floor, else slots the tier lends (copies) or
+    // grown ext slots it shrinks (homes) for the encode and restores after it (idea from #3055 by fortun8te)
     std::string err;
     core::ExpertTier* tier = m_.tier();
     const uint64_t room = enc.region_bytes();
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
-    const bool lend = tier && free_b < tier->free_floor() + room;
-    if (lend) {
+    const bool borrow = tier && free_b < tier->free_floor() + room;
+    if (borrow) {
         if (cudaStreamSynchronize(stream_) != cudaSuccess || !m_.experts()->prompt_begin(stream_, err) ||
             cudaStreamSynchronize(stream_) != cudaSuccess)
             return {model::Status::Error, "mistral5: " + (err.empty() ? std::string("the session stream failed") : err)};
         tier->settle();
-        if (!tier->lend(room))
+        if (tier->partial_lend()) {
+            if (!tier->lend(room))
+                return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
+                                                  " MiB)"};
+        } else if (tier->main_card_homes() > 0) {
+            tier->shrink();
+        } else {
+            tier->lend_all();
+        }
+        tier->settle();
+        const auto status = core::gpu_mem_info(&free_b, &total_b);
+        if (status != cudaSuccess || free_b < tier->free_floor() + room) {
+            if (status != cudaSuccess) (void) cudaGetLastError();
+            if (!prompt_->restore_tier(stream_, err)) return {model::Status::Error, "mistral5: " + err};
+            if (status != cudaSuccess) return {model::Status::Error, "mistral5: cannot query free memory for the image encoder"};
             return {model::Status::Error, "mistral5: no room on the card for the image encoder (" + std::to_string(room >> 20) +
-                                              " MiB)"};
+                                              " MiB, " + std::to_string(free_b >> 20) + " MiB free)"};
+        }
     }
     const bool encoded = enc.encode(data, bytes, brk.data(), end.data(), rows, n_rows, err);
-    if (lend) {
+    if (borrow) {
         std::string rerr;
-        if (!tier->reclaim(rerr, true)) return {model::Status::Error, "mistral5: " + rerr};
-        tier->grow();
-        if (!m_.experts()->prompt_begin(stream_, rerr) || cudaStreamSynchronize(stream_) != cudaSuccess)
-            return {model::Status::Error, "mistral5: " + rerr};
+        if (!prompt_->restore_tier(stream_, rerr)) return {model::Status::Error, "mistral5: " + rerr};
     }
     if (!encoded) return {model::Status::Error, "mistral5: " + err};
     grid = {};
@@ -245,6 +263,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
     bool windows = false;
+    prompt_->ride(0);   // a picture's rows are chunks of their own
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};

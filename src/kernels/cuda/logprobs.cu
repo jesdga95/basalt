@@ -15,30 +15,38 @@ constexpr int kMaxVocab = 1 << 20;              // the widest head the merge's s
 
 // the better of two (value, id) entries: the larger value, ties to the lower id
 __device__ __forceinline__ bool better(float v, int i, float bv, int bi) { return v > bv || (v == bv && i < bi); }
-// ranked after (pv, pi): what the next argmax round may take
-__device__ __forceinline__ bool after(float v, int i, float pv, int pi) { return v < pv || (v == pv && i > pi); }
 
 // The block's best (value, id) of every thread's own `bv`/`bi`: within each warp, then across the warps through shared
 // memory. Every thread gets the result.
 __device__ void block_best(float& bv, int& bi, float* s_v, int* s_i, int tid) {
-    for (int o = 16; o > 0; o >>= 1) {
-        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-        if (better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
-    }
+    // Match equal scores (including the two zeros) by id, but keep the chosen score's original bits.
+    const auto best = [](float& v, int& id) {
+        const int bits = __float_as_int(v);
+        const int key = bits < 0 ? -(bits & 0x7fffffff) : bits;
+        const int mx = __reduce_max_sync(0xffffffffu, key);
+        const int win = __reduce_min_sync(0xffffffffu, key == mx ? id : 0x7fffffff);
+        const unsigned mask = __ballot_sync(0xffffffffu, key == mx && id == win);
+        v = __shfl_sync(0xffffffffu, v, __ffs(mask) - 1);
+        id = win;
+    };
+    best(bv, bi);
     if ((tid & 31) == 0) { s_v[tid >> 5] = bv; s_i[tid >> 5] = bi; }
     __syncthreads();
-    bv = s_v[0];
-    bi = s_i[0];
-    for (int w = 1; w < kWarps; ++w)
-        if (better(s_v[w], s_i[w], bv, bi)) { bv = s_v[w]; bi = s_i[w]; }
+    bv = s_v[tid % kWarps];
+    bi = s_i[tid % kWarps];
+    best(bv, bi);
     __syncthreads();
 }
 
 // chunk `chunk` of row `row`: its max, the sum of exp(x - max) and its `top` likeliest entries (raw logits)
 __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_vocab, int top, float* __restrict__ scratch, int chunk,
                             int row, int tid) {
-    __shared__ float s_x[kLogprobChunk];
+    // Keep the logits in registers. Each round clears one bit in the winning thread.
+    static_assert(kLogprobChunk % kThreads == 0);
+    constexpr int kItems = kLogprobChunk / kThreads;
+    static_assert(kItems <= 32);
+    float x[kItems];
+    unsigned live = 0;
     __shared__ float s_v[kWarps];
     __shared__ int s_i[kWarps];
     __shared__ double s_d[kWarps];
@@ -46,16 +54,24 @@ __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_
     const int n = min(kLogprobChunk, n_vocab - i0);
     const float* src = logits + (size_t) row * (size_t) ld + i0;
     float mx = -INFINITY;
-    for (int i = tid; i < n; i += kThreads) { s_x[i] = src[i]; mx = fmaxf(mx, s_x[i]); }
+#pragma unroll
+    for (int k = 0; k < kItems; ++k) {
+        const int i = tid + k * kThreads;
+        x[k] = i < n ? src[i] : -INFINITY;
+        mx = fmaxf(mx, x[k]);
+        if (i < n) live |= 1u << k;
+    }
     float bv = mx;
     int bi = 0;
     block_best(bv, bi, s_v, s_i, tid);   // (the max; the ids are not read)
     mx = bv;
     double sum = 0.0;
     if (isfinite(mx)) {
-        for (int i = tid; i < n; i += kThreads) sum += (double) expf(s_x[i] - mx);
+#pragma unroll
+        for (int k = 0; k < kItems; ++k) sum += (double) expf(x[k] - mx);
     } else if (mx > 0.0f) {
-        for (int i = tid; i < n; i += kThreads) sum += s_x[i] == mx ? 1.0 : 0.0;
+#pragma unroll
+        for (int k = 0; k < kItems; ++k) sum += x[k] == mx ? 1.0 : 0.0;
     }
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     if ((tid & 31) == 0) s_d[tid >> 5] = sum;
@@ -67,20 +83,20 @@ __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_
         part[0] = mx;
         reinterpret_cast<double*>(part)[1] = total;
     }
-    float pv = INFINITY;
-    int pi = -1;
     for (int j = 0; j < top; ++j) {
         bv = -INFINITY;
         bi = 0x7fffffff;
-        for (int i = tid; i < n; i += kThreads)
-            if (after(s_x[i], i0 + i, pv, pi) && better(s_x[i], i0 + i, bv, bi)) { bv = s_x[i]; bi = i0 + i; }
+#pragma unroll
+        for (int k = 0; k < kItems; ++k) {
+            const int id = i0 + tid + k * kThreads;
+            if ((live & (1u << k)) && better(x[k], id, bv, bi)) { bv = x[k]; bi = id; }
+        }
         block_best(bv, bi, s_v, s_i, tid);
+        if (bi < n_vocab && (bi - i0) % kThreads == tid) live &= ~(1u << ((bi - i0) / kThreads));
         if (tid == 0) {
             reinterpret_cast<int*>(part)[4 + j] = bi;
             part[4 + kLogprobMaxTop + j] = bv;
         }
-        pv = bv;
-        pi = bi;
     }
 }
 
@@ -133,19 +149,27 @@ __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_
     __syncthreads();
     const double lse = s_lse;
     const double inf_lp = s_inf_lp;
-    const int nk = nc * top;   // candidates: `top` per chunk (a short last chunk pads with -inf)
-    float pv = INFINITY;
-    int pi = -1;
+    // Each chunk already ranks its candidates. Compare just the heads of the lists and advance
+    // the winner. A list can advance at most j times before round j, including a short padded list.
+    constexpr int kLists = (kMaxVocab + kThreads * kLogprobChunk - 1) / (kThreads * kLogprobChunk);
+    int next[kLists] = {};
     for (int j = 0; j < top; ++j) {
         bv = -INFINITY;
         bi = 0x7fffffff;
-        for (int k = tid; k < nk; k += kThreads) {
-            const float* part = parts + (size_t) (k / top) * kPart;
-            const int id = reinterpret_cast<const int*>(part)[4 + k % top];
-            const float v = part[4 + kLogprobMaxTop + k % top];
-            if (id < n_vocab && after(v, id, pv, pi) && better(v, id, bv, bi)) { bv = v; bi = id; }
+#pragma unroll
+        for (int l = 0; l < kLists; ++l) {
+            const int c = tid + l * kThreads;
+            if (c < nc) {
+                const float* part = parts + (size_t) c * kPart;
+                const int id = reinterpret_cast<const int*>(part)[4 + next[l]];
+                const float v = part[4 + kLogprobMaxTop + next[l]];
+                if (id < n_vocab && better(v, id, bv, bi)) { bv = v; bi = id; }
+            }
         }
         block_best(bv, bi, s_v, s_i, tid);
+#pragma unroll
+        for (int l = 0; l < kLists; ++l)
+            if (bi / kLogprobChunk == tid + l * kThreads) ++next[l];
         if (tid == 0) {
             const bool real = bi < n_vocab;
             reinterpret_cast<int*>(o)[2 + 2 * j] = real ? bi : -1;
@@ -159,8 +183,6 @@ __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_
                 o[3 + 2 * j] = -INFINITY;
             }
         }
-        pv = bv;
-        pi = bi;
     }
 }
 

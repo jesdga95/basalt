@@ -2,6 +2,7 @@
 #include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 
 namespace basalt::spec {
@@ -16,8 +17,8 @@ uint64_t mix(uint64_t x) {
 }
 }  // namespace
 
-SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)) {
+SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens, int fill_cap)
+    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match_, max_match)), fill_cap_(std::max(1, fill_cap)) {
     while (max_cap_ < capacity_tokens * 2) max_cap_ <<= 1;   // load factor <= 0.5 at the nominal capacity
     size_t cap = std::min(max_cap_, kFirstCap);
     table_.assign(cap, Slot{});
@@ -73,6 +74,7 @@ bool SuffixDrafter::sync_and_append(const int32_t* tokens, size_t n, int32_t pic
     // Keep an ordinary extension cheap. Below capacity, equal histories retain the same positions regardless of table size.
     if ((!extend || hist_.empty()) && prepared != nullptr && n < max_cap_ / 2 &&
         min_match_ == prepared->min_match_ && max_match_ == prepared->max_match_ && max_cap_ == prepared->max_cap_ &&
+        fill_cap_ == prepared->fill_cap_ &&
         !prepared->hist_.empty() && prepared->hist_.size() - 1 == n && prepared->hist_.back() == pick &&
         (n == 0 || std::memcmp(prepared->hist_.data(), tokens, n * sizeof(int32_t)) == 0)) {
         *this = *prepared;
@@ -267,6 +269,112 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
     int k = 0;
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = at(q);
     return k;
+}
+
+// Look for a repeated layout in committed output. At least half the positions must be identical in
+// three successive blocks. Others can repeat over a longer cycle or advance in equal
+// integer steps. Stop at the first unknown piece, including a tokenizer boundary.
+int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
+                                  const std::function<std::string_view(int32_t)>& bytes,
+                                  const std::function<int32_t(std::string_view)>& piece) const {
+    constexpr int max_stride = 256;   // bound the search independently of context length
+    constexpr int max_cycle = 4;
+    const int n = (int) std::min({generated, hist_.size(), (size_t) max_stride * 2 * max_cycle});
+    if (n < 3 * LONG_ORDER || cap < LONG_ORDER) return 0;
+    const int32_t* end = hist_.data() + hist_.size();
+    if (bytes(end[-1]).empty()) return 0;
+    auto number = [&](int32_t token, uint32_t& value) {
+        const std::string_view s = bytes(token);
+        if (s.empty() || (s.size() > 1 && s.front() == '0')) return false;
+        const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
+        return r.ec == std::errc{} && r.ptr == s.data() + s.size();
+    };
+    // Some tokenizers split every decimal digit. Advance a fixed-width counter
+    // as one number so a carry can change a previously constant column.
+    auto digit = [&](int32_t token) {
+        const std::string_view s = bytes(token);
+        return s.size() == 1 && s[0] >= '0' && s[0] <= '9' ? s[0] - '0' : -1;
+    };
+    auto digit_run = [&](const int32_t* col, int stride, int k) {
+        if (digit(*col) < 0) return 0;
+        const int32_t* first = col;
+        const int32_t* last = col + 1;
+        while (first - 2 * stride > end - n && digit(first[-1]) >= 0) --first;
+        while (last < end && digit(*last) >= 0) ++last;
+        const int width = (int) (last - first);
+        if (width < 2 || width > 9 || last == end || first - 2 * stride == end - n) return 0;
+        int value[3] = {};
+        for (int row = 0; row < 3; ++row) {
+            const int32_t* r = first - row * stride;
+            if (digit(r[-1]) >= 0 || digit(r[width]) >= 0) return 0;
+            for (int i = 0; i < width; ++i) {
+                const int d = digit(r[i]);
+                if (d < 0 || (i == 0 && d == 0)) return 0;
+                value[row] = 10 * value[row] + d;
+            }
+        }
+        const int64_t step = value[0] - value[1];
+        if (step != value[1] - value[2]) return 0;
+        const int64_t next = value[0] + step * (1 + k / stride);
+        if (next < 0 || next > 999999999) return 0;
+        char digits[9];
+        const auto r = std::to_chars(digits, digits + sizeof digits, next);
+        if (r.ptr - digits != width) return 0;
+        const int count = std::min(cap - k, (int) (last - col));
+        for (int i = 0; i < count; ++i) {
+            const int32_t id = piece({digits + (col - first) + i, 1});
+            if (id < 0) return 0;
+            out[k + i] = id;
+        }
+        return count;
+    };
+    for (int stride = 2; stride <= std::min(n / 3, max_stride); ++stride) {
+        int changes = 0;
+        for (int i = 1; i <= stride; ++i) {
+            if (end[-i] == end[-i - stride] && end[-i] == end[-i - 2 * stride]) continue;
+            if (++changes > stride / 2) break;
+        }
+        if (changes > stride / 2) continue;
+        // A new field can shift the entire layout by a token. A run of mismatches at
+        // the tail invalidates that stride even while the older blocks still agree.
+        if (end[-1] != end[-1 - stride] && end[-2] != end[-2 - stride]) continue;
+        int k = 0;
+        for (; k < cap; ++k) {
+            const int32_t* col = end - stride + k % stride;
+            int32_t id = -1;
+            const int digits = digit_run(col, stride, k);
+            if (digits > 0) {
+                k += digits - 1;
+                continue;
+            }
+            // Require two full repetitions of a cycle (three observations for a constant).
+            for (int cycle = 1; cycle <= max_cycle; ++cycle) {
+                const int count = std::max(3, 2 * cycle);
+                if (count * stride > n) break;
+                int j = cycle;
+                while (j < count && col[-j * stride] == col[(cycle - j) * stride]) ++j;
+                if (j == count) {
+                    id = col[(k / stride % cycle + 1 - cycle) * stride];
+                    break;
+                }
+            }
+            if (id < 0) {
+                uint32_t a, b, c;
+                if (!number(col[0], a) || !number(col[-stride], b) || !number(col[-2 * stride], c)) break;
+                const int64_t step = (int64_t) a - b;
+                if (step != (int64_t) b - c) break;
+                const int64_t next = a + step * (1 + k / stride);
+                if (next < 0 || next > UINT32_MAX) break;
+                char digits[10];
+                const auto r = std::to_chars(digits, digits + sizeof digits, (uint32_t) next);
+                id = piece({digits, (size_t) (r.ptr - digits)});
+            }
+            if (id < 0 || bytes(id).empty()) break;
+            out[k] = id;
+        }
+        if (k >= LONG_ORDER) return k;
+    }
+    return 0;
 }
 
 }  // namespace basalt::spec
