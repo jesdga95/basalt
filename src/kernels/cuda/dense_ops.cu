@@ -84,8 +84,8 @@ void swiglu_scaled(const float* g, const float* u, const float* sg, const float*
 
 void swiglu_bf16(const float* g, const float* u, void* h, int64_t rows, int64_t width, int64_t ld_gu, void* stream) {
     if (rows <= 0) return;
-    launch_pdl(swiglu_bf16_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, (uint16_t*) h, rows,
-               width, ld_gu);
+    auto kernel = ld_gu == width ? swiglu_bf16_kernel<true> : swiglu_bf16_kernel<false>;
+    launch_pdl(kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, (uint16_t*) h, rows, width, ld_gu);
     check("swiglu_bf16");
 }
 

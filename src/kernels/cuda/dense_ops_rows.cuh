@@ -80,13 +80,13 @@ __global__ void swiglu_scaled_kernel(const float* g, const float* u, const float
 }
 
 // swiglu_scaled_kernel without scales, its rows as bf16 (bitwise swiglu_scaled then window_gemm's pack)
+template <bool Packed>
 __global__ void swiglu_bf16_kernel(const float* g, const float* u, uint16_t* h, int64_t rows, int64_t width, int64_t ld) {
     pdl_launch_dependents();
     pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * width) return;
-    int64_t src = i;
-    if (ld != width) src += (i / width) * (ld - width);
+    const int64_t src = Packed ? i : (i / width) * ld + i % width;
     const float gv = g[src] * 1.0f, uv = u[src] * 1.0f;
     h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(gv / (1.0f + expf(-gv)) * uv));
 }
