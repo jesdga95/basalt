@@ -32,6 +32,9 @@ void PromptPath::tiled_products(int l, const int32_t* ids, int rows, float* out,
     };
     bk::NativeExpertLayout layout = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(layout, g.clamp);
+    // The banks copy the tier's bytes as-is, including the down projection's layout.
+    layout.colmajor_down = m_.tier()->sparse_down();
+    layout.down_sectors = m_.tier()->fmt(l).down_sectors;
     // The regular hidden planes are idle here. Size each slice against the
     // actual scratch requirement and keep the projection tail for outputs.
     const size_t room = ExpertBufs::hidden_bytes(g, rows_);
