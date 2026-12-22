@@ -21,6 +21,8 @@
 // SOFTWARE.
 #pragma once
 
+#include "kernels/cuda/fp4_cvt.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
@@ -52,20 +54,27 @@ __device__ __forceinline__ uint32_t e4m3x2_to_h2(uint32_t codes, __half2 scale) 
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+__device__ __forceinline__ uint4 e4m3x8_to_h8(uint32_t w0, uint32_t w1, __half2 scale) {
+    uint32_t d0, d1, d2, d3;
+    kernels::e4m3x4_f16x2(w0, d0, d1);
+    kernels::e4m3x4_f16x2(w1, d2, d3);
+    const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&d0), scale);
+    const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&d1), scale);
+    const __half2 v2 = __hmul2(*reinterpret_cast<const __half2*>(&d2), scale);
+    const __half2 v3 = __hmul2(*reinterpret_cast<const __half2*>(&d3), scale);
+    return make_uint4(*reinterpret_cast<const uint32_t*>(&v0), *reinterpret_cast<const uint32_t*>(&v1),
+                      *reinterpret_cast<const uint32_t*>(&v2), *reinterpret_cast<const uint32_t*>(&v3));
+}
+
 __device__ __forceinline__ uint4 fp4x8_to_h8(uint32_t codes, __half2 scale) {
-    const uint32_t lo = codes & 0x0f0f0f0fu, hi = (codes >> 4) & 0x0f0f0f0fu;
-    const uint32_t l = ((lo & 0x07070707u) << 1) | ((lo & 0x08080808u) << 4);
-    const uint32_t h = ((hi & 0x07070707u) << 1) | ((hi & 0x08080808u) << 4);
-    const uint32_t a = __byte_perm(l, h, 0x5140), b = __byte_perm(l, h, 0x7362);
-    const __half2 k16k = __float2half2_rn(16384.0f);
-    uint32_t out[4];
+    uint32_t d[4];
+    kernels::e2m1x8_f16x2(codes, d);
 #pragma unroll
     for (int p = 0; p < 4; ++p) {
-        const uint32_t bits = __byte_perm(p < 2 ? a : b, 0u, (p & 1) ? 0x3424 : 0x1404);
-        const __half2 v = __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&bits), k16k), scale);
-        out[p] = *reinterpret_cast<const uint32_t*>(&v);
+        const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&d[p]), scale);
+        d[p] = *reinterpret_cast<const uint32_t*>(&v);
     }
-    return make_uint4(out[0], out[1], out[2], out[3]);
+    return make_uint4(d[0], d[1], d[2], d[3]);
 }
 
 }  // namespace basalt::models::deepseek41::mqa_tc

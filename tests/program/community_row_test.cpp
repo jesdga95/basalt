@@ -1,8 +1,7 @@
 // tests/program/community_row_test.cpp - a community run's file: the exact row text, the id and folder, the write and its overwrite,
 // and string escaping. CPU only.
 //   community_row_test                    the built-in cases
-//   community_row_test --apply DIR CASE   writes the case row's run file under DIR and prints its path (community_row_fix_test.py
-//                                         compares the file and its path with what tools/check_benchmarks.py spells)
+//   community_row_test --apply DIR CASE [ARGS]  writes the case row, optionally overriding engine_args, and prints its path
 //   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree); "-" reads paths from stdin
 //   community_row_test --dup FILE...      prints "I J" for each row file I that has the setup of an earlier one J (the first such J),
 //                                         for community_row_fix_test.py to compare with the checker; "-" reads paths from stdin
@@ -98,9 +97,10 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (argc == 4 && std::strcmp(argv[1], "--apply") == 0) {
+    if ((argc == 4 || argc == 5) && std::strcmp(argv[1], "--apply") == 0) {
         std::string err;
-        const CommunityRow r = std::strcmp(argv[3], "odd") == 0 ? odd_row() : plain_row();
+        CommunityRow r = std::strcmp(argv[3], "odd") == 0 ? odd_row() : plain_row();
+        if (argc == 5) r.engine_args = argv[4];
         CommunityEdit edit;
         if (!community_write_run(argv[2], r, err, &edit)) {
             std::printf("community_row: %s\n", err.c_str());
@@ -186,6 +186,7 @@ int main(int argc, char** argv) {
         check(community_write_run(dir, r, err, &e2) && e2.replaced && e2.notes.empty(), "overwriting a run reports it", err);
         CommunityRow again = plain_row();
         again.submitter = "TESTER"; again.decode_tps = 99.9;
+        again.ram_gib = 63.8; again.gpus[0].vram_gib = 31.9;   // the file and id use whole GiB
         CommunityEdit e3;
         text.clear();
         check(community_write_run(dir, again, err, &e3) && e3.replaced && e3.notes == r.notes && e3.path == e2.path && read_all(e3.path.c_str(), text) &&
