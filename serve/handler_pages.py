@@ -309,9 +309,15 @@ def page_routes(router, shared):
                     if not req.get("confirm"):
                         return self._json(200, m.delete_plan(name))
                     stem = manage.pack_stem(name)
+                    parked = () if router.cache is None else router.cache.keys()
                     for s in router.services:
-                        model_path = getattr(s.engine, "model_path", None)
-                        if model_path and manage.pack_stem(Path(model_path).name) == stem:
+                        eng = getattr(s, "engine", None)
+                        model_path = getattr(eng, "model_path", None)
+                        if not model_path or manage.pack_stem(Path(model_path).name) != stem:
+                            continue
+                        alive = getattr(eng, "alive", None)
+                        if (alive and alive()) or getattr(eng, "asleep", False) is True \
+                                or s in parked or router.primary.get(s, s) in parked:
                             return self._json(409, {"error": {"message":
                                 f"{s.model} is loaded or parked; unload it first, then delete"}})
                     return self._json(200, m.delete_pack(name))

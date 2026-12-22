@@ -18,6 +18,7 @@ let dirty = false, savedNote = null;   // unsaved edits, and the last save's cha
 let saveErr = null, restartErr = null; // what the server refused, shown beside the Save and Restart buttons
 let restarting = false;                // a restart was asked: the page waits for the server to come back
 let deleting = null;                   // a delete being confirmed: {file, step, plan}
+let delErr = null;                     // what the server refused about it, read inside the card
 let settingsSel = 0;                   // which model entry the settings tab edits
 let pending = [];                      // saved changes that wait for the restart to take effect
 let unreg = null;                      // an unregister armed for its second click: {alias, until}
@@ -135,8 +136,13 @@ function deleteCard() {
   }
   return `<div class="mgr-callout danger"><b>${esc(BTI18N.t("manage.deleteSure", { name: deleting.file }))}</b>
     <p>${esc(plan.alias ? BTI18N.t("manage.deleteAndEntry", { alias: plan.alias }) : BTI18N.t("manage.deleteOnlyFiles"))}</p>
+    ${delErr ? `<p class="mgr-err">${esc(delErr)}</p>` : ""}
     <div class="mgr-acts"><button type="button" class="btn danger" data-do="del-yes">${esc(BTI18N.t("manage.deleteForever"))}</button>
       <button type="button" class="btn q" data-do="del-no">${esc(BTI18N.t("manage.deleteKeep"))}</button></div></div>`;
+}
+function showCard() {
+  const c = $("#mgr-catalog .mgr-callout");          // the asks render at the pane's top: bring them to a thumb's reach
+  if (c && c.scrollIntoView) c.scrollIntoView({ block: "center", behavior: "smooth" });
 }
 function drawCatalog() {
   const el = $("#mgr-catalog");
@@ -386,26 +392,29 @@ async function refreshConfig() {
 async function delPlan(file) {
   if (deleting) return;
   deleting = { file, step: 1, plan: null };
+  delErr = null;
   tab = "catalog";
   document.querySelectorAll("#mgr-tabs [data-t]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.t === "catalog")));
   ["installed", "catalog", "settings"].forEach(n => { $(`#mgr-${n}`).hidden = n !== "catalog"; });
   drawCatalog();
+  showCard();
   try {
     const plan = await post("api/manage/delete", { file });
     deleting = deleting && deleting.file === file ? { file, step: 1, plan } : deleting;
   } catch (err) { deleting = null; packsErr = err.message; }
   drawCatalog(); drawInstalled(); drawFoot();
+  showCard();
 }
 async function delGo(file, step) {
   if (!deleting || deleting.file !== file) return;
-  if (step === 1) { deleting.step = 2; drawCatalog(); return; }
+  if (step === 1) { deleting.step = 2; delErr = null; drawCatalog(); showCard(); return; }
   try {
     const out = await post("api/manage/delete", { file, confirm: true });
-    deleting = null;
+    deleting = null; delErr = null;
     pending = out.changed || []; savedNote = pending.length ? { changed: pending } : null;
     packs = null;
     await refreshCatalog(); refreshConfig();
-  } catch (err) { deleting = null; packsErr = err.message; drawCatalog(); drawFoot(); }
+  } catch (err) { delErr = err.message; drawCatalog(); drawFoot(); showCard(); }
 }
 
 /* the alias the register form starts from: the pack's name, free among the configured models */

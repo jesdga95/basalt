@@ -311,6 +311,34 @@ async function main() {
     assert.ok(html.includes("data-do=\"restart\""), "the button stays for the retry");
   }
 
+  // ---- a delete the server refuses keeps the card and reads the refusal inside it (it used to vanish with the pane)
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    const orig = t.ctx.fetch;
+    t.ctx.fetch = async (url, opts = {}) => {
+      if (url === "api/manage/delete" && opts.body && JSON.parse(opts.body).confirm)
+        return { ok: false, status: 409, json: async () => ({ error: { message: "qwen4-35b-a3b is loaded or parked; unload it first, then delete" } }) };
+      return orig(url, opts);
+    };
+    t.click({ do: "del", file: "Q-NVFP4.basalt" });
+    await t.settle(); await t.settle(); await t.settle();
+    t.click({ do: "del-yes" });
+    await t.settle();
+    t.click({ do: "del-yes" });
+    await t.settle(); await t.settle(); await t.settle();
+    const html = t.getEl("#mgr-catalog").innerHTML;
+    assert.ok(html.includes("loaded or parked"), "the refusal reads inside the card");
+    assert.ok(html.includes('data-do="del-yes"'), "the card stays for the retry");
+    assert.ok(t.ctx.mgr.deleting(), "the walk is not silently dropped");
+    t.ctx.fetch = orig;                                  // the condition clears: the retry goes out
+    t.click({ do: "del-yes" });
+    await t.settle(); await t.settle(); await t.settle();
+    assert.ok(t.sent.some(([p, b]) => p === "api/manage/delete" && b.confirm), "the retry's confirm went out");
+    assert.ok(!t.ctx.mgr.deleting(), "the walk completes once the server allows it");
+  }
+
   console.log("Web manage view: passed");
 }
 
