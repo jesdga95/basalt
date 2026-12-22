@@ -10,6 +10,7 @@
 #include "basalt/kernels/cpu/iq1_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
+#include "basalt/kernels/cpu/kq_avx512.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
@@ -39,6 +40,7 @@ bool nvfp4_512_fits(int, int) noexcept { return false; }
 bool nvfp4_256_fits(int, int) noexcept { return false; }
 bool mxfp4_512_fits(int, int) noexcept { return false; }
 bool kq256_supported(int) noexcept { return false; }
+bool kq512_supported(int) noexcept { return false; }
 
 // ---- the kernels: never reached ----
 void quantize_q8_K_avx512(const float*, void*, int64_t) { absent("quantize_q8_K_avx512"); }
@@ -117,6 +119,7 @@ void kq256_rows_base(int, const uint8_t*, size_t, int, const void* const*, int, 
 void kq256_rows_vnni(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     absent("kq256_rows_vnni");
 }
+void kq512_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) { absent("kq512_rows"); }
 
 namespace exl3_detail {
 void rows_avx2(int, const uint8_t*, int, const Exl3Act* const*, int, float* const*, int, int) { absent("exl3 rows_avx2"); }
