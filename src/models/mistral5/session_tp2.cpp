@@ -787,7 +787,6 @@ bool Session::forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int hea
     keep_h_[slot] = keep_mode;
 
     const int64_t keys = keys_of(pos0 + rows - 1);
-    lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     // both ranks or neither: the split head's all-max is an epoch of the pair's ring
     const bool use_vhead = head > 0 && !exact_logits && m_.vproxy(0) && m_.vproxy(1) && vhead_scr_[0] &&
                            vhead_scr_[1] && bk::mx_vhead_supported(g_.n_embd, (int) m_.head(0).rows, head) &&
