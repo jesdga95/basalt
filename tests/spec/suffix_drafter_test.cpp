@@ -34,6 +34,35 @@ void unit_tests() {
         d.append(0);
         check(!d.propose_series(d.size(), 16, out, bytes, piece), "a break in the pattern leaves no pending proposal");
     }
+    {   // Only the first field varies. The sequence 13, 51, 17 has no constant step.
+        const std::string_view pieces[] = {"", "13", "51", "17", "99", "11", "a", "b", "c", "d", "e", "f", "g", ","};
+        auto bytes = [&](int32_t id) { return pieces[id]; };
+        auto piece = [](std::string_view) { return -1; };
+        auto next = [&](const std::vector<int32_t>& prompt, bool enabled = true, size_t generated = 24) {
+            SuffixDrafter d;
+            d.append(prompt.data(), prompt.size());
+            for (int i = 1; i <= 3; ++i) {
+                const int32_t row[] = {i, 6, 7, 8, 9, 10, 11, 12};
+                d.append(row, 8);
+            }
+            int32_t out[16] = {};
+            const int n = d.propose_series(generated, 15, out, bytes, piece, enabled);
+            check(out[15] == 0 && d.size() == prompt.size() + 24, "a prompt lookup respects the budget and leaves history intact");
+            return std::vector<int32_t>(out, out + n);
+        };
+        const std::vector<int32_t> want{4, 6, 7, 8, 9, 10, 11, 12};
+        check(next({1, 13, 2, 13, 3, 13, 4, 13, 5}) == want && next({1, 2, 3, 4}, false).empty(),
+              "an enabled lookup follows one irregular number, then stops before the next");
+        check(next({1, 2, 3, 4, 1, 2, 3, 4}) == want && next({1, 2, 3, 4, 1, 2, 3, 5}).empty(),
+              "all occurrences must agree on the next number");
+        check(next({1, 2, 0, 3, 4}).empty() && next({1, 2, 3}).empty() && next({1, 2, 3, 4}, true, 29).empty(),
+              "a match cannot cross a control token or use generated tokens as prompt evidence");
+        std::vector<int32_t> prompt{1, 2, 3, 4};
+        prompt.resize(2048, 6);
+        check(next(prompt) == want, "the first token of the prompt tail is eligible");
+        prompt.push_back(6);
+        check(next(prompt).empty(), "older prompt tokens are outside the scan");
+    }
     {
         SuffixDrafter d;
         const int32_t cycle[] = {1, 2, 3, 4};
