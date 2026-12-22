@@ -391,7 +391,7 @@ bool expert_layout_halve_ff(std::string& err) {
 
 // ---- the column-major MXFP4 W_down (mxfp4_avx512.hpp): plain bytes, so every build has it ----
 bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept {
-    constexpr int kMaxN = 16384;   // the AVX-512 sparse rows' per-token column masks
+    constexpr int kMaxN = 16384;   // the sparse rows' per-token column masks
     return n_embd > 0 && n_ff > 0 && n_embd % 64 == 0 && n_ff % 32 == 0 && n_embd <= kMaxN && n_ff <= kMaxN;
 }
 
