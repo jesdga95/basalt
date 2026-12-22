@@ -648,6 +648,7 @@ void test_gdp_scan_tc_tp2() {
             CK(cudaStreamSynchronize(st));
             const auto sr = d_sr.down(), stc = d_st.down(), oor = d_or.down(), oot = d_ot.down();
             if (rows == 17 || rows == 100) {   // fallback and tensor-core scans
+                CK(cudaMemsetAsync(d_or.p, 0xff, out_sz * sizeof(float), st));
                 m5::gdp_scan_tc_tp2(d_conv.p, d_ab.p, ld_ab, d_st0.p, d_st0.p, rows, s, d_or.p, st, d_scr.p, 64ull << 20);
                 CK(cudaStreamSynchronize(st));
                 const auto state = d_st0.down(), out = d_or.down();
