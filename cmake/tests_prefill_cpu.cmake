@@ -120,6 +120,10 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME prefill_hc_up_mix_test COMMAND prefill_hc_up_mix_test --no-bench)
   basalt_gpu_test(NAME prefill_hc_up_mix_a3b_test COMMAND prefill_hc_up_mix_test --a3b --no-bench)
   set_tests_properties(prefill_hc_up_mix_test prefill_hc_up_mix_a3b_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(prefill_norm_rope_test tests/models/qwen4exp/prefill/prefill_norm_rope_test.cpp)
+  target_link_libraries(prefill_norm_rope_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_norm_rope_test COMMAND prefill_norm_rope_test)
+  set_tests_properties(prefill_norm_rope_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the hc up product on 8-bit rows (FP8 and int8) fused with the mix, against a double-precision reference
   add_executable(prefill_hc_up_mix_q_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_q_test.cpp)
   target_link_libraries(prefill_hc_up_mix_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -379,6 +383,7 @@ if(BUILD_TESTING)
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
+  set_tests_properties(pool_stress pool_shared_test pool_native_test PROPERTIES SKIP_RETURN_CODE 77)
   # Inkling 2's GSQ-RCO expert types (IQ gate/up over Q2_0 / IQ4_NL down, softcapped SwiGLU) on the pool against a double
   # reference of the dequantized blob, and batch independence
   add_executable(inkling2_native_expert_cpu_parity tests/models/inkling2/native_expert_cpu_parity.cpp)
