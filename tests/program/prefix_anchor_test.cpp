@@ -42,6 +42,14 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
 }  // namespace
 
 int run_prefix_anchor_test() {
+    {
+        const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 6, 4, 5};
+        int64_t shared = -1;
+        const auto m = meet_held(prompt.data(), 5, held.data(), 4, true, bytes, &shared);
+        check(!m.held && shared == 2, "a refused continuation still reports its shared ID prefix");
+        meet_held(prompt.data(), 5, nullptr, 0, true, bytes, &shared);
+        check(shared == 0, "empty history clears the shared length");
+    }
     {   // the model wrote a, b; the prompt reads ab: the slot's ids stand for the prompt's
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 6};
         const HeldMeet m = meet(prompt, held);
