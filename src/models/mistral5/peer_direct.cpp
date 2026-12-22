@@ -261,7 +261,8 @@ struct PeerDirect::Impl {
         for (Side& s : sides) {
             auto it = s.graphs.find(rows);
             if (it == s.graphs.end()) {
-                if (s.graphs.size() >= kMaxGraphs) {   // the least recently launched goes (its last launch is done with: the exec's destroy waits)
+                // Evict the least recently launched graph. Its buffers stay alive until the side's stream drains.
+                if (s.graphs.size() >= kMaxGraphs) {
                     auto old = s.graphs.begin();
                     for (auto j = s.graphs.begin(); j != s.graphs.end(); ++j)
                         if (j->second.used < old->second.used) old = j;
