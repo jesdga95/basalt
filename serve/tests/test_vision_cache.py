@@ -411,7 +411,7 @@ class VisionCache(BothPaths):
         # file unverified on that path (cache[nkey][0].read_bytes()) lets the tampered bytes reach the combined file.
         for v in self.each_path():
             v.raw_keys = {}
-            v.normalize = lambda raw: b"norm:" + raw
+            v.normalize = lambda raw, max_pixels=0: b"norm:" + raw
             with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
                 v.encode(v.read(["img"], allowed=True))             # normalize once, cache under the normalized key
                 rkey, nkey = hashlib.sha256(b"img").hexdigest()[:32], hashlib.sha256(b"norm:img").hexdigest()[:32]
@@ -444,7 +444,7 @@ class VisionCache(BothPaths):
             for v in self.each_path():
                 with self.subTest(lost=lose.__name__):
                     v.raw_keys = {}
-                    v.normalize = lambda raw: b"norm:" + raw
+                    v.normalize = lambda raw, max_pixels=0: b"norm:" + raw
                     seen = handed(v)
                     with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
                         v.encode(v.read(["img"], allowed=True))
@@ -461,7 +461,7 @@ class VisionCache(BothPaths):
         v = dynamic()
         self.addCleanup(lambda: shutil.rmtree(v.dir, ignore_errors=True))
         v.raw_keys = {}
-        v.normalize = lambda raw: raw if raw == b"c" else b"norm:" + raw    # "c" comes as the engine reads it
+        v.normalize = lambda raw, max_pixels=0: raw if raw == b"c" else b"norm:" + raw    # "c" comes as the engine reads it
         kept = []
         with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
             v.encode(v.read(["a", "b", "c"], allowed=True))
@@ -469,7 +469,7 @@ class VisionCache(BothPaths):
             with v.lock:
                 v._forget(key("norm:b"))                    # "b" has to be normalized again
 
-            def meanwhile(raw):
+            def meanwhile(raw, max_pixels=0):
                 with v.lock, mock.patch.object(vision, "VISION_CACHE_BYTES", 0):
                     v._evict()                              # another request ends: all that is not pinned goes
                     kept.append((key("norm:a") in v.cache, key("c") in v.cache))
@@ -503,7 +503,7 @@ class VisionCache(BothPaths):
             v.raw_keys = {}
             norm_calls = []
 
-            def fake_norm(raw):
+            def fake_norm(raw, max_pixels=0):
                 norm_calls.append(raw)
                 return b"norm:" + raw
 
@@ -530,7 +530,7 @@ class VisionCache(BothPaths):
         v = sidecar()
         try:
             v.raw_keys = {}
-            v.normalize = lambda raw: b"norm:" + raw
+            v.normalize = lambda raw, max_pixels=0: b"norm:" + raw
             with mock.patch.object(vision, "load_image", side_effect=lambda src, allowed: src.encode()):
                 for i in range(300):
                     v.read([f"img-{i}"], allowed=True)
@@ -620,7 +620,7 @@ class ReadBefore(BothPaths):
         for v in self.each_path():
             v.raw_keys, calls = {}, []
 
-            def normalize(raw):
+            def normalize(raw, max_pixels=0):
                 calls.append(raw)
                 return b"norm:" + raw
             v.normalize = normalize
