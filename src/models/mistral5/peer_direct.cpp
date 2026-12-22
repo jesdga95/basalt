@@ -377,10 +377,7 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
     for (Impl::Side& s : p.sides) {
         if (!core::enable_peer_access_pair(p.main_dev, s.dev) ||
             !core::enable_peer_access_pair(s.dev, p.main_dev)) {
-            why = core::peer_access_disabled()
-                      ? "peer access disabled"
-                      : "cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev) +
-                            " cannot reach each other";
+            why = "cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev) + " cannot reach each other";
             return nullptr;
         }
         // The batched copy in the probe cannot run on the legacy null stream.

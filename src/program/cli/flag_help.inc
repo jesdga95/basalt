@@ -43,8 +43,6 @@
 "                       every layer and the others help), split (the layers are divided) or tensor\n"
 "  --gpu-share A,B,..   the cards' relative shares, one positive number per card in the order of --gpu\n"
 "                       (like 3,1); not with one card\n"
-"  --no-p2p             disable CUDA peer-to-peer GPU transfers; stage card-to-card copies through\n"
-"                       host memory\n"
 "  --gpu-plan           print the GPU choice as one JSON line and exit (no model needed)\n"
 "  --plan-reclaim-mib CARD:MIB,..  --gpu-plan: count this much more of each card as free, by --gpu number (like\n"
 "                       0:21504,1:3100): the memory of a running server the planned start replaces\n"

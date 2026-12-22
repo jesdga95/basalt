@@ -7,14 +7,6 @@
 
 namespace basalt::core {
 
-/// Explicitly disables or re-enables CUDA P2P peer access for this process (from `--no-p2p`).
-/// When disabled, `can_access_peer` and `enable_peer_access_pair` return false and `enable_peer_access`
-/// skips every pair so card-to-card copies stage through host memory.
-void set_peer_access_disabled(bool disabled);
-
-/// True when CUDA P2P peer access is disabled via `set_peer_access_disabled(true)` (`--no-p2p`).
-bool peer_access_disabled();
-
 /// Opts the ordered pair `from -> to` into CUDA peer access once per process and verifies data integrity over the
 /// link (`cudaMemcpyPeer` DMA in both directions plus direct UVA kernel read/write). If the integrity probe fails
 /// (e.g. silent PCIe/IOMMU corruption), peer access is immediately disabled for both directions of the pair, both
@@ -23,7 +15,7 @@ bool peer_access_disabled();
 bool enable_peer_access_pair(int from, int to);
 
 /// True iff ordered pair `from -> to` has verified peer access available. Returns false immediately for `from == to`,
-/// negative device indices, when P2P is disabled, or when the pair previously failed verification. For an untested
+/// negative device indices, or when the pair previously failed verification. For an untested
 /// pair, enables and verifies it once via `enable_peer_access_pair(from, to)`.
 bool can_access_peer(int from, int to);
 

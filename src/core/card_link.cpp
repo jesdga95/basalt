@@ -5,7 +5,6 @@
 #include "basalt/log.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -31,7 +30,6 @@ enum class PairState : uint8_t {
     Corrupt,
 };
 
-std::atomic<bool> g_explicit_disabled{false};
 std::mutex g_p2p_mu;
 std::map<std::pair<int, int>, PairState> g_pair_state;
 
@@ -262,7 +260,6 @@ void disable_pair_both_ways_locked(int a, int b) {
 bool enable_pair_locked(int from, int to, bool* driver_can) {
     if (driver_can != nullptr) *driver_can = false;
     if (from < 0 || to < 0 || from == to) return false;
-    if (peer_access_disabled()) return false;
 
     const auto it = g_pair_state.find({from, to});
     if (it != g_pair_state.end()) {
@@ -294,8 +291,8 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
         disable_pair_both_ways_locked(from, to);
         basalt::log::warn(
             "basalt",
-            "GPU %d <-> GPU %d: CUDA P2P integrity probe failed (%s); P2P disabled for this pair, using host-staged "
-            "transfers (--no-p2p skips probing)",
+            "GPU %d <-> GPU %d: the direct link failed its data check (%s); this pair copies through host memory "
+            "(on Linux, the kernel option iommu=pt can fix the link)",
             from, to, reason.c_str());
         return false;
     }
@@ -306,26 +303,8 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
 
 }  // namespace
 
-void set_peer_access_disabled(bool disabled) {
-    g_explicit_disabled.store(disabled, std::memory_order_relaxed);
-    if (!disabled) return;
-    std::lock_guard<std::mutex> lk(g_p2p_mu);
-    for (const auto& [pair, state] : g_pair_state) {
-        if (state == PairState::Verified) {
-            const OnDevice on_from(pair.first);
-            (void) cudaDeviceDisablePeerAccess(pair.second);
-            (void) cudaGetLastError();
-        }
-    }
-    g_pair_state.clear();
-}
-
-bool peer_access_disabled() {
-    return g_explicit_disabled.load(std::memory_order_relaxed);
-}
-
 bool enable_peer_access_pair(int from, int to) {
-    if (from < 0 || to < 0 || from == to || peer_access_disabled()) return false;
+    if (from < 0 || to < 0 || from == to) return false;
     std::lock_guard<std::mutex> lk(g_p2p_mu);
     return enable_pair_locked(from, to, nullptr);
 }
@@ -336,7 +315,7 @@ bool can_access_peer(int from, int to) {
 
 int enable_peer_access(int n, int& tried) {
     tried = 0;
-    if (n <= 1 || peer_access_disabled()) return 0;
+    if (n <= 1) return 0;
     int pairs = 0;
     std::lock_guard<std::mutex> lk(g_p2p_mu);
     for (int a = 0; a < n; ++a) {

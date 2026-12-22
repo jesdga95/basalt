@@ -352,11 +352,8 @@ bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, 
     const bool p2p = c01 && c10;
     if (force == "p2p") {
         if (!p2p) {
-            err = basalt::core::peer_access_disabled()
-                      ? "--diag-tensor-link p2p: peer access is disabled (--no-p2p)"
-                      : "--diag-tensor-link p2p: verified peer access is unavailable both ways between GPU " +
-                            std::to_string(dev0) + " and GPU " + std::to_string(dev1) + " (" +
-                            std::to_string((int) c01) + "/" + std::to_string((int) c10) + ")";
+            err = "--diag-tensor-link p2p: no verified peer access both ways between GPU " + std::to_string(dev0) +
+                  " and GPU " + std::to_string(dev1) + " (" + std::to_string((int) c01) + "/" + std::to_string((int) c10) + ")";
             return false;
         }
         link = TpLink::P2P;

@@ -1,5 +1,5 @@
-// tests/core/card_link_test.cpp - core::card_link peer access policy (--no-p2p), guard cases,
-// and (with `--gpu`) live CUDA probe kernel & multi-GPU disable/re-enable roundtrip.
+// tests/core/card_link_test.cpp - core::card_link invalid pairs, and (with `--gpu`) the probe
+// kernel and the cached state of a pair.
 #include "basalt/core/card_link.hpp"
 
 #include <cuda_runtime.h>
@@ -28,28 +28,13 @@ int main(int argc, char** argv) {
     const bool run_gpu = argc > 1 && std::strcmp(argv[1], "--gpu") == 0;
 
     if (!run_gpu) {
-        // Pure-CPU policy and invalid-pair guards (never touches CUDA devices or VRAM).
-        core::set_peer_access_disabled(false);
-        CHECK(!core::peer_access_disabled());
-
-        core::set_peer_access_disabled(true);
-        CHECK(core::peer_access_disabled());
-        int tried = -1;
-        CHECK(core::enable_peer_access(2, tried) == 0);
-        CHECK(tried == 0);
-        CHECK(!core::can_access_peer(0, 1));
-        CHECK(!core::enable_peer_access_pair(0, 1));
-
-        core::set_peer_access_disabled(false);
-        CHECK(!core::peer_access_disabled());
-
         // Degenerate / invalid pair guards (never touch CUDA devices).
         CHECK(!core::can_access_peer(0, 0));
         CHECK(!core::can_access_peer(-1, 0));
         CHECK(!core::can_access_peer(0, -1));
         CHECK(!core::enable_peer_access_pair(0, 0));
         CHECK(!core::enable_peer_access_pair(-1, 1));
-        tried = -1;
+        int tried = -1;
         CHECK(core::enable_peer_access(1, tried) == 0);
         CHECK(tried == 0);
 
@@ -62,7 +47,6 @@ int main(int argc, char** argv) {
     }
 
     // GPU mode: skip cleanly (77) when no CUDA GPU is available.
-    core::set_peer_access_disabled(false);
     int dev_count = 0;
     const cudaError_t ce = cudaGetDeviceCount(&dev_count);
     (void) cudaGetLastError();
@@ -98,7 +82,7 @@ int main(int argc, char** argv) {
     if (d_dst) (void) cudaFree(d_dst);
     if (d_src) (void) cudaFree(d_src);
 
-    // Multi-GPU verification & disable/re-enable roundtrip when 2+ GPUs are visible.
+    // Multi-GPU verification when 2+ GPUs are visible.
     if (dev_count >= 2) {
         int tried1 = 0;
         const int pairs1 = core::enable_peer_access(2, tried1);
@@ -109,21 +93,8 @@ int main(int argc, char** argv) {
         int tried2 = 0;
         CHECK(core::enable_peer_access(2, tried2) == pairs1);
         CHECK(tried2 == tried1);
-
-        core::set_peer_access_disabled(true);
-        CHECK(!core::can_access_peer(0, 1));
-        CHECK(!core::can_access_peer(1, 0));
-        int tried_off = -1;
-        CHECK(core::enable_peer_access(2, tried_off) == 0);
-        CHECK(tried_off == 0);
-
-        core::set_peer_access_disabled(false);
-        int tried3 = 0;
-        CHECK(core::enable_peer_access(2, tried3) == pairs1);
-        CHECK(tried3 == tried1);
     }
 
-    core::set_peer_access_disabled(false);
     if (g_fail) {
         std::fprintf(stderr, "card_link_test (gpu): %d failures\n", g_fail);
         return 1;
