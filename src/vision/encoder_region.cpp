@@ -5,10 +5,7 @@
 
 namespace basalt::vision {
 
-bool EncoderRegion::open(CudaEncoder& enc, int tokens, std::string& err) {
-    drop();
-    enc_ = &enc;
-    const size_t bytes = enc.arena_bytes(tokens);
+bool EncoderRegion::take(size_t bytes, const std::function<bool(void*, size_t)>& attach, int tokens, std::string& err) {
     if (lender_.room) {
         lent_ = true;
         if (!lender_.room(bytes, err)) return false;
@@ -16,10 +13,10 @@ bool EncoderRegion::open(CudaEncoder& enc, int tokens, std::string& err) {
     if (cudaMalloc(&region_, bytes) != cudaSuccess) {
         cudaGetLastError();
         region_ = nullptr;
-        err = "no device memory for the image encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
+        err = "no device memory for the media encoder (" + std::to_string((unsigned long long) (bytes >> 20)) + " MiB)";
         return false;
     }
-    if (!enc.attach(region_, bytes, tokens, err)) {
+    if (!attach(region_, bytes)) {
         drop();
         return false;
     }
@@ -29,7 +26,7 @@ bool EncoderRegion::open(CudaEncoder& enc, int tokens, std::string& err) {
 
 void EncoderRegion::drop() {
     if (!region_) return;
-    enc_->detach();
+    detach_();
     cudaFree(region_);
     region_ = nullptr;
     tokens_ = 0;

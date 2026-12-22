@@ -46,6 +46,7 @@ add_library(vision_core STATIC
   ${VISION_ROOT}/src/vision/ffmpeg_api.cpp
   ${VISION_ROOT}/src/vision/video.cpp
   ${VISION_ROOT}/src/vision/mrope_positions.cpp
+  ${VISION_ROOT}/src/vision/clip_file.cpp
   ${VISION_ROOT}/src/vision/mmproj.cpp
   ${VISION_ROOT}/src/vision/cpu_pool.cpp
   ${VISION_ROOT}/src/vision/encoder_cpu.cpp
