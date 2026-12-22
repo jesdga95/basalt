@@ -109,7 +109,7 @@ def page_routes(router, shared):
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "modalities": {"vision": svc.vision is not None, "video": svc.video_on()},
                      "models_autoload": hasattr(svc.engine, "restart"),
-                     "is_sleeping": not svc.loaded(), "chat_template_caps": dict(svc.dialect.caps)}
+                     "is_sleeping": not svc.loaded(), "chat_template_caps": {**svc.dialect.caps, **svc.effort_caps()}}
             if getattr(svc.engine, "model_path", None):
                 props["model_path"] = svc.engine.model_path
             build = router.build()
