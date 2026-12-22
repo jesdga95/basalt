@@ -514,8 +514,7 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
 void bench_idx_topk_depth(cudaStream_t st) {
     constexpr int kTop = 2048, kMaxRows = 4; constexpr int64_t kMaxDepth = 500000;
     std::vector<float> tailed((size_t) kMaxRows * kMaxDepth);
-    std::mt19937 rng(802);
-    std::lognormal_distribution<float> skew(0.0f, 0.7f);
+    std::mt19937 rng(802); std::lognormal_distribution<float> skew(0.0f, 0.7f);
     for (float& x : tailed) x = skew(rng);
     float* d_all[2] = {dev(rnd((size_t) kMaxRows * kMaxDepth, -10.f, 10.f, 801)), dev(tailed)};
     int32_t* d_sel = zeros<int32_t>((size_t) kMaxRows * kTop);
