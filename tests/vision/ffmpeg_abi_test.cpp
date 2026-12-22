@@ -47,6 +47,9 @@ int main() {
     eq(AV_PIX_FMT_P010LE, row->pix_fmt_p010, "AV_PIX_FMT_P010LE");
     eq(offsetof(AVHWDeviceContext, hwctx), row->hwdev_hwctx, "AVHWDeviceContext.hwctx");
     eq(offsetof(AVBufferRef, data), ff::kBufferData, "AVBufferRef.data");
+    eq(offsetof(AVFrameSideData, data), ff::kSideDataData, "AVFrameSideData.data");
+    eq(offsetof(AVFrameSideData, size), ff::kSideDataSize, "AVFrameSideData.size");
+    eq(AV_FRAME_DATA_DISPLAYMATRIX, ff::kDisplayMatrix, "AV_FRAME_DATA_DISPLAYMATRIX");
     eq(AV_PIX_FMT_YUV420P, ff::kPixFmtYuv420p, "AV_PIX_FMT_YUV420P");
     eq(AV_PIX_FMT_NV12, ff::kPixFmtNv12, "AV_PIX_FMT_NV12");
     eq(AV_PIX_FMT_YUV420P10LE, ff::kPixFmtYuv420p10, "AV_PIX_FMT_YUV420P10LE");

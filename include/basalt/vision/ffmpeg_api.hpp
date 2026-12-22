@@ -29,6 +29,7 @@ struct Ffmpeg {
     ff::av_dict_free_fn av_dict_free = nullptr;
     ff::av_log_set_level_fn av_log_set_level = nullptr;
     ff::av_frame_clone_fn av_frame_clone = nullptr;
+    ff::av_frame_get_side_data_fn av_frame_get_side_data = nullptr;
     ff::av_hwdevice_ctx_create_fn av_hwdevice_ctx_create = nullptr;
     ff::av_buffer_ref_fn av_buffer_ref = nullptr;
     ff::av_buffer_unref_fn av_buffer_unref = nullptr;
@@ -42,6 +43,7 @@ struct Ffmpeg {
     ff::av_find_best_stream_fn av_find_best_stream = nullptr;
     ff::av_read_frame_fn av_read_frame = nullptr;
     ff::avformat_close_input_fn avformat_close_input = nullptr;
+    ff::av_format_inject_global_side_data_fn av_format_inject_global_side_data = nullptr;   ///< null from FFmpeg 8 on
 
     ff::avcodec_version_fn avcodec_version = nullptr;
     ff::avcodec_alloc_context3_fn avcodec_alloc_context3 = nullptr;
