@@ -71,7 +71,13 @@ or another admission is waiting for a separate slot, a fresh short text prompt c
 Its first stop must be the turn checkpoint within `prompt_fold_turn_limit`. A window ends exactly at that checkpoint
 and the slot saves it before reading the reply header. Groups containing these prefix windows split at the model's
 preferred width for one slot (`round_rows(1)`) so the forced rows keep the same expert plan. With all experts
-resident the full batch still fits.
+resident the full batch still fits. A model can set the rows of one forced window (`prompt_fold_rows`; Mistral 5 uses
+its solo read's 16) and ask to fold only beside company (`prompt_fold_with_company`): the read then goes to the slot when
+the server says another request waits (`BGEN ... more=1`) or another slot still reads its prompt, and a request that
+arrives alone reads in one go as before. Only a read that goes to a batch slot folds, and only a prompt that the model's
+own read cuts into windows too (`prompt_fold_read_limit`; Mistral 5 returns the rows its read runs as windows, so a
+longer prompt keeps reading as chunks). A model whose forced rows' picks are never used (`prompt_fold_headless`) asks
+for no head on them, so a window made only of such rows skips the head.
 A tail past the turn checkpoint that fits the model's `first_window_rows` (`tail_in_first_window`) is not read apart: the
 first decode window holds it whole, its rows before the last forced and the last one giving the first token.
 

@@ -9,6 +9,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
@@ -925,6 +926,9 @@ void test_v8_spare_best_fit() {
     cache.close();
 }
 
+
+#include "file_expert_source_shared_test.inc"
+
 }  // namespace
 
 int main() {
@@ -944,6 +948,7 @@ int main() {
         test_v8_mixed_layout();
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
+        test_shared_complement_pool();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {
