@@ -43,6 +43,7 @@ from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
 from serve.engine.flags import flag_int, flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
+from serve.config_edit import ConfigEditor  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
@@ -702,6 +703,7 @@ def main() -> int:
                           Path(m.model).name if m.model else "basalt",
                           configured_max_context(cli_engine, file_engine))
                          for m, _, file_engine, cli_engine in settings])
+    shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots])
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)

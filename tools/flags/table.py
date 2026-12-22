@@ -18,15 +18,20 @@ TYPES = {
 }
 FLAG_KEYS = {
     "engine": {"value", "form", "eq", "parts", "type", "choices", "limit", "min", "min_models", "default", "error", "area",
-               "models", "except", "label", "short", "command"},
+               "models", "except", "label", "short", "command", "salty"},
     "bench": {"value", "form", "eq", "type", "choices", "default", "error", "forward", "section"},
     "launcher": {"value", "eq", "type", "path", "forward"},
     "server": {"value", "type", "action", "const", "choices", "max", "default", "default_none", "scope", "path",
-               "hidden", "forward"},
+               "hidden", "forward", "salty"},
 }
 FORMS = {"optional", "two", "list"}
 SCOPES = {"server", "entry", "model-entry", "command-line"}
 ACTIONS = {"switch", "append", "on-off", "optional"}
+# never `salty`: a value that names a file, a program, an address or a page, and the options that say who may use the server
+NOT_SALTY = re.compile(r"FILE|PATH|DIR|HOST|ORIGIN|URL|^P$")
+ACCESS = {"model", "alias", "engine-bin", "vision-exe", "host", "port", "web-host", "web-port", "api-key", "api-key-file",
+          "allowed-host", "cors-origin", "session-headers", "max-payload-mib", "image-url-host", "image-dir",
+          "image-remote-only", "totals-file", "tokenizer", "config", "debug", "exp"}
 DOC_KEYS = {"where", "binary", "type", "default", "text"}
 
 
@@ -77,6 +82,12 @@ def problems(table: dict, models: list[str]) -> list[str]:
                         out.append(f"{where}: {k} names {m}, which cmake/models.cmake does not build")
             if "models" in flag and "except" in flag:
                 out.append(f"{where}: models and except do not go together")
+            if "salty" in flag and (flag["salty"] is not True or key in ACCESS or key.startswith("diag-") or flag.get("path")
+                                    or flag.get("hidden") or flag.get("command") or flag.get("action") == "append"
+                                    or flag.get("scope") in ("command-line", "model-entry")
+                                    or NOT_SALTY.search(flag.get("value", ""))):
+                out.append(f"{where}: salty is true, and never on a flag that names a file, a program or an address, sets "
+                           "who may use the server, or is a diagnostic")
             if "scope" in flag and flag["scope"] not in SCOPES:
                 out.append(f"{where}: scope is one of {', '.join(sorted(SCOPES))}")
             if "action" in flag and flag["action"] not in ACTIONS:
