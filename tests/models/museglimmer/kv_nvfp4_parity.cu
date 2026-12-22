@@ -257,7 +257,7 @@ void decode(int rows, int window, int pos0) {
         ck(cudaDeviceSynchronize());
         std::snprintf(what, sizeof what, "decode INT8 a tree window's rows == alone: rows %d pos %d", rows, pos0);
         check(down(a16, on) == down(one, on), what);
-        cudaFree(dt), cudaFree(dtp);
+        cudaFree(dt), cudaFree(dtp), cudaFree(codes);
     }
     for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
                     (void*) a16, (void*) one})
