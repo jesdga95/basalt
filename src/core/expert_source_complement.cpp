@@ -434,8 +434,10 @@ bool FileExpertSource::plan_cache_complement(
 
     // Eligibility: packed sharing keeps the narrowing (explicit budget, no spares/exchanges requested);
     // canonical sharing (no explicit budget) backs every expert, so adaptive swaps need no spare place.
+    // A lend-only plan (packed bytes 0) is eligible too: an attacher's lend backing then costs no
+    // local RAM, and an owner is still held to the budget by the over-budget fallback below.
     const bool want_adaptive = spares_want_ > 0 || xstage_cap_ > 0;
-    bool shared_canonical = !share_group.empty() && (bytes > 0 || empty_deferred) && explicit_budget == 0;  // cleared by the fallbacks below
+    bool shared_canonical = !share_group.empty() && (bytes > 0 || lend || empty_deferred) && explicit_budget == 0;  // cleared by the fallbacks below
     const bool share_packed =
         !share_group.empty() && bytes > 0 && explicit_budget != 0 && !want_adaptive;
     const bool sharing = shared_canonical || share_packed;

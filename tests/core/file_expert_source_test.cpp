@@ -940,6 +940,7 @@ int main() {
         test_shared_packed_gate();
         test_shared_canonical_clears_victim_quota();
         test_shared_packed_fallback_sharing();
+        test_shared_canonical_lend_only_attach();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

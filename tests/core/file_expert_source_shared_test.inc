@@ -544,3 +544,83 @@ void test_shared_packed_fallback_sharing() {
     attacher_cache.close();
     owner.close();
 }
+
+// Canonical attachment with an empty packed complement: a replica whose cache already holds
+// every expert (packed bytes 0) and whose RAM budget backs no lend slot locally still attaches
+// to the owner's canonical region, so its prompt-lend slots are RAM-backed at no local cost.
+void test_shared_canonical_lend_only_attach() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 1;
+    constexpr int64_t experts = 8;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t24 = kStqPairTypeBase;
+    NativeFmt f24;
+    std::string err;
+    require(native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for lend-only attach test: " + err);
+    const uint64_t total = (uint64_t) f24.bytes * (uint64_t) experts;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t24 << ' ' << t24 << " 0 " << f24.bytes << ' ' << t24 << '\n';
+    for (int64_t e = 0; e < experts; ++e)
+        os << "e 0 " << e << ' ' << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    const bool lend_layout = expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward);
+    require(lend_layout, "could not load synthetic v8 layout for lend-only attach test: " + err);
+    create_experts(dir.path, total);
+
+    const std::string group = "fes_canon_lend_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    ScopedShareEnv env_guard(group);
+
+    FileExpertSource owner, attacher;
+    require(owner.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "lend-only owner FileExpertSource::open failed: " + err);
+    require(attacher.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "lend-only attacher FileExpertSource::open failed: " + err);
+    ExpertCache owner_cache, attacher_cache;
+    require(owner_cache.open(6, layers, experts, (int64_t) f24.bytes, err),
+            "lend-only owner cache open failed: " + err);
+    for (int64_t e = 0; e < 6; ++e) {
+        const int32_t sl = owner_cache.admit(0, (int32_t) e);
+        require(sl >= 0 && owner_cache.fill_slot(sl, owner.blob(0, (int32_t) e), nullptr, err, (int64_t) f24.bytes),
+                "lend-only owner cache fill failed: " + err);
+    }
+    const bool owner_pinned = owner.pin_cache_complement(owner_cache, err, /*pin=*/false, {}, -1, 0, 0);
+    require(owner_pinned, "lend-only owner pin failed: " + err);
+    require(owner.arena_kind() == ArenaKind::SharedCanonical && owner.complement_shared() &&
+                !owner.complement_shared_attached(),
+            "lend-only fixture must start from a canonical owner");
+    require(attacher_cache.open(experts, layers, experts, (int64_t) f24.bytes, err),
+            "lend-only attacher cache open failed: " + err);
+    for (int64_t e = 0; e < experts; ++e) {
+        const int32_t sl = attacher_cache.admit(0, (int32_t) e);
+        require(sl >= 0 && attacher_cache.fill_slot(sl, attacher.blob(0, (int32_t) e), nullptr, err, (int64_t) f24.bytes),
+                "lend-only attacher cache fill failed: " + err);
+    }
+    // No packed complement (every expert resident) and no local room (headroom swamps the budget):
+    // only the canonical attach can back the lent slots.
+    const bool attacher_pinned = attacher.pin_cache_complement(attacher_cache, err, /*pin=*/false, {},
+                                                               /*lend_from_slot=*/4, (uint64_t) 1 << 62, 0);
+    require(attacher_pinned, "lend-only attacher pin failed: " + err);
+    require(attacher.arena_kind() == ArenaKind::SharedCanonical && attacher.complement_shared_attached(),
+            "lend-only attacher must attach to the canonical region");
+    require(attacher.resident_lent_slots() == 4 && attacher.resident_backed_top() == 4,
+            "lend-only attacher must see its lent slots backed through the shared region");
+    for (int64_t e = 0; e < experts; ++e)
+        require(attacher.has_resident(0, (int32_t) e), "lend-only attacher must resolve every expert");
+    attacher.close();
+    attacher_cache.close();
+    owner.close();
+    owner_cache.close();
+}
