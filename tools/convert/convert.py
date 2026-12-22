@@ -909,8 +909,9 @@ def main():
             from_checkpoint(a)
             return
         if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
+            import checkpoint_ornith as O
             import checkpoint_qwen35moe as M
-            M.build(a, Job, fingerprint, die)
+            (O if O.stores_experts_one_by_one(Path(a.checkpoint)) else M).build(a, Job, fingerprint, die)
             return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)

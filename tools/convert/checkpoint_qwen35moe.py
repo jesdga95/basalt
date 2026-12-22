@@ -85,17 +85,7 @@ class MoePlan(Q.Plan):
         n_layers = int(tc["num_hidden_layers"])
         for layer, prefix in [(l, f"{LAYER_PREFIX}{l}.") for l in range(n_layers)] + \
                 ([(n_layers, MTP_PREFIX)] if int(tc.get("mtp_num_hidden_layers", 0)) == 1 else []):
-            names = tuple(prefix + k for k in EXPERT_KEYS)
-            if names[0] not in ck.t and prefix + "mlp.experts.0.gate_proj.weight" in ck.t:   # the experts one by one
-                for e in range(self.n_expert):
-                    for k, shape in (("gate_proj", (self.ff, self.hidden)), ("up_proj", (self.ff, self.hidden)),
-                                     ("down_proj", (self.hidden, self.ff))):
-                        ck.need(f"{prefix}mlp.experts.{e}.{k}.weight", "BF16", shape)
-                self.experts[layer] = prefix
-                continue
-            ck.need(names[0], "BF16", (self.n_expert, 2 * self.ff, self.hidden))
-            ck.need(names[1], "BF16", (self.n_expert, self.hidden, self.ff))
-            self.experts[layer] = names
+            self.experts[layer] = self._layer_experts(ck, prefix)
         super().__init__(ck, head)
         if self.ff % 64 or self.hidden % 64:
             raise S.ConvertError("NVFP4 expert rows must be whole 64-value blocks")
@@ -104,6 +94,19 @@ class MoePlan(Q.Plan):
         self.blob = -(-raw // BLOB_ALIGN) * BLOB_ALIGN
         self.pad = self.blob - raw
         self.n_layers = n_layers
+
+    def _layer_experts(self, ck, prefix):
+        """A layer's experts, checked: the fused tensors' names, or the layer's prefix when they are stored one by one."""
+        names = tuple(prefix + k for k in EXPERT_KEYS)
+        if names[0] not in ck.t and prefix + "mlp.experts.0.gate_proj.weight" in ck.t:
+            for e in range(self.n_expert):
+                for k, shape in (("gate_proj", (self.ff, self.hidden)), ("up_proj", (self.ff, self.hidden)),
+                                 ("down_proj", (self.hidden, self.ff))):
+                    ck.need(f"{prefix}mlp.experts.{e}.{k}.weight", "BF16", shape)
+            return prefix
+        ck.need(names[0], "BF16", (self.n_expert, 2 * self.ff, self.hidden))
+        ck.need(names[1], "BF16", (self.n_expert, self.hidden, self.ff))
+        return names
 
     def make_kv(self, name):
         tc = self.ck.text
