@@ -25,9 +25,15 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
-    const int B = dg.block, E = g_.n_embd;
+    const int E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     const bool tree = count == 1;
+    // A batch's blocks have the rows its longest ask needs, in steps of kBlockStep: eight slots that verify 7 drafts each take
+    // one pass, not two. The drafter keeps nearly all of its accepted length at a shorter block than it was trained on (DFlash,
+    // arXiv 2602.06036, table 8); the drafts change, never the output.
+    constexpr int kBlockStep = 8;
+    const int ask = tree ? dg.block - 1 : *std::max_element(n, n + count);
+    const int B = std::min(dg.block, (std::max(ask, 1) + kBlockStep) / kBlockStep * kBlockStep);
     struct Block {
         int slot, drafts, row;
     };
