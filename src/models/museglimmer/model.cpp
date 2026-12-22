@@ -60,6 +60,14 @@ uint64_t conv_host_bytes(const Geometry& g, int64_t context, KvType kv) {
     return n;
 }
 
+// The optional second buffer must leave room for the rest of the requested KV pool.
+bool staging_fits(uint64_t need, uint64_t free_b, const core::KvFloorPlan& plan, int64_t floor) {
+    if (need > free_b) return false;
+    if (floor == 0) return true;
+    const uint64_t bytes = plan.bytes(floor), held = plan.conv(plan.context);
+    return bytes <= held || bytes - held <= free_b - need;
+}
+
 }  // namespace
 
 void pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap, int l0, int l1) {
@@ -541,6 +549,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                             alloc_slots) +
                spare + vision_extra + kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows(), kv_host_vmm_);
     };
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
+    kv_floor_ = req.kv_floor;
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran, 0, -1, true, kv_host_vmm_);
+    floor_shapes_ = {floor_shape_};
     int alloc_slots = 0;
     kv_alias_prompt_ = false;
     kv_stage_slots_ = 0;
@@ -556,16 +569,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
                 kv_stage_slots_ = 1;
             }
         } else {
-            alloc_slots = one_conv_with(2) <= free_b ? 2 : 1;
+            alloc_slots = staging_fits(one_conv_with(2), free_b, floor_shape_.plan, kv_floor_) ? 2 : 1;
             kv_stage_slots_ = alloc_slots;
         }
     }
     const uint64_t one_conv = one_conv_with(alloc_slots);
-    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-    if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
-    kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran, 0, -1, true, kv_host_vmm_);
-    floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};
@@ -747,17 +755,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         const uint64_t sh = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
         return sh + c.reserve + conv;
     };
+    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
+                                                    core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
     const int alloc_slots = !kv_host_vmm ? 0
                           : (n_sess == 1 && prompt_aliases_two(g, want, kv)) ? 0
-                          : (need_with(2) <= free_b ? 2 : (n_sess == 1 ? 0 : 1));
+                          : (staging_fits(need_with(2), free_b, shape.plan, req.kv_floor) ? 2 : (n_sess == 1 ? 0 : 1));
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows, kv_host_vmm, alloc_slots);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l] && !kv_host_vmm) c.kv_per_token += 2 * cell_bytes(g, kv, false);
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows,
-                                                    core::vmm::supported() ? core::vmm::granularity() : 0, 0, -1, true, kv_host_vmm);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {

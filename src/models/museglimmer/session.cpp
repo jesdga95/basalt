@@ -19,11 +19,11 @@ Shared::~Shared() {
 namespace {
 
 // The forward's scratch of `R` rows, one allocation each through `a` (bytes -> pointer, null once one failed): what
-// Shared::init allocates and what attach_bytes counts. `blog`: the batch windows' logits; `head`: the head's rows (a split's
-// later card runs no head).
+// Shared::init allocates and what attach_bytes counts. A split's later card runs no head.
 template <class A>
-void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool head = true, bool drafter = false, bool has_stq = false,
+void lay_shared(Shared& s, const Geometry& g, int64_t R, int sessions, A&& a, bool head = true, bool drafter = false, bool has_stq = false,
                 bool mx8 = false, size_t kv_stage_bytes = 0, int kv_stage_slots = 0) {
+    const bool blog = head && sessions > 1;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.hd, QG = 2 * qd + 2 * (int64_t) g.n_kv * g.hd;
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     s.x = f(R * E), s.tmp = f(R * E), s.mlp = f(R * E), s.xn = f(R * E);
@@ -57,6 +57,8 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
         stq_decode_scratch_init(s.stq, p, (int) R, max_k, max_out);
     }
     if (kv_stage_bytes > 0 && kv_stage_slots > 0) {
+        // Ping-pong alternates layers. Each plane must hold every segment of the batch.
+        if (kv_stage_slots == 2 && sessions > 1) kv_stage_bytes *= (size_t) sessions;
         for (int i = 0; i < kv_stage_slots; ++i) {
             s.kv_k[i] = a(kv_stage_bytes);
             s.kv_v[i] = a(kv_stage_bytes);
@@ -98,10 +100,10 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
     const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     {
         Shared s;
-        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8, kv_stage,
+        lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions, count, true, use_draft, pack.has_stq, pack.mx8, kv_stage,
                    slots);
         if (sessions > 1)
-            lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8, 0, 0);   // the side scratch
+            lay_shared(s, g, kRows, 1, count, true, use_draft, pack.has_stq, pack.mx8, 0, 0);   // the side scratch
     }
     const int64_t stage_cells = (kv_host_vmm || kv != KvType::F16) ? context : 0;
     const size_t min_stage_bytes = (kv_host_vmm && sessions == 1) ? host_vmm_alias_bytes(g, context, kv) : 0;
@@ -122,7 +124,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq, mx8, kv_stage_bytes, kv_stage_slots);
+    lay_shared(s, g, window_rows(sessions), sessions, count, false, false, has_stq, mx8, kv_stage_bytes, kv_stage_slots);
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8));
 }
 
@@ -143,7 +145,7 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
     const int alloc_slots = alias ? 0 : n_slots;
     const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
     const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
+    lay_shared(*this, m.geo(), R, main || !head ? m.sessions() : 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
                alloc_slots);
     if (alias && m.kv_host_vmm()) {
         kv_alias_prompt = true;

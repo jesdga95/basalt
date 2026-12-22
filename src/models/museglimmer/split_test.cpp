@@ -478,6 +478,14 @@ int main() {
         // plan_split_memory queries window-GEMM residency, so run this check only when a CUDA device is present.
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) == cudaSuccess && ndev > 0) {
+            const auto staging = [&](int sessions, int buffers) {
+                return attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, buffers) -
+                       attach_bytes(ps, 196608, KvType::N4, sessions, false, kRows, true, 0);
+            };
+            // Each N4 plane takes 27 MiB per window, rounded once per allocation to 2 MiB pages.
+            check(staging(2, 2) == 4 * (54ull << 20), "each ping-pong buffer holds both 192K windows");
+            check(staging(1, 2) == 4 * (28ull << 20), "a single session needs one window per buffer");
+            check(staging(2, 1) == 2 * (28ull << 20), "the low-memory path keeps its one-window footprint");
             basalt::model::MemoryAsk ask;
             ask.req.gpus = c;
             ask.req.draft = false;

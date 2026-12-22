@@ -186,7 +186,7 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
         stage_host_kv(sk, st);
     };
     if (kv.at.n == 0) {
-        copy_one(kv.c[0].k, kv.c[0].v, base_k, base_v, pos, rows, cap_cells, dma_prefix);
+        copy_one(kv.c[0].k, kv.c[0].v, base_k, base_v, pos, rows, std::min(cap_cells, m.context()), dma_prefix);
         if (update_kv) {
             kv.c[0].k = base_k;
             kv.c[0].v = base_v;
