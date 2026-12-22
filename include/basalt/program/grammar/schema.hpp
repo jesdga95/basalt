@@ -31,6 +31,7 @@ struct ToolGrammarOptions {
     size_t max_permute = 6;          ///< required parameters are permuted up to this many; more keep the declared order
     bool multiple_calls = true;      ///< more than one call
     bool include_head = false;       ///< require call_head NAME call_join_end before the first call (eager forced choice)
+    bool take_head = false;          ///< the first call may come after its call_head NAME call_join_end (ToolForm::call_start)
     std::string answer_schema;       ///< a JSON schema: the root also takes one JSON value of it instead of calls
 };
 

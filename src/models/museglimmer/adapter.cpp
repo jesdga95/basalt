@@ -51,6 +51,7 @@ public:
         f.call_head = " to=";
         f.call_join = "<|eom|><|start|>assistant to=";
         f.call_join_end = "<|message|>";
+        f.call_start = "<atem";   // a tag that breaks off here (<atem<|message|>, <ateminvoke) never reaches the trigger
         return f;
     }
     // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.

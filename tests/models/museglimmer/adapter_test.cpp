@@ -54,6 +54,8 @@ int main(int argc, char** argv) {
           "the Atem call form names its trigger and raw-value close");
     check(tf.call_head == " to=" && tf.call_join == "<|eom|><|start|>assistant to=" && tf.call_join_end == "<|message|>",
           "a later call is a message of its own, after <|eom|>");
+    check(tf.call_start == "<atem" && tf.call_open.starts_with(tf.call_start) && tf.trigger.starts_with(tf.call_start),
+          "a call is held from its opening tag's first characters");
     check(a->reply_form().answer_header == " to=user<|message|>", "a JSON answer is held from the answer's message on");
     check(a->max_slots() > 1, "slots");
     {
