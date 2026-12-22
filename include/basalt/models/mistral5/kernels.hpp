@@ -257,14 +257,6 @@ void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, in
 void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
                  const int32_t* pos, int rows, int heads, float head_scale, const SdsaCache& c, float* qf, float* qw,
                  void* stream);
-/// kv_store and idx_prepare of a batch window's rows in one launch each, every row into its own session's cache: row r's
-/// cache bases are row_kv[r] (keys and values) and row_ik[r] (indexer keys); `c` gives the format and the cell stride, the
-/// same for every cache. Each row is the bits of the per-cache launches.
-void kv_store_rows(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const uint8_t* const* row_kv,
-                   const SdsaCache& c, void* stream);
-void idx_prepare_rows(const float* q, const float* kw, int64_t ld_kw, const float* k_norm, const float* k_bias, float eps,
-                      const int32_t* pos, int rows, int heads, float head_scale, const uint8_t* const* row_ik,
-                      const SdsaCache& c, float* qf, float* qw, void* stream);
 /// Bytes of key panels for `count` cached indexer rows (128-key tiles, 4224 uint32_t words per tile).
 constexpr size_t idx_panel_key_bytes(int count) {
     return count > 0 ? (size_t) ((count + 127) / 128) * 4224u * sizeof(uint32_t) : 0u;

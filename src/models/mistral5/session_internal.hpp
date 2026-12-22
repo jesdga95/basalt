@@ -106,8 +106,7 @@ struct BatchScratch {
     } dr;
     cudaEvent_t stage_ev[kStage] = {};
     const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_ik = nullptr;     // device [same][kBatchCap]: each row's indexer keys' cache (right after row_kv's)
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][2][...]: the staging of both tables
+    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)

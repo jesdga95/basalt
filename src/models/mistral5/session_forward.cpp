@@ -199,13 +199,8 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
                     w.qw + (size_t) r0 * g_.idx_heads, stream_);
     };
     if (segs_.empty() || state == -1) keys_of_rows(c, 0, rows);
-    else {   // every segment's rows in one launch each, each row to its own session's cache (the batch's row tables)
-        const SdsaCache& c0 = seg_cache(segs_[0], state);
-        const size_t li = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
-        kv_store_rows(w.proj + qd, w.proj + qd + g_.head_dim, ld, pos, rows, m_.batch().row_kv + li, c0, stream_);
-        idx_prepare_rows(w.iq, w.kw, kwr, s.k_norm, s.k_norm_b, g_.idx_eps, pos, rows, H, head_scale, m_.batch().row_ik + li, c0,
-                         w.qf, w.qw, stream_);
-    }
+    else
+        for (const Seg& sg : segs_) keys_of_rows(seg_cache(sg, state), sg.row0, sg.rows);
 }
 
 // The sparse attention of the rows' inputs `x` (positions `pos`, keys below `keys`) into `out`. In a batch window each

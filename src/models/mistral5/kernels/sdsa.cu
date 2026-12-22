@@ -783,8 +783,6 @@ void idx_prepare(const float* q, const float* kw, int64_t ld_kw, const float* k_
     check("idx_prepare");
 }
 
-#include "sdsa_store_rows.cuh"
-
 // The multiprocessors of the current device, which size a wide score launch.
 static int score_sm_count() {
     static std::atomic<int> cached[64];
