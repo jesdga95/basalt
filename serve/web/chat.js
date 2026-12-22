@@ -584,15 +584,13 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   }
   const clock = () => { const d = new Date(), p = x => String(x).padStart(2, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`; };
   const snapshot = () => chatSnapshot(chatSnapshotInput(BTBar.snapshot(), get("basalt.bench"), clock(), sending || target()));
-  const WIDE_ICON = [
-    '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3h3v3M13 3L9 7M6 13H3v-3M3 13l4-4"/></svg>',
-    '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M9 7h3V4M9 7l4-4M7 9H4v3M7 9l-4 4"/></svg>'
-  ];
+  // expand and collapse: the four corners of the window moving out or in, drawn like the plus and the cross beside them
+  const WIDE_PATH = ["M3 6V3h3M10 3h3v3M13 10v3h-3M6 13H3v-3", "M6 3v3H3M13 6h-3V3M10 13v-3h3M3 10h3v3"];
   function chrome() {
     root.classList.toggle("wide", S.wide);
     const wd = root.querySelector("[data-wide]"), wl = t(S.wide ? "chat.collapse" : "chat.expand");
-    wd.title = wl; wd.setAttribute("aria-label", wl); wd.setAttribute("aria-pressed", String(S.wide));
-    wd.innerHTML = WIDE_ICON[S.wide ? 1 : 0];
+    wd.title = wl; wd.setAttribute("aria-label", wl);
+    wd.querySelector("path").setAttribute("d", WIDE_PATH[S.wide ? 1 : 0]);   // the glyph changes in place, so a focused button keeps its focus
     buddy();                                          // Salty switched on or off: the ninja comes and goes with it
     const th = root.querySelector("[data-think]"), tl = t(S.think ? "chat.thinkOn" : "chat.thinkOff");
     th.title = tl; th.setAttribute("aria-label", tl);
@@ -708,6 +706,21 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (typeof BTBar !== "undefined") BTBar.refresh();
     if (S.open) { probeDocs(); chrome(); draw(); setTimeout(() => ta.focus(), 0); }
   }
+  // a phone-width window is already filled by the drawer, so there the wide state has nothing to change
+  const narrow = () => typeof matchMedia === "function" && matchMedia("(max-width: 420px)").matches;
+  // the drawer fills the window and back: the layout switches at once (no width animation), the log keeps its place (the newest
+  // line when it was at the end, else the turn at the top of the view) and the contents fade in once to hide the reflow
+  function setWide(v, focus) {
+    if (S.wide === v) return;
+    const top = log.getBoundingClientRect().top, near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+    const anchor = near ? null : [...log.children].find(c => c.getBoundingClientRect().bottom > top + 1);
+    const off = anchor ? anchor.getBoundingClientRect().top - top : 0;
+    S.wide = v; save(); chrome();
+    root.classList.remove("swap"); void root.offsetWidth; root.classList.add("swap");
+    if (near) log.scrollTop = log.scrollHeight;
+    else if (anchor && anchor.isConnected) log.scrollTop += anchor.getBoundingClientRect().top - log.getBoundingClientRect().top - off;
+    if (focus) ta.focus();
+  }
   function newChat() { ctl?.abort(); S.msgs = []; S.draft = ""; ta.value = ""; resize(); save(); chrome(); draw(); ta.focus(); }
 
   function build() {
@@ -716,7 +729,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     root.classList.toggle("wide", S.wide);
     root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="pk" hidden></span><span class="cx" hidden></span></span><span class="grow"></span>`
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
-      + `<button type="button" class="x wd" data-wide aria-pressed="${S.wide}" aria-label="${chatEsc(t(S.wide ? "chat.collapse" : "chat.expand"))}" title="${chatEsc(t(S.wide ? "chat.collapse" : "chat.expand"))}">${WIDE_ICON[S.wide ? 1 : 0]}</button>`
+      + `<button type="button" class="x wd" data-wide aria-label="${chatEsc(t(S.wide ? "chat.collapse" : "chat.expand"))}" title="${chatEsc(t(S.wide ? "chat.collapse" : "chat.expand"))}"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="${WIDE_PATH[S.wide ? 1 : 0]}"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
       + `<div class="buddy gone"><div class="bub"></div><button type="button" class="nin" data-buddy aria-label="Salty"><img src="web/salty.png" alt="" width="72" height="72"></button></div>`
@@ -738,7 +751,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
       else if (b.hasAttribute("data-new")) newChat();
-      else if (b.hasAttribute("data-wide")) { S.wide = !S.wide; save(); chrome(); }
+      else if (b.hasAttribute("data-wide")) setWide(!S.wide, e.detail > 0);
       else if (b.hasAttribute("data-think")) { S.think = !S.think; save(); chrome(); }
       else if (b.hasAttribute("data-ctx")) { if (!docsErr) { S.ctx = !S.ctx; save(); chrome(); } }
       else if (b.dataset.tl != null) { const m = S.msgs[+b.dataset.tl]; if (m) { m.open = !m.open; save(); draw(false); } }
@@ -758,8 +771,10 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       }
       if (e.key !== "Escape" || !S.open) return;
       if (picking) { pickMenu(false); return; }          // Escape shuts the menu first, then the drawer
+      if (S.wide && !narrow()) { setWide(false, !root.contains(document.activeElement)); return; }   // Escape leaves the wide window first, then closes the drawer
       setOpen(false);
     });
+    root.addEventListener("animationend", e => { if (e.animationName === "chswap") root.classList.remove("swap"); });
     // a click anywhere but the menu shuts it (the path was taken at dispatch: the button the click redrew still counts as inside)
     document.addEventListener("click", e => { if (picking && !e.composedPath().includes(root.querySelector(".pk"))) { picking = false; header(); } });
     resize();

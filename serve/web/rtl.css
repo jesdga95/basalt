@@ -46,7 +46,10 @@ html[dir="rtl"] .mon-caret { margin-left: 0; margin-right: 2px; }
 html[dir="rtl"] .mon-tools dl { padding-left: 0; padding-right: 18px; border-left: 0; border-right: 1px solid var(--line-soft); }
 html[dir="rtl"] #chat { right: auto; left: 0; border-left: 0; border-right: 1px solid var(--line); box-shadow: 18px 0 36px -14px rgba(0, 0, 0, .85); transform: translateX(-100%); }
 html[dir="rtl"] #chat.open { transform: none; }
-html[dir="rtl"] #chat.wide { inset: 0; border-right: 0; box-shadow: none; }
+@media (min-width: 421px) {
+  html[dir="rtl"] #chat.wide { right: 0; border-right: 0; box-shadow: none; }
+  html[dir="rtl"] #chat.wide .buddy { right: auto; left: calc(var(--chg) + 12px); }
+}
 html[dir="rtl"] #chat .x, html[dir="rtl"] .bnp .xb { margin-right: 0; margin-left: -6px; }
 html[dir="rtl"] #chat .x.nw, html[dir="rtl"] #chat .x.wd { margin-right: 0; margin-left: -8px; }
 html[dir="rtl"] #chat .pk .pp { left: auto; right: -12px; }

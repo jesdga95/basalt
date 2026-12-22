@@ -253,7 +253,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     num: (v, d) => v.toLocaleString(tag, { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 }),
   });
 
-  function bootChat({ initialMsgs = [], btLock, sessionStorage, onFetch } = {}) {
+  function bootChat({ initialMsgs = [], btLock, sessionStorage, onFetch, narrow = false, saved = {} } = {}) {
     const makeNode = (tag = "div") => {
       const classes = new Set(), attrs = {}, listeners = {};
       return {
@@ -279,7 +279,9 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
         hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
         addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
         dispatch(type, e) { for (const fn of listeners[type] || []) fn(e); },
-        focus() {},
+        focus() { active = this; },
+        getBoundingClientRect: () => ({ top: 0, bottom: 0 }),
+        contains(x) { return x === this || this.children.some(c => c.contains && c.contains(x)); },
         append(...xs) { xs.forEach(x => this.appendChild(x)); },
         appendChild(x) { x.parentElement = this; this.children.push(x); return x; },
         get lastElementChild() { return this.children[this.children.length - 1] || null; },
@@ -297,7 +299,8 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
         querySelector(sel) { return this._sub && this._sub[sel] ? this._sub[sel] : null; },
       };
     };
-    let aside = null;
+    let aside = null, active = null;
+    const docListeners = {};
     const body = makeNode("body");
     const document = {
       readyState: "complete",
@@ -312,7 +315,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
             "[data-think]": makeNode("button"),
             "[data-send]": makeNode("button"),
             "[data-ctx]": makeNode("button"),
-            "[data-wide]": makeNode("button"),
+            "[data-wide]": Object.assign(makeNode("button"), { _sub: { path: makeNode("path") } }),
             ".cx": makeNode("span"),
             ".mdl": makeNode("span"),
             ".pk": makeNode("span"),
@@ -323,9 +326,10 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
         }
         return n;
       },
-      addEventListener() {},
+      get activeElement() { return active; },
+      addEventListener(type, fn) { (docListeners[type] ||= []).push(fn); },
     };
-    const store = new Map([["basalt.chat", JSON.stringify({ msgs: initialMsgs, think: true, ctx: false, open: false, draft: "" })]]);
+    const store = new Map([["basalt.chat", JSON.stringify({ msgs: initialMsgs, think: true, ctx: false, open: false, draft: "", ...saved })]]);
     const rafs = [];
     let rafId = 0, parseCount = 0;
     const ctx = {
@@ -337,6 +341,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       sessionStorage: sessionStorage || { getItem: k => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) },
       BTI18N: makeI18n(),
       BTBar: { model: () => "qwen", snapshot: () => ({ engine: { max_context: 8192 } }), refresh() {}, copy: async () => true },
+      matchMedia: q => ({ matches: narrow && /max-width: 420px/.test(q) }),
       fetch: onFetch || (async () => ({ ok: true, status: 200, json: async () => ({ results: [] }) })),
     };
     if (btLock !== undefined) ctx.BTLock = btLock;
@@ -360,10 +365,38 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     };
     return {
       ctx, aside, log: aside.querySelector(".clog"), ta: aside.querySelector("textarea"),
-      flushRaf, click,
+      flushRaf, click, key: k => docListeners.keydown.forEach(fn => fn({ key: k })), active: () => active,
       getParseCount: () => parseCount, resetParseCount: () => { parseCount = 0; },
       html: () => aside.querySelector(".clog").children.map(c => c._outerHTML),
     };
+  }
+
+  // the wide drawer: the button switches the window, the glyph and label follow, Escape leaves wide first and closes second,
+  // the composer keeps focus, a phone-width window ignores the wide state, and the state survives a reload of the tab
+  {
+    const h = bootChat();
+    const wd = h.aside.querySelector("[data-wide]");
+    h.ctx.BTChat.toggle();
+    assert.ok(!h.aside.classList.contains("wide"));
+    assert.equal(wd.getAttribute("aria-label"), "Expand chat");
+    const glyph = wd.querySelector("path").getAttribute("d");
+    h.click(["data-wide"]);
+    assert.ok(h.aside.classList.contains("wide") && h.ctx.BTChat.state().wide, "the button expands");
+    assert.equal(wd.getAttribute("aria-label"), "Collapse chat");
+    assert.notEqual(wd.querySelector("path").getAttribute("d"), glyph, "the glyph flips in place");
+    assert.ok(h.aside.classList.contains("swap"), "the contents fade in once");
+    h.key("Escape");
+    assert.ok(!h.aside.classList.contains("wide") && h.ctx.BTChat.isOpen(), "Escape leaves wide and keeps the drawer");
+    assert.equal(h.active(), h.ta, "the composer has focus after Escape");
+    h.key("Escape");
+    assert.ok(!h.ctx.BTChat.isOpen(), "the second Escape closes the drawer");
+    h.ctx.BTChat.toggle(); h.click(["data-wide"]);
+    assert.ok(JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).wide, "wide is kept for the tab");
+    const again = bootChat({ saved: { wide: true } });
+    assert.ok(again.aside.classList.contains("wide"), "a reload keeps the wide window");
+    const phone = bootChat({ saved: { wide: true }, narrow: true });
+    phone.ctx.BTChat.toggle(); phone.key("Escape");
+    assert.ok(!phone.ctx.BTChat.isOpen(), "a phone-width window closes on the first Escape");
   }
 
   // Bug 5a: private browsing (sessionStorage throws) reads API key from BTLock.key()
