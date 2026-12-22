@@ -173,6 +173,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | `adapt-swaps` | entry or engine | integer | 96 (`0` = off) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the main GPU. [adaptive](adaptive.md) |
 | `peer-adapt-swaps` | entry or engine | integer | `adapt-swaps` | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card. |
 | `adapt-decay` | entry or engine | number | 0.85 (0.7 with `gpu-mode split`) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to routing counts after each round. [adaptive](adaptive.md) |
+| `peer-adapt-decay` | entry or engine | number | `adapt-decay` | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to the peer tier's own routing counts after each round. [adaptive](adaptive.md) |
 
 ## Prompt processing
 

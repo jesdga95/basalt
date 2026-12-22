@@ -321,6 +321,7 @@ private:
     std::vector<uint8_t> xq_taken_;
     bool adapt_fast{};
     float fast_decay{};
+    float peer_decay{}, peer_fast_decay{};   // the peer tiers' own factors (--peer-adapt-decay, default: the two above)
     struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
     bool peer_excl{};
     bool xq_across{};

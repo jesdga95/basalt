@@ -121,10 +121,14 @@ void Engine::res_upload() {
 }
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
-// holds or takes in this round; with one tier r0 is its whole view
+// holds or takes in this round; with one tier r0 is its whole view.  Only tier 0 bids on the traffic-fresh
+// peer_usage view: it is the card coupled to the main tier (its demotes land there, its slots feed main's
+// promotes), the tier the faster-forgetting win was measured on.  Deeper xpeers bid on leftovers with no
+// upward path, where chasing traffic is churn; they keep the sticky table.
 bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     const int swaps_each = o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps;
-    if (xpeers.empty()) return peer.adapt(drive.d.usage.data(), r0.data(), swaps_each, perr);
+    const float* counts = drive.d.peer_usage.empty() ? drive.d.usage.data() : drive.d.peer_usage.data();
+    if (xpeers.empty()) return peer.adapt(counts, r0.data(), swaps_each, perr);
     const size_t nt = 1 + xpeers.size();
     auto tier = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
     for (size_t t = 0; t < nt; ++t) {
@@ -138,7 +142,7 @@ bool Engine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
             for (size_t i : tier(u).incoming())
                 if (i < seen.size()) seen[i] = 0;
         }
-        if (!tier(t).adapt(drive.d.usage.data(), seen.data(), swaps_each, perr)) return false;
+        if (!tier(t).adapt(t == 0 ? counts : drive.d.usage.data(), seen.data(), swaps_each, perr)) return false;
     }
     return true;
 }
@@ -322,6 +326,7 @@ bool Engine::adapt() {
         }
     }
     for (float& v : drive.d.usage) v *= o.adapt_decay;
+    for (float& v : drive.d.peer_usage) v *= peer_decay;
     return true;
 }
 
@@ -461,6 +466,7 @@ bool Engine::xq_round() {
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
+    for (float& v : drive.d.peer_usage) v *= peer_fast_decay;
     return true;
 }
 
@@ -639,8 +645,10 @@ bool Engine::xq_drain() {
 int Engine::init_tiers() {
     all_experts_resident = tp.active || (!host_res.empty() &&
         std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; }));
-    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor))
+    if (usage_counts_wanted(o.adapt_every, o.adapt_swaps, all_experts_resident, multi_gpu, kv_floor)) {
         drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
+        drive.d.peer_usage.assign(drive.d.usage.size(), 0.0f);
+    }
 
     if (!o.expert_profile_save.empty() && !all_experts_resident) {
         if (drive.d.usage.empty() || host_res.empty())
@@ -687,6 +695,8 @@ int Engine::init_tiers() {
     // (--adapt-decay when given, else 0.85): the routing counts stay large enough for the thresholds and the peer
     // margin.
     fast_decay = o.adapt_decay_set ? o.adapt_decay : 0.85f;
+    peer_decay = o.peer_adapt_decay_given ? o.peer_adapt_decay : o.adapt_decay;
+    peer_fast_decay = o.peer_adapt_decay_given ? o.peer_adapt_decay : fast_decay;
 
     peer_excl = o.peer_exclusive && peer.valid() && src.complement_ready();
     // the rounds rank over all layers when at most one peer tier holds experts (not exclusively) and every layer's

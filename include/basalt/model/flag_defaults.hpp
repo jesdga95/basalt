@@ -58,6 +58,7 @@ inline constexpr double adapt_decay = 0.7;
 inline constexpr double prefill_cpu_share = 0.6;
 inline constexpr int adapt_swaps = 96;
 inline constexpr int peer_adapt_swaps = -1;
+inline constexpr double peer_adapt_decay = -1.0;
 inline constexpr int pool_workers = 0;
 inline constexpr int diag_drafter_gpu = -1;
 inline constexpr int diag_gpu_cut = 0;

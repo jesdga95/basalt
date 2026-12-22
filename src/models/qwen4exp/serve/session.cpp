@@ -922,9 +922,13 @@ void Session::end_prompt() {
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
-    if (!hist.empty() && e_.slots_running_ <= 1)
+    if (!hist.empty() && e_.slots_running_ <= 1) {
         seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.loan_return_.state.protected_experts,
                                e_.g.n_expert, e_.peer);
+        if (!e_.drive.d.peer_usage.empty())
+            seed_usage_from_prompt(e_.drive.d.peer_usage, hist, hist_tokens, e_.host_res,
+                                   e_.loan_return_.state.protected_experts, e_.g.n_expert, e_.peer);
+    }
 }
 
 Result Session::round_begin(int running) {

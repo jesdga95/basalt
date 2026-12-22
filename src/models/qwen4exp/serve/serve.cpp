@@ -214,6 +214,7 @@ void Engine::warm_prompt_path(Session& s) {
     if (solo() || turns || !stages.empty() || o.prefill_chunk <= 0 || kv_floor <= 0) return;
     const auto t0 = Clock::now();
     const std::vector<float> usage = drive.d.usage;   // the warm prompts' routing must not seed the first request's adaptation
+    const std::vector<float> peer_usage = drive.d.peer_usage;
     // a pass of `n` tokens: only when its cells fit beside the cache as it is (no expert leaves the cache for them)
     const int64_t cells0 = basalt::core::session_kv_cells(slot_state(0));
     int64_t read_n[2] = {0, 0};
@@ -248,6 +249,7 @@ void Engine::warm_prompt_path(Session& s) {
     const bool a = pass(n1);
     const bool b = pass(n2);
     drive.d.usage = usage;
+    drive.d.peer_usage = peer_usage;
     cudaDeviceSynchronize();
     (void) cudaGetLastError();
     basalt::log::info("basalt serve", "prompt path warmed by two internal prompts of %lld and %lld tokens (%s) in %.1f s",

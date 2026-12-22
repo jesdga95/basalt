@@ -53,6 +53,10 @@ struct Options : CommonOptions {
     bool resident_soft = false;
     bool resident_cpu_explicit = false;   // --resident-cpu-experts given by itself (not only implied)
     int peer_adapt_swaps = model::flag_default::peer_adapt_swaps;
+    /// --peer-adapt-decay: the factor the peer tiers' own routing counts follow after each round
+    /// (-1: follow --adapt-decay). The main card's rounds rank by --adapt-decay's counts alone.
+    float peer_adapt_decay = (float) model::flag_default::peer_adapt_decay;
+    bool peer_adapt_decay_given = false;   // --peer-adapt-decay on the command line
     /// The peer's experts are held only on the peer, not also in the RAM complement (needs --resident-experts).
     bool peer_exclusive = false;
     /// The peer takes no prompt layers: long prompts are read entirely on the main card (--no-prompt-split).

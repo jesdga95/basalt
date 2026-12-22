@@ -385,6 +385,11 @@ peer-adapt-swaps.help = [
   {usage = "--peer-adapt-swaps N", text = "peer cache swaps per adaptation step (default: --adapt-swaps)", pad = 2},
 ]
 peer-adapt-swaps.doc = {type = "integer", default = "`adapt-swaps`", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Most experts one round swaps into the peer card."}
+peer-adapt-decay.flag = {value = "F", type = "f64", default = -1, models = ["qwen4exp"]}
+peer-adapt-decay.help = [
+  {usage = "--peer-adapt-decay F", text = "the decay only the peer card's own routing counts follow (default:\n--adapt-decay); the main GPU keeps ranking by --adapt-decay", pad = 2},
+]
+peer-adapt-decay.doc = {type = "number", default = "`adapt-decay`", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Factor applied to the peer tier's own routing counts after each round. [adaptive](adaptive.md)"}
 pool-workers.flag = {value = "N", type = "int", default = 0, label = "pool"}
 pool-workers.help = "CPU expert pool worker count.  Auto when not set: every physical core\nexcept the one the host loop spins on (on a hybrid CPU, with --pool-affinity\nauto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\nlowered so the workers and the host thread fit a cgroup CPU quota\n(container CPU limit).  On a hybrid CPU with neither pool flag set,\nmost models' first decode windows measure that count against the one\nwith half the E-cores and keep the faster of the two (within 2%: the smaller); a count\nbetween them is not measured."
 pool-affinity.flag = {value = "MODE", type = "choice", choices = ["auto", "p-cores", "all"], default = "auto", error = "unknown --pool-affinity value '{value}' (expected auto, p-cores, or all)", area = "basalt generate"}

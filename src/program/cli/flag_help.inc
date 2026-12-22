@@ -255,6 +255,8 @@
 "                       server without a layer split, a round after one that found twice as many\n"
 "                       misses swaps four times as many, and the RAM copy keeps 4 N free places\n"
 "  --peer-adapt-swaps N  peer cache swaps per adaptation step (default: --adapt-swaps)\n"
+"  --peer-adapt-decay F  the decay only the peer card's own routing counts follow (default:\n"
+"                       --adapt-decay); the main GPU keeps ranking by --adapt-decay\n"
 "  --pool-workers N     CPU expert pool worker count.  Auto when not set: every physical core\n"
 "                       except the one the host loop spins on (on a hybrid CPU, with --pool-affinity\n"
 "                       auto: P-cores minus 1 plus the E-cores; p-cores: P-cores minus 1),\n"
