@@ -138,13 +138,15 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     // once, each warp computing its own row's tiles as a block of one row would
     const int r0 = (blockIdx.y / sh.n_kv) * RG;
     const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
-    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1;
-    for (int j = 0; j < RG && r0 + j < rows; ++j) {
+    int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, jhi[RG];
+    for (int j = 0; j < RG; ++j) {
+        jhi[j] = -1;
+        if (r0 + j >= rows) continue;
         const Split sp = split_of(a.pos[r0 + j], W);
         const int64_t start = ch * sp.len;
         if (start >= sp.n) continue;
         const int lo = (int) (sp.lo + start), hi = (int) (sp.lo + min(start + sp.len, sp.n) - 1);
-        kmin = min(kmin, lo), kmax = max(kmax, hi);
+        kmin = min(kmin, lo), kmax = max(kmax, hi), jhi[j] = hi;
         if (j == rg) wlo = lo, whi = hi;
     }
     if (kmax < 0) return;
@@ -164,14 +166,16 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         rhead[e] = h * G + (rok[e] ? rr : 0);
         rlo[e] = wlo, rhi[e] = whi;
     }
-    const int t0 = kmin / kKeys, t1 = kmax / kKeys;
+    const int t0 = kmin / kKeys, last = kmax / kKeys;
+    // A tree shares complete tiles before its root. Remaining tiles follow each branch's key table.
+    const int t1 = a.tree && RG > 1 ? min(last, a.tree[(size_t) r0 * kTreeSlots] / kKeys - 1) : last;
     // the queries as A fragments: 8 steps of 16 dims, as two fp16 terms (the rounding and what it leaves), so the scores
     // keep the fp32 queries' precision
     unsigned qf[KS][4], ql[KS][4];
 
     constexpr bool kDirect = KF == (int) KvType::F16;
-    const int32_t* tt = a.tree ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
-    const bool prefix = !tt || kmax < tt[0];
+    const int32_t* tt = a.tree && RG == 1 ? a.tree + (size_t) rrow[0] * kTreeSlots : nullptr;   // a one-row block's tree
+    bool prefix = !tt || kmax < tt[0];
     const auto cell_of = [&](int key) {
         const int64_t cell = prefix ? key : tree_cell(tt, key);
         // A wrap implies that cap fits in the position's 32 bits too.
@@ -365,7 +369,9 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         }
     };
 
-    if constexpr (kDirect) {
+    if (t0 > t1) {
+        // Only branch-specific tiles in this chunk.
+    } else if constexpr (kDirect) {
         stage_tiles(t0, 0);
     } else if constexpr (R::kFrag) {
         stage_raw(t0, 0);
@@ -391,7 +397,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
         // The second group is committed even when there is only one tile.
         cp_wait<1>();
         __syncthreads();
-        convert(0, 0);
+        if (t0 <= t1) convert(0, 0);
     }
     for (int tile = t0; tile <= t1; ++tile) {
         const int buf = (int) ((tile - t0) & 1);
@@ -418,6 +424,27 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             qk(Kt, s);
             soft_pv(tile, s, Kt + kKeys * C::kLd);
         }
+    }
+    if constexpr (RG > 1) {   // a tree window's tiles from w0 on: row j's from its own table and up to its own last key
+        const int keep = kmax;
+        for (int tile = max(t0, t1 + 1); tile <= last; ++tile)
+            for (int j = 0; j < RG; ++j) {
+                if (jhi[j] < tile * kKeys) continue;
+                prefix = false;
+                tt = a.tree + (size_t) (r0 + j) * kTreeSlots, kmax = jhi[j];
+                __syncthreads();   // every warp is done with the tiles
+                if constexpr (kDirect) stage_tiles(tile, 0); else stage_raw(tile, 0);
+                cp_commit();
+                cp_wait<0>();
+                __syncthreads();
+                if constexpr (!kDirect) convert(0, 0), __syncthreads();
+                if (j != rg || !wact || tile < wt0 || tile > wt1) continue;
+                float s[kKeys / 8][4] = {};
+                const __half* Kt = reinterpret_cast<const __half*>(sm);
+                qk(Kt, s);
+                soft_pv(tile, s, Kt + kKeys * C::kLd);
+            }
+        kmax = keep;
     }
 #pragma unroll
     for (int e = 0; e < 2; ++e) {
@@ -464,8 +491,8 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     a.q = d.q, a.pos = d.pos, a.sh = d.sh, a.kv = d.kv, a.kv_type = d.kv_type, a.tree = d.tree;
     a.out = d.scratch;
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
-    // a window's rows share their tiles: kDecRows rows of one segment a block (a tree's rows each read their own keys)
-    const int rg = rows > 1 && !d.tree && d.kv.at.n == 0 ? kDecRows : 1;
+    // a window's rows share their tiles: kDecRows rows of one segment a block with a shared prefix for global INT8 trees
+    const int rg = rows > 1 && (!d.tree || (d.sh.window == 0 && d.kv_type == KvType::I8)) && d.kv.at.n == 0 ? kDecRows : 1;
     const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);

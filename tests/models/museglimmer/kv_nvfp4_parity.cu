@@ -223,6 +223,42 @@ void decode(int rows, int window, int pos0) {
     check(h4 == h16, what);
     std::snprintf(what, sizeof what, "decode NVFP4 rows alone == together: rows %d window %d pos %d", rows, window, pos0);
     check(h4 == h1, what);
+    // a tree window (two branches from its first row, its keys from the window on in their ancestors' cells): each row's
+    // bits alone with its own key table
+    if (rows >= 4 && window == 0) {
+        const int half = rows / 2;
+        std::vector<int32_t> tab((size_t) rows * mg::kTreeSlots), tp(rows);
+        for (int r = 0; r < rows; ++r) {
+            const int depth = r < half ? r : r - half + 1;
+            tp[(size_t) r] = pos0 + depth, tab[(size_t) r * mg::kTreeSlots] = pos0;
+            for (int j = 0; j < mg::kTreeSlots - 1; ++j)
+                tab[(size_t) r * mg::kTreeSlots + 1 + j] = pos0 + (j > depth ? r : r < half || j == 0 ? j : half - 1 + j);
+        }
+        int32_t *dt = up(tab), *dtp = up(tp);
+        mg::Attn t = a;
+        const int64_t bytes = mg::kv_cell_bytes(mg::KvType::I8, KV, HD);
+        std::vector<uint8_t> raw((size_t) cap * bytes);
+        for (auto& z : raw) z = (uint8_t) g();
+        for (int c = 0; c < cap; ++c) {
+            auto* sc = reinterpret_cast<uint16_t*>(raw.data() + c * bytes + KV * HD);
+            for (int i = 0; i < KV * HD / mg::kKvGroup; ++i) sc[i] = __half_as_ushort(__float2half(0.001f * (1 + g() % 32)));
+        }
+        auto* codes = up(raw);
+        t.kv_type = mg::KvType::I8;
+        t.kv.c[0].k = codes, t.kv.c[0].v = codes, t.kv.c[0].cs = t.kv.c[0].vcs = bytes;
+        t.pos = dtp, t.tree = dt, t.act = a16;
+        mg::attn_decode(t, rows, nullptr);
+        for (int r = 0; r < rows; ++r) {
+            mg::Attn o = t;
+            o.q = dq + (size_t) r * H * HD, o.pos = dtp + r, o.gate = dg + (size_t) r * H * HD, o.tree = dt + (size_t) r * mg::kTreeSlots;
+            o.act = one + (size_t) r * H * HD;
+            mg::attn_decode(o, 1, nullptr);
+        }
+        ck(cudaDeviceSynchronize());
+        std::snprintf(what, sizeof what, "decode INT8 a tree window's rows == alone: rows %d pos %d", rows, pos0);
+        check(down(a16, on) == down(one, on), what);
+        cudaFree(dt), cudaFree(dtp);
+    }
     for (void* t : {(void*) dq, (void*) dg, (void*) scr, (void*) dp, (void*) d4k, (void*) d4v, (void*) d16k, (void*) d16v, (void*) a4,
                     (void*) a16, (void*) one})
         cudaFree(t);
@@ -414,7 +450,7 @@ int main(int argc, char** argv) {
         return 77;
     }
     for (int rows : {1, 7, 40}) write_format(rows);
-    for (int rows : {1, 3, 4, 16})
+    for (int rows : {1, 3, 4, 7, 16})
         for (int window : {2048, 0})
             for (int pos0 : {0, 40, 700, 2047, 5000}) decode(rows, window, pos0);
     prompt(0, 200);
