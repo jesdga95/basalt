@@ -84,8 +84,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.n_embd = (int) N; b.ff = (int) FF;
         if (tma) b.dm16 = reinterpret_cast<uint16_t*>(m.Dm);
         if (k > k0) {
-            wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
         }
         core::progress_beat();
         if (tp && k == k0) { tp_batches.push_back(b); continue; }
@@ -93,7 +92,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         fp4::run_batch(b, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
-            cudaEventRecord(m.used[rel], m.cs);
+            if (!chunk.record_used(rel, m.cs)) return false;
             for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
             consumed = k;
             give_back(consumed);
@@ -111,9 +110,9 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     return true;
 }
 
-void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
-    if (fp4_n == 0) return;
-    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
+    if (fp4_n == 0) return true;
+    if (gg_nslots > 0 && !experts.chunk.wait_copy(gg_slots[gg_nslots - 1])) return false;
     const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
     // runs of consecutive experts of at most the rows H holds: H indexes a run's own rows, the
     // layer's Dm and row -> token table the absolute ones
@@ -131,11 +130,12 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
-        cudaEventRecord(m.used[rel_slot], m.cs);
+        if (!experts.chunk.record_used(rel_slot, m.cs)) return false;
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel_slot;
         gg_nslots = 0;
     }
     fp4_n = 0;
+    return true;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_fp4(size_t j, const uint8_t* blob_dev, int slot) {
@@ -146,8 +146,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp4(size_t j, const uint8_t* b
     // holds two groups (each copy is waited for before its expert joins the group)
     if ((group_gather || !stream_all) && j % MMQ_GROUP != MMQ_GROUP - 1 && j + 1 < order.size())
         return true;
-    fp4_flush();
-    return true;
+    return fp4_flush();
 
 }
 
