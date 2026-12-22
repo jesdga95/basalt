@@ -10,7 +10,11 @@ namespace basalt::kernels {
 /// out[t][i] = x[t][i] * rsqrt(mean(x[t]^2) + eps) * w[i], one fp32 row of n (multiple of 4, at most 8192) per token.
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream);
 
-/// hc_pre followed by rms_norm_rows in one launch: cur = hc_pre(x, pre) is stored, out = rms_norm(cur) * w.
+/// As rms_norm_rows on (x + y) + z, with z optional. Store the row before normalisation too when sum is set.
+void add_rms_norm(const float* x, const float* y, const float* z, const float* w, int n_tokens, int n, float eps,
+                  float* sum, float* out, void* stream);
+
+/// hc_pre followed by rms_norm_rows in one launch. Store the collapsed row too when cur is set.
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream);
 

@@ -119,6 +119,44 @@ Ref reference(const std::vector<float>& w, const std::vector<float>& x, int64_t 
     return r;
 }
 
+// A partial final scale tile, a padded BF16 stride and more than one group of
+// 16-value blocks per thread. Compare the entire activation, including padding.
+bool amax_strided() {
+    constexpr int rows = 33, cols = 17408, ld = cols + 4;
+    std::mt19937 rng(71);
+    std::vector<uint16_t> x((size_t) rows * ld, 0);
+    for (int r = 1; r < rows; ++r)
+        for (int i = 0; i < cols; ++i) {
+            const auto bits = rng();
+            x[r * ld + i] = (uint16_t) ((0x3a00 + (bits & 0x7ff)) | (bits & 0x8000));
+        }
+    const auto xf = from_bf16(x);
+    std::vector<float> mx(rows, 0.0f);
+    for (int r = 0; r < rows; ++r)
+        for (int i = 0; i < cols; ++i) mx[r] = std::max(mx[r], std::fabs(xf[r * ld + i]));
+    auto* bf = dev_copy(x);
+    auto* fp = dev_copy(xf);
+    auto* dm = dev_copy(mx);
+    const size_t bytes = fd::act_bytes(rows, cols);
+    auto* a = dev_copy(std::vector<uint8_t>(bytes, 0xaa));
+    auto* b = dev_copy(std::vector<uint8_t>(bytes, 0x55));
+    auto* ga = dev_copy(std::vector<float>(rows, -1.0f));
+    auto* gb = dev_copy(std::vector<float>(rows, -2.0f));
+    fd::quantize(fp, rows, cols, ld, a, ga, nullptr);
+    fd::quantize_amax(bf, dm, rows, cols, ld, b, gb, nullptr);
+    ck(cudaDeviceSynchronize(), "sync strided quantize_amax");
+    const bool same = host_copy(a, bytes) == host_copy(b, bytes) && host_copy(ga, rows) == host_copy(gb, rows);
+    cudaFree(bf);
+    cudaFree(fp);
+    cudaFree(dm);
+    cudaFree(a);
+    cudaFree(b);
+    cudaFree(ga);
+    cudaFree(gb);
+    std::printf("fp4 dense strided amax: %s\n", same ? "bitwise" : "DIFFER");
+    return same;
+}
+
 int bench();
 
 }  // namespace
@@ -128,6 +166,7 @@ int main(int argc, char** argv) {
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
+    if (!amax_strided()) return 1;
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
     std::mt19937 rng(11);
     const Planes wg = make_planes(R, K, rng), wu = make_planes(R, K, rng);
@@ -294,6 +333,22 @@ int main(int argc, char** argv) {
         q_same = host_copy((const uint8_t*) a5, fd::act_bytes(T, R)) == host_copy((const uint8_t*) a6, fd::act_bytes(T, R)) &&
                  host_copy(gs5, T) == host_copy(gs6, T);
         std::printf("fp4 dense swiglu_quantize_static: %s\n", q_same ? "bitwise quantize_static's of swiglu_f32" : "DIFFER");
+    }
+    // Exercise every number of live 16-token fragments in a warp. Moving a row into a
+    // different fragment or warp must preserve both its plain and its gated product.
+    const auto full_gate = host_copy(yh, (size_t) T * R);
+    for (int n : {1, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 255, 256, 257}) {
+        const int start = 513 - n;
+        fd::quantize(dx + start * K, n, K, K, act, gs, nullptr);
+        fd::product(dwg, dsc, R, K, act, gs, n, y2, R, false, nullptr);
+        fd::swiglu(dwg, dwu, dsc, dsc + 1, R, K, act, gs, n, yh, R, nullptr);
+        const auto plain = host_copy(y2, (size_t) n * R);
+        const auto gate = host_copy(yh, (size_t) n * R);
+        if (std::memcmp(hy.data() + start * R, plain.data(), plain.size() * sizeof(float)) ||
+            std::memcmp(full_gate.data() + start * R, gate.data(), gate.size() * sizeof(uint16_t))) {
+            std::printf("fp4 dense: row differs after moving %d tokens to a new tile\n", n);
+            return 1;
+        }
     }
     const bool same = std::memcmp(hy.data(), hy2.data(), (size_t) T2 * R * 4) == 0;
     const bool same1 = std::memcmp(hy.data(), hy1.data(), (size_t) R * 4) == 0;

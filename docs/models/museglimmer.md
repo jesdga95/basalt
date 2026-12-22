@@ -11,6 +11,45 @@ or build it from Meta's NVFP4 release and its `assistant` checkpoint (the drafte
 --checkpoint DIR --drafter DIR` (16.24 GiB without `--drafter`). Every tensor in it is the release's bytes, the vision
 tower's included, and `convert.py --verify` checks that ([model file](../model-file/museglimmer.md)).
 
+### STQ packs
+
+Dense STQ-Trellis (`PAIR1`) packs use Hadamard-rotated trellis coding and adaptive per-projection mixed-bitrate
+allocation directly from `meta-models/Muse-Glimmer-1.5-30B` BF16 (1.50 to 4.00 bpw, type IDs 192..212 in the `stq`
+section) while keeping the token embedding, output head (`1.41 GiB`), norms, ViT-G/14 vision tower (`1.61 GiB`) and
+DFlash 2 drafter (`1.74 GiB`) in their original formats ([model file](../model-file/museglimmer.md#stq-packs),
+[precision](../precision/museglimmer.md#stq-packs)). They run on a single card or across cards with `--gpu-mode split`,
+including `--spec 16`, `--max-running` continuous batching, and `--vision dynamic`. Published on
+[Hugging Face](https://huggingface.co/florian862-art/Muse-Glimmer-1.5-30B-STQ-Basalt) (4-tier lineup):
+
+| Pack | Avg bpw *(MLP / Attn)* | Text weights | File size | Target GPU tier |
+|---|---:|---:|---:|---|
+| `Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt` | 3.59 *(3.50 / 4.00)* | 11.93 GiB | 15.32 GiB | 24 GB / 2× 16 GB split *(or 1× 16 GB `--spec 0`)* |
+| `Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt` | 3.09 *(3.00 / 3.50)* | 10.47 GiB | 13.86 GiB | 16 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
+| `Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt` | 2.59 *(2.50 / 3.00)* | 9.00 GiB | 12.39 GiB | 12 GB *(text + 128K KV)* / 16 GB *(all-in + 256K+ KV)* |
+| `Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt` | 2.09 *(2.00 / 2.50)* | 7.54 GiB | 10.93 GiB | 12 GB all-in *(+DFlash 2 + Vision + 128K KV)* |
+
+Each `.basalt` file bundles both the `1.74 GiB` DFlash 2 drafter (loaded only when `--spec > 0`) and the `1.61 GiB`
+vision tower (staged in pinned host RAM with `--vision dynamic`, `0 GiB` idle VRAM). Prefer `--kv int8` (`~0.31 GiB`
+at 32K, `~0.95 GiB` at 128K) over `--kv nvfp4` to preserve STQ fidelity:
+
+```sh
+bin/basalt serve Muse-Glimmer-1.5-30B-STQ-3.50bpw-Attn4.00.basalt --gpu 0,1 --gpu-mode split --kv int8 --max-context 524288 --spec 16 --vision dynamic
+bin/basalt serve Muse-Glimmer-1.5-30B-STQ-3.00bpw-Attn3.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
+bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.50bpw-Attn3.00.basalt --gpu 0 --kv int8 --max-context 131072 --spec 0
+bin/basalt serve Muse-Glimmer-1.5-30B-STQ-2.00bpw-Attn2.50.basalt --gpu 0 --kv int8 --max-context 131072 --spec 16 --vision dynamic --vram-reserve-mib 300
+```
+
+### 8-bit packs
+
+`tools/convert/convert.py --checkpoint BF16_DIR --drafter DIR --vision-from NVFP4_DIR` builds an MXFP8 pack (type 46) from
+Meta's BF16 checkpoint: the token embedding, the head and every layer's projections rounded to E4M3 codes with a
+power-of-two scale per 32 values, the norms as the checkpoint stores them. The BF16 checkpoint's tower is not converted:
+the vision tower comes from the NVFP4 release named by `--vision-from` and the drafter from its own checkpoint, both byte
+for byte as in the NVFP4 pack (30.14 GiB with both). It is served with the same command and the same options; the engine
+takes the format from the pack's tensor types ([model file](../model-file/museglimmer.md#8-bit-packs),
+[precision](../precision/museglimmer.md#8-bit-packs)). It is closer to the BF16 model than the NVFP4 pack (mean KLD 0.0084
+against 0.0493) and decodes at about half the speed ([speed](#8-bit-and-nvfp4-packs)).
+
 ## Architecture
 
 The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,656 wide, dense.
@@ -29,11 +68,12 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
 - **Decode:** the projections and the head read their weights once per window of up to 16 rows against bf16 activations;
   the attention splits each row's keys in chunks by its own position on the fp16 tensor cores (the query as two fp16 terms)
   and merges them, so a row's result does not depend on the rows beside it.
-- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece of 16 rows or fewer runs as a
-  decode window), so a prompt's rows get the same arithmetic however it is split. Every product runs W4A4 on the FP4
-  tensor cores: the MLP's activations rounded to NVFP4 with the release's static input scales (the SwiGLU and its
-  rounding in one kernel), the attention projections' (the normed residual, the gated attention) with per-token scales.
-  The attention runs flash style on the fp16 tensor cores. The chunk does not run the head.
+- **Prompt:** chunks of up to 2,048 positions, each ending at a multiple of 2,048 (a piece that ends within its chunk's
+  first 16 rows runs as a decode window), so a prompt's rows get the same arithmetic in one call or in parts, unless a
+  part ends within a chunk's first 16 rows. Every product runs W4A4 on the FP4 tensor cores: the MLP's activations
+  rounded to NVFP4 with the release's static input scales (the SwiGLU and its rounding in one kernel), the attention
+  projections' (the normed residual, the gated attention) with per-token scales. The attention runs flash style on the
+  fp16 tensor cores. The chunk does not run the head.
 - **Prompt precision, measured:** rows whose context was read as a prompt (every 32nd assistant row of the quality
   suite's conversations, 10,151 rows, `--kv int8`), against Meta's BF16 model and against the NVFP4 release
   as vLLM serves it (mean KLD over the top 256 / its p99 / same top-1):
@@ -44,11 +84,16 @@ The `museglimmer` architecture (code in `src/models/museglimmer`): 52 layers, 6,
   | A16 (the release's recipe) | 0.0534 / 0.618 / 92.77% | 0.0354 / 0.383 / 94.37% |
 
   Decode is A16 either way.
+- **STQ packs (`PAIR1`):** decode windows (`T = 1..64`) decode trellis weights on the fly against FP16 activations using
+  overflow-safe FP16 block-MMA accumulation with FP32 outer folding, preserving exact 32-bit row identity across batch and
+  window widths, CUDA graph replay, and `--gpu-mode split`. Prompt chunks run block-scaled MXFP8 (`mxf8f6f4`, FP32
+  accumulation) with row-invariant chunk splits and alias STQ activation scratch onto dead attention buffers.
 
 ## Memory
 
-Weights 14.6 GiB on the main card. Each slot's caches: the 39 window layers keep rings of 4,096 positions (the window and
-a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with `--max-context`, up to 1,048,576:
+Weights 14.6 GiB on the main card (26.8 GiB for an 8-bit pack). Each slot's caches: the 39 window layers keep rings of
+4,096 positions (the window and a chunk; 156 MiB with fp16 keys and values), and the 13 global layers grow with
+`--max-context`, up to 1,048,576:
 
 | `--kv` | per position (13 global layers) | a cell (a layer's keys, or values, at one position) |
 | --- | --- | --- |
@@ -84,15 +129,20 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token.
+so greedy output is the target's token for token. On one card with one slot and the NVFP4 pack, a greedy request at
+`--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass. These copies stay
+within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
+another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
+grammars keep the regular window.
 
 ## Images and video
 
 `--vision dynamic` (the only mode) reads pictures and video with the release's vision tower (a 50-layer ViT: its attention and
 second MLP products MXFP8 as released, the first MLP's NVFP4 codes widened to BF16 on the card), on the main card. The tower's weights stay in page-locked RAM and
 stream in two layers at a time while a request's pictures are encoded, into the prompt path's buffers and the room the
-model keeps free beside its caches, so the tower holds no VRAM between requests. Pictures are sized and cut as Meta's
-processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
+model keeps free beside its caches, so the tower holds no VRAM between requests. What staging its kernels leaves on the
+card comes out of the card's spare (at most half of it), so `--gpu-plan` and the start size the same context. Pictures
+are sized and cut as Meta's processor does (cells of 56 pixels); a video is sampled at 2 frames a second (at most 600), each two-frame group one picture
 with its time in the prompt, each 2 x 2 square of its patches averaged as the release's video compression ratio asks
 ([video](../running.md#video)).
 
@@ -107,18 +157,30 @@ with fp16 cells), or two 16 GB cards for the pack.
 
 ## Chat
 
-The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included. A reply
+The dialect (`serve/models/museglimmer.py`) renders the checkpoint's template, its `Current date` line included, except that
+`<|`, `<image>` and `<video>` inside a text stay as written (the template puts a space in them). A reply
 is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user` the answer, `to=commentary` an update,
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
-other than a string read as JSON. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
+other than a string read as JSON. The schema of a `json_schema` response format is stated in the system message, as the template
+writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
+
+A JSON response format holds the answer's message: the model reasons before it as always, with tools offered it may call one
+instead, and an update it writes first is returned with the reasoning, so the content is the JSON value alone.
+
+The server uses its local date on each render by default. To keep the same prompt prefix across midnight, send
+`"chat_template_kwargs": {"current_date": "2026-01-02"}` with the conversation's start date on each request to
+`/v1/chat/completions` or `/apply-template`. An omitted or null date uses the server clock. A supplied date must be
+a calendar date in `YYYY-MM-DD` form. The server stores no date between turns. If the conversation crosses midnight,
+include the new date in a later message when the answer depends on it.
 
 ## Quality
 
 Against Meta's BF16 model over [quality suite v2](../precision/quality-suite.md) (417 conversations, 322,164 assistant
 rows, `--kv int8`, decode): mean KLD 0.0493, top-1 agreement 93.09% (`--kv nvfp4`: 0.0538, 92.74%); the prompt path's rows and the per-kind numbers are on
-the [precision](../precision/museglimmer.md) page.
+the [precision](../precision/museglimmer.md) page. An 8-bit pack of the BF16 model over the same rows: mean KLD 0.0084,
+top-1 agreement 97.19%.
 
 ## Speed
 
@@ -149,6 +211,29 @@ all slots together), tok/s of all of them; every slot's tokens are the ones it d
 
 The drafter pays most where its drafts are taken: structured output accepts nearly every draft, conversation about one in
 five, prose about one in eight. From 8 requests on the drafter adds little: the two stay within 8% of each other.
+
+### 8-bit and NVFP4 packs
+
+The 8-bit pack beside the NVFP4 pack: `basalt-bench`, `--kv int8`, `--seed 1`, one RTX PRO 6000 at 600 W, each row a cold
+engine. Decode, one request at a time, tok/s (the mean of two runs):
+
+| Pack | Drafter | Conversation | Structured output | Prose |
+| --- | --- | ---: | ---: | ---: |
+| NVFP4 | off (`--spec 0`) | 99 | 97 | 99 |
+| NVFP4 | DFlash 2 (`--spec 16`) | 292 | 1,128 | 235 |
+| MXFP8 | off (`--spec 0`) | 53 | 52 | 53 |
+| MXFP8 | DFlash 2 (`--spec 16`) | 178 | 638 | 127 |
+
+A decode window reads 26.8 GiB of MXFP8 weights where the NVFP4 pack reads 14.6: 18.9 ms a window against 10.1 without
+the drafter, 23.6 against 13.2 with it. The drafter's acceptance on the three fixtures is 22%, 97% and 13% with the 8-bit
+pack and 19%, 97% and 14% with the NVFP4 pack.
+
+Prompt read, tok/s (`-p`, one run):
+
+| Pack | 2K | 4K | 8K | 16K | 32K | 64K | 128K |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NVFP4 | 11,218 | 14,940 | 14,554 | 13,496 | 12,356 | 10,170 | 7,484 |
+| MXFP8 | 5,443 | 6,271 | 6,220 | 6,063 | 5,823 | 5,283 | 4,452 |
 
 ## Not supported
 

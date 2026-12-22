@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))   # also runnable as a script
 from serve import ROOT, service  # noqa: E402
 from serve.config import (build_parser, check_engine_flags,  # noqa: E402
-                          engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
+                          engine_build_of, engine_flags_of, grammar_words, model_line, model_settings, more_samplers_on, settings_view,
                           sampling_defaults_from_config, sampling_items, shared_line, slots_text,
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
@@ -434,12 +434,14 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
         files = {n: (tdir / n).read_bytes() for n in modelfile.TOKENIZER_SECTIONS if (tdir / n).exists()}
     if not a.mock_engine:
         missing = [n for n in TOKENIZER_NEEDED if n not in files]
-        if missing:                                     # the tokenizer is built at the first request: a pack without
+        if missing:                                     # check the pack before deferring tokenizer construction
             raise ModelError(f"tokenizer missing: {', '.join(missing)}" if cfg.get("tokenizer") is not None
-                             else f"tokenizer missing: {a.tokenizer}/vocab.json")   # one fails here instead
+                             else f"tokenizer missing: {a.tokenizer}/vocab.json")
         try:
             import tokenizer  # noqa: F401  # the same goes for a package the tokenizer imports
         except ModuleNotFoundError as e:
+            if e.name == "tokenizer":                   # Basalt's own file, not a package uv installs
+                raise ModelError(f"{ROOT / 'tools' / 'tokenizer.py'} is missing: the Basalt tree is incomplete") from None
             raise ModelError(f"the tokenizer needs the Python package {e.name} "
                              f"(`uv sync` in {ROOT})") from None
         tok = Lazy(lambda: tokenizer_of(files))
@@ -468,6 +470,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                 vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
             else:
                 vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
+            vision.cache_limit = a.vision_cache_mib << 20
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
         has_grammar = known is not None and "--grammar" in known
@@ -688,6 +691,7 @@ def main() -> int:
     shared = Shared(logs)
     shared.image_sources = image_sources
     shared.settings_view = settings_view(a.config, sys.argv[1:])
+    shared.build = engine_build_of(engine_bin) if engine_bin else None   # the console shows it before any model loads
     used_argv = settings[0][1]
     if any(x == "--api-key" and i + 1 < len(used_argv) and not used_argv[i + 1].strip() or x.strip() == "--api-key="
            for i, x in enumerate(used_argv)):
@@ -880,13 +884,14 @@ def main() -> int:
         if a.mock_engine:
             for s in services:
                 s.on_loaded()
+        # A fast engine can finish while the registration thread prepares the tokenizer.
+        if a.open:
+            open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
         if not a.mock_engine and not a.lazy and first is not None:
             if multi or first in router.pools:
                 router.preload(first)                   # the first entry; a failed load leaves the others servable
             else:
                 first.start_load()                      # the page and the API are up; requests wait for the load
-        if a.open:
-            open_when_ready(router.front, page, now=bool(a.mock_engine or a.lazy))
 
     def refuse(index: int, why: str) -> None:
         name = registry.slots[index].name

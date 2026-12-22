@@ -10,6 +10,8 @@
 
 #include "basalt/vision/preprocess.hpp"
 
+#include "models/mistral5/pack.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -47,13 +49,15 @@ public:
     bool stage(const Pack& pack, int fd, std::string& err);
     bool staged() const { return impl_ != nullptr; }
     uint64_t weights_bytes() const;
+    /// The page-locked bytes `stage` takes for this geometry.
+    static uint64_t staged_bytes(const Geometry& g);
     /// The device bytes an encode of the largest picture takes.
     uint64_t region_bytes() const;
 
     /// A picture file's prompt block rows [block_rows][text width]: the [IMG] rows the encoder's, the [IMG_BREAK] and
     /// [IMG_END] rows `brk` and `end` (those tokens' embeddings).
     bool encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows, int& n_rows,
-                std::string& err);
+                int& w, int& h, std::string& err);
     /// The encoder's rows of a planar picture at a plan's size ([rows * cols][text width], cells in raster order).
     bool run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& rows, std::string& err);
 

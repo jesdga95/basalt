@@ -3,6 +3,7 @@
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/i8p_head.hpp"
@@ -14,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include <algorithm>
 #include <exception>
@@ -66,7 +68,7 @@ bool Verifier::WindowRecorder::head() {
                 BlockBuffers bb = ss.block;
                 bb.R = Rt(t);
                 bb.mixed = v_.head_mixed_ + t * N;
-                if (v_.head_ != nullptr && v_.head_->loaded()) {
+                if ((v_.head_ != nullptr && v_.head_->loaded()) || v_.tp_head_w_ != nullptr) {
                     if (!lm_head_mix(wt, g, bb, cs, err)) return false;
                 } else if (!lm_head(wt, g, bb, v_.head_logits_ + (size_t) t * v_.n_vocab_, cs, err)) {
                     return false;
@@ -82,6 +84,34 @@ bool Verifier::WindowRecorder::head() {
             }
         if (taps_last && v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_)
             cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+        // the head merge at the sampler's keep level (rank 1 sends its picks, or all its logits)
+        const bool tp_topk_on = T <= kQwenHeadKeepMaxT && v_.head_keep_d_ != nullptr;
+        if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 1 && v_.tp_head_w_ != nullptr) {
+            try {
+                w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                if (tp_topk_on && v_.tp_sync_->peer_head_topk != nullptr &&
+                    T <= i8p_vhead_columns() && v_.vhead_scratch_ != nullptr) {
+                    i8p_vhead_slice(v_.tp_head_w_, (int) N, v_.tp_r1_, v_.tp_r1_, v_.xq_, T,
+                                    v_.tp_head_logits_, v_.tp_r1_, v_.head_keep_d_, v_.vhead_scratch_, cs);
+                } else {
+                    i8p_head_slice(v_.tp_head_w_, (int) N, v_.tp_r1_, v_.tp_r1_, v_.xq_, T,
+                                   v_.tp_head_logits_, v_.tp_r1_, cs);
+                }
+                if (tp_topk_on && v_.tp_sync_->peer_head_topk != nullptr) {
+                    tp_head_push(v_.tp_head_logits_, v_.tp_peer_logits_, v_.head_keep_d_,
+                                 T, v_.tp_r0_, v_.tp_r1_, v_.tp_peer_ld_, *v_.tp_sync_, cs);
+                } else {
+                    tp_push_logits_f32(v_.tp_head_logits_, v_.tp_peer_logits_, T, v_.tp_r1_,
+                                       v_.tp_peer_ld_, *v_.tp_sync_, cs);
+                }
+            } catch (const std::exception& e) {
+                err = std::string("verify head (tp2 rank 1): ") + e.what();
+                return false;
+            }
+            stamp(g.n_layers, 1);
+            return true;
+        }
+        bool tp_sampled_here = false;
         if (v_.head_ != nullptr && v_.head_->loaded()) {
             try {
                 if (!head_q8) native_quantize_q8_1(v_.head_mixed_, v_.xq_, (int) N, T, cs);
@@ -97,7 +127,28 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
+                if (v_.tp_sync_ != nullptr && v_.tp_rank_ == 0 && v_.head_->i8p() != nullptr) {
+                    w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);
+                    if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr &&
+                        T <= i8p_vhead_columns() && v_.vhead_scratch_ != nullptr) {
+                        i8p_vhead_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
+                                        v_.head_logits_, (int) v_.n_vocab_, v_.head_keep_d_, v_.vhead_scratch_, cs);
+                    } else {
+                        i8p_head_slice(v_.head_->i8p(), (int) N, (int) v_.n_vocab_, v_.tp_r0_, v_.xq_, T,
+                                       v_.head_logits_, (int) v_.n_vocab_, cs);
+                    }
+                    if (tp_topk_on && v_.tp_sync_->my_head_topk != nullptr) {
+                        tp_head_finish(v_.head_logits_, v_.m_out_, v_.tp_r1_rows_, v_.head_keep_d_,
+                                       T, v_.tp_r0_, (int) v_.n_vocab_, *v_.tp_sync_, cs);
+                        tp_sampled_here = true;
+                    } else {
+                        tp_wait_logits(*v_.tp_sync_, cs);
+                        if (v_.tp_r1_rows_ != nullptr)   // host link: bring rank 1's rows into the logits rows
+                            cudaMemcpy2DAsync(v_.head_logits_ + v_.tp_r0_, (size_t) v_.n_vocab_ * sizeof(float),
+                                              v_.tp_r1_rows_, (size_t) v_.tp_r1_ * sizeof(float),
+                                              (size_t) v_.tp_r1_ * sizeof(float), (size_t) T, cudaMemcpyDefault, cs);
+                    }
+                } else if (v_.head_->i8p() != nullptr && !v_.hs_two_ && v_.hs_rows_ <= 0) {
                     w8a8_quantize(v_.head_mixed_, v_.xq_, (int) N, T, cs);   // the int8 rows round once, from the floats
                     // the list's rows exact, the rest bounded by their top 6 bits; the list length is the device's
                     // head_keep_d_ (the request's, 0: every row exact), so one recorded window serves every request
@@ -145,7 +196,7 @@ bool Verifier::WindowRecorder::head() {
                     q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
+                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kGlueMaxT && q80p_supported((int) N, T))   // (a wider window: every row exact, the plain head)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())
@@ -160,10 +211,12 @@ bool Verifier::WindowRecorder::head() {
         // Greedy, the default, is recorded here as before (no extra launch or sync per window). A request that
         // samples or penalizes is sampled again host-side after the replay (run()) with its own parameters and a
         // fresh draw counter: a captured sampler would bake them in and replay the same draws forever.
-        SamplerParams sp;
-        sp.greedy = true;
-        sp.temperature = 0.0f;
-        sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+        if (!tp_sampled_here) {
+            SamplerParams sp;
+            sp.greedy = true;
+            sp.temperature = 0.0f;
+            sample_tokens(v_.head_logits_, T, (int) v_.n_vocab_, nullptr, 0, sp, v_.m_out_, cs);
+        }
     }
     stamp(g.n_layers, 1);
     return true;

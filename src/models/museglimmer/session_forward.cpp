@@ -3,6 +3,7 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include "basalt/core/device_take.hpp"
+#include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
 
 namespace basalt::models::museglimmer {
@@ -88,6 +89,7 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
         g.pos = a.pos + r0;
         g.gate = a.gate + (size_t) r0 * a.ld_gate;
         g.act = static_cast<uint16_t*>(a.act) + (size_t) r0 * qd;
+        if (a.stq_suh) g.stq_r0 = a.stq_r0 + r0;
         if (a.tree) g.tree = a.tree + (size_t) r0 * kTreeSlots;
         if (a.kv.at.n > 0) {   // the segments that hold rows r0 .. r0 + n - 1, their first rows from r0
             g.kv.at.n = 0;
@@ -103,7 +105,15 @@ void Session::attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st) {
     }
 }
 
+// y [rows][m.rows], its rows `ld_y` apart, = m times the bf16 rows of `act` (window_gemm.hpp's). An 8-bit pack's matrix
+// (`ld_y` is m.rows): the rows widened to fp32 (exact), rounded to Q8_1 and multiplied on the MXFP8 decode kernel, W8A8.
 void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st) {
+    if (m_.pack().mx8) {
+        bk::to_f32(static_cast<const uint16_t*>(act), x.mx_in, (int64_t) rows * m.K, st);
+        bk::native_quantize_q8_1(x.mx_in, x.mx_q, (int) m.K, rows, st);
+        bk::native_mxfp8_mmvq(m.w, x.mx_q, y, (int) m.K, (int) m.rows, rows, st);
+        return;
+    }
     wg::Call c;
     c.fmt = wg::Format::Nvfp4;
     c.K = m.K;
@@ -112,16 +122,27 @@ void Session::product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int
     wg::gemm(c, act, rows, x.ws, st);
 }
 
+// An 8-bit pack's MLP over the bf16 rows in x.act into x.mlp: gate and up (the two halves of ffn_gate_up) in one launch on
+// one Q8_1 input, their SwiGLU rounded to Q8_1, then down.
+void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st) {
+    const int E = g_.n_embd, F = g_.n_ff;
+    float *gate = x.mx_gu, *up = x.mx_gu + (size_t) x.R * F;
+    bk::to_f32(static_cast<const uint16_t*>(x.act), x.mx_in, (int64_t) rows * E, st);
+    bk::native_quantize_q8_1(x.mx_in, x.mx_q, E, rows, st);
+    bk::native_mxfp8_mmvq_pair(w.gate_up.w, w.gate_up.w + mx8_bytes(F, E), x.mx_q, gate, up, E, F, rows, st);
+    bk::native_swiglu_quantize_q8_1(gate, up, x.mx_q, F, rows, st);
+    bk::native_mxfp8_mmvq(w.down.w, x.mx_q, x.mlp, F, E, rows, st);
+}
+
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
-// weights against bf16 activations (A16).
+// weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
 void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
-    const Mat& em = m_.embedding();
-    embed_rows(em.w, em.scale, em.rows, tok, rows, E, g_.rms_eps, x.x, stream_);
+    embed_tokens(m_, tok, rows, x.x, stream_);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
@@ -142,7 +163,8 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -161,12 +183,29 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         a.scratch = x.attn_scr;
         a.act = x.act;
         a.tree = p.tree;
+        if (w.stq_o.blob) {
+            a.stq_suh = w.stq_o.suh();
+            a.stq_hi = x.stq.act_hi;
+            a.stq_inv = x.stq.act_inv;
+            a.stq_r0 = 0;
+            a.stq_T = rows;
+        }
         attn_rows(a, qd, rows, st);
-        product(x, w.o, x.tmp, E, rows, x.act, st);
+        if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
+        else product(x, w.o, x.tmp, E, rows, x.act, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
-        // the MLP: gate and up in one call, their SwiGLU out as the down product's bf16 rows
-        {
+        // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
+        if (m_.pack().mx8) {
+            mx8_mlp(x, w, rows, st);
+        } else if (w.stq_gate.blob && w.stq_up.blob && w.stq_down.blob) {
+            stq_dense_mlp(dense_of(w.stq_gate), dense_of(w.stq_up), dense_of(w.stq_down), x.act, true, x.mlp, E, rows,
+                          x.stq, st);
+        } else if (w.stq_gate.blob && w.stq_up.blob) {
+            stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
+                             nullptr, rows, x.stq, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        } else {
             wg::Call c;
             c.fmt = wg::Format::Nvfp4;
             c.K = E;
@@ -176,8 +215,9 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             c.epi = wg::Epilogue::SwiGLU;
             c.act_out = x.act_h;
             wg::gemm(c, x.act, rows, x.ws, st);
+            if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
+            else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
-        product(x, w.down, x.mlp, E, rows, x.act_h, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -204,7 +244,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, st
     sp.logit_bias = draws_.bias();
     history_len_ = r.history != nullptr ? r.history_len : 0;
     if (history_len_ > 0) {
-        const size_t n = (size_t) kRows * history_len_;
+        const size_t n = (size_t) m_.verify_rows() * history_len_;
         if (d_hist_len_ < n) {
             bool ok = true;
             d_hist_ = (int32_t*) alloc(n * 4, ok);

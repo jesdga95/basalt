@@ -107,10 +107,6 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(addr));
 }
-__device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(addr));
-}
-
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
@@ -311,7 +307,9 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     const int a_matrix = lane >> 3;
     const int a_row_offset = (lane & 7) + ((a_matrix & 1) << 3);
     const int a_column_byte = (a_matrix >> 1) * 16;
-    const int b_row_offset = lane & 7;
+    // One x4 load supplies two adjacent eight-row weight fragments. The upper
+    // half of the warp addresses the second fragment in the same branch.
+    const int b_row_offset = (lane & 7) + (lane >> 4) * 8;
     const int b_column_byte = ((lane >> 3) & 1) * 16;
     const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
     const int sfb_row = lane >> 2;
@@ -342,10 +340,13 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     constexpr int per_branch = kMmaRows / branches;
                     const int branch = mn / per_branch, fragment = mn % per_branch;
                     const int pair_row = warp_n * (kWarpRows / branches) + fragment * 8;
-                    const int row = branch * loaded_rows + pair_row + b_row_offset;
-                    const int lb = k64 * 32 + b_column_byte;
-                    const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
-                    ldmatrix_x2(bf[mn][0], bf[mn][1], smem_addr(sh.b_codes[stage] + row * 64 + pb));
+                    if ((mn & 1) == 0) {
+                        const int row = branch * loaded_rows + pair_row + b_row_offset;
+                        const int lb = k64 * 32 + b_column_byte;
+                        const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
+                        ldmatrix_x4(bf[mn][0], bf[mn][1], bf[mn + 1][0], bf[mn + 1][1],
+                                    smem_addr(sh.b_codes[stage] + row * 64 + pb));
+                    }
                     const int srow = (row_begin & 127) + pair_row + sfb_row;
                     bsc[mn] = *reinterpret_cast<const unsigned*>(sh.b_scales[stage][branch] +
                                                                  (k64 * 32 + (srow & 31)) * 16 + (srow >> 5) * 4);
@@ -538,7 +539,11 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     }
 }
 
-// One warp per token row (and per padding row of the last scale tile).  Token scale g = amax / (6 * 448); per 16 values
+// A supplied row maximum makes all 16-value groups independent. The other paths
+// compute row reductions in one warp.
+constexpr int kAmaxThreads = 128;
+
+// Token scale g = amax / (6 * 448); per 16 values
 // a UE4M3 scale of block amax / (6 g); codes round to nearest even on x / (scale * g), value 2b in byte b's low nibble.
 // NORM: the row is RMSNorm'd first (x * rsqrt(mean(x^2) + eps) * nw), the normed row optionally written to xn (Xn: FP32,
 // or rounded to BF16).
@@ -550,13 +555,14 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
                                 float* __restrict__ gs, int cols, int64_t ld, int64_t rows, const float* __restrict__ nw = nullptr,
                                 float eps = 0.0f, Xn* __restrict__ xn = nullptr, const float* __restrict__ rowmax = nullptr,
                                 const float* __restrict__ fixed_g = nullptr) {
-    const int lane = threadIdx.x & 31;
-    const int64_t r = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    constexpr int threads = AMAX ? kAmaxThreads : 32;
+    const int lane = threadIdx.x % threads;
+    const int64_t r = (int64_t) blockIdx.x * (blockDim.x / threads) + threadIdx.x / threads;
     const int nb = cols / 16, ktiles = cols / 256;
     const int64_t tile_base = (r / kBT) * ktiles;
     uint8_t* srow = scales + (r % kBT) * 16;
     if (r >= rows) {   // padding of the last token tile: its scales are defined (zero), no codes are read
-        for (int kt = lane; kt < ktiles; kt += 32) *reinterpret_cast<uint4*>(srow + (tile_base + kt) * kScaleTileBytes) = make_uint4(0, 0, 0, 0);
+        for (int kt = lane; kt < ktiles; kt += threads) *reinterpret_cast<uint4*>(srow + (tile_base + kt) * kScaleTileBytes) = make_uint4(0, 0, 0, 0);
         return;
     }
     const In* xr = x + r * ld;
@@ -627,7 +633,7 @@ __global__ void quantize_kernel(const In* __restrict__ x, uint8_t* __restrict__ 
     if (lane == 0) gs[r] = g;
     const float raw_inv_g = g > 0.0f ? 1.0f / g : 0.0f;
     const float inv_g = isfinite(raw_inv_g) ? raw_inv_g : 0.0f;
-    for (int b = lane; b < nb; b += 32) {
+    for (int b = lane; b < nb; b += threads) {
         float v[16];
         float m = 0.0f;
 #pragma unroll
@@ -803,7 +809,8 @@ void quantize_amax(const uint16_t* x, const float* rowmax, int64_t rows, int64_t
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const unsigned grid = (unsigned) ((padded(rows) + 7) / 8);
+    constexpr int per_block = 256 / kAmaxThreads;
+    const unsigned grid = (unsigned) ((padded(rows) + per_block - 1) / per_block);
     quantize_kernel<false, true, __nv_bfloat16><<<grid, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), codes, scales, gs, (int) cols, ld, rows, nullptr, 0.0f,
                                                                           static_cast<float*>(nullptr), rowmax);
     ck(cudaGetLastError(), "quantize_amax");

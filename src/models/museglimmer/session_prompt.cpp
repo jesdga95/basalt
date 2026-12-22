@@ -6,8 +6,9 @@
 namespace basalt::models::museglimmer {
 
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
-// piece of more rows than a decode window runs the prompt path, a shorter one decode windows, so a prompt's rows take
-// the same arithmetic in one call or one call a piece. A piece read beside batch windows (r.beside, on a worker thread)
+// piece that reaches past its chunk's first decode window of rows runs the prompt path, one within them decode windows,
+// so a prompt's rows take the same arithmetic in one call, one call a piece, or calls cut past a chunk's first window
+// (the server's turn checkpoint). A piece read beside batch windows (r.beside, on a worker thread)
 // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
 // no scratch, stream or graph with the windows.
 model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
@@ -26,7 +27,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
-        if (n > kRows) {   // the prompt path
+        if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
             try {
                 if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside);
@@ -99,8 +100,8 @@ model::Result Session::lend_encoder() {
 model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) {
     if (model::Result r = lend_encoder(); !r.ok()) return r;
     std::string err;
-    if (!m_.encoder().encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "museglimmer: " + err};
     grid = {};
+    if (!m_.encoder().encode(data, bytes, rows, n_rows, grid.w, grid.h, err)) return {model::Status::Error, "museglimmer: " + err};
     return {};
 }
 

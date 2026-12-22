@@ -75,6 +75,10 @@ def from_checkpoint(a) -> None:
     q6k = not a.dense_q8_0
     try:
         ck = C.Checkpoint(a.checkpoint)
+        if a.no_checkpoint_mtp:
+            # The dense int8 copy also picks up draft projections directly from the checkpoint.
+            ck.t = {n: t for n, t in ck.t.items() if not n.startswith("mtp.")}
+            ck.order = [n for n in ck.order if n in ck.t]
         is_dense = ck.text.get("model_type") in Q4.DENSE_TYPES      # the dense architecture: a gated MLP, no routed experts
         if is_dense and base is not None:
             die("a dense qwen4 checkpoint takes no BASE: it has no drafter or vision sections to copy")
@@ -411,7 +415,8 @@ def from_exl3(a) -> None:
     ngram = None
     if (ck.dir / E.NGRAM_FILE).is_file() and not a.ngram_from_base:
         try:
-            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(base_tensors[E.NGRAM_NAME]["shape"][1]))
+            shape = base_tensors[E.NGRAM_NAME]["shape"]
+            ngram = E.NgramTable(ck.dir / E.NGRAM_FILE, kv, int(shape[1]), int(shape[0]))
         except S.ConvertError as e:
             die(str(e))
     print(E.ngram_source(ngram, ck.dir, src.name, base_tensors[E.NGRAM_NAME]["type"], a.ngram_from_base), flush=True)

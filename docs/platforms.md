@@ -57,7 +57,7 @@ They hold no CUDA libraries and no Python environment. Needs:
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
 uv sync
-bin/basalt doctor                            # the driver, the GPU, cuBLAS and the Python packages, one line per problem
+bin/basalt doctor                            # the driver, the GPU, cuBLAS, FFmpeg and the Python packages, one line per problem
 ```
 
 Then follow the README's quick start from the model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
@@ -113,6 +113,7 @@ Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec
 the release archives do not include them). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
 on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat-62.dll` for 8, `avformat-63.dll` for 9, and the rest, from gyan.dev or BtbN) beside
 `basalt.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
+`basalt doctor` prints `video input: <release> from <path>` when they load, or a warning with the reason when they do not.
 GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
 frames decode on the CPU.
 
@@ -131,13 +132,20 @@ under `/usr/lib/wsl/drivers/`).
 export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_*/libnvidia-ptxjitcompiler.so.1 | head -1)"):$LD_LIBRARY_PATH"
 ```
 
+- If startup spends most of its time on `placed   ram`, check where the `.basalt` file lives. A pack under `/mnt/c`
+  is read through the Windows mount even when the executable is on Linux. Try the same pack on the
+  [distribution's Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems), for example under
+  `~/models`. Check free space both inside the distribution and on the Windows drive holding its virtual disk before
+  copying. Keep the build and flags fixed and compare cold starts. A warm file cache can hide the difference.
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
-- WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications).
-  CUDA can fail to pin memory even with free RAM in the guest. If Qwen4 reports `cannot pin the encoder weights` with
-  dynamic vision, try `--vision cpu`. The CPU encoder is slower but does not need to pin the weights.
-  If `verify: mapped staging allocation failed` follows a failed `cudaHostRegister`, try reducing `--checkpoint-pool-mib`
-  to leave more page-locked memory for staging. The pool must still fit at least two checkpoints.
+- WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications)
+  (`cudaHostAlloc` and `cudaHostRegister` refusals, with `hv_vmbus: Failed to establish GPADL` in the kernel log), far below
+  the guest's RAM. Basalt falls back to pageable host memory for resident experts and the image encoder's weights; if the GPU
+  sidecar or the default pools hit mapped or pinned allocation errors (such as `verify: mapped staging allocation failed`
+  after a failed `cudaHostRegister`), lower `--conversation-cache-mib` / `--checkpoint-pool-mib` (keeping room for at least
+  two checkpoints) or try `--vision cpu` (slower, no weight pinning). Under systemd, make sure `/usr/lib/wsl/lib` is on
+  `PATH` so `nvidia-smi` is found.
 
 ## Windows limitations
 
@@ -180,9 +188,16 @@ installed after it:
 cmake --workflow --preset release
 ```
 
-The preset uses the newest Visual Studio installed and the CUDA toolkit `CUDA_PATH` names (the toolset's `cuda=`), so it
-needs no Developer prompt; the configure stops with one line when the toolkit lacks its Visual Studio integration. A Ninja
-build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
+The preset uses the newest installed Visual Studio and needs no Developer prompt. Basalt checks the CUDA toolkit
+named by `CUDA_PATH` for Visual Studio integration. To select a specific toolkit, start with a fresh build directory
+and run the configure and build steps separately. Replace `<path>` with the toolkit directory.
+
+```bat
+cmake --preset release -T "cuda=<path>"
+cmake --build --preset release
+```
+
+A Ninja build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
 `vcvarsall.bat arm64` on an Arm64 machine):
 
 ```bat

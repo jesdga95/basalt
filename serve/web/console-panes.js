@@ -57,7 +57,7 @@ function slotParts(s) {
   const n = s.n_ctx || 1, used = s.ctx_used || 0, known = cachedTok + read + gen, k = known > 0 ? Math.min(1, used / known) : 0;
   return { n, used, cached: cachedTok * k, read: read * k, gen: gen * k, other: Math.max(0, used - known * k) };
 }
-function slotSections(slot, series, reqs, size) {
+function slotSections(slot, series, reqs, size, pool) {
   const last = mine(reqs, slot)[0] || null, s = settled(slot, last);
   const run = s.is_processing, st = busyStats(series), acc = accept(s), now = Date.now() / 1000;
   const C = slotParts(s), hit = s.hit;
@@ -89,7 +89,7 @@ function slotSections(slot, series, reqs, size) {
   const tiers = hit ? [["var(--t-vram)", hit.vram], ["var(--t-peer)", hit.peer || 0], ["var(--t-cpu)", hit.cpu]] : null;
   const experts = !hit ? "" : `<section>${head(esc(BTI18N.t('slots.expertLookups')), `<b>${pct(hit.vram)}</b><span class="u"> ${esc(BTI18N.t('slots.inVram'))}</span>`)}`
     + `<div class="vis grow">${size === "quarter" ? seg(tiers) : cellBlock(tiers)}</div>`
-    + kvs([hit.peer != null ? [esc(BTI18N.t('slots.peerCard')), pct(hit.peer)] : null, [esc(BTI18N.t('slots.lookups')), per(hit.lookups_s)],
+    + kvs([hit.peer != null ? [pool ? "PCIe" : esc(BTI18N.t('slots.peerCard')), pct(hit.peer)] : null, [esc(BTI18N.t('slots.lookups')), per(hit.lookups_s)],
       hit.peer != null ? [esc(BTI18N.t('slots.overPcie')), per(hit.peer_s)] : null, [esc(BTI18N.t('slots.fromRam')), per(hit.ram_s)]]) + `</section>`;
   const H = mine(reqs, s).slice(0, 6);
   const history = `<section><h4>${esc(BTI18N.t('slots.recent'))}</h4>${H.length ? `<table class="mini"><thead><tr><th>${esc(BTI18N.t('slots.thTime'))}</th><th>${esc(BTI18N.t('slots.thEndpoint'))}</th><th class="r">${esc(BTI18N.t('slots.thOut'))}</th><th class="r">${esc(BTI18N.t('slots.tokS'))}</th></tr></thead><tbody>${H.map(r => `<tr><td>${clock(r.time * 1000)}</td><td class="dim">${esc(ep(r.path))}</td><td class="r">${fmt(r.output_tokens)}</td><td class="r">${num(r.decode_tok_s) ? r.decode_tok_s.toFixed(1) : "-"}</td></tr>`).join("")}</tbody></table>` : `<div class="dim">${esc(BTI18N.t('slots.noneYet'))}</div>`}</section>`;
@@ -119,7 +119,7 @@ function slotStrip(s, series, max) {
     + `<div class="sc"><svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${baseLine}${ticks}${line}</svg></div></div>`;
 }
 function slotCard(s, series, reqs, max, size, want) {
-  const run = s.is_processing, X = slotSections(s, series, reqs, size), gap = "<section></section>";
+  const run = s.is_processing, X = slotSections(s, series, reqs, size, want.pool), gap = "<section></section>";
   // "Slot 1 · OpenAI · chat", the API name in orange while the slot runs, then the request's endpoint; the state word is the tooltip
   const head = `<header title="${esc(BTI18N.t('slots.slotTitle', { n: s.id + 1, state: slotWord(s) }))}"><b>${esc(BTI18N.t('slots.slotNamed', { n: s.id + 1 }))}</b><span class="sep">·</span><span class="${run ? "hot" : ""}">${esc(API[s.api] || s.api || slotWord(s))}</span>`
     + `${X.where ? `<span class="sep">·</span><span>${esc(ep(X.where))}</span>` : ""}</header>`;
@@ -136,7 +136,7 @@ function slotsDown(total) {
   return `<div class="sdown"><div class="scards n${n}">${Array.from({ length: n }, (_, k) => card(k)).join("")}</div></div>`;
 }
 // with many slots only the busy ones and those that ran in the last 60 s are listed, the rest being idle capacity
-function drawSlots(all, allSeries, reqs, total) {
+function drawSlots(all, allSeries, reqs, total, pool) {
   const slots = all.filter((s, k) => total <= 4 || s.is_processing || allSeries[k].some(x => x > 0)), series = [];
   all.forEach((s, k) => { series[s.id] = allSeries[k]; });
   const n = slots.length;
@@ -148,18 +148,23 @@ function drawSlots(all, allSeries, reqs, total) {
   const max = nice(Math.max(20, ...shown, ...series.flatMap(a => a.filter(num)))), size = n === 1 ? "full" : n === 2 ? "half" : "quarter";
   // one column per section any slot shows
   const draft = slots.some(drafts), hit = slots.some(s => s.hit != null);
-  const want = { draft, hit, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
+  const want = { draft, hit, pool, cols: `repeat(${2 + draft + hit}, minmax(0, 1fr))${size === "full" ? " minmax(0, 1.3fr)" : ""}` };
   html($("#p-slots"), `<div class="scards n${n}">${slots.map(s => slotCard(s, series[s.id], reqs, max, size, want)).join("")}</div>`);
 }
 
 /* ---- Requests: queue and history | tokens per request | last and best, cache | totals ---- */
-// with several models loaded, live.models holds each one's own run and the table names each row's model
-function requestsPane(live, reqs, multi) {
+// the pane's rows: one Running row per generating model, then the finished requests, newest first
+function reqRows(live, reqs, multi) {
   const rows = [], many = Array.isArray(live.models), busy = x => x.state === "reading" || x.state === "generating";
   const running = x => ({ t: Date.now() / 1000 - (x.elapsed_s || 0), id: BTI18N.t('requests.running'), model: x.model, path: "", out: x.generated, tps: x.tok_s, dur: x.elapsed_s, live: true });
   if (many) live.models.filter(busy).forEach(x => rows.push(running(x)));
   else if (!multi && busy(live)) rows.push(running(live));
   reqs.forEach(r => rows.push({ t: r.time, id: r.id, model: r.model, slot: r.slot, path: r.path, out: r.output_tokens, tps: r.decode_tok_s, dur: r.duration_s, finish: r.finish, r }));
+  return rows;
+}
+// with several models loaded, live.models holds each one's own run and the table names each row's model
+function requestsPane(live, reqs, multi) {
+  const rows = reqRows(live, reqs, multi), many = Array.isArray(live.models);
   if (!rows.length) return `<div class="qnone">${esc(BTI18N.t('requests.noRequestsYet'))}</div>`;
   // a finished request keeps what its slot card showed: prompt and cache, prefill rate, TTFT, drafting and expert lookups;
   // the drafting and experts columns appear only when some request has them
@@ -235,8 +240,65 @@ function cacheList(conv, live) {
     + (refused ? kv(esc(BTI18N.t('requests.parkingRefused')), fmt(conv.refused)) : "")
     + (num(conv.restored) && cached(conv, live) ? kv(esc(BTI18N.t('requests.lastRestore')), num(conv.restored_ms) ? esc(BTI18N.t('requests.restoredTimed', { tokens: fmt(conv.restored), ms: Math.round(conv.restored_ms) })) : esc(BTI18N.t('requests.restoredPlain', { tokens: fmt(conv.restored) }))) : "") + `</dl>`;
 }
+// the pane's skeleton is built once and the queue and the table below it are patched in place, so a running request
+// updates its own row instead of rebuilding the whole pane every poll. A DOM that does not parse innerHTML (the tests')
+// never finds the skeleton's holes and falls back to drawing the whole pane, as before.
 function drawReq(live, reqs, total) {
-  html($("#p-req"), `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div></div>`);
+  const el = $("#p-req");
+  let q = el.querySelector(".req-q"), t = el.querySelector(".req-t");
+  if (!q) {
+    el.innerHTML = `<div class="rq"><div class="rq-main"><h3 data-i18n="requests.queue">${esc(BTI18N.t('requests.queue'))}</h3>`
+      + `<div class="req-q"></div><h3 data-i18n="requests.recentRequests">${esc(BTI18N.t('requests.recentRequests'))}</h3><div class="req-t"></div></div></div>`;
+    q = el.querySelector(".req-q"); t = el.querySelector(".req-t");
+  }
+  if (!q || !t) {
+    el.innerHTML = `<div class="rq"><div class="rq-main"><h3>${esc(BTI18N.t('requests.queue'))}</h3>${queuePane(live)}`
+      + `<h3>${esc(BTI18N.t('requests.recentRequests'))}</h3>${requestsPane(live, reqs, total > 1)}</div></div>`;
+    return;
+  }
+  html(q, queuePane(live));
+  reqTable(t, live, reqs, total > 1);
+}
+// a row's key: the request's id, with a #n suffix when the same id repeats (the Running rows carry no id of their own)
+function reqKeys(rows) {
+  const occ = {};
+  return rows.map(r => { const id = r.live ? "run" : r.id, n = occ[id] = (occ[id] || 0) + 1; return n > 1 ? `${id}#${n}` : id; });
+}
+// rows keyed by request id: finished rows keep their nodes, and a row is rewritten, cell by cell, only when its
+// content changed, so the table's steady state is no mutations at all and a live row moves a handful of cells
+let reqScratch = null;
+function reqTable(host, live, reqs, multi) {
+  reqScratch = reqScratch || document.createElement("div");
+  reqScratch.innerHTML = requestsPane(live, reqs, multi);
+  const src = reqScratch.firstElementChild;
+  if (!src || src.localName !== "table") { host.innerHTML = reqScratch.innerHTML; return; }   // empty list: the qnone note
+  const hth = host.querySelector("thead"), tb = host.querySelector("tbody");
+  if (!hth || !tb || hth.innerHTML !== src.querySelector("thead").innerHTML) {
+    host.innerHTML = reqScratch.innerHTML;   // first draw, or the columns came and went: rebuild the table
+    const tb2 = host.querySelector("tbody");   // the rebuilt rows carry their keys, so the next tick pairs them whole
+    if (tb2) reqKeys(reqRows(live, reqs, multi)).forEach((k, i) => { if (tb2.children[i]) tb2.children[i].dataset.k = k; });
+    return;
+  }
+  const rows = reqRows(live, reqs, multi), keys = reqKeys(rows), srcTr = src.querySelectorAll("tbody tr");
+  const old = new Map(), paired = new Set();
+  for (const tr of [...tb.children]) old.set(tr.dataset.k, tr);
+  let cursor = tb.firstElementChild;
+  rows.forEach((r, i) => {
+    const k = keys[i];
+    let tr = old.get(k);
+    old.delete(k);
+    if (!tr) {
+      tr = document.createElement("tr"); tr.dataset.k = k; tr.className = srcTr[i].className;
+      tr.innerHTML = srcTr[i].innerHTML;
+    } else if (tr.children.length !== srcTr[i].children.length) tr.innerHTML = srcTr[i].innerHTML;
+    else for (let j = 0; j < srcTr[i].children.length; j++)
+      if (tr.children[j].innerHTML !== srcTr[i].children[j].innerHTML) tr.children[j].innerHTML = srcTr[i].children[j].innerHTML;
+    paired.add(tr);
+    if (tr === cursor) cursor = cursor.nextElementSibling;
+    else { tb.insertBefore(tr, cursor); cursor = tr.nextElementSibling; }
+  });
+  // every row this tick did not pair goes, keyed or not, so a stray can never drain one tick at a time
+  for (const tr of [...tb.children]) if (!paired.has(tr)) tr.remove();
 }
 return { link, bar, kv, drawSlots, ctxHistory, lastList, cacheList, drawReq };
 })();

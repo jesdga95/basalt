@@ -5,9 +5,11 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <vector>
 
 namespace basalt::prefill {
 using namespace detail;
@@ -31,6 +33,10 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
     const size_t per = (size_t) std::min<int>(fp4::kMaxBatch, std::max(1, m.ring / 3));
     size_t k = seq_start[(size_t) l];
     const size_t kend = seq_start[(size_t) l + 1];
+    // TP=2: the layer's batches run together (run_batches_tp), their down input scaled by both ranks' amax; every
+    // expert is resident under TP
+    const bool tp = m.tp_sync != nullptr;
+    std::vector<fp4::Batch> tp_batches;
     for (int32_t e = 0; e < E;) {
         fp4::Batch b;
         const int32_t e0 = e;
@@ -43,15 +49,20 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
             } else {
                 const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
                 if (rs < 0) {
-                    err = "prefill: an expert is neither resident nor streamed";
-                    return false;
+                    if (m.tp_sync != nullptr && m.cache != nullptr) {
+                        b.blob[e - e0] = m.cache->device_slot(0);   // masked out (cnt[e] == 0, never read)
+                    } else {
+                        err = "prefill: an expert is neither resident nor streamed";
+                        return false;
+                    }
+                } else {
+                    b.blob[e - e0] = m.cache->device_slot(rs);
+                    if (b.blob[e - e0] == nullptr) {
+                        err = "prefill: a resident expert's slot is past the expert cache's live end";
+                        return false;
+                    }
+                    ++owner.stats_.experts_resident;
                 }
-                b.blob[e - e0] = m.cache->device_slot(rs);
-                if (b.blob[e - e0] == nullptr) {
-                    err = "prefill: a resident expert's slot is past the expert cache's live end";
-                    return false;
-                }
-                ++owner.stats_.experts_resident;
             }
         }
         b.n = e - e0;
@@ -73,25 +84,35 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         b.n_embd = (int) N; b.ff = (int) FF;
         if (tma) b.dm16 = reinterpret_cast<uint16_t*>(m.Dm);
         if (k > k0) {
-            wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            if (!wait_issued(k - 1) || !chunk.wait_copy((int) ((k - 1) % (size_t) m.ring))) return false;
         }
         core::progress_beat();
+        if (tp && k == k0) { tp_batches.push_back(b); continue; }
+        if (tp) { err = "prefill: a streamed expert under gpu-mode tensor"; return false; }
         fp4::run_batch(b, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
-            cudaEventRecord(m.used[rel], m.cs);
+            if (!chunk.record_used(rel, m.cs)) return false;
             for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
             consumed = k;
             give_back(consumed);
         }
     }
+    if (tp) {   // E > 0: never empty, so both ranks reach the exchange
+        fp4::TpAmax h;
+        h.buf = m.tp_amax;
+        h.rank = m.tp_sync->rank;
+        h.user = (void*) m.tp_sync;
+        h.slot = m.slot_dev;
+        h.exchange = tp_amax_exchange;
+        fp4::run_batches_tp(tp_batches.data(), (int) tp_batches.size(), h, m.cs);
+    }
     return true;
 }
 
-void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
-    if (fp4_n == 0) return;
-    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+bool Prefill::Run::Chunk::Experts::Group::fp4_flush() {
+    if (fp4_n == 0) return true;
+    if (gg_nslots > 0 && !experts.chunk.wait_copy(gg_slots[gg_nslots - 1])) return false;
     const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
     // runs of consecutive experts of at most the rows H holds: H indexes a run's own rows, the
     // layer's Dm and row -> token table the absolute ones
@@ -109,11 +130,12 @@ void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     fp4::run_group(fg, (int64_t) group_rows_cap((size_t) m.T), m.cs);
     if (gg_nslots > 0) {   // the blobs are read: give the ring slots back
         const int rel_slot = gg_slots[gg_nslots - 1];
-        cudaEventRecord(m.used[rel_slot], m.cs);
+        if (!experts.chunk.record_used(rel_slot, m.cs)) return false;
         for (int i = 0; i < gg_nslots; ++i) m.used_of[gg_slots[i]] = rel_slot;
         gg_nslots = 0;
     }
     fp4_n = 0;
+    return true;
 }
 
 bool Prefill::Run::Chunk::Experts::Group::compute_fp4(size_t j, const uint8_t* blob_dev, int slot) {
@@ -124,8 +146,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp4(size_t j, const uint8_t* b
     // holds two groups (each copy is waited for before its expert joins the group)
     if ((group_gather || !stream_all) && j % MMQ_GROUP != MMQ_GROUP - 1 && j + 1 < order.size())
         return true;
-    fp4_flush();
-    return true;
+    return fp4_flush();
 
 }
 

@@ -14,8 +14,104 @@ static int g_fail = 0;
         }                                                                 \
     } while (0)
 
+static void early_experts() {
+    using Plan = EarlyExperts;
+    constexpr int n = Plan::kSlots;
+    CHECK(Plan::limit(-32, false) == 0 && Plan::limit(0, false) == 0 && Plan::limit(31, false) == 0);
+    CHECK(Plan::limit(32, false) == 1 && Plan::limit(32 * n - 1, false) == n - 1);
+    CHECK(Plan::limit(32 * n, false) == n && Plan::limit(kHomeChunk, false) == n);
+    CHECK(Plan::limit(32, true) == 0 && Plan::limit(kHomeChunk, true) == 0);
+    // A repeated prediction can claim only one destination, even with a partially filled buffer.
+    uint8_t src[2 * n] = {}, dst[n] = {};
+    Plan partial;
+    for (int i = 0; i < n; ++i) partial.slots[i].dst = dst + i;
+    partial.slots[0] = {7, src + 7, dst};
+    partial.slots[1] = {7, src + 7, dst + 1};
+    partial.slots[2] = {4, src + 4, dst + 2};
+    partial.match({1, 7, 9}, 3);
+    CHECK(partial.slots[1].ready(0, 7, src + 7));
+    CHECK(partial.slots[1].dst == dst);
+    for (int i = 0; i < n; ++i) {
+        if (i != 1) CHECK(!partial.slots[i].src);
+        for (int j = 0; j < i; ++j) CHECK(partial.slots[i].dst != partial.slots[j].dst);
+    }
+    // The row budget can end the first launch before the expert limit. The next launch uses the other buffer.
+    for (int first : {1, 4, kStageExperts - 1, kStageExperts}) {
+        Plan plan;
+        std::vector<int> used;
+        for (int i = 0; i < n; ++i) {
+            used.push_back(i);
+            plan.slots[i] = {n - i - 1, src + n - i - 1, dst + i};
+        }
+        plan.match(used, first);
+        for (int i = 0; i < n; ++i) {
+            const auto& slot = plan.slots[i];
+            const int e = i < first ? i : i - kStageExperts + first;
+            if (i < first || i >= kStageExperts) {
+                CHECK(slot.ready(i / kStageExperts, e, src + e));
+                CHECK(slot.dst == dst + n - 1 - e);
+            } else {
+                CHECK(!slot.src && slot.dst);
+            }
+            for (int j = 0; j < i; ++j) CHECK(slot.dst != plan.slots[j].dst);
+        }
+    }
+    // Even IDs are predicted in reverse order. Odd IDs need their own free slots.
+    for (int count : {0, 1, kStageExperts - 1, kStageExperts, kStageExperts + 1, n - 1, n, n + 1}) {
+        std::vector<int> used;
+        for (int e = 0; e < count; ++e) used.push_back(e);
+        Plan plan;
+        for (int i = 0; i < n; ++i) {
+            const int e = 2 * (n - i - 1);
+            plan.slots[i] = {e, src + e, dst + i};
+        }
+        plan.match(used, std::min(count, kStageExperts));
+        bool taken[n] = {};
+        for (int i = 0; i < n; ++i) {
+            const auto& slot = plan.slots[i];
+            CHECK(slot.dst != nullptr);
+            if (!slot.dst) continue;
+            const auto at = slot.dst - dst;
+            CHECK(at >= 0 && at < n && !taken[at]);
+            if (at >= 0 && at < n) taken[at] = true;
+            const int group = i / kStageExperts;
+            const bool hit = i < count && i % 2 == 0;
+            CHECK(slot.ready(group, i, src + i) == hit);
+            if (hit) CHECK(at == n - 1 - i / 2);
+            CHECK(!slot.ready(group, i, src + i + 1));  // changed RAM backing
+            CHECK(!slot.ready(group, i + 1, src + i));  // short first launch
+            CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
+        }
+    }
+}
+
 int main() {
+    early_experts();
     constexpr uint64_t GiB = 1ull << 30;
+    // Unaligned mixed-size experts must neither read outside the pack section nor
+    // overwrite a neighbouring slot, even with both ends on different pages.
+    {
+        constexpr uint64_t page = 4096, section = 123, length = 32 * page, largest = 3 * page + 1;
+        for (const uint64_t bytes : {page - 1, page, page + 1, largest}) {
+            for (uint64_t left = 0; left < 2 * page; ++left) {
+                for (uint64_t off : {section + left, section + length - bytes - left}) {
+                    const auto s = file_span(section, length, off, bytes, page);
+                    CHECK(s.offset >= section && s.offset + s.bytes <= section + length);
+                    CHECK(s.offset + s.skip == off && s.skip + bytes <= s.bytes);
+                    CHECK(s.bytes <= file_stride(largest, page));
+                    if (left >= page) CHECK(s.offset % page == 0 && s.bytes % page == 0);
+                }
+            }
+        }
+        for (const uint64_t slot : {page, page + 1, largest, 3792 * page}) {
+            const int pieces = file_pieces(slot, page);
+            const uint64_t need = file_stride(slot, page) * kFileBanks * kFileBatch;
+            CHECK(pieces <= kRingPieces && (uint64_t) pieces * slot >= need);
+            CHECK((uint64_t) (pieces - 1) * slot < need);
+        }
+        CHECK(file_pieces(0, page) == kRingPieces);
+        CHECK(file_pieces(UINT64_MAX, page) == kRingPieces);
+    }
     // a read's rows left short: nothing from one window before its stop on reads one, at the last layer either
     {
         constexpr int kLayers = 40, kSkip = 20, kWin = 128;

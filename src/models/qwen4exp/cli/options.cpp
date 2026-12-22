@@ -95,6 +95,11 @@ std::optional<int> validate_generation_options(const Options& o, bool multi_gpu)
         basalt::log::error("basalt generate", "positive --max-new and --max-context must fit the prompt and generation");
         return 2;
     }
+    if (o.spec > basalt::kernels::kVerifySegMaxT) {
+        basalt::log::error("basalt generate", "--spec: the verify window holds at most %d rows",
+                           basalt::kernels::kVerifySegMaxT);
+        return 2;
+    }
     if (const auto code = basalt::model::check_rope_flags(o.rope, "basalt generate")) return code;
     if (!std::isfinite(o.temperature) || o.temperature < 0 || !std::isfinite(o.top_p) ||
         o.top_p <= 0 || o.top_p > 1 || o.top_k < 0 || o.expert_cache < -1 ||
@@ -144,9 +149,19 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 const char* kv_disk_error(const Options& o, bool split_mode) {
     if (o.kv_disk.empty()) return nullptr;
     if (o.kv != "int8") return "--kv-disk requires --kv int8";
-    if (o.kv_resident <= 0) return "--kv-disk requires an explicit positive --kv-resident value (minimum 20480)";
-    if (o.kv_resident < basalt::core::qsa_kv_resident_min())
-        return "--kv-disk requires --kv-resident >= 20480";
+    // The floor is the run's own window: the normalized width's resolves (whole top-k selections per query,
+    // kv_stream.hpp) must fit resident at once. 8-row windows - main's widest - keep the old 20,480 cells.
+    const int64_t min_cells = basalt::core::qsa_kv_resident_min_for_rows(kv_stream_window_rows(o));
+    static std::string min_err;   // the CLI reads one reason at a time, on one thread
+    if (o.kv_resident <= 0) {
+        min_err = "--kv-disk requires an explicit positive --kv-resident value (minimum " + std::to_string(min_cells) + ")";
+        return min_err.c_str();
+    }
+    if (o.kv_resident < min_cells) {
+        min_err = "--kv-disk requires --kv-resident >= " + std::to_string(min_cells) +
+                  " for this run's verify windows";
+        return min_err.c_str();
+    }
     if (o.max_running > 1 || o.batch > 1)
         return "--kv-disk currently supports only a single active conversation (--max-running 1)";
     if (o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0)
@@ -167,7 +182,32 @@ std::optional<int> validate_kv_disk(const Options& o, bool split_mode) {
 
 std::optional<int> lookup_window(const CommonOptions& o) {
     if (o.suffix_draft <= 0 || o.spec < 2 || o.mtp_max_t != 0) return std::nullopt;
-    return std::min(o.spec, basalt::kernels::kVerifySegMaxT - 2) + 2;
+    return std::min(o.spec + 2, o.spec > basalt::kernels::kGlueMaxT ? basalt::kernels::kVerifySegMaxT
+                                                                    : basalt::kernels::kGlueMaxT);
+}
+
+int kv_stream_window_rows(const CommonOptions& o) {
+    // the width normalize_speculation_options will land on: lookup's bonus when the flags leave it on
+    const auto width = lookup_window(o);
+    return basalt::kernels::solo_window_rows(o.batch, width ? *width : o.spec);
+}
+
+const char* spec_window_error(const CommonOptions& o) {
+    if (o.spec <= (int) basalt::kernels::kVerifySegMaxT) return nullptr;
+    static const std::string msg = "--spec: the verify window holds at most " +
+                                   std::to_string((int) basalt::kernels::kVerifySegMaxT) + " rows";
+    return msg.c_str();
+}
+
+void narrow_kv_window_to_sessions(Options& o) {
+    // a whole-cache run resolves every block of the context: its windows need no width kept
+    if (o.kv_resident <= 0 || (int64_t) o.kv_resident >= (int64_t) o.max_context) return;
+    const int want = basalt::kernels::solo_window_rows(o.batch, o.spec);
+    const int sized = basalt::core::qsa_kv_window_rows();
+    if (want <= sized) return;
+    basalt::log::warn("basalt generate", "the verify windows keep %d rows: the streamed KV's page tables were sized "
+                                         "for that width, not --spec %d", sized, o.spec);
+    o.spec = sized > 1 ? sized : 2;
 }
 
 bool normalize_speculation_options(Options& o) {
