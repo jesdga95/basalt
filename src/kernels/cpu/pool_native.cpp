@@ -7,7 +7,9 @@
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/cpu/pool_balance.hpp"
 #include "basalt/kernels/cpu/swiglu.hpp"
+#include "basalt/platform/cpu.hpp"
 #include "pool_bufs.hpp"
+#include "sectors/planes.hpp"
 
 #include <algorithm>
 
@@ -147,6 +149,16 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     }
     const void* hq[MAXT];
     for (int t = 0; t < j.nt; ++t) hq[t] = sb.hq[t];
+    if constexpr (platform::kX86) {
+        if (jf.down_sectors && nfmt_->down_sectors && sector_plans_) {
+            for (int t = 0; t < j.nt; ++t) {
+                const auto& p = sector_plans_[e * MAXT + t];
+                if (p.valid) sectors::apply(j.blob + jf.down_off, p, j.out[t], r0, r1);
+                else native_down_rows(jf, j.blob, hq + t, 1, j.out + t, r0, r1);
+            }
+            return;
+        }
+    }
     native_down_rows(jf, j.blob, hq, j.nt, j.out, r0, r1);
 }
 
@@ -224,6 +236,11 @@ void ExpertPool::native_quantize(int e) {
     for (int t = 0; t < mjobs_[e].nt; ++t)
         if (q2_native_kernels(jf.d_type) && jf.n_ff <= kActMaxWidth) act_quant_any(sb.ff[t], (int) jf.n_ff, sb.a2[t]);
         else native_quant_h(jf, sb.ff[t], sb.hq[t]);
+    // This worker owns the quantized activation until the ready store.
+    if constexpr (platform::kX86) {
+        if (jf.down_sectors && nfmt_->down_sectors && sector_plans_)
+            for (int t = 0; t < mjobs_[e].nt; ++t) sectors::prepare(sb.hq[t], sector_plans_[e * MAXT + t]);
+    }
 }
 
 }  // namespace basalt::kernels::cpu

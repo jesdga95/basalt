@@ -35,6 +35,7 @@
 #include <vector>
 
 namespace basalt::kernels::cpu {
+namespace sectors { struct Plan; }
 
 /// One expert for the `nt` tokens of a verify window that were routed to it.  Every token's output is bitwise the
 /// single-token job's.
@@ -169,6 +170,9 @@ public:
     using IdleFn = void (*)(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     void idle_start(IdleFn fn, void* ctx, int jobs = 0);
     void idle_stop();
+    /// Wait for all the submitted idle jobs for ctx. False if they were preempted or never published.
+    /// Use only for bounded jobs that finish without a stop signal. A false result still drains claimed jobs.
+    bool idle_finish(const void* ctx);
     /// The native batches' time shared out by bytes, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;
@@ -362,6 +366,8 @@ private:
     int pend_tasks_ = 0, pend_n_ = 0;
     double pend_gu_share_ = 0;
     std::chrono::steady_clock::time_point pend_t0_{};
+    std::unique_ptr<sectors::Plan[]> sector_plans_;
+    bool sector_plans_tried_ = false;
     std::vector<SplitBufMulti> split_multi_;
     struct Exl3PoolBuf;
     std::vector<std::unique_ptr<Exl3PoolBuf>> exl3_buf_;   ///< lazy once-per-expert prepped Exl3Act cache (empty for non-EXL3/STQ)
