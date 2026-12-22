@@ -138,8 +138,8 @@ int main() {
             const uint64_t w1 = rope_w + (uint64_t) (48 - cut.first[1]) * kLayerW;
             const uint64_t free0 = dual.cards[0].free - w0;
             const uint64_t free1 = dual.cards[1].free - w1;
-            const auto sh0 = kv_floor_shape(big, KvType::F8, ctx, 1, false, 0, 0, cut.first[1], true);
-            const auto sh1 = kv_floor_shape(big, KvType::F8, ctx, 1, false, 0, cut.first[1], 48, false);
+            const auto sh0 = kv_floor_shape(big, KvType::F8, ctx, 1, false, kRows, 0, 0, cut.first[1], true);
+            const auto sh1 = kv_floor_shape(big, KvType::F8, ctx, 1, false, kRows, 0, cut.first[1], 48, false);
             const uint64_t fit_need0 = (attach_scratch + kCardSlack) + res + sh0.plan.conv(ctx);
             const uint64_t fit_need1 = (later_scratch + kCardSlack) + kSplitMargin + sh1.plan.conv(ctx);
             const uint64_t attach_need0 = fit_need0 + kSessionGraphs;
@@ -248,7 +248,7 @@ int main() {
             const uint64_t layers_w = (uint64_t) (l1 - l0) * layer_alloc_w;
             const uint64_t taken = fixed_w + layers_w + (c_idx == 0 ? extra_drop : 0);
             free_out = g2.cards[(size_t) c_idx].free > taken ? g2.cards[(size_t) c_idx].free - taken : 0;
-            const auto sh = kv_floor_shape(mp, KvType::I8, kCtx, 1, false, kGran, l0, l1, c_idx == 0);
+            const auto sh = kv_floor_shape(mp, KvType::I8, kCtx, 1, false, kRows, kGran, l0, l1, c_idx == 0);
             const uint64_t own = (c_idx == 0 ? attach_scr : later_scr) + kCardSlack;
             const uint64_t spare = c_idx == 0 ? reserve : kSplitMargin;
             need_out = own + spare + sh.plan.conv(kCtx);
@@ -299,7 +299,7 @@ int main() {
         }
         check(retried && recovered && retry_cut.first[1] < cut_nv.first[1],
               "auto-split retries nearby cut on post-load floor miss while moving layers off card 0");
-        const auto sh0_cap = kv_floor_shape(mp, KvType::I8, kCtx, 1, false, kGran, 0, retry_cut.first[1], true);
+        const auto sh0_cap = kv_floor_shape(mp, KvType::I8, kCtx, 1, false, kRows, kGran, 0, retry_cut.first[1], true);
         const uint64_t max_need0 = sh0_cap.plan.conv(kCtx) + kSessionGraphs;
         check(cap_kv_pool_budget(max_need0 + 512 * kMiB, max_need0) == max_need0 &&
                   cap_kv_pool_positions(1652404, 1, kCtx) == kCtx,
