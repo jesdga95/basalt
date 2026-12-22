@@ -1,6 +1,8 @@
 // src/models/qwen35/loaded.cpp - the Qwen3.5 loader's members: planning, loading, card splits and the sessions it makes.
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
+#include "models/qwen35/tier_room.hpp"
+#include <cstdio>
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/expert_bell.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -140,7 +142,6 @@ bool run_rope(const GgufFile& gg, dense::Geometry& g, const model::RopeFlags& ro
 
 Loaded::~Loaded() {
     model_.reset();
-    tier_.reset();   // the tier reads the pack's expert sections through its descriptor and writes into the rows
     for (auto& [dev, b] : blocks_) {
         const core::OnDevice on(dev);
         cudaFree(b.base);
@@ -151,8 +152,6 @@ Loaded::~Loaded() {
         cudaFree(embd_dev_);
     }
     if (experts_dev_) cudaFree(experts_dev_);
-    if (tier_rows_) cudaFreeHost(tier_rows_);
-    if (tier_fd_ >= 0) platform::close_fd(tier_fd_);
 }
 
 std::string Loaded::gpu_report(int card) const {
@@ -424,7 +423,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
         return false;
     }
     // (the KV pool leaves its spare beside what the start placed: dense::size_kv_pool, so the tier leaves it as well)
-    if (tiered_ && !open_tier(req, g, mtp, need_b + dense::tier_scratch_bytes(g) + reserve + dense::pool_spare_bytes(o),
+    if (tiered_ && !open_tier(req, g, mtp, tier_need(g, o, req, mtp, split_at_) + (req.gpus.cards.size() < 2 ? 0
+                                                                                                      : split_at_ > 0 ? dense::stage_main_bytes(g, w.dflash)
+                                                                                                                  : dense::prompt_split_main_bytes(g, w.dflash, o.max_context)),
                               free_b, reads, o, err))
         return false;
     model_ = dense::make_model(g, w, o, err);
@@ -679,13 +680,9 @@ bool Loaded::open_tier(const model::LoadRequest& req, const dense::Geometry& g, 
                        core::LoadPlan& reads, dense::Options& o, std::string& err) {
     const uint64_t blob = (uint64_t) kernels::moe::blob_bytes(g.n_embd, g.moe_ff), slot = (blob + 255) / 256 * 256;
     const int tier_layers = g.n_layers + (mtp ? 1 : 0);
-    const uint64_t one_each = (uint64_t) tier_layers * slot;
-    const uint64_t left = free_b > need ? free_b - need : 0, all = 2 * (uint64_t) g.moe_experts * slot;
-    int64_t h = left > all && one_each > 2 * slot ? (int64_t) ((left - all) / (one_each - 2 * slot)) : 0;
-    h = std::min<int64_t>(h, g.moe_experts);
-    if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / tier_layers);
-    if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
-    const int stage = (int) (g.moe_experts - h);
+    const TierRoom th = tier_room(free_b, need, slot, tier_layers, g.moe_experts, req.expert_cache, req.diag_tier_vram);
+    const int64_t h = th.homes;
+    const int stage = (int) th.stage;
     tier_fd_ = platform::open_fd_utf8(req.paths.front());
     if (tier_fd_ < 0) {
         err = "qwen35moe: cannot open " + req.paths.front() + " for the expert tier";

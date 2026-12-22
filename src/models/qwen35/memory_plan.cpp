@@ -2,6 +2,7 @@
 // and the gpu-mode split's plan, from the pack's tensor table alone.
 #include "models/qwen35/loaded.hpp"
 #include "models/qwen35/sizing.hpp"
+#include "models/qwen35/tier_room.hpp"
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/core/start_refusal.hpp"
@@ -115,25 +116,24 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         // the same call). A tiered pack's experts are not one allocation on the card: the tier keeps h of each layer's
         // experts there and the rest in RAM or the pack's file, so only the homes and the staging's room are charged here.
         const uint64_t expert_bytes = layer * layers;
-        const uint64_t beside = c.weights + dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
-                                (o.kv_pool ? dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident)
-                                           : (uint64_t) o.sessions * dense::session_bytes(g, o.max_context, mtp, o.kv_format(), o.kv_resident)) +
-                                dense::start_scratch_bytes(g, o, bd) + ((uint64_t) std::max(req.vram_reserve_mib, 0) << 20) +
-                                dense::pool_spare_bytes(o);
-        const bool tiered = req.diag_tier_vram >= 0 || expert_bytes + beside > c.free;
+        const uint64_t need = tier_need(g, o, req, mtp);   // what the rest of the model takes beside the tier's homes
+        const bool tiered = req.diag_tier_vram >= 0 || expert_bytes + c.weights + need > c.free;
         if (tiered) {
-            // the tier's homes: the experts it keeps on the card, and a prompt's staging room beside them
+            // The tier's homes: the experts it keeps on the card, and a prompt's staging room beside them. The loader
+            // sizes these the same way (tier_room), so the plan's verdict and the loader's placement agree: the card's
+            // room beside the dense weights, less what the rest of the model takes, is what the homes share.
             const uint64_t blob = layer / (uint64_t) g.moe_experts, slot = (blob + 255) / 256 * 256;
-            const uint64_t left = c.free > c.weights ? c.free - c.weights : 0;
-            int64_t h = 0;
-            if (req.diag_tier_vram >= 0)
-                h = std::min<int64_t>(req.diag_tier_vram, g.moe_experts);
-            else if (left > 2 * (uint64_t) g.moe_experts * slot && layers * slot > 2 * slot)
-                h = (int64_t) ((left - 2 * (uint64_t) g.moe_experts * slot) / (layers * slot - 2 * slot));
-            h = std::min<int64_t>(h, g.moe_experts);
-            const int stage = (int) (g.moe_experts - h);
-            c.weights += core::cuda_malloc_bytes((uint64_t) h * layers * slot);
-            c.reserve += core::cuda_malloc_bytes(2 * (uint64_t) stage * slot);
+            const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;   // the room beside the dense weights
+            const TierRoom th = tier_room(free_b, need, slot, (int) layers, g.moe_experts, req.expert_cache,
+                                          req.diag_tier_vram);
+            c.expert_bytes = core::cuda_malloc_bytes((uint64_t) th.homes * layers * slot);
+            c.reserve += core::cuda_malloc_bytes(2 * (uint64_t) th.stage * slot);   // a prompt's staging of the rest
+            // the experts the card holds, and the ones the CPU computes
+            p.experts_total = (int64_t) g.moe_experts * (int64_t) layers;
+            p.experts_total_bytes = blob * (uint64_t) g.moe_experts * layers;
+            c.experts = c.experts_full = th.homes * (int64_t) layers;
+            p.host.experts = p.experts_total - c.experts;
+            p.host.expert_bytes = blob * (uint64_t) (g.moe_experts - th.homes) * layers;
         } else {
             c.weights += core::cuda_malloc_bytes(expert_bytes);
         }
@@ -175,8 +175,9 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.kv = o.kv_pool ? 0 : (uint64_t) o.sessions * full_s;   // the pool maps a conversation's pages as it grows
     if (const uint64_t host_b = dense::session_host_bytes(g, o.max_context, o.kv_format(), o.kv_resident))
         p.host.pinned += (uint64_t) o.sessions * host_b;
-    // plan_load's check: the sessions against what the weights leave, past the reserve and a margin
-    const uint64_t loaded = c.weights, after_weights = c.free > loaded ? c.free - loaded : 0;
+    // plan_load's check: the sessions against what the weights leave, past the reserve and a margin. The tier's homes
+    // are the card's resident bytes too (expert_bytes), so they are counted with the weights.
+    const uint64_t loaded = c.weights + c.expert_bytes, after_weights = c.free > loaded ? c.free - loaded : 0;
     c.weights += copies;
     const uint64_t need_b = dense::shared_bytes(g, o.max_context, o.sessions, o.kv_format(), o.kv_resident) +
                             (o.kv_pool ? full_s : (uint64_t) o.sessions * full_s);
