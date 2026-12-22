@@ -17,6 +17,10 @@ namespace basalt::models::deepseek41 {
 
 void DsModel::plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const model::LoadRequest& req = ask.req;
+    if (!req.expert_cluster.empty()) {
+        p.reason = "deepseek41: use plan-experts for distributed placement";
+        return;
+    }
     if (req.gpus.mode != program::GpuMode::One && req.gpus.mode != program::GpuMode::Peer) {
         p.reason = "deepseek41: the dry run covers one card and gpu-mode peer";
         return;

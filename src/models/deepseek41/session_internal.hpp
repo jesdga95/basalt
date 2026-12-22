@@ -325,8 +325,9 @@ private:
         return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
     bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
-                            const std::function<bool()>& stop, std::string& err);
-    bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
+                            const std::function<bool()>& stop, std::string& err, int64_t prompt_end = -1);
+    bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err,
+              int stop_after_compressor = -1);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
     bool run_batch_head(const model::BatchView& v, int R, void* st);
@@ -336,7 +337,8 @@ private:
     bool batch_layers_stage0(const model::BatchView& v);
     bool batch_layers_stage1(const model::BatchView& v);
     // session_step.cpp
-    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out);
+    bool step_impl(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out,
+                   int stop_after_compressor);
 
     // ---- gpu-mode split: the current card's state stands in the members, the other card's in its CardState (the
     // hy4flash session's pattern). cs_[c] holds card c's state while another card is current; while its own card is,

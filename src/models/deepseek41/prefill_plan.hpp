@@ -36,6 +36,19 @@ constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a tok
 constexpr double kPreRouteCyclesMxfp8 = 1.5e6;      // main card SM-cycles a token takes before routing (MXFP8 dense, measured)
 constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
 
+/// The shared compressor must be the last owner of compressed rows; later layers also cannot have Engram.
+inline int prompt_skip_layer(const std::vector<int>& ratios, const std::vector<int>& engram_layers) {
+    const auto first = std::find(ratios.begin(), ratios.end(), 1);
+    if (first == ratios.end()) return -1;
+    const int layer = (int) (first - ratios.begin());
+    if (!ctxp::owns_cache(layer, 1)) return -1;
+    for (int il = layer + 1; il < (int) ratios.size(); ++il)
+        if (ratios[(size_t) il] != 1 || ctxp::owns_cache(il, 1)) return -1;
+    for (int il : engram_layers)
+        if (il >= layer) return -1;
+    return layer;
+}
+
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
 inline int64_t far_below(int64_t stop, int n_layers, int skip_layer, int window) {

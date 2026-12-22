@@ -111,7 +111,7 @@ pass; the server's queue is not counted.
 | `--diag-dump DIR` | CLI | DeepSeek and Inkling 2 Mini: write the drafter's block dumps into DIR (Inkling 2 Mini: `dspark.bin`, the screened picks against the exact head's). |
 | `--diag-logits FILE` | CLI | Write each decoded row's logits (f32) to FILE: the prompt's last token and, with `--diag-serial-prompt`, every prompt token; with more than one row a window, no drafting. |
 | `--diag-serial-prompt` | CLI | Run the prompt one token a step through the decode path. |
-| `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash: read the prompt in windows of exactly N rows. |
+| `--diag-rows N` | CLI | Hy4-flash and ERNIE-5.5-Flash read prompts in windows of N rows. DeepSeek expert clusters accept 8 or 1024. Use 1024 for batched GPU prefill and cluster vision. |
 | `--diag-tree-verify` | CLI | Qwen3.8-27B: also run each plain verify window as a chain-shaped tree window and compare the two. |
 | `--diag-teacher` | CLI | DeepSeek with `--spec-oracle`: teacher-forces the file's tokens and counts differing picks. |
 | `--diag-tensor-link host\|p2p` | CLI, serve | With `gpu-mode tensor`: the link the two cards' all-reduces and logit hand-off use. `p2p` writes into the other card's memory (and fails if CUDA reports no peer access); `host` goes through pinned host memory, which every pair of cards has. For comparing the two on one box. |

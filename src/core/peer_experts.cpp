@@ -431,6 +431,22 @@ bool PeerExperts::finish(float* out, std::string& err) {
     return true;
 }
 
+bool PeerExperts::drain(std::string& err) {
+    if (device_ < 0) return true;
+    std::string first;
+    if (!raise(0, nullptr, nullptr, first) && first.empty()) first = "peer experts: drain plan failed";
+    On on(device_);
+    for (cudaStream_t stream : {stream_, fetch_, refill_}) {
+        if (!stream) continue;
+        const cudaError_t e = cudaStreamSynchronize(stream);
+        if (e != cudaSuccess && first.empty()) first = std::string("peer experts: drain: ") + cudaGetErrorString(e);
+    }
+    launched_rows_ = 0;
+    queued_ = false;
+    if (!first.empty()) { err = first; return false; }
+    return true;
+}
+
 bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
     if (!evicting_.empty() || max_swaps <= 0) return true;
     // experts whose refill is still landing are not resident yet: they must not be picked again as candidates

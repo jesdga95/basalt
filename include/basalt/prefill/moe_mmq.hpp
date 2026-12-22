@@ -32,6 +32,8 @@ size_t read_past_bytes(int ggml_type, int64_t cols);
 size_t gu_slot_bytes(int gate_type, int up_type, int64_t n_ff, int64_t n_embd);
 /// Bytes of `rows` activation rows of `cols` values quantized for MMQ (the row padded to 512 values).
 size_t q8_bytes(int64_t rows, int64_t cols);
+/// The initialized quantized rows, excluding unused kernel workspace padding.
+size_t q8_payload_bytes(int64_t rows, int64_t cols);
 /// The quantized blocks of one row of `cols` values; a buffer of R rows holds block k of row r at block k R + r.
 int64_t q8_blocks(int64_t cols);
 

@@ -481,6 +481,34 @@ def render_prometheus(entries: list[tuple[dict, dict]]) -> str:
                   "Tokens from the windows counted in basalt_engine_decode_busy_seconds_total.",
                   ml, int(gaps.get("decode_tokens") or 0))
 
+        cluster = m.get("cluster") or {}
+        for node in cluster.get("nodes", []):
+            nl = ml + [("host", str(node["host"]))]
+            b.add("basalt_cluster_node_up", "gauge", "One for a fresh worker sample, zero for stale or offline.",
+                  nl, int(node["health"] == "fresh"))
+            if node.get("age_s") is not None:
+                b.add("basalt_cluster_sample_age_seconds", "gauge", "Age of the worker hardware sample.", nl, node["age_s"])
+            for key in ("cpu_rows", "gpu_rows", "batches", "tx_bytes", "rx_bytes", "failures", "cancellations"):
+                b.add("basalt_cluster_" + key + "_total", "counter", "Worker control-channel cumulative " + key + ".",
+                      nl, node[key])
+            for key in ("rpc_us", "round_trip_us", "prepare_us", "submit_us", "drain_us"):
+                b.add("basalt_cluster_" + key.removesuffix("_us") + "_seconds_total", "counter",
+                      "Cumulative worker " + key + " in seconds.", nl, node[key] / 1e6)
+            b.add("basalt_cluster_worker_ready", "gauge", "Fresh worker with admitted weights.", nl, int(node["ready"]))
+            hardware = node.get("hardware") or {}
+            for key in ("ram_used", "ram_total"):
+                if hardware.get(key) is not None:
+                    b.add("basalt_cluster_" + key + "_bytes", "gauge", "Worker host " + key + " in bytes.", nl, hardware[key])
+            if hardware.get("cpu") is not None:
+                b.add("basalt_cluster_cpu_utilization_ratio", "gauge", "Worker host CPU utilization.", nl, hardware["cpu"] / 100)
+            for g in hardware.get("gpus", []):
+                gl = nl + [("gpu", str(g["index"]))]
+                for key, suffix, scale in (("util", "utilization_ratio", 100), ("power", "power_watts", 1),
+                                           ("temp", "temperature_celsius", 1), ("mem_used", "memory_used_bytes", 1),
+                                           ("mem_total", "memory_total_bytes", 1), ("power_limit", "power_limit_watts", 1)):
+                    if g.get(key) is not None:
+                        b.add("basalt_cluster_gpu_" + suffix, "gauge", "Worker GPU " + suffix + ".", gl, g[key] / scale)
+
         # ---- Per-model GPU memory breakdown and expert slots ----
         hw = m.get("hardware") or {}
         hw_static_gpus = (m.get("hardware_static") or {}).get("gpus") or []

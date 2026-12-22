@@ -119,8 +119,8 @@ public:
     /// Uploads what the layers read from device memory for the `n_tokens` tokens at `pos` (positions and window bounds),
     /// so the per-layer calls need no host input and can be captured into graphs. Called after begin_token. The rows of
     /// an earlier window before `pos` are kept; the rest are dropped.
-    virtual bool stage_token(int64_t pos, int n_tokens, void* stream, std::string& err) {
-        (void) pos; (void) n_tokens; (void) stream; (void) err;
+    virtual bool stage_token(int64_t pos, int n_tokens, void* stream, std::string& err, int stop_after_compressor = -1) {
+        (void) pos; (void) n_tokens; (void) stream; (void) err; (void) stop_after_compressor;
         return true;
     }
     /// The rows of the last window before `next_pos` join the carried state; the rest leave no trace.

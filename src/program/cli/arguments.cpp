@@ -36,6 +36,7 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
     switch (row.id) {
     case Flag::help: usage(); return 0;
     case Flag::model: o.model = text; break;
+    case Flag::expert_cluster: o.expert_cluster = text; break;
     case Flag::tokens: {
         if (have_tokens) { basalt::log::error("basalt", "supply one token input only"); return 2; }
         std::string e;

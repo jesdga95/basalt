@@ -371,6 +371,7 @@ bool ExpertTier::open_base(int64_t per_layer, std::string& err) {
     phys_.clear();
     live_.clear();
     base_cap_.clear();
+    if (nb == 0) { cache_.close(); return true; }
     bool any_tiered = false;
     if (nb > 0) {
         std::vector<uint64_t> caps((size_t) nb, 0);

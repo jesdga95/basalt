@@ -210,7 +210,11 @@ public:
     size_t turn_bytes() const override;
     void turn_regions(std::vector<core::DeviceRegion>& out) const override;
 
-    void turn_restored() override { win_n_ = 0; }
+    void turn_restored() override {
+        win_n_ = 0;
+        skipped_through_layer_ = -1;
+        skipped_until_ = 0;
+    }
     void reset() override;
 
     void begin_token(int64_t, int n_tokens) override {
@@ -222,13 +226,19 @@ public:
     bool attention_batch(int il, int64_t pos0, int n_tokens, const int32_t*, const float* x, float* out, int,
                          void* stream, std::string& err) override;
     bool open_batch(int max_tokens, std::string& err) override;
+    void* cluster_prefill_q8_ = nullptr;
+    cudaEvent_t cluster_stage_ready_ = nullptr;
+    cudaError_t cluster_stage_status_ = cudaErrorNotReady;
+    bool routed_experts_batch(int layer, int64_t pos, int tokens, const float* x, const int32_t* ids,
+                              const float* weights, int picks, float* out, int width, void* stream,
+                              std::string& err) override;
     void close_batch() override;
     bool batch_open(std::string& err) const;
 
     bool compress_batch(int il, int64_t pos0, int n_tokens, const float* x, void* stream, std::string& err) override {
         return ensure_positions(pos0 + n_tokens, err) && batch_open(err) && batch_->compress_only(il, pos0, n_tokens, x, stream, err);
     }
-    bool stage_token(int64_t pos, int T, void* stream, std::string& err) override;
+    bool stage_token(int64_t pos, int T, void* stream, std::string& err, int stop_after_compressor) override;
     void commit_window(int64_t next_pos, void* stream) override;
     bool attention_window(int il, int T, const float* x, float* out, void* stream, std::string& err) override;
 
@@ -261,12 +271,23 @@ public:
     core::ExpertTier::Reserve tier_reserve() const { return m_.tier_reserve(card_); }
     bool ensure_staging(std::string& err) override;
     bool ensure_tier(std::string& err);
+    bool ensure_cluster_staging(std::string& err);
+    bool cluster_routed(int layer, int tokens, const float* weights, float* out, float* shared,
+                        void* stream, std::string& err);
 
     core::ExpertTier* expert_tier(std::string& err) override { return ensure_tier(err) ? tier_.get() : nullptr; }
     void stage_rows(int T, const float* x, void* stream) override;
 
     void stage_ids(int T, const int32_t* ids, void* stream) override {
         copy_words(ids, d_ids_host_, T * g_.n_used, stream);   // after the rows: the host goes on once all of them landed
+        if (cluster_stage_ready_) {
+            cudaStreamCaptureStatus capture{};
+            const auto st = (cudaStream_t)stream;
+            cluster_stage_status_ = cudaStreamIsCapturing(st, &capture);
+            if (cluster_stage_status_ == cudaSuccess)
+                cluster_stage_status_ = cudaEventRecordWithFlags(cluster_stage_ready_, st,
+                    capture == cudaStreamCaptureStatusActive ? cudaEventRecordExternal : cudaEventRecordDefault);
+        }
     }
     bool routed_experts(int il, const float* x, const int32_t* ids, const float* w, float* out, void* stream,
                         std::string& err) override;
@@ -343,6 +364,8 @@ private:
     std::vector<void*> cws_l_;                      // [layer] compressor workspace of a window, kept until its commit
     int staged_T_ = 1;
     int win_n_ = 0;
+    int skipped_through_layer_ = -1;
+    int32_t skipped_until_ = 0;
     int64_t win_pos0_ = 0;
     int32_t *dpos_ = nullptr, *ids_ = nullptr, *idn_ = nullptr, *cand_ = nullptr, *cand_n_ = nullptr;
     bool (*overlap_fn_)(void*) = nullptr;

@@ -592,7 +592,8 @@ bool read_direct(const FileHandle& f, uint8_t* dst, uint64_t pos, uint64_t n, st
 
 }  // namespace
 
-bool Loader::run(const LoadPlan& plan, std::string& err) {
+bool Loader::run(const LoadPlan& plan, std::string& err, const std::atomic<bool>* cancel) {
+    if(cancel && cancel->load()) { err="load cancelled"; return false; }
     Impl& m = *impl_;
     if (plan.empty()) return true;
     const auto& items = plan.items();
@@ -808,6 +809,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         };
 
         for (;;) {
+            if(cancel && cancel->load()) { fail("load cancelled"); break; }
             const size_t ti = take(wi, tasks, next);
             if (ti >= tasks.size() || failed.load()) break;
             const Task& t = tasks[ti];
@@ -884,8 +886,10 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     };
 
     for (const std::vector<Task>& tasks : rounds) {   // each round's copies are complete before the next round reads them
+        if(cancel && cancel->load()) fail("load cancelled");
         if (&tasks == &rounds[1] && !failed.load())   // the reads have landed: the plan's steps, before the copies
             for (const auto& step : plan.steps()) {
+                if(cancel && cancel->load()) { fail("load cancelled"); break; }
                 std::string e;
                 if (!step(e)) { fail(e); break; }
             }
@@ -898,6 +902,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         for (auto& t : pool) t.join();
     }
     if (any_dev) (void) cudaSetDevice(prev_device);
+    if(cancel && cancel->load()) fail("load cancelled");
     if (failed.load()) {
         err = fail_msg;
         return false;

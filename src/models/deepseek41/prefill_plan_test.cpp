@@ -130,6 +130,17 @@ int main() {
         // forward through the part, and a new sequence, need nothing behind them
         CHECK(may_resume(cut, cut, whole) && may_resume(0, kStop, whole));
     }
+    {
+        std::vector<int> ratios(40, 2);
+        std::fill(ratios.begin() + 20, ratios.end(), 1);
+        CHECK(prompt_skip_layer(ratios, {1, 14}) == 20);
+        CHECK(prompt_skip_layer(ratios, {20}) == -1);
+        ratios[39] = 0;
+        CHECK(prompt_skip_layer(ratios, {1, 14}) == -1);
+        std::fill(ratios.begin() + 14, ratios.end(), 1);
+        CHECK(prompt_skip_layer(ratios, {}) == -1);
+    }
+
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;

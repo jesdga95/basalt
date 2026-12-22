@@ -7,6 +7,21 @@ add_library(plan INTERFACE)
 target_include_directories(plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(plan INTERFACE warnings)
 
+# Expert ownership and admission are host-only arithmetic, usable without a GPU context.
+add_library(expert_placement STATIC src/core/expert_placement.cpp)
+target_include_directories(expert_placement PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(expert_placement PUBLIC warnings)
+
+add_library(digest STATIC src/core/sha256.cpp)
+target_include_directories(digest PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(digest PUBLIC warnings)
+add_library(expert_transport STATIC src/core/expert_wire.cpp src/core/expert_resources.cpp
+    src/core/expert_identity.cpp src/core/expert_connection.cpp src/core/expert_load_plan.cpp src/core/expert_load_wire.cpp
+    src/core/expert_compute.cpp src/core/expert_client.cpp src/core/expert_cluster.cpp src/core/expert_cluster_config.cpp
+    src/core/expert_telemetry.cpp)
+target_include_directories(expert_transport PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(expert_transport PUBLIC digest expert_placement model_file platform warnings)
+
 if(BASALT_MODEL_QWEN4EXP)
 add_executable(basalt-plan src/models/qwen4exp/plan/plan_main.cpp)
 target_link_libraries(basalt-plan PRIVATE plan)
@@ -17,12 +32,12 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/shared_ram.cpp src/core/ram_table.cpp src/core/vmm.cpp src/core/kv_reservoir.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/host_range_lock.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp src/core/expert_store.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
 # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
-target_link_libraries(core PUBLIC model_file artifact platform warnings ${_gpu_runtime_target})
+target_link_libraries(core PUBLIC model_file artifact platform warnings expert_placement expert_transport ${_gpu_runtime_target})
 
 add_executable(basalt-device src/models/qwen4exp/plan/device_main.cpp)
 target_link_libraries(basalt-device PRIVATE core)
@@ -222,7 +237,8 @@ target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
 add_library(expert_tier STATIC src/core/expert_tier.cpp src/core/expert_tier_direct.cpp src/core/expert_tier_lookup.cpp
-  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp)
+  src/core/expert_tier_plan.cpp src/core/expert_tier_ram.cpp src/core/tier_reports.cpp src/core/local_expert_execution.cpp
+  src/core/native_expert_worker.cpp src/core/expert_prefill_worker.cpp src/core/expert_prefill_gpu.cu)
 target_include_directories(expert_tier PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(expert_tier PUBLIC model tiers peer_share mmq core kernels kernels_cpu platform ${_gpu_runtime_target})
 if(BASALT_MODEL_QWEN4EXP)

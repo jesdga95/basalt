@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -130,7 +131,8 @@ public:
 
     /// Executes `plan`: its file reads, its steps, then its copies from memory; complete when it returns true.  False with `err` on
     /// the first failure (the rest of the plan is not read).  The calling thread's current device is as it was.
-    bool run(const LoadPlan& plan, std::string& err);
+    /// Cancellation stops between bounded chunks/steps; outstanding reads and CUDA copies drain before return.
+    bool run(const LoadPlan& plan, std::string& err, const std::atomic<bool>* cancel = nullptr);
     /// Frees the staging buffers (pinned when the plan wrote a card); the next run allocates them again.
     void release_staging();
     /// Whether every byte read so far came around the file cache (a file that would not open that way, or a read that

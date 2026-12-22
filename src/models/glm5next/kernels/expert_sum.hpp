@@ -23,6 +23,9 @@ struct RowPtrs {
     const float* p[kMaxSumRows];
 };
 
+/// Loads the sum before a stream can wait on the host that launches it.
+cudaError_t prepare_expert_sum();
+
 /// out[t][i] = sum over k < K of w[t * K + k] * p[t * K + k][i], for t < n_tokens (K ascending, the order the host
 /// reference sums it in). `n` is the model's width; `w` and `out` are device memory.
 void weighted_sum_block(const RowPtrs& rows, const float* w, int n_tokens, int K, int n, float* out,

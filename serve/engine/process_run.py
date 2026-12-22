@@ -88,7 +88,7 @@ class EngineRun:
             except (OSError, ValueError):
                 pass
 
-    def read_output(self, proc, slot_cv):
+    def read_output(self, proc, slot_cv, cluster=None):
         lines, log = self.lines, self.log
         slot_q, prompt_q, trace_q, cache_q = self.slot_q, self.prompt_q, self.trace_q, self.cache_q
         line = None
@@ -103,6 +103,9 @@ class EngineRun:
                     self.info.update(facts)
                     if "preempted" in facts:            # the batch scheduler's line: slots preempted from now on
                         self.preempts.note(facts["preempted"])
+                    continue
+                if cluster is not None and line.startswith("XCLUSTER "):
+                    cluster.feed(line)
                     continue
                 if line.startswith(CONSOLE_LINES):          # the console's figures (STATS); never a reply line
                     self.console.feed(line)

@@ -1,6 +1,8 @@
 #include "startup.hpp"
 #include "arguments.hpp"
 #include "doctor.hpp"
+#include "expert_plan.hpp"
+#include "worker.hpp"
 #include "help.hpp"
 #include "serve.hpp"
 
@@ -123,6 +125,9 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     if (argc >= 2 && std::strcmp(argv[1], "serve") == 0) return serve_subcommand(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "doctor") == 0) return doctor_subcommand(argc, argv);
     if (argc >= 2 && std::strcmp(argv[1], "config") == 0) return config_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "plan-experts") == 0) return expert_plan_subcommand(argc, argv);
+    if (argc >= 2 && std::strcmp(argv[1], "worker") == 0) return worker_subcommand(argc, argv, false);
+    if (argc >= 2 && std::strcmp(argv[1], "worker-check") == 0) return worker_subcommand(argc, argv, true);
     basalt::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     basalt::platform::prefer_oom_victim();

@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/expert_batch.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/loader.hpp"
@@ -63,6 +64,7 @@ struct ExpertTierSpec {
     /// The main card quantizes an expert's input with kernels::native_quantize_q8_1: a second card quantizes the same way, so an
     /// expert gives the same rows on either card.
     bool lead_quantizer = false;
+    int min_copy_slots = -1;   ///< Default to top_k. Host row consumers may explicitly allow zero.
     int n_embd = 0;     ///< width of an expert's input (the layer's input, or the latent a model projects it to)
     int n_ff = 0;       ///< width of an expert's hidden layer
     std::vector<Layer> layers;
@@ -204,11 +206,7 @@ public:
     };
 
     /// The window rows that use one looked-up expert: row i of token tok[i] is `row[i]` of the output rows.
-    struct Use {
-        int nt = 0;
-        int tok[kMaxWindow] = {};
-        int row[kMaxWindow] = {};
-    };
+    using Use = ExpertUse<kMaxWindow>;
 
     /// Which of a wide window's missed experts go over the bus (a row-aware split, model-independent). Missed expert i has
     /// `rows[i]` window rows; `copyable[i]` says its blob can be copied (pinned). The pool takes about as long for a missed
@@ -238,9 +236,8 @@ public:
         /// held before the tier stands for (0: the reserves are workspaces alone and the caches grow into the tier's slots).
         uint64_t caches = 0;
     };
-    /// The free device memory open() needs on the main card for its least placement: a copy for each of a token's routed
-    /// experts in every layer beside `reserve.copies` and the VRAM reserve (more room never opens fewer). What a KV floor held
-    /// before the tier opens leaves it (core::kv_floor_room).
+    /// The free device memory open() needs for the model's minimum copy slots beside `reserve.copies` and the VRAM reserve.
+    /// What a KV floor held before the tier opens leaves it (core::kv_floor_room).
     static uint64_t least_free(const ExpertTierSpec& spec, const Reserve& reserve);
     /// Sizes the tiers and queues their experts' reads in `reads` (the start's one pass places them). `h_rows`: the mapped
     /// rows a second card shares with the CPU pool.
@@ -364,6 +361,8 @@ public:
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
+    /// Joins CPU jobs, file reads and tier copies, reporting the first failure after draining every stream.
+    bool drain(std::string& err);
     /// Where a resident copy of (layer, e) lives: a main card slot, a second card slot or the pinned RAM tier; all null
     /// when only the file has it. Read-only: no stamp, no promotion.
     struct Source {

@@ -159,7 +159,6 @@ td, th, .v, .num { font-family: var(--font-mono); font-variant-numeric: tabular-
 .pp .mi.md .fx .mo { display: inline-flex; gap: 6px; align-items: center; }
 .pp .mi.md .fx .mo i { display: inline-flex; font-style: normal; }
 .pp .mi.md .fx .mo svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
-
 /* ---------- the locked screen (lock.js): the page body is one centred panel over the Share card's terrain ---------- */
 body.locked > main, body.locked > .tail { display: none; }
 body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
@@ -184,9 +183,7 @@ body.locked .top { background: #090B0D; border-bottom-color: var(--line-soft); }
 .lock .btn { height: 60px; padding: 0 28px; border-radius: 8px; font-size: 17px; }
 .lock .note { min-height: 18px; margin-top: 16px; font: 14px var(--font-mono); color: var(--garnet); }
 .lock .foot { flex: none; height: var(--foot); display: flex; align-items: center; padding: 0 var(--gut); background: #090B0D; border-top: 1px solid #14191E; font: 12px var(--font-mono); color: var(--fg-3); }
-
 main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100%; max-width: 1920px; margin: 0 auto; padding: 0 var(--gut); }
-
 /* ---------- the hero: decode | prefill | experts. Two focal points: the decode number and the expert map ---------- */
 /* the hero takes the height the panel leaves, and scales with the window: figures, gaps, charts and the expert map */
 .hero { --fs-hero: clamp(56px, min(calc(7.5 * var(--vh)), calc(5.2 * var(--vw))), 128px); --hgap: clamp(16px, calc(2.4 * var(--vh)), 34px);
@@ -235,12 +232,10 @@ main { flex: 1; min-height: 0; display: flex; flex-direction: column; width: 100
 .key i { font-style: normal; color: var(--accent); }
 .key .warn { color: var(--warn); white-space: normal; }
 .exp.spill .k { color: var(--warn); }
-
 /* no model: the screen saver fills the hero, on its own */
 .hero.empty .dec, .hero.empty .pc, .hero.empty .exp { display: none; }
 .none { grid-column: 1 / -1; grid-row: 1 / 4; position: relative; min-height: 300px; }
 #ss { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
-
 .sw { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .sub.leg { display: flex; column-gap: 22px; }   /* the tiers under a hero figure: spaced apart, no separator */
 .sw b { font: 500 var(--fs-meta)/1 var(--font-mono); color: var(--fg-2); }
@@ -940,3 +935,9 @@ a.tot { color: inherit; text-decoration: none; }
 @media (min-width: 2600px) { :root { zoom: 1.33; --vw: calc(1vw / 1.33); --vh: calc(1vh / 1.33); } }
 @media (min-width: 3200px) { :root { zoom: 1.6; --vw: calc(1vw / 1.6); --vh: calc(1vh / 1.6); } }
 @media (min-width: 3600px) { :root { zoom: 2; --vw: calc(1vw / 2); --vh: calc(1vh / 2); } }
+.cluster-summary{display:flex;gap:.5rem;flex-wrap:wrap;padding:12px 0;color:var(--fg)}
+.cluster-summary>span{margin-left:auto}.cluster-node{border-top:1px solid var(--line);margin:12px 0;padding-top:10px}
+.cluster-node>h3{display:flex;gap:12px;flex-wrap:wrap;font-size:14px;margin:0 0 14px}
+.cluster-node>h3>span{margin-left:auto;font-size:12px;color:var(--fg-2)}
+.cluster-node.stale>h3>span,.cluster-node.offline>h3>span{color:var(--warn,#da9a4a)}
+.cluster-work{display:flex;gap:18px;flex-wrap:wrap;padding:12px 0;font-size:12px;color:var(--fg-2)}

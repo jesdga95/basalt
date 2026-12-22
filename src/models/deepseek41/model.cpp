@@ -2,6 +2,8 @@
 #include "basalt/models/vram_reserve.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/alloc_granule.hpp"
+#include "basalt/core/expert_cluster.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
@@ -110,6 +112,9 @@ bool dspark_weight_bytes(const Pack& pack, int draft_experts, const std::string&
     }
     return true;
 }
+
+
+DsModel::DsModel() = default;
 
 DsModel::~DsModel() {
     if (vhead_proxy_ || vhead_ws_) {
@@ -335,10 +340,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     // after both tiers size) and both can open the shared prompt ring if either keeps experts in the file; warm_token_table
     // runs only once every card's tier reports 0 file-backed experts.
     if (card == 0) {
-        s.host.open = [this](std::string& err) {
-            if (tiers_.vision && !vision_blas().open(err)) return false;
-            return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
-        };
+        s.host.open = [this](std::string& err) { return open_prompt_host(err); };
         s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
     }
     s.host.set_ring = [this](int pieces, std::string& err) {
@@ -351,6 +353,11 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         if ((split_ram_only_mask_ & all) == all) warm_token_table();
     };
     return s;
+}
+
+bool DsModel::open_prompt_host(std::string& err) const {
+    if (tiers_.vision && !vision_blas().open(err)) return false;
+    return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
 }
 
 prefillp::Dims DsModel::prompt_dims() const {
@@ -461,10 +468,26 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
     const bool q8 = t->type == 8, bf16 = t->type == 30;
     const uint64_t q5_block = 176;
     const uint64_t row_bytes = bf16 ? n_embd * 2 : q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
-    std::vector<uint8_t> row(row_bytes);
-    if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
-        err = "cannot read the embedding row";
+    if (!row_bytes || row_bytes > t->bytes || (uint64_t)token > (t->bytes - row_bytes) / row_bytes) {
+        err = "embedding row exceeds its packed tensor";
         return false;
+    }
+    const uint64_t offset = (uint64_t)token * row_bytes;
+    std::vector<uint8_t> file_row;
+    const uint8_t* row = nullptr;
+    if (!resident_embeddings_.empty()) {
+        if (resident_embeddings_.size() != t->bytes) {
+            err = "coordinator token embeddings are unavailable";
+            return false;
+        }
+        row = resident_embeddings_.data() + offset;
+    } else {
+        file_row.resize(row_bytes);
+        if (!platform::pread_all(embd_fd_, file_row.data(), row_bytes, t->offset + offset)) {
+            err = "cannot read the embedding row";
+            return false;
+        }
+        row = file_row.data();
     }
     if (bf16) {
         for (uint64_t i = 0; i < n_embd; ++i) {
@@ -472,16 +495,17 @@ bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
             std::memcpy(out + i, &bits, 4);
         }
     } else if (q8) {
-        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row.data() + b * 34, out + b * 32);
+        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row + b * 34, out + b * 32);
     } else if (t->type == 13) {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row.data() + b * q5_block, out + b * 256);
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row + b * q5_block, out + b * 256);
     } else {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row.data() + b * 210, out + b * 256);
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row + b * 210, out + b * 256);
     }
     return true;
 }
 
 void DsModel::warm_token_table() const {
+    if (!resident_embeddings_.empty()) return;
     if (const TensorRef* t = pack_.find("token_embd.weight")) platform::advise_willneed(embd_fd_, t->offset, t->bytes);
 }
 
@@ -695,10 +719,33 @@ std::string DsModel::gpu_report(int card) const {
 model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                             std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
+    if (!req.expert_cluster.empty() &&
+        (req.gpus.cards.size() != 1 || req.gpus.mode != program::GpuMode::One ||
+         req.sessions < 1 || req.sessions > 2 || req.route.tail_skip || req.route.prior != 0 ||
+         req.ple_io == "ram"))
+        return {model::Status::Refused,
+                "deepseek41: expert cluster requires one coordinator GPU, one or two sessions, complete routing and direct Engram reads"};
+    if (!req.expert_cluster.empty() && req.sessions > 1 && req.spec != 0)
+        return {model::Status::Refused, "deepseek41: multiple expert cluster sessions require --spec 0"};
+    if (!req.expert_cluster.empty() && req.spec >= 2 &&
+        (!req.draft || req.spec > kDsparkBlock + 1 ||
+         (req.drafter_device >= 0 && req.drafter_device != req.gpus.cards.front().device)))
+        return {model::Status::Refused,
+                "deepseek41: expert cluster speculation requires DSpark on the coordinator GPU and a window of at most six"};
+    if (req.diag_rows && (req.expert_cluster.empty() ||
+        (req.diag_rows != 8 && req.diag_rows != 1024)))
+        return {model::Status::Refused, "deepseek41: --diag-rows expects 8 or 1024 with expert workers"};
+    cluster_wide_prefill_ = req.diag_rows == 1024;
+    if (!req.expert_cluster.empty() && req.vision && !cluster_wide_prefill_)
+        return {model::Status::Refused, "deepseek41: expert cluster vision requires --diag-rows 1024"};
+    if (cluster_wide_prefill_ && req.spec >= 2)
+        return {model::Status::Refused, "deepseek41: experimental wide cluster prefill requires speculation disabled"};
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
+    if (req.vision && pack_.vision.empty())
+        return {model::Status::Refused, "deepseek41: vision requires the model's vision/mmproj section"};
     path_ = req.paths.front();
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;
@@ -800,8 +847,10 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     for (int c = 0; r.ok() && c < cards(); ++c) {
         uint64_t free_b = 0;
         if (!card_free(c, free_b)) break;
-        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) +
-                              prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        // Cluster workers hold the experts. Only the activation results need a local staging allocation.
+        const uint64_t prompt_room = cluster_requested() ? core::cuda_malloc_bytes((uint64_t) kMaxT * pack_.geo.n_used * pack_.geo.n_embd * sizeof(float)) :
+            prefillp::chunk_bytes(prompt_dims(), prefillp::kGridChunk, prefillp::kGridChunk) + prefillp::kMargin;
+        const uint64_t keep = ((uint64_t) tiers_.vram_reserve_mib << 20) + prompt_room;
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     // --kv-pool full|N: each card's floor is held now, before the expert tier takes what the card has left
@@ -843,6 +892,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
 }
 
 model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+    if (cluster_requested()) return connect_cluster();
     std::string err;
     for (size_t c = 0; c < shared_tier_.size(); ++c) {   // a tier reserves and backs its slots on the card that runs its layers
         if (!shared_tier_[c].tier) continue;

@@ -67,13 +67,14 @@ add_library(platform STATIC
   ${BASALT_CMAKE_ROOT}/src/platform/process.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/mapped_file.cpp ${BASALT_CMAKE_ROOT}/src/platform/cpu.cpp
   ${BASALT_CMAKE_ROOT}/src/platform/system.cpp ${BASALT_CMAKE_ROOT}/src/platform/dynlib.cpp
-  ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp)
+  ${BASALT_CMAKE_ROOT}/src/platform/shared_memory.cpp
+  ${BASALT_CMAKE_ROOT}/src/platform/tcp.cpp)
 target_include_directories(platform PUBLIC ${BASALT_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
 
 if(WIN32)
-  target_link_libraries(platform PUBLIC advapi32 dxgi)   # processor name and adapter memory budgets
+  target_link_libraries(platform PUBLIC advapi32 dxgi ws2_32)   # host queries and TCP
 endif()
 
 # The .basalt reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in

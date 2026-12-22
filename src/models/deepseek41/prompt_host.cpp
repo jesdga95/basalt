@@ -81,17 +81,19 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     };
     constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
     ring_pieces = pieces;
-    bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
-              pin(stage[0], stage_cap * slot, kPortable) &&
-              pin(stage[1], stage_cap * slot, kPortable) &&
-              pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
-    act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
-    if (!ok || !act) {
+    if (!m.cluster_wide_prefill()) {
+        bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
+                  pin(stage[0], stage_cap * slot, kPortable) &&
+                  pin(stage[1], stage_cap * slot, kPortable) &&
+                  pin(hrows, (size_t) share_rows * n * sizeof(float), kMapped);
+        act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
+    }
+    if (!m.cluster_wide_prefill() && !act) {
         cudaGetLastError();
         err = "deepseek41: out of host memory for the prompt path's buffers";
         return false;
     }
-    bytes_ = pinned_ + kernels::cpu::kNativeActBytes * (size_t) share_rows;
+    bytes_ = pinned_ + (act ? kernels::cpu::kNativeActBytes * (size_t)share_rows : 0);
     // pages written once now, so the free memory the tier reads already lacks them
     auto take = [&](auto& v, size_t count) {
         v.assign(count, 0);

@@ -8,6 +8,8 @@ namespace basalt::models::deepseek41 {
 KernelOps::~KernelOps() {
     core::OnDevice here(dev_);
     batch_.reset();
+    if (cluster_stage_ready_) cudaEventDestroy(cluster_stage_ready_);
+    if (cluster_prefill_q8_) cudaFree(cluster_prefill_q8_);
     for (cudaEvent_t e : br_ev_)
         if (e) cudaEventDestroy(e);
     for (cudaStream_t s : br_)
@@ -217,7 +219,7 @@ void KernelOps::turn_regions(std::vector<core::DeviceRegion>& out) const {
 }
 
 void KernelOps::reset() {
-    win_n_ = 0;
+    turn_restored();
     if (fixed_.backed() < 1) return;   // unmapped: its first position maps it zeroed
     core::OnDevice here(dev_);   // the memsets name no device: they stand where the card's state lives
     for (size_t il = 0; il < st_kv_.size(); ++il) {
@@ -254,6 +256,10 @@ bool KernelOps::open_batch(int max_tokens, std::string& err) {
 void KernelOps::close_batch() {
     core::OnDevice here(dev_);
     batch_.reset();
+    if (cluster_prefill_q8_) {
+        cudaFree(cluster_prefill_q8_);
+        cluster_prefill_q8_ = nullptr;
+    }
 }
 
 bool KernelOps::batch_open(std::string& err) const {
@@ -261,7 +267,7 @@ bool KernelOps::batch_open(std::string& err) const {
     return batch_ != nullptr;
 }
 
-bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) {
+bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err, int stop_after_compressor) {
     core::OnDevice here(dev_);   // the sync and the tier's reclaim below stand on this card
     if (pos + T > ctx_) {
         err = "deepseek41: the position exceeds the context (" + std::to_string(ctx_) + " tokens)";
@@ -283,7 +289,12 @@ bool KernelOps::stage_token(int64_t pos, int T, void* stream, std::string& err) 
         win_pos0_ = pos;
         win_n_ = T;
     }
-    return stage_positions(pos, T, stream);
+    const bool staged = stage_positions(pos, T, stream);
+    if (staged && stop_after_compressor >= 0) {
+        skipped_through_layer_ = stop_after_compressor;
+        skipped_until_ = (int32_t) (pos + T);
+    }
+    return staged;
 }
 
 void KernelOps::commit_window(int64_t next_pos, void* stream) {
@@ -454,9 +465,11 @@ bool KernelOps::stage_positions(int64_t pos0, int T, void* stream) {
     for (int il = 0; il < g_.n_layers; ++il) {
         const int ratio = g_.compress_ratio[(size_t) il];
         int32_t* h = h_pos_ + il * kPosStride;
+        // Layers past the compressor first fill their sliding rings during the retained prompt tail.
+        const int32_t floor = il > skipped_through_layer_ ? (int32_t) std::min<int64_t>(pos0, skipped_until_) : 0;
         for (int t = 0; t < T; ++t) {
             const int32_t p32 = (int32_t) (pos0 + t);
-            const int32_t start = std::max<int32_t>(0, p32 - (kWindow - 1));
+            const int32_t start = std::max(floor, p32 - (kWindow - 1));
             h[t] = p32;
             h[kMaxT + t] = start;
             h[2 * kMaxT + t] = p32 - start + 1;
