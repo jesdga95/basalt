@@ -361,7 +361,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     kv_ = kv_type_of(req.kv);
     kv_host_vmm_ = req.kv_host_vmm && core::vmm::host_granularity() > 0;
     if (req.kv_host_vmm && !kv_host_vmm_)
-        basalt::log::warn("basalt museglimmer", "--kv-host-vmm requested, but host NUMA VMM is unavailable; using VRAM KV cells");
+        basalt::log::warn("basalt museglimmer", "--kv-resident host requested, but host NUMA VMM is unavailable; using VRAM KV cells");
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     // [split] the cut before the weights: each layer's weights and cells on its card

@@ -132,7 +132,7 @@ public:
     uint64_t card_spare() const { return card_spare_; }
     /// The global layers' bytes of one position (on card `card`; -1: every card).
     uint64_t position_bytes(int card = -1) const;
-    /// Same, counted on host NUMA VMM when `--kv-host-vmm` backs the global layers (0 otherwise).
+    /// Same, counted on host NUMA VMM when `--kv-resident host` backs the global layers (0 otherwise).
     uint64_t host_position_bytes(int card = -1) const;
 
 private:

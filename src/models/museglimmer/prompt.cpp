@@ -406,6 +406,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);
         const bool need_stage = (stage_host && !used_prefetch) ||
                                 (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096);
+        a.host_vmm = stage_host && !used_prefetch;
         if (need_stage) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
