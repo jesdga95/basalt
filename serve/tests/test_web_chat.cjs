@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path");
 const { chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
-  chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
+  chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatSearchText, chatToolArgs, chatClip, chatExport, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
 
 const tight = s => s.replace(/>\s+</g, "><");
 const h = tight(chatRender("hi <img src=x onerror=1> `a<b`\n\n- one\n- two\n\n1. x\n\n```js\nif (a<b) { \"q\" }\n```"));
@@ -117,6 +117,31 @@ assert.deepEqual(chatMessages([{ role: "tool", tool_call_id: "x", content: "o" }
 }
 assert.equal(chatTokens("abcdefgh"), 2);
 assert.equal(chatClip("x".repeat(30), 10), "x".repeat(10) + "...");
+
+/* ---- the export: the conversation as Markdown ---- */
+{
+  const md = chatExport([
+    { role: "user", content: "How does a B-tree differ?" },
+    { role: "assistant", reasoning: "Compare structure.", content: "A **B-tree** updates pages in place." },
+  ], { model: "Qwen4-35B-A3B", time: "2026-12-22" });
+  assert.ok(md.startsWith("# Basalt chat\n\nQwen4-35B-A3B · 2026-12-22\n"), md);
+  assert.ok(md.includes("## User\n\nHow does a B-tree differ?"), md);
+  assert.ok(md.includes("## Assistant\n\n*Thinking:* Compare structure.\n\nA **B-tree** updates pages in place."), md);
+  // a thinking-only or empty turn is left out, a tool turn never reaches the file
+  const skip = chatExport([
+    { role: "user", content: "q" },
+    { role: "assistant", content: "" },
+    { role: "tool", tool_call_id: "c1", content: "state" },
+    { role: "assistant", content: "a" },
+  ]);
+  assert.equal(skip, "## User\n\nq\n\n## Assistant\n\na\n", skip);
+  assert.equal(chatExport([], { model: "M" }), "# Basalt chat\n\nM\n");
+  assert.equal(chatExport([]), "");
+  assert.equal(chatExport(null), "");
+  // a reply whose answer is a <think> block splits the same way the drawer shows it
+  const th = chatExport([{ role: "assistant", content: "<think>deep</think>answer" }]);
+  assert.ok(th.includes("*Thinking:* deep") && th.includes("answer"), th);
+}
 
 // streamed tool_calls arrive by index in fragments
 const acc = [];
@@ -279,6 +304,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
         hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
         addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
         dispatch(type, e) { for (const fn of listeners[type] || []) fn(e); },
+        click() { this.dispatch("click", { target: this }); },
         focus() {},
         append(...xs) { xs.forEach(x => this.appendChild(x)); },
         appendChild(x) { x.parentElement = this; this.children.push(x); return x; },
@@ -298,18 +324,21 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       };
     };
     let aside = null;
+    const anchors = [];
     const body = makeNode("body");
     const document = {
       readyState: "complete",
       body,
       createElement(tag) {
         const n = makeNode(tag);
+        if (tag === "a") anchors.push(n);
         if (tag === "aside") {
           aside = n;
           n._sub = {
             ".clog": makeNode("div"),
             "textarea": makeNode("textarea"),
             "[data-think]": makeNode("button"),
+            "[data-export]": makeNode("button"),
             "[data-send]": makeNode("button"),
             "[data-ctx]": makeNode("button"),
             ".cx": makeNode("span"),
@@ -326,9 +355,11 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     };
     const store = new Map([["basalt.chat", JSON.stringify({ msgs: initialMsgs, think: true, ctx: false, open: false, draft: "" })]]);
     const rafs = [];
+    const urls = [];
     let rafId = 0, parseCount = 0;
     const ctx = {
-      document, console, TextDecoder, TextEncoder, AbortController,
+      document, console, TextDecoder, TextEncoder, AbortController, Blob,
+      URL: { createObjectURL: b => { urls.push(b); return `blob:export-${urls.length}`; }, revokeObjectURL() {} },
       performance: { now: () => 50 },
       setTimeout: () => 1, clearTimeout() {},
       requestAnimationFrame(fn) { const id = ++rafId; rafs.push({ id, fn }); return id; },
@@ -359,6 +390,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     };
     return {
       ctx, aside, log: aside.querySelector(".clog"), ta: aside.querySelector("textarea"),
+      anchors, urls,
       flushRaf, click,
       getParseCount: () => parseCount, resetParseCount: () => { parseCount = 0; },
       html: () => aside.querySelector(".clog").children.map(c => c._outerHTML),
@@ -664,6 +696,30 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     h.ctx.BTChat.sync();                                   // the picked model unloaded
     assert.equal(stored(), "", "the pick gives way to the default");
     assert.match(pk.innerHTML, /<span>Alpha<\/span>/, "and the header follows");
+  }
+
+  // the export button: shut while the conversation is empty, then a Markdown file of the turns, built in the browser
+  {
+    const h = bootChat({ initialMsgs: [
+      { role: "user", content: "How does a B-tree differ?" },
+      { role: "assistant", reasoning: "Compare structure.", content: "A **B-tree** updates pages in place." },
+    ] });
+    h.ctx.BTChat.toggle();
+    const ex = h.aside._sub["[data-export]"];
+    assert.equal(ex.disabled, false, "a conversation to export");
+    h.click(["data-export"]);
+    assert.equal(h.anchors.length, 1);
+    const a = h.anchors[0];
+    assert.match(a.download, /^basalt-chat-\d{4}-\d{2}-\d{2}\.md$/, a.download);
+    const md = await h.urls[0].text();
+    assert.ok(md.includes("## User\n\nHow does a B-tree differ?") && md.includes("*Thinking:* Compare structure."), md);
+    assert.ok(md.includes("A **B-tree** updates pages in place."), md);
+
+    h.click(["data-new"]);
+    h.flushRaf();
+    assert.equal(h.aside._sub["[data-export]"].disabled, true, "an empty conversation has nothing to export");
+    h.click(["data-export"]);
+    assert.equal(h.anchors.length, 1, "and clicking it saves nothing");
   }
 }
 

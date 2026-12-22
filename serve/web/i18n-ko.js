@@ -227,6 +227,7 @@ window.BASALT_LOCALES.ko = {
   "chat.send": "보내기",
   "chat.stop": "중지",
   "chat.newChat": "새 채팅",
+  "chat.export": "내보내기",
   "chat.thinking": "추론",
   "chat.thinkOn": "추론 켜짐",
   "chat.thinkOff": "추론 꺼짐",

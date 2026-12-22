@@ -26,8 +26,8 @@ benchmark run as the way to help without money. It never opens by itself.
 
 Chat in the top bar opens a drawer on the right, a test bench for the loaded model: one conversation, streamed from
 `POST /v1/chat/completions`. Enter sends, Shift+Enter starts a new line, Stop ends a reply, `+` starts a new chat and Escape
-closes the drawer. The conversation and both toggles are kept for the browser tab, so a reload keeps them and a new tab starts
-fresh.
+closes the drawer. The conversation and both toggles are kept in this browser, so a reload, a new tab or a reopened browser
+keeps them; `+` starts a fresh conversation. The API key still lasts only for the browser tab.
 
 - **Thinking on or off:** sends `enable_thinking` to the chat template; off also sends `reasoning_effort: "none"`. A reply's
   thinking folds into a Thinking row above the answer.
@@ -38,6 +38,9 @@ fresh.
 - **Several models loaded:** the header is a menu of them. The chat talks to the one picked while it stays loaded, else the
   first one loaded and awake; an asleep model wakes for the request, and a model parked in RAM is not offered.
 - Each reply ends with its tokens, decode rate and time to first token.
+- **Export** in the drawer's header downloads the conversation as a Markdown file, the model and the day in its first line
+  and each turn under its own heading, the thinking of a reply included. It is built in the browser and nothing is sent to
+  the server; with no message it is shut. The Share card's Download PNG stays benchmark-only.
 
 ## Salty
 

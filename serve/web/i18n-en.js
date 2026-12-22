@@ -227,6 +227,7 @@ window.BASALT_LOCALES.en = {
   "chat.send": "Send",
   "chat.stop": "Stop",
   "chat.newChat": "New chat",
+  "chat.export": "Export",
   "chat.thinking": "Thinking",
   "chat.thinkOn": "Thinking on",
   "chat.thinkOff": "Thinking off",

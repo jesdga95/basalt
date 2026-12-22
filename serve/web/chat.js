@@ -9,6 +9,7 @@ const chatEsc = s => String(s ?? "").replace(/[&<>"']/g, c => CHAT_ESC[c]);
 
 /* ---- the renderer: text in, escaped markup out ---- */
 const CHAT_COPY = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 5.5V4.5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v4a2 2 0 0 0 2 2h1"/><rect x="5.5" y="5.5" width="8" height="8" rx="2"/></svg>`;
+const CHAT_DOWN = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5"/><path d="M4.8 7.2L8 10.4l3.2-3.2"/><path d="M3 13.5h10"/></svg>`;
 // Markdown goes through marked (serve/web/marked.js, MIT, vendored as published). Raw HTML in the model's text is shown
 // as text, links open only http(s), images show their alt text, headings of any level draw as one bold line.
 const CHAT_MD = (() => {
@@ -303,8 +304,27 @@ const chatSearchText = r => (r && r.results && r.results.length) ? r.results.map
 const chatToolArgs = c => { try { const a = JSON.parse(c.function.arguments || "{}"); return a && typeof a === "object" ? a : {}; } catch (_) { return null; } };
 const chatClip = (s, n) => { s = String(s ?? ""); return s.length > n ? `${s.slice(0, n)}...` : s; };
 const chatTokens = text => Math.ceil(String(text || "").length / 4);
+// the conversation as Markdown for a file: the user and assistant turns with their thinking, the tool turns of a Salty
+// round left out, and the model and the day in a header line
+function chatExport(msgs, meta) {
+  meta = meta || {};
+  const head = [chatTxt(meta.model), chatTxt(meta.time)].filter(Boolean).join(" · ");
+  const out = [];
+  if (head) out.push(`# Basalt chat\n\n${head}\n`);
+  for (const m of Array.isArray(msgs) ? msgs : []) {
+    if (!m || (m.role !== "user" && m.role !== "assistant")) continue;
+    const who = m.role === "user" ? "User" : "Assistant";
+    const { think, body } = chatSplit(m);
+    const parts = [];
+    if (think) parts.push(`*Thinking:* ${think.replace(/\n+/g, "\n>\n")}`);
+    if (chatTxt(body)) parts.push(body.trim());
+    if (!parts.length) continue;
+    out.push(`## ${who}\n\n${parts.join("\n\n")}\n`);
+  }
+  return out.join("\n");
+}
 if (typeof module !== "undefined") module.exports = { chatEsc, chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens, chatTools, chatToolDeltas, chatCalls, chatRun,
-  chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND };
+  chatLiveState, chatSearchText, chatToolArgs, chatClip, chatExport, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND };
 
 const BTChat = typeof document === "undefined" ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p);
@@ -327,6 +347,16 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
   // the top bar's sleep icon, lit as on its model rows: an asleep model's mark (the row's label says it)
   const ZZZ = `<svg class="ic zz" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`;
+  // the conversation as a Markdown file, built here and saved by the browser; nothing goes to the server
+  function exportFile() {
+    if (!S.msgs.length) return;
+    const md = chatExport(S.msgs, { model: target(), time: new Date().toISOString().slice(0, 10) });
+    const url = URL.createObjectURL(new Blob([md], { type: "text/markdown" }));
+    const a = document.createElement("a");
+    a.href = url; a.download = `basalt-chat-${new Date().toISOString().slice(0, 10)}.md`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
 
   const num = (v, d) => BTI18N.num(v, d);
   function statLine(s) {
@@ -590,6 +620,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     th.setAttribute("aria-pressed", String(S.think));
     root.querySelector("[data-send]").textContent = t(streaming ? "chat.stop" : "chat.send");
     root.querySelector("[data-send]").classList.toggle("q", streaming);
+    root.querySelector("[data-export]").disabled = !S.msgs.length;
     const cx = root.querySelector("[data-ctx]"), cl = docsErr ? t("chat.ctxNoDocs", { reason: docsErr }) : t(S.ctx ? "chat.ctxOn" : "chat.ctxOff");
     cx.title = cl; cx.setAttribute("aria-label", cl); cx.setAttribute("aria-pressed", String(on())); cx.disabled = !!docsErr;
     const line = root.querySelector(".cx");
@@ -705,6 +736,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     root = document.createElement("aside");
     root.id = "chat"; root.inert = true; root.setAttribute("data-i18n-aria-label", "chat.title");
     root.innerHTML = `<div class="chd"><span class="mw"><span class="mdl"></span><span class="pk" hidden></span><span class="cx" hidden></span></span><span class="grow"></span>`
+      + `<button type="button" class="x" data-export data-i18n-aria-label="chat.export" data-i18n-title="chat.export">${CHAT_DOWN}</button>`
       + `<button type="button" class="x nw" data-new data-i18n-aria-label="chat.newChat" data-i18n-title="chat.newChat"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg></button>`
       + `<button type="button" class="x" data-close data-i18n-aria-label="chat.close" data-i18n-title="chat.close"><svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button>`
       + `</div><div class="clog" role="log" aria-live="off"></div>`
@@ -724,6 +756,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (b.hasAttribute("data-pick")) { if (!streaming) pickMenu(!picking); return; }
       if (b.dataset.pm != null) { if (!streaming) { S.pick = b.dataset.pm; save(); } pickMenu(false); return; }
       if (b.hasAttribute("data-send")) send();
+      else if (b.hasAttribute("data-export")) exportFile();
       else if (b.hasAttribute("data-buddy")) nextTip();
       else if (b.hasAttribute("data-close")) setOpen(false);
       else if (b.hasAttribute("data-new")) newChat();
