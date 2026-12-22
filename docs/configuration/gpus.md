@@ -155,7 +155,8 @@ With `basalt serve --gpu 0,1 --gpu-mode pool`, the server runs one single-GPU en
 set `"gpu": "0,1", "gpu-mode": "pool"` in the model entry. `gpu: all` uses every visible card. Each card needs room for
 its own model and KV cache. The slot limit `max-running` applies per replica; a list gives each card its own, in the
 order of `gpu` (`"max-running": "16,8"` runs 16 slots on the first card and 8 on the second), for cards of different
-sizes. Pool mode has no `gpu-share` setting.
+sizes. Pool mode has no `gpu-share` setting. A cold pool load may start its replicas at once (Linux, when memory
+headroom covers a private copy per replica); otherwise replicas load one after another, as before.
 
 Clients use the same model alias for every request. The server sends each request to the least full replica (its
 outstanding requests over its slots; with equal slots, the one with the fewest) when it has no affinity, and among

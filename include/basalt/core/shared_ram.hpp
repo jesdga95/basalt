@@ -28,10 +28,10 @@ public:
     /// Opens (owner) or attaches to the shared region `key` of `capacity` bytes (payload aligned for OS/THP).
     /// On success:
     /// - If `is_owner()` is true: caller must populate `data()` and call `mark_ready()` once populated.
-    /// - If `is_owner()` is false: `open()` has already waited for the owner's `mark_ready()`, so `data()` holds the
-    ///   populated bytes immediately.
-    /// Returns false if shared backing is unavailable, capacity mismatches, or the owner failed before becoming ready.
-    bool open(const std::string& key, uint64_t capacity, const char* label);
+    /// - An attacher waits for populated bytes unless defer_attach is set. In that case the caller
+    ///   must successfully await_ready before reading any data.
+    bool open(const std::string& key, uint64_t capacity, const char* label, bool defer_attach = false);
+    bool await_ready(const char* label);
 
     /// Signals waiting attachers that the owner has finished populating `data()`.
     void mark_ready();
