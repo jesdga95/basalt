@@ -1,0 +1,101 @@
+"""Pool routing weighted by per-card pool-weights (split out of test_router.py at the file-length limit)."""
+from __future__ import annotations
+
+from serve.router import Router
+from serve.service import Service
+from serve.tests.test_router import Base, SwapEngine
+
+
+class PoolWeights(Base):
+    def make_router(self):
+        primary = self.svcs["A"]
+        second = SwapEngine(primary.tok, "A replica", self.events, reply="Think.</think>GPU one.")
+        self.engines["A replica"] = second
+        replica = Service(second, primary.tok, primary.template, model_name="A")
+        primary.gpu_index, replica.gpu_index = 0, 1
+        primary.gpu_indices, replica.gpu_indices = [0], [1]
+        replica.share_model_state(primary)
+        return Router(list(self.svcs.values()), pools={primary: [primary, replica]})
+
+    def test_pool_weights_steer_the_share(self):
+        # pool weights steer routing without changing slots: equal slots, weights 4:2, six requests split 4/2
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 4, 2
+        turns = []
+        for _ in range(6):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual((landed.count(primary), landed.count(replica)), (4, 2))
+        for turn in turns:
+            self.router.leave(turn)
+
+    def test_pool_weights_round_an_unsaturated_split(self):
+        # weights 3:2 with three grants: ideal 1.8/1.2 lands 2/1, not an exact-ratio split
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 3, 2
+        turns = []
+        for _ in range(3):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            turns.append(turn)
+        landed = [t.replica for t in turns]
+        self.assertEqual((landed.count(primary), landed.count(replica)), (2, 1))
+        for turn in turns:
+            self.router.leave(turn)
+
+    def test_full_replica_never_wins_over_a_free_one(self):
+        # weights alone would pick the full replica (2/6 < 1/1); the free-slot tier must win first
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 2, 2
+        primary.pool_weight, replica.pool_weight = 6, 1
+        self.router.in_flight[primary] = 2   # full: 2 of 2 slots
+        self.router.in_flight[replica] = 1   # free: 1 of 2 slots, ratio 1/1 by weight
+        turn = self.router.join(primary, generation=True)
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+
+    def test_weight_tie_goes_to_the_heavier_replica(self):
+        # both idle: the first grant takes the larger weight, whichever replica in the pool carries it
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 4, 4
+        primary.pool_weight, replica.pool_weight = 1, 4
+        turn = self.router.join(primary, generation=True)
+        self.assertTrue(self.router.wait(turn, 5))
+        self.assertIs(turn.replica, replica)
+        self.router.leave(turn)
+
+    def test_overflow_queue_follows_slots_not_weights(self):
+        # every replica full: queued requests wait unbound and take the slot that frees, by slot rather than by
+        # weight, so a 64:1 weight cannot strand the queue on one card while the other's slot sits idle
+        primary = self.svcs["A"]
+        replica = self.router.pools[primary][1]
+        primary.engine.batch, replica.engine.batch = 1, 1
+        primary.pool_weight, replica.pool_weight = 64, 1
+        held = []
+        for _ in range(2):
+            turn = self.router.join(primary, generation=True)
+            self.assertTrue(self.router.wait(turn, 5))
+            held.append(turn)
+        self.assertEqual({t.replica for t in held}, {primary, replica})   # one slot each: both full
+        queued = []
+        for _ in range(2):
+            turn = self.router.join(primary, generation=True)
+            self.assertFalse(self.router.wait(turn, 0.2))   # both full: the turn waits unbound, on neither card
+            queued.append(turn)
+        self.router.leave(next(t for t in held if t.replica is replica))
+        self.assertTrue(self.router.wait(queued[0], 5))
+        self.assertIs(queued[0].replica, replica)   # the freed slot takes it, though its weight is 1 against 64
+        self.router.leave(next(t for t in held if t.replica is primary))
+        self.assertTrue(self.router.wait(queued[1], 5))
+        self.assertIs(queued[1].replica, primary)
+        for turn in queued:
+            self.router.leave(turn)
