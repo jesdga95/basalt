@@ -67,6 +67,9 @@ download or any re-quantizing.
   pack's `mtp/*` sections and a `gguf_kv.general.name` naming a model a published draft exists for (Qwen4-35B-A3B); the
   engine ignores sections it does not name, so an engine from before it runs such a pack
   plain, and a pack without it runs plain on any engine.
+- **Added `meta.dflash2.mean_layers`, optional, no version change:** in place of `target_layers` when a qwen4exp pack's DFlash 2
+  drafter reads the mean of those layers' hyper-connection streams. An engine from before it refuses the drafter;
+  `--drafter mtp` runs there.
 - **Trimmed `meta`:** no `sampling` (the server reads the GGUF metadata's `general.sampling.*` keys), no `profile` or
   `hc8` records and no converter revision, provenance that changed whenever a section was replaced.
 

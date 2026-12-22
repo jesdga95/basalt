@@ -18,6 +18,7 @@
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_tap.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -239,11 +240,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     stamp(l, 1);
-    // the block drafter's taps of layer l - 1: layer l's block input (the hc read's mixed rows), what the drafter was
-    // trained on
+    // the block drafter's taps of layer l - 1, what the drafter was trained on: layer l's block input (the hc read's mixed
+    // rows), or the mean of the streams (the read has folded layer l - 1's last write into them)
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
-        if (v_.df_layers_[k] + 1 == l)
-            copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.mixed_, N, n, cs);
+        if (v_.df_layers_[k] + 1 == l) {
+            if (v_.df_hc_mean_) dflash2_tap(Rt(0), n, (int) HC, (int) N, v_.df_taps_ + k * N, v_.df_ld_, cs);
+            else copy_2d_to_mapped(v_.df_taps_ + k * N, v_.df_ld_, v_.mixed_, N, n, cs);
+        }
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;
