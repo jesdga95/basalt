@@ -398,7 +398,8 @@ class ServiceCore:
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
-    _totals_broken = False   # disk errors: print once then stop trying
+    _totals_broken = False
+    _totals_warned = False
 
     def load_totals(self, pricing_cli: set[str] | None = None) -> None:
         """Read saved lifetime counters and pricing on startup.  Called once from server.py after
@@ -444,9 +445,12 @@ class ServiceCore:
             snap["cost_cache_write_per_million"] = self.cost_cache_write_per_million
             snap["cost_cache_hit_per_million"] = self.cost_cache_hit_per_million
             totals_write_file(self.totals_path, snap)
+            self._totals_warned = False
         except OSError as e:
-            if not self._totals_broken:
-                self._totals_broken = True
+            # An open totals file can block replacement. Try again on the next request, never wait under status_lock.
+            self._totals_broken = not isinstance(e, PermissionError)
+            if self._totals_broken or not self._totals_warned:
+                self._totals_warned = True
                 print(f"[server] warning: could not write totals to {self.totals_path}: {e}", flush=True)
 
     def reasoning_budget(self, req, *, use_default: bool = True) -> int | None:
