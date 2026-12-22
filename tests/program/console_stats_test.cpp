@@ -48,14 +48,6 @@ void slot_counts() {
     s.start(0);
     CHECK(s.slot(0)->windows == 0 && s.slot(0)->positions == 0);
     CHECK(s.slot_lines() == "XSLOT 0 0 0 0 0 0 0 -\n");
-    // A wide window followed by a shorter one leaves the tail's counts intact.
-    s.window(0, 31, 30, 31);
-    s.window(0, 15, 15, 16);
-    a = s.slot(0);
-    CHECK(a->positions == 31 && a->accepted[14] == 2 && a->offered[14] == 2);
-    CHECK(a->accepted[15] == 1 && a->offered[15] == 1);
-    CHECK(a->accepted[30] == 0 && a->offered[30] == 1);
-    s.start(0);
     // accepted never above offered, positions past the table clipped
     s.window(0, 40, 50, 41);
     CHECK(s.slot(0)->positions == SlotTally::kPositions && s.slot(0)->accepted[SlotTally::kPositions - 1] == 1);

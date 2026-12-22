@@ -17,8 +17,6 @@
 // several slots share (a batch round) counts its lookups for each of them.
 #pragma once
 
-#include "basalt/spec/draft_policy.hpp"
-
 #include <chrono>
 #include <cstdint>
 #include <string>
@@ -32,7 +30,7 @@ struct LookupCounts {
 };
 
 struct SlotTally {
-    static constexpr int kPositions = basalt::spec::DraftPolicy::kMaxT - 1;
+    static constexpr int kPositions = 16;
     int64_t windows = 0, tokens = 0;
     LookupCounts look;
     int64_t offered[kPositions] = {}, accepted[kPositions] = {};
