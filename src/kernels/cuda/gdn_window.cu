@@ -21,6 +21,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <type_traits>
 #include "basalt/log.hpp"
 
 namespace cg = cooperative_groups;
@@ -863,6 +864,13 @@ static int mapped_heads(const DecRecArgs& a) {
 
 bool dec_gdn_rec_supported(int n_embd) { return n_embd == 2048 || n_embd == 2560 || n_embd == 3072 || n_embd == 5120; }
 
+// launch(NJ) for a supported block width, NJ = n_embd / 256 as a constant
+template<class L> static void by_nj(int n_embd, L launch) {
+    if (n_embd == 5120) launch(std::integral_constant<int, 20>{});
+    else if (n_embd == 3072) launch(std::integral_constant<int, 12>{});
+    else if (n_embd == 2560) launch(std::integral_constant<int, 10>{});
+    else launch(std::integral_constant<int, 8>{});
+}
 // the kernel for a block width: NJ = n_embd / 256
 template<template<int, int> class K, int NJ, class L>
 static void by_rows(int max_t, L launch) {
@@ -870,12 +878,7 @@ static void by_rows(int max_t, L launch) {
     else launch(K<16, NJ>::f);
 }
 template<template<int, int> class K, class L>
-static void by_width(int n_embd, int max_t, L launch) {
-    if (n_embd == 5120) by_rows<K, 20>(max_t, launch);
-    else if (n_embd == 2048) by_rows<K, 8>(max_t, launch);
-    else if (n_embd == 3072) by_rows<K, 12>(max_t, launch);   // Ornith-1.5-122B: 3072 / 256
-    else by_rows<K, 10>(max_t, launch);
-}
+static void by_width(int n_embd, int max_t, L launch) { by_nj(n_embd, [&](auto nj) { by_rows<K, decltype(nj)::value>(max_t, launch); }); }
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
 template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
@@ -912,9 +915,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     if (n_tok > kSegMaxT) {
-        if (a.n_embd == 2048) launch_tree32<8>(a, n_tok, grid, block, s);
-        else if (a.n_embd == 2560) launch_tree32<10>(a, n_tok, grid, block, s);
-        else launch_tree32<20>(a, n_tok, grid, block, s);
+        by_nj(a.n_embd, [&](auto nj) { launch_tree32<decltype(nj)::value>(a, n_tok, grid, block, s); });
     } else if (a.n_embd == 5120 && mapped_heads(a) == 48 && !a.stamps && pair_heads()) {
         const auto launch = [&](auto k) { launch_pdl(k, dim3(grid.x / 2), dim3(2 * S), 0, s, a, n_tok); };
         if (a.tree_parent) by_rows<PairTreeK, 20>(n_tok, launch);
@@ -947,10 +948,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     }
     const dim3 grid((unsigned) a.h_v, (unsigned) ((n_tok + 3) / 4));
     const cudaStream_t s = (cudaStream_t) stream;
-    if (a.n_embd == 5120) launch_pdl(gates_kernel<20>, grid, dim3(128), 0, s, a, n_tok, gates);
-    else if (a.n_embd == 2048) launch_pdl(gates_kernel<8>, grid, dim3(128), 0, s, a, n_tok, gates);
-    else if (a.n_embd == 3072) launch_pdl(gates_kernel<12>, grid, dim3(128), 0, s, a, n_tok, gates);
-    else launch_pdl(gates_kernel<10>, grid, dim3(128), 0, s, a, n_tok, gates);
+    by_nj(a.n_embd, [&](auto nj) { launch_pdl(gates_kernel<decltype(nj)::value>, grid, dim3(128), 0, s, a, n_tok, gates); });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_gates: %s", cudaGetErrorString(e)); std::exit(1); }
 }
