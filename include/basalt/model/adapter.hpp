@@ -486,6 +486,9 @@ public:
     virtual int64_t disk_min_tokens() const { return 8192; }
     /// Positions per pooled indexer row in the conversation disk store (1 when the model has no pooled rows).
     virtual int64_t disk_row_cells() const { return 1; }
+    /// How the running state lies over the cards, for a model whose checkpoints do not say it themselves: part of the disk
+    /// tier's identity, so a conversation saved over other cards is never taken for one of this start's. Empty: one layout.
+    virtual std::string state_layout() const { return {}; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
     /// read from the file.
