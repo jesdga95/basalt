@@ -53,7 +53,7 @@ struct ExpertBufs {
 /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false);
+                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false);
 
 class PromptPath {
 public:
