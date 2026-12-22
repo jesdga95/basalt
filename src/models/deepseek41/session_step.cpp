@@ -203,6 +203,7 @@ bool Session::enqueue_tail(int il, int64_t pos, void* st, int T) {
         add(moe_out_, sh_out_, ffn_sum_, (int) n, st);
     }
     hc_post(ffn_sum_, x2_, coef_f_[il & 1], kHcCoef, T, (int) n, x_, st);
+    if (basalt::kernels::cvec().covers(il)) basalt::kernels::cvec_apply(x_, il, T, (int64_t) kHcMult * (int64_t) n, nullptr, 0, nullptr, 0, false, kHcMult, st);
     dump("l_out", il, pos, x_, 4 * n * sizeof(float));
     return true;
 }
