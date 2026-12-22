@@ -1,14 +1,21 @@
-"""A mistral5 pack (Mistral 5 Nano: GDP linear attention, SDSA sparse MQA, wide residual, shortcut latent MXFP4 MoE,
+"""A mistral5 pack (Mistral 5 Nano: GDP linear attention, SDSA sparse MQA, wide residual, shortcut latent MoE,
 an MTP block and a Pixtral vision tower) straight from Mistral's consolidated release (`consolidated-*.safetensors`,
 `params.json`, `tekken.json`), for tools/convert/convert.py.
 
   experts             per MoE layer (and the MTP block's, last), n_expert blobs of [w1 (up) | w2 (down)] packed
-                      bit-exact as ggml MXFP4 (type 39) from the release's E2M1 nibbles and UE8M0 scales
-  experts.layout      one `layer 39 39 offset blob_bytes` line per expert layer (the MTP block's is layer n_moe)
+                      bit-exact as ggml MXFP4 (type 39) from the release's E2M1 nibbles and UE8M0 scales, or as
+                      ggml NVFP4 (type 40) from an FP4-packed release's E2M1 nibbles, per-16 F8_E4M3 scales and
+                      per-matrix global scale — the release's `weight_packed`/`weight_global_scale` form or Model
+                      Optimizer's `weight`/`weight_scale_2` form — with the FP32 tail {s_up, s_up, s_down, 0} (the
+                      gateless up rows are read as two halves, so both halves carry the up scale)
+  experts.layout      one `layer <type> <type> offset blob_bytes` line per expert layer (the MTP block's is layer n_moe)
   gguf                every other tensor under Basalt's mistral5 names:
                         - projections the release stores with block-32 power-of-two scales (SDSA, shared experts,
                           dense MLP, indexer q, MTP input projection): MXFP8 (type 46) with those scales, one rounding
-                          from BF16
+                          from BF16; a BF16 projection without release scales, and an FP4-packed projection
+                          (`weight_packed`/`weight_global_scale` or Model Optimizer `weight`/`weight_scale_2` +
+                          per-16 `weight_scale`, dequantized to float first), get MXFP8 with the smallest
+                          power-of-two scale per 32 values instead
                         - GDP projections and the output head: MXFP8 with the smallest power-of-two scale per 32
                           values, one rounding from BF16
                         - routers, latent projections, GDP decay/beta, indexer k and head weights, token embedding,
@@ -36,7 +43,8 @@ import numpy as np
 
 import checkpoint as C
 import model_sections as S
-from checkpoint_experts import mxfp4_rows
+from checkpoint_experts import mxfp4_rows, nvfp4_rows
+from checkpoint_file import E2M1, E4M3
 from fp8_fp4_codecs import _e4m3_f32_into
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -44,8 +52,8 @@ sys.path.insert(0, str(HERE.parent))
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "mistral5"
-MXFP4, MXFP8 = 39, 46
-TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46}
+MXFP4, MXFP8, NVFP4 = 39, 46, 40
+TYPE_ID = {"F32": 0, "BF16": 30, "MXFP4": 39, "MXFP8": 46, "NVFP4": 40}
 EXPERTS_PER_JOB = 16
 ROWS_PER_JOB = 2048
 N_SPECIAL = 1000
@@ -100,6 +108,61 @@ def mxfp8_scaled(x: np.ndarray, scales: np.ndarray | None) -> bytes:
     out[:, :, :4] = (e + 127).astype(np.uint8).reshape(rows, K // 128, 4)
     out[:, :, 4:] = codes.reshape(rows, K // 128, 128)
     return out.tobytes()
+
+
+def _packed_name(name: str, suffix: str) -> str:
+    """The FP4-packed sibling of a `*.weight` tensor: `weight_packed`, `weight_scale`, `weight_global_scale`."""
+    if not name.endswith(".weight"):
+        raise S.ConvertError(f"{name}: not a .weight tensor")
+    return name[:-len(".weight")] + "." + suffix
+
+
+def _has(ck, name: str) -> bool:
+    """Whether `name` is present: a real Checkpoint's table decides; the test Recorder (a Checkpoint subclass
+    with no table) records every ask, so it pretends to hold everything."""
+    return True if type(ck) is not Checkpoint else name in ck.t
+
+
+def _real_has(ck, name: str) -> bool:
+    """Whether a real Checkpoint's table holds `name` (the Recorder has none, so format detection falls back)."""
+    return type(ck) is Checkpoint and name in ck.t
+
+
+def _real_dtype(ck, name: str):
+    """A real Checkpoint's dtype for `name`, or None (the Recorder's table is empty)."""
+    return ck.t[name][2] if _real_has(ck, name) else None
+
+
+def _packed_names(name: str, form: str) -> tuple[str, str, str]:
+    """(codes, scales, global scale) tensor names for an FP4-packed `*.weight`: the release's `weight_packed` +
+    `weight_global_scale`, or Model Optimizer's `weight` + `weight_scale_2`."""
+    if form == "release":
+        return (_packed_name(name, "weight_packed"), _packed_name(name, "weight_scale"),
+                _packed_name(name, "weight_global_scale"))
+    return (name, _packed_name(name, "weight_scale"), _packed_name(name, "weight_scale_2"))
+
+
+def nvfp4_dequant(codes: np.ndarray, scales: np.ndarray, global_scale: float) -> np.ndarray:
+    """An FP4-packed matrix's values [rows, cols] as float32: E2M1(code) * per-16 F8_E4M3 scale * global scale.
+
+    `codes` [rows, cols/2] (value 2i in the low nibble, 2i+1 in the high), `scales` [rows, cols/16] UE4M3 bytes.
+    """
+    rows, half = codes.shape
+    cols = half * 2
+    if cols % 16 or scales.shape != (rows, cols // 16):
+        raise S.ConvertError(f"NVFP4 dequantize: codes {codes.shape} and scales {scales.shape} do not match")
+    if (scales & np.uint8(0x80)).any() or (scales == np.uint8(0x7F)).any():
+        raise S.ConvertError("NVFP4 dequantize: a UE4M3 scale with the sign bit set or NaN")
+    if not np.isfinite(global_scale) or global_scale <= 0:
+        raise S.ConvertError(f"NVFP4 dequantize: weight_global_scale {global_scale!r} is not finite and positive")
+    x = np.empty((rows, cols), dtype=np.float32)
+    x[:, 0::2] = E2M1[np.asarray(codes, dtype=np.uint8) & 15]
+    x[:, 1::2] = E2M1[np.asarray(codes, dtype=np.uint8) >> 4]
+    x *= np.repeat(E4M3[np.asarray(scales, dtype=np.uint8)], 16, axis=1).astype(np.float32)
+    x *= np.float32(global_scale)
+    if not np.isfinite(x).all():
+        raise S.ConvertError("NVFP4 dequantize: non-finite weight")
+    return x
 
 
 class Checkpoint:
@@ -303,13 +366,35 @@ class Plan:
         self.add(name, "F32", [sum(rows), k], lambda: b"".join(_f32(self.ck, s) for s in srcs), "f32")
 
     def mx(self, name, srcs, rows, cols, own=False):
-        """MXFP8 from BF16: the release's qscale_weight when it has one (own=False), else the computed scales."""
+        """MXFP8, per source: an FP4-packed tensor dequantized first (``packed_release`` / ``packed_mo``), a
+        BF16 tensor with the release's qscale_weight (``release``, only when own=False and the release has one),
+        or a BF16 tensor with the computed scales (``own``). The test Recorder records every ask, so it always
+        sees ``release``."""
+        kinds = []
         for s, r in zip(srcs, rows):
-            self.ck.need(s, "BF16", [r, cols])
-            if not own:
-                self.ck.need(s.replace(".weight", ".qscale_weight"), "F32", [r, cols // 32])
-        self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, own),
-                 "mxfp8_own" if own else "mxfp8_release")
+            if _real_has(self.ck, _packed_name(s, "weight_packed")):
+                names, kind = _packed_names(s, "release"), "packed_release"
+            elif _real_dtype(self.ck, s) == "U8" and _real_dtype(self.ck, _packed_name(s, "weight_scale")) == "F8_E4M3":
+                names, kind = _packed_names(s, "mo"), "packed_mo"   # Model Optimizer form; sojufx's experts only
+            else:
+                names, kind = None, None
+            if names is not None:
+                self.ck.need(names[0], "U8", [r, cols // 2])
+                self.ck.need(names[1], "F8_E4M3", [r, cols // 16])
+                self.ck.need(names[2], "F32", [1])
+                kinds.append(kind)
+            else:
+                self.ck.need(s, "BF16", [r, cols])
+                # A real Checkpoint without qscale_weight falls back to computed scales; the test
+                # Recorder has no table, so it asks for the release scales as before.
+                if not own and (not isinstance(self.ck, Checkpoint) or _has(self.ck, s.replace(".weight", ".qscale_weight"))):
+                    self.ck.need(s.replace(".weight", ".qscale_weight"), "F32", [r, cols // 32])
+                    kinds.append("release")
+                else:
+                    kinds.append("own")
+        how = {"packed_release": "mxfp8_nvfp4", "packed_mo": "mxfp8_nvfp4", "release": "mxfp8_release", "own": "mxfp8_own"}
+        self.add(name, "MXFP8", [sum(rows), cols], ("mx", srcs, rows, cols, tuple(kinds)),
+                 how[kinds[0]] if len(set(kinds)) == 1 else "mxfp8_mixed")
 
     def sdsa(self, b, p, H, q_rows, g):
         a = p + "attention."
@@ -366,11 +451,17 @@ class Plan:
         return {"F32": 4 * n, "BF16": 2 * n, "MXFP8": n // 128 * 132}[type_name]
 
     def mx_jobs(self, spec):
-        _, srcs, rows, cols, own = spec
-        for s, r in zip(srcs, rows):
+        _, srcs, rows, cols, kinds = spec
+        for s, r, kind in zip(srcs, rows, kinds):
             for r0 in range(0, r, ROWS_PER_JOB):
-                yield ("mx", self.ck.t[s], self.ck.t.get(s.replace(".weight", ".qscale_weight")) if not own else None,
-                       r0, min(r, r0 + ROWS_PER_JOB), cols)
+                r1 = min(r, r0 + ROWS_PER_JOB)
+                if kind in ("packed_release", "packed_mo"):
+                    cn, sn, gn = _packed_names(s, "release" if kind == "packed_release" else "mo")
+                    yield ("mx_packed", self.ck.t[cn], self.ck.t[sn], self.ck.t[gn], r0, r1, cols)
+                else:
+                    yield ("mx", self.ck.t[s],
+                           self.ck.t[s.replace(".weight", ".qscale_weight")] if kind == "release" else None,
+                           r0, r1, cols)
 
 
 @contextlib.contextmanager
@@ -397,6 +488,24 @@ def _job(args):
                     return f"{label}: an E8M0 scale is NaN (0xFF)"
                 out.append(mxfp4_rows(codes, scales).tobytes())
         return b"".join(out)
+    if kind == "experts_nvfp4":
+        out = []
+        for label, spec in args[1]:
+            parts, scales_seen = [], []
+            for (wp, woff), (sp, soff), (gp, goff), rows, cols in spec:
+                codes = np.frombuffer(_pread(wp, woff, rows * cols // 2), np.uint8).reshape(rows, cols // 2)
+                scales = np.frombuffer(_pread(sp, soff, rows * cols // 16), np.uint8).reshape(rows, cols // 16)
+                if (scales & np.uint8(0x80)).any() or (scales == np.uint8(0x7F)).any():
+                    return f"{label}: an F8_E4M3 scale with the sign bit set or NaN (0x7F)"
+                gscale = float(np.frombuffer(_pread(gp, goff, 4), "<f4")[0])
+                if not np.isfinite(gscale) or gscale <= 0:
+                    return f"{label}: weight_global_scale {gscale!r} is not finite and positive"
+                parts.append(nvfp4_rows(codes, scales).tobytes())
+                scales_seen.append(gscale)
+            # The gateless up rows are read as two halves, so both tail slots carry the up scale.
+            out.append(b"".join(parts))
+            out.append(np.array([scales_seen[0], scales_seen[0], scales_seen[1], 0.0], dtype="<f4").tobytes())
+        return b"".join(out)
     if kind == "mx":
         _, (wp, woff, _, wshape, _), sc, r0, r1, cols = args
         w = bf16_to_f32(_pread(wp, woff + r0 * cols * 2, (r1 - r0) * cols * 2), [r1 - r0, cols])
@@ -409,30 +518,73 @@ def _job(args):
             return mxfp8_scaled(w, s)
         except S.ConvertError as e:
             return str(e)
+    if kind == "mx_packed":
+        _, (wp, woff, _, _, _), (sp, soff, _, _, _), (gp, goff, _, _, _), r0, r1, cols = args
+        nrows = r1 - r0
+        codes = np.frombuffer(_pread(wp, woff + r0 * cols // 2, nrows * cols // 2), np.uint8).reshape(nrows, cols // 2)
+        scales = np.frombuffer(_pread(sp, soff + r0 * (cols // 16), nrows * (cols // 16)), np.uint8).reshape(nrows, cols // 16)
+        gscale = float(np.frombuffer(_pread(gp, goff, 4), "<f4")[0])
+        try:
+            return mxfp8_scaled(nvfp4_dequant(codes, scales, gscale), None)
+        except S.ConvertError as e:
+            return str(e)
     return f"unknown job {kind}"
 
 
 class Experts:
-    """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4."""
+    """The `experts` section: per MoE layer (the MTP block's last) n_expert blobs of [w1 | w2] in ggml MXFP4 (39)
+    from the release's UE8M0 scales, or in ggml NVFP4 (40) with a 16-byte FP32 scale tail from a per-16 F8_E4M3
+    scale and a per-matrix global scale — the release's `weight_packed`/`weight_global_scale` form or Model
+    Optimizer's `weight`/`weight_scale_2` form (sojufx)."""
 
     def __init__(self, ck: Checkpoint, g: Geometry):
         self.ck, self.g = ck, g
-        self.up_row = g.latent // 32 * 17
-        self.d_row = g.ff_exp // 32 * 17
-        self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row
+        # The first expert speaks for all: NVFP4 carries F8_E4M3 scales (MXFP4's are U8), the release's form
+        # under `weight_packed`, Model Optimizer's under `weight` + `weight_scale_2`.
+        first = f"{self._first_prefix()}experts.0.w1."
+        if _real_has(ck, first + "weight_packed"):
+            self.type, self.form = NVFP4, "release"
+        elif _real_dtype(ck, first + "weight_scale") == "F8_E4M3":
+            self.type, self.form = NVFP4, "mo"
+        elif _real_has(ck, first + "weight") or type(ck) is not Checkpoint:
+            self.type, self.form = MXFP4, "mxfp4"   # the test Recorder has no table: its fixture is MXFP4
+        else:
+            ck.need(first + "weight", "U8", [g.ff_exp, g.latent // 2])   # raises: neither form present
+            raise AssertionError("unreachable")
+        if self.type == NVFP4:
+            self.up_row = S.nvfp4_row_bytes(g.latent)
+            self.d_row = S.nvfp4_row_bytes(g.ff_exp)
+            self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row + S.NVFP4_TAIL
+        else:
+            self.up_row = g.latent // 32 * 17
+            self.d_row = g.ff_exp // 32 * 17
+            self.blob_bytes = g.ff_exp * self.up_row + g.latent * self.d_row
         self.prefixes = [f"layers.{i}." for i in g.moe] + (["mtp_layers.0."] if g.mtp else [])
         self.layers = []
         off = 0
         for li, p in enumerate(self.prefixes):
             for e in (0, g.n_expert - 1):
                 for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
-                    ck.need(f"{p}experts.{e}.{role}.weight", "U8", [rows, cols // 2])
-                    ck.need(f"{p}experts.{e}.{role}.weight_scale", "U8", [rows, cols // 32])
+                    stem, base = f"{p}experts.{e}.{role}", f"{p}experts.{e}.{role}."
+                    if self.type == NVFP4:
+                        cn, sn, gn = _packed_names(stem + ".weight", self.form)
+                        ck.need(cn, "U8", [rows, cols // 2])
+                        ck.need(sn, "F8_E4M3", [rows, cols // 16])
+                        ck.need(gn, "F32", [1])
+                    else:
+                        ck.need(base + "weight", "U8", [rows, cols // 2])
+                        ck.need(base + "weight_scale", "U8", [rows, cols // 32])
             self.layers.append((li, off, self.blob_bytes))
             off += self.blob_bytes * g.n_expert
         self.total = off
 
+    def _first_prefix(self) -> str:
+        return f"layers.{self.g.moe[0]}." if self.g.moe else "mtp_layers.0."
+
     def layout_text(self) -> bytes:
+        if self.type == NVFP4:
+            return S.nvfp4_layout_text(self.g.n_expert, self.total,
+                                       [(l, NVFP4, NVFP4, o, b) for l, o, b in self.layers])
         head = (f"# experts v6: layer gu_type d_type offset blob_bytes (n_expert {self.g.n_expert}, total {self.total}; "
                 f"blob [up | down], no gate)\n")
         return (head + "".join(f"{l} {MXFP4} {MXFP4} {o} {b}\n" for l, o, b in self.layers)).encode()
@@ -445,11 +597,19 @@ class Experts:
                 for e in range(e0, min(g.n_expert, e0 + EXPERTS_PER_JOB)):
                     spec = []
                     for role, rows, cols in (("w1", g.ff_exp, g.latent), ("w2", g.latent, g.ff_exp)):
-                        wp, woff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight"]
-                        sp, soff, _, _, _ = self.ck.t[f"{p}experts.{e}.{role}.weight_scale"]
-                        spec.append(((wp, woff), (sp, soff), rows, cols))
+                        stem, base = f"{p}experts.{e}.{role}", f"{p}experts.{e}.{role}."
+                        if self.type == NVFP4:
+                            cn, sn, gn = _packed_names(stem + ".weight", self.form)
+                            wp, woff, _, _, _ = self.ck.t[cn]
+                            sp, soff, _, _, _ = self.ck.t[sn]
+                            gp, goff, _, _, _ = self.ck.t[gn]
+                            spec.append(((wp, woff), (sp, soff), (gp, goff), rows, cols))
+                        else:
+                            wp, woff, _, _, _ = self.ck.t[base + "weight"]
+                            sp, soff, _, _, _ = self.ck.t[base + "weight_scale"]
+                            spec.append(((wp, woff), (sp, soff), rows, cols))
                     batch.append((f"{p}expert {e}", spec))
-                yield ("experts", batch)
+                yield ("experts" if self.type == MXFP4 else "experts_nvfp4", batch)
 
 
 def _bytes_to_unicode() -> dict[int, str]:
@@ -527,7 +687,7 @@ def tokenizer_kv(ck: Checkpoint) -> dict:
     return kv
 
 
-def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
+def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool, expert_type: int = MXFP4) -> dict:
     prm = ck.params
     A = ARCH + "."
     moe, gdp, dsa = prm["moe"], prm["gdp"], prm["dsa"]
@@ -567,7 +727,7 @@ def model_kv(ck: Checkpoint, g: Geometry, name: str, vision: bool) -> dict:
         A + "activation_clamp": C.f32(prm["squared_relu_tanh_clamp_scale"]),
         A + "nextn_predict_layers": int(g.mtp.get("n_layers", 0)) if g.mtp else 0,
         A + "nextn_depth": int(g.mtp.get("depth", 0)) if g.mtp else 0,
-        "general.file_type": MXFP4,
+        "general.file_type": expert_type,
         "general.quantization_version": 2,
     })
     if vision:
@@ -600,8 +760,8 @@ def build(a, Job, fingerprint, die) -> None:
         g = Geometry(ck.params)
         plan = Plan(ck, g, vision)
         experts = Experts(ck, g)
-        name = a.name or "Mistral-5-Nano-Preview MXFP4"
-        kv = model_kv(ck, g, name, vision)
+        name = a.name or f"Mistral-5-Nano-Preview {'NVFP4' if experts.type == NVFP4 else 'MXFP4'}"
+        kv = model_kv(ck, g, name, vision, experts.type)
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)
@@ -658,7 +818,13 @@ def build(a, Job, fingerprint, die) -> None:
                     "dir": pathlib.Path(a.checkpoint).name,
                     "params_sha256": hashlib.sha256((ck.dir / "params.json").read_bytes()).hexdigest(),
                     "tekken_sha256": hashlib.sha256((ck.dir / "tekken.json").read_bytes()).hexdigest(),
-                    "experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)",
+                    **({"experts_nvfp4": "w1 / w2 E2M1 nibbles + per-16 F8_E4M3 scales repacked to ggml NVFP4 "
+                                          "(type 40), FP32 tail {s_up, s_up, s_down, 0} from "
+                                          + ("weight_global_scale" if experts.form == "release" else "weight_scale_2")}
+                       if experts.type == NVFP4 else
+                       {"experts_mxfp4": "w1 / w2 E2M1 nibbles + UE8M0 scales repacked bit-exact to ggml MXFP4 (type 39)"}),
+                    "mxfp8_nvfp4": "FP4-packed dense projections dequantized (E2M1 x per-16 F8_E4M3 x "
+                                   "weight_global_scale) then rounded to MXFP8 under computed block-32 scales",
                     "mxfp8_release": "BF16 rounded once to E4M3 under the release's power-of-two block-32 scales",
                     "mxfp8_own": "BF16 rounded once to E4M3 under the smallest power-of-two block-32 scale",
                 },

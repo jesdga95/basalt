@@ -358,7 +358,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.residency.reset(tab_n);
     p.on_peer.assign(tab_n, 0);
-    p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
+    // The pack's expert type (39 MXFP4, 40 NVFP4): the layout carries the row sizes and, for NVFP4, the
+    // 16-byte scale tail, and the kernels dispatch on it.
+    const int expert_type = m.pack().expert_type() ? m.pack().expert_type() : 39;
+    p.layout = kernels::native_expert_layout(expert_type, expert_type, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
     p.blob.assign(tab_n, nullptr);
     p.jobs.resize((size_t) p.pairs);
@@ -397,7 +400,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     tier.settle();
     if (!tier.peers().empty()) {
         std::string why;
-        p.pd = PeerDirect::make(tier, g, why);
+        p.pd = PeerDirect::make(tier, g, expert_type, why);
         if (!p.pd) basalt::log::warn("basalt mistral5", "peer exchange through the host: %s", why.c_str());
     }
     if (!p.place(nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {

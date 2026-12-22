@@ -30,6 +30,25 @@ from test_checkpoint import needs_regex  # noqa: E402
 N_BYTE_TOKENS, N_MERGED = 256, 6
 
 
+class Nvfp4InputTest(unittest.TestCase):
+    def test_packed_names(self):
+        self.assertEqual(M._packed_names("up.weight", "release"),
+                         ("up.weight_packed", "up.weight_scale", "up.weight_global_scale"))
+        self.assertEqual(M._packed_names("up.weight", "modelopt"),
+                         ("up.weight", "up.weight_scale", "up.weight_scale_2"))
+
+    def test_nibbles_and_scales(self):
+        codes = np.full((1, 16), 0xA2, dtype=np.uint8)  # low +1, high -1
+        scales = np.array([[0x38, 0x40]], dtype=np.uint8)  # 1 and 2
+        np.testing.assert_array_equal(M.nvfp4_dequant(codes, scales, 0.5),
+                                      [[0.5, -0.5] * 8 + [1.0, -1.0] * 8])
+        for invalid in (0x80, 0x7F):
+            with self.assertRaises(S.ConvertError):
+                M.nvfp4_dequant(codes, np.array([[invalid, 0x38]], dtype=np.uint8), 1.0)
+        with self.assertRaises(S.ConvertError):
+            M.nvfp4_dequant(codes, scales, 0.0)
+
+
 def params() -> dict:
     return {
         "dim": 128, "n_layers": 6, "head_dim": 128, "hidden_dim": 128, "n_heads": 2, "n_kv_heads": 1, "rope_theta": 10000.0,

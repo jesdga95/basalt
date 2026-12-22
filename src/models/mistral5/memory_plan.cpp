@@ -313,6 +313,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         return;
     }
     if (tensor) {
+        if (read.pack.nvfp4_experts()) {
+            p.reason = "mistral5: --gpu-mode tensor requires MXFP4 experts";
+            return;
+        }
         plan_tensor(ask, read.pack, p);
         return;
     }

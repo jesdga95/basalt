@@ -386,13 +386,17 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         u.down_off = f.up_off;
         u.n_ff = u.n_ffk = f.n_embd;
         u.n_embd = f.n_ff;
+        // Suppress native_down_rows' own scale (it would read the down scale, tail[2]): apply the up
+        // scale, tail[0], here, before the squared ReLU, as the GPU's gate/up halves do.
+        float s_up = 1.f;
+        if (f.up_type == GGML_TYPE_NVFP4 && f.tail) std::memcpy(&s_up, blob + f.bytes - f.tail, 4);
         u.tail = 0;
         native_down_rows(u, blob, act, nt, ff, r0, r1);
         const float c = f.relu2_cap;
         for (int t = 0; t < nt; ++t)
             for (int r = r0; r < r1; ++r) {
                 // The positive cap preserves the sign. A nonpositive row squares to +0 after ReLU.
-                const float x = ff[t][r];
+                const float x = ff[t][r] * s_up;
                 const float v = x <= 0.f && std::isfinite(c) ? 0.f : c * std::tanh(x / c);
                 ff[t][r] = v * v;
             }
@@ -565,7 +569,9 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
     float sd = 1.f;
-    if (f.d_type == GGML_TYPE_NVFP4) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
+    // Only a format carrying a tail has a down scale at tail[2]; a caller that suppressed the tail
+    // (the gateless up rows) applies its own scale and must not read past the blob.
+    if (f.d_type == GGML_TYPE_NVFP4 && f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
     if (!avx512 && avx2 && !f.tail && (nt >= 2 || avxvnni) && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
         iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;

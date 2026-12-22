@@ -75,7 +75,7 @@ def verify(pack: str, checkpoint: str, workers: int = 16) -> bool:
     experts = M.Experts(ck, g)
     if [i[0] for i in plan.items] != list(meta["tensors"]):
         bad("the tensor table's names or order differ from the release's plan")
-    kv = M.model_kv(ck, g, meta["name"], vision)
+    kv = M.model_kv(ck, g, meta["name"], vision, experts.type)
 
     gpath, goff, _ = m.at("gguf")
     epath, eoff, _ = m.at("experts")

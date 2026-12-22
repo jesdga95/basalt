@@ -27,6 +27,11 @@ python3 tools/convert/convert.py \
 
 - Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
   one blob of its up rows and its down rows (no gate).
+- For checkpoints with NVFP4 routed experts, the converter accepts `weight_packed` with `weight_global_scale`
+  or `weight` with `weight_scale_2`. Both use `weight_scale` for each group of 16 values. The pack stores type 40
+  with a 16-byte scale tail per expert. All layers must use the same expert format. Tensor mode requires MXFP4.
+  NVFP4 prompt products use W4A8 by default. `BASALT_NVFP4_NATIVE_FP4=on` selects two-term W4A4 activations;
+  `one` selects one term. Both native modes require a positive activation clamp.
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
   indexer's queries, the MTP input projection): MXFP8 with those scales, one rounding from BF16. The DeltaProduct
   projections and the output head: MXFP8 with the smallest power-of-two scale per 32 values, one rounding from BF16.

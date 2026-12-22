@@ -1,6 +1,6 @@
 // src/models/mistral5/model.hpp - a loaded Mistral 5 pack: the dense weights on the main card (MXFP8 products as released
 // or rounded once from BF16, the router, the latent projections and the small products BF16), or split between two cards
-// in --gpu-mode tensor, the token embedding in mapped host memory, the routed experts (MXFP4 as released) where
+// in --gpu-mode tensor, the token embedding in mapped host memory, the routed experts (MXFP4 or, outside tensor mode, NVFP4) where
 // core::ExpertTier (one card, peer) or TpExpertStore (tensor) places them.
 #pragma once
 

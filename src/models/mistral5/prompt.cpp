@@ -14,11 +14,15 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/native_fp4.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::mistral5 {
 namespace bk = basalt::kernels;
@@ -32,6 +36,26 @@ constexpr int kTypeMxfp4 = 39;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kMargin = 256 * kMiB;   // beside the path's own bytes: the products' launch scratch
 
+// BASALT_NVFP4_NATIVE_FP4: unset/0 keeps the W4A8 NVFP4 prompt path. A truthy value (1, 2, on, true, yes) selects
+// the native FP4 path with two-term activation planes (about 8 bits; the default). The one-term variant (about 4-bit
+// activations, 4.18% RMS error on the squared-ReLU planes in the parity test) is available only as the explicit opt-in
+// values one, one-term, 1term or single. Any other value is a hard startup error.
+int native_fp4_mode() {
+    static const int mode = [] {
+        const char* e = std::getenv("BASALT_NVFP4_NATIVE_FP4");
+        const int parsed = parse_native_fp4_mode(e);
+        if (parsed < 0) {
+            basalt::log::error("basalt mistral5",
+                               "BASALT_NVFP4_NATIVE_FP4=%s is not valid (0/off/false, 1/2/on/true/yes for native "
+                               "FP4 two-term, one/one-term/1term/single for the explicit one-term opt-in)",
+                               e);
+            std::exit(1);
+        }
+        return parsed;
+    }();
+    return mode;
+}
+
 // A chunk's own bytes in a pass beside chunk 0: its streams and its rows.
 uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_embd * 4 + 2 * 4; }
 
@@ -39,7 +63,10 @@ uint64_t pass_row_bytes(const Geometry& g) { return (uint64_t) kStreams * g.n_em
 // dense product's input planes are never live together. Keep disjoint sizes for the tier budget.
 size_t input_bytes(const Geometry& g, int64_t rows, bool share) {
     const int64_t wide = std::max<int64_t>((int64_t) g.n_head * g.head_dim, 2 * (int64_t) g.n_embd);
-    const size_t dense = mx::act_bytes(rows, wide), latent = mx::act_bytes(rows, g.n_latent);
+    const size_t dense = mx::act_bytes(rows, wide);
+    size_t latent = mx::act_bytes(rows, g.n_latent);
+    if (const int mode = native_fp4_mode())
+        latent = std::max(latent, mx::fp4_act_bytes(rows, g.n_latent, mode == 2));
     const size_t bf = (size_t) rows * g.n_embd * sizeof(uint16_t);
     return share ? std::max({dense, latent, bf}) : dense + latent + bf;
 }
@@ -153,6 +180,7 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     uint64_t sum = prompt_work_bytes(g, rows, context, false);
     sum += input_bytes(g, R, false);
     // Keep placement stable by budgeting the optional expert IDs even when the prompt omits them.
+    if (native_fp4_mode()) sum += (uint64_t) R * sizeof(float);   // eb_.xq_gs
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
     sum += kBlasWorkspace;
@@ -207,6 +235,7 @@ cudaError_t PromptPath::alloc_all() {
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4);
     eb_.xq_h = w_->proj;
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
+    eb_.xq_gs = native_fp4_mode() ? (float*) a((size_t) R * sizeof(float)) : nullptr;
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     blas_ws_ = a(kBlasWorkspace);
@@ -244,6 +273,9 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    // NVFP4 packs use the W4A8 prompt path too: expert_products reads their 36-byte blocks with per-16 UE4M3
+    // scales and the FP32 tail (the 96-token plan is format-independent). Only a shortage of room falls back
+    // to decode windows below.
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
@@ -418,7 +450,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         basalt::log::info("basalt mistral5", "prompt path: passes of %d chunks of %d rows%s (the experts off the card copied in once a "
                           "pass)", pass_cap(), rows_, tail.c_str());
     }
-    bk::NativeExpertLayout L = bk::native_expert_layout(kTypeMxfp4, kTypeMxfp4, g.n_latent, g.n_ff_exp);
+    const int expert_type = m_.pack().expert_type() ? m_.pack().expert_type() : kTypeMxfp4;
+    bk::NativeExpertLayout L = bk::native_expert_layout(expert_type, expert_type, g.n_latent, g.n_ff_exp);
     bk::native_expert_gateless(L, g.clamp);
     const uint64_t untouched = protect ? loan : bufs_.left;
     int reused = 0, ready = 0;
@@ -755,17 +788,21 @@ void PromptPath::route(const float* x, int rows, const uint16_t* router, const f
 }
 
 size_t ExpertBufs::hidden_bytes(const Geometry& g, int rows) {
-    return std::max(mx::act_bytes((int64_t) rows * g.n_used, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
+    const int64_t pairs = (int64_t) rows * g.n_used;
+    size_t h = std::max(mx::act_bytes(pairs, g.n_ff_exp), mx::act_bytes(rows, g.n_ff));
+    if (const int mode = native_fp4_mode())
+        h = std::max(h, mx::fp4_act_bytes(pairs, g.n_ff_exp, mode == 2));
+    return h;
 }
 
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
                      int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down, bool down_sectors,
-                     const float* rw) {
+                     const float* rw, bool nvfp4, int fp4_mode) {
     const int NE = g.n_expert, LT = g.n_latent, F = g.n_ff_exp;
     bk::moe_sort(ids, rows, g.n_used, NE, b.sort_scr, b.bounds, b.tok, b.dst, nullptr, st);
     mx::plan_blocks_w4(b.bounds, NE, b.blk, st);
-    mx::Product up;   // W4A8: the experts' MXFP4 codes widened to E4M3 on the FP8 block-scaled MMA
+    mx::Product up;   // W4A8: the experts' 4-bit codes on the FP8 tensor cores
     up.blobs = up_blobs;
     up.w_rows = F;
     up.w_cols = LT;
@@ -776,15 +813,66 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
     up.blk_off = b.blk;
     up.blocks = mx::max_blocks_w4(max_pairs, NE);
     up.ids = b.tok;
-    up.w_mxfp4 = true;
     up.relu2_act = b.xq_h;   // the squared ReLU rounded to MXFP8 in the product's epilogue: H never lands in FP32
     up.relu2_rows = max_pairs;
     up.relu2_cap = g.clamp;
+    bk::NativeExpertLayout L;   // NVFP4 only, below
+    if (fp4_mode && !b.xq_gs) {
+        basalt::log::error("basalt mistral5", "prompt path: native FP4 token scales are not allocated");
+        std::exit(1);
+    }
+    if (nvfp4) {
+        // The up blob starts at the blob; the down table points at down_off, so the tail offset is measured
+        // from each product's own matrix start.
+        L = bk::native_expert_layout(40, 40, g.n_latent, g.n_ff_exp);
+        bk::native_expert_gateless(L, g.clamp);
+        up.w_nvfp4 = true;
+        up.tail_idx = 0;   // the up (gateless) rows: tail[0], both halves
+        up.tail_off = L.bytes - 16;
+        if (fp4_mode) {
+            const float g_h = native_fp4_plane_scale(g.clamp);
+            if (!(g_h > 0.0f)) {
+                basalt::log::error("basalt mistral5", "prompt path: native FP4 requires activation_clamp > 0 (got %g)",
+                                   (double) g.clamp);
+                std::exit(1);
+            }
+            up.w_nvfp4_fp4 = true;
+            up.fp4_two = fp4_mode == 2;
+            up.act_gs = b.xq_gs;
+            up.act_g = 1.0f;
+            up.relu2_fp4 = true;
+            up.relu2_g = g_h;
+        }
+    } else {
+        up.w_mxfp4 = true;
+    }
     mx::run(up, st);
     mx::Product dn = up;
     dn.relu2_act = nullptr;
     dn.colmajor_w4 = colmajor_down;
     dn.down_sectors = down_sectors;
+    if (nvfp4) {
+        // The copy inherited the up product's tail: reset both, explicitly (down reads tail[2]).
+        dn.w_nvfp4 = true;
+        dn.w_mxfp4 = false;
+        dn.colmajor_w4 = false;
+        dn.tail_idx = 2;
+        dn.tail_off = L.bytes - 16 - L.down_off;
+        if (fp4_mode) {
+            const float g_h = native_fp4_plane_scale(g.clamp);
+            if (!(g_h > 0.0f)) {
+                basalt::log::error("basalt mistral5", "prompt path: native FP4 requires activation_clamp > 0 (got %g)",
+                                   (double) g.clamp);
+                std::exit(1);
+            }
+            dn.w_nvfp4_fp4 = true;
+            dn.fp4_two = fp4_mode == 2;
+            dn.act_gs = nullptr;
+            dn.act_g = g_h;
+            dn.relu2_fp4 = false;
+            dn.relu2_g = 1.0f;
+        }
+    }
     dn.blobs = dn_blobs;
     dn.w_rows = LT;
     dn.w_cols = F;
@@ -805,12 +893,24 @@ void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long
 void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st) {
     const Geometry& g = m_.geo();
     const int NE = g.n_expert, LT = g.n_latent;
-    mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    const bool nvfp4 = m_.pack().nvfp4_experts();
+    const int fp4_mode = nvfp4 ? native_fp4_mode() : 0;
+    if (fp4_mode) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true, std::memory_order_relaxed))
+            basalt::log::info("basalt mistral5", "prompt path: native FP4 expert products (%s activation planes)",
+                              fp4_mode == 2 ? "two-term" : "one-term");
+        mx::quantize_tokens_fp4(lat, rows, LT, LT, route_act_, eb_.xq_gs, st, fp4_mode == 2);
+    } else {
+        mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
+    }
     if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
-    const bool colmajor_dn = m_.tier() && m_.tier()->sparse_down();
+    // The column-major sparse down and sector layout are MXFP4-only.
+    const bool colmajor_dn = m_.pack().expert_type() == kTypeMxfp4 && m_.tier() && m_.tier()->sparse_down();
+    const bool down_sectors = m_.pack().expert_type() == kTypeMxfp4 && m_.tier() && m_.tier()->fmt(l).down_sectors;
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), route_act_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, colmajor_dn, m_.tier() && m_.tier()->fmt(l).down_sectors);
+                    (int64_t) rows * g.n_used, out, st, colmajor_dn, down_sectors, nullptr, nvfp4, fp4_mode);
     if (staging_ && !hold_) {
         cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
