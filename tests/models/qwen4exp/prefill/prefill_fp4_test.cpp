@@ -658,21 +658,27 @@ int parity(cudaStream_t s) {
 
     // The flat batch stores SwiGLU in BF16 before it re-quantizes the hidden rows.
     // Compare every hidden element with the grouped result rounded at that boundary.
-    static_assert(E <= fp4::kMaxBatch);
+    // Insert an empty expert between the two hot experts without changing the reference rows.
+    constexpr int batch_n = E + 1;
+    static_assert(batch_n <= fp4::kMaxBatch);
+    std::array<int32_t, batch_n + 1> bounds{};
+    bounds[1] = L.off[1];
+    std::copy(L.off.begin() + 1, L.off.end(), bounds.begin() + 2);
     Dev bx(fp4::token_bytes(T, N)), gx(T * 4), bh((size_t) rows * FF * 2);
-    Dev ah(fp4::a4_bytes(rows, FF, E)), gh(fp4::scale_count(rows, E) * 4), bd((size_t) rows * N * 4);
-    Dev off((E + 1) * 4), tile((E + 1) * 4), block((E + 1) * 4);
-    ck(cudaMemcpy(off.p, L.off.data(), off.bytes, cudaMemcpyHostToDevice), "batch bounds");
+    Dev ah(fp4::a4_bytes(rows, FF, batch_n)), gh(fp4::scale_count(rows, batch_n) * 4), bd((size_t) rows * N * 4);
+    Dev off((batch_n + 1) * 4), tile((batch_n + 1) * 4), block((batch_n + 1) * 4);
+    ck(cudaMemcpy(off.p, bounds.data(), off.bytes, cudaMemcpyHostToDevice), "batch bounds");
     fp4::Batch batch{};
-    batch.n_embd = N; batch.ff = FF; batch.n = E;
-    for (int i = 0; i < E; ++i) batch.blob[i] = blob[(size_t) i];
+    batch.n_embd = N; batch.ff = FF; batch.n = batch_n;
+    batch.blob[0] = blob[0];
+    for (int i = 1; i < batch_n; ++i) batch.blob[i] = blob[(size_t) i - 1];
     batch.bounds = off.as<int32_t>(); batch.ids = src_dev.as<int32_t>();
     batch.tile_off = tile.as<int32_t>(); batch.blk_off = block.as<int32_t>();
     batch.tokens = T; batch.total_rows = rows; batch.down_off = DOWN_OFF; batch.tail_off = TAIL_OFF;
     batch.a4x = bx.p; batch.gsx = gx.as<float>(); batch.h_bf16 = bh.as<uint16_t>();
     batch.a4h = ah.p; batch.gsh = gh.as<float>(); batch.dm = bd.as<float>();
     fp4::quantize_tokens(x_dev.as<float>(), T, N, N, bx.p, gx.as<float>(), s);
-    fp4::plan_blocks(off.as<int32_t>(), E, tile.as<int32_t>(), block.as<int32_t>(), s);
+    fp4::plan_blocks(off.as<int32_t>(), batch_n, tile.as<int32_t>(), block.as<int32_t>(), s);
     fp4::run_batch(batch, s);
     ck(cudaStreamSynchronize(s), "flat batch");
     std::vector<uint16_t> hidden(hf.size());
