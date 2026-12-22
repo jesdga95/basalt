@@ -197,6 +197,9 @@ public:
     /// Read compact row i of launch gen. Its first read waits for the entire batch.
     bool take_batch(uint64_t gen, int i, cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
 
+    /// Releases captured batched draft CUDA graphs so they can be recaptured on subsequent drafts.
+    void destroy_batch_graphs();
+
     double ms_draft = 0;
     int64_t rounds = 0;
 
@@ -222,7 +225,6 @@ private:
                     std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
     bool retire_scratch(std::string& err);
-    void destroy_batch_graphs();
     void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
     void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
     void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
