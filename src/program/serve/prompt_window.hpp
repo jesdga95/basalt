@@ -64,8 +64,9 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
         slots[(size_t) b].stop = true;
         lines.erase(lines.begin() + (long) i);
     }
+    // A swapped-out slot cannot decode until KV room returns; only a pending BSTOP still needs a round to cancel it.
     for (const Slot& s : slots)
-        if (s.active) return true;
+        if (s.active && (!s.swapped || s.stop)) return true;
     return false;
 }
 
@@ -76,8 +77,18 @@ template <class Slot>
 bool prompt_read_queue(std::deque<std::string>& lines, std::vector<Slot>& slots) {
     prompt_window_queue(lines, slots);
     for (const Slot& s : slots)
-        if (s.active) return true;
+        if (s.active && (!s.swapped || s.stop)) return true;
     return false;
+}
+
+/// The sampler counter of a window whose first `forced` rows are prompt rows: the sampler adds the row, so row `forced`
+/// draws index `drawn`.
+inline uint64_t window_counter(uint64_t drawn, int forced) { return drawn - (uint64_t) forced; }
+
+/// A prompt's tail past its turn checkpoint, `at` == `turn_at`, read whole by the first decode window: it ends the
+/// prompt (`to` == `n` - 1, past `at`) and fits in `rows`.
+inline bool tail_in_first_window(int64_t at, int64_t turn_at, int64_t to, int64_t n, int64_t rows) {
+    return turn_at > 0 && at == turn_at && to == n - 1 && to > at && n - at <= rows;
 }
 
 /// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.

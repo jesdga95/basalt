@@ -1,6 +1,7 @@
 // tests/program/prepare_image_test.cpp - SessionRequest::prepare_image and prompt read over contiguous image pads
 // (CPU only): adjacent images without a separator token succeed in both legacy .sve and SVM1 manifest formats and
-// across mixed-image prefill, while pad-count mismatches, extra records, mixed pad types, and trailing pads fail.
+// across mixed-image prefill, while pad-count mismatches, extra records, mixed pad types, and trailing pads fail; a
+// picture sent by its name alone is read from the conversation that holds it, and asked for where none does.
 #include "session_runtime.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
@@ -88,9 +89,9 @@ struct Harness {
     FakeSession* sess = nullptr;
     std::unique_ptr<SessionRuntime> rt;
 
-    explicit Harness(bool mixed = false, int64_t video_pad = -1) {
+    explicit Harness(bool mixed = false, int64_t video_pad = -1, int prompt_cache = 0) {
         opts.max_context = 256;
-        opts.prompt_cache = 0;
+        opts.prompt_cache = prompt_cache;
         opts.vision = true;
         opts.image_pad_id = kImagePad;
         opts.video_pad_id = video_pad;
@@ -103,6 +104,7 @@ struct Harness {
         rt = std::make_unique<SessionRuntime>(opts, model_file, err, started);
         rt->policy.emplace(1, 0.03, false, false);
         rt->conversations = basalt::core::ConversationCache(1 << 20, 4);
+        rt->solo_slot = rt->admit_slot = -1;   // as dispatch() leaves them for a request in no slot
     }
 
     Flow run_geni(const std::filesystem::path& path, const std::vector<int64_t>& ids) {
@@ -124,6 +126,32 @@ void write_sve(const std::filesystem::path& path, const std::vector<std::pair<in
         out.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
         std::vector<float> rows((size_t) n_rows * (size_t) kEmbd, val);
         out.write(reinterpret_cast<const char*>(rows.data()), (std::streamsize) (rows.size() * sizeof(float)));
+    }
+}
+
+/// A picture or video as the server sends it: its head, then its records, or (`named`) the head alone.
+struct Media {
+    uint64_t id;
+    int32_t parts, rows;
+    float val;
+    bool named;
+};
+
+void write_media(const std::filesystem::path& path, const std::vector<Media>& media) {
+    std::ofstream out(path, std::ios::binary);
+    for (const Media& m : media) {
+        MediaHead head;
+        head.magic = kMediaMagic;
+        head.parts = m.parts;
+        head.rows = m.named ? m.rows : 0;
+        head.id = m.id;
+        out.write(reinterpret_cast<const char*>(&head), sizeof head);
+        for (int32_t part = 0; !m.named && part < m.parts; ++part) {
+            const int32_t hdr[5] = {kEmbeddingsMagic, m.rows, 0, 0, kEmbd};
+            out.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+            const std::vector<float> rows((size_t) m.rows * (size_t) kEmbd, m.val + (float) part);
+            out.write(reinterpret_cast<const char*>(rows.data()), (std::streamsize) (rows.size() * sizeof(float)));
+        }
     }
 }
 
@@ -302,7 +330,66 @@ int main() {
         }
     }
 
-    // 10. Respell growth and shrink before the first image shift SessionRequest blocks_.at and req_imgs consistently,
+    // 10. A picture's head gives its identity: the key is the same whatever the rows, and each part of a video has its own.
+    {
+        const auto file = dir / "heads.sve";
+        const std::vector<int64_t> ids = {1, kImagePad, kImagePad, kImagePad, 3, kVideoPad, kVideoPad, 3, kVideoPad, kVideoPad, 4};
+        std::vector<basalt::core::ConversationImageKey> keys[2];
+        for (int run = 0; run < 2; ++run) {
+            write_media(file, {{0xA1, 1, 3, 1.0f + (float) run, false}, {0xB2, 2, 2, 5.0f, false}});
+            Harness h(/*mixed=*/false, kVideoPad);
+            CHECK(h.run_geni(file, ids) == Flow::next);
+            CHECK(h.sess->decode_calls == 1);
+            CHECK(h.sess->embeds.size() == 3);
+            if (h.sess->embeds.size() == 3) {
+                CHECK(h.sess->embeds[0].pos == 1 && h.sess->embeds[0].n_rows == 3 && h.sess->embeds[0].first == 1.0f + (float) run);
+                CHECK(h.sess->embeds[1].pos == 5 && h.sess->embeds[1].n_rows == 2 && h.sess->embeds[1].first == 5.0f);
+                CHECK(h.sess->embeds[2].pos == 8 && h.sess->embeds[2].n_rows == 2 && h.sess->embeds[2].first == 6.0f);
+            }
+            keys[run] = h.rt->req_imgs;
+        }
+        CHECK(keys[0].size() == 3 && keys[0] == keys[1]);
+        if (keys[0].size() == 3) CHECK(keys[0][0].hash != keys[0][1].hash && keys[0][1].hash != keys[0][2].hash);
+    }
+
+    // 11. The next turn names the pictures the conversation has read: only the new one is read. A name no conversation
+    // holds is refused before anything is read or moved, and the conversation is still there for the next request.
+    {
+        const auto file = dir / "named.sve";
+        const std::vector<int64_t> first = {1, 3, kImagePad, kImagePad, kImagePad, 4, 5};
+        std::vector<int64_t> second = first;
+        second.insert(second.end(), {6, kImagePad, kImagePad, 7, 8});
+        Harness h(/*mixed=*/false, -1, /*prompt_cache=*/4);
+        write_media(file, {{0xA1, 1, 3, 1.0f, false}});
+        CHECK(h.run_geni(file, first) == Flow::next);
+        CHECK(h.sess->embeds.size() == 1 && h.sess->decode_calls == 1);
+
+        write_media(file, {{0xA1, 1, 3, 0.0f, true}, {0xC3, 1, 2, 0.0f, true}});   // the second picture is new to the engine
+        CHECK(h.run_geni(file, second) == Flow::next);
+        CHECK(h.sess->embeds.size() == 1 && h.sess->decode_calls == 1);
+        CHECK(h.rt->live_ok);
+
+        write_media(file, {{0xA1, 1, 3, 0.0f, true}, {0xC3, 1, 2, 2.0f, false}});
+        CHECK(h.run_geni(file, second) == Flow::next);
+        CHECK(h.sess->embeds.size() == 2 && h.sess->decode_calls == 2);
+        if (h.sess->embeds.size() == 2) CHECK(h.sess->embeds[1].pos == 8 && h.sess->embeds[1].first == 2.0f);
+
+        write_media(file, {{0xD4, 1, 3, 0.0f, true}, {0xC3, 1, 2, 0.0f, true}});   // another picture in the first one's place
+        CHECK(h.run_geni(file, second) == Flow::next);
+        CHECK(h.sess->embeds.size() == 2 && h.sess->decode_calls == 2);
+    }
+
+    // 12. A head that does not fit its records or the prompt is refused.
+    for (const std::vector<Media>& media : {std::vector<Media>{{0xA1, 2, 3, 1.0f, false}}, std::vector<Media>{{0xA1, 1, 4, 1.0f, true}},
+                                            std::vector<Media>{{0xA1, 1, 3, 1.0f, false}, {0xB2, 1, 3, 1.0f, true}}}) {
+        const auto file = dir / "bad_head.sve";
+        write_media(file, media);
+        Harness h;
+        CHECK(h.run_geni(file, {1, kImagePad, kImagePad, kImagePad, 4}) == Flow::next);
+        CHECK(h.sess->prefill_calls == 0 && h.sess->decode_calls == 0);
+    }
+
+    // 13. Respell growth and shrink before the first image shift SessionRequest blocks_.at and req_imgs consistently,
     // preserving media hashes.
     {
         const auto man = dir / "respell_grow.svm";

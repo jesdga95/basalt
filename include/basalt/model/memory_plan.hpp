@@ -150,11 +150,13 @@ struct TierAsk {
     int n_expert = 0, top_k = 1;
     uint64_t free = 0;              ///< the card's free memory when the tier opens
     uint64_t copies = 0, homes = 0, beside_homes = 0, modules = 0, caches = 0;
+    uint64_t per_off = 0;           ///< more kept free beside the homes for each expert a layer leaves off the card (a prompt's staging of it)
     uint64_t vram_floor = 0;        ///< --vram-reserve-mib (the model's default)
     uint64_t kv_floor = 0, kv_floor_one_conv = 0;   ///< a KV floor held before the tier, and one whole-context conversation of it
     int peer_slots = 0;             ///< homes per layer on the second cards
     int64_t cap = -1;               ///< --expert-cache's per-layer cap (-1: none)
     uint64_t host_available = 0, host_total = 0, host_buffers = 0, ram_reserve = 0;
+    uint64_t cgroup_available = ~uint64_t{0}, cgroup_limit = ~uint64_t{0};
 };
 
 /// What ExpertTier::open and plan_ext size from a TierAsk: homes per layer on each place (the main card's `main` 0 when its

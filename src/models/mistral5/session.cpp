@@ -9,6 +9,7 @@
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
 
@@ -37,6 +38,7 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     w.streams = f((int64_t) R * kStreams * E);
     // Prompt chunks finish the routed branch before the mixer and the shared MLP. Window branches can overlap.
     const bool chunk = R > kRows && !batch;
+    w.prompt = chunk;
     // Count disjoint buffers for the tier's placement budget. Reuse their space only when laying out a prompt:
     // shrinking the budget itself would change which experts decode on the CPU after the prompt.
     const bool share = chunk && reuse;
@@ -54,14 +56,14 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     const int64_t tail = std::max({att, pairs, hidden});
     const bool split = share && front % 64 == 0 && front + tail <= (int64_t) (proj / sizeof(float));
     // The router and MLP finish reading their inputs before their products write the hidden planes.
-    // Keep xr beyond QKV and the MTP concat, before the final rows. The scan and gate then share xa.
+    // Keep xr beyond QKV and the MTP concat, before the final rows. The two indexer buffers then share xa.
     const bool pack = split && prefix % 64 == 0 && prefix + hidden <= front && out % 64 == 0 && 2 * out <= hidden;
     // Once the experts have been combined their rows can hold the update. Keep it past both
     // the sparse attention output and the final rows, which can be live with the update.
     const int64_t offset = std::max(att, hidden), history = g.gdp.history_floats(R);
     const int64_t records = (int64_t) R * g.gdp.heads * (1 + g.gdp.n + g.gdp.rec_n());
     const bool overlay = split && offset % 64 == 0 && offset + hidden <= tail && (hidden - records) % 64 == 0 &&
-                         std::max(history, out) + records <= hidden;
+                         std::max({history, out, hidden / 2}) + records <= hidden;
     w.xa = f(hidden), w.xr = pack ? nullptr : f(hidden);
     if (!share) w.xf = f(hidden);
     w.upd = overlay ? nullptr : f(hidden), w.routed = f(hidden);
@@ -76,18 +78,20 @@ void lay_work(Work& w, const Geometry& g, int R, int64_t context, A&& a, bool ba
     float* scratch = split && w.proj ? w.proj + front : w.conv;
     if (share) w.hn = scratch;
     if (overlay && scratch) w.upd = scratch + offset;
-    // The decay product consumes xa into BF16 planes first. Its records then fit past
-    // the history and scan output, and are dead before the gate runs.
+    // Keep the decay records past the BF16 input in the first half of xa, the history and the scan output.
+    // The MXFP8 input in the second half is dead by the time the decay product writes its records.
     w.ab = overlay && w.xa ? w.xa + (hidden - records) : temp(records, w.upd);
-    w.go = temp(out, w.xa), w.gn = pack && w.xa ? w.xa + out : temp(out, w.xr);
+    w.go = temp(out, w.xa);
     w.xln = share ? w.xr : f(hidden);
     w.iq = chunk ? w.go : f(idx), w.kw = f((int64_t) R * 16 * ((g.idx_dim + g.idx_heads + 15) / 16));
-    w.qf = chunk ? w.gn : f(idx), w.qw = f((int64_t) R * kIdxMaxHeads);
+    w.qf = chunk ? (pack && w.xa ? w.xa + out : temp(out, w.xr)) : f(idx);
+    w.qw = f((int64_t) R * kIdxMaxHeads);
     w.att = chunk ? scratch : f(att);
     const int64_t wide = std::max<int64_t>({g.n_ff, g.n_ff_exp, (int64_t) g.n_head * g.head_dim, 2 * E});
     const int64_t RW = batch ? R : std::min(R, kRows);   // a window's rows
     w.ffh = f(RW * wide);
     w.xq = a(q8_bytes(RW, wide));
+    w.xp = batch && R > kRows ? a(bk::native_mxfp8_packed_bytes((int) ((wide + 127) / 128 * 128), R)) : nullptr;
     // The router and latent projection finish before the expert rows arrive. If those rows
     // cover the update, combine into the spent router input instead.
     const int64_t logits = (int64_t) R * g.n_expert, latent = (int64_t) R * g.n_latent;
@@ -136,16 +140,16 @@ struct Own {
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, A&& a) {
+void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
     const int64_t sf = (int64_t) g.gdp.heads * kGdpV * kGdpK;
     o.gs = f(ng * sf), o.gs_win = f(ng * sf), o.gconv = f((int64_t) ng * (g.gdp.conv - 1) * cc);
-    o.rec_in = f((int64_t) ng * kRows * cc), o.rec_conv = f((int64_t) ng * kRows * cc), o.rec_ab = f((int64_t) ng * kRows * ab);
-    o.logits = f((int64_t) kRows * g.n_vocab);
-    o.h_last = f((kRows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
-    o.pick = (int32_t*) a(4 * 32);
+    o.rec_in = f((int64_t) ng * rows * cc), o.rec_conv = f((int64_t) ng * rows * cc), o.rec_ab = f((int64_t) ng * rows * ab);
+    o.logits = f((int64_t) rows * g.n_vocab);
+    o.h_last = f((rows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
+    o.pick = (int32_t*) a(4 * 2 * rows);
 }
 
 // A bump allocator over a region (null: counting only), 256-byte aligned pieces.
@@ -177,10 +181,10 @@ void lay_draft_own(Drafts& d, A&& a) {
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 // The bytes of a session's fixed region.
-uint64_t fixed_bytes(const Geometry& g, bool mtp) {
+uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
     Bump b;
     Own o;
-    lay_own(o, g, b);
+    lay_own(o, g, rows, b);
     if (mtp) {
         Drafts d;
         lay_draft_own(d, b);
@@ -188,8 +192,8 @@ uint64_t fixed_bytes(const Geometry& g, bool mtp) {
     return b.at;
 }
 
-size_t lp_floats(const Geometry& g) {
-    return bk::row_logprobs_scratch_floats(kRows, g.n_vocab) + (size_t) kRows * bk::kLogprobStride;
+size_t lp_floats(const Geometry& g, int rows) {
+    return bk::row_logprobs_scratch_floats(rows, g.n_vocab) + (size_t) rows * bk::kLogprobStride;
 }
 
 }  // namespace
@@ -217,8 +221,8 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return sum;
 }
 
-uint64_t slot_bytes(const Geometry& g, bool mtp) {
-    return fixed_bytes(g, mtp) + (64ull << 20);   // and its windows' graphs
+uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
+    return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
@@ -241,7 +245,7 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
 }
 
-uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
+uint64_t batch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -249,10 +253,10 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
         return mark;
     };
     Work w;
-    lay_work(w, g, kRows, context, count);   // a session window's
+    lay_work(w, g, verify_rows, context, count, true);   // a session window's
     Drafts d;
     lay_drafts(d, g, context, count);
-    count(lp_floats(g) * 4);
+    count(lp_floats(g, verify_rows) * 4);
     if (rows > 0) {
         lay_work(w, g, rows, context, count, true);
         count((size_t) rows * g.n_vocab * 4);
@@ -261,6 +265,33 @@ uint64_t batch_bytes(const Geometry& g, int rows, int64_t context) {
         lay_row_kv(b, g, count);
     }
     return sum + PromptPath::bytes(g, context) + (rows > 0 ? 256ull << 20 : 0);   // and the batch windows' graphs
+}
+
+uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t context, bool mtp) {
+    uint64_t sum = 0;
+    alignas(16) static uint8_t mark[16];
+    const auto count = [&](size_t bytes) -> void* {
+        sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
+        return mark;
+    };
+    Work w;
+    lay_work(w, g, verify_rows, context, count, true);
+    if (mtp) {
+        Drafts d;
+        lay_drafts(d, g, context, count);
+    }
+    count(lp_floats(g, verify_rows) * 4);
+    if (rows > 0) {
+        lay_work(w, g, rows, context, count, true);
+        count((size_t) rows * g.n_vocab * 4);
+        if (mtp) {
+            BatchScratch b;
+            lay_batch_drafts(b, g, rows, count);
+        }
+        BatchScratch b;
+        lay_row_kv(b, g, count);
+    }
+    return sum;
 }
 
 BatchScratch::~BatchScratch() {
@@ -275,13 +306,13 @@ BatchScratch::~BatchScratch() {
     if (picks_h) cudaFreeHost(picks_h);
 }
 
-bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, int slots, bool mtp, std::string& err) {
+bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err) {
     b.shared.set_slots(slots);
     bool ok = true;
     const auto a = [&](size_t n) { return core::device_take(b.bufs, n, ok); };
-    lay_work(b.solo, g, kRows, context, a);
+    lay_work(b.solo, g, verify_rows, context, a, true);
     if (mtp) lay_drafts(b.draft, g, context, a);
-    b.lp = (float*) a(lp_floats(g) * 4);
+    b.lp = (float*) a(lp_floats(g, verify_rows) * 4);
     if (ok && rows > 0) {
         lay_work(b.w, g, rows, context, a, true);
         b.logits = (float*) a((size_t) rows * g.n_vocab * 4);
@@ -332,8 +363,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int64_t context, i
 bool Mistral5Model::shared_init(std::string& err) {
     int prio_least = 0, prio_greatest = 0;
     cudaDeviceGetStreamPriorityRange(&prio_least, &prio_greatest);
-    if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, prio_greatest) != cudaSuccess) {
+    // On one card let the mixer's short kernels run between waves of the routed products.
+    // A peer tier keeps the side stream at high priority for its handoffs.
+    const bool peer = experts_->peer();
+    if (cudaStreamCreateWithPriority(&stream_, cudaStreamNonBlocking, peer ? 0 : prio_greatest) != cudaSuccess ||
+        cudaStreamCreateWithPriority(&side_, cudaStreamNonBlocking, peer ? prio_greatest : 0) != cudaSuccess) {
         err = "cannot create a stream";
         return false;
     }
@@ -345,7 +379,7 @@ bool Mistral5Model::shared_init(std::string& err) {
     prompt_ = std::make_unique<PromptPath>(*this);
     if (!prompt_->init(err)) return false;
     batch_ = std::make_unique<BatchScratch>();
-    return batch_init(*batch_, geo(), batch_rows_, ctx_, slots_, mtp_, err);
+    return batch_init(*batch_, geo(), batch_rows_, verify_rows_, ctx_, slots_, mtp_, err);
 }
 
 Session::~Session() {
@@ -381,11 +415,11 @@ bool Session::init(std::string& err) {
         caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
     if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
-    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp), err);
+    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
     if (!fixed) return false;
     Bump b{fixed, 0};
     Own o;
-    lay_own(o, g_, b);
+    lay_own(o, g_, w_.R, b);
     if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
@@ -395,13 +429,13 @@ bool Session::init(std::string& err) {
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * kRows * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * w_.R * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
-    pick_h_ = io_h_ + (size_t) kStage * 2 * kRows;
+    pick_h_ = io_h_ + (size_t) kStage * 2 * w_.R;
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
@@ -456,11 +490,24 @@ bool Session::settle(int64_t pos, std::string& err) {
     m_.experts()->settle_rows(win_row0_, n);
     const GdpShape& gs = g_.gdp;
     const int64_t cc = gs.conv_cols();
-    if (n == win_rows_)
-        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
-    else
+    const int stride = win_rows_ > kRows ? kSoloRows : kRows;
+    if (n < win_rows_ && stride > kRows) {
+        // The multi-layer replay uses the batch stride. Replay a wider partial record one layer at a time.
+        const size_t sf = (size_t) gs.heads * kGdpV * kGdpK;
+        for (int l = 0; l < g_.gdp_layers(); ++l) {
+            const size_t first = (size_t) l * stride;
+            gdp_commit(rec_conv_ + first * cc, rec_ab_ + first * gs.heads * (1 + gs.n), gs_ + l * sf, 1, n, gs, stream_);
+        }
+    } else if (n < win_rows_) {
         gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
-    gdp_conv_commit(rec_in_, cc, (int64_t) kRows * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    } else if (graphs_.empty()) {
+        // Batch windows read both addresses from the segment table staged each time.
+        // Once a solo graph captures them the two buffers must stay in their roles.
+        std::swap(gs_, gs_win_);
+    } else {
+        cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
+    }
+    gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)

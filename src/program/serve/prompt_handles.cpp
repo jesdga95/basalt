@@ -84,7 +84,21 @@ void Runtime::prompt_command(const std::string& cmd) {
     const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
     if (cmd.rfind("PFREE ", 0) == 0) {
         std::lock_guard<std::mutex> lk(gent_mu);
-        prompts.erase(handle);
+        const auto it = prompts.find(handle);
+        // A read that gave way waits in its slot for the request holding `partial_owner`. Once that prompt is freed the
+        // request has gone, unless it holds the same prompt again under a new handle (after a wait for KV room) and
+        // the read waits for that one. Else the part read stays as the slot's idle conversation, for the pool to take.
+        for (BSlot& sl : bs) {
+            if (!sl.partial || sl.partial_owner == 0 || sl.partial_owner != handle) continue;
+            auto again = prompts.end();
+            if (it != prompts.end())
+                again = std::find_if(prompts.begin(), prompts.end(), [&](const auto& p) {
+                    return p.first != handle && p.second.media == it->second.media && p.second.ids == it->second.ids;
+                });
+            if (again != prompts.end()) sl.partial_owner = again->first;
+            else sl.end_partial();
+        }
+        if (it != prompts.end()) prompts.erase(it);
         return;
     }
     HeldPrompt p;
