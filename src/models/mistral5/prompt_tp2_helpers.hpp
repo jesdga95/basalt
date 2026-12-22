@@ -179,7 +179,6 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     p.eb.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     p.eb.tok = (int32_t*) a((size_t) P * 4);
     p.eb.dst = (int32_t*) a((size_t) P * 4);
-    p.eb.exp = (int32_t*) a((size_t) P * 4);
     p.eb.xq_h = p.w.proj;
     p.xq_lat = a(mx::act_bytes(R, LT));
     p.up_ptrs = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
