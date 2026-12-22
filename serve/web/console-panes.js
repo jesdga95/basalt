@@ -239,7 +239,9 @@ function cacheList(conv, live) {
   // to seed reports nothing and its figures stand in for the state
   const ramOff = conv.cache_mib !== undefined && !(conv.cache_mib > 0 && (conv.cache_slots ?? 4) > 0);
   const diskOn = conv.disk_files !== undefined;
-  const diskOff = conv.disk_mib !== undefined ? conv.disk_mib <= 0 : !diskOn;
+  // only a seeded zero budget says the tier is off: an engine too old to report a disk figure leaves the tier unknown,
+  // and an unknown tier has no row (the figures above still stand in for whatever it is)
+  const diskOff = conv.disk_mib !== undefined ? conv.disk_mib <= 0 : false;
   const ram = num(conv.parked) ? conv.parked : 0;
   const diskN = diskOn ? conv.disk_files : 0;
   const refused = num(conv.refused) ? conv.refused : 0;
