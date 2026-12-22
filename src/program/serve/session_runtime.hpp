@@ -273,6 +273,7 @@ public:
     template <class After>
     bool draft_next(int T, int a, int e0, bool series, bool grammar_window, bool will_draft, bool seed_slot, After& after_launch) {
         n_draft_ = 0;
+        repeat_ready_ = false;
         hybrid_drafts_ = false;
         drafter_before_ = drafter_after_;
         drafter_after_ = false;
@@ -283,6 +284,14 @@ public:
         // (the token test is the window's own room up to the drafter's fill cap: a lookup proposal never holds more
         // than max_window() - 1 tokens, so a window of 8 skips on the 7 it can carry; above that the cap decides)
         if (rt_.sfx && ppl == nullptr && a >= e0) {
+            if (!grammar_window && runtime_.o.suffix_draft <= 3 && (req_sp.greedy || req_temperature <= 0.0f) &&
+                !window_held() && rt_.session().history_votes() &&
+                basalt::spec::repeated_window(consumed.data(), consumed.size(), outv[(size_t) a], sbuf_.data(), max_window() - 1)) {
+                repeat_ready_ = true;
+                if (draft_log_) std::fprintf(draft_log_, "K 3 %d %d\n", max_window() - 1, max_window());
+                after_launch();
+                return true;
+            }
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
             if (rt_.sfx->replaces_launch(pre_match, pre_k, max_window(),
@@ -404,6 +413,7 @@ private:
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
     int forced_ = 0;   // the window's forced prompt rows before its emitted row
+    bool repeat_ready_ = false;
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it

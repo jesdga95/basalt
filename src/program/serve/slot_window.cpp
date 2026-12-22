@@ -54,10 +54,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.from_grammar = false;
     w.n_neural = 0;
     w.match = 0;
+    const bool greedy = sp.greedy || sp.temperature <= 0.0f;
+    const bool constrained = sl.guard != nullptr && sl.guard->on();
+    const bool vote = sl.sfx && lone_round && most > 1 && o.suffix_draft <= 3 && s.history_votes() && greedy && !constrained;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
         const int64_t available = std::min<int64_t>(room, sl.max_new - sl.produced);
-        const bool greedy = sp.greedy || sp.temperature <= 0.0f;
-        const bool constrained = sl.guard && sl.guard->on();
         const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), available, greedy, constrained);
         const int extra = lone_round && greedy && !constrained
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
@@ -69,6 +70,10 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
+        } else if (vote && sl.n_dr == 0 &&
+                   basalt::spec::repeated_window(sl.ids.data(), sl.ids.size(), sl.x, sl.sbuf.data(), s.max_window() - 1)) {
+            w.from_sfx = true;
+            w.T = most;
         } else {
             const int k = sl.sfx->propose(lookup - 1, sl.sbuf.data());
             w.match = sl.sfx->last_match();
@@ -89,7 +94,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win[0] = sl.x;
     std::copy_n(w.from_sfx ? sl.sbuf.data() : sl.dr, T - 1, w.win.begin() + 1);
     bool grammar_added = false;
-    w.n_neural = w.from_sfx ? 0 : (T - 1);
+    const bool repeated = vote && T > 1 && !w.from_sfx && !is_tree && T - 1 <= sl.n_dr &&
+        basalt::spec::repeated_successors(sl.ids.data(), sl.ids.size(), w.win.data(), T, sl.dprob);
+    w.n_neural = (w.from_sfx || repeated) ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
         const int n_in = T - 1;
         const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
@@ -119,9 +126,9 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.d.pos = sl.p;
     (T > 1 ? w.d.row_tokens : w.d.next_token) = w.out.data();
     w.tree_acc = -1;
-    if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
+    if (T > 1 && !w.from_sfx && !w.from_grammar && !repeated) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
-    w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    w.d.drawn_drafts = !w.from_sfx && !grammar_added && !repeated && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -327,7 +334,14 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
         // a request whose grammar is on never skips: refine_drafts may prune every lookup proposal, and the launch is
         // what leaves the neural drafts behind them
         const bool grammar_window = sl.guard != nullptr && sl.guard->on();
-        if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
+        const auto& sampling = slot_sampling[(size_t) b];
+        if (!grammar_window && o.suffix_draft <= 3 && s.history_votes() &&
+            (sampling.greedy || sampling.temperature <= 0.0f) &&
+            basalt::spec::repeated_window(sl.ids.data(), sl.ids.size(), sl.x, sl.sbuf.data(), s.max_window() - 1)) {
+            w.want = 0;
+            w.sfx_skip = 3;
+            w.sfx_skip_k = s.max_window() - 1;
+        } else if (sl.sfx->replaces_launch(m, k, s.max_window(), bpolicy->lookup_rate(m) >= 0.90, grammar_window)) {
             w.want = 0;
             w.sfx_skip = m;
             w.sfx_skip_k = k;
@@ -456,7 +470,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
     if (fin == nullptr) {
         if (w.solo || !w.drafting) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
-            if (!w.from_grammar) {
+            if (!w.from_grammar && (w.from_sfx ? w.match > 0 : w.n_neural == T - 1)) {
                 if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
                 else bpolicy->observe_window(w.chance, T, a, ms);
             } else {
@@ -464,7 +478,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                 if (!w.from_sfx && w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
             }
         } else if (!w.from_sfx) {
-            if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
+            if (!w.from_grammar && w.n_neural == T - 1) bpolicy->observe_chances(w.chance, T, a);
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
     }

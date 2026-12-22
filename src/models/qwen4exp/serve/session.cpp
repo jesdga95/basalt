@@ -608,6 +608,9 @@ int Session::own_window(const float* chance, int n) const {
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on && !e_.dm_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
+    if (solo_now() && e_.df_on && e_.all_experts_resident && cap == 8 && n > 0 &&
+        !e_.solo_sp_.greedy && e_.solo_sp_.temperature > 0.0f)
+        return basalt::core::Dflash2Drafter::sampled_window(chance, n, cap, cum.table, cum.base / basalt::core::kDraftCumBase0);
     // DMTP has already paid for both T1 and the parallel block. Keep more of that block when the extra verification
     // rows cost less than another round. The 0.7 on every block drafter is the factor a sweep of 0.5-1.4 on a RTX 5090
     // put at the best conversation and prose rates (+2% and +3.5%) with structured output level.

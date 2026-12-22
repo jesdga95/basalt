@@ -62,6 +62,12 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
             return;
         }
     }
+    if (repeat_ready_) {
+        T = neural;
+        from_sfx = true;
+        sfx_match = 0;   // a consensus window has no single suffix length to train
+        return;
+    }
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();
     const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
@@ -78,6 +84,11 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
 void SessionRequest::fill_drafts(int T, bool from_sfx) {
     for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
     own_drafts_ = !from_sfx;
+    if (!first_window && T > 1 && rt_.lookup_on() && runtime_.o.suffix_draft <= 3 &&
+        rt_.session().history_votes() && !from_sfx && T - 1 <= n_draft_ && !is_tree_draft() && !window_held() &&
+        ppl == nullptr && (req_sp.greedy || req_temperature <= 0.0f) && (!gguard || !gguard->on()) &&
+        basalt::spec::repeated_successors(consumed.data(), consumed.size(), window.data(), T, conf_.data()))
+        own_drafts_ = false;
     grammar_mutated_ = false;
 }
 
@@ -166,7 +177,7 @@ bool SessionRequest::after_accept(int, int&, int, bool, bool, bool, bool, bool& 
 }
 
 void SessionRequest::note_draft_probs(bool from_sfx, int n_neural) {
-    if (from_sfx || n_neural <= 0) window_conf_.clear();
+    if (from_sfx || (!own_drafts_ && !grammar_mutated_) || n_neural <= 0) window_conf_.clear();
     else window_conf_.assign(conf_.begin(), conf_.begin() + std::min(n_neural, n_draft_));
 }
 
@@ -199,7 +210,9 @@ void SessionRequest::observe_policy(bool from_sfx, bool from_grammar, int n_neur
     const basalt::model::ModelSession& s = rt_.session();
     const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - s.window_capture_ms();
     if (!from_grammar) rt_.policy->observe_round(drafter_before_ && !from_sfx, drafter_after_, T, a + 1, ms);
-    if (!from_grammar) {
+    if (!from_grammar && !own_drafts_ && (!from_sfx || !sfx_match)) {
+        rt_.policy->observe_cost(T, ms);
+    } else if (!from_grammar) {
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
     } else {

@@ -16,6 +16,7 @@
 // last_match, and every rebuild of the history clears it.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -23,6 +24,60 @@
 #include <vector>
 
 namespace basalt::spec {
+
+inline constexpr size_t kVoteHistory = 512;
+
+/// A greedy verifier may try a repeated successor when the drafter is unsure.
+/// Use only the request's consumed tokens for votes. A prefix inside the proposed
+/// window supplies the query, so the first disagreement still ends the window.
+inline bool repeated_successors(const int32_t* history, size_t count, int32_t* window, int width, const float* confidence) {
+    if (count < 4 || width < 2) return false;
+    const size_t start = count > kVoteHistory ? count - kVoteHistory : 0;
+    int32_t a = history[count - 2], b = history[count - 1];
+    bool changed = false;
+    for (int j = 1; j < width; ++j) {
+        const int32_t c = window[j - 1];
+        if (confidence[j - 1] < 0.95f) {
+            unsigned matches = 0;
+            int32_t next = 0;
+            for (size_t i = start + 3; i < count; ++i) {
+                if (history[i - 1] != c || history[i - 2] != b || history[i - 3] != a) continue;
+                if (matches && next != history[i]) {
+                    matches = 0;
+                    break;
+                }
+                next = history[i];
+                ++matches;
+            }
+            if (matches >= 2 && next != window[j]) {
+                window[j] = next;
+                changed = true;
+            }
+        }
+        a = b;
+        b = c;
+    }
+    return changed;
+}
+
+/// Copy a complete continuation only if at least two earlier occurrences of
+/// the triple agree on all positions. Ignore occurrences with an incomplete tail.
+inline bool repeated_window(const int32_t* history, size_t count, int32_t anchor, int32_t* out, int n) {
+    if (n <= 0 || count < 3 + (size_t) n) return false;
+    const size_t start = count > kVoteHistory ? count - kVoteHistory : 0;
+    const int32_t a = history[count - 2], b = history[count - 1];
+    const int32_t* vote = nullptr;
+    unsigned matches = 0;
+    for (size_t i = start + 3; i <= count - (size_t) n; ++i) {
+        if (history[i - 1] != anchor || history[i - 2] != b || history[i - 3] != a) continue;
+        if (vote && !std::equal(vote, vote + n, history + i)) return false;
+        vote = history + i;
+        ++matches;
+    }
+    if (matches < 2) return false;
+    std::copy(vote, vote + n, out);
+    return true;
+}
 
 class SuffixDrafter {
 public:
