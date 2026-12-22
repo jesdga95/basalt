@@ -559,7 +559,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
 
     // what the start allocates after the cache, beside the reserve: cache_size's late terms, from the same functions
-    // (late_bytes.hpp), at the window rows the start picks from the memory free when it sizes its cache
+    // (late_bytes.hpp), at the window rows the start picks from the memory free when it sizes its cache, or the bound
+    // an explicit partial cache on one card gives them (explicit_partial_window_rows)
     const bool slot_windows = o.batch > 0 && cli::kv_has_batch_kernels(ask.kv, (int) o.kv_resident);
     const bool batch_windows = o.serve && o.batch >= 2 && !split;
     generate::LateAsk la;
@@ -582,8 +583,11 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_bytes(la, rows); };
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
-    const int rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
+    const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
                                                 (int64_t) experts_bytes, window_b);
+    const int explicit_rows =
+        generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
+    const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;
     r.window_rows = rows;
     const uint64_t graph_budget =
         generate::batch_graph_budget(rows, sizing_free - fixed - window_b(rows) - (int64_t) experts_bytes, batch_windows);
