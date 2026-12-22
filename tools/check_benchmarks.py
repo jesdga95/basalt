@@ -28,7 +28,7 @@ PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SYSTEMS = ("Linux", "Windows", "WSL2")
-MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Qwen4-35B-A3B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
+MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "Qwen4-35B-A3B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
           "Gemma-4-26B-A4B", "Gemma-4-31B", "Gemma-4-12B", "GLM-5.3-Flash", "Mistral-5-Nano",
           "Muse-Glimmer-1.5-30B")   # the model names of src/program/model_registry.cpp (tools/test_model_registry.py compares)
 KV_FORMATS = ("fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8+fp4", "fp8")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
@@ -142,7 +142,8 @@ def check_row(r, err):
         err("os must be one of " + ", ".join(SYSTEMS))
     if "quant" in r and not is_text(r["quant"]):
         err("quant must be a non-empty string")
-    if "model" in r and r["model"] not in MODELS:
+    # Historical rows remain valid when a model leaves the engine registry.
+    if "model" in r and r["model"] not in MODELS and r["model"] != "Qwen3.6-35B-A3B":
         err("model must be one of " + ", ".join(MODELS))
     if "kv" in r and r["kv"] not in KV_FORMATS:
         err("kv must be one of " + ", ".join(KV_FORMATS))

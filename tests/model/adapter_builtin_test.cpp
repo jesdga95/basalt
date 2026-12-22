@@ -61,11 +61,7 @@ int main(int argc, char** argv) {
 #else
     expect("qwen35", false);
 #endif
-#ifdef BASALT_MODEL_QWEN35MOE
-    expect("qwen35moe", true);
-#else
     expect("qwen35moe", false);
-#endif
 #ifdef BASALT_MODEL_HY4FLASH
     expect("hy4flash", true);
     // and under the architecture its test pack (made from the AngelSlim GGUF) carries
@@ -266,7 +262,6 @@ int main(int argc, char** argv) {
     const std::vector<KvExpect> kv_expect = {
         {"qwen4exp", {"fp16", "int8", "nvfp4", "k8v4", "k8v5"}, {"k8v5"}},
         {"qwen35", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
-        {"qwen35moe", {"fp16", "int8", "nvfp4", "k8v5"}, {"k8v5"}},
         {"deepseek41", {"fp8", "fp16"}, {}},
         {"hy4flash", {"fp16", "fp8", "f32"}, {}},
         {"inkling2", {"fp16", "fp8", "int8", "nvfp4"}, {}},
@@ -338,7 +333,7 @@ int main(int argc, char** argv) {
         // the docs' names for the models, and the adapter each one is
         const std::map<std::string, std::string> doc_arch = {
             {"Flash-Next", "qwen4exp"}, {"Qwen4-35B-A3B", "qwen4exp"}, {"DeepSeek", "deepseek41"}, {"Qwen3.8-27B", "qwen35"},
-            {"Qwen3.6-35B-A3B", "qwen35moe"}, {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
+            {"Hy4-flash", "hy4flash"}, {"Inkling 2 Mini", "inkling2"},
             {"ERNIE-5.5-Flash", "ernie55"}, {"Gemma 4", "gemma4"}, {"Mistral 5 Nano", "mistral5"}, {"Muse Glimmer 1.5", "museglimmer"}};
         const auto trim = [](std::string t) {
             const size_t b = t.find_first_not_of(' '), e = t.find_last_not_of(' ');
