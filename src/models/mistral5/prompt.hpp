@@ -28,6 +28,7 @@ struct RouterArgs;
 
 namespace basalt::models::mistral5 {
 
+class PeerPrompt;
 class Session;
 struct Work;
 
@@ -153,7 +154,11 @@ public:
     /// Round the latent rows `lat` [rows][n_latent] to MXFP8 input planes (skipped when `lat_ready` is true) and run MoE
     /// layer `l` for choices `ids` [rows][k] into `out` [rows * k][n_latent] (row r * k + slot); then the layer's staging
     /// is free for the next layer using that bank.
-    void experts(int l, const float* lat, const int32_t* ids, int rows, float* out, cudaStream_t st, bool lat_ready = false);
+    void experts(int l, const float* lat, const int32_t* ids, const float* rw, int rows, float* out, cudaStream_t st,
+                 bool lat_ready = false);
+    /// Combines local expert outputs with any peer-side partial sum and applies latent RMSNorm.
+    void combine(int l, const float* ex_rows, const float* rw, int rows, const float* norm, float eps, float* latn,
+                 cudaStream_t st);
     /// Pack paired-head SDSA indexer key and query panels into dead w_->go scratch (zero extra VRAM).
     bool prepare_idx_panels(const SdsaCache& c, int64_t pos_end, const float* qf, int rows, int heads,
                             uint32_t*& k_panels, float*& q_panels, cudaStream_t st);
@@ -256,6 +261,7 @@ private:
     int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
     bool hold_ = false, first_pending_ = false;
     bool inp_alias_ = false, own_scan_bufs_ = false;
+    std::unique_ptr<PeerPrompt> peer_;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
     std::vector<const void*> batch_src_;
