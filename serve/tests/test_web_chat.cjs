@@ -187,23 +187,34 @@ const prop = { target: "models[0]", block: "entry", name: "q<b>", file: "basalt_
   changes: [{ key: "gpu", from: 0, to: [0, 1] }, { key: "gpu-mode", from: null, to: "peer" }, { key: "spec", from: 4, to: null }],
   lines: [{ op: "-", text: '    { "gpu": 0, "x": "<i>" }' }, { op: "+", text: '    { "gpu": [0, 1], "x": "<i>" }' }], notes: [] };
 const told = chatProposalText(prop);
-assert.match(told, /^Not saved yet\. .*the entry of q<b>: gpu from 0 to \[0,1\], gpu-mode to "peer", remove spec\. They press Save or Dismiss/);
+assert.match(told, /^Not saved yet\. .*the entry of q<b>: gpu from 0 to \[0,1\], gpu-mode to "peer", remove spec\. They press Save to config or Dismiss/);
 assert.match(chatProposalText({ ...prop, paste: "remote", notes: [{ kind: "own", key: "kv", names: ["a", "b"] }, { kind: "command-line", key: "gpu" }] }),
   /can't be saved from here \(this browser may not save\).*a, b set kv in their own entry.*--gpu on the server's command line wins/);
 const T = (k, p) => k.replace("chat.", "") + (p ? JSON.stringify(p) : "");
-let cardHtml = chatCard({ p: prop, state: "open" }, 7, T, "<COPY>");
+const bar = html => html.slice(html.indexOf('class="cfb"'));
+let cardHtml = chatCard({ p: prop, state: "open" }, 7, T);
 assert.ok(cardHtml.includes('<span class="rm">- { &quot;gpu&quot;: <b>0</b>, &quot;x&quot;: &quot;&lt;i&gt;&quot; }</span>'), cardHtml);
 assert.ok(cardHtml.includes('<span class="ad">+ { &quot;gpu&quot;: <b>[0, 1]</b>, '), cardHtml);
-assert.ok(cardHtml.includes('data-cs="7"') && cardHtml.includes('data-cd="7"') && !cardHtml.includes("<COPY>") && !/<i>|q<b>/.test(cardHtml));
-assert.ok(chatCard({ p: prop, state: "saving" }, 7, T, "").includes('data-cs="7" disabled'));
-assert.ok(chatCard({ p: prop, state: "open", error: "<x>" }, 7, T, "").includes('cfgNotSaved{&quot;error&quot;:&quot;&lt;x&gt;&quot;}'));
-cardHtml = chatCard({ p: prop, state: "saved", backup: "b.prev.json" }, 7, T, "");
-assert.ok(cardHtml.includes("cfgSaved") && cardHtml.includes("b.prev.json") && !cardHtml.includes("data-cs"));
+assert.ok(!cardHtml.includes("data-copy") && !cardHtml.includes("cft") && !/<i>|q<b>/.test(cardHtml));
+assert.ok(cardHtml.indexOf("<pre") < cardHtml.indexOf('class="cfb"'), "the lines, then the bar");
+assert.match(bar(cardHtml), /cfgEntry.*q&lt;b&gt;.*data-cd="7".*cfgDismiss.*data-cs="7".*cfgSave/, "the block's name, Dismiss, Save");
+assert.match(bar(cardHtml), /id="cfg-7".*aria-describedby="cfg-7"/, "a button says which change it is for");
+assert.match(chatCard({ p: { ...prop, block: "engine" }, state: "open" }, 7, T), /aria-label="cfgEngine"/);
+assert.match(chatCard({ p: prop, state: "saving" }, 7, T), /data-cd="7"[^>]* disabled>.*data-cs="7"[^>]* disabled>/);
+const noted = { ...prop, notes: [{ kind: "own", key: "kv", names: ["a"] }, { kind: "command-line", key: "gpu" }] };
+const between = html => /<\/pre><div class="cft">(.*?)<\/div><div class="cfb"/.exec(html)[1];
+assert.match(between(chatCard({ p: noted, state: "open", changed: true, error: "<x>" }, 7, T)), /cfgOwn.*cfgCliWins.*cfgChanged.*class="er">cfgNotSaved.*&lt;x&gt;/);
+cardHtml = chatCard({ p: noted, state: "saved", backup: "b.prev.json" }, 7, T);
+assert.match(between(cardHtml), /cfgRestart.*cfgBack.*b\.prev\.json.*cfgOwn.*cfgCliWins/, "what keeps a saved change from working is still said");
+assert.ok(/<svg.*<\/svg>cfgSaved</.test(bar(cardHtml)) && !/<button/.test(cardHtml));
+cardHtml = chatCard({ p: noted, state: "dismissed" }, 7, T);
+assert.ok(/class="cfg off"/.test(cardHtml) && /cfgDismissed</.test(bar(cardHtml)) && !/<button|cft/.test(cardHtml));
 for (const [paste, key] of [["no-file", "cfgNoFile"], ["read-only", "cfgReadOnly"], ["remote", "cfgRemote"]]) {
-  cardHtml = chatCard({ p: { ...prop, paste, lines: [{ op: "+", text: "A" }, { op: "+", text: "B" }, { op: "-", text: "C" }] }, state: "open" }, 7, T, "<COPY>");
-  assert.ok(cardHtml.includes(key) && cardHtml.includes("<COPY></div><pre><code>A,\nB</code>") && cardHtml.includes("cfgRemove{&quot;keys&quot;:&quot;spec&quot;}"), cardHtml);
-  assert.ok(!/data-cs|data-cd/.test(cardHtml), "nothing to save");
+  cardHtml = chatCard({ p: { ...prop, paste, lines: [{ op: "+", text: "A" }, { op: "+", text: "B" }, { op: "-", text: "C" }] }, state: "open" }, 7, T);
+  assert.ok(cardHtml.includes("<code>A,\nB</code>") && between(cardHtml).includes(key) && between(cardHtml).includes("cfgRemove{&quot;keys&quot;:&quot;spec&quot;}"), cardHtml);
+  assert.ok(/data-copy.*monitor\.copy/.test(bar(cardHtml)) && !/data-cs|data-cd/.test(cardHtml), "Copy in place of Save");
 }
+assert.ok(!/<pre|<button/.test(chatCard({ p: { ...prop, paste: "read-only", lines: [{ op: "-", text: "C" }] }, state: "open" }, 7, T)), "only a key to remove: nothing to copy");
 // the loop keeps the card beside the tool's text, and only the text is sent
 lp = await run(i => i ? { finish: "stop", text: "ok" } : { finish: "tool_calls", calls: [call("c1", "suggest_config", {})] }, { result: { content: "told", card: { p: prop, state: "open" } } });
 assert.equal(lp.msgs[2].content, "told"); assert.equal(lp.msgs[2].card.state, "open");
@@ -402,9 +413,9 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     const msgs = () => [{ role: "user", content: "use both" }, { role: "assistant", content: "", tool_calls: [call("c1", "suggest_config", { target: "q" })] },
       { role: "tool", tool_call_id: "c1", content: "told", card: { p: prop, state: "open" } }, { role: "assistant", content: "Here." }];
     const settle = async h => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); h.flushRaf(); return h.html().join(""); };
-    const boot = answer => {
+    const boot = (answer, initialMsgs = msgs()) => {
       const posts = [];
-      const h = bootChat({ initialMsgs: msgs(), onFetch: async (url, o) => {
+      const h = bootChat({ initialMsgs, onFetch: async (url, o) => {
         if (!o || o.method !== "POST") return { ok: true, status: 200, json: async () => ({ results: [] }) };
         posts.push([url, JSON.parse(o.body), o.headers["Content-Type"]]);
         const [status, body] = answer(posts.length);
@@ -415,6 +426,7 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     };
     let h = boot(() => [200, { status: "saved", backup: "b.prev.json" }]), html = await settle(h);
     assert.ok(html.indexOf("Here.") < html.indexOf('data-cs="2"') && html.includes("Model: q&lt;b&gt;"), "the card stands under the answer");
+    assert.match(html, /<div class="cm a wc"><div class="bb">(?:(?!class="cfg).)*Here\.<\/p>\s*<\/div><div class="cfg">/, "outside the bubble");
     assert.equal(h.posts.length, 0, "nothing is saved until Save is pressed");
     h.click(["data-cs"], { cs: "2" }); h.click(["data-cs"], { cs: "2" });
     html = await settle(h);
@@ -428,13 +440,23 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.ok(html.includes("The file changed in the meantime") && html.includes("new line") && html.includes("data-cs"));
     assert.equal(h.posts.length, 1, "a conflict never saves by itself");
     h.click(["data-cs"], { cs: "2" }); html = await settle(h);
-    assert.equal(h.posts[1][1].revision, "r2"); assert.ok(html.includes("Saved."));
+    assert.equal(h.posts[1][1].revision, "r2"); assert.ok(html.includes("</svg>Saved<"));
+
+    // two changes in one reply: a card each, then the stats; pressing one leaves the other
+    const twoMsgs = msgs();
+    twoMsgs[1].tool_calls.push(call("c2", "suggest_config", { target: "engine" }));
+    twoMsgs.splice(3, 0, { role: "tool", tool_call_id: "c2", content: "told", card: { p: { ...prop, block: "engine", target: "engine" }, state: "open" } });
+    twoMsgs[4].stats = { tokens: 5 };
+    h = boot(() => [200, { backup: "b" }], twoMsgs); html = await settle(h);
+    assert.match(html, /<div class="bb">.*data-cs="2".*data-cs="3".*<div class="st">5 tok/s);
+    h.click(["data-cd"], { cd: "2" }); html = await settle(h);
+    assert.ok(!html.includes('data-cs="2"') && html.includes('data-cs="3"'));
 
     h = boot(() => [403, { error: { message: "no <key>" } }]);
     h.click(["data-cs"], { cs: "2" }); html = await settle(h);
     assert.ok(html.includes("Not saved: no &lt;key&gt;") && html.includes("data-cs"));
     h.click(["data-cd"], { cd: "2" }); html = await settle(h);
-    assert.ok(html.includes("Dismissed. Nothing was changed.") && !html.includes("data-cs") && h.posts.length === 1);
+    assert.ok(html.includes(">Dismissed<") && !html.includes("data-cs") && h.posts.length === 1);
     h.click(["data-cs"], { cs: "2" }); await settle(h);
     assert.equal(h.posts.length, 1, "a dismissed card saves nothing");
     assert.match(JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).msgs[2].content, /^The user dismissed this change/);

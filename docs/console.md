@@ -79,11 +79,12 @@ waits at the foot of the drawer with a tip; click him for the next one.
 
 ### Changing the config
 
-Ask for a change ("use both cards", "give Mistral more context") and the answer ends with a card: the lines of the config file
-that change, old and new, with Save and Dismiss. Nothing is written until you press Save.
+Ask for a change ("use both cards", "give Mistral more context") and a card follows the answer, one per
+change: the lines of the config file that change, old and new, over a bar that names the block, with Dismiss and Save to
+config. Nothing is written until you press Save to config.
 
-- **What Save does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
-  start makes. If the file changed since the card was drawn, the card shows the new lines and waits for another Save.
+- **What saving does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
+  start makes. If the file changed since the card was drawn, the card shows the new lines and waits for another press.
 - **When it takes effect:** at the server's next start. The file is read at start only; unloading, loading, sleeping or waking a
   model keeps the settings the server started with. A flag on the command line wins over the file, and the card says so.
 - **Going back:** the file from before is kept beside it as `basalt_config.prev.json` (the config's name with `.prev.json`), with the

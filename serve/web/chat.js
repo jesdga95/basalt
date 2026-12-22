@@ -313,7 +313,7 @@ const chatChanges = p => `${p.block === "entry" ? `the entry of ${p.name}` : p.b
 function chatProposalText(p) {
   const why = { "no-file": "the server was started without a config file", "read-only": "the server can't write the file", remote: "this browser may not save" }[p.paste];
   return [`Not saved yet. The user now sees this change in a card: ${chatChanges(p)}.`,
-    p.paste ? `It can't be saved from here (${why}), so the card shows what to add by hand.` : "They press Save or Dismiss there.",
+    p.paste ? `It can't be saved from here (${why}), so the card shows what to add by hand.` : "They press Save to config or Dismiss there.",
     ...p.notes.map(n => n.kind === "own" ? `${n.names.join(", ")} set ${n.key} in their own entry and keep that value.` : `--${n.key} on the server's command line wins over the file, so this has no effect until it is removed there.`),
     "It takes a restart of the server to work. Say in a sentence or two what it does; do not repeat the lines."].join(" ");
 }
@@ -339,26 +339,29 @@ function chatDiff(lines) {
   });
   return lines.map((l, k) => `<span class="${l.op === "-" ? "rm" : "ad"}">${l.op} ${ws[k].map((w, i) => marks[k].has(i) ? `<b>${chatEsc(w)}</b>` : chatEsc(w)).join("").replace(/<\/b><b>/g, "")}</span>`).join("");
 }
-// the card of the tool message at `i`; `c`: { p, state: open, saving, saved or dismissed, changed, error, backup }
-function chatCard(c, i, t, copy) {
-  const p = c.p, P = (cls, text) => `<p class="${cls}">${chatEsc(text)}</p>`;
+// the card of the tool message at `i`, under the answer: the lines, what there is to know about them, and a bar with what the
+// change is for and its buttons. `c`: { p, state: open, saving, saved or dismissed, changed, error, backup }
+const CHAT_CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
+function chatCard(c, i, t) {
+  const p = c.p, done = c.state === "saved" || c.state === "dismissed", notes = [], say = (text, cls = "") => notes.push(`<p${cls}>${chatEsc(text)}</p>`);
   const name = p.block === "entry" ? t("chat.cfgEntry", { name: p.name }) : t({ engine: "chat.cfgEngine", server: "chat.cfgServer" }[p.block] || "chat.cfgCli");
-  const head = b => `<div class="cc"><div class="cch"><span>${chatEsc(name)}</span>${b}</div><pre><code>`;
-  let h;
+  const add = p.lines.filter(l => l.op === "+").map(l => l.text), gone = p.changes.filter(x => x.to === null).map(x => x.key);
+  const code = p.paste ? chatEsc(add.join(",\n")) : chatDiff(p.lines);
   if (p.paste) {
-    const add = p.lines.filter(l => l.op === "+").map(l => l.text), gone = p.changes.filter(x => x.to === null).map(x => x.key);
-    h = P("cfn", t({ "no-file": "chat.cfgNoFile", "read-only": "chat.cfgReadOnly" }[p.paste] || "chat.cfgRemote", { file: p.file }))
-      + (add.length ? `${head(copy)}${chatEsc(add.join(",\n"))}</code></pre></div>` : "")
-      + (gone.length ? P("cfn", t("chat.cfgRemove", { keys: gone.join(", ") })) : "");
-  } else h = `${head("")}${chatDiff(p.lines)}</code></pre></div>`;
-  if (c.state !== "saved" && c.state !== "dismissed") {
-    h += p.notes.map(n => P("cfn", n.kind === "own" ? t("chat.cfgOwn", { names: n.names.join(", "), key: n.key }) : t("chat.cfgCliWins", { key: n.key }))).join("");
-    if (c.changed) h += P("cfn", t("chat.cfgChanged"));
-    if (c.error) h += P("er", t("chat.cfgNotSaved", { error: c.error }));
-    const off = c.state === "saving" ? " disabled" : "";
-    if (!p.paste) h += `<div class="cfb"><button type="button" class="btn sm" data-cs="${i}"${off}>${chatEsc(t("chat.cfgSave"))}</button><button type="button" class="btn sm q" data-cd="${i}"${off}>${chatEsc(t("chat.cfgDismiss"))}</button></div>`;
-  } else h += c.state === "saved" ? P("cfn ok", t("chat.cfgSaved")) + P("cfn", t("chat.cfgBack", { file: c.backup })) : P("cfn", t("chat.cfgDismissed"));
-  return `<div class="cfg${c.state === "dismissed" ? " off" : ""}">${h}</div>`;
+    say(t({ "no-file": "chat.cfgNoFile", "read-only": "chat.cfgReadOnly" }[p.paste] || "chat.cfgRemote", { file: p.file }));
+    if (gone.length) say(t("chat.cfgRemove", { keys: gone.join(", ") }));
+  }
+  if (c.state === "saved") { say(t("chat.cfgRestart")); say(t("chat.cfgBack", { file: c.backup })); }
+  if (c.state !== "dismissed") for (const n of p.notes) say(n.kind === "own" ? t("chat.cfgOwn", { names: n.names.join(", "), key: n.key }) : t("chat.cfgCliWins", { key: n.key }));
+  if (!done && c.changed) say(t("chat.cfgChanged"));
+  if (!done && c.error) say(t("chat.cfgNotSaved", { error: c.error }), ' class="er"');
+  const word = done ? t(c.state === "saved" ? "chat.cfgSaved" : "chat.cfgDismissed") : "";
+  const button = (data, cls, key) => `<button type="button" class="btn sm${cls}" ${data} aria-describedby="cfg-${i}"${c.state === "saving" ? " disabled" : ""}>${chatEsc(t(key))}</button>`;
+  const end = done ? `<span class="cfs">${c.state === "saved" ? CHAT_CHECK : ""}${chatEsc(word)}</span>`
+    : p.paste ? (add.length ? button("data-copy", "", "monitor.copy") : "")
+    : button(`data-cd="${i}"`, " q", "chat.cfgDismiss") + button(`data-cs="${i}"`, "", "chat.cfgSave");
+  return `<div class="cfg${c.state === "dismissed" ? " off" : ""}">${code ? `<pre tabindex="0"><code>${code}</code></pre>` : ""}${notes.length ? `<div class="cft">${notes.join("")}</div>` : ""}`
+    + `<div class="cfb" data-cb="${i}" role="group" tabindex="-1" aria-label="${chatEsc(word ? `${name}, ${word}` : name)}"><span class="cfw" id="cfg-${i}" title="${chatEsc(name)}">${chatEsc(name)}</span>${end}</div></div>`;
 }
 const chatSearchText = r => (r && r.results && r.results.length) ? r.results.map(x => `${x.path}#${x.heading}\n${x.snippet}`).join("\n\n") : "No matching documentation sections.";
 const chatToolArgs = c => { try { const a = JSON.parse(c.function.arguments || "{}"); return a && typeof a === "object" ? a : {}; } catch (_) { return null; } };
@@ -385,7 +388,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   const choices = () => { const M = BTBar.snapshot(); return M ? (M.models || []).filter(m => m.status.value === "loaded" && m.parked_mib == null) : []; };
   // the model the chat sends to: the one picked while it stays loaded, else the first loaded and awake
   const target = () => (S.pick && choices().some(m => m.id === S.pick) ? S.pick : BTBar.model());
-  const CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
   // the top bar's sleep icon, lit as on its model rows: an asleep model's mark (the row's label says it)
   const ZZZ = `<svg class="ic zz" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8.5h4.5L2 14h4.5M8.5 5H12L8.5 9H12M13 2h2l-2 2.6h2"/></svg>`;
 
@@ -399,7 +401,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     return p.join(" · ");
   }
   const TOOL_VIEW = 2000;
-  const copyButton = () => `<button type="button" data-copy aria-label="${chatEsc(t("chat.copyCode"))}" title="${chatEsc(t("chat.copyCode"))}">${CHAT_COPY}</button>`;
   // tool calls drawn like an agent harness: an icon per tool, the verb, its argument, a short outcome; a thread line joins a run
   const TICON = {
     work: '<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2l6 3-6 3-6-3z"/><path d="M2 8l6 3 6-3"/><path d="M2 11l6 3 6-3"/></svg>',
@@ -531,8 +532,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       if (m.error) h += `<p class="er">${chatEsc(m.error)}</p>`;
       else if (m.stopped && !live) h += `<p class="mu">${chatEsc(t("chat.stopped"))}</p>`;
     }
-    // the config changes this turn proposed, under its answer
-    for (const i of g) if (S.msgs[i].card) h += chatCard(S.msgs[i].card, i, t, copyButton());
+    // the config changes this turn proposed: a card each, between the answer and the stats
+    const cards = g.filter(i => S.msgs[i].card).map(i => chatCard(S.msgs[i].card, i, t)).join("");
     if (work) {
       const open = !!first.wopen;
       const wk = `<div class="wk${open ? " open" : ""}"><button type="button" class="tch wkh" data-wk="${g[0]}" aria-expanded="${open}">`
@@ -542,7 +543,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       h = wk + h;
     }
     if (!live && tail) st = statLine(tail.stats);
-    return `<div class="cm a">${h ? `<div class="bb">${h}</div>` : ""}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
+    return `<div class="cm a${cards ? " wc" : ""}">${h ? `<div class="bb">${h}</div>` : ""}${cards}${st ? `<div class="st">${chatEsc(st)}</div>` : ""}</div>`;
   }
   function msgHtml(g, loc) {
     const first = S.msgs[g[0]];
@@ -585,6 +586,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
       const loc = S.msgs.length ? localeSig() : "";
       patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
+      focusCard();
       if (follow && near) log.scrollTop = log.scrollHeight;
       usage(); buddy();
     });
@@ -609,7 +611,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   // Save on a card: the server makes the edit it proposed, unless the file changed since; then the card shows the lines against
   // the new file and waits for another press. What came of it is the tool's result from here on, so the model knows too.
   async function saveCard(m) {
-    const set = c => { m.card = { ...m.card, changed: false, error: "", ...c }; save(); draw(false); }, p = m.card.p;
+    const set = c => { m.card = { ...m.card, changed: false, error: "", ...c }; cardDrawn(m); }, p = m.card.p;
     if (m.card.state !== "open") return;
     set({ state: "saving" });
     try {
@@ -624,7 +626,19 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   function dismissCard(m) {
     if (m.card.state !== "open") return;
     m.content = `The user dismissed this change: ${chatChanges(m.card.p)}. Nothing was saved.`;
-    m.card = { ...m.card, state: "dismissed" }; save(); draw(false);
+    m.card = { ...m.card, state: "dismissed" }; cardDrawn(m);
+  }
+  // a card's new state: a keyboard press on its bar stays there, though the buttons are drawn anew
+  let refocus = -1;
+  function cardDrawn(m) {
+    const at = document.activeElement;
+    if (at && at.closest(".cfb")) refocus = S.msgs.indexOf(m);
+    save(); draw();
+  }
+  function focusCard() {
+    const bar = refocus >= 0 && log.querySelector(`[data-cb="${refocus}"]`);
+    refocus = -1;
+    if (bar) (bar.querySelector("[data-cs]:not(:disabled)") || bar).focus({ preventScroll: true });
   }
   // run one tool call: live_state here, the docs tools against the server; a failure is the result the model reads
   async function runTool(c, signal) {
@@ -701,7 +715,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     const h = !many ? "" : `<button type="button" class="pkb" data-pick aria-haspopup="menu" aria-expanded="${picking}" aria-label="${label}" title="${label}"${streaming ? " disabled" : ""}>`
       + `<span>${chatEsc(model)}</span><i class="chev" aria-hidden="true"></i></button>`
       + (picking ? `<div class="pp sm" role="menu" aria-label="${label}">${opts.map(m => `<button type="button" class="mi" role="menuitemradio" aria-checked="${m.id === model}" data-pm="${chatEsc(m.id)}"${m.asleep ? ` aria-label="${chatEsc(`${m.id}, ${t("ui.asleep")}`)}"` : ""}>`
-        + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHECK : ""}</button>`).join("")}</div>` : "");
+        + `<span class="tx"><span>${chatEsc(m.id)}</span></span>${m.asleep ? ZZZ : ""}${m.id === model ? CHAT_CHECK : ""}</button>`).join("")}</div>` : "");
     if (pk._h !== h) { pk.innerHTML = h; pk._h = h; }     // a frame that changes nothing keeps the menu's focus
   }
   // a state frame: a picked model that is no longer loaded gives way to the default, and the header follows
@@ -827,8 +841,9 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card) saveCard(m); }
       else if (b.dataset.cd != null) { const m = S.msgs[+b.dataset.cd]; if (m && m.card) dismissCard(m); }
       else if (b.hasAttribute("data-copy")) {
-        const txt = b.closest(".cc").querySelector("code").textContent;
-        BTBar.copy(txt).then(ok => { if (!ok) return; b.classList.add("ok"); setTimeout(() => b.classList.remove("ok"), 1200); });
+        const txt = b.closest(".cc, .cfg").querySelector("code").textContent;
+        const word = k => { if (b.closest(".cfb")) b.textContent = t(k); };      // a card's Copy is a word, a code block's an icon
+        BTBar.copy(txt).then(ok => { if (!ok) return; b.classList.add("ok"); word("monitor.copied"); setTimeout(() => { b.classList.remove("ok"); word("monitor.copy"); }, 1200); });
       }
     });
     document.addEventListener("keydown", e => {
