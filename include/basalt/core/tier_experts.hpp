@@ -59,6 +59,9 @@ public:
     void end_window(int rows, cudaStream_t stream);
     /// Before a prompt: every queued copy lands and the tables follow (the prompt reads the places as they are).
     bool prompt_begin(cudaStream_t stream, std::string& err);
+    /// Before a drafter: every queued copy lands and the tables follow, without reading the log (the drafter's pairs
+    /// read the tables, and the pending copies would otherwise overwrite the slots they still point at).
+    bool ready(cudaStream_t stream, std::string& err);
     /// Whether the doorbell's thread hit an error: the bell is aborted for good.
     bool failed(std::string& err) const;
 

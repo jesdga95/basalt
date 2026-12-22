@@ -200,6 +200,14 @@ struct TierExperts::Impl {
         return true;
     }
 
+    // The copies the window before carried land and the tables take them, without reading the log: a drafter runs
+    // between the windows, and its pairs read the tables, which would otherwise still point at the slots the pending
+    // copies are overwriting.
+    bool ready(cudaStream_t stream, std::string& err) {
+        tier->settle();
+        return place(stream, err);
+    }
+
     // The pending window's choices through the tier's lookups and promotions, after the copies the window before carried
     // landed and the tables took them.
     bool learn(cudaStream_t stream, std::string& err) {
@@ -361,6 +369,13 @@ void TierExperts::end_window(int rows, cudaStream_t stream) {
     // reset that followed it) are on this window's stream
     if (const cudaError_t ce = cudaEventRecord(p.log_done, stream); ce != cudaSuccess)
         p.fail(std::string("choice log event: ") + cudaGetErrorString(ce));
+}
+
+bool TierExperts::ready(cudaStream_t stream, std::string& err) {
+    Impl& p = *impl_;
+    if (!p.off) return true;
+    if (failed(err)) return false;
+    return p.ready(stream, err);
 }
 
 bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {

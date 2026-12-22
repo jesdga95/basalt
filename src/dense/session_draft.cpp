@@ -34,6 +34,12 @@ Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     }
     if (!drafter_) return {Status::NotImplemented, m_.o.arch + ": no drafter is loaded"};
     if (Result s = settle(pos); !s.ok()) return s;
+    // the drafter's pairs read the tier's tables: the copies the window before carried land and the tables take them,
+    // or a pair reads a slot the copies are overwriting
+    if (m_.tier_experts) {
+        std::string err;
+        if (!m_.tier_experts->ready(st_.stream, err)) return fail(m_.o.arch + ": " + err);
+    }
     if (Result r = draft_chain(anchor, pos, n, st_.stream); !r.ok()) return r;
     // sessions drafting one at a time share the model's window scratch on their own streams: finish before the next begins
     if (cudaStreamSynchronize(st_.stream) != cudaSuccess) return fail(m_.o.arch + ": " + cudaGetErrorString(cudaGetLastError()));
@@ -90,6 +96,9 @@ Result Session::draft_batch_mtp(model::ModelSession* const* peers, const int32_t
         for (const MtpHist& h : hist)
             if (h.st) act.push_back(h);
         std::string err;
+        // the chains' pairs read the tier's tables: the copies the window before carried land and the tables take them,
+        // or a pair reads a slot the copies are overwriting
+        if (m_.tier_experts && !m_.tier_experts->ready(s0, err)) return fail(m_.o.arch + ": " + err);
         for (size_t a = 0; a < act.size();) {   // passes of at most Model::rows rows and kWindowSegsMax segments
             size_t b = a;
             int rows = 0;
