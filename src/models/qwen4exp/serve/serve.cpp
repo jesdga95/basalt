@@ -348,9 +348,9 @@ int Engine::serve() {
         warm_dflash2_commit();  // keeps its own memory layout - only the commit kernels' warm runs ahead of it
         return batch_check(started);
     }
+    warm_dflash2_commit();
     warm_solo_graphs();
     warm_batch_graphs();
-    warm_dflash2_commit();
     warm_prompt_path(static_cast<Session&>(*started.sessions[0]));
     if (o.diag_batch_check) {   // after the warm-up serving runs, so the check meets the engine as a request does
         init_repro_kv_budget();

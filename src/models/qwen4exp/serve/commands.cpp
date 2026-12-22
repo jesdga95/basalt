@@ -216,7 +216,7 @@ Engine::~Engine() {
         if (hh != nullptr) cudaFreeHost(hh);
     hand_hosts.clear();
     if (hb_host != nullptr) { cudaFreeHost(hb_host); hb_host = nullptr; }
-    for (float* dh : df_tap_hosts)
+    for (uint16_t* dh : df_tap_hosts)
         if (dh != nullptr) cudaFreeHost(dh);
     df_tap_hosts.clear();
     df_pf_tap_dev.clear();

@@ -93,7 +93,10 @@ public:
     }
 
     /// Notes `anchors` (n >= 0) and uploads any newly noted context rows into `map_` on `s`, ahead of the draft.
-    bool send(const int32_t* anchors, int n, cudaStream_t s, const char* tag, std::string& err) {
+    /// If `out_upload` is non-null, receives the uploaded ring spans so callers can mirror context rows in VRAM.
+    bool send(const int32_t* anchors, int n, cudaStream_t s, const char* tag, std::string& err,
+              Dflash2CtxRows::Upload* out_upload = nullptr) {
+        if (out_upload != nullptr) *out_upload = {};
         if (stage_pending_) {   // the last upload's copies read the staging until the stream passes its event
             if (cudaEventSynchronize(stage_done_) != cudaSuccess) {
                 err = std::string(tag) + ": the context rows' upload failed";
@@ -131,11 +134,14 @@ public:
         stage_pending_ = true;
         const std::lock_guard<std::mutex> lock(ctx_mu_);
         ctx_.sent(u);
+        if (out_upload != nullptr) *out_upload = u;
         return true;
     }
 
     bool on() const { return map_ != nullptr; }
     const int32_t* map() const { return map_; }
+    const int32_t* ctx_ring_dev() const { return map_ != nullptr ? map_ + n_base_ : nullptr; }
+    int64_t base_rows() const { return n_base_; }
     int64_t rows() const { return n_rows_; }
 
 private:

@@ -27,6 +27,7 @@
 
 #include "basalt/kernels/q8_mma.hpp"
 
+#include "basalt/core/draft_cum.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -60,6 +61,7 @@ inline void bind_batch_drawn_row(kernels::SamplerParams& sp, int t, int j, int n
 }
 
 struct Dflash2Config {
+    static constexpr int kMaxBlock = 16;
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0, conv_group = 0;
     int rank = 0, top_k = 0;
     bool causal = false;
@@ -76,6 +78,28 @@ public:
     ~Dflash2Drafter();
     Dflash2Drafter(const Dflash2Drafter&) = delete;
     Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+
+    /// Maximize expected accepted rows per unit time for a sampled resident block.
+    /// The drafter and anchor together cost about fourteen marginal target rows.
+    /// The second row starts packed kernels and costs an extra half row, recovered
+    /// at the third. Compare all prefixes because the marginal cost can fall.
+    static int sampled_window(const float* chance, int n, int cap, DraftCumTable table, float scale) {
+        constexpr float fixed = 14.f;
+        int width = 1;
+        float reach = 1.f, expected = 1.f;
+        float best = 1.f, cost = fixed;
+        for (int i = 1; i < cap && i <= n; ++i) {
+            reach *= draft_cum_acc(table, chance[i - 1]);
+            expected += reach;
+            const float next = fixed + ((float) i + (i == 1 ? .5f : 0.f)) * scale;
+            if (expected * cost > best * next) {
+                best = expected;
+                cost = next;
+                width = i + 1;
+            }
+        }
+        return width;
+    }
 
     /// The bytes `load` and `bind` place on the device for `sessions` sessions and windows of up to `window_rows` rows
     /// (weights, session 0's ring set, the lanes, the scratch of `sessions` batch slots, the head's top-k scratch for an
@@ -116,7 +140,7 @@ public:
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
-    /// The taps: [tap_rows(lane)][targets][n_embd] device-accessible fp32, one set a lane: lane 0 the windows' (the serving
+    /// The taps: [tap_rows(lane)][targets][n_embd] device-accessible bf16, one set a lane: lane 0 the windows' (the serving
     /// thread's drafts; a window's rows), lane 1 the prompt reads' (kTapRows rows of a chunk; a read may run beside other
     /// slots' windows).  Row r's tap of target slot k is at taps(lane) + (r * targets + k) * n_embd.
     static constexpr int kTapRows = 2048;
@@ -125,11 +149,11 @@ public:
     struct TapLayout {
         int rows, scratch_rows;
         uint64_t device_bytes(int64_t ld, bool mapped = false) const {
-            return mapped ? 0 : (uint64_t) rows * ld * sizeof(float);
+            return mapped ? 0 : (uint64_t) rows * ld * sizeof(uint16_t);
         }
     };
     static constexpr TapLayout prompt_taps() { return {kTapRows, kLane1Chunk}; }
-    float* taps(int lane) const { return lane_[lane].taps; }
+    uint16_t* taps(int lane) const { return lane_[lane].taps; }
     int tap_rows(int lane) const { return lane_[lane].rows; }
     int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
     /// The tap slot that reads completed layer `l`, or -1.
@@ -138,7 +162,7 @@ public:
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err,
-                const float* taps_override = nullptr);
+                const uint16_t* taps_override = nullptr);
     /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
     /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
     /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
@@ -148,7 +172,7 @@ public:
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
     bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
-                       std::string& err, const float* taps_override = nullptr);
+                       std::string& err, const uint16_t* taps_override = nullptr);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     /// When `draw` is non-null with temperature > 0, draws drafts from softmax(score / draw->temperature) and writes the
     /// exact top-k proposal distribution and tokens into the dedicated solo bank.
@@ -170,6 +194,14 @@ public:
         draw.q_ids = draw.temperature > 0.0f ? ids + off : nullptr;
         draw.q_p = draw.temperature > 0.0f ? p + off : nullptr;
     }
+    /// Pre-captures solo commit graphs for `sess` (n = 1..min(block, lane 0 rows)) on an idle device.
+    bool warm_commit_graphs(int sess, std::string& err) { return warm_commit_graphs_impl(sess, err); }
+    /// True when lane-0's commit body for `sess` (`n` rows) can be captured inline inside a verify window graph.
+    bool can_inline_commit(int sess, int n) const;
+    /// Emits lane-0's commit body for `sess` (`n` rows, reading `d_commit_pos`) onto `s` inside an enclosing graph.
+    bool record_inline_commit(int sess, int n, cudaStream_t s, bool allow_pdl, std::string& err);
+    /// Stages `h_commit_pos` and updates `from_[sess]` before launching a graph containing `record_inline_commit`.
+    void stage_inline_commit(int sess, int n, int64_t pos);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     bool take(cudaStream_t s, int32_t* ids, float* conf, int max_n, int& out_n, std::string& err);
     static bool batch_plan_valid(const int* sess, int count) {
@@ -222,10 +254,17 @@ private:
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err, const kernels::CandidateDraw* draws = nullptr, int out_bank = 0);
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
+    void emit_solo_draft(int sess, cudaStream_t s);
     bool retire_scratch(std::string& err);
-    void pre_attn(int l, cudaStream_t s);    // layer l from its input up to q, k and v
-    void post_attn(int l, cudaStream_t s);   // layer l from its attention's output to its output
-    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in);   // the head's candidates and the path through them
+    void sync_selector_ctx(const Dflash2CtxRows::Upload& u, cudaStream_t s);
+    bool emit_commit_body(int sess, int n, cudaStream_t s, std::string& err, bool allow_pdl = true);
+    bool warm_commit_graphs_impl(int sess, std::string& err);
+    bool try_commit_after_graph(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err, bool& ok);
+    bool try_commit_window_graph(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, int T,
+                                 cudaStream_t s, std::string& err, bool& ok);
+    void pre_attn(int l, cudaStream_t s, bool fused_norm = false);
+    void post_attn(int l, cudaStream_t s, const float* next_norm = nullptr, int next_norm_row0 = 0);
+    void head_pick(cudaStream_t s, const kernels::CandidateDraw* draw_in, bool fused_norm = false);
     void part(int k, cudaStream_t s, const kernels::CandidateDraw* draw_in = nullptr);
     void run_part(int k, cudaStream_t s);
 
@@ -237,6 +276,8 @@ private:
     const uint16_t *pred_ = nullptr, *succ_ = nullptr;   // the selector's codebooks on the device, or their listed rows
     // with a draft vocabulary: token id's row of pred_ / succ_ (-1: read from the whole tables in mapped host memory)
     const int32_t* col_of_ = nullptr;
+    uint16_t *pred_rw_ = nullptr, *succ_rw_ = nullptr;
+    int32_t *col_of_rw_ = nullptr, *ctx_slot_dev_ = nullptr;
     const uint16_t *pred_all_ = nullptr, *succ_all_ = nullptr;   // the whole tables' device view
     void *pred_host_ = nullptr, *succ_host_ = nullptr;           // pinned
     void* lane1_taps_host_ = nullptr;   // mapped pinned host taps for lane 1
@@ -253,11 +294,13 @@ private:
         int rows = 0;          // tap rows capacity
         int scratch_rows = 0;  // per-call scratch rows (chunked when < rows)
         int kv_rows = 0;   // rows of kb and vb
-        float* taps = nullptr;
-        void* act = nullptr;   // bf16 rows for the window gemm: `rows` x (targets * n_embd), lane 0's also a draft's rows
+        uint16_t* taps = nullptr;
+        void* act = nullptr;   // bf16 rows for the window gemm: `rows` x n_embd, lane 0's also a draft's rows
         float *ctx = nullptr, *kb = nullptr, *vb = nullptr;   // kb / vb: the K and V rows of kv_layers' layers at once
         int32_t* pos3 = nullptr;
-        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * scratch_rows rows
+        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * scratch_rows rows: the commits between two syncs fit in it
+        int32_t *h_commit_pos = nullptr, *d_commit_pos = nullptr;   // fixed mapped staging for captured solo commit
+        int32_t *h_cw_pos = nullptr, *d_cw_pos = nullptr;           // fixed mapped staging for captured commit_window
         int64_t at = 0;
         kernels::wgemm::Workspace ws;
     };
@@ -268,6 +311,7 @@ private:
     cudaStream_t own_ = nullptr;   // lane 1's stream
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
+    bool early_done_recorded_ = false;
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
@@ -305,10 +349,21 @@ private:
     float* q_p_ = nullptr;
     kernels::CandidateDraw* d_draws_ = nullptr;   // [kBatchSlots] per-slot CandidateDraw on device
     kernels::CandidateDraw* h_draws_ = nullptr;   // pinned host staging for d_draws_
+    kernels::CandidateDraw* d_solo_draw_ = nullptr;
+    struct SoloCtl {
+        kernels::CandidateDraw draw;
+        uint32_t take_seq;
+        int32_t meta[4 * Dflash2Config::kMaxBlock];   // [tokens[B], pos3[3 * B]]
+    };
+    SoloCtl* h_solo_ctl_ = nullptr;
+    SoloCtl* m_solo_ctl_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
-    int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
-    float* h_conf_ = nullptr;
+    int32_t *h_meta_ = nullptr, *h_ids_ = nullptr, *m_ids_ = nullptr;   // pinned (ids/conf mapped for solo signal)
+    float *h_conf_ = nullptr, *m_conf_ = nullptr;
+    uint32_t *h_take_done_ = nullptr, *m_take_done_ = nullptr;
+    uint32_t take_seq_ = 0, take_want_seq_ = 0;
+    bool solo_graph_in_flight_ = false;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     int blk_ = 0;               // the block of the batch draft in flight (batch_block), its drafts blk_ - 1 a slot
@@ -319,12 +374,26 @@ private:
     // per-slot-set CUDA graph capture for draft_batch (--exp df_batch_graph=1, default on)
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
+    bool solo_warmed_ = false;
     struct BatchGraph {
         std::vector<int> key;   // [out0, sess[0..count-1]]
         cudaGraphExec_t exec = nullptr;
         bool tried = false;
     };
     std::vector<BatchGraph> batch_graphs_;
+    struct CommitGraph {
+        int sess = -1, n = 0;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<CommitGraph> commit_graphs_;
+    std::vector<BatchGraph> commit_win_graphs_;
+    bool cw_warmed_ = false;
+    struct SoloGraph {
+        int sess = -1;
+        cudaGraphExec_t exec = nullptr;
+        bool tried = false;
+    };
+    std::vector<SoloGraph> solo_graphs_;
     std::vector<cudaGraphExec_t> parts_;   // a draft's parts between its attention calls, as graphs
     bool graphs_ = true;
 };
