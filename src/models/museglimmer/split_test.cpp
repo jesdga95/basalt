@@ -23,6 +23,7 @@ namespace {
 int fail = 0;
 void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok" : "FAIL", what);
+    std::fflush(stdout);   // a crash keeps the lines before it
     fail += !ok;
 }
 }  // namespace
@@ -51,7 +52,9 @@ int main() {
         split_check(cudaErrorInvalidValue, "peer copy");
         check(false, "peer copy error was lost");
     } catch (const std::runtime_error& e) {
-        check(std::strstr(e.what(), "peer copy") != nullptr, "peer copy error identifies the operation");
+        std::printf("   %s\n", e.what());
+        check(std::strstr(e.what(), "peer copy: ") != nullptr && std::strlen(e.what()) > std::strlen("peer copy: "),
+              "peer copy error identifies the operation and the error");
     }
     Pack p;
     p.geo.n_layers = 4;
