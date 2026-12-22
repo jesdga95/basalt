@@ -403,6 +403,7 @@ class Tokens(unittest.TestCase):
         d = Gemma4()
         self.assertEqual(d.stop_texts, (END_TURN, EOS, RESPONSE))
         self.assertEqual(d.reasoning_close, CLOSE)
+        self.assertEqual(d.reasoning_ban, CHANNEL)
         self.assertEqual((d.image_start, d.image_pad), (IMAGE, IMAGE_PAD))
         self.assertTrue(d.in_engine_vision)
         self.assertEqual(d.call_newlines, 0)
@@ -472,6 +473,66 @@ class Run(unittest.TestCase):
                         done = out[-1][1]
                         self.assertEqual(done["finish"], "stop")
                         self.assertEqual(done["reasoning_tokens"] > 0, want[0][0] == "reasoning")
+
+    def test_thinking_budget_wrap_bans_reopening_channel(self):
+        for batch, capabilities, expect_ban in (
+            (0, None, True),
+            (0, {"context": 4096}, False),
+            (1, {"context": 4096, "logit_bias": 262144, "slot_bias": 1}, True),
+            (4, {"context": 4096, "logit_bias": 262144, "slot_bias": 1}, True),
+            (4, {"context": 4096, "logit_bias": 262144}, False),
+            (4, {"context": 4096, "slot_bias": 1}, False),
+        ):
+            with self.subTest(batch=batch, capabilities=capabilities):
+                self.check_thinking_budget_wrap(batch, capabilities, expect_ban)
+
+    def check_thinking_budget_wrap(self, batch, capabilities, expect_ban):
+        from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
+        svc = service()
+        svc.engine.batch = batch
+        svc.engine.info = capabilities
+        tok = svc.tok
+        close_ids = tok.encode(CLOSE, parse_special=True)
+        channel_id = tok.encode(CHANNEL, parse_special=True)[0]
+        samplings = []
+
+        def scripted(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            closed = list(ids[-len(close_ids):]) == close_ids
+            bias = ((sampling or {}).get(BIAS_KEY) or {}).get(channel_id)
+            samplings.append((closed, bias))
+            if len(samplings) == 1:
+                text = HEAD + "pondering " * 30
+            elif not closed:
+                text = "still pondering " * 30
+            elif bias == -100.0:
+                text = "the answer" + END_TURN
+            else:
+                text = HEAD + "again " * 30
+            yield from tok.encode(text, parse_special=True)[:int(max_new)]
+
+        svc.engine.generate = scripted
+        ids = svc.encode_prompt([USER], None, {})
+        evs = [x for k, x in svc.run(ids, True, None, 200, {"reasoning_budget_tokens": 20}, threading.Event())
+               if k == "event"]
+        self.assertTrue(any(closed for closed, _ in samplings))
+        for closed, bias in samplings:
+            self.assertEqual(bias, -100.0 if closed and expect_ban else None)
+        self.assertEqual(("content", "the answer") in merged(evs), expect_ban)
+
+    def test_ban_reasoning_handles_none_sampling_and_unregistered_opener(self):
+        from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
+        svc = service()
+        channel_id = svc.tok.encode(CHANNEL, parse_special=True)[0]
+        banned = svc._ban_reasoning(None)
+        self.assertEqual(banned, {BIAS_KEY: {channel_id: -100.0}})
+        existing_bias = {42: 1.5}
+        sampling = {"temperature": 0.7, BIAS_KEY: existing_bias}
+        merged_sampling = svc._ban_reasoning(sampling)
+        self.assertEqual(merged_sampling[BIAS_KEY], {42: 1.5, channel_id: -100.0})
+        self.assertEqual(existing_bias, {42: 1.5})
+        self.assertEqual(sampling, {"temperature": 0.7, BIAS_KEY: {42: 1.5}})
+        svc.tok = ByteTokenizer()   # lacks <|channel> as a single special token
+        self.assertEqual(svc._ban_reasoning({"temperature": 0.7}), {"temperature": 0.7})
 
 
 if __name__ == "__main__":
