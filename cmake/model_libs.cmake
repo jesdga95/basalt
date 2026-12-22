@@ -307,11 +307,11 @@ target_include_directories(gemma4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/inc
 target_link_libraries(gemma4_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_gemma4 STATIC src/models/gemma4/adapter.cpp src/models/gemma4/pack.cpp src/models/gemma4/cache_plan.cpp src/models/gemma4/model.cpp
   src/models/gemma4/prompt.cpp src/models/gemma4/session.cpp src/models/gemma4/session_decode.cpp src/models/gemma4/session_forward.cpp
-  src/models/gemma4/session_prompt.cpp src/models/gemma4/session_state.cpp src/models/gemma4/vision.cpp src/models/gemma4/vision_encoder.cpp
+  src/models/gemma4/session_prompt.cpp src/models/gemma4/session_state.cpp src/models/gemma4/vision.cpp src/models/gemma4/vision_encoder.cpp src/models/gemma4/audio_encoder.cpp
   src/models/gemma4/experts.cpp)
 target_include_directories(model_gemma4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories})
 target_link_libraries(model_gemma4 PUBLIC model engine_session gemma4_kernels expert_tier tiers session_core kernels kernels_cpu window_gemm prefill_fp8 prefill_fp4 prefill_mxfp8 core
-  vision_cuda ${_gpu_runtime_target})
+  vision_cuda ${_gpu_runtime_target} audio_cuda)
 if(BUILD_TESTING)
   add_executable(gemma4_kernels_parity src/models/gemma4/kernels/kernels_parity.cpp
                  src/models/gemma4/kernels/kernels_parity_experts.cpp)

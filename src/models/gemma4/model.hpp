@@ -12,6 +12,7 @@
 #include "basalt/models/gemma4/kernels.hpp"
 #include "models/gemma4/cache_plan.hpp"
 #include "models/gemma4/pack.hpp"
+#include "models/gemma4/audio_encoder.hpp"
 #include "models/gemma4/vision_encoder.hpp"   // [vision]
 
 #include <cstdint>
@@ -116,6 +117,7 @@ public:
     std::weak_ptr<void>& shared() { return shared_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests.
     ImageEncoder& encoder() const { return vis_; }
+    AudioEncoder& audio_encoder() const { return aud_; }
     /// [vision] The sessions' prompt path (session.cpp's shared scratch registers it, null once it is gone): its buffers are
     /// the room the image encoder borrows.
     void set_prompt(PromptPath* p) const { prompt_ = p; }
@@ -203,6 +205,7 @@ private:
     std::weak_ptr<void> shared_;
     std::unique_ptr<DrafterWeights> drafter_;
     mutable ImageEncoder vis_;   // [vision]
+    mutable AudioEncoder aud_;   // [audio]
 };
 
 /// A session over `model`; null with `err` set.

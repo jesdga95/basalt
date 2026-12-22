@@ -12,8 +12,8 @@ from serve.frontend import (EFFORT_TIERS, VIDEO_SAMPLING, ToolsWithDeferred, eff
                             mark_think_literals, media_of, unmark_think_literals)
 from serve.prompt import CTX_SLACK, PromptText, log_shortening, overflow_error, room_error
 from serve.prompt_prefix_cache import PromptPrefixCache
-from serve.engine.image_source import POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
-from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
+from serve.engine.image_source import AUDIO as AUDIO_KIND, POLICY, USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused
+from serve.engine.vision import AUDIO_REQUEST_BYTES, IMAGE_WAITING_BYTES, VIDEO_REQUEST_BYTES, _unlink_quietly
 from serve.service_core import EFFORT_TEXT, LIVE_EVERY_S, LIVE_MIN_S, READ_PRINT_EVERY, _refuse_images, slot_tag
 
 
@@ -212,7 +212,7 @@ class ServicePrompt:
             return kwargs
         return {**kwargs, **effort_kwargs(self.reasoning_effort)}
 
-    def encode_prompt(self, messages, tools, kwargs, videos=None, force=None) -> list[int]:
+    def encode_prompt(self, messages, tools, kwargs, videos=None, force=None, audios=None) -> list[int]:
         """The rendered, tokenized prompt (see render_text). `videos`: the text standing for each video in prompt order,
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
         text around them as the reference processor's are. `force` (frontend.forced_call): with thinking off, the
@@ -220,7 +220,9 @@ class ServicePrompt:
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
-            prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
+            prompt, plain, cuts = self._splice_markers(prompt, plain, cuts, self.dialect.video_marker, videos, "videos")
+        if audios is not None:
+            prompt, plain, cuts = self._splice_markers(prompt, plain, cuts, self.dialect.audio_marker, audios, "audio clips")
         if not plain and not cuts:
             ids = self.tok.encode(prompt, parse_special=True)
         else:
@@ -229,23 +231,22 @@ class ServicePrompt:
             ids = ids + self.tok.encode(self.dialect.nothink_lead + force, parse_special=True)
         return ids
 
-    def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
-        """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
-        each move with it. A marker inside message text is plain text, not a video's (render_text marked it)."""
-        marker = self.dialect.video_marker
+    def _splice_markers(self, prompt: str, plain: list, cuts: list, marker: str, texts: list[str],
+                        noun: str) -> tuple[str, list, list]:
+        """Each template media marker replaced by its expanded text in order; plain spans and cuts shift with it."""
         found, at = [], 0
         while (j := prompt.find(marker, at)) >= 0:
             if not any(a < j + len(marker) and j < b for a, b in plain):
                 found.append(j)
             at = j + 1
-        if len(found) != len(videos):
-            _refuse_images("the prompt and its videos do not match")
+        if len(found) != len(texts):
+            _refuse_images(f"the prompt and its {noun} do not match")
         out, at = [], 0
-        for j, text in zip(found, videos):
+        for j, text in zip(found, texts):
             out += [prompt[at:j], text]
             at = j + len(marker)
         out.append(prompt[at:])
-        growth = [(j, len(text) - len(marker)) for j, text in zip(found, videos)]
+        growth = [(j, len(text) - len(marker)) for j, text in zip(found, texts)]
 
         def moved(a):
             return a + sum(d for j, d in growth if j < a)
@@ -256,6 +257,13 @@ class ServicePrompt:
         if self.vision is None or not self.dialect.video_pad:
             return False
         state = getattr(self.vision, "video_state", lambda: None)()
+        return bool(state) and state.startswith("on")
+
+    def audio_on(self) -> bool:
+        """Audio input works: multimodal input is on, the model reads audio and its encoder is staged."""
+        if self.vision is None or not self.dialect.audio_pad:
+            return False
+        state = getattr(self.vision, "audio_state", lambda: None)()
         return bool(state) and state.startswith("on")
 
     def _check_videos(self, items) -> None:
@@ -284,6 +292,22 @@ class ServicePrompt:
         state = getattr(self.vision, "video_state", lambda: None)() or "off its encoder has not said whether it reads video"
         if not state.startswith("on"):
             _refuse_images("this server cannot read video: " + state[4:].strip())
+
+    def _check_audios(self, items) -> None:
+        if self.vision is None:
+            _refuse_images("this server was started without multimodal input (--vision), so it cannot read audio")
+        if not self.dialect.audio_pad:
+            _refuse_images("this model reads no audio")
+        for item in items:
+            if item["role"] == "system":
+                _refuse_images("a system prompt cannot hold audio")
+            if not item.get("source"):
+                _refuse_images(AUDIO_KIND.usage)
+
+    def _audio_state_check(self) -> None:
+        state = getattr(self.vision, "audio_state", lambda: None)() or "off this pack has no audio encoder"
+        if not state.startswith("on"):
+            _refuse_images("this server cannot read audio: " + state[4:].strip())
 
     def prepare(self, messages, tools, kwargs, max_new=None, force=None, image_access=None):
         """Return (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context.
@@ -353,6 +377,7 @@ class ServicePrompt:
     def _prompt_ids(self, messages, tools, kwargs, force, image_access, media, retry=True):
         images = [item["source"] for item in media if item["type"] == "image"]
         videos = [item for item in media if item["type"] == "video"]
+        audios = [item for item in media if item["type"] == "audio"]
         if images:
             self._check_images(messages, images)
         if videos:
@@ -361,37 +386,46 @@ class ServicePrompt:
                 with self.fifo:
                     self.ensure_loaded()
             self._video_state_check()
-        results, spliced = [], None
+        if audios:
+            self._check_audios(audios)
+            if getattr(self.vision, "in_engine", False):
+                with self.fifo:
+                    self.ensure_loaded()
+            self._audio_state_check()
+        results, spliced_videos, spliced_audios = [], None, None
         if media:
             try:
                 results, ms = self._encode_media(media, images, videos, image_access)
-            except ValueError as e:                     # a refused image or video: the client gets the 400
+            except ValueError as e:                     # a refused media item: the client gets the 400
                 kept = self._without_unreadable(messages, image_access) if retry else None
                 if kept is None:
                     print(f"[server] error: {e.log_line if isinstance(e, ImageRefused) else e}", flush=True)
                     raise
                 return self._prompt_ids(kept, tools, kwargs, force, image_access, media_of(kept), retry=False)
             tokens = sum(r for r in results if isinstance(r, int))
-            print(f"[server] images={len(images)} videos={len(videos)} image_tokens={tokens} "
+            aud_s = f" audios={len(audios)}" if audios else ""
+            print(f"[server] images={len(images)} videos={len(videos)}{aud_s} image_tokens={tokens} "
                   f"vision_mode={self.vision.mode} media_ms={ms:.1f}", flush=True)
-            # each video's marker becomes its groups' text before the prompt is tokenized
+            # each video's and audio clip's marker becomes its text before the prompt is tokenized
             if videos:
-                spliced = []
+                spliced_videos = []
                 for item, result in zip(media, results):
                     if item["type"] == "video":
                         offset = item.get("timestamp_offset")
                         # Cached group times stay relative to the clip.
                         times = [t + offset for t in result.times] if offset else result.times
-                        spliced.append(self.dialect.video_text(times, result.rows))
+                        spliced_videos.append(self.dialect.video_text(times, result.rows))
+            if audios:
+                spliced_audios = [self.dialect.audio_text(r.chunks) for item, r in zip(media, results) if item["type"] == "audio"]
         img_counts = tuple(r for r in results if isinstance(r, int)) if images else None
         if media and type(self).encode_prompt is ServicePrompt.encode_prompt and "encode_prompt" not in self.__dict__:
-            return self._encode_prompt_cached(messages, tools, kwargs, spliced, force, img_counts)
-        ids = self.encode_prompt(messages, tools, kwargs, spliced, force)
+            return self._encode_prompt_cached(messages, tools, kwargs, spliced_videos, force, img_counts, spliced_audios)
+        ids = self.encode_prompt(messages, tools, kwargs, spliced_videos, force, audios=spliced_audios)
         if images:
             ids = self._expand_images(ids, list(img_counts))
         return ids
 
-    def _encode_prompt_cached(self, messages, tools, kwargs, videos=None, force=None, img_counts=None):
+    def _encode_prompt_cached(self, messages, tools, kwargs, videos=None, force=None, img_counts=None, audios=None):
         cache = getattr(self, "_prompt_prefix_cache", None)
         if cache is None:
             cache = PromptPrefixCache(max_entries=8)
@@ -399,7 +433,9 @@ class ServicePrompt:
         kwargs = self.thinking_kwargs(kwargs)
         prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
-            prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
+            prompt, plain, cuts = self._splice_markers(prompt, plain, cuts, self.dialect.video_marker, videos, "videos")
+        if audios is not None:
+            prompt, plain, cuts = self._splice_markers(prompt, plain, cuts, self.dialect.audio_marker, audios, "audio clips")
         tail_ids = ()
         if force and kwargs.get("enable_thinking", True) is False:
             tail_ids = tuple(self.tok.encode(self.dialect.nothink_lead + force, parse_special=True))
@@ -625,9 +661,9 @@ class ServicePrompt:
         return None
 
     def _encode_media(self, media, images, videos, image_access) -> tuple[list, float]:
-        """The request's images and videos read and encoded into one embeddings file in prompt order
-        (self.embeddings.path); per item its result (an image's token count, a video's VideoRows), and the ms the
-        encode took. A refusal is raised for the caller to log."""
+        """The request's images, videos and audio clips read and encoded into one embeddings file in prompt order
+        (self.embeddings.path); per item its result (int, VideoRows, or AudioRows), and the ms the encode took.
+        A refusal is raised for the caller to log."""
         from serve import service
         if service.DEBUG and images:
             from serve.engine.vision_debug import reporting
@@ -642,10 +678,16 @@ class ServicePrompt:
             hlocal.memo = {}
         try:
             read = iter(self.vision.read(images, image_access)) if images else iter(())
-            datas, video_bytes = [], 0
+            datas, video_bytes, audio_bytes = [], 0, 0
             for item in media:
                 if item["type"] == "image":
                     datas.append(next(read))
+                elif item["type"] == "audio":
+                    data = self.vision.read_audio(item["source"], image_access)
+                    audio_bytes += len(data)
+                    if audio_bytes > AUDIO_REQUEST_BYTES:
+                        raise ValueError(f"the request's audio clips are larger than {AUDIO_REQUEST_BYTES >> 20} MiB")
+                    datas.append(data)
                 else:
                     data = self.vision.read_video(item["source"], image_access)
                     video_bytes += len(data)
@@ -663,10 +705,10 @@ class ServicePrompt:
                     if getattr(self.vision, "in_engine", False) or self._vision_down():
                         self.ensure_loaded()
                     started = time.monotonic()
-                    if not videos:
+                    if not videos and not any(item["type"] == "audio" for item in media):
                         self.embeddings.path, results = self.vision.encode(datas)
                     else:
-                        jobs = [(item["type"], data, None if item["type"] == "image" else
+                        jobs = [(item["type"], data, None if item["type"] in ("image", "audio") else
                                  {"max_tokens": self.video_max_tokens, **{k: item[k] for k in VIDEO_SAMPLING if k in item}})
                                 for item, data in zip(media, datas)]
                         self.embeddings.path, results = self.vision.encode_media(jobs)

@@ -183,13 +183,14 @@ inline int64_t repeated_document_boundary(const std::vector<int32_t>& previous, 
 /// The exact edge of the final projected media block, using the same pad run as prefill.
 template <class ImageKey, class Token>
 int64_t media_end_boundary(const std::vector<ImageKey>& imgs, const std::vector<Token>& ids,
-                           int64_t image_pad, int64_t video_pad) {
+                           int64_t image_pad, int64_t video_pad, int64_t audio_pad = -1) {
     if (imgs.empty()) return -1;
     int64_t end = imgs.back().start;
     if (end < 0 || end >= (int64_t) ids.size()) return -1;
     const int64_t start = end;
     while (end < (int64_t) ids.size() &&
-           (ids[(size_t) end] == image_pad || (video_pad >= 0 && ids[(size_t) end] == video_pad))) ++end;
+           (ids[(size_t) end] == image_pad || (video_pad >= 0 && ids[(size_t) end] == video_pad) ||
+            (audio_pad >= 0 && ids[(size_t) end] == audio_pad))) ++end;
     return end > start ? end : -1;
 }
 

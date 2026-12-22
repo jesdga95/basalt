@@ -143,7 +143,11 @@ public:
     model::Result encode_video(const std::string& path, double fps, int max_frames,
                                const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
                                model::ImageGrid& grid, std::vector<double>& times) override;
-    void images_done() override { m_.encoder().release(); }
+    bool reads_audio() const override { return m_.audio_encoder().staged(); }
+    model::Result encode_audio(const std::string& path,
+                               const std::function<bool(const std::vector<float>& rows, int n)>& chunk,
+                               std::vector<int>& chunk_rows) override;
+    void images_done() override { m_.encoder().release(); m_.audio_encoder().release(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                      const model::PrefillCallbacks&) override;
     // session_decode.cpp

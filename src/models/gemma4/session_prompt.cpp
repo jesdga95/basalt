@@ -117,6 +117,16 @@ model::Result Session::encode_video(const std::string& path, double fps, int max
     return {};
 }
 
+model::Result Session::encode_audio(const std::string& path,
+                                    const std::function<bool(const std::vector<float>& rows, int n)>& chunk,
+                                    std::vector<int>& chunk_rows) {
+    AudioEncoder& enc = m_.audio_encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: audio encoder not staged"};
+    std::string err;
+    if (!enc.encode_file(path, chunk, chunk_rows, err)) return {model::Status::Error, "gemma4: " + err};
+    return {};
+}
+
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
     if (pos < 0 || pos > cells_valid_) return {model::Status::Error, "gemma4: the picture starts past valid cells"};

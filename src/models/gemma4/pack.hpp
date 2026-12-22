@@ -86,6 +86,7 @@ struct Pack {
     std::vector<ExpertLayer> experts;      ///< per layer (empty for a dense model)
     core::FileRange experts_range;
     core::FileRange vision;                ///< the vision/mmproj section (empty when the pack carries none)
+    core::FileRange audio;                 ///< the audio/mmproj section (empty when the pack carries none)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

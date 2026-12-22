@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine import media_file, vision
-from serve.engine.media_file import MEDIA_HEAD, MEDIA_MAGIC, Media, ReadMedia, VideoRows
+from serve.engine.media_file import MEDIA_HEAD, MEDIA_MAGIC, AudioRows, Media, ReadMedia, VideoRows
 from serve.engine.vision import EngineVision, Vision
 
 SVE = b"sve"
@@ -667,6 +667,35 @@ class ReadBefore(BothPaths):
             self.assertEqual([h[1:] for h in heads(again)], [(None, (3, 6)), (None, (1, 7))])
             self.assertTrue(again.supply("media rows needed 0"))
             self.assertEqual((carried(again), v._encv.call_count), ([SVE, None], 2))
+
+    def test_only_an_audio_clip_of_one_chunk_is_named(self):
+        for v in self.each_path():
+            replies = {b"short": "OK 1 425 9", b"long": "OK 2 750,50 17"}
+
+            def enca(audio, out):
+                out.write_bytes(SVE)
+                return replies[audio.read_bytes()]
+            v.audios, v._enca = {}, mock.Mock(side_effect=enca)
+            jobs = [("audio", b"short", None), ("audio", b"long", None)]
+            first, rows = v.encode_media(jobs)
+            self.assertEqual((rows, carried(first)), ([AudioRows([425]), AudioRows([750, 50])], [SVE, SVE]))
+            first.read()
+            again, same = v.encode_media(jobs)
+            self.assertEqual((same, [h[1:] for h in heads(again)]), (rows, [(None, (1, 425)), (SVE, None)]))
+            self.assertEqual([h[0] for h in heads(again)], [h[0] for h in heads(first)])
+            self.assertTrue(again.supply("media rows needed 0"))
+            self.assertEqual((carried(again), v._enca.call_count, v.pinned), ([SVE, SVE], 2, {}))
+
+    def test_a_refused_audio_clip_leaves_no_file(self):
+        for v in self.each_path():
+            def enca(audio, out):
+                out.write_bytes(SVE)
+                raise ValueError("the engine refused it")
+            v.audios, v._enca = {}, mock.Mock(side_effect=enca)
+            before = set(v.dir.iterdir()) if v.dir else set()
+            with self.assertRaises(ValueError):
+                v.encode_media([("audio", b"bad", None)])
+            self.assertEqual(set(v.dir.iterdir()) - before, set())
 
     def test_another_engine_has_read_nothing(self):
         v = dynamic()

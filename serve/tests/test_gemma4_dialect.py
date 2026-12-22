@@ -621,3 +621,28 @@ class Gemma4VideoDialectTest(unittest.TestCase):
             "00:03 <|image><|video|><|video|><|video|><image|> "
             "01:05 <|image><|video|><|video|><|video|><image|>"
         ))
+
+
+class Gemma4AudioDialectTest(unittest.TestCase):
+    def test_audio_text_and_frontend(self):
+        from serve import frontend
+        from serve.models.gemma4 import Gemma4
+        d = Gemma4()
+        self.assertEqual(d.audio_pad, "<|audio|>")
+        self.assertEqual(d.audio_marker, "<|audio|>")
+        self.assertEqual(d.audio_text([3]), "<|audio><|audio|><|audio|><|audio|><audio|>")
+        self.assertEqual(d.audio_text([2, 1]), "<|audio><|audio|><|audio|><audio|><|audio><|audio|><audio|>")
+        parts = frontend._parts_of([
+            {"type": "text", "text": "Transcribe:"},
+            {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+        ])
+        self.assertEqual(parts[0], {"type": "text", "text": "Transcribe:"})
+        self.assertEqual(parts[1], {"type": "audio", "source": "data:audio/wav;base64,UklGRg=="})
+        media = frontend.media_of([{"role": "user", "content": parts}])
+        self.assertEqual(len(media), 1)
+        self.assertEqual(media[0]["type"], "audio")
+
+    def test_an_audio_format_that_is_no_string_is_refused(self):
+        from serve import frontend
+        with self.assertRaisesRegex(ValueError, "format must be a string"):
+            frontend._parts_of([{"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": 5}}])

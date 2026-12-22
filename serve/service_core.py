@@ -212,7 +212,7 @@ class ServiceCore:
                "status": {"value": value},
                "asleep": getattr(self.engine, "asleep", False) is True,
                "meta": {"n_ctx": n_ctx},
-               "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
+               "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else []) + (["audio"] if self.audio_on() else [])
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
                "reasoning": self.reasoning_entry()}

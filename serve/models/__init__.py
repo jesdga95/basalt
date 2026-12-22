@@ -36,6 +36,8 @@ class Dialect:
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
+    audio_pad = ""                          # the prompt token for one row of an audio chunk ("": no audio)
+    audio_marker = ""                       # what the template writes for an audio clip, replaced by audio_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
@@ -104,6 +106,10 @@ class Dialect:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
         raise NotImplementedError
+
+    def audio_text(self, chunks: list[int]) -> str:
+        """The prompt text standing for one audio clip in place of audio_marker."""
+        return ""
 
     def image_ids(self, tok, pad: int, rows: int) -> list[int]:
         """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""

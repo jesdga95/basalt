@@ -586,7 +586,7 @@ bool Runtime::slot_turn_checkpoint(int b) {
     c.used = ++check_clock;
     // Keep the root, the latest turn ends, and the optional media boundaries under the shared pool budget.
     const int64_t media_prefix = sl.imgs.size() > 1 ? sl.imgs.back().start : -1;
-    const int64_t media_end = media_end_boundary(sl.imgs, sl.ids, o.image_pad_id, o.video_pad_id);
+    const int64_t media_end = media_end_boundary(sl.imgs, sl.ids, o.image_pad_id, o.video_pad_id, o.audio_pad_id);
     const bool has_media_prefix = std::any_of(sl.checks.begin(), sl.checks.end(), [&](const ConvCheckpoint& k) {
         return (int64_t) k.ids.size() == media_prefix;
     });
