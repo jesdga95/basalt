@@ -146,7 +146,7 @@ void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
         if (g.rows == 256) {
             const int narrow_blocks = ((g.tokens + 63) / 64) * 2;
             const int n_sms = device_sm_count();
-            if (n_sms > 0 && narrow_blocks < n_sms)
+            if (n_sms > 0 && narrow_blocks * 2 <= n_sms)
                 launch_fp8_a8_tma_mma<Narrow64>(p, out, LinearIdentityEpilogue{}, s);
             else
                 launch_fp8_a8_tma_mma<Narrow>(p, out, LinearIdentityEpilogue{}, s);

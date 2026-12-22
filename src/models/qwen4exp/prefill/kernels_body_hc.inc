@@ -330,7 +330,7 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
             uint2 ru_all[HC];
 #pragma unroll
             for (int c = 0; c < HC; ++c)
-                ru_all[c] = __ldcs(reinterpret_cast<const uint2*>(R + t * D + c * N + d));
+                ru_all[c] = *reinterpret_cast<const uint2*>(R + t * D + c * N + d);
             float s4[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
@@ -365,13 +365,11 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_q_kernel(const int8_t* __res
                 *reinterpret_cast<float2*>(mixed + i + 2) = make_float2(s4[2], s4[3]);
             }
             if (mixed16)
-                __stcs(reinterpret_cast<uint2*>(mixed16 + i),
-                       make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
-                                  (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16)));
+                *reinterpret_cast<uint2*>(mixed16 + i) = make_uint2((uint32_t) bf(s4[0]) | ((uint32_t) bf(s4[1]) << 16),
+                                                                    (uint32_t) bf(s4[2]) | ((uint32_t) bf(s4[3]) << 16));
             if (mixed_h)
-                __stcs(reinterpret_cast<uint2*>(mixed_h + i),
-                       make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
-                                  (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16)));
+                *reinterpret_cast<uint2*>(mixed_h + i) = make_uint2((uint32_t) hf(s4[0]) | ((uint32_t) hf(s4[1]) << 16),
+                                                                    (uint32_t) hf(s4[2]) | ((uint32_t) hf(s4[3]) << 16));
         }
 }
 // gr_silu then i8::quantize of its BF16 rows (i8_rows.cuh: the same codes and scale): a warp per token

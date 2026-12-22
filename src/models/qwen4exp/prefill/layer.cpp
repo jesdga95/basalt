@@ -165,19 +165,21 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
                     basalt::kernels::fp8_a8_gemm_f32(fg, m.lo, m.cs);
                     gr_up_mix_f8(m.lo, plane, i8::plane_scales(plane, nr, LR), (const uint8_t*) r_wu->data,
                                  (const uint16_t*) r_wu->fp8_scales, m.Rb + r * D, m.grs, (const float*) r_wn->data,
-                                 r_m32 ? r_m32 + r * N : nullptr, r_mbf ? r_mbf + r * N : nullptr, r_mh + r * N, nr, m.cs);
+                                 r_m32 ? r_m32 + r * N : nullptr, r_mbf ? r_mbf + r * N : nullptr,
+                                 r_mh ? r_mh + r * N : nullptr, nr, m.cs);
                 } else if (rbf) {
                     if (!bf16_proj(m.gemm, r_wd, m.xn16, m.lo, nr, r_sd, err)) return false;
                     gr_silu(m.lo, m.lo16, nr, m.cs);
                     up_mix(m.gemm, (const uint16_t*) r_wu->data, m.lo16, m.gated, (const uint16_t*) (m.Rb + r * D), m.grs,
                            (const float*) r_wn->data, r_m32 ? r_m32 + r * N : nullptr, r_mbf ? r_mbf + r * N : nullptr,
-                           r_mh + r * N, nr, m.cs);
+                           r_mh ? r_mh + r * N : nullptr, nr, m.cs);
                 } else {
                     const Gemm::I8Out o{r_wd->i8, r_wd->i8_scales, LR, m.lo, 0};
                     m.gemm.i8_multi(nullptr, 2, nr, D, &o, 1);
                     gr_up_mix_q(m.lo, (int8_t*) plane, i8::plane_scales(plane, nr, LR), (const int8_t*) r_wu->i8,
                                 (const float*) r_wu->i8_scales, m.Rb + r * D, m.grs, (const float*) r_wn->data,
-                                r_m32 ? r_m32 + r * N : nullptr, r_mbf ? r_mbf + r * N : nullptr, r_mh + r * N, nr, m.cs);
+                                r_m32 ? r_m32 + r * N : nullptr, r_mbf ? r_mbf + r * N : nullptr,
+                                r_mh ? r_mh + r * N : nullptr, nr, m.cs);
                 }
                 if (r + nr >= T) break;
             }
