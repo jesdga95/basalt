@@ -272,6 +272,7 @@ public:
 private:
     struct Run;
     friend struct PrefillFusedRefusalTest;   // drives Run, Chunk and Experts directly, for the refusal test
+    friend struct PrefillQsaLoraParityTest;  // drives Chunk::inputs and Chunk::qsa directly, for the LoRA parity test
     friend struct PrefillCancelStreamSyncTest;   // inspects history_copy directly for deterministic drain tests
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.

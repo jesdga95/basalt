@@ -43,10 +43,12 @@ bool Prefill::Run::Chunk::start_stream() {
     // wherever the platform layer reports that device memory pages out to system memory (Windows
     // and WSL2), so a readback in the middle of a working queue serializes it there and the
     // snapshot stays off until a cheaper host view of routing exists; elsewhere the flag is false
-    // and the snapshot path runs unchanged.
+    // and the snapshot path runs unchanged. On top of that the snapshot's rows are per layer, read
+    // in layer order, which is not what the looped adapter's passes give, so a looping run takes
+    // neither path.
     const bool readbacks_stall = basalt::platform::gpu_memory_pages();
     if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on
-        && !readbacks_stall) {
+        && !readbacks_stall && !core::loop_runs(ss.loop, LB, LE)) {
         const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
         route_snapshot.stream = cs;
         uint32_t* counts = nullptr;
@@ -65,11 +67,12 @@ bool Prefill::Run::Chunk::start_stream() {
         }
     }
     if (stream_all) {
-        seq_start.assign((size_t) g.n_layers + 1, 0);
+        seq_start.assign(steps.size() + 1, 0);   // by step: a looped pass streams its layer's experts again
         if (m.tp_sync != nullptr) return true;   // tensor mode: every expert half stays in VRAM
         std::vector<Stager::Job> js;
-        for (int64_t l = LB; l < LE; ++l) {
-            seq_start[(size_t) l] = seq.size();
+        for (size_t si = 0; si < steps.size(); ++si) {
+            const int64_t l = steps[si].layer;
+            seq_start[si] = seq.size();
             for (int32_t e = 0; e < m.g->n_expert; ++e) {
                 if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
                 if (ppc && ppc->peer && ppc->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
@@ -94,9 +97,7 @@ bool Prefill::Run::Chunk::start_stream() {
                 seq.push_back({(int32_t) l, e, b, job, nullptr});
             }
         }
-        for (int64_t l = LE; l <= g.n_layers; ++l) {
-            seq_start[(size_t) l] = seq.size();
-        }
+        seq_start[steps.size()] = seq.size();
         m.stager->start(std::move(js));
     }
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;

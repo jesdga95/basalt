@@ -312,19 +312,21 @@ void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* strea
 }
 
 template <int MAXT>
-static void commit_finish_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_blocks, int blocks, void* stream) {
+static void commit_finish_impl(const GdnCommitLayers& a, CommitCtl* ctl, int conv_blocks, int blocks, void* stream,
+                               const char* site) {
     gdn_commit_finish_kernel<MAXT><<<(unsigned) (blocks > 0 ? blocks : 1), dim3(32, RG), 0, (cudaStream_t) stream>>>(
         a, conv_blocks, ctl, wait_abort_device_word());
+    check(site);   // the caller names itself: an async error latched earlier must not read as this launch's
 }
 
-void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n) {
+void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n,
+                       const char* site) {
     if (a.n_layers <= 0) return;
     const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
     const int m = std::min(max_n, kVerifySegMaxT);
-    if (m <= 8) commit_finish_impl<8>(a, ctl, conv_blocks, blocks, stream);
-    else if (m <= kSegMaxT) commit_finish_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream);
-    else commit_finish_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream);
-    check("gdn_commit_finish");
+    if (m <= 8) commit_finish_impl<8>(a, ctl, conv_blocks, blocks, stream, site);
+    else if (m <= kSegMaxT) commit_finish_impl<kSegMaxT>(a, ctl, conv_blocks, blocks, stream, site);
+    else commit_finish_impl<kVerifySegMaxT>(a, ctl, conv_blocks, blocks, stream, site);
 }
 
 
@@ -492,9 +494,14 @@ void word_copy_list(const WordCopyList& l, void* stream) {
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
                           int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,
                           uint64_t row_groups, float* out, void* stream) {
-    embedding_gather_dev_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tok), 256, 0,
-                                  (cudaStream_t) stream>>>(codes, scales, offsets, tokens, n, code_bits, code_bias,
-                                                           group_elems, row_codes, row_groups, out);
+    for (int base = 0; base < n_tok;) {
+        const int nb = n_tok - base < 65535 ? n_tok - base : 65535;
+        embedding_gather_dev_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) nb), 256, 0,
+                                      (cudaStream_t) stream>>>(codes, scales, offsets, tokens + base, n, code_bits,
+                                                               code_bias, group_elems, row_codes, row_groups,
+                                                               out + (size_t) base * n);
+        base += nb;
+    }
     check("embedding_gather_dev");
 }
 

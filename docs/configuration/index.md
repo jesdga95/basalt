@@ -284,6 +284,30 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 | `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
 | `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
 
+## Looped adapter
+
+Qwen4-35B-A3B, opt-in. The adapter repeats physical layers 12..27 with shared weights, separate GDN/QSA state per
+visit, a trained workspace entry and four sparse cross-pass mixers. The pack still has 40 physical layers.
+Use `ckpt_best_alesha_v3.safetensors` and its `.json` sibling from
+[Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B).
+Every extra pass adds state and compute, not another copy of the model's weights.
+
+<!-- flag rows: engine -->
+| Setting | Where | Type, values | Default | What it does |
+| --- | --- | --- | --- | --- |
+| `loop-adapter` | entry or engine | file or directory | off | A looped adapter: the core layers run again with per-pass LoRAs and a cross-pass mixer, through the verify windows. Models without loop hooks refuse it. Needs `loop-passes` to change the pass count. |
+| `loop-passes` | entry or engine (`[N]`) | integer | the checkpoint's `num_passes` | Core passes per token: `1` is the base model bit for bit, `2` and above run the looped adapter's per-pass LoRAs, up to the checkpoint's `max_trained_passes`. Needs `loop-adapter`; the prompt runs once either way, so prefill is not repeated. |
+
+It decodes through the verify windows: `--serve`, or the CLI with `--spec N` and `--prefill`. It runs at any
+`max-running`, every slot holding its own state for each extra visit (its caches backed from the KV pool as it grows),
+on one card, with `gpu-mode peer` (peer has not been measured) or with `gpu-mode split` when every cut falls outside
+the core, so the core's passes run on one card; a cut inside the core is refused, naming it (set `gpu-share` to move
+it; split has not been measured). What is off while it loops, and why: [Qwen4-35B-A3B](../models/qwen4-35b-a3b.md#looped-adapter).
+Checkpoints with a nonzero LoRA B are refused until that path is checked against the reference.
+
+Change passes at startup, not in the middle of a conversation. State for different adapters or pass counts is not
+interchangeable. See [looped adapter precision](../precision/looped-adapter.md) for the arithmetic and validation limits.
+
 ## Thinking in Responses output
 
 `/v1/responses` sends a reasoning item's thinking on exactly one channel, chosen by `reasoning.summary`:

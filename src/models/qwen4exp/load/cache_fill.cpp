@@ -262,7 +262,9 @@ int cache_fill(Context& context) {
             spc.verify_arena = verify_arena;
             spc.verify_copies = (*context.pipe_batch_want && si == 0) ? 2 : 1;   // chain B's own verifier
             if (stage_batch_slots > 0)
-                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(g, st.ss.k, stage_batch_slots, rows);
+                spc.slots_arena = basalt::core::Verifier::slots_arena_bytes(
+                    g, st.ss.k, stage_batch_slots, rows,
+                    context.loop != nullptr ? basalt::core::loop_extra_qsa(g, context.loop->config(), 0, g.n_layers) : 0);
             spc.start_runtime = serve::kStartRuntimeBytes;
             if (o.prefill_chunk > 0) spc.prompt_late = serve::kPromptLateBytes;
             if (o.prefill_chunk > 0 && (!pf_borrow || mc.holds_all))
