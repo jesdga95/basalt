@@ -14,13 +14,17 @@
 //      readings are a per-dimension elementwise gate and a per-expert gate.  The elementwise reading is
 //      checked the same way - it is computed and required to differ.
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/quantize_act.hpp"
+#include "basalt/models/qwen4exp/kernels/native_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/s_gemv.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <cstdio>
@@ -518,10 +522,254 @@ int main(int argc, char** argv) {
             std::printf("  n_embd %5d n_ff %5d: %d of %d outputs differ (mean |y| %.3g) %s\n", ne, nf, diff, ne,
                         mag / ne, ok ? "ok" : "*** FAIL ***");
             if (!ok) ++bad;
+            // Verify xq_ready=true matches xq_ready=false bit-for-bit across batch sizes.
+            {
+                constexpr int kMaxT = 8;
+                std::vector<float> x8((size_t) kMaxT * ne);
+                for (auto& v : x8) v = gn(r2);
+                float *d_x8 = nullptr, *d_g8 = nullptr, *d_u8 = nullptr, *d_sc8 = nullptr, *d_oa = nullptr, *d_ob = nullptr;
+                void* d_q8 = nullptr;
+                check(cudaMalloc(&d_x8, x8.size() * 4), "sx x8");
+                check(cudaMalloc(&d_q8, basalt::kernels::native_q8_1_bytes(ne, kMaxT)), "sx q8");
+                check(cudaMalloc(&d_g8, (size_t) kMaxT * nf * 4), "sx g8");
+                check(cudaMalloc(&d_u8, (size_t) kMaxT * nf * 4), "sx u8");
+                check(cudaMalloc(&d_sc8, (size_t) kMaxT * 4), "sx sc8");
+                check(cudaMalloc(&d_oa, (size_t) kMaxT * ne * 4), "sx oa");
+                check(cudaMalloc(&d_ob, (size_t) kMaxT * ne * 4), "sx ob");
+                check(cudaMemcpy(d_x8, x8.data(), x8.size() * 4, cudaMemcpyHostToDevice), "sx cx8");
+                basalt::kernels::NativeSharedWeights nw8 = nw;
+                nw8.q8_1 = d_q8;
+                for (int nt : {2, 8}) {
+                    basalt::kernels::shared_expert_multi(nt, d_x8, nw8, d_gi, d_g8, d_u8, d_sc8, d_oa, ne, nf, st, nullptr, false);
+                    basalt::kernels::native_quantize_q8_1(d_x8, d_q8, ne, nt, st);
+                    basalt::kernels::shared_expert_multi(nt, d_x8, nw8, d_gi, d_g8, d_u8, d_sc8, d_ob, ne, nf, st, nullptr, true);
+                    check(cudaStreamSynchronize(st), "sx xq_ready sync");
+                    std::vector<float> oa((size_t) nt * ne), ob((size_t) nt * ne);
+                    check(cudaMemcpy(oa.data(), d_oa, oa.size() * 4, cudaMemcpyDeviceToHost), "sx coa");
+                    check(cudaMemcpy(ob.data(), d_ob, ob.size() * 4, cudaMemcpyDeviceToHost), "sx cob");
+                    const bool match = std::memcmp(oa.data(), ob.data(), oa.size() * 4) == 0;
+                    std::printf("  n_embd %5d n_ff %5d T=%d xq_ready parity: %s\n", ne, nf, nt, match ? "ok" : "*** FAIL ***");
+                    if (!match) ++bad;
+                }
+                cudaFree(d_x8); cudaFree(d_q8); cudaFree(d_g8); cudaFree(d_u8);
+                cudaFree(d_sc8); cudaFree(d_oa); cudaFree(d_ob);
+            }
             cudaStreamDestroy(st);
             cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_wd); cudaFree(d_q); cudaFree(d_x); cudaFree(d_gi);
             cudaFree(d_gate); cudaFree(d_up); cudaFree(d_g); cudaFree(d_o1); cudaFree(d_o2);
         }
+    }
+
+    // Fused sh_gate in native_moe_combine_multi vs scaled shared_expert_multi + plain combine (bit-identical) + FP64 ref.
+    {
+        std::printf("\nfused sh_gate in native_moe_combine_multi\n");
+        constexpr int ne = 2048, nf = 512, kk = 8, max_nt = 8;
+        std::mt19937 r3(9001);
+        std::normal_distribution<float> gn(0.0f, 1.0f);
+        auto q6k = [&](int n_in, int n_out) {
+            std::vector<uint8_t> w((size_t) n_out * (n_in / 256) * 210);
+            for (size_t b = 0; b < w.size(); b += 210) {
+                for (int i = 0; i < 208; ++i) w[b + i] = (uint8_t) (r3() & 0xFF);
+                for (int i = 192; i < 208; ++i) w[b + i] = (uint8_t) ((int8_t) ((int) (r3() % 64) - 32));
+                const uint16_t d = f32_to_f16(0.002f * (1.0f + (float) (r3() % 100) / 100.0f));
+                std::memcpy(&w[b + 208], &d, 2);
+            }
+            return w;
+        };
+        const std::vector<uint8_t> wg = q6k(ne, nf), wu = q6k(ne, nf), wd = q6k(nf, ne);
+        std::vector<float> hx_m((size_t) max_nt * ne), hg(max_nt), hparts((size_t) max_nt * kk * ne),
+            hw((size_t) max_nt * kk);
+        for (auto& v : hx_m) v = gn(r3);
+        for (auto& v : hg) v = gn(r3) * 2.0f;
+        for (auto& v : hparts) v = gn(r3);
+        for (auto& v : hw) v = std::fabs(gn(r3)) * 0.2f;
+        void *d_wg, *d_wu, *d_wd, *d_q;
+        float *d_x, *d_gate, *d_up, *d_g, *d_s_scaled, *d_s_raw, *d_parts, *d_rw, *d_y0, *d_y1;
+        check(cudaMalloc(&d_wg, wg.size()), "fg wg"); check(cudaMalloc(&d_wu, wu.size()), "fg wu");
+        check(cudaMalloc(&d_wd, wd.size()), "fg wd"); check(cudaMalloc(&d_q, (size_t) max_nt * (ne / 32) * 36), "fg q");
+        check(cudaMalloc(&d_x, hx_m.size() * 4), "fg x");
+        check(cudaMalloc(&d_gate, (size_t) max_nt * nf * 4), "fg gate");
+        check(cudaMalloc(&d_up, (size_t) max_nt * nf * 4), "fg up");
+        check(cudaMalloc(&d_g, hg.size() * 4), "fg g");
+        check(cudaMalloc(&d_s_scaled, (size_t) max_nt * ne * 4), "fg ss");
+        check(cudaMalloc(&d_s_raw, (size_t) max_nt * ne * 4), "fg sr");
+        check(cudaMalloc(&d_parts, hparts.size() * 4), "fg parts");
+        check(cudaMalloc(&d_rw, hw.size() * 4), "fg rw");
+        check(cudaMalloc(&d_y0, (size_t) max_nt * ne * 4), "fg y0");
+        check(cudaMalloc(&d_y1, (size_t) max_nt * ne * 4), "fg y1");
+        check(cudaMemcpy(d_wg, wg.data(), wg.size(), cudaMemcpyHostToDevice), "fg cwg");
+        check(cudaMemcpy(d_wu, wu.data(), wu.size(), cudaMemcpyHostToDevice), "fg cwu");
+        check(cudaMemcpy(d_wd, wd.data(), wd.size(), cudaMemcpyHostToDevice), "fg cwd");
+        check(cudaMemcpy(d_x, hx_m.data(), hx_m.size() * 4, cudaMemcpyHostToDevice), "fg cx");
+        check(cudaMemcpy(d_g, hg.data(), hg.size() * 4, cudaMemcpyHostToDevice), "fg cg");
+        check(cudaMemcpy(d_parts, hparts.data(), hparts.size() * 4, cudaMemcpyHostToDevice), "fg cp");
+        check(cudaMemcpy(d_rw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice), "fg crw");
+        cudaStream_t st;
+        check(cudaStreamCreate(&st), "fg st");
+        basalt::kernels::NativeSharedWeights nw;
+        nw.gate_type = nw.up_type = nw.down_type = 14;
+        nw.gate_data = d_wg; nw.up_data = d_wu; nw.down_data = d_wd; nw.q8_1 = d_q;
+        for (int nt : {2, 5, 8}) {
+            basalt::kernels::shared_expert_multi(nt, d_x, nw, nullptr, d_gate, d_up, d_g, d_s_scaled, ne, nf, st,
+                                                 nullptr, false, true);
+            basalt::kernels::native_moe_combine_multi(d_parts, d_rw, d_s_scaled, d_y0, ne, kk, nt, st, nullptr);
+            basalt::kernels::shared_expert_multi(nt, d_x, nw, nullptr, d_gate, d_up, d_g, d_s_raw, ne, nf, st,
+                                                 nullptr, false, false);
+            basalt::kernels::native_moe_combine_multi(d_parts, d_rw, d_s_raw, d_y1, ne, kk, nt, st, d_g);
+            check(cudaStreamSynchronize(st), "fg sync");
+            std::vector<float> y0((size_t) nt * ne), y1((size_t) nt * ne), sr((size_t) nt * ne);
+            check(cudaMemcpy(y0.data(), d_y0, y0.size() * 4, cudaMemcpyDeviceToHost), "fg cy0");
+            check(cudaMemcpy(y1.data(), d_y1, y1.size() * 4, cudaMemcpyDeviceToHost), "fg cy1");
+            check(cudaMemcpy(sr.data(), d_s_raw, sr.size() * 4, cudaMemcpyDeviceToHost), "fg csr");
+            int diff = 0;
+            double max_abs = 0.0, max_rel = 0.0;
+            for (int t = 0; t < nt; ++t) {
+                const double gt = 1.0 / (1.0 + std::exp(-(double) hg[(size_t) t]));
+                for (int c = 0; c < ne; ++c) {
+                    const size_t idx = (size_t) t * ne + c;
+                    if (std::memcmp(&y0[idx], &y1[idx], 4) != 0) ++diff;
+                    double ref = 0.0;
+                    for (int e = 0; e < kk; ++e)
+                        ref += (double) hparts[((size_t) t * kk + e) * ne + c] * (double) hw[(size_t) t * kk + e];
+                    ref += (double) sr[idx] * gt;
+                    const double d = std::fabs((double) y1[idx] - ref);
+                    const double rel = d / std::max(1e-30, std::fabs(ref));
+                    if (d > max_abs) max_abs = d;
+                    if (rel > max_rel) max_rel = rel;
+                }
+            }
+            const bool ok = diff == 0 && max_rel < 2e-6;
+            std::printf("  nt=%d: %d diffs, fp64 max_abs %.3e max_rel %.3e %s\n", nt, diff, max_abs, max_rel,
+                        ok ? "ok" : "*** FAIL ***");
+            if (!ok) ++bad;
+        }
+        cudaStreamDestroy(st);
+        cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_wd); cudaFree(d_q); cudaFree(d_x); cudaFree(d_gate);
+        cudaFree(d_up); cudaFree(d_g); cudaFree(d_s_scaled); cudaFree(d_s_raw); cudaFree(d_parts); cudaFree(d_rw);
+        cudaFree(d_y0); cudaFree(d_y1);
+    }
+
+    // Integrated production path: kNativeI8Row + xq_ready=true + apply_gate=false + router-provided g + async fork +
+    // fused native_moe_combine_multi vs xq_ready=false + apply_gate=true + plain combine + FP64 reference.
+    {
+        std::printf("\nintegrated kNativeI8Row xq_ready + async fork + fused sh_gate combine\n");
+        constexpr int ne = 2048, nf = 512, kk = 10, max_nt = 8;
+        std::mt19937 r4(4242);
+        std::normal_distribution<float> gn(0.0f, 1.0f);
+        auto make_i8row = [&](int n_in, int n_out) {
+            const size_t code_bytes = (size_t) n_out * n_in;
+            std::vector<uint8_t> buf(code_bytes + (size_t) n_out * sizeof(float));
+            for (size_t i = 0; i < code_bytes; ++i)
+                buf[i] = (uint8_t) (int8_t) ((int) (r4() % 255) - 127);
+            for (int r = 0; r < n_out; ++r) {
+                const float sc = 0.002f + 0.0005f * (float) (r4() % 16);
+                std::memcpy(buf.data() + code_bytes + (size_t) r * sizeof(float), &sc, sizeof(float));
+            }
+            return buf;
+        };
+        const std::vector<uint8_t> wg = make_i8row(ne, nf), wu = make_i8row(ne, nf), wd = make_i8row(nf, ne);
+        std::vector<uint16_t> hgi(ne);
+        for (auto& v : hgi) v = basalt::kernels::bf16_from_f32(gn(r4) * 0.05f);
+        std::vector<float> hx_m((size_t) max_nt * ne), hparts((size_t) max_nt * kk * ne), hw((size_t) max_nt * kk);
+        for (auto& v : hx_m) v = gn(r4);
+        for (auto& v : hparts) v = gn(r4);
+        for (auto& v : hw) v = std::fabs(gn(r4)) * 0.15f;
+        void *d_wg, *d_wu, *d_wd, *d_q;
+        uint16_t* d_gi;
+        float *d_x, *d_gate, *d_up, *d_g, *d_s_scaled, *d_s_raw, *d_parts, *d_rw, *d_y0, *d_y1;
+        check(cudaMalloc(&d_wg, wg.size()), "i8 wg"); check(cudaMalloc(&d_wu, wu.size()), "i8 wu");
+        check(cudaMalloc(&d_wd, wd.size()), "i8 wd");
+        check(cudaMalloc(&d_q, basalt::kernels::native_q8_1_bytes(ne, max_nt)), "i8 q");
+        check(cudaMalloc(&d_gi, hgi.size() * 2), "i8 gi");
+        check(cudaMalloc(&d_x, hx_m.size() * 4), "i8 x");
+        check(cudaMalloc(&d_gate, (size_t) max_nt * nf * 4), "i8 gate");
+        check(cudaMalloc(&d_up, (size_t) max_nt * nf * 4), "i8 up");
+        check(cudaMalloc(&d_g, max_nt * 4), "i8 g");
+        check(cudaMalloc(&d_s_scaled, (size_t) max_nt * ne * 4), "i8 ss");
+        check(cudaMalloc(&d_s_raw, (size_t) max_nt * ne * 4), "i8 sr");
+        check(cudaMalloc(&d_parts, hparts.size() * 4), "i8 parts");
+        check(cudaMalloc(&d_rw, hw.size() * 4), "i8 rw");
+        check(cudaMalloc(&d_y0, (size_t) max_nt * ne * 4), "i8 y0");
+        check(cudaMalloc(&d_y1, (size_t) max_nt * ne * 4), "i8 y1");
+        check(cudaMemcpy(d_wg, wg.data(), wg.size(), cudaMemcpyHostToDevice), "i8 cwg");
+        check(cudaMemcpy(d_wu, wu.data(), wu.size(), cudaMemcpyHostToDevice), "i8 cwu");
+        check(cudaMemcpy(d_wd, wd.data(), wd.size(), cudaMemcpyHostToDevice), "i8 cwd");
+        check(cudaMemcpy(d_gi, hgi.data(), hgi.size() * 2, cudaMemcpyHostToDevice), "i8 cgi");
+        check(cudaMemcpy(d_x, hx_m.data(), hx_m.size() * 4, cudaMemcpyHostToDevice), "i8 cx");
+        check(cudaMemcpy(d_parts, hparts.data(), hparts.size() * 4, cudaMemcpyHostToDevice), "i8 cp");
+        check(cudaMemcpy(d_rw, hw.data(), hw.size() * 4, cudaMemcpyHostToDevice), "i8 crw");
+        cudaStream_t cs, sh_s;
+        cudaEvent_t ev_fork, ev_rg, ev_join;
+        check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "i8 cs");
+        check(cudaStreamCreateWithFlags(&sh_s, cudaStreamNonBlocking), "i8 shs");
+        check(cudaEventCreateWithFlags(&ev_fork, cudaEventDisableTiming), "i8 ef");
+        check(cudaEventCreateWithFlags(&ev_rg, cudaEventDisableTiming), "i8 erg");
+        check(cudaEventCreateWithFlags(&ev_join, cudaEventDisableTiming), "i8 ej");
+        basalt::kernels::NativeSharedWeights nw;
+        nw.gate_type = nw.up_type = nw.down_type = basalt::kernels::kNativeI8Row;
+        nw.gate_data = d_wg; nw.up_data = d_wu; nw.down_data = d_wd; nw.q8_1 = d_q;
+        auto compute_gate = [&](int nt) {
+            if (nt > 1) basalt::kernels::bf16_gemv_fp32_mmvf_multi(d_x, ne, d_gi, d_g, 1, ne, 1, nt, cs);
+            else basalt::kernels::bf16_gemv_fp32_mmvf(d_x, d_gi, d_g, ne, 1, cs);
+        };
+        for (int nt : {1, 2, 4, 5, 8}) {
+            // Reference: xq_ready=false, apply_gate=true on sh_s waiting on ev_rg, then plain combine on cs.
+            check(cudaEventRecord(ev_fork, cs), "i8 r ef");
+            compute_gate(nt);
+            check(cudaEventRecord(ev_rg, cs), "i8 r erg");
+            check(cudaStreamWaitEvent(sh_s, ev_fork, 0), "i8 w ef");
+            basalt::kernels::shared_expert_multi(nt, d_x, nw, nullptr, d_gate, d_up, d_g, d_s_scaled, ne, nf, sh_s,
+                                                 ev_rg, false, true);
+            check(cudaEventRecord(ev_join, sh_s), "i8 r ej");
+            check(cudaStreamWaitEvent(cs, ev_join, 0), "i8 w ej");
+            basalt::kernels::native_moe_combine_multi(d_parts, d_rw, d_s_scaled, d_y0, ne, kk, nt, cs, nullptr);
+            check(cudaStreamSynchronize(cs), "i8 ref sync");
+
+            // Production: pre-quantized xq on cs, async fork, xq_ready=true + apply_gate=false on sh_s, fused combine on cs.
+            basalt::kernels::native_quantize_q8_1(d_x, d_q, ne, nt, cs);
+            check(cudaEventRecord(ev_fork, cs), "i8 p ef");
+            check(cudaStreamWaitEvent(sh_s, ev_fork, 0), "i8 pw ef");
+            basalt::kernels::shared_expert_multi(nt, d_x, nw, nullptr, d_gate, d_up, d_g, d_s_raw, ne, nf, sh_s,
+                                                 nullptr, true, false);
+            check(cudaEventRecord(ev_join, sh_s), "i8 p ej");
+            compute_gate(nt);
+            check(cudaStreamWaitEvent(cs, ev_join, 0), "i8 pw ej");
+            basalt::kernels::native_moe_combine_multi(d_parts, d_rw, d_s_raw, d_y1, ne, kk, nt, cs, d_g);
+            check(cudaStreamSynchronize(cs), "i8 prod sync");
+
+            std::vector<float> y0((size_t) nt * ne), y1((size_t) nt * ne), sr((size_t) nt * ne), gv((size_t) nt);
+            check(cudaMemcpy(y0.data(), d_y0, y0.size() * 4, cudaMemcpyDeviceToHost), "i8 cy0");
+            check(cudaMemcpy(y1.data(), d_y1, y1.size() * 4, cudaMemcpyDeviceToHost), "i8 cy1");
+            check(cudaMemcpy(sr.data(), d_s_raw, sr.size() * 4, cudaMemcpyDeviceToHost), "i8 csr");
+            check(cudaMemcpy(gv.data(), d_g, gv.size() * 4, cudaMemcpyDeviceToHost), "i8 cg");
+            int diff = 0;
+            double max_abs = 0.0, max_rel = 0.0;
+            for (int t = 0; t < nt; ++t) {
+                const double gt = 1.0 / (1.0 + std::exp(-(double) gv[(size_t) t]));
+                for (int c = 0; c < ne; ++c) {
+                    const size_t idx = (size_t) t * ne + c;
+                    if (std::memcmp(&y0[idx], &y1[idx], 4) != 0) ++diff;
+                    double ref = 0.0;
+                    for (int e = 0; e < kk; ++e)
+                        ref += (double) hparts[((size_t) t * kk + e) * ne + c] * (double) hw[(size_t) t * kk + e];
+                    ref += (double) sr[idx] * gt;
+                    const double d = std::fabs((double) y1[idx] - ref);
+                    const double rel = d / std::max(1e-30, std::fabs(ref));
+                    if (!(d <= max_abs)) max_abs = d;
+                    if (!(rel <= max_rel)) max_rel = rel;
+                }
+            }
+            const bool ok = diff == 0 && std::isfinite(max_rel) && max_rel < 2e-6;
+            std::printf("  nt=%d: %d diffs, fp64 max_abs %.3e max_rel %.3e %s\n", nt, diff, max_abs, max_rel,
+                        ok ? "ok" : "*** FAIL ***");
+            if (!ok) ++bad;
+        }
+        cudaEventDestroy(ev_fork); cudaEventDestroy(ev_rg); cudaEventDestroy(ev_join);
+        cudaStreamDestroy(cs); cudaStreamDestroy(sh_s);
+        cudaFree(d_wg); cudaFree(d_wu); cudaFree(d_wd); cudaFree(d_q); cudaFree(d_gi);
+        cudaFree(d_x); cudaFree(d_gate); cudaFree(d_up); cudaFree(d_g);
+        cudaFree(d_s_scaled); cudaFree(d_s_raw); cudaFree(d_parts); cudaFree(d_rw);
+        cudaFree(d_y0); cudaFree(d_y1);
     }
 
     std::printf("\nshared_expert: %d failures\n", bad);

@@ -36,6 +36,13 @@ struct ResidentPlanArgs {
 inline constexpr int kRoutePlanMax = 1024;
 void native_router_plan(const float* logits, int32_t* ids, float* weights, int n_tok, int n_expert, int k, bool norm,
                         const ResidentPlanArgs& plan, void* stream);
+/// Fused BF16xFP32 router+shared-gate GEMV, top-8 routing, and resident plan for n_in == 2048, n_expert == 256,
+/// k == 8, and n_tok in [1, 8]. Bit-identical to bf16_gemv_fp32_mmvf_pair + native_router_multi + resident_plan.
+/// `done_ctr` is a device-zeroed 4-byte counter self-reset by the last arriving block.
+void native_router_pair_plan_2048(const float* x, int64_t ldx, const uint16_t* w_router, float* logits,
+                                  const uint16_t* w_sh, float* sh_g, int32_t* ids, float* weights,
+                                  int n_tok, bool norm, const ResidentPlanArgs& plan,
+                                  uint32_t* done_ctr, void* stream);
 /// Residency-biased routing (opt-in, changes the output): n_tok rows as native_router_multi, except that an
 /// expert a GPU holds (any table of `held` has a slot for it) is picked as if its probability were exp(lambda) times
 /// larger. Only the selection is biased: the weights are the router's own probabilities of the picked experts,
