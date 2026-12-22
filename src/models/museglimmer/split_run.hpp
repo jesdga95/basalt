@@ -4,6 +4,7 @@
 // A prompt chunk or picture crosses the split by a peer copy (staged by the driver without peer access).
 #pragma once
 
+#include "basalt/core/cuda_error.hpp"
 #include "basalt/core/graph.hpp"
 #include "basalt/model/batch_window.hpp"
 
@@ -18,7 +19,7 @@
 namespace basalt::models::museglimmer {
 
 inline void split_check(cudaError_t status, const char* operation) {
-    if (status != cudaSuccess) throw std::runtime_error(std::string(operation) + ": " + cudaGetErrorString(status));
+    if (status != cudaSuccess) throw std::runtime_error(std::string(operation) + ": " + core::cuda_error_text(status));
 }
 
 // Only enqueue a wait after the corresponding graph and its completion event were submitted.
