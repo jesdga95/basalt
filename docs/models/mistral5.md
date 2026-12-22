@@ -62,8 +62,11 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 - **Prompt:** a read longer than 320 rows with off-card experts or 32 rows with all experts on the card runs in chunks
   of up to 16,384 rows. With full-layer staging up to three chunks share a pass (fewer when the card has no room for the extra chunks' residual
   streams, about 0.56 GiB each, or when a full chunk cannot fit and smaller chunks share it). Each layer stages its experts
-  once for the pass while each chunk keeps its own residual streams and positions.
+  once for the pass while each chunk keeps its own residual streams and positions. If even one chunk cannot fit,
+  the engine halves its width and tries to fit the extra streams again at that width.
   A final tail of up to 320 rows with off-card experts or 32 rows with all experts on the card stays on the decode windows.
+  A last piece above that, of up to 4,096 rows, is not counted among the three chunks: it joins the read's last pass as one more
+  chunk, with a stream of its own sized to it (at most about 0.14 GiB), so it does not make a pass, and a sweep of the staging, of its own.
   The MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32 values); the experts are grouped by expert on the
   int8 tensor cores against their MXFP4 bytes in place; the DeltaProduct state is kept as the rows go. Shorter reads run
   as decode windows.

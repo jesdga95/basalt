@@ -294,6 +294,7 @@ window.BASALT_LOCALES.hu = {
   "topbar.address": "Cím",
   "topbar.copyAddress": "Cím másolása",
   "topbar.copyModelTitle": "Modellnév másolása",
+  "topbar.copyBuild": "Verzió és commit másolása",
   "topbar.language": "Nyelv",
   "topbar.sleepModel": "Alvás",
   "topbar.wakeModel": "Ébresztés",

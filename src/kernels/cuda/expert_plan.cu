@@ -205,7 +205,7 @@ sort_scatter_kernel(const int32_t* __restrict__ ids, int pairs, int k, int n_exp
             const int at = s_wcnt[w * kMaxExpert + e] + lr[j];
             tok[at] = i / k;
             dst[at] = i;
-            exp[at] = e;
+            if (exp) exp[at] = e;
         }
     }
 }

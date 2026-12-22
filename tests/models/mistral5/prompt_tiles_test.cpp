@@ -1,4 +1,5 @@
 // CPU checks for the bounded prompt staging planner.
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_tiles.hpp"
 
 #include <cstdio>
@@ -56,6 +57,14 @@ int main() {
     check(loan.chunks == 2 && loan.width == rows / 2 && loan.experts == 16 && accepted == 1, "one successful loan");
     check(loan.extra + work(loan.width) + loan.staging <= budget, "include all scratch in loan");
     check(!request(rows / 2 + 16, 512, budget, refuse).experts, "leave a window-sized tail to decode");
+    // A tiled pass has one routing group per slot. A short piece past
+    // the last group must start a new pass, even when it fits a stream.
+    for (int tail : {1, 16, 17, 321, 512, 4096}) {
+        const auto p = request(rows + tail, 512, budget, refuse);
+        check(p.chunks == 2 && p.width * p.chunks == rows, "full pass before a short piece");
+        const int n = basalt::models::mistral5::pass_chunks(rows + tail, p.width, p.chunks, 0, 16);
+        check(n == p.chunks && rows + tail - n * p.width == tail, "no slot without a routing group");
+    }
     for (int n = 513; n <= 3 * 16384; ++n) {
         int w = 16384;
         while (w > 512) {
