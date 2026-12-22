@@ -47,13 +47,15 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir) {
+    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
         basalt::core::qsa_set_kv_k8v5(kv == "k8v5");
         basalt::core::qsa_set_kv_resident(resident);
         basalt::core::qsa_set_kv_disk_dir(disk_dir);
+        // the streamed KV's floor and the disk's staging follow the window this run resolves
+        basalt::core::qsa_set_kv_window_rows(window_rows);
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
@@ -62,6 +64,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_k8v5(false);
         basalt::core::qsa_set_kv_resident(0);
         basalt::core::qsa_set_kv_disk_dir("");
+        basalt::core::qsa_set_kv_window_rows(0);   // back to main's 8
     }
 };
 
@@ -183,16 +186,18 @@ uint64_t peer_split_bound(const Options& o, const core::ModelGeometry& g, const 
     if (dev1 < 0 || dev1 == dev0 || !core::verify_detail::gdn_peer_supported(dev1)) return 0;
     const double bw0 = core::verify_detail::card_bandwidth(dev0), bw1 = core::verify_detail::card_bandwidth(dev1);
     const int nk0 = core::verify_detail::gdn_keep_heads(g, bw0, bw1);
-    const int max_t = kernels::verify_window_rows(o.batch, o.spec);
+    const int max_t = kernels::solo_window_rows(o.batch, o.spec);   // one window's rows, as the start's splits hold them
     // If streaming the mixer's weights cannot save time even without displaced experts, the start never takes this split.
     if (nk0 == 0 || core::verify_detail::gdn_stream_saving(1.0, bw0, bw1, max_t) <= 0.0) return 0;
     const uint64_t gs = gdn_split_bound(g, nk0);
     if (gs == 0) return 0;
     const int64_t hs = head.type >= 0
-                           ? core::Verifier::hs_peer_bytes(head.row_bytes(), head.type, n_vocab, g.n_embd, window_rows(o),
+                           ? core::Verifier::hs_peer_bytes(head.row_bytes(), head.type, n_vocab, g.n_embd, max_t,
                                                            dev0, dev1)
                            : 0;
-    return (uint64_t) (hs + (int64_t) gs);
+    // as gs_init: the peer's mixer kernel holds kDmMixMaxT rows of a window - a wider window runs the mixer on
+    // CUDA0 and moves only the head's split, so only the head's reserve is priced on the peer
+    return (uint64_t) (hs + (max_t > (int) basalt::kernels::kDmMixMaxT ? 0 : (int64_t) gs));
 }
 
 // gpu-mode peer (TierPeers): the experts the main card's `slots` leave out, then copies of its coldest unless
@@ -449,6 +454,10 @@ void plan_one(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = std::string("qwen4exp: ") + reason;
         return;
     }
+    if (const char* reason = cli::spec_window_error(raw_o)) {
+        p.reason = std::string("qwen4exp: ") + reason;
+        return;
+    }
     {
         Options ask_o = raw_o;
         ask_o.kv = ask.kv;
@@ -458,8 +467,9 @@ void plan_one(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
-    // drafter's
-    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk);
+    // drafter's.  The window width follows the asked batch: if the run's slots fall back to solo, the start narrows
+    // --spec back to this window (sessions.cpp) and never widens past it, so no run outgrows the sized page tables
+    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o));
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;
@@ -571,8 +581,9 @@ void plan_one(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             if (slots < pages) {
                 const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
                 const int n_qsa = (int) std::max<int64_t>(g.n_layers / I, g.n_qsa_layers() > 0 ? 1 : 0);
-                const basalt::kernels::KvDiskBytes b =
-                    basalt::kernels::kv_disk_bytes(sh, n_qsa, pages, basalt::kernels::kKvDiskMaxWindowBlocks);
+                const basalt::kernels::KvDiskBytes b = basalt::kernels::kv_disk_bytes(
+                    sh, n_qsa, pages,
+                    basalt::kernels::kv_disk_staging_blocks(sh, basalt::core::qsa_kv_window_rows()));
                 p.host.pinned += b.pinned;
                 p.host.pageable += b.pageable;
                 c.workspace += b.vram;
