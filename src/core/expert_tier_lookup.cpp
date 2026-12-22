@@ -142,6 +142,7 @@ void ExpertTier::begin_token(int n_tokens) {
 
 void ExpertTier::forget_use() {
     std::fill(looks_.begin(), looks_.end(), (uint16_t) 0);
+    std::fill(ram_trials_.begin(), ram_trials_.end(), core::policy::RamTrial{});
     std::fill(ema_main_.begin(), ema_main_.end(), 0.0f);
     std::fill(ema_peer_.begin(), ema_peer_.end(), 0.0f);
     std::fill(ema_obs_.begin(), ema_obs_.end(), 0u);
@@ -475,6 +476,8 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
+    auto* trial = ram_trials_.empty() ? nullptr : &ram_trials_[(size_t) layer];
+    if (trial) trial->observe(ids, k);
     read_layer_ = layer;
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
@@ -494,7 +497,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             slot = vacant_ram_[(size_t) layer].back();
             vacant_ram_[(size_t) layer].pop_back();
         } else {
-            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+            // Stamps advance across all layers. Bound repeat protection to 32 layer sweeps.
+            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k,
+                                                    trial ? &looks_[base] : nullptr, 32ULL * n_layers_, trial);
             if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
             slot = ram_idx_[base + v];
             ram_idx_[base + v] = -1;
