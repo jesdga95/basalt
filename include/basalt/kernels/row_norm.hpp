@@ -14,7 +14,7 @@ void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float ep
 void add_rms_norm(const float* x, const float* y, const float* z, const float* w, int n_tokens, int n, float eps,
                   float* sum, float* out, void* stream);
 
-/// hc_pre followed by rms_norm_rows in one launch: cur = hc_pre(x, pre) is stored, out = rms_norm(cur) * w.
+/// hc_pre followed by rms_norm_rows in one launch. Store the collapsed row too when cur is set.
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream);
 
