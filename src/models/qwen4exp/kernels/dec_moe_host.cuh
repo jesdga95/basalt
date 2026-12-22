@@ -307,9 +307,9 @@ bool dec_moe_peer_tile_ok() {
 
 size_t dec_moe_xh_bytes(int n_embd) { return (size_t) kVerifyDmMaxRows * n_embd * 2; }
 
-int dec_moe_peer_blocks(bool q2, bool tile) {
+int dec_moe_peer_blocks(bool q2, bool tile, bool mix) {
     int dev = 0, sms = 0, coop = 0, per = 0;
-    const void* fn = dm_peer_fn(q2, false, tile);
+    const void* fn = dm_peer_fn(q2, mix, tile);   // the mixer split's kernel takes fewer blocks a multiprocessor
     if (tile && !dm_peer_tile_prepare(fn)) {
         cudaGetLastError();
         return 0;
@@ -329,6 +329,10 @@ bool dec_moe_peer_launch(const DmPeerArgs& a, int blocks, void* stream, bool q2,
     args.gu2 = 1;
     void* params[] = {&args};
     const void* fn = dm_peer_fn(q2, a.mixl != nullptr, tile);
+    if (a.mixl != nullptr) {   // the mixer split's kernel holds fewer blocks a multiprocessor than the rings' one
+        const int cap = dec_moe_peer_blocks(q2, tile, true);
+        if (cap > 0) blocks = std::min(blocks, cap);
+    }
     if (tile && !dm_peer_tile_prepare(fn)) {
         basalt::log::error("basalt", "dec_moe_peer_launch: %s", cudaGetErrorString(cudaGetLastError()));
         return false;

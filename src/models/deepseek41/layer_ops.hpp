@@ -99,6 +99,10 @@ public:
     virtual void trim_to(int64_t positions) { (void) positions; }
     /// The device bytes the caches map now.
     virtual uint64_t kv_backing() const { return 0; }
+    /// The bytes trim_to(0) returns to this card's KV pool.
+    virtual uint64_t kv_pool_held() const { return kv_backing(); }
+    /// The pool bytes ensure_positions(positions) would add beyond what is backed now.
+    virtual uint64_t kv_growth(int64_t positions) const { (void) positions; return 0; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
