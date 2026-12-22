@@ -695,9 +695,11 @@ bool FileExpertSource::plan_cache_complement(
                 load_plan.add(it);
             }
     }
+    // Canonical sharing backs the additional-GPU experts too, so the finish report counts none as file-read.
     pending_complement_ = PendingComplement{0, false, note, pin, pin_t0, alloc_s, read_bytes, lend, n_slots,
-                                            lend_from_slot, additional_gpu_pairs.size(), arena != nullptr && pin,
-                                            register_arena, std::move(bounds)};
+                                            lend_from_slot,
+                                            (shared_canonical && complement_shared_.valid()) ? size_t{0} : additional_gpu_pairs.size(),
+                                            arena != nullptr && pin, register_arena, std::move(bounds)};
     load_plan.after_reads([this](std::string&) {
         if (complement_shared_.valid() && complement_shared_.is_owner()) complement_shared_.mark_ready();
         pin_landed_complement();
