@@ -230,6 +230,7 @@ __device__ void router_logits_xreg_stage(const float* __restrict__ x, const W* _
     for (int eb = e0; eb < e1; eb += 32, par ^= 1) {
 #pragma unroll 1
         for (int sb = 0; sb < MT; ++sb) {
+            if (eb + sb * kEB >= e1) break;
             float acc[32];
 #pragma unroll
             for (int g = 0; g < kEB; ++g) {
