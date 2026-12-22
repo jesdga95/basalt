@@ -656,6 +656,7 @@ bool ExpertTier::peer_card(size_t card, int device, std::string& err) {
     };
     std::string pe;
     auto p = std::make_unique<core::PeerExperts>();
+    p->set_lead_quantizer(s_.lead_quantizer);
     bool ok = p->open_plain(device, n_layers_, n_expert_, s_.n_embd, s_.n_ff, peer_rows_, pe);
     if (ok) {
         const auto& lay = kernels::cpu::expert_layout();
