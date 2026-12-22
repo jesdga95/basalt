@@ -217,6 +217,13 @@ uint64_t shared_bytes(const Geometry& g, int64_t context, KvType kv, int session
 /// A window layer's ring: the window and a chunk, rounded up to whole tiles of the prompt attention's keys (32 and 48), so
 /// a tile's cells never wrap.
 inline int64_t ring_cells(const Geometry& g) { return ((int64_t) g.window + kChunk + 95) / 96 * 96; }
+/// Minimum per-plane PromptPath staging bytes to alias 2-slot host-VMM ping-pong (bumps `int8` from 512 to 544 B/token).
+inline size_t host_vmm_alias_bytes(const Geometry& g, int64_t context, KvType kv) {
+    if (kv != KvType::I8 || context <= 0) return 0;
+    const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
+    const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
+    return stride + (size_t) context * cell_b;
+}
 /// A session's per-position caches as it lays them side by side (core::PooledKv::add_cells), each one's bytes a position:
 /// the global layers' K and V in `full` (over the context), the window layers' in `ring` (over `ring_cap` positions,
 /// ring_cells). Layers [l0, l1) (l1 -1: to the last), the cells a card of a split holds.

@@ -324,8 +324,10 @@ bool MuseGlimmerModel::proj_mat(const std::string& name, int64_t rows, int64_t K
 
 bool prompt_aliases_two(const Geometry& g, int64_t context, KvType kv) {
     const size_t kd = (size_t) g.n_kv * g.hd;
+    const size_t min_b = host_vmm_alias_bytes(g, context, kv);
+    const size_t min_floats = (min_b + sizeof(float) - 1) / sizeof(float);
     const size_t stage_bytes =
-        std::max((size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2) * sizeof(float);
+        std::max({(size_t) kChunk * (size_t) g.n_embd, ((size_t) context * kd + 1) / 2, min_floats}) * sizeof(float);
     const size_t cell_b = (size_t) kv_cell_bytes(kv, g.n_kv, g.hd);
     const size_t stride = (((size_t) context * cell_b) + 255) & ~(size_t) 255;
     return stride + (size_t) context * cell_b <= stage_bytes;
