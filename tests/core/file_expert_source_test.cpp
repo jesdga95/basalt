@@ -1,4 +1,5 @@
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -937,6 +938,8 @@ int main() {
         test_shared_complement_heterogeneous();
         test_shared_canonical_adaptive_backing();
         test_shared_packed_gate();
+        test_shared_canonical_clears_victim_quota();
+        test_shared_packed_fallback_sharing();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

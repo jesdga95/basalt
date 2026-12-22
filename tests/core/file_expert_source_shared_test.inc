@@ -388,3 +388,159 @@ void test_shared_packed_gate() {
         cache.close();
     }
 }
+
+// Canonical backing clears a packed-plan victim quota: the quota reserves prompt-lend primaries
+// unbacked in the packed plan, but the canonical region backs every lendable slot, so no expert
+// stays reserved and the backed run reaches the whole lent suffix.
+void test_shared_canonical_clears_victim_quota() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 1;
+    constexpr int64_t experts = 8;
+    constexpr int64_t embedding = 2048;
+    constexpr int64_t feed_forward = 512;
+    TempDirectory dir;
+
+    const int t24 = kStqPairTypeBase;
+    NativeFmt f24;
+    std::string err;
+    require(native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for canonical quota test: " + err);
+
+    const uint64_t total = (uint64_t) f24.bytes * (uint64_t) experts;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t24 << ' ' << t24 << " 0 " << f24.bytes << ' ' << t24 << '\n';
+    for (int64_t e = 0; e < experts; ++e)
+        os << "e 0 " << e << ' ' << t24 << ' ' << t24 << ' ' << t24 << ' ' << f24.bytes << '\n';
+    const bool quota_layout = expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward);
+    require(quota_layout, "could not load synthetic v8 layout for canonical quota test: " + err);
+    create_experts(dir.path, total);
+
+    const std::string group = "fes_canon_quota_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    ScopedShareEnv env_guard(group);
+    FileExpertSource src;
+    require(src.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err),
+            "canonical quota FileExpertSource::open failed: " + err);
+    ExpertCache cache;
+    require(cache.open(experts, layers, experts, (int64_t) f24.bytes, err), "canonical quota cache open failed: " + err);
+    for (int64_t e = 0; e < experts; ++e) {
+        const int32_t sl = cache.admit(0, (int32_t) e);
+        require(sl >= 0 && cache.fill_slot(sl, src.blob(0, (int32_t) e), nullptr, err, (int64_t) f24.bytes),
+                "canonical quota cache fill failed: " + err);
+    }
+    src.set_spares(1);
+    const std::vector<int64_t> quota{2};
+    LoadPlan reads;
+    require(src.plan_cache_complement(reads, cache, err, /*pin=*/false, {}, /*lend_from_slot=*/4,
+                                      /*headroom_bytes=*/0, /*budget_bytes=*/0, nullptr,
+                                      /*allow_empty=*/false, /*peer_start=*/false, &quota,
+                                      /*prompt_lend_from=*/4, /*prompt_lend_hi=*/7),
+            "canonical quota plan failed: " + err);
+    Loader loader;
+    require(loader.run(reads, err), "canonical quota loader failed: " + err);
+    require(src.finish_complement(loader.unbuffered(), err), "canonical quota finish failed: " + err);
+    require(src.arena_kind() == ArenaKind::SharedCanonical,
+            "quota fixture must take the canonical shared layout");
+    for (int64_t e = 0; e < experts; ++e) {
+        require(!src.quota_reserved(0, e),
+                "canonical backing must clear the packed-plan victim quota (expert " + std::to_string(e) + ")");
+        require(src.has_resident(0, (int32_t) e), "canonical layout must back every expert");
+    }
+    require(src.quota_floor_slots() == 0, "canonical backing must clear the quota floor");
+    require(src.resident_lent_slots() == 4 && src.resident_backed_top() == src.resident_lent_slots(),
+            "canonical backed run must reach the whole lent suffix");
+    src.close();
+    cache.close();
+}
+
+// Canonical over-budget fallback shares packed when adaptive swaps are off: an owner whose full
+// canonical arena exceeds its resident budget retries the packed plan as shared packed, and an
+// identical attacher attaches to that region instead of holding a private copy.
+void test_shared_packed_fallback_sharing() {
+    if constexpr (!basalt::platform::kX86) return;
+    int devices = 0;
+    if (cudaGetDeviceCount(&devices) != cudaSuccess || devices <= 0) {
+        (void) cudaGetLastError();
+        return;
+    }
+    using namespace basalt::core;
+    using namespace basalt::kernels::cpu;
+    constexpr int64_t layers = 1;
+    constexpr int64_t experts = 64;
+    constexpr int64_t embedding = 4096;
+    constexpr int64_t feed_forward = 1024;
+    TempDirectory dir;
+
+    const int t24 = kStqPairTypeBase;
+    NativeFmt f24;
+    std::string err;
+    require(native_fmt(t24, t24, embedding, feed_forward, f24, err),
+            "PAIR1 native_fmt unavailable for packed fallback test: " + err);
+    const uint64_t blob = f24.bytes;
+    const uint64_t total = blob * (uint64_t) experts;
+    std::ostringstream os;
+    os << "# experts v8: layer gu_type d_type offset max_blob_bytes up_type (n_expert " << experts
+       << ", total " << total << ")\n";
+    os << "0 " << t24 << ' ' << t24 << " 0 " << blob << ' ' << t24 << '\n';
+    for (int64_t e = 0; e < experts; ++e)
+        os << "e 0 " << e << ' ' << t24 << ' ' << t24 << ' ' << t24 << ' ' << blob << '\n';
+    const bool fallback_layout = expert_layout_load_text(os.str(), layers, experts, err, embedding, feed_forward);
+    require(fallback_layout, "could not load synthetic v8 layout for packed fallback test: " + err);
+    create_experts(dir.path, total, {{63 * blob, 'Z'}});
+
+    // The budget the plan derives from RAM must land between the packed complement (one expert)
+    // and the canonical region (every expert): aim at half the canonical size via headroom.
+    basalt::platform::HostMemory hm;
+    require(basalt::platform::host_available_memory(hm), "packed fallback test: no host memory reading");
+    const uint64_t reserve = basalt::platform::ram_reserve();
+    const uint64_t usable = basalt::platform::ram_usable(hm, reserve, false);
+    const uint64_t target = 32 * blob;
+    if (usable <= target + reserve) return;
+    const uint64_t headroom = reserve + (usable - target);
+
+    const std::string group = "fes_packed_fallback_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    ScopedShareEnv env_guard(group);
+
+    auto replica = [&](FileExpertSource& src, ExpertCache& cache, const char* who) {
+        const bool src_open = src.open(FileRange((dir.path / "experts.bin").string()), layers, experts, err);
+        require(src_open, std::string(who) + " FileExpertSource::open failed: " + err);
+        const bool cache_open = cache.open(experts - 1, layers, experts, (int64_t) blob, err);
+        require(cache_open, std::string(who) + " cache open failed: " + err);
+        for (int64_t e = 0; e < experts - 1; ++e) {
+            const int32_t sl = cache.admit(0, (int32_t) e);
+            require(sl >= 0 && cache.fill_slot(sl, src.blob(0, (int32_t) e), nullptr, err, (int64_t) blob),
+                    std::string(who) + " cache fill failed: " + err);
+        }
+        const bool pinned = src.pin_cache_complement(cache, err, /*pin=*/false, {}, -1, headroom, /*budget_bytes=*/0);
+        require(pinned, std::string(who) + " pin_cache_complement failed: " + err);
+    };
+
+    FileExpertSource owner, attacher;
+    ExpertCache owner_cache, attacher_cache;
+    replica(owner, owner_cache, "fallback owner");
+    require(owner.arena_kind() == ArenaKind::SharedPacked,
+            "canonical over-budget fallback must retry as shared packed");
+    require(owner.complement_shared() && !owner.complement_shared_attached(),
+            "packed fallback owner must own the shared packed region");
+    require(owner.has_resident(0, experts - 1) && owner.resident_blob(0, experts - 1)[0] == 'Z',
+            "packed fallback owner must hold the packed complement bytes");
+    owner_cache.close();   // the plan is pinned; free the VRAM for the attacher's cache
+    replica(attacher, attacher_cache, "fallback attacher");
+    require(attacher.arena_kind() == ArenaKind::SharedPacked && attacher.complement_shared_attached(),
+            "packed fallback attacher must attach to the shared packed region");
+    require(attacher.has_resident(0, experts - 1) && attacher.resident_blob(0, experts - 1)[0] == 'Z',
+            "packed fallback attacher must read the owner's packed bytes");
+    attacher.close();
+    attacher_cache.close();
+    owner.close();
+}
