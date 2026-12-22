@@ -294,6 +294,7 @@ window.BASALT_LOCALES.zh = {
   "topbar.address": "地址",
   "topbar.copyAddress": "复制地址",
   "topbar.copyModelTitle": "复制模型名称",
+  "topbar.copyBuild": "复制版本和提交",
   "topbar.language": "语言",
   "topbar.sleepModel": "休眠",
   "topbar.wakeModel": "唤醒",

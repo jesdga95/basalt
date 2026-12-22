@@ -87,7 +87,8 @@ function chatSnapshotInput(M, benchRaw, time, chat) {
   if (!M || typeof M !== "object") return v;
   const eng = M.engine || {}, live = M.live || {}, best = M.best || {}, hw = M.hardware || {}, st = M.hardware_static || {};
   const reqs = Array.isArray(M.requests) ? M.requests : [], r = reqs[0];
-  v.version = chatTxt(String(eng.version ?? "")); v.commit = eng.commit === "unknown" ? "" : chatTxt(String(eng.commit ?? ""));
+  const build = M.build || {};
+  v.version = chatTxt(String(build.version ?? "")); v.commit = chatTxt(String(build.commit ?? ""));
   v.model = chatTxt(eng.model); v.quant = chatTxt(eng.quant);
   const names = (st.gpus || []).map(g => chatTxt(g && g.name).replace(/^NVIDIA\s+/i, "").replace(/^GeForce\s+/i, ""));
   const mib = b => chatOk(b) ? b / 1048576 : null;
