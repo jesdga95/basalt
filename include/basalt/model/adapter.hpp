@@ -218,8 +218,6 @@ public:
     virtual ~ModelSession() = default;
     virtual Result decode_window(const DecodeRequest& r) = 0;
     virtual Result prefill_chunk(const PrefillRequest& r) = 0;
-    /// Allow extra splits of repeated text documents in a single-session prompt cache.
-    virtual bool document_checkpoints() const { return false; }
     /// Can this solo text read offer a checkpoint inside the staged pass?
     virtual bool prefill_checkpoint(int64_t, int64_t) const { return false; }
     /// The canonical prompt chunk: a batch admission reads its prompt in chunks that end at multiples of it (absolute
@@ -383,6 +381,8 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
+    virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
     /// decode window holds). A model that reads its short prompts in windows of a set width returns it, so a folded prompt
     /// is cut where its solo read is.

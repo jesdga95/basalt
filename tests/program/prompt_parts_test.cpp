@@ -169,6 +169,34 @@ int run_prompt_parts_test() {
         imgs.clear();
         check(media_prefix_boundary(imgs, 0, 60) == -1, "text requests add no checkpoint");
     }
+    {
+        using basalt::program::serve::repeated_document_boundary;
+        std::vector<int32_t> previous(1410, 5), prompt = previous;
+        const auto cut = [&](int64_t root, int64_t end) {
+            return repeated_document_boundary(previous, prompt, root, end);
+        };
+        check(cut(347, 1408) == -1, "an identical turn needs no document checkpoint");
+        prompt[1397] = 6;
+        check(cut(347, -1) == -1 && cut(347, 1411) == -1, "ignore turn positions outside the prompt");
+        check(cut(347, 1408) == 1397, "a new question cuts before the first changed token");
+        check(cut(1397, 1408) == -1, "an already restored document is not checkpointed again");
+        prompt[12] = 6;
+        check(cut(347, 1408) == -1, "a changed system prefix cannot supply a document boundary");
+        prompt[12] = 5;
+        prompt[512] = 6;
+        check(cut(256, 640) == 512, "a 256-token document followed by 128 changed tokens qualifies");
+        check(cut(256, 641) == -1 && cut(257, 640) == -1 && cut(255, 640) == -1,
+              "a longer suffix, a shorter document or a short root leaves the read intact");
+        previous.resize(512);
+        check(cut(256, 640) == -1, "a previous prompt ending at the match supplies no changed token");
+        previous.assign(8600, 5);
+        prompt = previous;
+        prompt[8448] = 6;
+        check(cut(256, 8600) == -1 && repeated_document_boundary(previous, prompt, 256, 8600, true) == 8448,
+              "a longer question qualifies only after a full packet");
+        check(repeated_document_boundary(previous, prompt, 257, 8600, true) == -1,
+              "the system root does not count toward the packet length");
+    }
     // Qwen: the turn token opens every turn, the reply's too
     std::vector<int64_t> chat;
     turn(chat, kSystem, 3000);

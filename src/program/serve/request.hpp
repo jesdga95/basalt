@@ -230,7 +230,7 @@ protected:
     virtual Flow prompt_end() { return Flow::proceed; }
     bool document_cache_enabled() const {
         return runtime_.o.batch == 1 && runtime_.o.prompt_cache >= 3 && runtime_.o.prompt_cache_root > 0 &&
-               !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() &&
+               !runtime_.o.reproducible && !geni && !ppl && req_score < 0 && !reply_drawn() && !req_bias_present &&
                runtime_.req_imgs.empty() && runtime_.live_imgs.empty() && runtime_.slot_session(0).document_checkpoints();
     }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.

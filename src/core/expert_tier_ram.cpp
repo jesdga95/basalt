@@ -380,6 +380,42 @@ void ExpertTier::init_sparse_down() {
                       n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
+bool ExpertTier::stage_evictions(size_t tail, int& first, std::string& err) {
+    first = n_layers_;
+    if (tier_failed_) {
+        err = "cannot stage evictions after a failed transfer";
+        return false;
+    }
+    if (queue_.empty() || gap_marked_ || !peers_.empty() || reads_.is_open()) return true;
+    // Whole, newly claimed moves only. The spare was removed from allocation by claim().
+    int prev = -1;
+    for (const Queued& q : queue_) {
+        if (q.off || q.home_off || q.p.layer < prev) return true;
+        prev = q.p.layer;
+    }
+    for (Queued& q : queue_) {
+        if (!q.home_to) continue;
+        // No writes to dst here, including the separator memset used by ordinary issue().
+        // Its later overwrite waits on both the recorded read and the window's merge.
+        cudaError_t rc = cudaMemcpyAsync(q.home_to, q.dst, q.home_bytes, cudaMemcpyDeviceToHost, out_stream_);
+        if (rc == cudaSuccess) rc = cudaEventRecord(out_events_[(size_t) q.p.event], out_stream_);
+        if (rc != cudaSuccess) {
+            tier_failed_ = true;
+            err = std::string("staging an expert eviction: ") + cudaGetErrorString(rc);
+            return false;
+        }
+        q.home_off = q.home_bytes;
+    }
+    // A partial layer cannot move independently of its other slots.
+    const size_t start = queue_.size() > tail ? queue_.size() - tail : 0;
+    for (size_t i = start; i < queue_.size(); ++i) {
+        if (i && queue_[i - 1].p.layer == queue_[i].p.layer) continue;
+        first = queue_[i].p.layer;
+        break;
+    }
+    return true;
+}
+
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
 // are placed so it never evicts a permanent slot per layer. Before the first prompt loads prefill/cuBLAS modules,
 // keeps free_floor_ + 192 MiB untouched; after reclaim() (modules already resident), keeps free_floor_ + 64 MiB.

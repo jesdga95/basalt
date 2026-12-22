@@ -50,8 +50,8 @@ constexpr double kPlainSure = 1.5;
 
 }  // namespace
 
-DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool wide_verify)
-    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), wide_verify_(wide_verify) {
+DraftPolicy::DraftPolicy(int max_t, double margin, bool timed, double off_card_share, bool stabilize_width)
+    : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin), timed_(timed), stabilize_width_(timed && stabilize_width) {
     const double w = std::clamp(off_card_share * 2.5, 0.0, 1.0);
     shape_[0] = 0.0;
     shape_[1] = 1.0;
@@ -195,7 +195,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
 // early-stop bound, but keep lookup comparisons and reported timing estimates unbiased.
 double DraftPolicy::neural_rate(int t, double expected) const {
     const double rate = expected / cost_ms(t);
-    return wide_verify_ && timed_ && t <= 4 && round_ >= 8 && seen_[t] == round_ ? rate * 1.015 : rate;
+    return stabilize_width_ && t <= 4 && round_ >= 8 && seen_[t] == round_ ? rate * 1.015 : rate;
 }
 
 int DraftPolicy::window(const float* chance, int n) const {

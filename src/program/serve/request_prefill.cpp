@@ -4,29 +4,6 @@
 
 namespace basalt::program::serve {
 
-// Two independent questions may share a long document in the user turn. An earlier token sequence
-// gives a hint about where to checkpoint the *new* read. It never supplies cells or running state.
-// Bound the changed suffix relative to the repeated prefix and leave the normal turn checkpoint intact.
-static int64_t shared_document_root(const std::vector<int32_t>& previous, const std::vector<int32_t>& prompt,
-                                    int64_t turn, int64_t minimum, int64_t origin, bool packets) {
-    if (minimum <= 0 || turn <= minimum || (int64_t) previous.size() < minimum) return -1;
-    const int64_t limit = std::min<int64_t>(turn, previous.size());
-    const int64_t same = std::mismatch(previous.begin(), previous.begin() + limit, prompt.begin()).first - previous.begin();
-    if (same < minimum || same == limit) return -1;
-    if (turn - same > 128 && !(packets && packet_size(same - origin, turn - same))) return -1;
-    return same;
-}
-
-// A system root has already been restored. If a large document in the next message
-// also repeats, save the newly read prefix as an ordinary checkpoint. Keep the
-// pinned system root so that a different document still benefits from it.
-static int64_t repeated_document_after_root(const std::vector<int32_t>& previous, const std::vector<int32_t>& prompt,
-                                            int64_t turn, int64_t root, bool packets) {
-    if (root < 256 || turn <= root + 256 || (int64_t) previous.size() <= root + 256) return -1;
-    const int64_t same = shared_document_root(previous, prompt, turn, 256, root, packets);
-    return same >= root + 256 ? same : -1;
-}
-
 // Split at the latest complete pass leaving at least half a pass.
 // The 41K..48K range stays joined. At longer lengths we can also
 // cover an earlier edit without splitting a joined tail.
@@ -118,12 +95,14 @@ Flow Request::read_prompt() {
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
-    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
-                  ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
-                                  runtime_.o.system_role_token)
-                  : -1;
+    const auto system_root = [&](int64_t below) {
+        return root_boundary(ids, below, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
+                             runtime_.o.system_role_token);
+    };
+    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0) ? system_root(turn_at) : -1;
     const bool documents = document_cache_enabled() && !resumed_partial && !resumed_from0;
-    const bool standard = documents && runtime_.o.prompt_cache_root <= 256 && runtime_.o.prompt_cache >= 4;
+    const bool standard = documents && runtime_.o.prompt_cache_root <= 256 && runtime_.o.prompt_cache >= 4 &&
+                          runtime_.check_pool >= 4;
     const bool packets = standard && runtime_.o.reply_role_token < 0;
     const bool parked_split = parked_document >= 256 && parked_document < turn_at && turn_at - parked_document <= 128;
     if (documents && root_at < 0 && read_from == 0) {
@@ -134,10 +113,8 @@ Flow Request::read_prompt() {
     renew_root = false;
     edit_at = pre_root_at = -1;
     document_at = -1;
-    if (standard && root_at < 0 && read_from >= 256 && !from_live &&
-        read_from == root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root,
-                                   runtime_.o.system_role_token)) {
-        document_at = repeated_document_after_root(runtime_.live, ids32, turn_at, read_from, packets);
+    if (standard && root_at < 0 && read_from >= 256 && !from_live && read_from == system_root(turn_at)) {
+        document_at = repeated_document_boundary(runtime_.live, ids32, read_from, turn_at, packets);
         if (document_at < 0 && parked_split && parked_document >= read_from + 256) document_at = parked_document;
     }
     // Save one split on the first read of a document with a distinct final question.
@@ -243,8 +220,7 @@ Flow Request::read_prompt() {
     // end, and a stride where a boundary lies now stands for it.
     const auto& held = runtime_.checks;
     if (resume > 0 && std::any_of(held.begin(), held.end(), [&](const ConvCheckpoint& c) { return is_stride(c) && (int64_t) c.ids.size() == resume; })) {
-        const int64_t root = root_boundary(ids, turn_at > 0 ? turn_at : resume + 1, runtime_.o.turn_token, runtime_.o.reply_role_token,
-                                           runtime_.o.prompt_cache_root, runtime_.o.system_role_token);
+        const int64_t root = system_root(turn_at > 0 ? turn_at : resume + 1);
         if (root > resume) root_at = root;
         if (root == resume) runtime_.touch_check(resume, ConvCheckpoint::kRoot);
         else if (turn_boundary(ids, turn_end, resume - 1, runtime_.o.turn_token, runtime_.o.reply_role_token,

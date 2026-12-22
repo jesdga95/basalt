@@ -170,6 +170,25 @@ inline bool packet_size(int64_t prefix, int64_t tail) {
     return prefix >= 8192 && tail >= 4 && tail <= (prefix >= 32768 ? 2048 : 320);
 }
 
+/// A prior turn only locates the split. The checkpoint comes from reading the current prompt.
+inline int64_t shared_document_root(const std::vector<int32_t>& previous, const std::vector<int32_t>& prompt,
+                                    int64_t turn, int64_t minimum, int64_t origin, bool packets) {
+    if (minimum <= 0 || turn <= minimum || turn > (int64_t) prompt.size()) return -1;
+    const int64_t limit = std::min<int64_t>(turn, previous.size());
+    if (limit <= minimum) return -1;
+    const int64_t same = std::mismatch(previous.begin(), previous.begin() + limit, prompt.begin()).first - previous.begin();
+    if (same < minimum || same == limit) return -1;
+    if (turn - same > 128 && !(packets && packet_size(same - origin, turn - same))) return -1;
+    return same;
+}
+
+/// Keep the restored system root pinned and save the repeated document in an ordinary slot.
+inline int64_t repeated_document_boundary(const std::vector<int32_t>& previous, const std::vector<int32_t>& prompt,
+                                          int64_t root, int64_t turn, bool packets = false) {
+    if (root < 256 || turn <= root || turn - root <= 256) return -1;
+    return shared_document_root(previous, prompt, turn, root + 256, root, packets);
+}
+
 // Also recognize a closed data section with an unlabeled instruction.
 // Match a complete line across token boundaries, without a prompt-sized
 // string. Only the checkpoint position is a hint, never the cache key.

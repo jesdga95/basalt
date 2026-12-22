@@ -225,6 +225,7 @@ public:
     bool prompt_fold_with_company() const override { return true; }
     int64_t prompt_fold_read_limit() const override { return chunk_from(); }
     bool prompt_fold_headless() const override { return true; }
+    bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool copy_drafts() const override { return true; }
     int next_drafts(int fallback, int rows, int accepted) const override {
         // After a first miss, keep the next chain short. A hit lets even a narrow window grow to full width.
@@ -273,7 +274,6 @@ public:
 
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
-    bool document_checkpoints() const override { return !m_.tp2() && m_.slots() == 1; }
     bool prefill_checkpoint(int64_t pos, int64_t end) const override;
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
