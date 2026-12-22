@@ -71,6 +71,14 @@ On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.
 
+A DFlash 2 block drafter in the pack drafts instead of the MTP (`--drafter mtp` takes the MTP). For
+[incoai/Qwen3.8-Flash-Next-DFlash2](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2), which was trained on the mean
+of each target layer's hyper-connection streams:
+
+```sh
+python3 tools/convert/convert.py --drafter Qwen3.8-Flash-Next-DFlash2 --drafter-hc-mean --into PACK.basalt --undo-dir UNDO
+```
+
 With the default eight-row MTP window and multiple server slots, a single active request can use idle verification
 rows for a complete repeating series during greedy, unconstrained decoding. On one GPU, the request needs
 sustained high acceptance and time for the adaptive cache to learn its experts. In peer mode, the adaptive
