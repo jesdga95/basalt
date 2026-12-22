@@ -159,13 +159,17 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         }
     }
     c.weights = d.bytes;
+    if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
+        if (p.why.empty())
+            p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
+        p.cards.push_back(c);
+        return;
+    }
 
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req);
     const uint64_t slot = expert_slot(experts);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     if (!p.why.empty()) {
-    } else if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
-        p.why = "mistral5: --max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
         p.why = "mistral5: out of device memory for " + std::to_string(c.weights >> 20) + " MiB of weights, " +
                 std::to_string(c.free >> 20) + " MiB are free";
@@ -226,7 +230,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     for (size_t i = 0; i < req.peer_reserves_mib.size(); ++i) peers.reserves.push_back((uint64_t) std::max(req.peer_reserves_mib[i], 0) << 20);
     c.runtime = kContextBytes;
     model::plan_tier_card(c, t, layers, "mistral5: not enough device memory for the expert tier", p,
-                          req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
+                          p.why.empty() && req.gpus.mode == program::GpuMode::Peer ? &peers : nullptr);
     // the start's own bytes beside the tier, counted after it (the tier's reserve keeps them free)
     model::CardMemory& m = p.cards.front();
     m.workspace = scratch_bytes(g, sz.batch_rows, sz.verify_rows, want, mtp);
