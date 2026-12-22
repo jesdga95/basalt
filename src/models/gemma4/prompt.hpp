@@ -56,6 +56,9 @@ private:
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     // the layers over the chunk's rows in x_, the positions staged
     void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
+    // the per-layer embeddings: every layer's input for the chunk's rows, and layer l's gate and projection into mlp_
+    void ple_inputs(int rows, cudaStream_t st);
+    void ple_layer(int l, int rows, cudaStream_t st);
     struct Carve;
     void layout(Carve& c, const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8);
     // layer l's RAM experts into staging buffer l % 2, once the layer that read it last is done
@@ -69,6 +72,7 @@ private:
     float *x_ = nullptr, *tmp_ = nullptr, *mlp_ = nullptr, *xn_ = nullptr;   // [C][E]
     float *q_ = nullptr, *k_ = nullptr, *v_ = nullptr, *qp_ = nullptr, *att_ = nullptr;
     float *g_ = nullptr, *u_ = nullptr;                                       // [C][n_ff_pad]
+    float* ple_ = nullptr;                                                    // [C][n_layers * n_ple]: each layer's per-layer input
     void* act_ = nullptr;                                                     // FP8 activations
     void* a4m_ = nullptr;                                                     // an NVFP4 MLP's FP4 activations
     float* gsm_ = nullptr;                                                    // and their token scales [C]

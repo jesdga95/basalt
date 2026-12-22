@@ -305,7 +305,7 @@ add_library(gemma4_kernels STATIC src/models/gemma4/kernels/attn.cu src/models/g
   src/models/gemma4/kernels/glue.cu)
 target_include_directories(gemma4_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(gemma4_kernels PUBLIC ${_gpu_runtime_target})
-add_library(model_gemma4 STATIC src/models/gemma4/adapter.cpp src/models/gemma4/pack.cpp src/models/gemma4/model.cpp
+add_library(model_gemma4 STATIC src/models/gemma4/adapter.cpp src/models/gemma4/pack.cpp src/models/gemma4/cache_plan.cpp src/models/gemma4/model.cpp
   src/models/gemma4/prompt.cpp src/models/gemma4/session.cpp src/models/gemma4/session_decode.cpp src/models/gemma4/session_forward.cpp
   src/models/gemma4/session_prompt.cpp src/models/gemma4/session_state.cpp src/models/gemma4/vision.cpp src/models/gemma4/vision_encoder.cpp
   src/models/gemma4/experts.cpp)
@@ -318,6 +318,12 @@ if(BUILD_TESTING)
   target_include_directories(gemma4_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(gemma4_kernels_parity PRIVATE gemma4_kernels kernels prefill_mxfp8 ${_gpu_runtime_target})
   basalt_gpu_test(NAME gemma4_kernels_parity COMMAND gemma4_kernels_parity)
+  # the pack's key sharing and per-layer embeddings, the cache bytes from the geometry (no GPU)
+  add_executable(gemma4_pack_test src/models/gemma4/pack_test.cpp src/models/gemma4/pack.cpp src/models/gemma4/cache_plan.cpp)
+  target_include_directories(gemma4_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(gemma4_pack_test PRIVATE model_file warnings)
+  basalt_embed_manifest(gemma4_pack_test)
+  basalt_cpu_test(NAME gemma4_pack_test COMMAND gemma4_pack_test)
   add_executable(gemma4_vision_test src/models/gemma4/vision_test.cpp src/models/gemma4/vision.cpp)
   target_include_directories(gemma4_vision_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(gemma4_vision_test PRIVATE vision_core warnings)

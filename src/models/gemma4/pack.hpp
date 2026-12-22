@@ -29,9 +29,24 @@ struct Geometry {
     int image_cells = 0;                          ///< the rows a picture becomes at most (vision_config.default_output_length)
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer
+    /// Per layer: the layer whose caches it reads (gemma4.attention.kv_source, E4B's num_kv_shared_layers), itself when it
+    /// keeps its own; empty: every layer keeps its own. A layer that reads another's writes no keys and has no K or V.
+    std::vector<int> kv_src;
+    int n_ple = 0;                                ///< the per-layer embeddings' width a layer (0: none)
+    float ple_scale = 1.f;                        ///< the per-layer token table's scale
     DrafterGeometry drafter;
 
     bool moe() const { return n_expert > 0; }
+    int kv_owner(int l) const { return kv_src.empty() ? l : kv_src[(size_t) l]; }
+    bool owns_kv(int l) const { return kv_owner(l) == l; }
+    /// The layer whose caches the drafter's layers of a kind read: the owner of the model's last layer of that kind (-1:
+    /// the model has none).
+    int drafter_source(bool sliding) const {
+        int last = -1;
+        for (int l = 0; l < n_layers; ++l)
+            if (swa[(size_t) l] == sliding) last = l;
+        return last < 0 ? -1 : kv_owner(last);
+    }
     /// Layer l's attention shape: a window layer rotates every pair; a full layer the partial factor's share, and with
     /// k_eq_v keeps one cache.
     LayerShape shape(int l) const {

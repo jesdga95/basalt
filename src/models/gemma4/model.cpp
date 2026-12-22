@@ -47,36 +47,10 @@ constexpr uint64_t kCardSpare = (uint64_t) models::kGemma4Reserve.mib * kMiB;   
 // with the KV pool: what a session keeps beside the pool (the drafter's chain buffers, the sampling buffers)
 constexpr uint64_t kSessionOwn = 16 * kMiB;
 
-uint64_t layer_cache_bytes(const Geometry& g, int l, int64_t context, KvType kv) {
-    const LayerShape s = g.shape(l);
-    const uint64_t cell = (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
-    return cell * (s.window > 0 ? (uint64_t) s.window + kChunk : (uint64_t) context);
-}
-
 }  // namespace
 
 uint64_t session_bytes(const Geometry& g, int64_t context, KvType kv) {
-    uint64_t caches = 0;
-    for (int l = 0; l < g.n_layers; ++l) caches += layer_cache_bytes(g, l, context, kv);
-    return caches + kSessionFixed + (uint64_t) kRows * (uint64_t) g.n_vocab * 4;
-}
-
-bool pool_cells(const Geometry& g, KvType kv, std::vector<uint64_t>& full, std::vector<uint64_t>& ring, int64_t& ring_cap) {
-    full.clear();
-    ring.clear();
-    ring_cap = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        const LayerShape s = g.shape(l);
-        const uint64_t cell = (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv);
-        std::vector<uint64_t>& to = s.window > 0 ? ring : full;
-        to.push_back(cell);
-        if (!s.one) to.push_back(cell);
-        if (s.window > 0) {
-            if (ring_cap != 0 && ring_cap != (int64_t) s.window + kChunk) return false;
-            ring_cap = (int64_t) s.window + kChunk;
-        }
-    }
-    return true;
+    return caches_bytes(g, context, kv) + kSessionFixed + (uint64_t) kRows * (uint64_t) g.n_vocab * 4;
 }
 
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter) {
@@ -142,7 +116,8 @@ void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& 
 uint64_t shared_bytes(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, int64_t context, KvType kv, bool mxfp8, int sessions) {
     const uint64_t E = (uint64_t) g.n_embd;
     const uint64_t qmax = (uint64_t) g.n_head * std::max(g.hd_swa, g.hd_full);
-    const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad) * 4; };
+    const uint64_t ple = (uint64_t) g.n_layers * g.n_ple;   // a row's per-layer inputs (0 without them)
+    const auto rowbuf = [&](uint64_t R) { return R * (4 * E + 3 * qmax + 3 * (uint64_t) n_ff_pad + ple) * 4; };
     const auto experts = [&](uint64_t R) { return g.moe() ? R * (uint64_t) g.n_used * (E * 4 + (uint64_t) g.n_ff_exp * 16) + (64ull << 20) : 0; };
     const uint64_t attn = attn_scratch_floats(kRows, g.n_head, std::max(g.hd_swa, g.hd_full)) * 4;   // (in groups of kRows rows)
     size_t ws_p = 0, ws_t = 0;
@@ -238,6 +213,7 @@ Gemma4Model::~Gemma4Model() {
     if (tier_rows_) cudaFreeHost(tier_rows_);
     for (void* p : dev_) cudaFree(p);
     if (embd_host_) cudaFreeHost(embd_host_);
+    if (ple_host_) cudaFreeHost(ple_host_);
     if (fd_ >= 0) platform::close_fd(fd_);
 }
 
@@ -303,6 +279,26 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
     return m.scale != nullptr;
 }
 
+bool Gemma4Model::bf16_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
+                             uint16_t*& host, uint16_t*& dev, std::string& err) {
+    const TensorRef* t = pack_.find(name);
+    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * width * 2) {
+        err = name + " is not BF16 [" + std::to_string(width) + "][" + std::to_string(rows) + "]";
+        return false;
+    }
+    core::LoadItem it;
+    it.file = file;
+    it.off = t->offset;
+    it.bytes = t->bytes;
+    core::MappedTable table;
+    if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", what, [&](uint64_t b) { return device_buf(b); }, table, err))
+        return false;
+    host = static_cast<uint16_t*>(table.host);
+    dev = static_cast<uint16_t*>(table.dev);
+    reads.add(it);
+    return true;
+}
+
 model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
                                 std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (req.paths.empty()) return {model::Status::Error, "gemma4: no model path"};
@@ -332,21 +328,14 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     const int64_t E = g.n_embd, V = g.n_vocab;
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
-    // e.g. under WSL2's ~1 GiB pinned budget)
-    {
-        const TensorRef* t = pack_.find("token_embd.weight");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd.weight is not BF16 [n_embd][n_vocab]");
-        core::LoadItem it;
-        it.file = file;
-        it.off = t->offset;
-        it.bytes = t->bytes;
-        core::MappedTable embd;
-        if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", "the token embedding",
-                                        [&](uint64_t b) { return device_buf(b); }, embd, err))
+    // e.g. under WSL2's ~1 GiB pinned budget); the per-layer embeddings' token table likewise
+    if (!bf16_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, err)) return fail(err);
+    if (g.n_ple > 0) {
+        const int64_t W = (int64_t) g.n_layers * g.n_ple;
+        if (!bf16_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_, err) ||
+            !mat("per_layer_model_proj", W, E, reads, file, ple_proj_, err) ||
+            !(ple_norm_ = small("per_layer_proj_norm.weight", (uint64_t) g.n_ple, reads, file, err)))
             return fail(err);
-        embd_host_ = static_cast<uint16_t*>(embd.host);
-        embd_dev_ = static_cast<uint16_t*>(embd.dev);
-        reads.add(it);
     }
     if (!mat("output", V, E, reads, file, head_, err, true)) return fail(err);
     const TensorRef* down0 = pack_.find("blk.0.ffn_down.weight");
@@ -391,8 +380,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         const uint64_t before = weight_bytes_;
         const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd, kd = (int64_t) w.sh.n_kv * w.sh.hd;
         auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
-        if (!mat(b + "attn_q", qd, E, reads, file, w.q, err) || !mat(b + "attn_k", kd, E, reads, file, w.k, err) ||
-            (!w.sh.one && !mat(b + "attn_v", kd, E, reads, file, w.v, err)) ||
+        const bool own = g.owns_kv(l);   // a layer that reads an earlier layer's caches has no keys or values of its own
+        if (!mat(b + "attn_q", qd, E, reads, file, w.q, err) || (own && !mat(b + "attn_k", kd, E, reads, file, w.k, err)) ||
+            (own && !w.sh.one && !mat(b + "attn_v", kd, E, reads, file, w.v, err)) ||
             !mat(b + "attn_output", E, qd, reads, file, w.o, err) ||
             !mat(b + "ffn_gate", n_ff_pad_, E, reads, file, w.gate, err, false, mlp_nvfp4_) ||
             !mat(b + "ffn_up", n_ff_pad_, E, reads, file, w.up, err, false, mlp_nvfp4_) ||
@@ -400,9 +390,14 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             return fail(err);
         layer_bytes_.push_back(weight_bytes_ - before);
         if (!(w.attn_norm = S("attn_norm.weight", (uint64_t) E)) || !(w.q_norm = S("attn_q_norm.weight", (uint64_t) w.sh.hd)) ||
-            !(w.k_norm = S("attn_k_norm.weight", (uint64_t) w.sh.hd)) || !(w.post_attn = S("post_attention_norm.weight", (uint64_t) E)) ||
+            !(w.post_attn = S("post_attention_norm.weight", (uint64_t) E)) ||
             !(w.ffn_norm = S("ffn_norm.weight", (uint64_t) E)) || !(w.post_ffw = S("post_ffw_norm.weight", (uint64_t) E)) ||
             !(w.scalar = S("layer_scalar", 1)))
+            return fail(err);
+        if (!(w.k_norm = own ? S("attn_k_norm.weight", (uint64_t) w.sh.hd) : layers_[(size_t) g.kv_owner(l)].k_norm)) return fail(err);
+        if (g.n_ple > 0 &&
+            (!mat(b + "inp_gate", g.n_ple, E, reads, file, w.ple_gate, err) || !mat(b + "proj", E, g.n_ple, reads, file, w.ple_proj, err) ||
+             !(w.ple_norm = S("post_norm.weight", (uint64_t) E))))
             return fail(err);
         if (!g.moe()) continue;
         if (!(w.post_ffw1 = S("post_ffw_norm_1.weight", (uint64_t) E)) || !(w.post_ffw2 = S("post_ffw_norm_2.weight", (uint64_t) E)) ||
@@ -437,12 +432,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
             !mat("assistant.head", V, DE, reads, file, d->head, err, true) ||
             !(d->out_norm = small("assistant.output_norm.weight", (uint64_t) DE, reads, file, err)))
             return fail(err);
-        int last_swa = -1, last_full = -1;
-        for (int l = 0; l < g.n_layers; ++l) (g.swa[(size_t) l] ? last_swa : last_full) = l;
         for (int l = 0; l < dg.n_layers; ++l) {
             DrafterLayer w;
             const bool sw = dg.swa[(size_t) l];
-            w.source = sw ? last_swa : last_full;
+            w.source = g.drafter_source(sw);
             if (w.source < 0) return fail("the drafter reads a kind of layer the model does not have");
             w.sh = g.shape(w.source);
             w.sh.n_head = dg.n_head;
@@ -535,6 +528,9 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_ == KvType::F8 ? "fp8" : "fp16");
+    if (g.n_ple > 0)
+        basalt::log::info("basalt gemma4", "per-layer embeddings: %d values a layer, token table %.2f GiB in %s", g.n_ple,
+                          (double) V * g.n_layers * g.n_ple * 2 / (double) kGiB, ple_host_ ? "RAM" : "VRAM");
     return {};
 }
 
@@ -586,14 +582,7 @@ model::Result Gemma4Model::attach(const model::LoadRequest& req, std::vector<std
 }
 
 uint64_t Gemma4Model::position_bytes() const {
-    const Geometry& g = pack_.geo;
-    uint64_t n = 0;
-    for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) {
-            const LayerShape s = g.shape(l);
-            n += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv_) * (s.one ? 1 : 2);
-        }
-    return n;
+    return full_position_bytes(pack_.geo, kv_);
 }
 
 bool Gemma4Model::experts_off() const { return experts_ && experts_->off_card(); }
@@ -674,7 +663,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // every tensor of the text stack goes to the card one allocation each; the embedding to mapped host memory, the
     // assistant drafter's only when it drafts
     for (const auto& [name, t] : pack.tensors) {
-        if (name == "token_embd.weight") {
+        if (name == "token_embd.weight" || name == "per_layer_token_embd.weight") {
             p.host.pinned += t.bytes;
             continue;
         }
@@ -704,11 +693,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
-    for (int l = 0; l < g.n_layers; ++l)
-        if (!g.swa[(size_t) l]) {
-            const LayerShape s = g.shape(l);
-            c.kv_per_token += (uint64_t) s.n_kv * s.hd * kv_elem_bytes(kv) * (s.one ? 1 : 2);
-        }
+    c.kv_per_token = full_position_bytes(g, kv);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {

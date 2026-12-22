@@ -7,7 +7,7 @@ namespace basalt::models::gemma4 {
 size_t Session::running_bytes() const {
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
-        if (g_.swa[(size_t) l]) {
+        if (g_.swa[(size_t) l] && g_.owns_kv(l)) {   // (a layer that reads another's rings has none)
             const SegKv c = (size_t) l < caches_.size() ? caches_[(size_t) l] : SegKv{};
             if (c.cs != 0) return (size_t) g_.shape(l).window * (size_t) c.cs;   // every ring in one range (running_state)
             n += 2 * (size_t) g_.shape(l).window * cell_bytes(l);
@@ -24,7 +24,7 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     if (save && pos > (int64_t) hist_.size()) return {model::Status::Error, "gemma4: a checkpoint past the session's position"};
     bool rings_done = false;
     for (int l = 0; l < g_.n_layers; ++l)
-        if (g_.swa[(size_t) l]) {
+        if (g_.swa[(size_t) l] && g_.owns_kv(l)) {
             // cells pos - window .. pos - 1 in ring order: a run to the ring's end, then its start (two pieces at every
             // position; the second is empty when the run does not wrap). Before the window fills, the cells of the
             // negative positions are ones a later row writes before it reads them. Rings side by side in one range (the
@@ -76,7 +76,7 @@ bool Session::cells_plan(const Session& from, int64_t positions, core::CellCopyP
         const SegKv& a = caches_[(size_t) l];
         const SegKv& b = from.caches_[(size_t) l];
         if (a.cap != b.cap || a.cs != b.cs || a.vcs != b.vcs) return false;
-        if (g_.swa[(size_t) l]) continue;   // window cells are restored from the checkpoint's rings
+        if (g_.swa[(size_t) l] || !g_.owns_kv(l)) continue;   // window cells are restored from the checkpoint's rings
         if (positions > a.cap) return false;
         plan.rows(a.k, b.k, cell_bytes(l), positions, a.cs, b.cs, m_.device(), stream_, from.stream_);
         if (!g_.shape(l).one)
@@ -121,7 +121,7 @@ size_t Session::cell_bytes(int l) const {
 size_t Session::cells_bytes(int64_t positions) const {
     size_t n = 0;
     for (int l = 0; l < g_.n_layers; ++l)
-        if (!g_.swa[(size_t) l]) n += (g_.shape(l).one ? 1 : 2) * (size_t) positions * cell_bytes(l);
+        if (!g_.swa[(size_t) l] && g_.owns_kv(l)) n += (g_.shape(l).one ? 1 : 2) * (size_t) positions * cell_bytes(l);
     return n;
 }
 
@@ -133,7 +133,7 @@ model::Result Session::save_cells(std::vector<core::ConversationKv>& kv, int64_t
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
     kv.clear();
     for (int l = 0; l < g_.n_layers; ++l) {
-        if (g_.swa[(size_t) l]) continue;
+        if (g_.swa[(size_t) l] || !g_.owns_kv(l)) continue;
         const LayerShape s = g_.shape(l);
         const size_t run = (size_t) positions * cell_bytes(l);
         core::ConversationKv k;
@@ -165,7 +165,7 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "gemma4: the session stream failed"};
     size_t i = 0;
     for (int l = 0; l < g_.n_layers; ++l) {
-        if (g_.swa[(size_t) l]) continue;
+        if (g_.swa[(size_t) l] || !g_.owns_kv(l)) continue;
         const LayerShape s = g_.shape(l);
         const size_t run = (size_t) positions * cell_bytes(l);
         if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != s.n_kv ||
@@ -229,7 +229,7 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
 std::vector<Session::CardKv> Session::kv_by_card() const {
     if (!pooled_.empty()) return {{m_.device(), pooled_.backing()}};
     uint64_t n = 0;
-    for (int l = 0; l < g_.n_layers; ++l) n += g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l);
+    for (int l = 0; l < g_.n_layers; ++l) n += !g_.owns_kv(l) ? 0 : g_.swa[(size_t) l] ? 2 * ring_bytes(l) : cells_bytes_layer(l);
     return {{m_.device(), n}};
 }
 

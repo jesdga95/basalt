@@ -67,6 +67,7 @@ struct Shared {
     float *x = nullptr, *tmp = nullptr, *mlp = nullptr, *xr = nullptr, *xn = nullptr;   // [R][E]
     float *q = nullptr, *k = nullptr, *v = nullptr, *qp = nullptr;                      // [R][qmax] / [R][kmax]
     float *g = nullptr, *u = nullptr;                                                   // [R][n_ff_pad]
+    float* ple = nullptr;                                                               // [R][n_layers * n_ple]: each layer's per-layer input
     void* act = nullptr;                                                                // wgemm activations
     wg::Workspace ws;   // the NVFP4 MLP products' split-K sums (FP8 products take none: the drafters' chains never touch it)
     float *rlog = nullptr, *rw = nullptr;
@@ -206,6 +207,8 @@ private:
     void attn_rows(const Attn& a, int64_t qd, int rows);
     void product(const Mat& m, float* y, int64_t ld_y, int rows);
     void body(int rows, int head, int64_t full_keys, float* logits, float* tap);
+    void ple_inputs(int rows);
+    FfnEnd ple_layer(int l, int rows);
     void dproduct(const Mat& m, const float* x, int64_t ld_x, float* y, bool row_scales = false);
     void draft_chain(int n);
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
