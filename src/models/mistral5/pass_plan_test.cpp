@@ -7,11 +7,19 @@
 
 namespace {
 using basalt::models::mistral5::pass_chunks;
+using basalt::models::mistral5::staging_need;
 
 int failures = 0;
 void expect(int got, int want, const char* what) {
     if (got != want) {
         std::printf("FAIL: %s: %d chunks, expected %d\n", what, got, want);
+        ++failures;
+    }
+}
+
+void expect_mib(uint64_t got, uint64_t want, const char* what) {
+    if (got != want) {
+        std::printf("FAIL: %s: %llu MiB, expected %llu\n", what, (unsigned long long) got, (unsigned long long) want);
         ++failures;
     }
 }
@@ -77,6 +85,26 @@ int main() {
                 if (pass_chunks(rows, R, cap, tail, W) < 1) {
                     std::printf("FAIL: no chunk for %d rows, %d slots, tail %d\n", rows, cap, tail);
                     ++failures;
+                }
+    // the staging is one block: a loan and the memory beside it that hold it only together do not fit it (MiB, a floor of 512)
+    expect_mib(staging_need(3900, 3950, 2300, 512, 3500), 1650 + 3500, "2.2 GiB lent, 1.6 GiB beside: the loan grows to the staging");
+    expect_mib(staging_need(3900, 1650, 0, 512, 3500), 1650 + 3500, "nothing lent yet: the first lend holds the staging");
+    expect_mib(staging_need(3900, 5200, 3550, 512, 3500), 5150, "the loan holds the staging: what is there (5200) is enough");
+    expect_mib(staging_need(3900, 4000, 0, 512, 3500), 3900, "no loan: free memory holds the staging");
+    expect_mib(staging_need(3900, 4100, 1000, 512, 3500), 3900, "the memory beside a small loan holds the staging with the floor's");
+    expect_mib(staging_need(7000, 1650, 0, 512, 3500), 7000, "wide buffers ask for more than the staging");
+    expect_mib(staging_need(600, 700, 0, 512, 0), 600, "no expert off the card, no staging");
+    // a prompt fits when the sum holds the need and one of the two blocks the staging, and only then
+    for (uint64_t need = 500; need <= 9000; need += 170)
+        for (uint64_t avail = 0; avail <= 9000; avail += 230)
+            for (uint64_t loan = 0; loan <= avail; loan += 190)
+                for (uint64_t staging = 0; staging <= need; staging += 410) {
+                    const bool fits = avail >= staging_need(need, avail, loan, 512, staging);
+                    if (fits != (avail >= need && (loan >= staging || avail - loan + 512 >= staging))) {
+                        std::printf("FAIL: need %llu, avail %llu, loan %llu, staging %llu: fits %d\n", (unsigned long long) need,
+                                    (unsigned long long) avail, (unsigned long long) loan, (unsigned long long) staging, (int) fits);
+                        ++failures;
+                    }
                 }
     if (failures == 0) std::printf("mistral5_pass_plan_test: all passed\n");
     return failures == 0 ? 0 : 1;
