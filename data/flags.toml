@@ -489,6 +489,9 @@ vision.doc = {type = "`off`, `dynamic`, `cpu`, GPU number", default = "`off`", t
 vision-exe.flag = {value = "PATH", scope = "entry"}
 vision-exe.help = "custom path to the basalt-vision executable for a sidecar --vision (cpu or a GPU number); default: basalt-vision beside the engine binary"
 vision-exe.doc = {type = "path", default = "none", text = "The sidecar encoder executable of a GPU-number or `cpu` `vision`. Default: `basalt-vision` (with the engine's suffix, `.exe` on Windows) beside the engine binary."}
+vision-cache-mib.flag = {value = "MIB", type = "int", default = 1024, scope = "entry"}
+vision-cache-mib.help = "server cache for encoded images and videos in MiB per vision encoder (default 1024, 0 disables retention)"
+vision-cache-mib.doc = {type = "MiB", default = "1024", text = "Server cache for encoded images and videos per encoder. Raise it above the combined embedding size to reuse long videos. Active requests can exceed this budget. Zero drops entries after use. With `media-cache` on, verified bytes also occupy RAM. The engine handle cache has its own limit."}
 media-cache.flag = {action = "switch", scope = "entry"}
 media-cache.help = "reuse in-memory image embeddings with --vision dynamic when the engine supports it"
 media-cache.doc = {type = "switch", default = "off", text = "With `vision` `dynamic`: an image seen before is sent to the engine as the embeddings it still holds, not encoded again, when the engine supports it."}
