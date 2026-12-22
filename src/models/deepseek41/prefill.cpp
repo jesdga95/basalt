@@ -697,8 +697,7 @@ private:
             ~Close() { s->finish_reads(*r); }
         } close_reads{this, &cur};
         const bool measure_engram = m_.cluster_wide_prefill() && !en.layers.empty() && !embd;
-        ngram::ReaderStats engram_before;
-        if (measure_engram) engram_before = m_.engram_reader().snapshot();
+        const auto engram_before = measure_engram ? m_.engram_reader().snapshot() : ngram::ReaderStats{};
         double engram_submit_ms = 0;
         if (!en.layers.empty() && !embd) {
             const auto submit_at = std::chrono::steady_clock::now();
@@ -854,17 +853,15 @@ private:
                 } else {
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
-                if (m_.cluster_wide_prefill()) {
-                    if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K,
-                                                       cd.moe, (int)n, st, err) ||
-                        !cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
-                } else if (cd.ffn) {
+                if (cd.ffn && !m_.cluster_wide_prefill()) {
                     if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {
                     if (!op_[card]->routed_experts_batch(il, pos0 + r1, Tf, nx, cd.ids, cd.rw, K, cd.moe, (int) n, st, err)) return fail(err);
-                    if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
+                    if (cd.ffn) {
+                        if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
+                    } else if (!op_[card]->shared_expert_batch(il, pos0 + r1, Tf, nx, cd.sh, (int) n, st, err)) return fail(err);
                 }
                 dump_rows("ffn_moe_out", il, pos0 + r1, Tf, cd.moe, n, card);
                 dump_rows("ffn_shexp", il, pos0 + r1, Tf, cd.sh, n, card);
