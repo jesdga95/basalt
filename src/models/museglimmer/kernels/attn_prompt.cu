@@ -119,7 +119,9 @@ __device__ __forceinline__ void stage_kv_to_fp16_body(const uint8_t* __restrict_
     const uint8_t* src = (by ? v_in : k_in) + cell * (by ? v_cs : k_cs);
     __half* dst = (by ? v_out : k_out) + ch * HD + 8 * g8;
     uint4 out;
-    if constexpr (KF == (int) KvType::N4) {
+    if constexpr (KF == (int) KvType::F16) {
+        out = *reinterpret_cast<const uint4*>(src + h * HD * 2 + 16 * g8);
+    } else if constexpr (KF == (int) KvType::N4) {
         constexpr int kRowB = HD / 2;
         const uint32_t codes = *reinterpret_cast<const uint32_t*>(src + h * kRowB + 4 * g8);
         const uint8_t sc = src[n_kv * kRowB + h * (HD / kKvGroup4) + (g8 >> 1)];
@@ -647,8 +649,9 @@ void attn_prompt(const AttnPrompt& p, int rows, void* stream) {
     a.q = p.q, a.pos0 = p.pos0, a.gate = p.gate, a.ld_gate = p.ld_gate, a.sh = p.sh, a.kv = p.kv, a.out = p.out;
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr int F16 = (int) KvType::F16, I8 = (int) KvType::I8, F8 = (int) KvType::F8, N4 = (int) KvType::N4;
-    if (p.kv_type == KvType::F16) launch<F16, 48, 3>(a, rows, G, st);
-    else if (p.kv_type == KvType::I8) {
+    if (p.kv_type == KvType::F16) {
+        if (!try_launch_staged<F16, 48, 3>(p, a, rows, G, st)) launch<F16, 48, 3>(a, rows, G, st);
+    } else if (p.kv_type == KvType::I8) {
         if (!try_launch_staged<I8, 32, 5>(p, a, rows, G, st)) launch<I8, 32, 4, 3>(a, rows, G, st);
     } else if (p.kv_type == KvType::N4) {
         if (!try_launch_staged<N4, 32, 5>(p, a, rows, G, st)) launch<N4, 32, 4, 3>(a, rows, G, st);

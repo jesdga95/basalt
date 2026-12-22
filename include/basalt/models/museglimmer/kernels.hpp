@@ -172,6 +172,20 @@ struct TreeCompact {
     int len = 0;
 };
 void tree_compact(const TreeCompact& t, void* stream);
+/// Stages contiguous global KV cells `[0..last]` (K and V) from host NUMA VMM into device VRAM staging buffers before
+/// `attn_decode`, reading `last` on-device from `pos` (or `tree[0] + rows - 1`).
+struct StageHostKv {
+    const void* k_src = nullptr;
+    const void* v_src = nullptr;
+    void* k_dst = nullptr;
+    void* v_dst = nullptr;
+    int64_t cell_bytes = 0;   ///< multiple of 16
+    const int32_t* pos = nullptr;
+    int rows = 0;
+    const int32_t* tree = nullptr;
+    int64_t max_cells = 0;
+};
+void stage_host_kv(const StageHostKv& s, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
 
