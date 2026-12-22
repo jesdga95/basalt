@@ -237,7 +237,8 @@ int split_parity(bool bench) {
                     SamplerParams prev = pv;
                     for (int k : {32, 33, 64, 1}) {
                         prev.top_k = k;
-                        sample_tokens_split(v, d_l, k == 33 ? 1 : T, nv, nullptr, 0, prev, d_o[v], d_q, 0, d_p[v], s);
+                        sample_tokens_split(v, d_l, k == 33 ? 1 : T, nv, pen ? d_h : nullptr, pen ? H : 0,
+                                            prev, d_o[v], nullptr, 0, nullptr, s);
                     }
                 }
                 sample_tokens_split(v, d_l, T, nv, pen ? d_h : nullptr, pen ? H : 0, pv, d_o[v], d_q, T, d_p[v], s);
