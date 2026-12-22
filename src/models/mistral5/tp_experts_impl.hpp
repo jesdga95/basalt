@@ -5,12 +5,15 @@
 #include "models/mistral5/tp_experts.hpp"
 
 #include "models/mistral5/tp_experts_sparse.hpp"
+#include "models/mistral5/tp_peer_route.hpp"
 #include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/peer_experts.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/tier_policy.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -123,6 +126,10 @@ struct TpExpertStore::Impl {
     bool sparse_down_on = false;
     size_t down_off = 0, down_bytes = 0;
     std::unique_ptr<cpu::ExpertPool> pool;
+    std::vector<std::unique_ptr<core::PeerExperts>> peers;
+    std::vector<int> layer_peer;
+    std::vector<std::vector<int32_t>> peer_kinds;
+    kernels::NativeExpertLayout peer_L{};
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
@@ -139,6 +146,8 @@ struct TpExpertStore::Impl {
             { std::lock_guard<std::mutex> lk(nap_mu); nap_cv.notify_all(); }
             server.join();
         }
+        for (auto& pr : peers) if (pr) pr->close();
+        peers.clear();
         for (int r = 0; r < 2; ++r) {
             const core::OnDevice on(dev[r]);
             if (copy_st[r]) cudaStreamSynchronize(copy_st[r]), cudaStreamDestroy(copy_st[r]);
@@ -388,7 +397,7 @@ struct TpExpertStore::Impl {
             for (const int e : uniq) {
                 const size_t idx = (size_t) l * NE + e;
                 core::policy::count_look(looks[idx]);
-                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && pinned[(size_t) l] &&
+                if (owner[idx] == kCpu && !cfg.diag_tier_frozen && peers.empty() && pinned[(size_t) l] &&
                     core::policy::count_use(uses[idx], kAdmitUses))
                     cand.push_back(e);
             }
@@ -423,12 +432,37 @@ struct TpExpertStore::Impl {
         const int n_pairs = rows * k;
         for (int p = 0; p < n_pairs; ++p)
             ids_snap[(size_t) p] = std::atomic_ref<int32_t>(ids_m[p]).load(std::memory_order_relaxed);
+        const int np = (int) peers.size();
+        uint64_t peer_active_mask = 0;
+        if (np > 0) {
+            if ((int) peer_kinds.size() < np) peer_kinds.resize((size_t) np);
+            for (int pi = 0; pi < np; ++pi) {
+                if ((int) peer_kinds[(size_t) pi].size() < n_pairs) peer_kinds[(size_t) pi].resize((size_t) n_pairs, 0);
+                std::fill(peer_kinds[(size_t) pi].begin(), peer_kinds[(size_t) pi].begin() + n_pairs, 0);
+            }
+        }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
         int nj = 0;
         for (int p = 0; p < n_pairs; ++p) {
             const int e = ids_snap[(size_t) p], r = p / k;
-            if (e < 0 || e >= NE || on_gpu[base + e]) continue;
+            if (e < 0 || e >= NE) continue;
+            int pi_hit = -1;
+            if (!on_gpu[base + e]) {
+                for (int pi = 0; pi < np; ++pi) {
+                    if (peers[(size_t) pi] && peers[(size_t) pi]->has(layer, e)) {
+                        pi_hit = pi;
+                        break;
+                    }
+                }
+            }
+            const TpExpertSource src = tp_peer_resolve_source(on_gpu[base + e] ? uint8_t{0} : kCpu, pi_hit);
+            if (src != TpExpertSource::PeerCard && src != TpExpertSource::CpuRam) continue;
+            if (src == TpExpertSource::PeerCard) {
+                peer_kinds[(size_t) pi_hit][(size_t) p] = 2;
+                peer_active_mask |= (1ull << pi_hit);
+                continue;
+            }
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -440,10 +474,23 @@ struct TpExpertStore::Impl {
             job.out[job.nt++] = out_m + (size_t) p * width;
             quant[(size_t) r] = 1;
         }
-        const cpu::NativeFmt& f = fmt[(size_t) layer];
-        for (int r = 0; r < rows; ++r)
-            if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * act_stride);
-        if (nj > 0 && pool->start_split_multi_native(f, jobs.data(), nj)) pool->finish_split_multi_native();
+        std::string perr;
+        for (int pi = 0; pi < np; ++pi) {
+            if (!(peer_active_mask & (1ull << pi))) continue;
+            if (!peers[(size_t) pi]->launch_layout(layer, peer_L, x_m, ids_snap.data(), rows, k,
+                                                   peer_kinds[(size_t) pi].data(), perr, out_m))
+                fail("tp2 peer launch: " + perr);
+        }
+        if (nj > 0) {
+            const cpu::NativeFmt& f = fmt[(size_t) layer];
+            for (int r = 0; r < rows; ++r)
+                if (quant[(size_t) r]) cpu::native_quant_act(f, x_m + (size_t) r * width, acts + (size_t) r * act_stride);
+            if (pool->start_split_multi_native(f, jobs.data(), nj)) pool->finish_split_multi_native();
+        }
+        for (int pi = 0; pi < np; ++pi) {
+            if (!(peer_active_mask & (1ull << pi))) continue;
+            if (!peers[(size_t) pi]->finish(out_m, perr)) fail("tp2 peer finish: " + perr);
+        }
     }
 
     void serve() {
