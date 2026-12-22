@@ -1,4 +1,4 @@
-// src/models/qwen4exp/serve/vision.cpp - pictures on Flash-Next's slots: the encoder on the expert cache's lent tail, the
+// src/models/qwen4exp/serve/vision.cpp - pictures on Flash-Next's slots: the encoder on free VRAM or lent cache slots, the
 // pictures' rows through the prompt path, and every slot's own rows of the image position table.
 //
 // The rope kernels read a cell's (t, h, w) from one table (basalt/kernels/mrope.hpp).  It holds an identity range, which
@@ -16,6 +16,7 @@
 #include "image_refusal.hpp"
 #include "session.hpp"
 
+#include <cmath>
 #include <cstring>
 
 namespace basalt::models::qwen4exp::serve {
@@ -261,7 +262,35 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
 
 // ---- the encoder
 
-// The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
+// Tensor mode keeps both halves of every expert resident. Sample the second card after the last startup allocation.
+void Engine::state_tp_vision_room() const {
+    if (!tp.active || !o.vision_in_engine) return;
+    const basalt::core::OnDevice on_vis(tp.dev);
+    size_t free_b = 0, total_b = 0;
+    if (const cudaError_t status = basalt::core::gpu_mem_info(&free_b, &total_b); status != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d free VRAM query failed (%s)", tp.dev,
+                          cudaGetErrorString(status));
+        return;
+    }
+    const auto geo = vision_geometry();
+    const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
+    const int fit = tensor_image_tokens(free_b, geo.min_tokens, geo.max_tokens, bytes);
+    if (fit == geo.max_tokens) return;
+    if (!fit) {
+        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %.0f MiB free at startup, even a %d-token "
+                          "image needs %.0f MiB. Lower --max-running or --max-context",
+                          tp.dev, (double) free_b / 1048576.0, geo.min_tokens, (double) bytes(geo.min_tokens) / 1048576.0);
+        return;
+    }
+    const int side = (int) std::sqrt((double) fit) * geo.patch * geo.merge;
+    basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %.0f MiB free at startup, %.0f MiB needed for "
+                      "%d image tokens. Estimated limit %d tokens (%dx%d square). Lower --max-running or --max-context",
+                      tp.dev, (double) free_b / 1048576.0, (double) bytes(geo.max_tokens) / 1048576.0,
+                      geo.max_tokens, fit, side, side);
+}
+
+// Outside tensor mode the encoder works in the last slots of the expert cache: the experts there are marked
 // missing meanwhile, and vis_detach gives each its expert back from RAM or the mapped experts file.
 bool Engine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
@@ -280,7 +309,7 @@ bool Engine::vis_attach(int64_t tokens, std::string& e) {
         if (cudaMalloc(&buf, bytes) != cudaSuccess) {
             (void) cudaGetLastError();
             e = "TP=2 dynamic vision: could not allocate " + std::to_string((long long) (bytes >> 20)) +
-                " MiB on CUDA" + std::to_string(tp.dev);
+                " MiB on CUDA" + std::to_string(tp.dev) + ". Use a smaller image or lower --max-running or --max-context";
             return false;
         }
         std::string eerr;
