@@ -14,19 +14,35 @@ int main() {
     constexpr int64_t GiB = 1ll << 30;
     constexpr int64_t MiB = 1ll << 20;
     const auto wb = [](int rows) -> int64_t {
-        return (int64_t) std::max(0, rows - basalt::kernels::kVerifySegMaxT) * (6ll << 20);
+        return (int64_t) std::max(0, rows - basalt::kernels::kSegMaxT) * (6ll << 20);   // a segment is the free base
     };
 
     // Solo: never expands past solo spec rows
     check(auto_window_rows(0, 8, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8, "solo (batch=0) stays at spec");
     check(auto_window_rows(1, 8, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8, "solo (batch=1) stays at spec");
+    // A wide solo --spec keeps its rows only while every expert stays resident beside the wider arena
+    check(auto_window_rows(0, 32, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8,
+          "solo wide spec falls back to the fused ceilings' width when experts spill");
+    check(auto_window_rows(1, 32, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8,
+          "single-slot wide spec falls back to the fused ceilings' width when experts spill");
+    check(auto_window_rows(0, 32, 8, false, false, 25 * GiB, 19 * GiB, wb) == 32, "full-resident card keeps the wide spec");
+    check(auto_window_rows(0, 32, 8, false, false, 19 * GiB + 20 * MiB, 19 * GiB, wb) == 16,
+          "wide solo spec steps down to the widest rows that keep every expert resident");
+    check(auto_window_rows(0, 32, 8, false, false, 19 * GiB + 50 * MiB, 19 * GiB, wb) == 24,
+          "wide solo spec steps by the glue tile's rows (24 between 32 and 16)");
+    check(auto_window_rows(0, 32, 8, false, false, 11 * GiB, 18 * GiB, wb, 8 * GiB) == 32,
+          "a peer's expert tier counts as resident room for the wide solo spec");
+    check(auto_window_rows(0, 32, 8, false, false, 11 * GiB, 18 * GiB, wb, 7 * GiB) == 16,
+          "a peer's expert tier shrinks the solo wide spec only as far as every expert still fits");
+    check(auto_window_rows(1, 32, 8, false, true, 11 * GiB, 18 * GiB, wb) == 32,
+          "a layer split keeps the wide solo spec (its per-stage cache is budgeted separately)");
 
     // Full-resident card: takes full want when it fits
     check(auto_window_rows(32, 8, 8, true, false, 25 * GiB, 19 * GiB, wb) == 256,
           "full-resident card takes 256 rows");
     // Borderline full-resident card: never displaces experts to grow past min_floor
-    check(auto_window_rows(4, 8, 8, true, false, 19 * GiB + 20 * MiB, 19 * GiB, wb) == 8,
-          "borderline full-resident keeps min_floor (8) so every expert stays in VRAM");
+    check(auto_window_rows(4, 8, 8, true, false, 19 * GiB + 20 * MiB, 19 * GiB, wb) == 16,
+          "borderline full-resident keeps one segment so every expert stays in VRAM");
     check(auto_window_rows(4, 8, 8, true, false, 19 * GiB + 60 * MiB, 19 * GiB, wb) == 16,
           "full-resident steps up to widest multiple fitting every expert (16)");
 
@@ -57,12 +73,12 @@ int main() {
     check(auto_window_rows(3, 4, 8, true, false, 11 * GiB, 18 * GiB, wb) == 12, "3 slots x spec=4 caps at 12 rows");
 
     // Tight VRAM guard: counts extra arena bytes against remaining expert-cache VRAM at min_floor
-    check(auto_window_rows(4, 8, 8, true, false, 500 * MiB, 18 * GiB, wb) == 8,
+    check(auto_window_rows(4, 8, 8, true, false, 500 * MiB, 18 * GiB, wb) == 16,
           "tiny available VRAM stays at min_floor");
     const auto wb_full = [](int rows) -> int64_t {
-        return 100 * MiB + (int64_t) std::max(0, rows - basalt::kernels::kVerifySegMaxT) * (6ll << 20);
+        return 100 * MiB + (int64_t) std::max(0, rows - basalt::kernels::kSegMaxT) * (6ll << 20);   // the step is one segment
     };
-    check(auto_window_rows(4, 8, 8, true, false, 800 * MiB, 18 * GiB, wb_full) == 8,
+    check(auto_window_rows(4, 8, 8, true, false, 800 * MiB, 18 * GiB, wb_full) == 16,
           "non-zero base arena subtracted before applying tiny-VRAM budget");
     check(auto_window_rows(4, 8, 8, true, false, 1024 * MiB, 18 * GiB, wb_full) == 16,
           "partial-resident steps down to highest affordable row count");

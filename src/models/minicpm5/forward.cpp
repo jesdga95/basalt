@@ -110,7 +110,7 @@ template<int N> void Model::routed(int block, int n, Groups<N>* plans) {
     try {
         tiles(0, n, plans[0]);
         if (fetched) {
-            tier->await_fetch(stream);
+            if (!tier->await_fetch(stream, err)) throw std::runtime_error(err);
             tiles(1, n, plans[1]);
             tier->release_fetch(stream);
         }

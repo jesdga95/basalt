@@ -12,9 +12,9 @@ int SessionRuntime::init_before_input() {
     // one policy for the solo windows and one for the batch windows, whose rounds cost differently; --reproducible
     // prices the windows by the prior shape alone, so the picks follow the drafts' outcomes
     const double off_card = session().off_card_expert_share();
-    policy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    bpolicy.emplace(session().max_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
-    if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+    policy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+    bpolicy.emplace(session().max_lookup_window(), 0.03, session().timed_windows() && !o.reproducible, off_card);
+    if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);
         slot_sampling.resize((size_t) o.batch);

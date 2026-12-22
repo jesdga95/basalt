@@ -1,0 +1,37 @@
+{
+  "submitter": "HCube00",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "GB10",
+      "vram_gib": 122,
+      "power_w": 140,
+      "h2d_gbps": 59.2,
+      "sm_mhz": 2541
+    }
+  ],
+  "ram_gib": 122,
+  "cpu": "10x Cortex-A725 + 10x Cortex-X925, 20 cores",
+  "ram_gbps": 105.7,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7234.7,
+  "prefill_64k_tps": 7005.7,
+  "decode_tps": 216.8,
+  "decode_conv_tps": 132.7,
+  "decode_struct_tps": 283.3,
+  "decode_prose_tps": 104.8,
+  "accept_conv_pct": 60.0,
+  "accept_struct_pct": 92.4,
+  "accept_prose_pct": 52.4,
+  "draft_len_conv": 3.1,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.0,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "ASUS Ascent GX10 (GB10, sm_121), 128 GB unified LPDDR5X; power_w = SoC TDP per NVIDIA datasheet (NVML reports GPU-only); ple-io direct; Basalt v0.10.0."
+}

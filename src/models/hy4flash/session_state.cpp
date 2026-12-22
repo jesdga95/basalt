@@ -34,6 +34,24 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const int cards = split_ ? 2 : 1;
+    std::array<core::KvCardNeed, 2> need{};
+    for (int c = 0; c < cards; ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pk_[(size_t) c];
+        uint64_t grow = positions > backed_ ? pk.growth(positions) : 0;
+        if (positions > backed_ && backed_ == 0 && m_.dfly() && c == m_.head_card() && pk.unmapped() == 0)
+            grow += m_.drafter_bytes();
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        need[(size_t) c] = {grow, shared.pool.free(), other->pk_[(size_t) c].pool_held()};
+    }
+    return core::kv_pool_fits_after(need.data(), (size_t) cards);
+}
+
 // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
 uint64_t Session::kv_room_wanted(int64_t) {
     const core::OnDevice on(m_.device());

@@ -62,8 +62,9 @@ struct Shared {
     void* act = nullptr;                                                 // wgemm activations
     void* act_h = nullptr;                                               // the SwiGLU's bf16 rows for the down product
     wg::Workspace ws;                                                    // the products' split-K sums
+    StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
-    float* hraw = nullptr;                                               // the head's rows [R][vocab rows]
+    float* hraw = nullptr;                                               // raw head rows, reused by the drafter
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
@@ -119,6 +120,8 @@ protected:
     // a split runs its windows' graphs itself, one a card (split_window)
     bool batch_captured() const override { return !m_.cut().split(); }
     void batch_take(const model::BatchView& v, int i) override;
+    bool batch_draw_together(const model::BatchView& v) override;
+    bool batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) override;
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
@@ -148,6 +151,22 @@ public:
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
+    int max_lookup_window() const override { return max_window() == kRows ? m_.verify_rows() : max_window(); }
+    bool draft_on_admission() const override { return alone() && ds_ && !m_.cut().split(); }
+    bool skip_draft_for_series(int rows) const override {
+        return (rows == 2 * kRows || rows == kLookupRows) && rows <= max_lookup_window();
+    }
+    int window_limit(int64_t pos) const override {
+        if (max_lookup_window() <= kRows) return 0;
+        // The next neural window already needs its pages. Check the same budget before that
+        // reservation, when deciding whether a full lookup can replace the draft pass.
+        const auto& kv = pooled_[0];
+        const uint64_t wide = kv.growth(pos + kLookupRows);
+        if (!wide) return 0;
+        const uint64_t budget = kv.growth(pos + kRows);
+        if (wide <= budget) return 0;
+        return kv.growth(pos + 2 * kRows) <= budget ? 2 * kRows : kRows;
+    }
     // prompt lookup and grammar drafts: any window's rows verify alike
     bool copy_drafts() const override { return max_window() > 1; }
     // drafter.cpp: the block drafter's drafts after `anchor`, the token at `pos`
@@ -177,9 +196,12 @@ public:
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
+    // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
+    int64_t checkpoint_lag_rows() const override { return kChunk; }
     std::vector<CardKv> kv_by_card() const override;
     std::vector<CardKv> kv_unmapped_by_card() const override;
 

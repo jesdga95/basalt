@@ -12,6 +12,7 @@
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "pretok_cased.hpp"
 #include "unicode_flags.hpp"
 
 // The Qwen pre-tokenizer is shared (the tokenizer library); the others belong to the models this build contains.
@@ -113,6 +114,19 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
     CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, {}, ids, err));
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
+    // A literal can cross into a plain span. A skipped span is still part of the BPE run.
+    CHECK(t.encode("ab<usr><usr>", true, {{0, 1}, {3, 7}}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 262, 262}));
+    // An ignored control literal still consumes its overlapping user literal when controls are enabled.
+    {
+        Tokenizer overlap;
+        overlap.set_pretokenize(kQwen35);
+        CHECK(overlap.load(R"({"!":0,"<":1,"x":2,">":3,"!<x>":4,"<x>":5})", "", "[1,1,1,1,3,4]", err));
+        CHECK(overlap.encode("!<x><x>", true, {{0, 1}}, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{0, 1, 2, 3, 5}));
+        CHECK(overlap.encode("!<x><x>", false, {{0, 1}}, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{0, 5, 5}));
+    }
     // plain-span edge cases: unsorted, overlapping, adjacent, empty and reversed spans match brute-force skip
     {
         const std::string ptxt = "<|ctl|>a<|ctl|>b<usr>c<|ctl|>d<usr>";
@@ -192,6 +206,17 @@ void synthetic() {
         const uint16_t* tbl = basalt::program::tokenizer::cpt_flag_table();
         for (uint32_t c = 0; c < 128; ++c) CHECK(basalt::program::tokenizer::kAsciiFlags[c] == tbl[c]);
     }
+}
+
+void cased_digits() {
+    using basalt::program::tokenizer::pretok_cased;
+    // Count digits by code point, emit byte offsets and restart after punctuation.
+    const std::string text = "12\xD9\xA3" "4567.12345";
+    std::vector<size_t> ends;
+    pretok_cased(text.data(), text.size(), ends, {false, true});
+    CHECK((ends == std::vector<size_t>{1, 5, 8, 9, 11, 14}));
+    pretok_cased(text.data(), text.size(), ends, {true, false});
+    CHECK((ends == std::vector<size_t>{4, 7, 8, 9, 12, 14}));
 }
 
 void sentencepiece() {
@@ -812,6 +837,7 @@ void memo_and_map_edges() {
 
 int main(int argc, char** argv) {
     synthetic();
+    cased_digits();
     sentencepiece();
     glm4_pieces();
     std::vector<size_t> ends;

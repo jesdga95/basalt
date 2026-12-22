@@ -1,9 +1,5 @@
-// tests/kernels/expert_plan_cards_test.cpp - moe_plan (expert_plan.hpp) with more than 1,024 pairs and 512 experts, on every card in turn.
-//
-// The 512-expert plan kernel needs a shared-memory limit above the default once its pairs pass 1,024 (the limit is set per
-// card, not per process). Every card is planned with 128 rows of 10 routed experts and the plan checked against the choices
-// on the CPU: the groups are the used experts, a group's entries are the pairs that chose it in row order, every pair is
-// in exactly one group, and the token row of an entry is its pair's row. Needs two cards; skips with fewer.
+// tests/kernels/expert_plan_cards_test.cpp - check moe_plan and stable moe_sort on each visible card. The long case needs the higher
+// shared-memory limit on each card independently. Short cases cover partial warps and experts off the card.
 #include "basalt/kernels/expert_plan.hpp"
 
 #include <cuda_runtime.h>
@@ -14,18 +10,18 @@
 #include <exception>
 #include <numeric>
 #include <random>
-#include <set>
 #include <vector>
 
 namespace {
 
-constexpr int kRows = 128, kUsed = 10, kExperts = 512, kPairs = kRows * kUsed;
+constexpr int kUsed = 10;
 constexpr unsigned long long kBlob0 = 0x10000, kBlobStep = 0x100;
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { std::printf("CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); return 1; } } while (0)
 
 // One card: plan, copy back, compare. Returns the number of failures.
 int plan_on(int dev, const std::vector<int32_t>& ids, const std::vector<unsigned long long>& blobs) {
+    const int kPairs = (int) ids.size(), kRows = kPairs / kUsed, kExperts = (int) blobs.size();
     CK(cudaSetDevice(dev));
     int32_t *d_ids, *d_start, *d_ng, *d_dst, *d_tok;
     unsigned long long *d_blobs, *d_ptr;
@@ -55,46 +51,130 @@ int plan_on(int dev, const std::vector<int32_t>& ids, const std::vector<unsigned
     CK(cudaMemcpy(ptr.data(), d_ptr, ptr.size() * sizeof(unsigned long long), cudaMemcpyDeviceToHost));
     cudaFree(d_ids); cudaFree(d_blobs); cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
 
-    int bad = 0;
-    const std::set<int32_t> used(ids.begin(), ids.end());
-    const int last = std::clamp<int>(ng, 0, kPairs);   // a plan that is wrong must not be read past its arrays
-    if (ng != (int32_t) used.size() || start[0] != 0 || start[last] != kPairs) {
-        std::printf("card %d: %d groups (want %zu), entries %d (want %d)\n", dev, ng, used.size(), start[last], kPairs);
-        return 1;
-    }
-    std::vector<char> seen(kPairs, 0);
-    for (int g = 0; g < ng; ++g) {
-        const int e = (int) ((ptr[g] - kBlob0) / kBlobStep);
-        for (int i = start[g]; i < start[g + 1]; ++i) {
-            const int p = dst[i];
-            if (p < 0 || p >= kPairs || seen[p] || ids[p] != e || tok[i] != p / kUsed || (i > start[g] && dst[i - 1] >= p)) { ++bad; continue; }
-            seen[p] = 1;
+    // Check every group in expert order, including both sentinels after the last group.
+    int bad = 0, groups = 0, at = 0;
+    for (int e = 0; e < kExperts; ++e) {
+        if (!blobs[e]) continue;
+        const int before = at;
+        for (int i = 0; i < kPairs; ++i) {
+            if (ids[i] != e) continue;
+            if (dst[at] != i || tok[at] != i / kUsed) ++bad;
+            ++at;
+        }
+        if (at > before) {
+            if (start[groups] != before || ptr[groups] != blobs[e]) ++bad;
+            ++groups;
         }
     }
-    if (bad) std::printf("card %d: %d entries out of place\n", dev, bad);
+    if (ng != groups || start[groups] != at || start[groups + 1] != at) ++bad;
+    if (bad) std::printf("card %d: %d experts, %d pairs, %d mismatches\n", dev, kExperts, kPairs, bad);
     return bad ? 1 : 0;
+}
+
+// Compare all output slots against a stable host grouping. Leave a guard word
+// after each range and check that masked tails and omitted expert IDs stay untouched.
+int sort_on(int dev, int rows, int k, int ne, const std::vector<int32_t>& ids) {
+    using namespace basalt::kernels;
+    CK(cudaSetDevice(dev));
+    const int pairs = rows * k;
+    std::vector<std::vector<int32_t>> groups(ne);
+    for (int i = 0; i < pairs; ++i)
+        if (ids[i] >= 0) groups[ids[i]].push_back(i);
+
+    const int tok = ne + 2, dst = tok + pairs + 1, exp = dst + pairs + 1;
+    const int scratch = exp + pairs + 1;
+    const size_t count = moe_sort_scratch(pairs, ne) / sizeof(int32_t);
+    const int guard = -1;
+    std::vector<int32_t> got(scratch + count + 1, guard);
+    const size_t bytes = got.size() * sizeof(int32_t);
+    int32_t *d_ids, *d;
+    CK(cudaMalloc(&d_ids, pairs * sizeof(int32_t)));
+    CK(cudaMalloc(&d, bytes));
+    CK(cudaMemcpy(d_ids, ids.data(), pairs * sizeof(int32_t), cudaMemcpyHostToDevice));
+    int bad = 0;
+    for (bool emit : {false, true}) {
+        std::vector<int32_t> want(scratch, guard);
+        int at = 0;
+        for (int e = 0; e < ne; ++e) {
+            want[e] = at;
+            for (int i : groups[e]) {
+                want[tok + at] = i / k;
+                want[dst + at] = i;
+                if (emit) want[exp + at] = e;
+                ++at;
+            }
+        }
+        want[ne] = at;
+        CK(cudaMemset(d, 0xff, bytes));
+        try {
+            moe_sort(d_ids, rows, k, ne, d + scratch, d, d + tok, d + dst, emit ? d + exp : nullptr, nullptr);
+        } catch (const std::exception& e) {
+            std::printf("card %d: moe_sort threw: %s\n", dev, e.what());
+            ++bad;
+            break;
+        }
+        CK(cudaMemcpy(got.data(), d, bytes, cudaMemcpyDeviceToHost));
+        if (!std::equal(want.begin(), want.end(), got.begin()) || got.back() != guard) {
+            std::printf("card %d: moe_sort mismatch, %d pairs, %d experts, emit=%d\n", dev, pairs, ne, int(emit));
+            ++bad;
+        }
+    }
+    CK(cudaFree(d));
+    CK(cudaFree(d_ids));
+    return bad;
 }
 
 }  // namespace
 
 int main() {
     int cards = 0;
-    if (cudaGetDeviceCount(&cards) != cudaSuccess || cards < 2) {
-        std::printf("expert_plan_cards_test: needs two cards (found %d), skipped\n", cards);
+    if (cudaGetDeviceCount(&cards) != cudaSuccess || !cards) {
+        std::printf("expert_plan_cards_test: no card, skipped\n");
         return 77;
     }
     std::mt19937 rng(7);
-    std::vector<int32_t> ids(kPairs);
-    std::vector<int32_t> all(kExperts);
-    for (int r = 0; r < kRows; ++r) {
-        std::iota(all.begin(), all.end(), 0);
-        std::shuffle(all.begin(), all.end(), rng);
-        std::copy(all.begin(), all.begin() + kUsed, ids.begin() + r * kUsed);   // a row's choices are distinct experts
-    }
-    std::vector<unsigned long long> blobs(kExperts);
-    for (int e = 0; e < kExperts; ++e) blobs[e] = kBlob0 + kBlobStep * (unsigned long long) e;
     int fails = 0;
-    for (int dev = 0; dev < cards; ++dev) fails += plan_on(dev, ids, blobs);
-    std::printf("expert_plan_cards_test: %d cards, %d pairs, %d failures\n", cards, kPairs, fails);
+    for (int ne : {512, 256}) {
+        std::vector<int32_t> all(ne);
+        std::vector<unsigned long long> blobs(ne);
+        for (int e = 0; e < ne; ++e) blobs[e] = kBlob0 + kBlobStep * (unsigned long long) e;
+        for (int rows : {128, 4, 1}) {
+            std::vector<int32_t> ids(rows * kUsed);
+            for (int r = 0; r < rows; ++r) {
+                std::iota(all.begin(), all.end(), 0);
+                std::shuffle(all.begin(), all.end(), rng);
+                std::copy_n(all.begin(), kUsed, ids.begin() + r * kUsed);
+            }
+            if (rows == 4) {
+                std::copy_n(ids.begin(), kUsed, ids.begin() + 3 * kUsed);   // repeats across warps
+                for (int e = 0; e < ne; e += 4) blobs[e] = 0;
+            }
+            for (int dev = 0; dev < cards; ++dev) fails += plan_on(dev, ids, blobs);
+            if (rows == 1) {
+                std::fill(blobs.begin(), blobs.end(), 0);
+                for (int dev = 0; dev < cards; ++dev) fails += plan_on(dev, ids, blobs);
+            }
+        }
+    }
+    for (int pairs : {1, 31, 32, 33, 127, 128, 129, 1023, 1024, 1025, 8192 * kUsed}) {
+        const int k = pairs == 8192 * kUsed ? kUsed : 1;
+        for (int ne : {37, 512}) {
+            std::vector<int32_t> ids(pairs);
+            for (int i = 0; i < pairs; ++i)
+                ids[i] = i % 7 == 0 ? -1 : i % 3 == 0 ? ne - 1 : int(rng() % ne);
+            for (int dev = 0; dev < cards; ++dev) fails += sort_on(dev, pairs / k, k, ne, ids);
+        }
+    }
+    // The reserved and maximum prompt chunks with distinct choices within each token.
+    for (int rows : {8192, 16384}) {
+        std::vector<int32_t> prompt(rows * kUsed);
+        for (int i = 0; i < (int) prompt.size(); ++i) prompt[i] = (31 * (i / kUsed) + 7 * (i % kUsed)) % 512;
+        for (int dev = 0; dev < cards; ++dev) fails += sort_on(dev, rows, kUsed, 512, prompt);
+    }
+    for (int id : {-1, 0}) {
+        const std::vector<int32_t> ids(2049, id);
+        for (int dev = 0; dev < cards; ++dev) fails += sort_on(dev, (int) ids.size(), 1, 1, ids);
+    }
+    std::printf("expert_plan_cards_test: %d cards, %d failures\n", cards, fails);
     return fails ? 1 : 0;
 }

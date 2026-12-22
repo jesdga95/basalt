@@ -236,7 +236,7 @@ void build_min_max_int(bool has_min, int64_t min_value, bool has_max, int64_t ma
             const std::string ms = std::to_string(neg_magnitude(max_value));
             const int dl = (int) ms.length() >= decimals_left ? (int) ms.length() + 1 : decimals_left;
             out << "\"-\" (";
-            build_min_digits(ms, dl, /* top_level= */ false);
+            build_min_digits(ms, dl, /* top_level= */ true);
             out << ")";
         }
         return;

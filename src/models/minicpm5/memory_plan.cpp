@@ -72,7 +72,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     c.free = room.free;
     c.total = room.total;
     c.reserve = uint64_t(spec.vram_reserve_mib) << 20;
-    if (plan.unified) c.reserve = std::max(c.reserve, platform::ram_reserve());
+    platform::HostMemory hm;
+    const bool have_host = platform::host_available_memory(hm);
+    const uint64_t reserve = platform::ram_reserve();
+    if (plan.unified) c.reserve = std::max(c.reserve, have_host ? platform::effective_ram_reserve(hm, reserve) : reserve);
     const bool int8 = p.kv == "int8";
     plan.size.size_card(c, std::clamp<int64_t>(p.context, 1, MaxContext), int8);
     if (plan.unified) c.runtime += p.host.pinned;
@@ -92,13 +95,15 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) try {
     t.vram_floor = c.reserve;
     if (spec.expert_cache > 0) t.cap = spec.expert_cache / spec.n_layers;
     if (spec.diag_tier_vram >= 0 && (t.cap < 0 || spec.diag_tier_vram < t.cap)) t.cap = spec.diag_tier_vram;
-    platform::HostMemory hm;
-    const uint64_t available = platform::host_available_memory(hm) ? hm.pinnable : ask.host_available;
-    t.host_total = std::min(platform::total_physical_memory(), hm.cgroup_limit);
+    const uint64_t available = have_host ? hm.shared_room(true) : ask.host_available;
+    t.host_total = hm.capacity(platform::total_physical_memory()).shared_room(true);
+    t.cgroup_limit = hm.cgroup_limit;
     // On a shared pool the card runtime already includes the pinned allocation.
     t.host_buffers = (plan.unified ? 0 : p.host.pinned) + core::pin_tracking_bytes(p.host.pinned);
     t.host_available = available > t.host_buffers ? available - t.host_buffers : 0;
-    t.ram_reserve = platform::ram_reserve();
+    if (hm.cgroup_available != ~uint64_t{0})
+        t.cgroup_available = hm.cgroup_available - std::min(hm.cgroup_available, t.host_buffers);
+    t.ram_reserve = reserve;
     model::plan_tier_card(c, t, spec.n_layers, "minicpm5: insufficient space for the expert tier", p);
 } catch (const std::exception& e) {
     p.reason = std::string("minicpm5: ") + e.what();
