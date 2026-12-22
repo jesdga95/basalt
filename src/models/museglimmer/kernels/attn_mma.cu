@@ -592,6 +592,8 @@ void check_shape(const LayerShape& sh) {
 
 }  // namespace
 
+int attn_group_rows(int max_seg, int64_t keys) { return max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1; }
+
 void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     check_shape(d.sh);
     if (rows > kBatchRows) throw std::invalid_argument("museglimmer attention: rows exceed kBatchRows");
@@ -606,7 +608,7 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
         const int e = d.kv.at.n > 0 ? d.kv.at.row0[s + 1] : rows;
         if (e - b > max_seg) max_seg = e - b;
     }
-    const int rg = max_seg > kDecRows4 && keys > 4096 ? kDecRows8 : max_seg > 1 ? kDecRows4 : 1;
+    const int rg = attn_group_rows(max_seg, keys);
     int ngrp = 0;
     for (int s = 0; s < nseg; ++s) {
         const int b = d.kv.at.n > 0 ? d.kv.at.row0[s] : 0;

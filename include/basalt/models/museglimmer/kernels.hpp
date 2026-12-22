@@ -174,6 +174,9 @@ struct TreeCompact {
 void tree_compact(const TreeCompact& t, void* stream);
 size_t attn_scratch_floats(int rows, int n_head, int hd);
 void attn_decode(const Attn& a, int rows, void* stream);
+/// The rows attn_decode's blocks take together, by which it picks its kernel: from the most rows one segment has in the call
+/// and the keys' bound.
+int attn_group_rows(int max_seg, int64_t keys);
 
 /// The prompt attention: `rows` consecutive positions pos0.. of one conversation, each over the keys attn_decode gives it,
 /// read from the cache (the rows' own keys written by attn_prep first: a window layer's ring holds the window and the
