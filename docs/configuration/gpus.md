@@ -307,9 +307,9 @@ expert's rows on each, summed across the cards after each half layer. Every expe
   the settings to lower (`vram-reserve-mib`, `max-context`, `max-running`).
 - **Drafting:** DFlash 2 and `--drafter mtp` draft on the first card, whole, from the first card's rows; greedy output is the
   same with drafting on or off. `--drafter dmtp` is refused.
-- **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card sends
-  the other the FP32 half of its partial the other sums and gets back the BF16 sums of that half, in row slices that
-  overlap the next work: three bytes an element each way. The copy engines move both on either link, so the link
+- **Prompts:** each card reads every prompt token through its half of the weights. After each half layer each card packs
+  its partial's rows (12-bit codes, a BF16 scale per 32 values), sends them to the other and sums both, in row slices that
+  overlap the next work: 25/16 bytes an element each way. The copy engines move them on either link, so the link
   does not hold the cards' SMs.
 - **A failed sum:** a sum that waits more than 1 s for the other card fails its window or prompt read (its requests
   get an error), and the link is reset before the next one. The engine ends only when a card does not finish its work

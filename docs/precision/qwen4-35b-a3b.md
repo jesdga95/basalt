@@ -53,8 +53,8 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 `--gpu-mode tensor` ([GPUs](../configuration/gpus.md#tensor-mode)) splits each product between two cards and sums the halves:
 
 - **Where the sums round:** each card's half of a product stays FP32; the two are added card 0's first and rounded to BF16
-  once, where one card rounds the whole product once. A prompt half layer's sum is split by columns: each card sums its
-  half of every row and sends the other the BF16 result, so both cards hold the same bits.
+  once, where one card rounds the whole product once. In a prompt chunk each partial crosses as 12-bit codes with a BF16 scale
+  per 32 values, and both cards sum the two coded partials, so both hold the same bits.
 - **Activation scales:** a product whose input rows are split between the cards (GDN's output norm, the QSA o-projection,
   the shared expert's down product, the routed experts' down input) takes each row's int8 or FP4 scale from the whole
   row's amax, exchanged between the cards, so its codes are one card's codes.
@@ -74,6 +74,18 @@ VRAM), `--kv int8`, RTX 5090 + RTX 5060 Ti over host memory, each card listed fi
 
 The 5060 Ti alone holds about two thirds of the experts; its decode computes the rest on the CPU with 8-bit activations,
 so a 16 GB card alone is a reference on another path than tensor mode's, which holds every expert on the GPUs.
+
+The table's `k38` row was taken with FP32 and BF16 halves crossing between the cards. With the packed rows, against the BF16
+reference of the [quality suite](quality-suite.md): each conversation of 264 tokens or more read as a prompt up to its last 64
+positions, whole and cut at two thirds, and those positions scored through decode (42,414 assistant rows of 360 conversations):
+
+| | KLD mean | Top-1 |
+| --- | ---: | ---: |
+| tensor, packed rows | 0.0685 ± 0.0037 | 93.83% |
+| tensor, FP32 and BF16 halves | 0.0687 ± 0.0038 | 93.87% |
+| one 16 GB card, part of the experts in RAM | 0.0692 ± 0.0037 | 93.91% |
+
+Paired, packed rows less the halves: KLD -0.0002 ± 0.0009, top-1 -0.04 ± 0.09 points.
 
 ## Quality against BF16
 
