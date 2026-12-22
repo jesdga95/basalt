@@ -188,6 +188,8 @@ private:
     void release_done(bool wait_oldest);
     bool wait_ready(int64_t seq, std::string& err);
     bool ahead_buffers();
+    int group_copy_blobs(int64_t seq) const;
+    bool can_issue_next(int max_layer = -1) const;
     bool issue_next(std::string& err);
     bool routed_ahead(int il, int T, const float* x, const float* w, float* out, cudaStream_t st,
                       std::string& err, cudaEvent_t input_ready);
@@ -230,6 +232,7 @@ private:
         const void **w_gu = nullptr, **w_dn = nullptr;
         const void **h_w_gu = nullptr, **h_w_dn = nullptr;
         cudaEvent_t copied = nullptr, done = nullptr;
+        int64_t blob_lo = 0, blob_hi = 0;
     };
     Stage stage_[2];
     prefillp::EarlyExperts early_;
@@ -244,8 +247,13 @@ private:
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk
+    static constexpr int kAheadBlobs = prefillp::kAheadSlots * kStageExperts;
+    static constexpr int kAheadDesc = 24;
     int64_t issued_ = 0, consumed_ = 0;
-    Stage dstage_[prefillp::kAheadSlots];
+    uint8_t* ahead_pool_ = nullptr;
+    Stage dstage_[kAheadDesc];
+    int64_t ahead_blob_issued_ = 0;
+    int64_t ahead_slot_owner_[kAheadBlobs] = {};
     int32_t *tok_all_ = nullptr, *bnd_all_ = nullptr;
     // read-ahead of the experts that only the file has
     std::thread pf_th_;

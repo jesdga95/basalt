@@ -534,6 +534,7 @@ private:
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
+    void tune_share(size_t card);
     void fill_share_rates();
     // model::PeerHooks: each second card's plain slots and prompt share, the blocks dealt by the rooms they leave
     bool peer_card(size_t card, int device, std::string& err) override;
