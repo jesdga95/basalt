@@ -248,6 +248,7 @@ bool FileExpertSource::plan_cache_complement(
     bool empty_deferred = false;   // a zero-room packed plan deferred until a canonical attach has been tried
     std::string deferred_err;
     uint64_t plan_bytes = 0;   // the packed plan's bytes before budget ranking truncation
+    const int64_t lend_from_requested = lend_from_slot;   // budget ranking may clear lend_from_slot; a canonical attach still backs the requested range
     // The lend region stays in a page-locked arena too, while the complement, the swap places and the region fit the
     // budget (the roof, on the derived path); a region that would pass it shrinks below (choose_resident_room).
     // On a peer start the derived roof keeps the experts and the places alone (complement_lend_room).
@@ -291,7 +292,8 @@ bool FileExpertSource::plan_cache_complement(
             }
         if ((what_fits || synthesized_budget) && held == 0) {
             if (!allow_empty) {   // nothing to keep - the caller's plain mmap fallback, not an empty copy
-                if (explicit_budget == 0 && plan_bytes > 0 && !SharedRamRegion::env_group().empty()) {
+                if (explicit_budget == 0 && (plan_bytes > 0 || (lend_from_requested >= 0 && lend_from_requested < n_slots)) &&
+                    !SharedRamRegion::env_group().empty()) {
                     // a canonical attacher reuses the owner's region and needs no local room: defer
                     // the failure until the shared complement has been tried (enforced below)
                     empty_deferred = true;
@@ -437,7 +439,10 @@ bool FileExpertSource::plan_cache_complement(
     // A lend-only plan (packed bytes 0) is eligible too: an attacher's lend backing then costs no
     // local RAM, and an owner is still held to the budget by the over-budget fallback below.
     const bool want_adaptive = spares_want_ > 0 || xstage_cap_ > 0;
-    bool shared_canonical = !share_group.empty() && (bytes > 0 || lend || empty_deferred) && explicit_budget == 0;  // cleared by the fallbacks below
+    bool shared_canonical = !share_group.empty() &&
+                            (bytes > 0 || lend || empty_deferred ||
+                             (lend_from_requested >= 0 && lend_from_requested < n_slots)) &&
+                            explicit_budget == 0;  // cleared by the fallbacks below
     const bool share_packed =
         !share_group.empty() && bytes > 0 && explicit_budget != 0 && !want_adaptive;
     const bool sharing = shared_canonical || share_packed;
@@ -713,8 +718,12 @@ bool FileExpertSource::plan_cache_complement(
     complement_locked_ = 0;
     complement_lock_off_ = 0;
     // Canonical sharing backs every lendable slot, whatever the packed plan kept; a fallback keeps the packed counts.
+    // Budget ranking may have cleared lend_from_slot: the requested range still counts when canonical backs it.
     complement_lent_slots_ = shared_canonical && complement_shared_.valid()
-                                 ? (lend ? n_slots - lend_from_slot : 0)
+                                 ? (lend ? n_slots - lend_from_slot
+                                         : (lend_from_requested >= 0 && lend_from_requested < n_slots
+                                                ? n_slots - lend_from_requested
+                                                : 0))
                                  : (lend ? (backed_suffix >= 0 ? backed_suffix : n_slots - keep_from) : 0);
     // Canonical sharing backs every lendable slot, so a packed-plan victim quota no longer applies:
     // nothing it reserved is left unbacked (the quota floor and the reserved marks go with it).
