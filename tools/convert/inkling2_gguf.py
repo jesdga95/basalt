@@ -49,7 +49,7 @@ EXPERTS_PER_JOB = 16
 FLOAT_TYPES = ("F32", "BF16", "F16")
 # Expert encodings copied as stored: the engine's native expert kernels (CUDA kernels::native_expert_layout and the CPU
 # cpu::native_fmt) read them in place, gate/up and down each in its own type. Not Q2_0 gate/up: the CPU's Q2_0 gate/up
-# rows (kernels/cpu/pool.cpp native_gu_range) have no softcapped SwiGLU. Down rows are 1152 wide: 32- or 64-value blocks.
+# rows (kernels/cpu/pool_native.cpp native_gu_range) have no softcapped SwiGLU. Down rows are 1152 wide: 32- or 64-value blocks.
 STORED_GATE_UP_TYPES = frozenset({"Q8_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"})
 STORED_DOWN_TYPES = frozenset({"Q8_0", "Q2_0", "IQ4_NL"})
 # Quantized types tools/ggufq.py dequantizes (dense tensors are rounded from their values to the engine's types).
