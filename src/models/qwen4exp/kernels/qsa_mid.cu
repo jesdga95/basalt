@@ -206,6 +206,10 @@ void qsa_qproj_half(int type, const void* w, const void* x, float* y, int n_in, 
                            ncols);
         std::exit(1);
     }
+    if (type == kNativeI8Row && n_in == 2048 && ncols <= 8 && ((uintptr_t) x & 15) == 0) {
+        dense_sk_half(w, y, n_out, x, n_in, ncols, half, blocks, stream);
+        return;
+    }
     const auto s = (cudaStream_t) stream;
     switch (type) {
         case 8: launch_half<8>(w, x, y, n_in, n_out, ncols, half, blocks, s); break;
