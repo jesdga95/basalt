@@ -527,7 +527,7 @@ int main(int argc, char** argv) {
                     const float best_ap = *std::max_element(&approx[at], &approx[at] + rows);
                     for (size_t i = at; i < at + static_cast<size_t>(rows); ++i) {
                         const bool exact = std::memcmp(&d[i], &a[i], 4) == 0;
-                        depth_bad += !exact && (a[i] >= best - depth || approx[i] >= best_ap - depth - 3.99f);
+                        depth_bad += !exact && (a[i] >= best - depth || approx[i] >= best_ap - depth - 7.8f);
                         depth_bad += !exact && std::memcmp(&d[i], &b[i], 4) != 0;
                     }
                 }

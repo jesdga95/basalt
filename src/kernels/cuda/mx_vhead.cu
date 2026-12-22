@@ -27,6 +27,7 @@ constexpr float VBIN = 8.0f;         // bins per logit unit, centred on zero
 constexpr int VRESCORE = 512;        // threads of a rescoring block (16 warps)
 constexpr int VLIST = 8 * VRESCORE;  // candidate list per block (4096 rows: two 2048-row steps max)
 constexpr float VDELTA = 4.0f;       // rescored: within this of the column's 64th best (approximate) logit
+constexpr float VDEPTH_DELTA = 8.0f; // ... and within this and the caller's `depth` of the best one
 constexpr int VKEEP = 64;            // the sampler's widest narrow list
 constexpr int VTARGET = 2048;        // target disjoint tile-group maxima in the histogram (independent of SM count)
 
@@ -350,7 +351,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_kernel(const u
         }
         if (depth > 0.0f && bin > 0) {   // every row within `depth` of the best one too
             const int best = top * 32 + 31 - __clz((int) __ballot_sync(0xffffffffu, top_v > 0u));
-            bin = min(bin, max(0, best - (int) (depth * VBIN)));
+            bin = min(bin, max(0, best - (int) ((depth + VDEPTH_DELTA - VDELTA) * VBIN)));
         }
         if (lane == 0)
             vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
@@ -540,7 +541,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
         }
         if (depth > 0.0f && bin > 0) {   // every row within `depth` of the best one too
             const int best = top * 32 + 31 - __clz((int) __ballot_sync(0xffffffffu, top_v > 0u));
-            bin = min(bin, max(0, best - (int) (depth * VBIN)));
+            bin = min(bin, max(0, best - (int) ((depth + VDEPTH_DELTA - VDELTA) * VBIN)));
         }
         if (lane == 0)
             vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);

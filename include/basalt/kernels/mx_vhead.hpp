@@ -30,7 +30,7 @@ bool mx_vhead_supported(int n_in, int n_out, int ncols);
 /// y[j * ld_y, + n_out) and nothing in the gap [n_out, ld_y) is written, so one shard of a vocab-split head can
 /// write its rows straight into the full logits.  A nonzero ld_y is at least n_out and a multiple of 4; y is
 /// 16-byte aligned.
-/// `depth` (0: none): the rows within `depth` logits of the column's best are rescored too, however many beat them, for a
+/// `depth` (0: none): the rows within `depth` logits of the column's best are rescored too, with a margin of 8, for a
 /// sampler that keeps every row to that depth (min_p with no top_k: depth at least -log(min_p)).
 void mx_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
               void* scratch, void* stream, const int* col_from = nullptr, int64_t ld_y = 0, float depth = 0.0f);

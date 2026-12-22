@@ -51,7 +51,7 @@ The `mistral5` architecture (code in `src/models/mistral5`):
   beside a shared expert.
 - **Head:** the final norm and an untied output head. A one-request decode window that needs only a greedy pick, a list of
   at most 64 tokens, or a `min_p` of 0.001 or more with no `top_k` and no `top_p`, scores every row from a 2-bit copy (240 MiB
-  on the card), then exactly the rows that can be picked, with a margin of 4 logits ([precision](../precision/mistral5.md)).
+  on the card), then exactly the rows that can be picked, with a margin ([precision](../precision/mistral5.md)).
   Other requests, batch windows, log probabilities and grammar redraws read the whole head. The start skips the copy where
   the experts, or a given `--expert-cache`, would not fit beside it.
 - **Drafter:** the release's MTP block: the anchor's embedding beside the model's last state, one attention and expert
