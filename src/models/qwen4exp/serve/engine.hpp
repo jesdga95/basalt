@@ -793,7 +793,7 @@ private:
     ReadingClaims reading_claims{};    ///< the slots whose prompt read is open: a read claims its slot, the serving round reclaims the kept regions only when none is open
     // ---- a prompt chunk read beside the windows
     BesideMail mail_{};                  ///< the chunk's work that runs on the serving thread (beside_mail.hpp)
-    std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers
+    std::atomic<bool> beside_busy_{false};   ///< the chunk's worker runs the prompt path's layers, or is about to (set on the serving thread)
     std::string beside_why_ = "unset";    ///< why the last chunk read between rounds ("" beside them): logged when it changes
     /// Whether a chunk of a read beside running slots may read beside their windows: one card, every expert of every layer
     /// in its slot on the card now, the K/V on the card, no expert move in flight, the read's buffers in free memory of its own, no MTP drafter
