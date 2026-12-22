@@ -109,7 +109,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Decode** runs the resident experts on the card while the worker pool handles the remaining rows.
   With one slot, one GPU and automatic placement, spare VRAM can hold extra copies of draft experts and
   frequently missed routed experts. The main table changes only after the transfers complete. A prompt or
-  growing KV cache can reclaim the copies. A fixed expert placement disables the extra copies.
+  growing KV cache can reclaim the copies. The extra copies stay off for fixed budgets, file-backed
+  refills, integrated devices and `--reproducible`.
   A long prompt can reuse a finished staging bank to refill the drafter while the last layer runs.
   If the split buffers do not fit, the ordinary staging path stays available.
 - **Prompt staging** normally copies off-card experts two layers ahead. For a single text chunk above

@@ -11,6 +11,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -243,7 +244,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
 model::Result Session::draft_pass(int first, int n, int64_t keys) {
     std::string err;
     static_assert(kMaxDrafts < 16);
-    const uint64_t key = ((uint64_t) keys << 9) | ((uint64_t) ds_.collect << 8) | ((uint64_t) first << 4) | (uint64_t) n;
+    const uint64_t key = draft_graph_key(keys, ds_.collect, first, n);
     try {
         const bk::PdlScope pdl(true, true);
         auto it = ds_.graphs.find(key);
@@ -252,6 +253,10 @@ model::Result Session::draft_pass(int first, int n, int64_t keys) {
         } else if (ds_.direct.insert(key).second) {
             draft_chain(n, keys, first);
         } else {
+            bool stale_bucket = false;
+            for (const auto& kv : ds_.graphs)
+                if (draft_graph_keys(kv.first) != keys) { stale_bucket = true; break; }
+            if (stale_bucket && cudaStreamSynchronize(stream_) == cudaSuccess) evict_graphs(keys);
             core::CapturedGraph gr;
             if (!gr.begin(stream_, err)) return {model::Status::Error, "mistral5: the drafter: " + err};
             draft_chain(n, keys, first);

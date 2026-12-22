@@ -417,6 +417,7 @@ public:
     const std::vector<int32_t>& residency_table() const { return res_; }
     const std::vector<int32_t>& ram_table() const { return ram_idx_; }
     bool tier_failed() const { return tier_failed_; }
+    bool reads_open() const { return reads_.is_open(); }
     bool peer_compact() const { return peer_compact_; }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }

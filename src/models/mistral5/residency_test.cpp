@@ -8,7 +8,10 @@
 namespace {
 using basalt::models::mistral5::ResidencyState;
 using basalt::models::mistral5::append_batch_graph_key;
+using basalt::models::mistral5::draft_graph_key;
+using basalt::models::mistral5::draft_graph_keys;
 using basalt::models::mistral5::single_window_graph_key;
+using basalt::models::mistral5::single_window_graph_keys;
 
 int g_fail = 0;
 
@@ -153,12 +156,20 @@ int main() {
 
     // Single-window and batch key non-collision checks.
     for (int64_t keys : {int64_t{1024}, int64_t{262144}}) {
+        for (int first : {0, 1}) {
+            const uint64_t a = draft_graph_key(keys, false, first, 3);
+            const uint64_t b = draft_graph_key(keys, true, first, 3);
+            check(a != b && draft_graph_keys(a) == keys && draft_graph_keys(b) == keys,
+                  "draft bucket excludes the collection bit and continuation steps");
+        }
         for (int head : {0, 1, 16}) {
             for (int rows : {1, 4, 16}) {
                 const uint64_t a = single_window_graph_key(keys, false, head, rows);
                 const uint64_t b = single_window_graph_key(keys, true, head, rows);
                 check(a != b && ((a >> 16) & 1u) == 0 && ((b >> 16) & 1u) == 1,
                       "single-window bit 16 distinguishes residency without collision");
+                check(single_window_graph_keys(a) == keys && single_window_graph_keys(b) == keys,
+                      "single_window_graph_keys extracts exact keys bucket regardless of residency bit");
             }
         }
     }
