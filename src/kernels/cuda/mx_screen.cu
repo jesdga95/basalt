@@ -96,6 +96,28 @@ __global__ void __launch_bounds__(32) mx_screen_pick_kernel(int n_tiles, const f
     if (lane == 0 && out_logprob) *out_logprob = logf(in->prob);
 }
 
+// mx_screen_pick_kernel for one shard of a vocab-sharded head: the shard's MxScreenPartial (pick_partial), or an empty
+// shard's {0, -inf, -inf, 0} when every row is masked.
+template <bool MAPPED>
+__global__ void __launch_bounds__(32) mx_screen_pick_partial_kernel(int n_tiles, const float2* __restrict__ part,
+                                                                    const int32_t* __restrict__ map,
+                                                                    const Picked* __restrict__ in,
+                                                                    MxScreenPartial* __restrict__ out) {
+    __shared__ px::Final f;
+    pdl_launch_dependents();
+    pdl_wait();
+    const int n = in->count, lane = threadIdx.x;
+    for (int c = lane; c < n; c += 32) {
+        f.list[c] = in->list[c];
+        f.lp[c] = in->lp[c];
+        f.ex[c] = in->ex[c];
+    }
+    __syncwarp();
+    int4* o = reinterpret_cast<int4*>(out);
+    if (n > 0) px::pick_partial<MAPPED>(f, n, n_tiles, map, part, o);
+    else if (lane == 0) *o = make_int4(0, (int) 0xff800000, (int) 0xff800000, 0);
+}
+
 void check_width(int n_in, const char* what) {
     if (!mx_screen_supported(n_in)) {
         basalt::log::error("basalt", "%s: no screen for rows of %d values", what, n_in);
@@ -161,6 +183,19 @@ void launch_top1(const uint4* wq, const uint32_t* sc, const void* head, const vo
     launch_pdl(mx_screen_pick_kernel<MAPPED>, dim3(1), dim3(32), 0, s, tiles, (const float2*) part, map, pk, out_id, out_prob,
                out_logprob);
 }
+template <int N_IN, bool MAPPED>
+void launch_partial(const uint4* wq, const uint32_t* sc, const void* head, const void* x_q8_1, int n_in, int64_t n_rows,
+                    const int32_t* map, float2* cand, float2* part, Picked* pk, MxScreenPartial* out, cudaStream_t s) {
+    const int tiles = (int) px::tiles(n_rows);
+    launch_pdl(mx_screen_score_kernel<N_IN, MAPPED>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, (const px::X81*) x_q8_1,
+               (int) n_rows, map, cand, part);
+    // an all-masked shard's id goes to the partial's (the pick kernel then writes the whole partial)
+    launch_pdl(mx_screen_collect_kernel<MAPPED>, dim3(1), dim3(512), 0, s, tiles, (const float2*) cand, map, pk, &out->id);
+    native_mxfp8_mmvq_rows(head, x_q8_1, n_in, pk->list, &pk->count, kCap, 1, pk->ex, s);
+    launch_pdl(mx_screen_pick_partial_kernel<MAPPED>, dim3(1), dim3(32), 0, s, tiles, (const float2*) part, map,
+               (const Picked*) pk, out);
+}
+
 }  // namespace
 
 void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
@@ -184,6 +219,29 @@ void mx_screen_top1(const void* screen, const void* head_mxfp8, const void* x_q8
     }
 #undef MX_TOP1
     check("mx_screen_top1");
+}
+
+void mx_screen_top1_partial(const void* screen, const void* head_mxfp8, const void* x_q8_1, int n_in, int64_t n_rows,
+                            const int32_t* map, void* scratch, MxScreenPartial* out_partial, void* stream) {
+    check_width(n_in, "mx_screen_top1_partial");
+    const cudaStream_t s = (cudaStream_t) stream;
+    float2* cand = (float2*) scratch;
+    float2* part = cand + (size_t) px::tiles(n_rows) * px::kPer;
+    Picked* pk = (Picked*) ((char*) scratch + picked_at(n_rows));
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+#define MX_PART(N, M) launch_partial<N, M>(wq, sc, head_mxfp8, x_q8_1, n_in, n_rows, map, cand, part, pk, out_partial, s)
+    if (map) {
+        if (n_in == 2048) MX_PART(2048, true);
+        else if (n_in == 3072) MX_PART(3072, true);
+        else MX_PART(4096, true);
+    } else {
+        if (n_in == 2048) MX_PART(2048, false);
+        else if (n_in == 3072) MX_PART(3072, false);
+        else MX_PART(4096, false);
+    }
+#undef MX_PART
+    check("mx_screen_top1_partial");
 }
 
 }  // namespace basalt::kernels
