@@ -4,6 +4,7 @@
 
 #include "internal.hpp"
 
+#include "basalt/kernels/cvec.hpp"
 #include "basalt/kernels/gdn_prompt.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -812,6 +813,9 @@ static inline void window_layers(Model& m, int rows, float* dacc, LayerFn layer,
     size_t next_target = 0, next_tap = 0;
     for (int il = m.lb; il < m.le; ++il) {
         layer(il);
+        // a control vector (the speed projection): the layer's output is in the rows, and everything that reads them
+        // next - a drafter's features, the other card, the next layer - reads the steered residual
+        if (kernels::cvec().covers(il)) kernels::cvec_apply_bf16(b.x, il, rows, g.n_embd, s);
         if (block && next_target < bd.target_layers.size() && bd.target_layers[next_target] == il) win_tap(m, next_target++, b.x, dacc, rows, s);
         if (m.lb > 0 && next_tap < h->taps.size() && h->taps[next_tap] == il)
             kernels::copy_from_mapped((float*) (h->ret + (1 + next_tap++) * slot), (const float*) b.x, half, s);
