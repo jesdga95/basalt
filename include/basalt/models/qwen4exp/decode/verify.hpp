@@ -542,8 +542,7 @@ private:
     void size_window(int64_t n_vocab, const ModelGeometry& g, int64_t max_cells, int64_t k, int max_t);
     // lays the arena out from `base` (null: counts only) for the head of form `head_form_`; its bytes
     uint64_t carve(uint8_t* base, const ModelGeometry& g, int64_t k, int max_t);
-    /// A zero-doorbell window needs no tail. A peer-only tail yields to the host when either card lends
-    /// enough space that an expert has no GPU copy. The two modes use the same alternate graph key.
+    /// Plan a peer-only tail on the host while any expert has no copy on either card.
     bool peer_only_tail_ = false;
     bool tail_on() const { return dm_ != nullptr && !ar_on() && !(peer_only_tail_ && ar_off_); }
     bool dm_init(std::string& err);
