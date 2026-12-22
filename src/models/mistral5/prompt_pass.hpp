@@ -131,6 +131,16 @@ constexpr PromptPass joined_pass(int offered, int piece, int width, int capacity
     return ordinary;
 }
 
+// Size the full chunks first. Only their last pass may use a separate short stream.
+// pass_chunks checks the actual capacity of that stream after the width is known.
+constexpr int prompt_pass_rows(int offered, int piece, int width, int capacity, bool joined, int ride) {
+    const int tail = ride > 0 && offered > ride && offered % piece == ride ? ride : 0;
+    const int whole = offered - tail;
+    const auto plan = joined ? joined_pass(whole, piece, width, capacity)
+                             : prompt_pass(whole, piece, width, capacity);
+    return plan.rows == whole ? offered : plan.rows;
+}
+
 // A long solo read can already own many more backed cells than it has filled.
 // Fit the stream buffers for one more complete pass at the far end of that
 // allocation. Leave a full chunk untouched after the last row of both passes.

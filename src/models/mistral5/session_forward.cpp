@@ -14,6 +14,7 @@
 #include "basalt/kernels/sampler_compact.hpp"
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <cmath>
 #include <stdexcept>
@@ -60,7 +61,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             replicate_streams(embeds, rows, g_.n_embd, w_.streams, stream_);
             body(w_, rows, head, keys, true);
         } else {
-            const uint64_t key = ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+            const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
                 cold_window_ = false;
@@ -599,11 +600,12 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             } else {
                 step(route, mix, 2);
             }
-            if (fork) {   // the card's own experts beside the mixer
-                // The mapped doorbell uses latents and choices from the router. Its system
-                // fence need only precede this branch and the merge, not the first mixer.
-                const bool overlap = m_.slots() == 1 && m_.experts()->off_card() && !m_.experts()->peer();
-                const int32_t* ids = moe_route(w, b.moe, w.xr, rows, true, overlap);
+            if (fork) {
+                // With every expert on the card, run the whole routed branch beside the mixer.
+                // Otherwise route early. A solo CPU hand-off can still ring on the side stream.
+                const bool route_first = !m_.experts()->all_on_card();
+                const bool defer_send = route_first && m_.slots() == 1 && m_.experts()->off_card() && !m_.experts()->peer();
+                const int32_t* ids = route_first ? moe_route(w, b.moe, w.xr, rows, true, defer_send) : nullptr;
                 cudaEventRecord(fork_ev_, stream_);
                 cudaStreamWaitEvent(side_, fork_ev_, 0);
                 {
@@ -613,15 +615,19 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
                     } restore{stream_, side_};
                     std::swap(stream_, side_);
                     const bk::PdlScope pdl(true, true);
-                    if (overlap) decode_send(w, b.moe, rows, true, ids);
-                    decode_own(w, b.moe, rows, ids);
+                    if (route_first) {
+                        if (defer_send) decode_send(w, b.moe, rows, true, ids);
+                        decode_own(w, b.moe, rows, ids);
+                    } else {
+                        moe_start(w, b.moe, w.xr, rows, true);
+                    }
                     // Finish the routed branch on its own stream before joining the shared expert.
                     const BlockWeights* nb = bi + 1 < blocks.size() ? &blocks[bi + 1] : nullptr;
                     const Mx8* warm = !nb ? nullptr : nb->b.kind == Kind::Gdp ? &nb->gdp.in : nb->b.kind == Kind::Mlp ? &nb->up : &nb->sdsa.qkv;
                     moe_finish(w, b.moe, rows, true, w.routed, warm);
                 }
                 cudaEventRecord(join_ev_, side_);
-                if (overlap) bk::pdl_state().plain = 1;
+                if (defer_send) bk::pdl_state().plain = 1;
             } else {
                 if (!window && packed && b.b.kind == Kind::Gdp &&
                     b.gdp.in.rows == g_.gdp.conv_cols() + g_.gdp.out_cols())

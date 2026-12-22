@@ -175,6 +175,12 @@ public:
         return max_lookup_window() > max_window() && pk_.growth(pos + w_.R) != 0 ? max_window() : 0;
     }
     bool window_cold() const override { return cold_window_; }
+    // a short prompt reads as windows of kRows rows beside other requests (the rows of a session window)
+    int prompt_fold_window() const override { return kRows; }
+    int prompt_fold_rows() const override { return kRows; }
+    bool prompt_fold_with_company() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return chunk_from(); }
+    bool prompt_fold_headless() const override { return true; }
     bool copy_drafts() const override { return true; }
     int next_drafts(int fallback, int rows, int accepted) const override {
         // After a first miss, keep the next chain short. A hit lets even a narrow window grow to full width.

@@ -52,7 +52,7 @@ void rebind_win_ptrs(SlotWin& w) {
     if (w.d.proposal_rows) w.d.proposal_rows = &w.T;
     if (w.reading) {
         w.d.row_tokens = nullptr;
-        w.d.next_token = &w.out[(size_t) w.T - 1];
+        w.d.next_token = w.headless ? nullptr : &w.out[(size_t) w.T - 1];
     } else if (w.T > 1) {
         w.d.row_tokens = w.out.data();
         w.d.next_token = nullptr;

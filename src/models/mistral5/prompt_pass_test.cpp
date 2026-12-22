@@ -1,5 +1,6 @@
 // src/models/mistral5/prompt_pass_test.cpp - adjacent prompt pieces can share staging.
 #include "models/mistral5/prompt_pass.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt_cpu_plan.hpp"
 
 #include "models/mistral5/prompt_refill.hpp"
@@ -14,6 +15,23 @@ constexpr int piece = 16384, half = piece / 2;
 
 constexpr PromptPass plan(int remaining, int capacity = 5, int width = half, bool alone = true) {
     return prompt_pass(prompt_lookahead(remaining, piece, alone), piece, width, capacity);
+}
+
+// A short stream can hold the end of a joined solo read, but not an intervening full chunk.
+bool check_rides() {
+    const auto take = [](int n, int width, int cap, bool joined, int ride, int available) {
+        const int offered = prompt_pass_rows(n, piece, width, cap, joined, available ? ride : 0);
+        return std::min(offered, width * pass_chunks(offered, width, cap, available, 16));
+    };
+    return take(piece + 321, piece, 1, false, 321, 512) == piece + 321 &&
+           take(2 * piece + 4096, piece, 2, true, 4096, 4096) == 2 * piece + 4096 &&
+           take(2 * piece + 321, half, 4, false, 321, 512) == 2 * piece + 321 &&
+           take(4 * piece + 321, half, 8, true, 321, 512) == 4 * piece + 321 &&
+           take(3 * piece + 321, piece, 2, true, 321, 512) == 2 * piece &&
+           take(piece + 321, piece, 1, false, 321, 0) == piece &&
+           take(piece + 513, piece, 1, false, 513, 512) == piece &&
+           take(2 * piece, piece, 1, false, 321, 512) == piece &&
+           take(piece + 16, piece, 1, false, 0, 512) == piece;
 }
 
 static_assert(prompt_capture(9530, 9545, 0, 9545, 8192, 3, 16).rows_in(1) == 1338);
@@ -152,7 +170,7 @@ bool check_tail() {
 }  // namespace
 
 int main() {
-    if (!check_tail() || !refill_check()) return 1;
+    if (!check_tail() || !refill_check() || !check_rides()) return 1;
     int32_t bounds[513];
     PromptSet late;
     late.set();

@@ -62,11 +62,13 @@ The `mistral5` architecture (code in `src/models/mistral5`):
 ## Prompt and decode
 
 - **Prompt processing** normally switches from decode windows to chunks above 320 rows with off-card
-  experts or 32 rows with every expert on the card. Chunks have at most 16,384 rows. Adjacent chunks can
-  share one pass over the expert weights when their separate residual streams fit in memory. If one chunk cannot fit, the engine halves
-  the width and retries the extra streams at that width. A short text read may keep a ready set of
-  decode copies instead. Grouping a tail into a prompt pass can change
-  [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
+  experts or 32 rows with every expert on the card. Short reads can share batch windows with other requests.
+  A short solo read may keep a ready set of decode copies instead.
+- **Prompt passes** let adjacent chunks of up to 16,384 rows share a sweep over the experts. Each chunk
+  keeps its own residual streams and positions. If one chunk cannot fit, the engine halves the width and
+  retries the extra streams at that width. When room permits, a final piece above the window threshold
+  and up to 4,096 rows can join the last pass in a separate, smaller buffer.
+  Grouping a tail into a prompt pass can change [where rounding occurs](../precision/mistral5.md#where-each-stage-rounds).
 - **Long text reads** can use the empty tail of an already backed, private KV allocation
   for more prompt streams. With a 1M context and at least 524,288 new rows, eligible passes
   of two to four 4,096-row chunks can share staged experts across two passes. A guard chunk

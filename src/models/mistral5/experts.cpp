@@ -12,6 +12,7 @@
 #include "basalt/platform/memory.hpp"
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/peer_direct.hpp"
+#include "models/mistral5/residency.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -38,10 +39,10 @@ struct TierExperts::Impl {
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
+    ResidencyState residency;            // on-card count, all_on_card flag, and [layer * n_expert + e] mask
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
-    std::vector<uint8_t> on_card;        // [layer * n_expert + e]
     std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     bool tables = false, incremental = false;
@@ -242,7 +243,7 @@ struct TierExperts::Impl {
         int nj = 0;
         for (int p = 0; p < n; ++p) {
             const int e = ids_m[p], r = p / k;
-            if (peer_only || e < 0 || e >= n_expert || on_card[base + e] || on_peer[base + e]) continue;
+            if (peer_only || e < 0 || e >= n_expert || residency.on_card[base + e] || on_peer[base + e]) continue;
             int& j = job_of[(size_t) e];
             if (j < 0 || jobs[(size_t) j].nt == cpu::MAXT) {
                 j = nj++;
@@ -324,6 +325,8 @@ struct TierExperts::Impl {
         const bool valid = tables;
         tables = false;   // a failed rebuild, peer update or upload forces a full table rewrite
         const bool main_only = valid && extra;
+        // A draft-only or dirty-layer refresh keeps the count for every untouched layer.
+        size_t next_on_card = residency.begin_refresh(main_only);
         const int first = draft_only && main_only ? learn_layers : 0;
         for (int l = first; l < n_layers; ++l) {
             if (main_only && incremental && !(dirty & (1u << l))) continue;
@@ -338,14 +341,14 @@ struct TierExperts::Impl {
                 else if (extra && l == learn_layers && draft_copy[(size_t) e])
                     t = (unsigned long long) draft_copy[(size_t) e];
                 else if (!s.peer && !(hb = s.pinned ? s.pinned : tier->host_blob(l, e))) {
-                    tables = false;
                     err = "mistral5: expert " + std::to_string(e) + " of layer " + std::to_string(l) + " has no place";
+                    residency.fail();
                     return false;
                 }
                 changed = changed || h_tab[base + e] != t;
                 if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
                 h_tab[base + e] = t;
-                on_card[base + e] = t != 0;
+                residency.update_entry(base + e, t != 0, main_only, next_on_card);
                 blob[base + e] = hb;
                 if (main_only) continue;
                 on_peer[base + e] = !s.dev && s.peer;
@@ -358,9 +361,10 @@ struct TierExperts::Impl {
                 hi = l + 1;
             }
         }
-        if (pd && !pd->push(stream, stream == nullptr, err)) return false;
-        if (!first) dirty = extra ? 0 : UINT32_MAX;
-        else if (incremental) dirty &= ~(1u << learn_layers);
+        if (pd && !pd->push(stream, stream == nullptr, err)) {
+            residency.fail();
+            return false;
+        }
         if (hi) {
             const size_t start = main_only ? (size_t) lo * n_expert : 0;
             const size_t end = main_only ? (size_t) hi * n_expert : 2 * tab_n();
@@ -368,10 +372,14 @@ struct TierExperts::Impl {
                                                        cudaMemcpyHostToDevice, stream);
                 ce != cudaSuccess) {
                 err = std::string("mistral5: expert tables: ") + cudaGetErrorString(ce);
+                residency.fail();
                 return false;
             }
         }
+        if (!first) dirty = extra ? 0 : UINT32_MAX;
+        else if (incremental) dirty &= ~(1u << learn_layers);
         if (!extra) remember();   // temporary tables invalidate the snapshot until prompt_begin rebuilds it
+        residency.commit(tab_n(), next_on_card);
         tables = true;
         return true;
     }
@@ -498,7 +506,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.kind.assign((size_t) p.pairs, 0);
     p.uniq.assign((size_t) p.pairs, 0);
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
-    p.on_card.assign(tab_n, 0);
+    p.residency.reset(tab_n);
     p.on_peer.assign(tab_n, 0);
     p.layout = kernels::native_expert_layout(39, 39, g.n_latent, g.n_ff_exp);
     kernels::native_expert_gateless(p.layout, g.clamp);
@@ -562,6 +570,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 }
 
 bool TierExperts::off_card() const { return impl_->off; }
+bool TierExperts::all_on_card() const { return impl_->residency.all_on_card; }
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
 int32_t* TierExperts::choices(int l, int rows) const { return impl_->d_log + (size_t) l * impl_->log_stride(rows); }

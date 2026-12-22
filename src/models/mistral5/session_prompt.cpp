@@ -5,6 +5,7 @@
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/pass_plan.hpp"
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/prompt_pass.hpp"
 
@@ -43,8 +44,7 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     const int offered = rows;
     const int R = prompt_->chunk_rows();
     if (m_.slots() == 1) rows = prompt_->pass_rows(rows);
-    int S = std::max(1, std::min(prompt_->pass_cap(), (rows + R - 1) / R));
-    if (S > 1 && rows - (S - 1) * R <= kRows) --S;   // a window-sized tail uses the window kernels
+    int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);
     rows = std::min(rows, S * R);
     // The caller has backed this whole text request. On a fresh, private
     // read, only positions through this pass can be read or written by the
@@ -286,6 +286,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         !m_.tier()->frozen() && m_.tier()->peers().empty() && !m_.tier()->spill().experts &&
         stage_repeated(r.tokens, r.n_tokens, r.total_tokens, r.more)) windows = false;
     windows = windows || progress_plan;
+    // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
+    const int last = r.n_tokens % PromptPath::kMaxChunk;
+    prompt_->ride(r.n_tokens > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0);
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         const int64_t at = r.pos + t0;
@@ -295,11 +298,13 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         // Keep a short final read on the same window kernels as a single-chunk pass.
         const int tail = left % PromptPath::kMaxChunk;
         const int bulk = left > tail && tail <= chunk_from() ? left - tail : left;
-        const int chunks = (bulk + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
+        // the short last piece rides in the last pass, so it is not spread as a chunk of its own
+        const int rem = bulk % PromptPath::kMaxChunk;
+        const int ride = bulk > rem && rem > 0 && rem <= prompt_->tail_ride() ? rem : 0;
+        const int chunks = (bulk - ride + PromptPath::kMaxChunk - 1) / PromptPath::kMaxChunk;
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
-        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk);
-        // One independent text read can use the entire staged pass, including
-        // the three-buffer plan. Otherwise keep the upstream balanced batches.
+        int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
+        // Let a solo text read use all the streams that fit, including a short final chunk.
         if (alone) n = prompt_lookahead(left, PromptPath::kMaxChunk, true);
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
         if (progress_plan && !m_.experts()->advance_prompt(err)) return {model::Status::Error, "mistral5: " + err};
@@ -398,6 +403,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     const int E = g_.n_embd;
     bool windows = false;
+    prompt_->ride(0);   // a picture's rows are chunks of their own
     for (int t0 = 0; t0 < n_rows;) {
         int n = std::min(PromptPath::kMaxChunk, n_rows - t0);
         if (t0 > 0 && !settle(pos + t0, err)) return {model::Status::Error, "mistral5: " + err};
