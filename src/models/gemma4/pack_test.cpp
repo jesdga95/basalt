@@ -137,6 +137,7 @@ int main() {
         check(g.owns_kv(0) && g.owns_kv(22) && g.owns_kv(23), "E4B owners keep their caches");
         check(!g.owns_kv(24) && g.kv_owner(24) == 22 && g.kv_owner(29) == 23 && g.kv_owner(41) == 23, "E4B sharing layers");
         check(g.drafter_source(true) == 22 && g.drafter_source(false) == 23, "E4B drafter sources are the owners");
+        check(g.kv_layers() == 24, "E4B prompt chunks stop after the last owner");
         check(g.n_ple == 256 && g.ple_scale == 16.f, "E4B per-layer embeddings");
         // 24 owners: 20 window layers (2 heads of 256, K and V, fp16: 2048 bytes a position over 512 + kChunk), 4 full
         // (2 heads of 512: 4096 bytes a position over the context)
@@ -159,6 +160,7 @@ int main() {
         check(open(s, p, err), "unshared pack opens", err);
         const Geometry& g = p.geo;
         check(g.kv_src.empty() && g.owns_kv(41) && g.kv_owner(30) == 30 && g.n_ple == 0, "unshared geometry");
+        check(g.kv_layers() == 42, "unshared prompt chunks run every layer");
         check(g.drafter_source(true) == 40 && g.drafter_source(false) == 41, "unshared drafter sources are the last layers");
         check(caches_bytes(g, 8192, KvType::F16) == 35 * 2048ull * (512 + kChunk) + 7 * 4096ull * 8192, "unshared caches' bytes");
         check(full_position_bytes(g, KvType::F16) == 7 * 4096, "unshared full layers' bytes a position");
