@@ -37,10 +37,13 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache
   holds a different number of experts per layer than a drafting start, and the card and the CPU can round an expert differently.
-- **Vision:** the encoder runs its BF16 weights with BF16 activations and FP32 accumulation. Against a float32 reference of the
-  same tower on the CPU, the rows' cosine averages 0.993 to 0.9999 over a picture (relative L2 error 0.01 to 0.13, growing with
-  the number of patches); the same tower run in BF16 in torch lands about twice as far from the float32 rows as the engine does.
-  Single rows of small norm sit lower than the mean. The answers to pictures are in [vision](../models/mistral5.md#vision).
+- **Vision:** at load time the encoder scales the stored BF16 projection weights by a power of two and converts them to FP16.
+  Each layer has one scale. The merger and adapter share another. The products take FP16 activations, accumulate in FP32 and
+  undo the scale before adding the residual. The patch embedding and residual stream stay in FP32. Attention uses FP16 queries,
+  keys, values and tile probabilities, with FP32 scores, softmax sums and output accumulation.
+  On 14 pictures (12,740 output rows, 4 to 3,025 per picture), the mean row cosine per picture was at least 0.9984 and
+  relative L2 error ranged from 0.00048 to 0.05073 against the [FP32 CPU reference](../../tools/mistral5_vision_parity.py).
+  Individual rows can have much lower cosine. For the answer checks see [vision](../models/mistral5.md#vision).
 
 ## Quality against the reference
 
