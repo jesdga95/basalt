@@ -540,7 +540,7 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_pick_kernel(const int32_
 
 // TWO: the chunk is selected with two sweeps over it instead of four (top_select_f32_two_sweep, in dynamic shared memory), a chunk
 // whose threshold bin is too big for it going on in the four sweep stage. The candidates are the same either way.
-template <bool REG8K, bool TWO = false>
+template <bool TWO>
 __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float* __restrict__ scores, int64_t ld,
                                                                      const int32_t* __restrict__ pos, int top_k, int chunk,
                                                                      int chunks, uint64_t* __restrict__ cand,
@@ -566,9 +566,7 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_chunk_kernel(const float
         const uint32_t off = (uint32_t) ((int64_t) blockIdx.x * chunk);
         cand[base + rank] = ((uint64_t) k << 32) | (off + (uint32_t) i);
     };
-    if constexpr (REG8K) {
-        top_select_f32_reg8k_stage(sm, s, (int) m, take, emit);
-    } else if constexpr (TWO) {
+    if constexpr (TWO) {
         extern __shared__ __align__(16) uint8_t dyn_smem[];
         bool resume = false;
         // the two sweep select does not keep the keys of the indices it puts out; the candidates carry them, so read them again
@@ -928,9 +926,9 @@ static bool two_sweep_select_fits() {
                         fa.sharedSizeBytes + kTwoSweepSmem <= (size_t) optin &&
                         cudaFuncSetAttribute(idx_topk_two_sweep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int) kTwoSweepSmem) == cudaSuccess &&
-                        cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<false, true>) == cudaSuccess &&
+                        cudaFuncGetAttributes(&fa, idx_topk_chunk_kernel<true>) == cudaSuccess &&
                         fa.sharedSizeBytes + kTwoSweepSmem <= (size_t) optin &&
-                        cudaFuncSetAttribute(idx_topk_chunk_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                        cudaFuncSetAttribute(idx_topk_chunk_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int) kTwoSweepSmem) == cudaSuccess;
         s = ok ? 1 : 2;
         state[dev].store(s, std::memory_order_relaxed);
@@ -972,11 +970,8 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
         auto* cand = static_cast<uint64_t*>(scratch);
         auto* count = reinterpret_cast<int*>(static_cast<uint8_t*>(scratch) + (size_t) rows * chunks * top_k * sizeof(uint64_t));
         const dim3 cgrid((unsigned) chunks, (unsigned) rows);
-        if (chunk <= 8192) {
-            bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
-                           chunks, cand, count);
-        } else if (two_sweep_select_fits()) {
-            bk::launch_pdl(idx_topk_chunk_kernel<false, true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k,
+        if (two_sweep_select_fits()) {
+            bk::launch_pdl(idx_topk_chunk_kernel<true>, cgrid, dim3(kTopThreads), kTwoSweepSmem, st, scores, ld, pos, top_k,
                            chunk, chunks, cand, count);
         } else {
             bk::launch_pdl(idx_topk_chunk_kernel<false>, cgrid, dim3(kTopThreads), 0, st, scores, ld, pos, top_k, chunk,
