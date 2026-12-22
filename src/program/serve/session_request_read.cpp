@@ -1,6 +1,7 @@
 // src/program/serve/session_request_read.cpp - a session server request's prompt: its room at admission, its images, and
 // the read of its windows.
 #include "session_runtime.hpp"
+#include "prompt_window.hpp"
 
 namespace basalt::program::serve {
 
@@ -231,6 +232,14 @@ Flow SessionRequest::read_to(int64_t to) {
         for (const BSlot& sl : rt_.bs) company = company || (sl.active && !sl.pend.empty());
         if (!company || !batch) fw = 1;   // only a request that reads in a batch slot folds
     }
+    // the short tail after a turn checkpoint is read by the first decode window itself, not as a part of its own:
+    // positions at..n-1 as one window with the rows before the last forced (decode_loop.hpp)
+    if (fw <= 1 && tail_in_first_window(at, turn_at, to, n, rt_.session().first_window_rows()) &&
+        next_block_ >= blocks_.size() && ppl == nullptr && !batch_first) {
+        fold_p0 = at;
+        at = to;
+        return Flow::proceed;
+    }
     const int64_t fold_max = std::min<int64_t>(kWindowReadMax, rt_.session().prompt_fold_read_limit());
     if (fw > 1 && to > at && n - 1 - at <= fold_max && next_block_ >= blocks_.size() && ppl == nullptr) {
         // The slot reads the remaining text in batch windows, stopping at its turn checkpoint before the reply header.
@@ -264,6 +273,9 @@ Flow SessionRequest::read_to(int64_t to) {
         sl.partial_chunk = chunk_rows;
         sl.partial_prompt = ids32;
         sl.partial_imgs = runtime_.req_imgs;
+        sl.partial_owner = held_handle;
+        sl.idle_busy = runtime_.busy_now();
+        sl.idle_wall = Clock::now();
         sl.cvec = runtime_.cvec_cached;
         sl.imgs = runtime_.imgs_below(runtime_.req_imgs, at);
         sl.checks = runtime_.checks;
@@ -552,6 +564,7 @@ bool SessionRequest::yield_admission() {
     sb.partial_from0 = read_from == 0 || resumed_from0;
     sb.partial_prompt = ids32;
     sb.partial_imgs = runtime_.req_imgs;
+    sb.partial_owner = held_handle;
     sb.checks = runtime_.checks;
     sb.idle_busy = runtime_.busy_now();
     sb.idle_wall = Clock::now();
