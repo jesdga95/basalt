@@ -224,7 +224,7 @@ class VisionCache(BothPaths):
             for budget, calls in ((len(SVE), 1), (0, 1), (0, 2)):
                 v.cache_limit = budget
                 path, _ = v.encode_media([("video", b"clip", {})])
-                self.assertEqual(path.read_bytes(), SVE)
+                self.assertEqual(carried(path), [SVE])
                 self.assertEqual(v._encv.call_count, calls)
                 self.assertLessEqual(v.cache_bytes, budget)
 
