@@ -251,9 +251,16 @@ void tp_allreduce_add_norm_pack(float* x, const float* y_local, const float* w, 
                                 void* act, int rows, int width, const TpLink& link, void* stream);
 void tp_allreduce_add_norm(float* x, const float* y_local, const float* w, float eps, int rows, int width, const TpLink& link,
                            void* stream);
-/// A prompt chunk's sum once the copy engines have moved the partials: x += rms_norm(y0 + y1, eps) * w, a row a block, y0 card
-/// 0's partial rows [rows][width] BF16 and y1 card 1's, both in this card's VRAM. The same bits on both cards.
-void tp_sum_add_norm(float* x, const uint16_t* y0, const uint16_t* y1, const float* w, float eps, int rows, int width, void* stream);
+/// A prompt chunk's partial sums as the copy engines move them: a row of `width` values (a multiple of 32) as int8 codes, then
+/// a BF16 scale per 32 values.
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+constexpr size_t tp_row_bytes(int width) { return (size_t) width + (size_t) width / 16; }
+/// y [rows][width] FP32 to packed rows.
+void tp_pack_rows(const float* y, uint8_t* out, int rows, int width, void* stream);
+/// x += rms_norm(y0 + y1, eps) * w: y0 card 0's packed partial, y1 card 1's, both in this card's VRAM. The same bits on both.
+void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream);
 void tp_allreduce_ffn_end(const FfnEnd& f, int rows, int width, const TpLink& link, void* stream);
 
 }  // namespace basalt::models::museglimmer

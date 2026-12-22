@@ -388,7 +388,7 @@ void Session::tensor_prompt(const int32_t* tokens, const float* pic, int n, int6
             cudaStreamWaitEvent(a.copy[r], a.packed[0], 0);
             cudaStreamWaitEvent(a.copy[r], a.packed[1], 0);
             cudaMemcpyPeerAsync(a.path[1 - r]->inbox(attn), ts.devs[1 - r], a.path[r]->outbox(attn), ts.devs[r],
-                                (size_t) n * E * sizeof(uint16_t), a.copy[r]);
+                                (size_t) n * tp_row_bytes(E), a.copy[r]);
             cudaEventRecord(a.sent[r], a.copy[r]);
         }
         for (int r = 0; r < kTensorCards; ++r) {

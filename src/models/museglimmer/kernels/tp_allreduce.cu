@@ -591,15 +591,48 @@ __global__ void __launch_bounds__(kTpThreads) tp_allreduce_ffn_end_kernel(FfnEnd
     if (tid == 0) link.gen[slot_r] = gen;
 }
 
-// A prompt chunk's exchange done by the copy engines: the two cards' partial sums of the rows, both BF16 in this card's VRAM
-// (y0 card 0's), then the post-sublayer RMSNorm and the residual add. Both cards sum in the same order, so both hold the same
-// rows. One block a row.
-__global__ void __launch_bounds__(kTpThreads) tp_sum_add_norm_kernel(float* __restrict__ x, const uint16_t* __restrict__ y0,
-                                                                     const uint16_t* __restrict__ y1, const float* __restrict__ w,
-                                                                     float eps, int width) {
-    constexpr int kHeld8 = kTpHeld4 / 2;
+// A prompt chunk's exchange, done by the copy engines: a partial's row as int8 codes, a BF16 scale per 32 values after them.
+// A block a row; four neighbouring threads hold a group.
+constexpr int kHeld8 = kTpHeld4 / 2;
+
+__global__ void __launch_bounds__(kTpThreads) tp_pack_rows_kernel(const float* __restrict__ y, uint8_t* __restrict__ out, int width) {
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
     const int n8 = width / 8;
-    const size_t off = (size_t) blockIdx.x * width;
+    const float4* y4 = reinterpret_cast<const float4*>(y + (size_t) blockIdx.x * width);
+    uint8_t* row = out + (size_t) blockIdx.x * tp_row_bytes(width);
+    uint16_t* scales = reinterpret_cast<uint16_t*>(row + width);
+#pragma unroll
+    for (int j = 0; j < kHeld8; ++j) {
+        const int i = threadIdx.x + j * kTpThreads;   // n8 is a multiple of 4 and so is a warp: a group is whole
+        const bool in = i < n8;
+        const float4 a = in ? y4[2 * i] : make_float4(0.f, 0.f, 0.f, 0.f), b = in ? y4[2 * i + 1] : make_float4(0.f, 0.f, 0.f, 0.f);
+        float m = fmaxf(fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w))),
+                        fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+        if (!in) continue;
+        const __nv_bfloat16 sb = __float2bfloat16_ru(m * (1.0f / 127.0f));   // rounded up: no code passes 127
+        const float s = __bfloat162float(sb), inv = s > 0.f ? 1.0f / s : 0.f;
+        const auto code = [inv](float v) { return (uint32_t) (__float2int_rn(v * inv) & 0xff); };
+        reinterpret_cast<uint2*>(row)[i] = make_uint2(code(a.x) | code(a.y) << 8 | code(a.z) << 16 | code(a.w) << 24,
+                                                      code(b.x) | code(b.y) << 8 | code(b.z) << 16 | code(b.w) << 24);
+        if ((i & 3) == 0) scales[i >> 2] = *reinterpret_cast<const uint16_t*>(&sb);
+    }
+}
+
+__device__ __forceinline__ float4 tp_codes(uint32_t c, float s) {
+    return make_float4((float) (int8_t) c * s, (float) (int8_t) (c >> 8) * s, (float) (int8_t) (c >> 16) * s,
+                       (float) (int8_t) (c >> 24) * s);
+}
+
+// The two cards' packed partials of the rows, both in this card's VRAM (y0 card 0's): their sum's RMSNorm and the residual
+// add. Both cards sum in the same order, so both hold the same rows. One block a row.
+__global__ void __launch_bounds__(kTpThreads) tp_sum_add_norm_kernel(float* __restrict__ x, const uint8_t* __restrict__ y0,
+                                                                     const uint8_t* __restrict__ y1, const float* __restrict__ w,
+                                                                     float eps, int width) {
+    const int n8 = width / 8;
+    const size_t off = (size_t) blockIdx.x * tp_row_bytes(width);
     const float4* w4 = reinterpret_cast<const float4*>(w);
     float4 wv[2 * kHeld8], yv[2 * kHeld8];
 #pragma unroll
@@ -609,19 +642,18 @@ __global__ void __launch_bounds__(kTpThreads) tp_sum_add_norm_kernel(float* __re
     }
     bk::pdl_launch_dependents();
     bk::pdl_wait();
-    const uint4* a8 = reinterpret_cast<const uint4*>(y0 + off);
-    const uint4* b8 = reinterpret_cast<const uint4*>(y1 + off);
     float ss = 0.f;
 #pragma unroll
     for (int j = 0; j < kHeld8; ++j) {
         const int i = threadIdx.x + j * kTpThreads;
         if (i >= n8) continue;
-        float4 a[2], b[2];
-        unpack_bf16x8(a8[i], a[0], a[1]);
-        unpack_bf16x8(b8[i], b[0], b[1]);
+        const uint2 c0 = reinterpret_cast<const uint2*>(y0 + off)[i], c1 = reinterpret_cast<const uint2*>(y1 + off)[i];
+        const float s0 = bk::f32_from_bf16(reinterpret_cast<const uint16_t*>(y0 + off + width)[i >> 2]);
+        const float s1 = bk::f32_from_bf16(reinterpret_cast<const uint16_t*>(y1 + off + width)[i >> 2]);
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
-            const float4 v = make_float4(a[h].x + b[h].x, a[h].y + b[h].y, a[h].z + b[h].z, a[h].w + b[h].w);
+            const float4 a = tp_codes(h ? c0.y : c0.x, s0), b = tp_codes(h ? c1.y : c1.x, s1);
+            const float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
             yv[2 * j + h] = v;
             ss = __fmaf_rn(v.x, v.x, ss);
             ss = __fmaf_rn(v.y, v.y, ss);
@@ -630,7 +662,7 @@ __global__ void __launch_bounds__(kTpThreads) tp_sum_add_norm_kernel(float* __re
         }
     }
     const float inv = 1.0f / sqrtf(tp_block_sum(ss) / (float) width + eps);
-    float4* x4 = reinterpret_cast<float4*>(x + off);
+    float4* x4 = reinterpret_cast<float4*>(x + (size_t) blockIdx.x * width);
 #pragma unroll
     for (int j = 0; j < 2 * kHeld8; ++j) {
         const int i = threadIdx.x + (j / 2) * kTpThreads;
@@ -701,9 +733,16 @@ void tp_allreduce_add_norm(float* x, const float* y_local, const float* w, float
     check("tp_allreduce_add_norm");
 }
 
-void tp_sum_add_norm(float* x, const uint16_t* y0, const uint16_t* y1, const float* w, float eps, int rows, int width, void* stream) {
+void tp_pack_rows(const float* y, uint8_t* out, int rows, int width, void* stream) {
     if (rows <= 0) return;
-    if (width % 8 != 0 || width > kTpHeld4 * kTpThreads * 4) throw std::invalid_argument("museglimmer tp_sum_add_norm: unsupported width");
+    if (width % 32 != 0 || width > kTpHeld4 * kTpThreads * 4) throw std::invalid_argument("museglimmer tp_pack_rows: unsupported width");
+    bk::launch_pdl(tp_pack_rows_kernel, dim3((unsigned) rows), dim3(kTpThreads), 0, (cudaStream_t) stream, y, out, width);
+    check("tp_pack_rows");
+}
+
+void tp_sum_add_norm(float* x, const uint8_t* y0, const uint8_t* y1, const float* w, float eps, int rows, int width, void* stream) {
+    if (rows <= 0) return;
+    if (width % 32 != 0 || width > kTpHeld4 * kTpThreads * 4) throw std::invalid_argument("museglimmer tp_sum_add_norm: unsupported width");
     bk::launch_pdl(tp_sum_add_norm_kernel, dim3((unsigned) rows), dim3(kTpThreads), 0, (cudaStream_t) stream, x, y0, y1, w, eps, width);
     check("tp_sum_add_norm");
 }

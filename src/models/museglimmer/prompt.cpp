@@ -335,7 +335,7 @@ void PromptPath::tensor_attn_input(int l, int rank, int rows, cudaStream_t st) {
     fp4d::rms_norm_quantize(x_, m_->layer(l, rank).attn_norm, g.rms_eps, rows, g.n_embd, a4_, gs_, nullptr, st);
 }
 
-uint16_t* PromptPath::inbox(bool attn) const { return outbox(attn) + (size_t) kChunk * m_->geo().n_embd; }
+uint8_t* PromptPath::inbox(bool attn) const { return outbox(attn) + (size_t) kChunk * m_->geo().n_embd * 2; }
 
 void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
                              cudaEvent_t read, cudaStream_t st) {
@@ -365,7 +365,7 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
     cudaEventRecord(read, st);
     fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
     fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
-    wg::pack(tmp_, E, E, rows, outbox(true), st);
+    tp_pack_rows(tmp_, outbox(true), rows, E, st);
 }
 
 void PromptPath::tensor_mlp(int l, int rank, int rows, cudaStream_t st) {
@@ -377,14 +377,14 @@ void PromptPath::tensor_mlp(int l, int rank, int rows, cudaStream_t st) {
     fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
     fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
     fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
-    wg::pack(mlp_, E, E, rows, outbox(false), st);
+    tp_pack_rows(mlp_, outbox(false), rows, E, st);
 }
 
 void PromptPath::tensor_sum(int l, int rank, bool attn, int rows, cudaStream_t st) {
     const Geometry& g = m_->geo();
     const LayerWeights& w = m_->layer(l, rank);
-    const uint16_t* mine = outbox(attn);
-    const uint16_t* other = inbox(attn);
+    const uint8_t* mine = outbox(attn);
+    const uint8_t* other = inbox(attn);
     tp_sum_add_norm(x_, rank == 0 ? mine : other, rank == 0 ? other : mine, attn ? w.post_attn : w.post_ffw, g.post_eps, rows, g.n_embd,
                     st);
     if (!attn && l + 1 < g.n_layers) tensor_attn_input(l + 1, rank, rows, st);
