@@ -85,7 +85,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t, KvType, int sessions, bool draf
     return sum;
 }
 
-uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq) {
+uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, int rows) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -93,7 +93,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq);
+    lay_shared(s, g, std::max(rows, window_rows(sessions)), false, count, false, false, has_stq);
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq));
 }
 
