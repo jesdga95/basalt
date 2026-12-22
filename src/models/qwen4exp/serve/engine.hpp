@@ -289,8 +289,7 @@ private:
     std::vector<std::vector<basalt::core::SessionState>> sviews{};   ///< a layer split's later stages' views of a slot's state, per stage and slot
     basalt::core::SessionState* rsp{};
     // A layer split's mid-prompt checkpoints: when the last stage reports a chunk, the earlier ones already read
-    // the next, so each stage saves its own part when it reaches a checkpoint position (the same rule as the main card's:
-    // every `prompt_cache_every` tokens from where the request resumed), and the last stage puts them together.
+    // the next, so each stage saves its own part when it reaches a checkpoint position, and the last stage puts them together.
     std::mutex part_mu{};
     std::map<int64_t, std::vector<ConvCheckpoint>> part_at{};   // position -> one part per stage
     std::vector<int64_t> part_next{};
