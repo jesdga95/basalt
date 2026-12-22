@@ -1,15 +1,18 @@
 // tests/models/museglimmer/skip_resume_test.cpp - a read stopped right after a prompt chunk that passed the drafter by
 // (note_skip), then resumed by a read that stops sooner than the first one would have, against one session that reads the
 // same final prompt whole. Both then decode greedily with their own drafter (path windows on a split, a tree on one
-// card) and must give the same token ids; their draft acceptance may differ. The resumed read's stop is put at the ring
-// boundary of that chunk and one row either side: chunk 0 (positions 0 .. kChunk - 1) passes the drafter by when its end
-// plus the rings' cells is at most the read's stop (draft_reaches), so at the boundary B = kChunk + cells the whole read
-// skips it too, one row before B the whole read drafts it while the resumed one cannot, and one row after B both skip it.
+// card) and must give the same token ids; their draft acceptance may differ. The stop is asked for after chunk 0; a split
+// that reads a chunk ahead (split_ahead) finishes the one its first card has begun, so the read ends after chunk 1 there.
+// The resumed read's stop is put at the ring boundary of the last chunk read and one row either side: that chunk (its end
+// at E) passes the drafter by when E plus the rings' cells is at most the read's stop (draft_reaches), so at the boundary
+// B = E + cells the whole read skips it too, one row before B the whole read drafts it while the resumed one cannot, and
+// one row after B both skip it.
 // Needs a Muse Glimmer pack with its drafter (argument or BASALT_MUSEGLIMMER_PACK) and a GPU (two for the split); a
 // token file (comma-separated ids, data/bench/museglimmer/prefill.ids) as the second argument gives the prompt real text,
 // else it is pseudo-random. Exits 77 without a pack or GPU.
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/model.hpp"
 #include "models/museglimmer/pack.hpp"
 
 #include "basalt/model/multi_gpu.hpp"
@@ -115,6 +118,8 @@ int main(int argc, char** argv) {
     }
     const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
     int64_t cells = 0;
+    int read_end = kChunk;   // where the stopped read ends
+    constexpr int kCut = 36;   // the benchmark's cut (main card first): layers 0-35, then 36-51
     {
         models::museglimmer::Pack pk;
         std::string perr;
@@ -123,6 +128,11 @@ int main(int argc, char** argv) {
             return 1;
         }
         cells = models::museglimmer::draft_ring_cells(pk.geo.draft);
+        models::museglimmer::CardCut cut;
+        cut.n_layers = pk.geo.n_layers;
+        cut.first = {0, kCut};
+        cut.devices = {0, 1};
+        if (devices >= 2 && models::museglimmer::split_ahead(pk, cut, true)) read_end = 2 * kChunk;
     }
     {
         program::CommonOptions o;
@@ -132,7 +142,7 @@ int main(int argc, char** argv) {
             return 77;
         }
     }
-    const int64_t B = kChunk + cells;          // the ring boundary of chunk 0 for the read's stop
+    const int64_t B = read_end + cells;        // the ring boundary of the last chunk read for the read's stop
     const int64_t first_stop = 3 * kChunk + cells;   // the stopped read's own stop: chunks 0, 1 and 2 pass the drafter by
     const int tokens = 256;
     const int stops[3] = {(int) B - 1, (int) B, (int) B + 1};
@@ -152,8 +162,8 @@ int main(int argc, char** argv) {
             t = 1000 + (int32_t) ((x >> 8) % 30000);
         }
     }
-    std::printf("drafter ring: %lld cells; chunk 0 = positions 0 .. %d; ring boundary B = %lld; first read's stop %lld; prompt %s\n",
-                (long long) cells, kChunk - 1, (long long) B, (long long) first_stop, text ? argv[2] : "pseudo-random");
+    std::printf("drafter ring: %lld cells; the stopped read ends at %d; ring boundary B = %lld; first read's stop %lld; prompt %s\n",
+                (long long) cells, read_end, (long long) B, (long long) first_stop, text ? argv[2] : "pseudo-random");
 
     for (int c = 0; c < 3; ++c) {
         const int64_t stop = stops[c];
@@ -167,7 +177,7 @@ int main(int argc, char** argv) {
         req.kv = "nvfp4";
         if (devices >= 2) {
             req.gpus.mode = program::GpuMode::Split;
-            req.gpus.diag_cut = 36;   // the benchmark's cut (main card first): layers 0-35, then 36-51
+            req.gpus.diag_cut = kCut;
             for (int dv = 0; dv < 2; ++dv) {
                 model::GpuCards::Card k;
                 k.device = dv;
@@ -189,15 +199,15 @@ int main(int argc, char** argv) {
         model::ModelSession& whole = *started.sessions[1];
         need(resumed.prepare(), "prepare");
         need(whole.prepare(), "prepare");
-        // the first read, stopped after its first progress report: chunk 0, which passed the drafter by
+        // the first read, stopped after its first progress report: its chunks passed the drafter by
         int reached = 0;
         need(read(resumed, p, 0, first_stop, [&] { return reached > 0; }, &reached), "stopped read");
         const char* edge = stop < B ? "B - 1" : stop == B ? "B" : "B + 1";
-        std::printf("--- stop %lld (%s): the first read stopped at %d of %lld; chunk 0 in the whole read: %s\n", (long long) stop,
-                    edge, reached, (long long) first_stop, stop < B ? "drafted (0 + 2048 + cells > stop)" : "skipped");
-        check(reached == kChunk, "the first read stopped right after chunk 0 (" + std::to_string(reached) + ")");
+        std::printf("--- stop %lld (%s): the first read stopped at %d of %lld; its last chunk in the whole read: %s\n", (long long) stop,
+                    edge, reached, (long long) first_stop, stop < B ? "drafted (its end + cells > stop)" : "skipped");
+        check(reached == read_end, "the first read stopped at " + std::to_string(read_end) + " (" + std::to_string(reached) + ")");
         // resumed: the rest up to the new, sooner stop; whole: the same final prompt in one read
-        need(read(resumed, p, kChunk, stop), "resumed read");
+        need(read(resumed, p, reached, stop), "resumed read");
         need(read(whole, p, 0, stop), "whole read");
         const Decoded dr = spec_greedy(resumed, p[(size_t) stop], stop, tokens);
         const Decoded dw = spec_greedy(whole, p[(size_t) stop], stop, tokens);
