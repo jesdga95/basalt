@@ -12,7 +12,7 @@ __device__ __forceinline__ uint32_t resident_word(const uint8_t* s, int pos) {
     const int offset = (pos & 3) * 8;
     return offset ? __funnelshift_r(w[0], w[1], offset) : w[0];
 }
-template<bool Inverse>
+template <bool Inverse>
 __global__ void __launch_bounds__(256) resident_kernel(const __grid_constant__ ResidentChunk blobs, int* invalid) {
     extern __shared__ __align__(128) uint8_t tile[];
     const int t = threadIdx.x;
@@ -33,8 +33,7 @@ __global__ void __launch_bounds__(256) resident_kernel(const __grid_constant__ R
         if (half) {
             __syncthreads();
 #pragma unroll
-            for (int i = 0; i < 17; ++i)
-                reinterpret_cast<uint4*>(tile)[t + 256 * i] = second[i];
+            for (int i = 0; i < 17; ++i) reinterpret_cast<uint4*>(tile)[t + 256 * i] = second[i];
             __syncthreads();
         }
         if constexpr (!Inverse) {
@@ -47,8 +46,7 @@ __global__ void __launch_bounds__(256) resident_kernel(const __grid_constant__ R
                 auto* d = lane + (b >> 1) * 64 + half * 32 + r;
                 d[0] = x;
                 d[16] = y;
-                auto* q = reinterpret_cast<uint16_t*>(lane + 4096 + (b >> 1) * 1024 + half * 32)
-                          + (r & 7) * 2 + (r >> 3);
+                auto* q = reinterpret_cast<uint16_t*>(lane + 4096 + (b >> 1) * 1024 + half * 32) + (r & 7) * 2 + (r >> 3);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const auto a = resident_word(tile, pos + 1 + 4 * i);

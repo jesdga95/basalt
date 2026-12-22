@@ -272,6 +272,8 @@ bool resident_down() {
     std::vector<float> x(rows * C);
     for (auto& v : x) v = (float) (int(rng() % 4097) - 2048) / 2048.f;
     const int32_t bounds[n + 1] = {0, 17, rows};
+    // The same input in a full 96-row tile and in the final one-row tile.
+    std::copy_n(x.data() + bounds[1] * C, C, x.data() + (rows - 1) * C);
     int32_t *db, *blocks;
     uint8_t* dw;
     void* act;
@@ -296,16 +298,54 @@ bool resident_down() {
         ck(cudaMemset(out, 0xff, y.size() * sizeof(float)), "clear sector result");
         mx::run(p, nullptr);
         ck(cudaMemcpy(y.data(), out, y.size() * sizeof(float), cudaMemcpyDeviceToHost), "sector result");
+        cudaEvent_t a, b;
+        ck(cudaEventCreate(&a), "timer");
+        ck(cudaEventCreate(&b), "timer");
+        ck(cudaEventRecord(a), "start");
+        for (int i = 0; i < 128; ++i) mx::run(p, nullptr);
+        ck(cudaEventRecord(b), "stop");
+        ck(cudaEventSynchronize(b), "sync");
+        float ms;
+        ck(cudaEventElapsedTime(&ms, a, b), "elapsed");
+        const double us = ms * 1000. / 128;
+        std::printf("  prompt down %s, 17 + 97 rows: %.3f us, %.2f TFLOP/s\n",
+                    resident ? "sectors" : "ordinary", us, 2. * rows * R * C / us / 1e6);
+        cudaEventDestroy(a);
+        cudaEventDestroy(b);
         return y;
     };
     const auto got = run(true);
     for (int j = 0; j < n; ++j) sectors::revert(w.data() + j * sectors::kPlane);
     const auto ref = run(false);
+    std::vector<uint8_t> a(mx::act_bytes(rows, C));
+    ck(cudaMemcpy(a.data(), act, a.size(), cudaMemcpyDeviceToHost), "sector activations");
     for (void* q : {(void*) db, (void*) blocks, (void*) dw, (void*) dx, act, (void*) out}) cudaFree(q);
-    const bool ok = std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }) &&
-                    !std::memcmp(got.data(), ref.data(), got.size() * sizeof(float));
-    std::printf("moe_mxfp8 MXFP4 resident down: %s\n", ok ? "bitwise equal" : "FAILED");
-    return ok;
+    const bool same = std::all_of(got.begin(), got.end(), [](float v) { return std::isfinite(v); }) &&
+                      !std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) &&
+                      !std::memcmp(got.data() + bounds[1] * R, got.data() + (rows - 1) * R, R * sizeof(float));
+    // Check every output channel on both sides of the expert and token-tile boundaries in double precision.
+    double abs_err = 0.0, rel_err = 0.0;
+    for (const int i : {0, 16, 17, rows - 2, rows - 1}) {
+        const auto* plane = reinterpret_cast<const block_mxfp4*>(w.data() + (i >= bounds[1] ? sectors::kPlane : 0));
+        for (int r = 0; r < R; ++r) {
+            double sum = 0.0;
+            for (int b = 0; b < C / 32; ++b) {
+                const auto& block = plane[r * (C / 32) + b];
+                double part = 0.0;
+                for (int k = 0; k < 32; ++k) {
+                    const unsigned code = k < 16 ? block.qs[k] & 15 : block.qs[k - 16] >> 4;
+                    part += e4m3_d(a[i * C + b * 32 + k]) * e2m1_d(code);
+                }
+                sum += part * ue8m0_d(a[rows * C + i * (C / 32) + b]) * ue8m0_d(block.e);
+            }
+            const double err = std::abs(got[i * R + r] - sum);
+            abs_err = std::max(abs_err, err);
+            rel_err = std::max(rel_err, err / std::max(1.0, std::abs(sum)));
+        }
+    }
+    std::printf("moe_mxfp8 MXFP4 resident down: %s, CPU max_abs=%.3e max_rel=%.3e\n",
+                same ? "bitwise equal" : "FAILED", abs_err, rel_err);
+    return same && rel_err < 2e-5;
 }
 
 // Row-major MXFP4 rows [rows][cols / 32 blocks] into the column-major layout (Product::colmajor_w4): group cg at

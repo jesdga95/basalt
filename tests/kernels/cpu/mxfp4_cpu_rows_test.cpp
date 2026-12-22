@@ -296,7 +296,62 @@ int check_landing(const std::vector<uint8_t>& weights) {
     return 0;
 }
 
-int check_sectors() {
+// Round trip through the workers, including the gateless up rows and the split batch handoff.
+int check_sector_pool(const std::vector<uint8_t>& weights) {
+    using namespace cpu::sectors;
+    constexpr int H = 768, FF = 4096, T = 3;
+    cpu::NativeFmt f{};
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, H, FF, f, err)) return 1;
+    cpu::native_fmt_gateless(f, 16.f);
+    if (f.down_off != kPlane || f.bytes != 2 * kPlane) return 1;
+    struct alignas(64) Blob { uint8_t data[2 * kPlane]; };
+    auto blob = std::make_unique<Blob>();
+    std::memcpy(blob->data, weights.data(), kPlane);
+    std::memcpy(blob->data + kPlane, weights.data(), kPlane);
+    cpu::ExpertPool pool(2);
+    cpu::ExpertJobMulti job;
+    job.blob = blob->data;
+    job.nt = T;
+    std::mt19937 rng(215);
+    float x[H], ref[T][H], got[T][H];
+    alignas(64) uint8_t act[T][cpu::kNativeActBytes];
+    for (int t = 0; t < T; ++t) {
+        for (float& v : x) v = (int(rng() % 1024) - 512) / 256.f;
+        cpu::native_quant_act(f, x, act[t]);
+        job.nact[t] = act[t];
+        job.out[t] = ref[t];
+    }
+    pool.run_split_multi_native(f, &job, 1);
+    Placement work;
+    work.host.push_back(blob->data + kPlane);
+    pool.idle_start(Placement::run, &work, 1);
+    if (!pool.idle_finish(&work) || work.rejected.load()) return 1;
+    f.down_sectors = true;
+    const auto cores = cpu::detect_cpu_topology(false).worker_cores;
+    for (int grouped = 0; grouped < 2; ++grouped) {
+        if (grouped && (cores.size() < 2 || !pool.split_by_groups({{cores[0]}, {cores[1]}}))) break;
+        for (int nt = 1; nt <= T; ++nt) {
+            for (int first = 0; first + nt <= T; ++first) {
+                job.nt = nt;
+                for (int t = 0; t < nt; ++t) {
+                    job.nact[t] = act[first + t];
+                    job.out[t] = got[t];
+                    std::fill_n(got[t], H, -12345.f);
+                }
+                if (!pool.start_split_multi_native(f, &job, 1)) return 1;
+                pool.finish_split_multi_native();
+                if (std::memcmp(got, ref + first, nt * sizeof(ref[0]))) return 1;
+            }
+        }
+    }
+    work.inverse = true;
+    pool.idle_start(Placement::run, &work, 1);
+    if (!pool.idle_finish(&work)) return 1;
+    return std::memcmp(blob->data + kPlane, weights.data(), kPlane) != 0;
+}
+
+int check_sectors(bool bench) {
     if constexpr (basalt::platform::kX86) {
         if (!cpu::cpu_avx512_ok()) return 0;
         using namespace cpu::sectors;
@@ -306,7 +361,7 @@ int check_sectors() {
         std::vector<uint8_t> weights(kPlane);
         std::mt19937 rng(123);
         for (size_t i = 0; i < kPlane; ++i) weights[i] = i % 17 ? (uint8_t) rng() : (uint8_t) (118 + rng() % 8);
-        if (check_landing(weights)) return 1;
+        if (check_landing(weights) || check_sector_pool(weights)) return 1;
         std::memcpy(packed->data, weights.data(), kPlane);
         if (!arrange(packed->data)) return 1;
         std::vector<float> w(n), x(n), out(rows);
@@ -314,7 +369,7 @@ int check_sectors() {
         Plan plan;
         double max_abs = 0, max_rel = 0;
         const auto* dot = ggml_get_type_traits_cpu(GGML_TYPE_MXFP4);
-        for (int sparsity : {0, 50, 95, 100}) {
+        for (int sparsity : {0, 50, 82, 95, 100}) {
             for (float& v : x) v = (int) (rng() % 100) < sparsity ? 0.f : (rng() % 1024) / 1024.f;
             ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(x.data(), input.data(), n);
             ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(input.data(), x.data(), n);
@@ -338,6 +393,25 @@ int check_sectors() {
                 max_rel = std::max(max_rel, err / std::max(1e-8, std::abs(ref)));
                 if (err > 1e-4 + 2e-4 * std::abs(ref)) return 1;
             }
+            if (bench && (sparsity == 0 || sparsity == 82)) {
+                const void* a = input.data();
+                float* y = out.data();
+                constexpr int reps = 256;
+                for (bool packed_down : {false, true, true, false}) {
+                    const auto start = std::chrono::steady_clock::now();
+                    for (int i = 0; i < reps; ++i) {
+                        if (packed_down) {
+                            prepare(input.data(), plan);
+                            apply(packed->data, plan, y, 0, rows);
+                        } else {
+                            cpu::mxfp4_512_down_rows(weights.data(), kStride, n, &a, 1, &y, 0, rows);
+                        }
+                    }
+                    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / reps;
+                    std::printf("  warm %s down %dx%d zero=%d%% %.3f us/expert %.2f logical GB/s\n",
+                                packed_down ? "sector" : "dense", rows, n, sparsity, us, kPlane / us / 1000.);
+                }
+            }
         }
         // A negative activation uses the canonical dot. Unsupported exponents undo the whole rearrangement.
         input[1] = 0x3c;
@@ -360,10 +434,12 @@ int check_sectors() {
         }
         revert(packed->data);
         if (std::memcmp(weights.data(), packed->data, kPlane)) return 1;
-        packed->data[0] = weights[0] = 171;
-        if (arrange(packed->data)) return 1;
-        revert(packed->data);
-        if (std::memcmp(weights.data(), packed->data, kPlane)) return 1;
+        for (int e : {47, 48, 170, 171}) {
+            packed->data[0] = weights[0] = (uint8_t) e;
+            if (arrange(packed->data) != (e >= 48 && e <= 170)) return 1;
+            revert(packed->data);
+            if (std::memcmp(weights.data(), packed->data, kPlane)) return 1;
+        }
         std::printf("  sectors   down n=%d rows=%d: max_abs=%.3e max_rel=%.3e ok\n", n, rows, max_abs, max_rel);
     }
     return 0;
@@ -832,7 +908,7 @@ int main(int argc, char** argv) {
         cpu::mxfp4_512_gu_rows(nullptr, 0, 0, 256, cpu::SwiGlu{}, nullptr, 0, nullptr, 0, 1);
         cpu::mxfp4_512_down_rows(nullptr, 0, 256, nullptr, 0, nullptr, 0, 1);
     }
-    bad += check_sectors();
+    bad += check_sectors(bench);
     bad += check_dispatch();
     bad += check_sparse_down(1024, 2048);
     bad += check_sparse_down(768, 4096);   // a gateless MXFP4 expert of 768 x 4096

@@ -197,20 +197,26 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
     }
 }
 
-void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
+void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream, bool lead_fm) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
-    quantize_q8_1_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    const unsigned blocks = (unsigned) ((n + 255) / 256);
+    if (lead_fm) quantize_q8_1_kernel<true><<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
+    else quantize_q8_1_kernel<false><<<blocks, 256, 0, (cudaStream_t) stream>>>(x, (block_q8_1*) y, n);
     check("quantize_q8_1_rows");
 }
 
 void quantize_q8_1_rows_copy(const float* x, int64_t n_rows, int64_t n_cols, void* y, const void* src, void* dst,
-                             int n_words, void* stream) {
+                             int n_words, void* stream, bool lead_fm) {
     const long long n = (long long) n_rows * n_cols;
     const unsigned qblocks = (unsigned) ((n + 255) / 256), cblocks = (unsigned) ((n_words + 255) / 256);
     if (qblocks + cblocks == 0) return;
-    quantize_q8_1_copy_kernel<<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
-        x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+    if (lead_fm)
+        quantize_q8_1_copy_kernel<true><<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
+    else
+        quantize_q8_1_copy_kernel<false><<<qblocks + cblocks, 256, 0, (cudaStream_t) stream>>>(
+            x, (block_q8_1*) y, n, qblocks, (const uint32_t*) src, (uint32_t*) dst, n_words);
     check("quantize_q8_1_rows_copy");
 }
 
@@ -495,11 +501,18 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const bool v1 = g_grouped_v1;
+    // Validate both planes before launching any reader of a resident expert.
+    if (L.down_sectors && (L.colmajor_down || ACT != Act::Relu2 || L.relu2_cap != 16.f ||
+                           !mxfp4_gu_relu2_halfwarp_usable(L) || !mxfp4_down_staged_usable(L) ||
+                           L.up_off || L.down_off != 1671168 || L.bytes != 3342336)) {
+        basalt::log::error("basalt", "native_expert_grouped: invalid MXFP4 sector layout");
+        std::exit(1);
+    }
     // a column-major W_down: relu2 writes the nonzero-code masks into h's place (h is not used by the gateless path;
     // the masks are 1/32 of it) and the sparse down kernel reads them
     uint32_t* act_mask = (uint32_t*) h;
     const bool sparse_dn = ACT == Act::Relu2 && L.colmajor_down;
-    if (L.colmajor_down && (L.down_sectors || ACT != Act::Relu2 || v1 || g_old_kernels || !mxfp4_down_sparse_usable(L))) {
+    if (L.colmajor_down && (ACT != Act::Relu2 || v1 || g_old_kernels || !mxfp4_down_sparse_usable(L))) {
         basalt::log::error("basalt", "native_expert_grouped: a column-major MXFP4 down (n_embd %lld, n_ff %lld, type %d) "
                            "needs the gateless sparse kernel and the default kernels", (long long) L.n_embd,
                            (long long) L.n_ff, L.d_type);
@@ -522,6 +535,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         Lh.up_off = L.up_off + (size_t) Lh.n_ff * L.up_row;
     }
     const NativeExpertLayout& Lg = Lh;
+    // For small resident groups the paired rows halve the gate/up grid. The PCIe grid strides over
+    // groups and wide windows benefit from decoding the weights once for several entries.
+    const bool rows2 = Lg.n_embd == 2048 && Lg.n_ff == 512 && cap_entries <= 64 && grid_groups <= 0;
     const dim3 ggu((unsigned) ((2 * Lg.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
     if (g_exp_phase != 2) {
     if (ACT == Act::Relu2 && (L.up_type != L.gu_type || L.n_ff % 64 != 0)) {
@@ -560,7 +576,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else
     switch (L.gu_type) {
-#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, gu_rows2_on() && cap_entries <= 16, mxfp4_cpasync); break;
+#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, Lg, gate, up, !v1, rows2, mxfp4_cpasync); break;
         GU_FMTS(GU_CASE)
 #undef GU_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
@@ -613,7 +629,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
                 gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
     } else if (sw_v1) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
-        quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+        quantize_q8_1_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     } else if (chain) {
         launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
                          (const float*) up, grp_start, n_groups, (int) L.n_ff, hq);
@@ -625,14 +641,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     }
     if (g_exp_phase == 1) return;
     if (L.down_sectors) {
-        if (ACT != Act::Relu2 || L.relu2_cap != 16.f || L.n_embd != 768 || L.up_type != 39 ||
-            L.up_off || L.down_off != 1671168 || L.bytes != 3342336 || !mxfp4_down_staged_usable(L)) {
-            basalt::log::error("basalt", "invalid MXFP4 sector layout");
-            std::exit(1);
-        }
         const dim3 grid(24, (unsigned) gy);
-        // The paired lookup wins on the narrow target windows. Keep
-        // the original down projection for four or more rows.
+        // Both variants read sector weights. Use paired register lookups on narrow windows.
         if (chain && cap_entries == cap_groups && cap_entries <= 30 && cap_entries % 10 == 0)
             launch_dependent_smem<512>(sector_down<true>, grid, 0, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else if (chain)

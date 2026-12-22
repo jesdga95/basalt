@@ -111,12 +111,8 @@ Flow Request::read_prompt() {
     // (opt-in) a short turn of --tail-role-token's role right before the new assistant turn (the server's
     // trailing reasoning-effort turn) stays out of the checkpoint, so the next request - another effort, or the
     // next turn of the chat - finds the conversation without it
-    if (turn_at > 0 && runtime_.o.tail_role_token >= 0)
-        for (int64_t i = turn_at - 1; i > resume; --i)
-            if (ids[(size_t) i] == runtime_.o.turn_token) {
-                if (ids[(size_t) i + 1] == runtime_.o.tail_role_token) turn_at = i;
-                break;
-            }
+    turn_at = tail_role_boundary(ids, turn_at, resume, runtime_.o.turn_token, runtime_.o.reply_role_token,
+                                 runtime_.o.tail_role_token);
     // A prompt read from token 0 also stops at its first turn boundary: the end of the system prompt (with the
     // tools), which every new chat of the same client shares.  That checkpoint becomes the chain's root, which
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only

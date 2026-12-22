@@ -169,10 +169,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // completed layer while the other workers are already reading the following layers.
     if (!device_known) main_device = 0;
     std::function<void(int)> on_layer;
-    if (s_.mxfp4_read_layers > 0 && device_known && !platform::kBoundHostRegistration && huge &&
+    if (s_.mxfp4_sector_layers > 0 && device_known && !platform::kBoundHostRegistration && huge &&
         std::none_of(ram_allocations_.begin(), ram_allocations_.end(),
                      [](const auto& a) { return a.allocation_pinned() || a.vmm_capped(); })) {
-        if (!plan_mxfp4(s_.mxfp4_read_layers, err, &plan, on_layer)) return false;
+        if (!plan_mxfp4(s_.mxfp4_sector_layers, err, &plan, on_layer)) return false;
         if (on_layer) ram_pins_.resize(ram_allocations_.size());
     }
     for (int l = 0; l < n_layers_; ++l) {
@@ -216,8 +216,8 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
 }
 
 // Each private plane has one writer, either during the load or at attach.
-bool ExpertTier::resident_mxfp4(int target_layers, std::string& err) {
-    if (read_layout_settled_) return true;
+bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
+    if (read_layout_settled_) return true;   // includes rollback to the ordinary layout
     std::function<void(int)> none;
     return plan_mxfp4(target_layers, err, nullptr, none);
 }
@@ -237,34 +237,25 @@ bool ExpertTier::plan_mxfp4(int target_layers, std::string& err, core::LoadPlan*
         return false;
     }
     if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return true;
-    if (!reads) settle();   // open has only assigned private homes, before any transfers
-    if (tier_failed_) {
-        err = "settling expert placement";
-        return false;
-    }
     Placement fallback;
     auto landing = reads ? std::make_shared<Landing>((size_t) target_layers) : nullptr;
     auto& plan = landing ? landing->all : fallback;
+    // Nothing is rearranged until every plane in every target layer is accounted for.
     for (int l = 0; l < target_layers; ++l) {
         const auto& f = fmt_[(size_t) l];
-        if (f.down_sectors || f.sparse_down || f.bytes != 2 * kPlane || f.gu_type != 39 || f.d_type != 39 || f.up_type != 39 ||
-            f.relu2_cap != 16.f || f.up_off || f.up_row != 408 || f.down_off != kPlane || f.d_row != 2176 ||
-            f.h_bytes != 4352 || f.act_bytes != 816 || f.tail || s_.layers[(size_t) l].has_per_expert()) return true;
+        if (f.down_sectors || f.sparse_down || f.bytes != 2 * kPlane || f.gu_type != GGML_TYPE_MXFP4 ||
+            f.d_type != GGML_TYPE_MXFP4 || f.up_type != GGML_TYPE_MXFP4 || f.relu2_cap != 16.f ||
+            f.up_off || f.up_row != 408 || f.down_off != kPlane || f.d_row != kStride || f.h_bytes != 4352 ||
+            f.act_bytes != 816 || f.tail || s_.layers[(size_t) l].has_per_expert() ||
+            s_.layers[(size_t) l].blob_bytes != f.bytes) return true;
         for (int e = 0; e < n_expert_; ++e) {
             const int32_t slot = res_[(size_t) l * n_expert_ + e];
-            if (slot < 0 && !pinned(l, e)) return true;
-            if (landing && slot >= 0 && pinned(l, e)) return true;   // copies need the attach path
-            if (slot >= 0) {
-                const auto* p = slot_ptr(slot);
-                if (!p) return true;
-                plan.device.push_back(const_cast<uint8_t*>(p) + kPlane);
-            }
-            if (pinned(l, e)) {
-                auto* p = ram_ptr(l, e);
-                if (!p) return true;
-                if (landing) landing->add(l, p + kPlane);
-                else plan.host.push_back(p + kPlane);
-            }
+            if ((slot >= 0) == pinned(l, e)) return true;   // require exactly one private home
+            auto* p = slot >= 0 ? const_cast<uint8_t*>(slot_ptr(slot)) : ram_ptr(l, e);
+            if (!p) return true;
+            if (slot >= 0) plan.device.push_back(p + kPlane);
+            else if (landing) landing->add(l, p + kPlane);
+            else plan.host.push_back(p + kPlane);
         }
     }
     auto distinct = [](std::vector<uint8_t*>& planes) {
@@ -322,13 +313,15 @@ bool ExpertTier::plan_mxfp4(int target_layers, std::string& err, core::LoadPlan*
     }
     for (int l = 0; l < target_layers; ++l) fmt_[(size_t) l].down_sectors = true;
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    basalt::log::info(s_.area.c_str(), "MXFP4 sectors in %d target layers, %zu RAM, %zu GPU, %.3f s, draft unchanged, paired input lines",
+    basalt::log::info(s_.area.c_str(), "MXFP4 sectors in %d target layers, %zu RAM, %zu GPU, %.3f s",
                       target_layers, plan.host.size(), plan.device.size(), dt);
     return true;
 }
 
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
+    // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
+    if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
     init_sparse_down();
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
