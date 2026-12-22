@@ -5,6 +5,7 @@
 #include "basalt/model/beside.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/tp_rows.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "models/museglimmer/model.hpp"
@@ -365,7 +366,7 @@ void PromptPath::tensor_attn(int l, int rank, int rows, int64_t pos0, const int3
     cudaEventRecord(read, st);
     fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
     fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
-    tp_pack_rows(tmp_, outbox(true), rows, E, st);
+    bk::tp_pack_rows(tmp_, outbox(true), rows, E, st);
 }
 
 void PromptPath::tensor_mlp(int l, int rank, int rows, cudaStream_t st) {
@@ -377,7 +378,7 @@ void PromptPath::tensor_mlp(int l, int rank, int rows, cudaStream_t st) {
     fp4d::rms_norm_quantize_static(x_, w.ffn_norm, g.rms_eps, rows, E, w.in_gate_up, a4_, gs_, st);
     fp4d::swiglu_quantize_static(w.gate.w, w.up.w, w.gate.scale, w.up.scale, F, E, a4_, gs_, rows, w.in_down, a4d_, gsd_, st);
     fp4d::product(w.down.w, w.down.scale, E, F, a4d_, gsd_, rows, mlp_, E, false, st);
-    tp_pack_rows(mlp_, outbox(false), rows, E, st);
+    bk::tp_pack_rows(mlp_, outbox(false), rows, E, st);
 }
 
 void PromptPath::tensor_sum(int l, int rank, bool attn, int rows, cudaStream_t st) {
