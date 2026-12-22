@@ -318,6 +318,8 @@ bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
     nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
     nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;
     nsw.q8_1 = v_.xq_;
+    AdShared step{this, l, v_.mixed_, v_.sh_gate_, v_.sh_up_, v_.bo_, cs};
+    adapt_shared(step, nsw);
     try {
         PdlScope psh(false);
         native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);

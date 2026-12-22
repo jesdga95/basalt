@@ -81,9 +81,27 @@ struct Adapter {
 /// The most bytes the factors of `files` take, from their headers alone: what a plan and a start both charge (a fused
 /// tensor's ranks that are another place's are dropped as they are read). False with one
 /// line naming the file and what is wrong.
-bool measure(const std::vector<File>& files, const Places& places, uint64_t& bytes, std::string& err);
+/// `rank`: also the most at one place.
+bool measure(const std::vector<File>& files, const Places& places, uint64_t& bytes, std::string& err, int* rank = nullptr);
 
 /// Reads `files` and sums them at each place; no files: the base model, id 0, nothing read or logged. `max_bytes`: the most memory the factors may take.
 bool read(const std::vector<File>& files, const Places& places, uint64_t max_bytes, Adapter& out, std::string& err);
+
+/// The files that make one adapter, and the name a request asks for it by. No name: every request that names none.
+struct Named {
+    std::string name;
+    std::vector<File> files;
+};
+
+/// One `--adapter` value, `FILE[,scale=S][,layers=A-B][,mode=add|project][,name=NAME]`, added to `out`: files of one name are
+/// summed. A comma in a path is part of it as long as no known key follows.
+bool parse(const std::string& value, std::vector<Named>& out, std::string& err);
+
+/// What a set of adapters takes, from the files' headers.
+struct Cost {
+    uint64_t factors = 0;      ///< bytes on each card, the table aside
+    int rank = 0;              ///< the highest at one place
+};
+bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std::string& err);
 
 }  // namespace basalt::adapter

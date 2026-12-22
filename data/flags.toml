@@ -274,6 +274,9 @@ kv-pool.help = "a model with a KV pool backs every slot's cells from it, each sl
 mtp-max-t.flag = {value = "M", type = "int", min = 0, default = 0, models = ["qwen4exp"]}
 mtp-max-t.help = "cap the MTP's windows at M tokens (0 = --spec; longer ones come from suffixes)"
 mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next only. Caps the MTP's own windows."}
+adapter.flag = {value = "FILE[,...]", type = "string", models = ["qwen4exp"], by_hand = false}
+adapter.help = "--serve: a LoRA adapter (a PEFT folder or safetensors file, or a GGUF) or a control\nvector beside the model, whose weights stay as they are. Options after the file:\nname=NAME (requests ask for it with adapter=NAME; without a name every request that\nnames none runs with it), scale=S, layers=A-B, mode=add|project (a vector's). Again for\nmore: files of one name are summed, each name is an adapter of its own"
+adapter.doc = {type = "`FILE[,name=NAME][,scale=S][,layers=A-B][,mode=add\\|project]`", default = "off", text = "Flash-Next and Qwen4-35B-A3B. A LoRA adapter served beside the model; repeatable."}
 control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"], by_hand = false}
 control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
 control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}

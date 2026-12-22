@@ -765,6 +765,9 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
         else if (y16 || yn)
             gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, nullptr, nullptr,
                                                                                     nullptr, nullptr, y16, yn, act);
+        if (yq && y16)   // the plane's rows in FP16 too
+            gdn_out_norm_token_kernel<In, NormOut::Half, HV><<<(unsigned) T, NT, 0, s>>>(z, gamma, eps, y, nullptr, nullptr,
+                                                                                    nullptr, nullptr, y16, nullptr, act);
     }
     check("gdn_recurrence");
 }

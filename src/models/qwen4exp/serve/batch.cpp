@@ -257,6 +257,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
                 }
             }
             ch.v0->set_slot_sampling(s.b_, sp);
+            if (g.adapters != nullptr) ch.v0->set_slot_adapter(s.b_, adapter_of(s.b_));
         }
         lens[i] = r.n_tokens;
         pos[i] = r.pos;

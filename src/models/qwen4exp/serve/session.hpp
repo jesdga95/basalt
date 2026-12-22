@@ -70,6 +70,8 @@ public:
     basalt::model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     basalt::model::Result set_logit_bias(const float* bias) override;
     basalt::core::DecodeHostTiming::AdaptStats decode_adapt_stats() const override;
+    uint64_t adapter_id(const std::string& name, bool& known) const override;
+    void set_adapter(uint64_t id) override;
     void set_control_vector(bool on) override { basalt::kernels::cvec_set_enabled(on); }
     bool disk_identity_extra(std::string& out) const override {
         if (e_.o.cvec_files.empty()) return true;

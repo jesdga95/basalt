@@ -484,6 +484,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
         nsw.q8_1 = sh_fork ? v_.sh_xq_ : v_.xq_;
+        AdShared step{this, l, xm, v_.sh_gate_, v_.sh_up_, v_.shared_, sh_stream};
+        adapt_shared(step, nsw);
         {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other

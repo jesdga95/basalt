@@ -343,6 +343,10 @@ int weights(Context& context) {
             }
         }
     }
+    if (context.adapters != nullptr && !context.adapters->upload(err)) {
+        basalt::log::error("basalt generate", "%s", err.c_str());
+        return 1;
+    }
     if (o.max_context < (int64_t) o.tokens.size() + o.max_new) {
         basalt::log::error("basalt generate", "--max-context %lld cannot hold %zu prompt + %lld new tokens",
                      (long long) o.max_context, o.tokens.size(), (long long) o.max_new);

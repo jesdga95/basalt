@@ -83,6 +83,15 @@ bool apply_flag(const model::FlagRow& row, const model::FlagValue& value, model:
     case Flag::draft_vocab: o.draft_vocab = text; break;
     case Flag::diag_tensor_link: o.tensor_link = text; break;
     case Flag::mtp_max_t: o.mtp_max_t = (int) value.number; break;
+    case Flag::adapter: {
+        std::string why;
+        if (!basalt::adapter::parse(text, o.adapters, why)) {
+            basalt::log::error("basalt", "--adapter %s: %s", text.c_str(), why.c_str());
+            code = 2;
+            return true;
+        }
+        break;
+    }
     case Flag::control_vector: o.cvec_files.push_back({text, 1.0f}); break;
     case Flag::control_vector_scaled: {
         // FILE:SCALE, comma-separated; the LAST colon splits

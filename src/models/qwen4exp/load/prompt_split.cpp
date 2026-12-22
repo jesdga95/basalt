@@ -55,6 +55,11 @@ int split_plan(Context& context) {
                 err.clear();
                 off = "the control vector's tables on a tier card";
             }
+            if (off == nullptr && context.adapters != nullptr && !context.adapters->upload(err)) {
+                basalt::log::warn("basalt generate", "prompt split: off (%s)", err.c_str());
+                err.clear();
+                off = "the adapters' factors on a tier card";
+            }
             if (off == nullptr) pstages.push_back(std::move(st));
         }
         if (off != nullptr) {

@@ -12,6 +12,10 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # LoRA adapters and control vectors read from their files (host only)
 add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
 target_link_libraries(adapter_files PUBLIC artifact platform warnings)
+# and held on the cards beside the weights
+add_library(adapter_bank STATIC src/adapter/bank.cpp)
+target_include_directories(adapter_bank PRIVATE ${_gpu_include_directories})
+target_link_libraries(adapter_bank PUBLIC adapter_files kernels core ${_gpu_runtime_target})
 
 # ---- model adapters ---------------------------------------------------
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
@@ -24,6 +28,7 @@ target_link_libraries(model PUBLIC artifact warnings)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
+  src/models/qwen4exp/load/adapters.cpp
   src/models/qwen4exp/load/engine_local.cpp
   src/models/qwen4exp/load/peers.cpp
   src/models/qwen4exp/load/split.cpp

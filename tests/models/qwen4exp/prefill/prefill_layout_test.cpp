@@ -62,9 +62,10 @@ int main(int argc, char** argv) {
     }
     int fails = 0, cases = 0;
     uint64_t worst_headroom = ~0ull;
-    for (int pass = 0; pass < 4; ++pass) {
+    for (int pass = 0; pass < 8; ++pass) {
         const int kv_mode = pass % 2;
-        g.hc_bf16 = pass >= 2;   // BF16 hyper-connection matrices (a pack without int8 or FP8 hc rows)
+        g.adapter_rank = pass >= 4 ? 64 : 0;   // room for an adapter's steps
+        g.hc_bf16 = pass % 4 >= 2;   // BF16 hyper-connection matrices (a pack without int8 or FP8 hc rows)
         basalt::core::SessionState ss;
         basalt::core::QsaState qs;
         qs.max_cells = 300000;

@@ -65,6 +65,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             err = "verify: slot " + std::to_string(slots[s]) + " runs past its context";
             return false;
         }
+    const auto adapter_of = [&](int slot) { return g.adapters != nullptr ? slot_ad_[(size_t) slot] : -1; };
+    adapted_ = adapter_of(slots[0]) >= 0;
+    for (int s = 1; s < S; ++s)
+        if ((adapter_of(slots[s]) >= 0) != adapted_) { err = "verify: a batch window of the base model's rows and an adapter's"; return false; }
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
@@ -104,6 +108,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             const int t = r0 + j;
             const int64_t pos = pos0[sg] + j;
             h_tok_[t] = tokens[t];
+            if (adapted_) h_ad_[t] = adapter_of(slots[sg]);
             qsa_step_fill(h_step_ + t * kStepCount, pos, s);
             const int32_t rope_pos = (int32_t) pos + ((size_t) slots[sg] < slot_rope_off_.size() ? slot_rope_off_[(size_t) slots[sg]] : 0);
             for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = rope_pos;
@@ -130,6 +135,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     }
     for (int t = R; t < Rb; ++t) {   // masked padding rows: valid token/pos for dense/MoE, slot -1 so GDN/QSA/PLE skip them
         h_tok_[t] = 0;
+        if (adapted_) h_ad_[t] = -1;
         int32_t* st = h_step_ + t * kStepCount;
         st[kStepPos] = 0;
         st[kStepNKv] = 0;

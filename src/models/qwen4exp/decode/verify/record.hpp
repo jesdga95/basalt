@@ -1,5 +1,6 @@
 #pragma once
 
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -9,8 +10,10 @@
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include <initializer_list>
 #include <string>
 #include <vector>
 
@@ -29,6 +32,15 @@ struct Verifier::WindowRecorder {
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
     bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector
     bool head();
+    /// An adapted window's step at layer l: `x`, `in` wide, through the factors of each place onto its output rows. The places
+    /// share x and are launched as one; without factors at any of them nothing is. `region`: the stream's scratch.
+    struct AdStep { basalt::models::qwen4exp::Proj at; float* y; int64_t ld; };
+    void adapt(int64_t l, std::initializer_list<AdStep> places, const float* x, int64_t in, int region, cudaStream_t on, int t0 = 0,
+               int rows = 0);
+    bool touched(int64_t l, basalt::models::qwen4exp::Proj at) const;
+    /// The same around the shared expert's (a dense model's feed-forward's) products, given to `nw`, which `step` outlives.
+    struct AdShared { WindowRecorder* r; int64_t l; const float* x; float *gate, *up, *out; cudaStream_t on; };
+    void adapt_shared(AdShared& step, kernels::NativeSharedWeights& nw);
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }
     void stamp(int64_t l, int i) const {
         if (v_.prof_on_) kernels::gpu_stamp(v_.prof_, (int) (l * kProfPer + i), cs);
@@ -63,6 +75,7 @@ struct Verifier::WindowRecorder {
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;
+    const bool adapted = v_.batch_rec_ && v_.adapted_;
     // the chain's kernels let their dependents in early (pdl.hpp), which stage their weights
     const bool pdl2 = pdl && kernels::pdl2_requested();
 

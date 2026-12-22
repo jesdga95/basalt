@@ -14,8 +14,10 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include <algorithm>
 #include <atomic>
+#include <initializer_list>
 #include <string>
 #include <thread>
 #include <vector>
@@ -96,6 +98,11 @@ struct Prefill::Run::Chunk {
     bool moe(int64_t l, const core::LayerView& v);
     bool shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                        const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done);
+    /// The run's adapter at layer l: `x` [T][in] (FP16) through its factors at each place onto the place's rows, BF16 or FP32.
+    /// Nothing without an adapter or factors there.
+    struct AdStep { basalt::models::qwen4exp::Proj at; void* y; int64_t ld; };
+    void adapt(int64_t l, std::initializer_list<AdStep> places, const uint16_t* x, int64_t in, bool y_f32 = false);
+    bool adapted(int64_t l, basalt::models::qwen4exp::Proj at) const;
     int finish();
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     bool copy_ahead(int64_t L);

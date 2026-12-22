@@ -59,6 +59,11 @@ if(BUILD_TESTING)
     basalt_gpu_test(NAME prefill_layout_${_mode} COMMAND prefill_layout_test ${_mode})
     set_tests_properties(prefill_layout_${_mode} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endforeach()
+  # an adapter's places in a Qwen4-Exp model, and what a start without one takes
+  add_executable(qwen4exp_adapters_test tests/models/qwen4exp/adapters_test.cpp)
+  target_link_libraries(qwen4exp_adapters_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_embed_manifest(qwen4exp_adapters_test)
+  basalt_cpu_test(NAME qwen4exp_adapters_test COMMAND qwen4exp_adapters_test)
   # a stale residency entry in each fused path: the refusal, in the streamed walk's words
   add_executable(prefill_fused_refusal_test tests/models/qwen4exp/prefill/prefill_fused_refusal_test.cpp)
   target_include_directories(prefill_fused_refusal_test PRIVATE src)

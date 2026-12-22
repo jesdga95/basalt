@@ -297,6 +297,11 @@ int Engine::init_verify() {
     if (pipe_batch_on) chains_[1] = Chain{&ver_b, &stages[0]->ver_b};
     // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
     turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    if (g.adapters != nullptr && (o.batch <= 0 || turns)) {
+        basalt::log::error("basalt serve", "--adapter: no slot fits beside the model, and an adapter needs one (a smaller --max-context)");
+        return 1;
+    }
+    if (g.adapters != nullptr) slot_adapter.assign((size_t) o.batch, -1);
     if (turns && o.batch >= 2)
         basalt::log::warn("basalt serve", "--kv %s with %d slots: the slots take turns (no batch kernels for this K/V)",
                           o.kv.c_str(), o.batch);

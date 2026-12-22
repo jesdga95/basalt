@@ -19,7 +19,7 @@ using basalt::model::Status;
 
 bool Engine::solo_enter(int b, int64_t pos) {
     (void) pos;
-    if (!solo_allowed()) return false;
+    if (!solo_allowed() || adapter_of(b) >= 0) return false;
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     clear_solo_proposal();

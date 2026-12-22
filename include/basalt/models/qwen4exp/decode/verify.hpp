@@ -151,10 +151,10 @@ public:
                (segmented_rows == 0 ? dm_rows_ >= solo_max_t() : (batch_dm_ && segmented_rows <= dm_rows_));
     }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
-    /// The R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
+    /// The base model's R-row batch window's graphs (this doorbell variant) and its commit's are captured: such a window captures nothing.
     bool batch_rows_held(int R) const {
         const int rb = batch_graph_rows(R);
-        const auto x = exec_bm_.find(bkey(rb));
+        const auto x = exec_bm_.find(bkey(rb) & ~1ull);
         const auto c = commit_bm_.find(rb);
         return x != exec_bm_.end() && x->second != nullptr && c != commit_bm_.end() && c->second != nullptr;
     }
@@ -375,6 +375,12 @@ public:
         if (next_) next_->set_solo_rope_offset(offset);
         if (tp_peer_) tp_peer_->set_solo_rope_offset(offset);
     }
+    /// The adapter slot `slot`'s rows run with from its next batch window on (an index into the geometry's bank, -1: the base
+    /// model). A window's rows are all the base model's or all adapted; the solo windows are the base model's.
+    void set_slot_adapter(int slot, int adapter) {
+        if (slot >= 0 && slot < (int) slot_ad_.size()) slot_ad_[(size_t) slot] = adapter;
+        if (next_) next_->set_slot_adapter(slot, adapter);
+    }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         // a phased request runs one slot (the loop adapter does too): the last request's split is the active one
@@ -555,7 +561,15 @@ private:
     int last_nseg_ = 0, last_seg_slot_[basalt::kernels::kVerifyMaxT] = {}, last_seg_len_[basalt::kernels::kVerifyMaxT] = {};   ///< its segments
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
-    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull); }
+    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? 1ull << 63 : 0ull) | (adapted_ ? 1ull : 0ull); }
+    // an adapted window's own graphs and buffers (with a bank only)
+    bool adapted_ = false;                 ///< the window being staged, captured or run has an adapter's rows
+    std::vector<int> slot_ad_;             ///< set_slot_adapter
+    int32_t* h_ad_ = nullptr; int32_t* m_ad_ = nullptr;   ///< each row's adapter, staged; ad_ on the device
+    int32_t* ad_ = nullptr;
+    float *ad_y_ = nullptr, *ad_ab_ = nullptr;            ///< the out projection's FP32 input; what alpha and beta gain
+    enum AdRegion { kAdMain, kAdV, kAdK, kAdShared, kAdRegions };
+    float* ad_z_[kAdRegions] = {};         ///< the adapter kernels' scratch, one for each stream they run on at a time
     /// Instantiates a finished batch capture as the executable of a new key.
     bool instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority = false);
     std::vector<basalt::kernels::SamplerParams> slot_sp_;

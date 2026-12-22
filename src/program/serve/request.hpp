@@ -54,6 +54,7 @@ protected:
     int64_t reply_drawn() const { return req_reply > 0 && req_reply < n ? n - req_reply : 0; }
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
     int req_cvec{};
+    uint64_t req_adapter{};        ///< the adapter it runs with (ModelSession::adapter_id)
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};
@@ -230,9 +231,9 @@ protected:
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
     /// The adapter this request runs with, 0 when it runs as the engine was started; `cvec=0`, without the control vector
     /// the engine loaded, counts as one.
-    virtual uint64_t adapter_wanted() const { return req_cvec != 0 ? 0 : 1; }
+    virtual uint64_t adapter_wanted() const { return req_cvec != 0 ? req_adapter : 1; }
     /// Switch the loaded vector before the prompt is read.
-    virtual void set_cvec() {}
+    virtual void set_adapter() {}
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
     virtual void drop_stale_reuse() {}

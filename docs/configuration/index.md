@@ -291,6 +291,7 @@ A split or a peer's prompt stage keeps it on every card: each stage applies the 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
+| `adapter` | entry or engine | `FILE[,name=NAME][,scale=S][,layers=A-B][,mode=add\|project]` | off | Flash-Next and Qwen4-35B-A3B. A LoRA adapter served beside the model; repeatable. |
 | `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
 | `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
 | `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |

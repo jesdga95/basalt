@@ -462,6 +462,19 @@ int main() {
         check(ad::read(files(d.string()), places, 1 << 20, a, err) && std::fabs(a.at[0].scale - 3.0 / std::sqrt(2.0)) < 1e-6, "rank-stabilized scale, a module's own alpha");
     }
 
+    {   // --adapter's values
+        std::vector<ad::Named> n;
+        check(ad::parse("/a,b/x.gguf,scale=0.5,layers=4-44,mode=project,name=tone", n, err) && ad::parse("y,name=tone", n, err) &&
+                  ad::parse("C:\\z=1", n, err) && n.size() == 2 && n[0].name == "tone" && n[0].files.size() == 2 &&
+                  n[0].files[0].path == "/a,b/x.gguf" && n[0].files[0].scale == 0.5f && n[0].files[0].first_layer == 4 &&
+                  n[0].files[0].last_layer == 44 && n[0].files[0].mode == "project" && n[1].name.empty() && n[1].files[0].path == "C:\\z=1",
+              "a file with its options, a comma in a path, two files of one name");
+        for (const char* bad : {"x,scale=", "x,scale=0", "x,scale=nan", "x,scale=1,scale=2", "x,layers=4", "x,layers=5-4", "x,mode=mul", "x,name=", "x,name=a b", ""}) {
+            std::vector<ad::Named> m;
+            check(!ad::parse(bad, m, err) && m.empty(), std::string("refused: --adapter ") + bad);
+        }
+    }
+
     // ---- 4. damaged files; the start's lines for the few that are still sound would fill the log
     std::fflush(stderr);
     {

@@ -225,6 +225,8 @@ public:
     /// Off: the peer card's share (set_peer) is skipped, every expert of a chunk stays on this card - while the peer
     /// card runs a stage of the same prompt.
     void set_peer_share(bool on);
+    /// The adapter the next runs' tokens are read with (an index into the geometry's bank), -1: the base model.
+    void set_adapter(int adapter) { adapter_ = adapter; }
     /// The longest routed-only chunk whose rows of its experts the peer computes (0: no peer share).
     int64_t peer_routed_rows_max() const;
 
@@ -296,6 +298,7 @@ private:
 
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;
     int64_t stage_lb_ = 0, stage_le_ = -1;
+    int adapter_ = -1;
     int64_t head_chunk_ = 0;
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     std::vector<float*> df_taps_ring_;

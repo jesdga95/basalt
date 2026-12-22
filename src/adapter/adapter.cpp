@@ -315,10 +315,14 @@ uint64_t Adapter::bytes() const {
     return n;
 }
 
-bool measure(const std::vector<File>& files, const Places& places, uint64_t& bytes, std::string& err) {
+bool measure(const std::vector<File>& files, const Places& places, uint64_t& bytes, std::string& err, int* rank) {
     bytes = 0;
+    if (rank != nullptr) *rank = 0;
     return detail::with_files(files, places, err, [&](const std::map<int, detail::Sum>& sums) {
-        for (const auto& [at, m] : sums) bytes += m.bytes;
+        for (const auto& [at, m] : sums) {
+            bytes += m.bytes;
+            if (rank != nullptr) *rank = std::max(*rank, m.rank);
+        }
     });
 }
 
@@ -346,10 +350,69 @@ bool read(const std::vector<File>& files, const Places& places, uint64_t max_byt
             h = detail::mix(h, f.bias.data(), f.bias.size() * 4);
             made.at.push_back(std::move(f));
         }
-        made.id = h ? h : 1;
+        made.id = std::max<uint64_t>(h, 2);   // 0: the base model, 1: a control vector switched off
     }, true);
     if (ok) out = std::move(made);
     return ok;
+}
+
+bool parse(const std::string& value, std::vector<Named>& out, std::string& err) {
+    File f;
+    std::string name;
+    size_t end = value.size();
+    std::set<std::string> seen;
+    const auto number = [](const std::string& s, double& v) {
+        char* e = nullptr;
+        v = std::strtod(s.c_str(), &e);
+        return !s.empty() && *e == '\0' && std::isfinite(v);
+    };
+    for (size_t comma; (comma = value.rfind(',', end == 0 ? 0 : end - 1)) != std::string::npos && comma > 0;) {   // from the end: what is no key is the path's
+        const std::string item = value.substr(comma + 1, end - comma - 1);
+        const size_t eq = item.find('=');
+        const std::string key = item.substr(0, eq), text = eq == std::string::npos ? "" : item.substr(eq + 1);
+        if (eq == std::string::npos || (key != "scale" && key != "layers" && key != "mode" && key != "name")) break;
+        if (!seen.insert(key).second) { err = key + " is given twice"; return false; }
+        if (key == "scale") {
+            double v = 0;
+            if (!number(text, v) || v == 0.0) { err = "scale=" + text + " is not a number other than 0"; return false; }
+            f.scale = (float) v;
+        } else if (key == "layers") {
+            const size_t dash = text.find('-');
+            double a = 0, b = 0;
+            if (dash == std::string::npos || !number(text.substr(0, dash), a) || !number(text.substr(dash + 1), b) || a < 0 || b < a ||
+                b > 100000 || a != std::floor(a) || b != std::floor(b)) {
+                err = "layers=" + text + " is not a range A-B";
+                return false;
+            }
+            f.first_layer = (int) a;
+            f.last_layer = (int) b;
+        } else if (key == "mode") {
+            if (text != "add" && text != "project") { err = "mode=" + text + ", expected add or project"; return false; }
+            f.mode = text;
+        } else {
+            if (text.empty() || text.find_first_of(" \t\r\n") != std::string::npos) { err = "a name is one word"; return false; }
+            name = text;
+        }
+        end = comma;
+    }
+    f.path = value.substr(0, end);
+    if (f.path.empty()) { err = "no file is named"; return false; }
+    for (Named& n : out)
+        if (n.name == name) { n.files.push_back(f); return true; }
+    out.push_back({name, {f}});
+    return true;
+}
+
+bool cost(const Places& places, const std::vector<Named>& named, Cost& out, std::string& err) {
+    out = Cost{};
+    for (const Named& n : named) {
+        uint64_t bytes = 0;
+        int rank = 0;
+        if (!measure(n.files, places, bytes, err, &rank)) return false;
+        out.factors += bytes;
+        out.rank = std::max(out.rank, rank);
+    }
+    return true;
 }
 
 }  // namespace basalt::adapter

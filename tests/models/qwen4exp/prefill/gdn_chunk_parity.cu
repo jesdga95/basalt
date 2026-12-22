@@ -499,6 +499,36 @@ void bench(int64_t T) {
     cudaEventDestroy(e1);
 }
 
+// the closing norm into an int8 plane and FP16 rows at once: each as it is written alone
+int check_two_outputs(uint64_t seed) {
+    constexpr int64_t T = 100;
+    Inputs in(T, seed);
+    Bufs b(T);
+    const size_t n = (size_t) T * HV * S;
+    int8_t* yq = dalloc<int8_t>(n);
+    float* scale = dalloc<float>((size_t) T);
+    const auto run = [&](uint16_t* y16, int8_t* q) {
+        ck(cudaMemcpy(b.state, in.state0, (size_t) S * HV * S * 4, cudaMemcpyDeviceToDevice), "state");
+        ck(cudaMemcpy(b.hist, in.hist0, (size_t) C * 3 * 4, cudaMemcpyDeviceToDevice), "history");
+        ck(cudaMemset(b.y16, 0, n * 2), "clear");
+        ck(cudaMemset(yq, 0, n), "clear");
+        basalt::kernels::gdn_recurrence(b.state, b.hist, in.qkv, in.conv_w, in.gate, in.beta, in.z, in.gamma, EPS, b.work, b.yb, y16, T,
+                                        nullptr, basalt::kernels::GdnGate::Sigmoid, nullptr, nullptr, nullptr, HV, q, q ? scale : nullptr);
+        ck(cudaDeviceSynchronize(), "two outputs");
+    };
+    run(b.y16, nullptr);
+    const auto rows = down(b.y16, n);
+    run(nullptr, yq);
+    const auto codes = down(yq, n);
+    const auto scales = down(scale, (size_t) T);
+    run(b.y16, yq);
+    const bool ok = down(b.y16, n) == rows && down(yq, n) == codes && down(scale, (size_t) T) == scales;
+    std::printf("the norm's int8 plane beside its FP16 rows: %s\n", ok ? "bitwise" : "FAIL");
+    cudaFree(yq);
+    cudaFree(scale);
+    return ok ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -516,6 +546,7 @@ int main(int argc, char** argv) {
         for (int64_t T : {4096, 16384, 32768}) bench(T);
     } else {
         fails += check_prefix(seed);
+        fails += check_two_outputs(seed);
         for (int64_t T : {1, 5, 16, 17, 100, 1000, 4099}) fails += check(T, seed + (uint64_t) T);
         // the decay's extremes, and a whole production chunk in one call
         for (int64_t T : {100, 1000, 4099}) fails += check(T, seed + (uint64_t) T, 1);

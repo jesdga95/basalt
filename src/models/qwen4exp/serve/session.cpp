@@ -52,6 +52,17 @@ Session::~Session() {
     }
 }
 
+uint64_t Session::adapter_id(const std::string& name, bool& known) const {
+    if (e_.g.adapters == nullptr) return basalt::model::ModelSession::adapter_id(name, known);
+    const int at = e_.g.adapters->find(name);
+    known = at != basalt::adapter::Bank::kUnknown;
+    return e_.g.adapters->id(at);
+}
+
+void Session::set_adapter(uint64_t id) {
+    if (e_.g.adapters != nullptr) e_.slot_adapter[(size_t) b_] = e_.g.adapters->by_id(id);
+}
+
 void Session::reset() {
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
@@ -190,6 +201,7 @@ void Session::batch_take(const basalt::model::BatchView& v, int i) {
 // (the two last terms) starts from a command, which drains the pipeline first. On a split, a prompt read is one part on
 // the serving thread.
 bool Session::batch_stage0_capable() const {
+    if (e_.adapter_of(b_) >= 0) return false;   // the pipeline's graphs are the base model's
     if (!e_.pipe_batch_on || e_.n_stages != 2 || (!e_.mtp_on && !e_.df_on) || e_.dm_on || e_.turns) return false;
     if (e_.o.diag_batch_check) return e_.ver.zero_doorbell() && e_.stage_ver(1).zero_doorbell();   // the batch check's staged passes
     // (the held flag first: while a prompt chunk reads beside the rounds, its thread writes reading_claims)
