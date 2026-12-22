@@ -61,7 +61,8 @@ inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;       // 120
 inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;       // 170: a Q8_0 row
 inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;                // 320: a BF16 row
 inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;
-// An EXL3 row of K bits per value (type id PLE_EXL3_TYPE_BASE + K, K = 1 .. 8): 2 + 20 K bytes, at most 162.
+// An EXL3 row of K bits per value (type id PLE_EXL3_TYPE_BASE + K, K = 1 .. 8): 2 + hd K / 8 bytes for a row of
+// hd = n_embd / 16 values, at most 162.
 inline constexpr int PLE_EXL3_TYPE_BASE = 180;
 inline constexpr int ple_exl3_row_bytes(int k, int hd = PLE_HEAD_DIM) { return 2 + hd * k / 8; }
 
@@ -120,11 +121,11 @@ int iq4nl_code(int code);
 /// a perfectly plausible embedding of the wrong 160 values.
 void iq4nl_dequant_row(const uint8_t* row, float* out160, int hd = PLE_HEAD_DIM);
 
-/// One EXL3 n-gram row (ExLlamaV3's exl3_ngram_trellis) -> 160 floats.  The row is 1 + 10 K little-endian uint16:
-/// an fp16 scale, then a tail-biting ring of 160 steps of K bits, step i in stream bits [i K, (i + 1) K), least
+/// One EXL3 n-gram row (ExLlamaV3's exl3_ngram_trellis) -> hd floats.  The row is 1 + hd K / 16 little-endian uint16:
+/// an fp16 scale, then a tail-biting ring of hd steps of K bits, step i in stream bits [i K, (i + 1) K), least
 /// significant bit first.  Step i's 16-bit state has its own K bits lowest and the earlier steps' above them, and
 ///     out[i] = fp16(fma(1024 + S, 0x1eee, 0xc931)) * scale + bias[i],   S = bytesum(state * 0x83DCD12D mod 2^32)
-/// in float; `bias160` is the row's head's 160 values (`per_layer_token_embd.head_bias`), or null for none.
+/// in float; `bias160` is the row's head's hd values (`per_layer_token_embd.head_bias`), or null for none.
 void exl3_ring_dequant_row(const uint8_t* row, int k, const float* bias160, float* out160, int hd = PLE_HEAD_DIM);
 
 /// How the table's rows are read. `Direct` is the default: 4 KiB reads from the SSD (platform::DirectFile),
@@ -188,6 +189,9 @@ public:
     PleTable(const PleTable&) = delete;
     PleTable& operator=(const PleTable&) = delete;
 
+    /// Returns the raw byte length of `per_layer_token_embd.weight` in `gguf_path`, or 0 when unreadable or unrecognized.
+    static uint64_t table_bytes(const std::string& gguf_path);
+
     /// Open with an explicit I/O mode. The two-argument `open` below is the default (Direct).
     bool open(const std::string& gguf_path, std::string& err, const PleIoOptions& io);
 
@@ -206,11 +210,11 @@ public:
     /// The rows of `n_tokens` tokens (16 each, `rows` token-major) into `out` (2560 floats per token),
     /// as ONE reader request - page dedupe and sort across the whole batch, the reader's full queue depth.  Not
     /// while a single-token `issue` is pending.  The mapped mode gathers row by row.
-    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    bool gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin = true);
     /// Same result as `gather_batch`, but it issues and collects only its own request: it never touches the
     /// prefetch ring or the single-token slot, so a prompt read on another thread cannot collect, or wait on,
     /// the decode path's prefetches. Safe to call concurrently with the decode path's methods.
-    bool gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err);
+    bool gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err, bool spin = true);
     /// Reads the rows of `n_tokens` tokens (16 each) into the reader's row cache and discards them, so a later
     /// `gather_rows` of the same rows is served from memory.  Direct mode only (no-op otherwise); the gathered
     /// values are unchanged.  Safe to call concurrently with `gather_rows`.

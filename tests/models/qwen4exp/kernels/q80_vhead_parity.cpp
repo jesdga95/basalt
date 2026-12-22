@@ -115,8 +115,8 @@ std::vector<float> chain_table(const std::vector<uint8_t>& hw, const uint8_t* xq
 }
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
 
-// The wide exact pass (q80p_mmvq past 8 columns) against native_mmvq one column at a time, bitwise: random Q8_0 rows of
-// n_in, the window's columns at several widths. Returns 1 on a difference.
+// Compare the wide exact pass with the CPU chain reference bit for bit, including the first
+// one-group widths and the boundary where a second column group starts.
 int wide_check(int n_in, int rows, cudaStream_t s) {
     constexpr int kCols = 224;
     const int nb = n_in / 32;
@@ -153,7 +153,7 @@ int wide_check(int n_in, int rows, cudaStream_t s) {
     const std::vector<float> one = chain_table(hw, hxq.data(), kCols, rows, nb);
     std::vector<float> got(one.size());
     int fail = 0;
-    for (const int nc : {9, 16, 17, 40, 96, 224}) {
+    for (const int nc : {6, 7, 8, 9, 16, 17, 40, 96, 224}) {
         ck(cudaMemsetAsync(y1, 0xff, (size_t) kCols * rows * 4, s), "wide clear");
         k::q80p_mmvq(wp, xq, y1, n_in, rows, nc, s);
         ck(cudaMemcpyAsync(got.data(), y1, (size_t) nc * rows * 4, cudaMemcpyDeviceToHost, s), "wide got");

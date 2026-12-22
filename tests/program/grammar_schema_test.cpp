@@ -867,7 +867,7 @@ static void test_schema_regressions() {
             err.clear();
             CHECK(json_schema_to_gbnf(bad_ref, err).empty() && !err.empty());
         }
-        // RFC 6901 unescaping in schema.cpp deref() (tool parameter $ref to key with '/' and '~')
+        // RFC 6901 unescaping in schema_tool_params.cpp deref() (tool parameter $ref to key with '/' and '~')
         std::string dg = tool_call_gbnf(R"([{
             "name": "f",
             "parameters": {
@@ -963,6 +963,7 @@ int run_grammar_schema_test() {
     test_tools();
     test_ernie55_tool_form();
     test_message_per_call_form();
+    test_answer_header_form();
     test_shared_block_tool_form();
     test_text_unions();
     test_bare_type_unions();

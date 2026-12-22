@@ -4,14 +4,21 @@
 
 #include "basalt/core/device.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/ggml/ggml.h"
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "../kernels/cpu/sectors/async.hpp"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -185,8 +192,73 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     return true;
 }
 
+bool ExpertTier::init_mxfp4_sectors(int target_layers, std::string& err) {
+    using namespace kernels::cpu::sectors;
+    if (target_layers < 1 || target_layers >= n_layers_ || s_.n_embd != 768 || s_.n_ff != 4096 ||
+        homes_.file || !homes_.main || !cover_ || homes_.peer || !peers_.empty() || split_stage() || s_.shared_pool ||
+        s_.diag_tier_ram >= 0 || s_.diag_tier_vram >= 0 || !fmt_at_.empty() ||
+        !pool_ || pool_->active_workers() < 2 || !kernels::cpu::cpu_avx512_ok())
+        return true;
+    int device = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        err = "checking the resident MXFP4 device";
+        return false;
+    }
+    if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return true;
+    Placement plan;
+    // Nothing is rearranged until every plane in every target layer is accounted for.
+    for (int l = 0; l < target_layers; ++l) {
+        const auto& f = fmt_[(size_t) l];
+        if (f.down_sectors || f.sparse_down || f.bytes != 2 * kPlane || f.gu_type != GGML_TYPE_MXFP4 ||
+            f.d_type != GGML_TYPE_MXFP4 || f.up_type != GGML_TYPE_MXFP4 || f.relu2_cap != 16.f ||
+            f.up_off || f.up_row != 408 || f.down_off != kPlane || f.d_row != kStride || f.h_bytes != 4352 ||
+            f.act_bytes != 816 || f.tail || s_.layers[(size_t) l].has_per_expert() ||
+            s_.layers[(size_t) l].blob_bytes != f.bytes) return true;
+        for (int e = 0; e < n_expert_; ++e) {
+            const int32_t slot = res_[(size_t) l * n_expert_ + e];
+            if ((slot >= 0) == pinned(l, e)) return true;   // require exactly one private home
+            auto* p = slot >= 0 ? const_cast<uint8_t*>(slot_ptr(slot)) : ram_ptr(l, e);
+            if (!p) return true;
+            (slot >= 0 ? plan.device : plan.host).push_back(p + kPlane);
+        }
+    }
+    auto distinct = [](std::vector<uint8_t*>& planes) {
+        std::sort(planes.begin(), planes.end(), std::less<uint8_t*>{});
+        uintptr_t end = 0;
+        for (auto* p : planes) {
+            const uintptr_t address = reinterpret_cast<uintptr_t>(p);
+            if (address < end || address % 64 != 0) return false;
+            end = address + 2 * kPlane;
+        }
+        return true;
+    };
+    if (!distinct(plan.host) || !distinct(plan.device)) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!plan.apply(*pool_, false)) {
+        err = "arranging resident MXFP4 experts";
+        return false;
+    }
+    if (plan.rejected.load(std::memory_order_relaxed)) {
+        if (!plan.apply(*pool_, true)) {
+            err = "restoring resident MXFP4 experts";
+            return false;
+        }
+        basalt::log::info(s_.area.c_str(), "restored ordinary MXFP4 layout for extended exponent range");
+        return true;
+    }
+    for (int l = 0; l < target_layers; ++l) fmt_[(size_t) l].down_sectors = true;
+    const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    basalt::log::info(s_.area.c_str(), "MXFP4 sectors in %d target layers, %zu RAM, %zu GPU, %.3f s",
+                      target_layers, plan.host.size(), plan.device.size(), dt);
+    return true;
+}
+
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
+    // Readers have finished. Convert private homes before plan_ext() can copy a RAM expert to the card.
+    if (s_.mxfp4_sector_layers && !init_mxfp4_sectors(s_.mxfp4_sector_layers, err)) return false;
+    init_sparse_down();
     if (homes_.main == 0 && !seed_copies(0, /*base_shares=*/true)) {
         err = s_.name + ": failed to seed the VRAM expert tier";
         return false;
@@ -197,13 +269,45 @@ bool ExpertTier::attach(std::string& err) {
     return true;
 }
 
+// Permute every RAM expert's MXFP4 down matrix column-major once before seeding card copies so CPU, GPU decode, and
+// prompt staging share one layout with no per-transfer unpermute.
+void ExpertTier::init_sparse_down() {
+    namespace kc = kernels::cpu;
+    if (!s_.sparse_down || !(kc::cpu_avx512_ok() || kc::cpu_avx2_ok()) || n_layers_ <= 0) return;
+    if (homes_.file > 0 || homes_.main > 0 || !peers_.empty() || any_per_expert() || cover_ != n_expert_) return;
+    if (!kc::mxfp4_sparse_down_fits(s_.n_embd, s_.n_ff)) return;
+    const size_t down_bytes = (size_t) s_.n_embd * (size_t) (s_.n_ff / 32) * 17u;
+    for (int l = 0; l < n_layers_; ++l) {
+        const kc::NativeFmt& f = fmt_[(size_t) l];
+        if (f.relu2_cap <= 0.f || f.up_type != GGML_TYPE_MXFP4 || f.d_type != GGML_TYPE_MXFP4 || f.tail != 0 ||
+            f.n_embd != s_.n_embd || f.n_ff != s_.n_ff || f.bytes != f.down_off + down_bytes ||
+            s_.layers[(size_t) l].blob_bytes != f.bytes)
+            return;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int n_threads = std::clamp((int) std::thread::hardware_concurrency() / 2, 1, 16);
+    std::atomic<int> next{0};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < n_threads; ++t)
+        workers.emplace_back([&] {
+            for (int l; (l = next.fetch_add(1, std::memory_order_relaxed)) < n_layers_;)
+                for (int e = 0; e < n_expert_; ++e)
+                    kc::mxfp4_permute_down_colmajor(ram_ptr(l, e) + fmt_[(size_t) l].down_off, s_.n_embd, s_.n_ff);
+        });
+    for (std::thread& w : workers) w.join();
+    sparse_down_ = true;
+    for (int l = 0; l < n_layers_; ++l) fmt_[(size_t) l].sparse_down = true;
+    basalt::log::info(s_.area.c_str(), "sparse column-major W_down: %d layers x %d experts permuted in %.2f s", n_layers_,
+                      n_expert_, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
 // Non-evicting flat byte-packed PCIe fetch scratch, allocated only from headroom left free AFTER base/ext VRAM slots
 // are placed so it never evicts a permanent slot per layer. Before the first prompt loads prefill/cuBLAS modules,
 // keeps free_floor_ + 192 MiB untouched; after reclaim() (modules already resident), keeps free_floor_ + 64 MiB.
 // Double-buffered (2 banks + 2 events) when each bank can hold at least 4 max-size blobs; falls back to 1 bank (or off)
 // rather than activating a tiny bank that would starve wide-window fetches.
 void ExpertTier::open_fetch_scratch(bool after_reclaim) {
-    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr) return;
+    if (s_.fetch_scratch <= 0 || fetch_scratch_max_blob_ == 0 || fetch_scratch_ != nullptr || reads_.is_open()) return;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) return;
@@ -367,8 +471,9 @@ bool ExpertTier::land_ram(std::string& err) {
             return false;
         }
     }
-    // what the load left in the page cache goes
-    platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
+    // Drop the experts' file pages on small ranges or when memory is tight; keep them cached when plenty of RAM remains free.
+    if (!should_keep_page_cache(s_.range.size()))
+        platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
     uint64_t loaded_bytes = 0;
     for (int l = 0; l < n_layers_; ++l)
@@ -414,7 +519,8 @@ uint64_t ExpertTier::slot_cap(int layer, int32_t slot) const {
 
 std::vector<int64_t> ExpertTier::base_counts_for(int64_t per_layer, bool allow_weighted) const {
     const bool weighted = allow_weighted && !s_.layer_weights.empty() && (int) s_.layer_weights.size() == n_layers_;
-    return weighted ? core::policy::layer_slots(per_layer, s_.layer_weights, std::min<int64_t>(per_layer, s_.top_k), n_expert_)
+    const int64_t cap = base_layer_cap_ > 0 ? std::clamp<int64_t>(base_layer_cap_, per_layer, n_expert_) : n_expert_;
+    return weighted ? core::policy::layer_slots(per_layer, s_.layer_weights, std::min<int64_t>(per_layer, s_.top_k), cap)
                     : std::vector<int64_t>((size_t) n_layers_, per_layer);
 }
 
@@ -499,7 +605,7 @@ void ExpertTier::plan_ext_classes(int layer, int64_t N, std::vector<SlotClass>& 
         out.push_back({max_b, N});
         return;
     }
-    const int64_t rank_off = (homes_.main > 0 && homes_.file == 0) ? homes_.main : 0;
+    const int64_t rank_off = homes_.file == 0 ? (homes_.main > 0 ? homes_.main : base_n(layer)) : 0;
     const int64_t avail = std::max<int64_t>(0, n_expert_ - rank_off);
     std::vector<uint64_t> szs;
     for (int64_t r = rank_off; r < n_expert_; ++r) {
@@ -583,12 +689,14 @@ void ExpertTier::set_base(int64_t per_layer) {
 void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     if (!base_ready()) return;
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
+    // Placement stamps each copy. Keep profile order so a later prompt loan
+    // chooses survivors by recency independently of the expert sizes.
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
         for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (!bulk_place(l, e)) {
+            if (!place_with_reloc(l, e, homes_.main == 0)) {
                 if (sized) continue;
                 break;
             }

@@ -37,4 +37,10 @@ inline std::string kv_room_word(const std::string& target, uint64_t bytes, int64
     return "kv_room=" + target + ":" + std::to_string(bytes) + ":" + std::to_string(tokens);
 }
 
+/// The INFO word of a KV floor held from the end of the start on `target` (LoadProgress::cuda): the bytes the floor holds
+/// there.  The server's `kv` line prints `held` from it beside the ceiling.
+inline std::string kv_floor_word(const std::string& target, uint64_t bytes) {
+    return "kv_floor=" + target + ":" + std::to_string(bytes);
+}
+
 }  // namespace basalt::core
