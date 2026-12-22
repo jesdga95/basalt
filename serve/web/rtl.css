@@ -63,3 +63,4 @@ html[dir="rtl"] #chat .bb :is(p, li, h1, h2, h3, h4, h5, h6, blockquote, td, th)
 html[dir="rtl"] .mon-tx :is(.txt, .mon-turn div, pre, p, li, blockquote) { unicode-bidi: plaintext; text-align: right; }
 html[dir="rtl"] .big { direction: ltr; unicode-bidi: isolate; text-align: right; }
 html[dir="rtl"] #chat .st { unicode-bidi: plaintext; text-align: right; }
+html[dir="rtl"] #chat .cfg code span, html[dir="rtl"] #chat .cfg code b { unicode-bidi: isolate; text-align: left; }   /* config lines read left to right */

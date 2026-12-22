@@ -3,7 +3,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs"), path = require("node:path");
 const { chatRender, chatSplit, chatFrames, chatSnapshotInput, chatSnapshot, chatMessages, chatTokens,
-  chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
+  chatTools, chatToolDeltas, chatCalls, chatRun, chatLiveState, chatProposalText, chatCard, chatSearchText, chatToolArgs, chatClip, SALTY_PROMPT, SALTY_TOOLS, SALTY_MAX_ROUNDS, SALTY_LAST_ROUND } = require("../web/chat.js");
 
 const tight = s => s.replace(/>\s+</g, "><");
 const h = tight(chatRender("hi <img src=x onerror=1> `a<b`\n\n- one\n- two\n\n1. x\n\n```js\nif (a<b) { \"q\" }\n```"));
@@ -40,7 +40,7 @@ assert.ok(r("- **b** item").includes("<li><strong>b</strong> item</li>"));
 const root = path.join(__dirname, "..", "..");
 assert.ok(!fs.existsSync(path.join(root, "serve", "web", "chat-primer.md")), "the static primer is gone");
 assert.ok(SALTY_PROMPT.length <= 1500 && /^You are Salty/.test(SALTY_PROMPT) && !/short for|Basalty/i.test(SALTY_PROMPT), `prompt is ${SALTY_PROMPT.length} chars`);
-assert.deepEqual(SALTY_TOOLS.map(t => t.function.name), ["live_state", "search_docs", "read_doc"]);
+assert.deepEqual(SALTY_TOOLS.map(t => t.function.name), ["live_state", "search_docs", "read_doc", "suggest_config"]);
 assert.ok(SALTY_TOOLS.every(t => t.type === "function" && t.function.parameters.type === "object"));
 assert.deepEqual(SALTY_TOOLS[2].function.parameters.required, ["path"]);
 const conv = [{ role: "user", content: "hi", extra: 1 }, { role: "assistant", content: "yo", reasoning: "r" }, { role: "user", content: "q" }];
@@ -134,7 +134,7 @@ const run = async (script, opts = {}) => {
   const msgs = [{ role: "user", content: "q" }], sent = [], ran = [], lasts = [];
   const out = await chatRun({ msgs, on: opts.on !== false, capText: "CAP", max: opts.max,
     stream: async (m, messages, last) => { sent.push(messages); lasts.push(!!last); const r = script(sent.length - 1, m); if (r.throw) throw r.throw; m.content += r.text || ""; return r; },
-    exec: async c => { ran.push(c.function.name); if (opts.abortIn) throw Object.assign(new Error("x"), { name: "AbortError" }); return `result of ${c.function.name}`; } });
+    exec: async c => { ran.push(c.function.name); if (opts.abortIn) throw Object.assign(new Error("x"), { name: "AbortError" }); return opts.result || `result of ${c.function.name}`; } });
   return { out, msgs, sent, ran, lasts };
 };
 let lp = await run(i => i === 0 ? { finish: "tool_calls", calls: [call("c1", "live_state", {}), call("c2", "search_docs", { query: "peer" })] } : { finish: "stop", text: "done" });
@@ -176,6 +176,38 @@ assert.match(chatLiveState("Live server state", { config_path: "/c/basalt.json",
   /^Live server state\n\nConfig file \/c\/basalt.json, as written:\n\{"version":2,"models":\[\{"model":"m","kv":"fp8"\}\]\}\n\nCommand line: --config \/c\/basalt.json$/);
 assert.equal(chatLiveState("S", { command_line: ["--model", "/m/a b.gguf", "--kv", "int8"] }), 'S\n\nStarted without a config file.\n\nCommand line: --model "/m/a b.gguf" --kv int8');
 assert.match(chatLiveState("S", { error: "HTTP 401" }), /not available \(HTTP 401\)/);
+
+// a saved change is told apart from what the server runs with, and the model reads which keys it may suggest
+const edited = chatLiveState("S", { config: { models: [] }, config_on_disk: { models: [{ kv: "int8" }] }, command_line: [], editable: { model: ["kv", "gpu"], server: ["lazy"] } });
+assert.match(edited, /newer than the settings the server runs with\. After a restart it runs with:\n\{"models":\[\{"kv":"int8"\}\]\}/);
+assert.match(edited, /For a model or engine: kv, gpu\. For server: lazy\./);
+
+/* ---- a config change: what the model is told, and the card ---- */
+const prop = { target: "models[0]", block: "entry", name: "q<b>", file: "basalt_config.json", revision: "r1",
+  changes: [{ key: "gpu", from: 0, to: [0, 1] }, { key: "gpu-mode", from: null, to: "peer" }, { key: "spec", from: 4, to: null }],
+  lines: [{ op: "-", text: '    { "gpu": 0, "x": "<i>" }' }, { op: "+", text: '    { "gpu": [0, 1], "x": "<i>" }' }], notes: [] };
+const told = chatProposalText(prop);
+assert.match(told, /^Not saved yet\. .*the entry of q<b>: gpu from 0 to \[0,1\], gpu-mode to "peer", remove spec\. They press Save or Dismiss/);
+assert.match(chatProposalText({ ...prop, paste: "remote", notes: [{ kind: "own", key: "kv", names: ["a", "b"] }, { kind: "command-line", key: "gpu" }] }),
+  /can't be saved from here \(this browser may not save\).*a, b set kv in their own entry.*--gpu on the server's command line wins/);
+const T = (k, p) => k.replace("chat.", "") + (p ? JSON.stringify(p) : "");
+let cardHtml = chatCard({ p: prop, state: "open" }, 7, T, "<COPY>");
+assert.ok(cardHtml.includes('<span class="rm">- { &quot;gpu&quot;: <b>0</b>, &quot;x&quot;: &quot;&lt;i&gt;&quot; }</span>'), cardHtml);
+assert.ok(cardHtml.includes('<span class="ad">+ { &quot;gpu&quot;: <b>[0, 1]</b>, '), cardHtml);
+assert.ok(cardHtml.includes('data-cs="7"') && cardHtml.includes('data-cd="7"') && !cardHtml.includes("<COPY>") && !/<i>|q<b>/.test(cardHtml));
+assert.ok(chatCard({ p: prop, state: "saving" }, 7, T, "").includes('data-cs="7" disabled'));
+assert.ok(chatCard({ p: prop, state: "open", error: "<x>" }, 7, T, "").includes('cfgNotSaved{&quot;error&quot;:&quot;&lt;x&gt;&quot;}'));
+cardHtml = chatCard({ p: prop, state: "saved", backup: "b.prev.json" }, 7, T, "");
+assert.ok(cardHtml.includes("cfgSaved") && cardHtml.includes("b.prev.json") && !cardHtml.includes("data-cs"));
+for (const [paste, key] of [["no-file", "cfgNoFile"], ["read-only", "cfgReadOnly"], ["remote", "cfgRemote"]]) {
+  cardHtml = chatCard({ p: { ...prop, paste, lines: [{ op: "+", text: "A" }, { op: "+", text: "B" }, { op: "-", text: "C" }] }, state: "open" }, 7, T, "<COPY>");
+  assert.ok(cardHtml.includes(key) && cardHtml.includes("<COPY></div><pre><code>A,\nB</code>") && cardHtml.includes("cfgRemove{&quot;keys&quot;:&quot;spec&quot;}"), cardHtml);
+  assert.ok(!/data-cs|data-cd/.test(cardHtml), "nothing to save");
+}
+// the loop keeps the card beside the tool's text, and only the text is sent
+lp = await run(i => i ? { finish: "stop", text: "ok" } : { finish: "tool_calls", calls: [call("c1", "suggest_config", {})] }, { result: { content: "told", card: { p: prop, state: "open" } } });
+assert.equal(lp.msgs[2].content, "told"); assert.equal(lp.msgs[2].card.state, "open");
+assert.deepEqual(lp.sent[1].at(-1), { role: "tool", tool_call_id: "c1", content: "told" });
 
 const BAD = /undefined|null|NaN|Infinity|\[object/;
 const state = { build: { version: "0.7.2", commit: "abc1234" }, engine: { model: "qwen4", quant: "NVFP4", max_context: 8192, cards: "x/1/-/2/-;y/1/-/2/-" },
@@ -363,6 +395,49 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
       getParseCount: () => parseCount, resetParseCount: () => { parseCount = 0; },
       html: () => aside.querySelector(".clog").children.map(c => c._outerHTML),
     };
+  }
+
+  // a suggested change in the drawer: Save sends the change and the revision, never text; a conflict shows the new lines and waits
+  {
+    const msgs = () => [{ role: "user", content: "use both" }, { role: "assistant", content: "", tool_calls: [call("c1", "suggest_config", { target: "q" })] },
+      { role: "tool", tool_call_id: "c1", content: "told", card: { p: prop, state: "open" } }, { role: "assistant", content: "Here." }];
+    const settle = async h => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); h.flushRaf(); return h.html().join(""); };
+    const boot = answer => {
+      const posts = [];
+      const h = bootChat({ initialMsgs: msgs(), onFetch: async (url, o) => {
+        if (!o || o.method !== "POST") return { ok: true, status: 200, json: async () => ({ results: [] }) };
+        posts.push([url, JSON.parse(o.body), o.headers["Content-Type"]]);
+        const [status, body] = answer(posts.length);
+        return { ok: status < 400, status, json: async () => body };
+      } });
+      h.ctx.BTChat.toggle(); h.flushRaf();
+      return { ...h, posts };
+    };
+    let h = boot(() => [200, { status: "saved", backup: "b.prev.json" }]), html = await settle(h);
+    assert.ok(html.indexOf("Here.") < html.indexOf('data-cs="2"') && html.includes("Model: q&lt;b&gt;"), "the card stands under the answer");
+    assert.equal(h.posts.length, 0, "nothing is saved until Save is pressed");
+    h.click(["data-cs"], { cs: "2" }); h.click(["data-cs"], { cs: "2" });
+    html = await settle(h);
+    assert.deepEqual(h.posts, [["api/salty/save", { target: "models[0]", changes: { gpu: [0, 1], "gpu-mode": "peer", spec: null }, revision: "r1" }, "application/json"]], "two presses save once");
+    assert.ok(html.includes("Restart the server to use it") && html.includes("b.prev.json") && !html.includes("data-cs"), html);
+    assert.match(JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).msgs[2].content, /^The user saved this change: .*after a restart/);
+
+    const newer = { ...prop, revision: "r2", lines: [{ op: "+", text: '"new line": 1' }] };
+    h = boot(n => n === 1 ? [409, { error: { message: "changed" }, proposal: newer }] : [200, { backup: "b" }]);
+    h.click(["data-cs"], { cs: "2" }); html = await settle(h);
+    assert.ok(html.includes("The file changed in the meantime") && html.includes("new line") && html.includes("data-cs"));
+    assert.equal(h.posts.length, 1, "a conflict never saves by itself");
+    h.click(["data-cs"], { cs: "2" }); html = await settle(h);
+    assert.equal(h.posts[1][1].revision, "r2"); assert.ok(html.includes("Saved."));
+
+    h = boot(() => [403, { error: { message: "no <key>" } }]);
+    h.click(["data-cs"], { cs: "2" }); html = await settle(h);
+    assert.ok(html.includes("Not saved: no &lt;key&gt;") && html.includes("data-cs"));
+    h.click(["data-cd"], { cd: "2" }); html = await settle(h);
+    assert.ok(html.includes("Dismissed. Nothing was changed.") && !html.includes("data-cs") && h.posts.length === 1);
+    h.click(["data-cs"], { cs: "2" }); await settle(h);
+    assert.equal(h.posts.length, 1, "a dismissed card saves nothing");
+    assert.match(JSON.parse(h.ctx.sessionStorage.getItem("basalt.chat")).msgs[2].content, /^The user dismissed this change/);
   }
 
   // Bug 5a: private browsing (sessionStorage throws) reads API key from BTLock.key()

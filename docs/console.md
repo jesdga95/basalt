@@ -45,7 +45,8 @@ Salty is the assistant built into the console: a little basalt wizard, a hexagon
 rune-banded hat and a crystal staff, who reads the running server and these docs before he answers.
 His greeting calls him a Hexpert: a wizard's expert in hexes, and in hexagons, the shape basalt columns cool into. Ask him why a model is slow, which settings fit your cards, which KV type buys a longer context, or what a flag does.
 
-He runs on the loaded model itself, so he is as good as that model is at calling tools. He has three, all read-only:
+He runs on the loaded model itself, so he is as good as that model is at calling tools. He has four, and none of them
+writes anything:
 
 - **`live_state`:** the server as the console sees it now. The version and commit; each GPU with its VRAM used and how much
   of it is experts and KV cache; every configured model with its status (loaded, asleep, parked in RAM, unloaded, failed), its
@@ -56,14 +57,16 @@ He runs on the loaded model itself, so he is as good as that model is at calling
 - **`search_docs`:** the best-matching sections of `docs/` for a query, each with a short snippet (`GET /api/docs/search?q=`). A
   section needs one of the words; one that matches more of them, or matches in its heading or file name, ranks first.
 - **`read_doc`:** one page, or the section under one heading (`GET /api/docs/read?path=&section=`); a long one is cut.
+- **`suggest_config`:** a change to one block of the config file, a model entry, `engine` or `server`, shown to you as a card
+  ([below](#changing-the-config)).
 
 His prompt has him check `live_state` before he answers about this server, its model or its speed, and search the docs before
-he explains a feature or suggests a setting, never from memory. A config change comes as a JSON snippet of the model entry,
-using only keys he saw in the docs or in the server's own config and command line. If the tools do not show it, he says he
+he explains a feature or suggests a setting, never from memory. A config change comes as a card, never as JSON in the
+answer. If the tools do not show it, he says he
 does not know.
 
-What he does not do: change settings, load or unload a model, read the console log, or see other requests' text. He reads;
-the change is yours to make.
+What he does not do: save a change, load or unload a model, read the console log, or see other requests' text. He suggests;
+you save.
 
 He gets a fixed number of rounds of tool calls per question, and calls several tools in a round when he can. After the last
 round the request offers no tools and asks him to answer from what he has; one that still calls a tool ends with "Salty stopped
@@ -73,6 +76,30 @@ result.
 With Salty on, the header reads `Salty on · ~N tokens`: what his prompt and tools add to every request. He needs the `docs/`
 folder the server ships beside `serve/`; without it his toggle is off and says why. With Salty on and the chat empty, he
 waits at the foot of the drawer with a tip; click him for the next one.
+
+### Changing the config
+
+Ask for a change ("use both cards", "give Mistral more context") and the answer ends with a card: the lines of the config file
+that change, old and new, with Save and Dismiss. Nothing is written until you press Save.
+
+- **What Save does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
+  start makes. If the file changed since the card was drawn, the card shows the new lines and waits for another Save.
+- **When it takes effect:** at the server's next start. The file is read at start only; unloading, loading, sleeping or waking a
+  model keeps the settings the server started with. A flag on the command line wins over the file, and the card says so.
+- **Going back:** the file from before is kept beside it as `basalt_config.prev.json` (the config's name with `.prev.json`), with the
+  same permissions. Several saves in a row keep the version from before the first of them, and an edit you make by hand in
+  between is what the next save keeps. If the server does not start with a change, put that file back.
+- **What can change:** context, KV, slots, cards, drafting, expert placement, memory reserves, the RAM conversation cache, sleep and
+  unload, sampling and thinking defaults, vision and the router's limits: the flags marked `salty` in `data/flags.toml`. Never a
+  file or folder, a program, an address or port, an API key, allowed hosts, CORS or image access; edit those by hand.
+- **Who can save:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. Without one, only
+  a browser on the server's own machine: from another device, through a reverse proxy or from a container's host, the card
+  shows the lines to paste instead. A proxy on the same machine that hides itself (no forwarding header, the Host rewritten)
+  looks local to a client that forges its Origin: give a server behind a proxy an API key.
+- **No config file, or one the server cannot write:** the card shows what to add to the command line or the file.
+
+The page calls `POST /api/salty/propose` (`target`, `changes`; writes nothing) and `POST /api/salty/save` (the same and the
+`revision` the proposal named; 409 when the file is another one by now).
 
 ## Benchmark
 
