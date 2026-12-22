@@ -258,12 +258,12 @@ int check_landing(const std::vector<uint8_t>& weights) {
     if (pool.active_workers() < 2) return 0;
     struct alignas(64) Plane { uint8_t data[kPlane]; };
     auto planes = std::make_unique<Plane[]>(3);
-    enum Case { Good, BadRam, BadDevice, Duplicate, Missing };
-    for (Case test : {Good, BadRam, BadDevice, Duplicate, Missing}) {
+    enum Case { Good, BadRam, BadDevice, UndoFailed, Duplicate, Missing };
+    for (Case test : {Good, BadRam, BadDevice, UndoFailed, Duplicate, Missing}) {
         Landing landing(2);
         for (int i = 0; i < 3; ++i) std::memcpy(planes[i].data, weights.data(), kPlane);
         if (test == BadRam) planes[1].data[0] = 47;
-        if (test == BadDevice) planes[2].data[0] = 171;
+        if (test == BadDevice || test == UndoFailed) planes[2].data[0] = 171;
         landing.add(0, planes[0].data);
         landing.add(1, planes[1].data);
         landing.all.device.push_back(planes[2].data);
@@ -276,10 +276,15 @@ int check_landing(const std::vector<uint8_t>& weights) {
         const auto result = landing.finish(pool, [&](uint8_t* const* p, int n, bool undo, bool& valid) {
             if (n != 1 || undo != (calls == 1)) return false;
             ++calls;
+            if (undo && test == UndoFailed) return false;
             if (undo) revert(*p);
             else if constexpr (basalt::platform::kX86) valid = arrange(*p);
             return true;
         });
+        if (test == UndoFailed) {
+            if (result != Landing::Result::Failed || calls != 2) return 1;
+            continue;
+        }
         if (test == Duplicate || test == Missing) {
             if (result != Landing::Result::Failed || calls != 0) return 1;
             continue;
