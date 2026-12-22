@@ -78,14 +78,27 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
         !(w->succ = bf16_as_stored("dflash.selector.succ", g.n_vocab, d.rank, reads, file, err)))
         return false;
     w->layers.assign((size_t) d.layers, DraftLayer{});
+    std::vector<uint8_t> tmp, shard;
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w->layers[(size_t) l];
         const std::string b = "dflash.blk." + std::to_string(l) + ".";
         if (!mat(b + "attn_q", qd, E, reads, file, L.q, err) || !mat(b + "attn_k", kd, E, reads, file, L.k, err) ||
-            !mat(b + "attn_v", kd, E, reads, file, L.v, err) || !mat(b + "attn_output", E, qd, reads, file, L.o, err) ||
-            !mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, err) || !mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, err) ||
-            !mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, err))
+            !mat(b + "attn_v", kd, E, reads, file, L.v, err) || !mat(b + "attn_output", E, qd, reads, file, L.o, err))
             return false;
+        if (tensor_ && draft_mlp_shared(g)) {   // each card half of the width
+            const int64_t half = d.n_ff / 2;
+            for (int c = 0; c < kTensorCards; ++c) {
+                load_dev_ = device_of(c);
+                if (!mat_row_slices(b + "ffn_gate", d.n_ff, E, {{c * half, half}}, reads, file, c == 0 ? L.gate : L.gate1, err) ||
+                    !mat_row_slices(b + "ffn_up", d.n_ff, E, {{c * half, half}}, reads, file, c == 0 ? L.up : L.up1, err))
+                    return false;
+            }
+            if (!mat_k_shard(b + "ffn_down", E, d.n_ff, reads, file, tmp, shard, {{&L.down, nullptr}, {nullptr, &L.down1}}, err)) return false;
+            load_dev_ = device_;
+        } else if (!mat(b + "ffn_gate", d.n_ff, E, reads, file, L.gate, err) || !mat(b + "ffn_up", d.n_ff, E, reads, file, L.up, err) ||
+                   !mat(b + "ffn_down", E, d.n_ff, reads, file, L.down, err)) {
+            return false;
+        }
         if (!(L.conv_a = bf16_as_stored(b + "attn_conv.weight", dyn, E, reads, file, err)) ||
             !(L.conv_f = bf16_as_stored(b + "ffn_conv.weight", dyn, E, reads, file, err)) ||
             !(L.attn_norm = f32_of_bf16(b + "attn_norm.weight", E, err)) || !(L.ffn_norm = f32_of_bf16(b + "post_attention_norm.weight", E, err)) ||
@@ -94,7 +107,7 @@ bool MuseGlimmerModel::load_drafter(core::LoadPlan& reads, int file, std::string
             return false;
     }
     w->bytes = weight_bytes_ - before;
-    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB on the card as the release stores it",
+    basalt::log::info("basalt museglimmer", "drafter: DFlash 2, %d layers, blocks of %d, %.2f GiB as the release stores it",
                       d.layers, d.block, (double) w->bytes / (double) (1ull << 30));
     draft_ = std::move(w);
     return true;

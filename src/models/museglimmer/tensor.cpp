@@ -54,6 +54,11 @@ int64_t draft_head_rows0(const Geometry& g) {
     return (int64_t) ((nc + 1) / 2 + nc / 64) * kC;
 }
 
+bool draft_mlp_shared(const Geometry& g) {
+    const int64_t half = g.draft.n_ff / 2;
+    return g.draft.layers > 0 && half % 256 == 0 && kernels::nvfp4p::fits(half, g.n_embd) && kernels::nvfp4p::fits(g.n_embd, half);
+}
+
 uint64_t draft_head_bytes1(const Geometry& g, int rows) {
     const int64_t r0 = draft_head_rows0(g);
     if (r0 == 0) return 0;
@@ -367,9 +372,13 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         return;
     }
 
-    uint64_t sharded_layer_w = 0, replicated_norm_w = 0, main_only_w = 0;
+    uint64_t sharded_layer_w = 0, replicated_norm_w = 0, main_only_w = 0, draft1_w = 0;
     for (const auto& [name, t] : pack.tensors) {
-        if (name.starts_with("dflash.")) continue;
+        if (name.starts_with("dflash.")) {
+            if (name.find(".ffn_gate.") != std::string::npos || name.find(".ffn_up.") != std::string::npos || name.find(".ffn_down.") != std::string::npos)
+                draft1_w += core::cuda_malloc_bytes(t.bytes / 2);
+            continue;
+        }
         if (name.starts_with("v.")) continue;   // the image tower is staged in page-locked RAM, not on a card
         if (name.ends_with(".ffn_up.input_scale")) continue;
         if (name.rfind("blk.", 0) == 0) {
@@ -381,7 +390,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
             main_only_w += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
         }
     }
-    if (drafter) main_only_w += drafter_card_bytes(pack);
+    if (!drafter || !draft_mlp_shared(g)) draft1_w = 0;
+    if (drafter) main_only_w += drafter_card_bytes(pack) - draft1_w;
     const int64_t head0 = drafter ? draft_head_rows0(g) : 0;
     const uint64_t head1_w = head0 > 0 ? core::cuda_malloc_bytes(kernels::nvfp4p::bytes(g.vocab_rows() - head0, g.n_embd)) : 0;
     const uint64_t rope_w = core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
@@ -394,7 +404,7 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.role = i == 0 ? "main" : "tensor";
         c.free = ask.cards[(size_t) i].free;
         c.total = ask.cards[(size_t) i].total;
-        c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w);
+        c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w);
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
         c.workspace = lane_bytes(g, drafter) + (i == 0 ? shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, rows)
                                                       : later_card_bytes(g, n_sess, drafter, pack.has_stq, wr) +

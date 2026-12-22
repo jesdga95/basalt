@@ -17,7 +17,10 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/gqa_attn.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/museglimmer/kernels.hpp"
 #include "basalt/spec/dflash2_block.hpp"
 #include "models/museglimmer/model.hpp"
 
@@ -32,6 +35,7 @@ namespace basalt::models::museglimmer {
 
 struct DraftLayer {
     Mat q, k, v, o, gate, up, down;                      ///< NVFP4 planes as released
+    Mat gate1, up1, down1;                               ///< [tensor] card 1's halves of the MLP (gate, up and down are card 0's), else empty
     const uint16_t *conv_a = nullptr, *conv_f = nullptr;  ///< BF16 [4 E / group][E]: the convolutions' kernel projections
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *base_a = nullptr, *base_f = nullptr;     ///< the convolutions' base kernels [2][2][E]
@@ -117,6 +121,16 @@ inline spec::dflash2::Shape draft_shape(const Geometry& g) {
     return sh;
 }
 
+/// [tensor] The other card's half of a block's MLPs: its stream and scratch, and the link both cards' decode windows use.
+struct DraftPeer {
+    int device = 0;
+    cudaStream_t s = nullptr;
+    TpLink link[2];              ///< card 0's end, card 1's
+    void *act = nullptr, *act_h = nullptr;
+    float* y = nullptr;
+    const kernels::wgemm::Workspace* ws = nullptr;
+};
+
 // The drafter's products on the window gemm (spec/dflash2_block.hpp's Ops): the NVFP4 projections as released against
 // bf16 rows, the convolutions' BF16 kernel projections likewise.
 struct DraftOps {
@@ -127,6 +141,7 @@ struct DraftOps {
     const kernels::wgemm::Workspace& ws;
     cudaStream_t s;
     void* hbuf = nullptr;       // a block's pass: the SwiGLU's bf16 rows for the down product
+    const DraftPeer* peer = nullptr;   // [tensor] runs half of every MLP
 
     spec::dflash2::LayerVecs layer(int l) const {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -163,6 +178,31 @@ struct DraftOps {
             c.m[0] = mat(m, y, m.rows);
         }
         run(c, a, R);
+        if (k == spec::dflash2::Kind::Down && L.down1.w) tp_partial_add(y, R, g.n_embd, peer->link[0], s);
+    }
+    // Card 1's half of layer l's MLP over the rows in `a`, its partial sum on the way back. Launched before card 0's half: a kernel
+    // that waits for the other card then waits only for one already launched there.
+    void peer_mlp(const DraftLayer& L, const void* a, int R) const {
+        const int E = g.n_embd;
+        tp_broadcast_send(nullptr, a, R, E, peer->link[0], s);
+        const core::OnDevice on(peer->device);
+        const kernels::PdlScope pdl(true, true);
+        tp_broadcast_recv(nullptr, peer->act, R, E, peer->link[1], peer->s);
+        kernels::wgemm::Call c;
+        c.fmt = kernels::wgemm::Format::Nvfp4;
+        c.K = E;
+        c.m[0] = mat(L.gate1, nullptr, L.gate1.rows);
+        c.m[1] = mat(L.up1, nullptr, L.up1.rows);
+        c.n = 2;
+        c.epi = kernels::wgemm::Epilogue::SwiGLU;
+        c.act_out = peer->act_h;
+        kernels::wgemm::gemm(c, peer->act, R, *peer->ws, peer->s);
+        kernels::wgemm::Call d;
+        d.fmt = kernels::wgemm::Format::Nvfp4;
+        d.K = L.down1.K;
+        d.m[0] = mat(L.down1, peer->y, E);
+        kernels::wgemm::gemm(d, peer->act_h, R, *peer->ws, peer->s);
+        tp_partial_send(peer->y, R, E, peer->link[1], peer->s);
     }
     void qkv(int l, const float*, const void* a, float* q, float* k, float* v, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
@@ -177,6 +217,7 @@ struct DraftOps {
     }
     void swiglu(int l, const float*, const void* a, float*, int R) {
         const DraftLayer& L = w.layers[(size_t) l];
+        if (L.down1.w) peer_mlp(L, a, R);
         kernels::wgemm::Call c;
         c.fmt = kernels::wgemm::Format::Nvfp4;
         c.K = g.n_embd;
