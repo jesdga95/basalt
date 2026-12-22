@@ -81,9 +81,13 @@ struct EarlyExperts {
     };
     Slot slots[kSlots];
 
+    static size_t window(size_t used, int first) {
+        return std::min<size_t>(used, (size_t) std::max(0, first) + (size_t) kStageExperts);
+    }
+
     // Match both groups before assigning misses. A hit in the second group may occupy the first buffer.
     void match(const std::vector<int>& used, int first) {
-        const auto end = used.begin() + std::min<size_t>(used.size(), first + kStageExperts);
+        const auto end = used.begin() + (ptrdiff_t) window(used.size(), first);
         Slot ordered[kSlots];
         uint8_t* spare[kSlots];
         int n = 0;
@@ -440,10 +444,13 @@ struct CpuPrefillRates {
 /// non-read-ahead chunk (`routed()`) so `max(t_gpu(k), t_cpu(k)) + t_ret(k)` is minimized without exceeding
 /// `max_cpu_rows`. Mirrors `prefill::peer_plan`: each expert moved to CPU sheds `blob` H2D bytes and `c` GPU rows
 /// while adding `ceil(c/max_t)*batch_base_s + c*batch_row_s` CPU compute and `c*out_row_bytes` serialized H2D return
-/// bytes queued in `finish_share()` after `cpu_thread.join()`. Pure and deterministic for fixed rates and routing.
+/// bytes queued in `finish_share()` after `cpu_thread.join()`. When `small_rows > 0`, cold experts with at most
+/// `small_rows` pairs are still offloaded after whole-layer PCIe bytes fall behind total GPU compute (because
+/// `routed()` streams in 2-buffer launch groups that can stall locally on cold RAM experts), bounded so CPU work and
+/// return H2D stay within half of `t_gpu`. Pure and deterministic for fixed rates and routing.
 inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExpertRows>& ram_rows, int64_t main_rows,
                             double main_bytes, double blob, double x_row_bytes, double out_row_bytes,
-                            int max_cpu_rows, bool keep_one_gpu = false) {
+                            int max_cpu_rows, bool keep_one_gpu = false, int small_rows = 0) {
     if (r.link0 <= 0.0 || r.rows0 <= 0.0 || (r.batch_base_s <= 0.0 && r.batch_row_s <= 0.0) || r.max_t <= 0 ||
         max_cpu_rows <= 0 || ram_rows.empty())
         return 0;
@@ -458,14 +465,13 @@ inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExper
     int64_t taken = 0;
     double cpu_compute = 0.0;
     for (size_t k = 1; k <= max_k; ++k) {
-        // Offloading a RAM expert to the CPU only helps while H2D bytes limit the GPU. Once PCIe is already
-        // hidden behind GPU compute, moving more rows risks stalling finish_share() behind CPU compute and return H2D.
-        const double prev_bytes = main_bytes + (double) (N - (k - 1)) * blob;
-        const int64_t prev_rows = main_rows + (all - taken);
-        if (prev_bytes / r.link0 <= (double) prev_rows / r.rows0) break;
         const auto& expert = ram_rows[k - 1];
         const int64_t c = expert.pairs;
         if (taken + c > max_cpu_rows) break;
+        const double prev_bytes = main_bytes + (double) (N - (k - 1)) * blob;
+        const int64_t prev_rows = main_rows + (all - taken);
+        const bool pcie_bound = prev_bytes / r.link0 > (double) prev_rows / r.rows0;
+        if (!pcie_bound && (c > small_rows || (double) c * out_row_bytes >= blob)) break;
         taken += c;
         const int64_t batches = (c + r.max_t - 1) / r.max_t;
         cpu_compute += expert.new_inputs * input_s;
@@ -474,6 +480,11 @@ inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExper
         const double m_bytes = main_bytes + (double) (N - k) * blob;
         const double t_gpu = std::max(m_bytes / r.link0, (double) m_rows / r.rows0);
         const double t_ret = (double) taken * out_row_bytes / r.link0;
+        if (!pcie_bound) {
+            if (best != (int) (k - 1) || cpu_compute + t_ret > 0.5 * t_gpu) break;
+            best = (int) k;
+            continue;
+        }
         const double t = std::max(t_gpu, cpu_compute) + t_ret;
         if (t < best_t) {
             best_t = t;

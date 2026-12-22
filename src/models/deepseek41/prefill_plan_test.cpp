@@ -87,6 +87,10 @@ static void early_experts() {
             CHECK(!slot.ready(group + 2, i, src + i));  // reused stage
         }
     }
+    CHECK(EarlyExperts::window(384, kStageExperts) == (size_t) (2 * kStageExperts));
+    CHECK(EarlyExperts::window(384, 12) == (size_t) (12 + kStageExperts));
+    CHECK(EarlyExperts::window(20, kStageExperts) == 20u);
+    CHECK(EarlyExperts::window(10, -1) == 10u);
 }
 
 int main() {
@@ -411,10 +415,20 @@ int main() {
         CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 0}}, 1, 0, blob, row_b, row_b, 2) == 2);
         CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 1}}, 1, 0, blob, row_b, row_b, 2) == 1);
 
-        // 7. Compute-bound large chunk (PCIe bytes already hidden behind GPU compute) returns 0 even with conservative rows0.
+        // 7. Compute-bound large chunk (PCIe bytes already hidden behind GPU compute): heavy experts return 0 even
+        // with small_rows enabled, while cold small-row RAM experts offload up to half of t_gpu and stop before heavy ones.
         std::vector<CpuExpertRows> ram_8k(149, {120, 40});
         CHECK(cpu_prefill_take(r, ram_8k, /*main_rows=*/28400, /*main_bytes=*/0.0, /*blob=*/3.5e6,
-                               row_b, row_b, 12288) == 0);
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 0);
+        std::vector<CpuExpertRows> ram_8k_mixed;
+        for (int i = 0; i < 20; ++i) ram_8k_mixed.push_back({3, 3});
+        for (int i = 0; i < 80; ++i) ram_8k_mixed.push_back({120, 40});
+        CHECK(cpu_prefill_take(r, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/0) == 0);
+        CHECK(cpu_prefill_take(r, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 20);
+        CHECK(cpu_prefill_take(slow, ram_8k_mixed, /*main_rows=*/40000, /*main_bytes=*/0.0, blob,
+                               row_b, row_b, 12288, false, /*small_rows=*/8) == 0);
 
         // 8. Invalid rates return 0 cleanly.
         CpuPrefillRates bad{};

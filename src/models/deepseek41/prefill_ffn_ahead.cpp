@@ -217,14 +217,26 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
                                                         m_.tiers().reproducible, m_.tiers().pool_workers) &&
                           !active_share(tl) && ensure_cpu_rates(il, rates);
     if (adaptive) {
+        int first_nb = 0;
+        int64_t first_rows = 0;
+        while ((size_t) first_nb < used.size() && first_nb < kStageExperts) {
+            const int64_t c = (int64_t) by[(size_t) used[(size_t) first_nb]].size();
+            if (first_nb > 0 && first_rows + c > max_rows_) break;
+            first_rows += c;
+            ++first_nb;
+        }
+        const size_t early_win = prefillp::EarlyExperts::window(used.size(), first_nb);
         std::vector<int> ram;
         int64_t main_rows = 0;
         double main_bytes = 0;
         const double blob = (double) m_.pack().experts[(size_t) il].blob_bytes;
         const bool has_early = il == early_layer_;
-        for (int e : used) {
+        for (size_t idx = 0; idx < used.size(); ++idx) {
+            const int e = used[idx];
             const auto src = tier_->locate(tl, e);
-            if (src.pinned && (!has_early || !early_.staged(e, src.pinned))) ram.push_back(e);
+            // early_.match() only keeps slots whose expert falls in the first two launch groups.
+            const bool is_early = has_early && idx < early_win && early_.staged(e, src.pinned);
+            if (src.pinned && !is_early) ram.push_back(e);
             else {
                 main_rows += (int64_t) by[(size_t) e].size();
                 if (!src.dev && !src.pinned) main_bytes += blob;
@@ -249,7 +261,7 @@ bool PrefillFfnImpl::plan_share(int il, int T, const float* x, const float* w, c
         }
         const double row_bytes = (double) n * sizeof(float);
         const int take = prefillp::cpu_prefill_take(rates, work, main_rows, main_bytes, blob, row_bytes, row_bytes,
-                                                    host.share_rows, ram.size() == used.size());
+                                                    host.share_rows, ram.size() == used.size(), kCpuRows);
         for (int i = 0; i < take; ++i) {
             const int e = ram[(size_t) i];
             cpu.add(g_, host, tier_->locate(tl, e).pinned, by[(size_t) e], tok_row);
