@@ -194,7 +194,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     peer_init_room_.clear();
     if (!peer_open(s_.gpus, err)) return false;
     for (const auto& p : peers_) peer_init_room_.push_back(p->room());
-    const int uniform_peer_slots = peers_.empty() ? 0 : peer_placement().homes;
+    const int uniform_peer_slots = peers_.empty() ? 0 : split_.on() ? split_.total() : peer_placement().homes;
     std::vector<std::vector<uint64_t>> ranked_bytes;
     auto peer_compact_count = [&](const std::vector<int>& rank_offset) -> int {
         if (!any_per_expert || peers_.empty()) return 0;
@@ -407,11 +407,11 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
     const bool use_compact_est = any_per_expert && homes_.ram > 0 && homes_.file == 0;
-    const uint64_t est_ram_bytes =
+    uint64_t est_ram_bytes =
         use_compact_est ? ((homes_.main + homes_.peer) > 0 ? cold_ram_bytes(homes_.main + homes_.peer) : compact_ram_total)
                         : (uint64_t) (homes_.ram + 1) * one_each_ram;
-    const uint64_t ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
-                               (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
+    uint64_t ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
+                         (homes_.ram > 0 ? core::pin_tracking_bytes(est_ram_bytes) : 0);
     // What the tiers' plans add up to against the free RAM the machine showed: a split's tiers plan one after another
     // against the same RAM, and the load commits the sum, so a sum past the free RAM runs the guard down mid-load
     const uint64_t planned_before = reads.planned_ram_bytes;
@@ -483,7 +483,59 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             homes_.file = n_expert_ - homes_.main - homes_.peer - homes_.ram;
         }
     }
+    if (split_.on() && split_.total() != homes_.peer) split_ = core::policy::split_trim(split_, homes_.peer);
     if (!peers_.empty()) peer_set_homes(homes_.peer);
+    ram_places_ = 0;
+    lead_on_ = false;
+    ram_home_.clear();
+    if (s_.lead_copies && homes_.main == 0 && !peers_.empty() && homes_.file == 0 && homes_.ram > 0 && ram_cap > homes_.ram) {
+        // Copies-only beside a second card: the card's copy slots past the RAM head would stay empty (a copy is made from
+        // RAM), so load_ram() also holds the hottest experts the second card homes, as many as the free RAM this start saw
+        // has room for beside the tier's own (a busy machine takes fewer, never fails the start). Such a RAM tier is packed
+        // at exact sizes, so the estimate is the bytes of the experts it holds, the same count the load makes.
+        uint64_t own = 0;
+        for (int l = 0; l < n_layers_; ++l)
+            for (int r = 0; r < n_expert_; ++r)
+                if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
+                    own += blob_bytes_at(l, ranked(l, r));
+        const uint64_t room = core::ram_tier_room(ram_avail_for(usable, main_homes), plan_extra + tier_extra, true);
+        const int cap = std::min(ram_cap, n_expert_);
+        int most_base = 0;
+        for (int l = 0; l < n_layers_; ++l) most_base = std::max(most_base, (int) base_n(l));
+        const auto dup_bytes = [&](int places) {
+            uint64_t sum = 0;
+            for (int l = 0; l < n_layers_; ++l) {
+                const int n = core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, places);
+                for (int r = homes_.ram; r < homes_.ram + n; ++r) sum += blob_bytes_at(l, ranked(l, r));
+            }
+            return sum;
+        };
+        const int want = std::min(cap, most_base);
+        const int fit = core::policy::lead_places_fit(homes_.ram, want, room > own ? room - own : 0, dup_bytes);
+        const uint64_t dup = dup_bytes(fit);
+        if (fit > homes_.ram) {
+            ram_places_ = fit;
+            lead_on_ = true;
+            const uint64_t was = est_ram_bytes;
+            est_ram_bytes = own + dup;
+            reads.planned_ram_bytes = reads.planned_ram_bytes - std::min(reads.planned_ram_bytes, was) + est_ram_bytes;
+            ram_floor = platform::effective_ram_reserve(hm, ram_reserve, true) + plan_extra + tier_extra +
+                        core::pin_tracking_bytes(est_ram_bytes);
+        }
+        if (fit < want)
+            basalt::log::warn(s_.area.c_str(), "the free RAM holds %d of the %d places a layer the card's copy slots would take from RAM (%.1f GiB held beside the tier's own, %.1f GiB of room): the slots past them stay empty",
+                              fit, want, (double) dup / 1073741824.0, (double) room / 1073741824.0);
+        else if (want > homes_.ram)
+            basalt::log::info(s_.area.c_str(), "the card's copy slots fill from RAM for %d places a layer (%.1f GiB held in RAM beside the second card's homes)",
+                              fit, (double) dup / 1073741824.0);
+    }
+    if (lead_on_) {   // the experts only RAM homes: a lend and a take-back favour their copies, whose loss sends them to the CPU
+        ram_home_.assign((size_t) n_layers_ * n_expert_, 0);
+        for (int l = 0; l < n_layers_; ++l)
+            for (int r = 0; r < n_expert_; ++r)
+                if (core::policy::place_of_rank(homes_, (int) base_n(l), r) == core::policy::Place::Ram)
+                    ram_home_[(size_t) l * n_expert_ + (size_t) ranked(l, r)] = 1;
+    }
     res_.assign((size_t) n_layers_ * n_expert_, -1);
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0) looks_.assign((size_t) n_layers_ * n_expert_, 0);
@@ -620,7 +672,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                       (double) avail / 1073741824.0);
     for (size_t c = 0; c < peers_.size(); ++c) {   // one card: the single second card's line; several: each with its block of layers
         const int nl = blocks_.hi[c] - blocks_.lo[c];
-        if (peers_.size() == 1)
+        if (split_.on())
+            basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (%d in each of %d layers)", peers_[c]->device(),
+                              (long long) split_.per[c] * n_layers_, split_.per[c], n_layers_);
+        else if (peers_.size() == 1)
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts", peers_[c]->device(), (long long) nl * homes_.peer);
         else
             basalt::log::info(s_.area.c_str(), "peer GPU %d: %lld experts (layers %d-%d)", peers_[c]->device(),
@@ -722,6 +777,25 @@ bool ExpertTier::peer_place(const model::PeerPlacement& p, std::string&) {
         blocks_.lo.push_back(p.first[c]);
         blocks_.hi.push_back(p.end[c]);
         for (int l = p.first[c]; l < p.end[c]; ++l) layer_card_[(size_t) l] = (int) c - 1;
+    }
+    // Split homes: card c's share of a layer is its block's bytes of the deal over one slot in every layer, so no card
+    // holds more than the block deal gave it. The blocks stay as each layer's prompt-share card.
+    split_ = {};
+    bool per_expert = false;
+    for (const ExpertTierSpec::Layer& el : s_.layers) per_expert = per_expert || el.has_per_expert();
+    if (s_.peer_split && blocks_.lo.size() > 1 && p.homes > 0 && !per_expert) {
+        std::vector<uint64_t> block_unit(blocks_.lo.size(), 0);
+        uint64_t all_unit = 0;
+        for (size_t c = 0; c < blocks_.lo.size(); ++c)
+            for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
+                const uint64_t u = (s_.layers[(size_t) l].blob_bytes + 255) / 256 * 256;
+                block_unit[c] += u;
+                all_unit += u;
+            }
+        const std::vector<int> per = core::policy::split_counts(p.homes, block_unit, all_unit);
+        bool every = true;
+        for (int k : per) every = every && k > 0;
+        if (every) split_ = core::policy::split_homes(per);
     }
     fill_share_rates();
     return true;
