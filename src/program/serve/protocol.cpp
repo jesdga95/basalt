@@ -181,7 +181,7 @@ bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFl
             // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
             // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
             for (auto& sc : conversations->take_spilled())
-                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.adapter) &&
                     disk.put(std::move(sc), disk_queue_cap()))
                     ++handed;
         });

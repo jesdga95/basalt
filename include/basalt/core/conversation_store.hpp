@@ -100,12 +100,12 @@ public:
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.  Indexes first what other processes
     /// stored in the directory since it last looked.
-    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec);
+    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, uint64_t adapter);
 
-    /// Each stored conversation of this identity with no pictures and the control-vector state `cvec`: its live tokens,
+    /// Each stored conversation of this identity with no pictures read with `adapter`: its live tokens,
     /// under the store's lock (copy what must outlive the call).  A prompt that spells a reply in other pieces than the
     /// model wrote it is respelled against these before `best` matches it by ids (Request::respell_prompt).
-    void each_live_ids(bool cvec, const std::function<void(const std::vector<int32_t>&)>& f) const;
+    void each_live_ids(uint64_t adapter, const std::function<void(const std::vector<int32_t>&)>& f) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure); with `kv` false, those of a load that leaves the
     /// K/V in its files.
@@ -163,10 +163,10 @@ public:
     Cleared clear();
 
     /// Whether an image with these live tokens is stored or queued.
-    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
+    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, uint64_t adapter) const;
 
     /// Whether each checkpoint can already be restored from a stored or queued conversation.
-    bool holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, bool cvec) const;
+    bool holds_checkpoints(const std::vector<ConversationCheckpoint>& checks, uint64_t adapter) const;
 
     /// Waits until every queued image is written and its RAM given back; `waiting` is called about once a second
     /// meanwhile.

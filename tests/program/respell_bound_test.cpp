@@ -123,7 +123,7 @@ int main() {
         SavedConversation s;
         s.live.ids = {10, 1, 2, 3};     // one split, the rest exact: grows to 5
         s.live.state_a.resize(64, 7);
-        s.cvec = false;
+        s.adapter = 0;
         ConversationCheckpoint root;
         root.source = ConversationCheckpoint::kRoot;
         root.ids = {10};

@@ -70,7 +70,10 @@ struct Factors {
 inline constexpr int kMaxRank = 256;   ///< at one place, stacked files together
 
 struct Adapter {
-    uint64_t id = 0;               ///< of the factors, their scales and places; never 0, which is the base model
+    /// A plain hash of the factors, their scales and places; never 0, which is the base model. The conversation caches keep
+    /// states apart by it and take two that match for the same adapter. The model is not part of it: a cache in RAM serves
+    /// one engine, a store on disk has the pack in its identity.
+    uint64_t id = 0;
     std::vector<Factors> at;       ///< by place, each place once
     uint64_t bytes() const;
 };

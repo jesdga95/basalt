@@ -79,7 +79,7 @@ protected:
     bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
-    bool want_cvec{};
+    uint64_t want_adapter{};
     int slot_b{};
     bool in_slot{};
     bool slot_swapped{};
@@ -228,9 +228,10 @@ protected:
     /// The spacing of the checkpoints inside a long prompt part (ModelSession::prompt_checkpoint_rows); 0: none.
     virtual int64_t prompt_checkpoint_rows() const { return 0; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
-    /// `cvec=0|1`: whether this request runs the control vector the engine loaded (on when the key is absent).
-    virtual bool cvec_wanted() const { return req_cvec != 0; }
-    /// Switch the loaded vector to `want_cvec` before the prompt is read.
+    /// The adapter this request runs with, 0 when it runs as the engine was started; `cvec=0`, without the control vector
+    /// the engine loaded, counts as one.
+    virtual uint64_t adapter_wanted() const { return req_cvec != 0 ? 0 : 1; }
+    /// Switch the loaded vector before the prompt is read.
     virtual void set_cvec() {}
     virtual void select_view() {}
     virtual bool slot_draft_in(int) { return true; }
