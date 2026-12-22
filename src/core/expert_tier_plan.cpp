@@ -925,6 +925,8 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     if (!await_reads(err)) return false;
     const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const size_t base = (size_t) layer * n_expert_;
+    auto* trial = ram_trials_.empty() ? nullptr : &ram_trials_[(size_t) layer];
+    if (trial) trial->observe(ids, k);
     blobs_.clear();
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
@@ -933,7 +935,9 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
             for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
             continue;
         }
-        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+        // Stamps advance across all layers. Bound repeat protection to 32 layer sweeps.
+        const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k,
+                                                trial ? &looks_[base] : nullptr, 32ULL * n_layers_, trial);
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;

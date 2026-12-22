@@ -495,16 +495,48 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
-/// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
-/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
-inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
-    int best = -1;
+/// Track the latest disagreement in one layer. Reward whichever rule would have
+/// kept the expert used first. A tie or no evidence favors recency.
+struct RamTrial {
+    int lru = -1, protected_pick = -1, score = 0;
+
+    void observe(const int32_t* ids, int k) {
+        if (lru < 0) return;
+        bool reused_lru = false, reused_protected = false;
+        for (int i = 0; i < k; ++i) {
+            reused_lru |= ids[i] == lru;
+            reused_protected |= ids[i] == protected_pick;
+        }
+        if (!reused_lru && !reused_protected) return;
+        score = std::clamp(score + (int) reused_lru - (int) reused_protected, -4, 4);
+        lru = protected_pick = -1;
+    }
+};
+
+/// Evict the oldest pinned expert outside the current lookup, ties to the lowest id.
+/// Give repeated lookups a bounded head start so a past hot set still ages out.
+/// Return -1 if no pinned expert qualifies.
+inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy,
+                       const uint16_t* looks = nullptr, uint64_t bonus = 0, RamTrial* trial = nullptr) {
+    int best = -1, lru = -1;
+    uint64_t oldest = 0;
     for (int e = 0; e < n_expert; ++e) {
         if (idx[e] < 0) continue;
         bool skip = false;
         for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
         if (skip) continue;
-        if (best < 0 || stamp[e] < stamp[best]) best = e;
+        if (trial && (lru < 0 || stamp[e] < stamp[lru])) lru = e;
+        const uint64_t extra = looks && looks[e] >= 2 ? bonus : 0;
+        const uint64_t score = stamp[e] + std::min(extra, UINT64_MAX - stamp[e]);
+        if (best < 0 || score < oldest) {
+            oldest = score;
+            best = e;
+        }
+    }
+    if (trial && lru != best) {
+        trial->lru = lru;
+        trial->protected_pick = best;
+        if (trial->score <= 0) return lru;
     }
     return best;
 }

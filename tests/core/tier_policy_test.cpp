@@ -253,6 +253,39 @@ int main() {
     CHECK(pick_victim(idx, st, 6, busy, 1) == 3);
     int32_t none[3] = {-1, -1, -1};
     CHECK(pick_victim(none, st, 3, nullptr, 0) == -1);
+    {
+        uint16_t looks[] = {1, 0, 8, 3, 0, 1};
+        CHECK(pick_victim(idx, st, 6, nullptr, 0, looks, 32) == 0);
+        CHECK(pick_victim(idx, st, 6, nullptr, 0, looks, 16) == 2);   // protection expires
+        CHECK(pick_victim(idx, st, 6, nullptr, 0, looks, 30) == 0);   // equal scores
+        CHECK(pick_victim(idx, st, 6, nullptr, 0, nullptr, 32) == 2);
+        CHECK(pick_victim(idx, st, 6, nullptr, 0, looks, UINT64_MAX) == 0);
+        int active[] = {0, 5, 0, 1, -1};
+        CHECK(pick_victim(idx, st, 6, active, 5, looks, 32) == 2);
+        int all[] = {0, 2, 3, 5};
+        CHECK(pick_victim(idx, st, 6, all, 4, looks, 32) == -1);
+        RamTrial trial;
+        auto choose = [&]() { return pick_victim(idx, st, 6, nullptr, 0, looks, 32, &trial); };
+        CHECK(choose() == 2);   // no feedback: LRU
+        int32_t both[] = {2, 0}, keep[] = {2, 2}, other[] = {0};
+        trial.observe(both, 2);
+        CHECK(trial.score == 0 && choose() == 2);
+        for (int i = 0; i < 6; ++i) {
+            trial.observe(keep, 2);
+            CHECK(choose() == 0);
+        }
+        CHECK(trial.score == 4);
+        for (int i = 0; i < 9; ++i) {
+            trial.observe(other, 1);
+            CHECK(choose() == (i < 3 ? 0 : 2));
+        }
+        CHECK(trial.score == -4);
+        trial = {};
+        CHECK(trial.lru == -1 && trial.score == 0 && choose() == 2);
+        for (auto& count : looks) count = 0;
+        CHECK(pick_victim(idx, st, 6, nullptr, 0, looks, 32) == 2);
+        CHECK(pick_victim(idx, st, 6, busy, 1, looks, 32) == 3);
+    }
 
     // swap-slot accounting on a model of one layer: a spare slot, a victim and a candidate per swap; the slot set
     // stays a permutation and exactly one expert changes sides each time
