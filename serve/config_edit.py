@@ -142,16 +142,6 @@ def edit_text(text: str, target: str | int, changes: dict) -> str:
     return text
 
 
-def changed_lines(old: str, new: str) -> list[dict]:
-    """The lines that differ, as {"op": "-" or "+", "text"}, in the file's order."""
-    a, b = old.splitlines(), new.splitlines()
-    out = []
-    for op, i, j, k, m in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
-        if op != "equal":
-            out += [{"op": "-", "text": x} for x in a[i:j]] + [{"op": "+", "text": x} for x in b[k:m]]
-    return out
-
-
 # ---- what may be proposed ----
 
 def _known_words(key: str) -> list[str]:
@@ -310,8 +300,8 @@ class ConfigEditor:
             raise ValueError((found[0]["path"] + ": " if found[0]["path"] else "") + found[0]["message"])
         check_start(model_settings(raising_parser(), self.cli, text=text))
 
-    def _edit(self, target, changes) -> tuple[str, str, dict, str | int]:
-        """(text, new text, proposal, the block) of a proposal against the file on disk."""
+    def _edit(self, target, changes) -> tuple[str, dict]:
+        """(the file's new text, the proposal) of a change against the file on disk."""
         text, revision = self._read()
         raw = read_config(self.path, text)
         models = raw["models"]
@@ -344,7 +334,7 @@ class ConfigEditor:
                     "name": entry_name(old) if isinstance(at, int) else at, "revision": revision,
                     "changes": [{"key": k, "from": have.get(k), "to": v} for k, v in want.items()],
                     "notes": self._notes(at, want, models)}
-        return text, new, proposal, at
+        return new, proposal
 
     def _check_model(self, at: int, text: str, changes: dict) -> None:
         """A flag its model does not have stops an entry's start: ask the engine, which reads the file's header only."""
@@ -369,19 +359,18 @@ class ConfigEditor:
         return out
 
     def propose(self, target, changes, local: bool) -> dict:
-        """What a change would do, with nothing written. `lines` are the file's lines that change and `revision` the file
-        they were made from; for a change that can't be saved here `paste` says why and `lines` are only what to add.
-        `local`: this caller may save."""
+        """What a change would do, with nothing written: its `changes` with the values they replace, and as `revision` the
+        file they were made from. For a change that can't be saved here `paste` says why and `add` is the text to add by
+        hand. `local`: this caller may save."""
         if not self.path:
             return self._words(target, changes)
-        text, new, proposal, _ = self._edit(target, changes)
+        proposal = self._edit(target, changes)[1]
         why = "" if local and self.writable() else "read-only" if local else "remote"
-        if not why:
-            return {**proposal, "lines": changed_lines(text, new)}
-        del proposal["revision"]
-        lines = [{"op": "-", "text": json.dumps(c["key"])} if c["to"] is None else
-                 {"op": "+", "text": f"{json.dumps(c['key'])}: {json.dumps(c['to'])}"} for c in proposal["changes"]]
-        return {**proposal, "lines": lines, "paste": why}
+        if why:
+            del proposal["revision"]
+            add = [f"{json.dumps(c['key'])}: {json.dumps(c['to'])}" for c in proposal["changes"] if c["to"] is not None]
+            proposal.update(paste=why, add=",\n".join(add))
+        return proposal
 
     def _words(self, target, changes) -> dict:
         """A proposal for a server started without a file: the flags to add to its command line."""
@@ -401,7 +390,7 @@ class ConfigEditor:
         check_start(model_settings(ap, [*self.cli, *words]))
         return {"target": "server" if server else "engine", "block": "command-line", "name": "", "file": "", "notes": [],
                 "changes": [{"key": k, "from": None, "to": v} for k, v in want.items()],
-                "lines": [{"op": "+", "text": " ".join(words)}], "paste": "no-file"}
+                "paste": "no-file", "add": " ".join(words)}
 
     def save(self, target, changes, revision) -> dict:
         """Make a proposed change in the file. Conflict when the file is not the one `revision` names. The file it replaces
@@ -412,7 +401,7 @@ class ConfigEditor:
                 raise ValueError("the server was started without a config file")
             if revision != self._read()[1]:
                 raise Conflict("the config file changed since this was proposed")
-            _, new, proposal, _ = self._edit(target, changes)
+            new, proposal = self._edit(target, changes)
             if revision != proposal["revision"]:
                 raise Conflict("the config file changed since this was proposed")
             real = os.path.realpath(self.path)

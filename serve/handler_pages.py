@@ -180,8 +180,8 @@ def page_routes(router, shared):
             self._json(200, editor.view(view) if editor else view)
 
         def _salty_change(self, path: str, req: dict) -> None:
-            """POST /api/salty/propose {target, changes}: what a change to the config file would do, with nothing written; its
-            `lines` are the file's own only for a caller who may save. POST /api/salty/save {target, changes, revision}
+            """POST /api/salty/propose {target, changes}: what a change to the config file would do, with nothing written.
+            POST /api/salty/save {target, changes, revision}
             makes it. 409 when the file is another one by now, with the change proposed again against it."""
             editor = getattr(shared, "config_editor", None)
             if editor is None:

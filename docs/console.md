@@ -65,8 +65,8 @@ he explains a feature or suggests a setting, never from memory. A config change 
 answer. If the tools do not show it, he says he
 does not know.
 
-What he does not do: save a change, load or unload a model, read the console log, or see other requests' text. He suggests;
-you save.
+What he does not do: apply a change, load or unload a model, read the console log, or see other requests' text. He suggests;
+you apply.
 
 He gets a fixed number of rounds of tool calls per question, and calls several tools in a round when he can. After the last
 round the request offers no tools and asks him to answer from what he has; one that still calls a tool ends with "Salty stopped
@@ -79,21 +79,21 @@ waits at the foot of the drawer with a tip; click him for the next one.
 
 ### Changing the config
 
-Ask for a change ("use both cards", "give Mistral more context") and a card follows the answer, one per
-change: the lines of the config file that change, old and new, over a bar that names the block, with Dismiss and Save to
-config. Nothing is written until you press Save to config.
+Ask for a change ("use both cards", "give Mistral more context") and the answer ends with a card, one per
+block: the settings that change, old and new, and Apply. Its tooltip names the model, or the `engine` or `server` block, it
+is for. Nothing is written until you press Apply.
 
-- **What saving does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
-  start makes. If the file changed since the card was drawn, the card shows the new lines and waits for another press.
+- **What Apply does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
+  start makes. If the file changed since the card was drawn, the card shows the values against the new file and waits for another press.
 - **When it takes effect:** at the server's next start. The file is read at start only; unloading, loading, sleeping or waking a
   model keeps the settings the server started with. A flag on the command line wins over the file, and the card says so.
 - **Going back:** the file from before is kept beside it as `basalt_config.prev.json` (the config's name with `.prev.json`), with the
-  same permissions. Several saves in a row keep the version from before the first of them, and an edit you make by hand in
-  between is what the next save keeps. If the server does not start with a change, put that file back.
+  same permissions. Several changes in a row keep the version from before the first of them, and an edit you make by hand in
+  between is what the next change keeps. If the server does not start with a change, put that file back.
 - **What can change:** context, KV, slots, cards, drafting, expert placement, memory reserves, the RAM conversation cache, sleep and
   unload, sampling and thinking defaults, vision and the router's limits: the flags marked `salty` in `data/flags.toml`. Never a
   file or folder, a program, an address or port, an API key, allowed hosts, CORS or image access; edit those by hand.
-- **Who can save:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. Without one, only
+- **Who can apply a change:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. Without one, only
   a browser on the server's own machine: from another device, through a reverse proxy or from a container's host, the card
   shows the lines to paste instead. A proxy on the same machine that hides itself (no forwarding header, the Host rewritten)
   looks local to a client that forges its Origin: give a server behind a proxy an API key.

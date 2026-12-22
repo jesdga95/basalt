@@ -9,7 +9,7 @@ from unittest import mock
 
 from serve import config_edit, flag_table
 from serve.config import read_config, settings_view
-from serve.config_edit import MODEL_KEYS, SERVER_KEYS, Conflict, ConfigEditor, changed_lines, checked_changes, edit_text
+from serve.config_edit import MODEL_KEYS, SERVER_KEYS, Conflict, ConfigEditor, checked_changes, edit_text
 from tools.flags.table import ACCESS, problems
 
 TEXT = """// my box
@@ -32,10 +32,6 @@ TEXT = """// my box
   ]
 }
 """.replace('0.6,   // calm', '0.6   // calm')
-
-
-def lines(old, new):
-    return [(x["op"], x["text"].strip()) for x in changed_lines(old, new)]
 
 
 class Text(unittest.TestCase):
@@ -180,8 +176,7 @@ class File(unittest.TestCase):
     def test_a_proposal_writes_nothing(self):
         p = self.editor().propose("big", {"gpu": [0, 1], "gpu-mode": "peer"}, True)
         self.assertEqual((p["target"], p["block"], p["name"], p["file"]), ("models[0]", "entry", "big", "basalt_config.json"))
-        self.assertEqual([x["op"] for x in p["lines"]], ["-", "+"])
-        self.assertIn('"gpu": [0, 1], "gpu-mode": "peer"', p["lines"][1]["text"])
+        self.assertNotIn("paste", p)
         self.assertEqual(p["changes"], [{"key": "gpu", "from": 0, "to": [0, 1]}, {"key": "gpu-mode", "from": None, "to": "peer"}])
         self.assertEqual((self.path.read_text(), os.listdir(self.dir)), (TEXT, ["basalt_config.json"]))
 
@@ -299,13 +294,14 @@ class File(unittest.TestCase):
                 os.chmod(what, mode)
             self.assertEqual(p["paste"], "read-only")
             self.assertNotIn("revision", p)
-            self.assertEqual(p["lines"], [{"op": "+", "text": '"spec": 6'}, {"op": "-", "text": '"kv"'}])
+            self.assertEqual(p["add"], '"spec": 6')
+            self.assertEqual(p["changes"], [{"key": "spec", "from": None, "to": 6}, {"key": "kv", "from": "int8", "to": None}])
 
-    def test_a_caller_who_may_not_save_sees_no_line_of_the_file(self):
+    def test_a_proposal_carries_no_other_text_of_the_file(self):
         self.path.write_text(TEXT.replace("half of fp16", "token s3cret"))
-        self.assertIn("s3cret", json.dumps(self.editor().propose("engine", {"kv": "fp8"}, True)))
-        p = self.editor().propose("engine", {"kv": "fp8"}, False)
-        self.assertEqual((p["paste"], p["lines"]), ("remote", [{"op": "+", "text": '"kv": "fp8"'}]))
+        self.assertNotIn("s3cret", json.dumps(self.editor().propose("engine", {"kv": "fp8"}, True)))
+        p = self.editor().propose("engine", {"kv": "fp8", "spec": 6}, False)
+        self.assertEqual((p["paste"], p["add"]), ("remote", '"kv": "fp8",\n"spec": 6'))
         self.assertNotIn("s3cret", json.dumps(p))
 
     @unittest.skipIf(os.name == "nt", "symlinks need a right on Windows")
@@ -322,7 +318,7 @@ class File(unittest.TestCase):
     def test_no_config_file(self):
         e = ConfigEditor(None, ["--model", "m.basalt", "--engine-bin", "basalt"])
         p = e.propose("m", {"gpu": [0, 1], "gpu-mode": "peer", "kv": "int8", "resident-experts": True}, True)
-        self.assertEqual((p["paste"], p["lines"]), ("no-file", [{"op": "+", "text": "--gpu 0,1 --gpu-mode peer --kv int8 --resident-experts"}]))
+        self.assertEqual((p["paste"], p["add"]), ("no-file", "--gpu 0,1 --gpu-mode peer --kv int8 --resident-experts"))
         with self.assertRaisesRegex(ValueError, "set gpu-mode"):
             e.propose("m", {"gpu": [0, 1]}, True)
         with self.assertRaisesRegex(ValueError, "integer"):

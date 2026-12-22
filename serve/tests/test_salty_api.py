@@ -406,7 +406,7 @@ class Changes(unittest.TestCase):
         return self.post("/api/salty/save", {**CHANGE, "revision": self.revision()}, **kw)
 
     def refused(self, code=403, **kw):
-        """Save is refused, the file is untouched, and a proposal shows no line of the file."""
+        """Save is refused, the file is untouched, and a proposal offers no save."""
         got = self.save(**kw)
         self.assertEqual(got[0], code, got)
         self.assertEqual(self.path.read_text(), CONFIG)
@@ -418,7 +418,7 @@ class Changes(unittest.TestCase):
     def test_the_page_on_this_machine(self):
         self.start()
         code, p = self.propose()
-        self.assertEqual((code, [x["op"] for x in p["lines"]]), (200, ["-", "+"]))
+        self.assertEqual((code, p["changes"]), (200, [{"key": "kv", "from": "fp8", "to": "int8"}]))
         self.assertIsNone(self.cors)
         self.assertEqual(self.path.read_text(), CONFIG)
         code, done = self.post("/api/salty/save", {**CHANGE, "revision": p["revision"]})
@@ -443,7 +443,7 @@ class Changes(unittest.TestCase):
     def test_another_device_without_a_key(self):
         self.start()
         code, p = self.refused(peer="192.168.1.20")
-        self.assertEqual((code, p["paste"], p["lines"]), (200, "remote", [{"op": "+", "text": '"kv": "int8"'}]))
+        self.assertEqual((code, p["paste"], p["add"]), (200, "remote", '"kv": "int8"'))
 
     def test_a_container_or_lan_address_of_this_machine_is_another_device(self):
         self.start()
@@ -506,11 +506,12 @@ class Changes(unittest.TestCase):
     def test_a_conflict_answers_with_the_change_against_the_new_file(self):
         self.start()
         old = self.revision()
-        self.path.write_text(CONFIG.replace('"kv": "fp8"', '"kv": "fp8", "spec": 4'))
+        self.path.write_text(CONFIG.replace('"kv": "fp8"', '"kv": "nvfp4"'))
         body = {**CHANGE, "revision": old}
         code, got = self.post("/api/salty/save", body)
         self.assertEqual(code, 409)
-        self.assertIn('"spec": 4', got["proposal"]["lines"][1]["text"])
+        self.assertEqual(got["proposal"]["changes"], [{"key": "kv", "from": "nvfp4", "to": "int8"}])
+        self.assertNotEqual(got["proposal"]["revision"], old)
         self.path.write_text(CONFIG.replace("fp8", "int8"))              # someone made the same change
         code, got = self.post("/api/salty/save", body)
         self.assertEqual((code, "proposal" in got), (409, False))
