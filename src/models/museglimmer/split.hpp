@@ -32,6 +32,11 @@ struct CardCut {
     int device_of(int card) const { return devices[(size_t) card]; }
 };
 
+/// On the first card of a two-card NVFP4 split the packed down input is idle during attention.
+inline bool stage_first_int8(const Pack& pack, const CardCut& cut, int l0, KvType kv) {
+    return l0 == 0 && kv == KvType::I8 && !pack.has_stq && !pack.mx8 && cut.cards() == 2 && cut.device_of(0) != cut.device_of(1);
+}
+
 /// What a split divides (model::SplitSpec) for `cards`: per layer its pack bytes (every blk.N tensor) plus its cells at
 /// `context` (a global layer) or a window and a chunk (a window layer) for one conversation; per card what it holds
 /// whatever its layers: the main card `main_fixed` (embedding, head, the fixed region, the shared scratch and anything

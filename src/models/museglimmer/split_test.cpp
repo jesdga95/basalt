@@ -53,6 +53,28 @@ int main() {
     } catch (const std::runtime_error& e) {
         check(std::strstr(e.what(), "peer copy") != nullptr, "peer copy error identifies the operation");
     }
+    {
+        Pack weights;
+        CardCut pair;
+        pair.first = {0, 30};
+        pair.devices = {0, 1};
+        pair.n_layers = 52;
+        check(stage_first_int8(weights, pair, 0, KvType::I8) && !stage_first_int8(weights, pair, 30, KvType::I8),
+              "only the first card can stage in the spare NVFP4 buffers");
+        for (KvType kv : {KvType::F16, KvType::F8, KvType::N4})
+            check(!stage_first_int8(weights, pair, 0, kv), "split staging is limited to INT8 cells");
+        weights.has_stq = true;
+        check(!stage_first_int8(weights, pair, 0, KvType::I8), "STQ keeps its prompt workspace");
+        weights.has_stq = false;
+        weights.mx8 = true;
+        check(!stage_first_int8(weights, pair, 0, KvType::I8), "MXFP8 has no packed NVFP4 down input");
+        weights.mx8 = false;
+        pair.devices[1] = 0;
+        check(!stage_first_int8(weights, pair, 0, KvType::I8), "a repeated device is excluded");
+        pair.first.push_back(44);
+        pair.devices = {0, 1, 2};
+        check(!stage_first_int8(weights, pair, 0, KvType::I8), "other split widths keep their existing attention");
+    }
     Pack p;
     p.geo.n_layers = 4;
     p.geo.n_kv = 2;
