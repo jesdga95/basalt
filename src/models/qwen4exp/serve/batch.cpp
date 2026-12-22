@@ -26,7 +26,7 @@ uint64_t Engine::row_hash(int c, int t) {
 bool Engine::round_begin(int running, std::string& e) {
     // A multi-slot server completes the return here, before the adaptive round ranks: ranking around the
     // loan-protected experts would pick different victims than the synchronous refill's restored residency.
-    if ((loan_return_.residency_pending || (o.batch > 1 && loan_return_.state.active())) &&
+    if ((loan_return_.residency_pending || (o.batch > 1 && (loan_return_.state.active() || !loan_return_.failed.empty()))) &&
         !finish_loan_return(true, e)) return false;
     if (pipe_since_upkeep_ > 0) {   // round_begin runs only on the serial path, so a count here is exactly one drain
         ++bt_drain;
