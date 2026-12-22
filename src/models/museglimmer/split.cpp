@@ -70,7 +70,7 @@ constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what
 // card's, every session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it
 // borrows.
 uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft, uint64_t gran,
-                          int64_t stage_cells = 0, bool kv_host_vmm = false) {
+                          int64_t stage_cells = 0, bool kv_host_vmm = false, int kv_stage_slots = 1) {
     const Geometry& g = pack.geo;
     uint64_t n = 0;
     for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
@@ -78,8 +78,8 @@ uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision
     if (draft) n += drafter_card_bytes(pack);
     n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
     const size_t kv_stage = kv_host_vmm ? (size_t) stage_cells * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
-    const uint64_t all = attach_bytes(pack, stage_cells, kv, sessions, draft, kRows, kv_host_vmm);
-    const uint64_t later = later_card_bytes(g, sessions, draft, pack.has_stq, pack.mx8, stage_cells, kv_stage);
+    const uint64_t all = attach_bytes(pack, stage_cells, kv, sessions, draft, kRows, kv_host_vmm, kv_stage_slots);
+    const uint64_t later = later_card_bytes(g, sessions, draft, pack.has_stq, pack.mx8, stage_cells, kv_stage, kv_stage_slots);
     n += all > later ? all - later : 0;
     n += (uint64_t) std::max(sessions, 1) * core::kv_pages(pool_fixed_bytes(g, draft), gran);
     return n + vision_room(pack, vision, draft, stage_cells);
@@ -88,9 +88,9 @@ uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision
 // What every card holds whatever its layers: its scratch, prompt path, rotary tables, cuBLAS, each slot's graphs and
 // VMM page rounding for its full and ring KV ranges.
 uint64_t card_fixed_bytes(const Geometry& g, int64_t context, KvType kv, int sessions, bool draft, bool has_stq, bool mx8,
-                          uint64_t gran, int64_t stage_cells = 0, bool kv_host_vmm = false) {
+                          uint64_t gran, int64_t stage_cells = 0, bool kv_host_vmm = false, int kv_stage_slots = 1) {
     const size_t kv_stage = kv_host_vmm ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
-    return later_card_bytes(g, sessions, draft, has_stq, mx8, stage_cells, kv_stage) +
+    return later_card_bytes(g, sessions, draft, has_stq, mx8, stage_cells, kv_stage, kv_stage_slots) +
            core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
            core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, context) * 4) + kCardSlack +
            (uint64_t) std::max(sessions, 1) * kSessionGraphs + 2 * gran;
@@ -107,8 +107,10 @@ model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
     const bool draft = flags_.draft && pack_.geo.draft.layers > 0;
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     const int64_t stage_cells = kv_host_vmm_ ? split_want_ : kStageCells;
-    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, kv_, n, flags_.vision, draft, gran, stage_cells, kv_host_vmm_),
-                         card_fixed_bytes(pack_.geo, split_want_, kv_, n, draft, pack_.has_stq, pack_.mx8, gran, stage_cells, kv_host_vmm_),
+    const int slots = kv_host_vmm_ ? 1 : 0;
+    return split_spec_of(pack_, split_want_, kv_, c,
+                         main_fixed_bytes(pack_, kv_, n, flags_.vision, draft, gran, stage_cells, kv_host_vmm_, slots),
+                         card_fixed_bytes(pack_.geo, split_want_, kv_, n, draft, pack_.has_stq, pack_.mx8, gran, stage_cells, kv_host_vmm_, slots),
                          split_main_reserve(flags_), kv_host_vmm_);
 }
 
@@ -148,6 +150,9 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     pool_spares_.clear();
     floor_shapes_.clear();
     std::vector<model::KvFloorAt> at;
+    const int stage_slots = kv_host_vmm_ ? 1 : 0;
+    kv_alias_prompt_ = false;
+    kv_stage_slots_ = stage_slots;
     for (int c = 0; c < cut_.cards(); ++c) {
         size_t free_b = 0, total_b = 0;
         {
@@ -162,14 +167,14 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c))
                 taken += floor_shapes_[(size_t) k].plan.conv(want) +
-                         (k == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, kRows, kv_host_vmm_)
-                                 : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, stage_cells, kv_stage));
+                         (k == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, kRows, kv_host_vmm_, stage_slots)
+                                 : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, stage_cells, kv_stage, stage_slots));
         core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), kRows, gran, cut_.begin(c),
                                                   cut_.end(c), c == 0, kv_host_vmm_);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own =
-            c == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, kRows, kv_host_vmm_)
-                   : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, stage_cells, kv_stage) + kCardSlack;
+            c == 0 ? shared_bytes(g, stage_cells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, kRows, kv_host_vmm_, stage_slots)
+                   : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, stage_cells, kv_stage, stage_slots) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
         if (need > free_b) {
             if (miss) *miss = {c, need, free_b};
@@ -208,8 +213,9 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     const bool kv_host_vmm = ask.req.kv_host_vmm && core::vmm::host_granularity() > 0;
     const int64_t stage_cells = kv_host_vmm ? want : kStageCells;
     const size_t kv_stage = kv_host_vmm ? (size_t) want * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
-    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, kv, n, ask.req.vision, draft, gran, stage_cells, kv_host_vmm),
-                                                card_fixed_bytes(g, want, kv, n, draft, pack.has_stq, pack.mx8, gran, stage_cells, kv_host_vmm),
+    const int stage_slots = kv_host_vmm ? 1 : 0;
+    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, kv, n, ask.req.vision, draft, gran, stage_cells, kv_host_vmm, stage_slots),
+                                                card_fixed_bytes(g, want, kv, n, draft, pack.has_stq, pack.mx8, gran, stage_cells, kv_host_vmm, stage_slots),
                                                 reserve, kv_host_vmm);
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -229,8 +235,8 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft, stage_cells) : kSplitMargin;
-        const uint64_t ws = i == 0 ? shared_bytes(g, stage_cells, kv, n, draft, pack.has_stq, pack.mx8, kRows, kv_host_vmm)
-                                   : later_card_bytes(g, n, draft, pack.has_stq, pack.mx8, stage_cells, kv_stage);
+        const uint64_t ws = i == 0 ? shared_bytes(g, stage_cells, kv, n, draft, pack.has_stq, pack.mx8, kRows, kv_host_vmm, stage_slots)
+                                   : later_card_bytes(g, n, draft, pack.has_stq, pack.mx8, stage_cells, kv_stage, stage_slots);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
     }

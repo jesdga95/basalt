@@ -151,7 +151,13 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
                      int rows, const int32_t* tree, const model::BatchView* view, int64_t full_keys, int64_t dma_prefix,
                      int buf, StageHostMode mode, bool update_kv, cudaStream_t st) {
     const int64_t cb = (int64_t) kv_cell_bytes(kv_type, s.n_kv, s.hd);
-    if (cb <= 0 || !x.kv_k[buf] || !x.kv_v[buf]) return;
+    void* base_k = x.kv_alias_prompt
+        ? (x.prompt.stage_k() ? static_cast<uint8_t*>(x.prompt.stage_k()) + (buf ? x.kv_alias_stride : 0) : nullptr)
+        : x.kv_k[buf];
+    void* base_v = x.kv_alias_prompt
+        ? (x.prompt.stage_v() ? static_cast<uint8_t*>(x.prompt.stage_v()) + (buf ? x.kv_alias_stride : 0) : nullptr)
+        : x.kv_v[buf];
+    if (cb <= 0 || !base_k || !base_v) return;
     const int64_t cap_cells = (int64_t) (x.kv_cap_bytes / (uint64_t) cb);
     if (cap_cells <= 0) return;
     const auto copy_one = [&](const void* k_src, const void* v_src, void* k_dst, void* v_dst, const int32_t* p_ptr,
@@ -180,10 +186,10 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
         stage_host_kv(sk, st);
     };
     if (kv.at.n == 0) {
-        copy_one(kv.c[0].k, kv.c[0].v, x.kv_k[buf], x.kv_v[buf], pos, rows, cap_cells, dma_prefix);
+        copy_one(kv.c[0].k, kv.c[0].v, base_k, base_v, pos, rows, cap_cells, dma_prefix);
         if (update_kv) {
-            kv.c[0].k = x.kv_k[buf];
-            kv.c[0].v = x.kv_v[buf];
+            kv.c[0].k = base_k;
+            kv.c[0].v = base_v;
         }
         return;
     }
@@ -195,8 +201,8 @@ void stage_global_kv(Shared& x, const MuseGlimmerModel& m, const LayerShape& s, 
             : std::min<int64_t>(full_keys, m.context());
         if (used + seg_cells > cap_cells) continue;
         const int64_t seg_prefix = view ? host_dma_prefix(view->reqs[k].pos) : 0;
-        uint8_t* k_dst = static_cast<uint8_t*>(x.kv_k[buf]) + (size_t) used * (size_t) cb;
-        uint8_t* v_dst = static_cast<uint8_t*>(x.kv_v[buf]) + (size_t) used * (size_t) cb;
+        uint8_t* k_dst = static_cast<uint8_t*>(base_k) + (size_t) used * (size_t) cb;
+        uint8_t* v_dst = static_cast<uint8_t*>(base_v) + (size_t) used * (size_t) cb;
         copy_one(kv.c[k].k, kv.c[k].v, k_dst, v_dst, pos + kv.at.row0[k], seg_rows, seg_cells, seg_prefix);
         if (update_kv) {
             kv.c[k].k = k_dst;
@@ -215,7 +221,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     const int64_t qd = (int64_t) g_.n_head * g_.hd, kd = (int64_t) g_.n_kv * g_.hd, QG = 2 * qd + 2 * kd;
     const int32_t* pos = x.io + x.R;
     const int32_t* tree_pos = tree ? x.tree : nullptr;
-    const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_k[0] && x.kv_k[1];
+    const bool async_stage = m_.kv_host_vmm() && x.kv_copy != nullptr && x.kv_stage_slots >= 2;
     const auto next_global = [&](int from) {
         for (int k = from; k < l1; ++k)
             if (!g_.swa[(size_t) k]) return k;
