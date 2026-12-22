@@ -255,13 +255,14 @@ __global__ void __launch_bounds__(kRingThreads) moe_merge_kernel(const int32_t* 
     }
     const int e = ids[p];
     if (e < 0 || tab[e]) return;
-    const bool peer = link.has != nullptr && link.has[e];   // the peer card's pair: its flag was waited for (peer_wait)
+    const int peer = link.has != nullptr ? link.has[e] : 0;   // a peer card's pair (1: the link's card, 2: its second): the flag was waited for (peer_wait)
     __shared__ uint32_t taken;
     if (threadIdx.x == 0)
-        taken = peer ? load_flag(link.done) >= load_flag(link.sent) : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
+        taken = peer ? load_flag(peer == 2 ? link.second.done : link.done) >= load_flag(link.sent)
+                     : bk::doorbell_spin(&bell->done, *seq, &bell->abort, 8);
     __syncthreads();
     if (!taken) return;
-    const float* src = peer ? link.rows : host_rows;
+    const float* src = peer == 2 ? link.second.rows : peer ? link.rows : host_rows;
     float* o = out + (size_t) p * width;
     src += (size_t) p * width;
     if (width == 3 * kRingThreads) {

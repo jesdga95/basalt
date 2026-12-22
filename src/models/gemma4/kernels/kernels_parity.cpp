@@ -213,6 +213,10 @@ void glue_checks(std::mt19937& rng) {
             err = std::max(err, std::fabs(want - got[r * FP + i]));
         }
     expect(err < 1e-5, "gelu_mul (with zero padding)", err);
+    gelu_mul(dg, du, R, F, FP, FP, dg, nullptr);
+    const auto inplace = host(dg, got.size());
+    expect(std::memcmp(inplace.data(), got.data(), got.size() * sizeof(float)) == 0,
+           "gelu_mul in place matches separate output including padding", 0.0);
     // ffn_end with experts
     auto mlp = randv((size_t) R * E, rng), ex = randv((size_t) R * K * E, rng), wt = randv((size_t) R * K, rng, 0.3f);
     auto n1 = randv(E, rng, 0.2f), n2 = randv(E, rng, 0.2f), np = randv(E, rng, 0.2f);

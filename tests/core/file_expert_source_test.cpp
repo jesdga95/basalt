@@ -9,6 +9,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
@@ -813,6 +814,21 @@ void test_arena_v8_mixed_layout() {
         }
     }
     arena.close();
+    if (!basalt::platform::arena_source_version(files.experts.path).empty()) {
+        const auto backing = (dir.path / "reuse.arena").string();
+        require(arena.open(files, layers, experts, 2, err, backing), "first fill: " + err);
+        require(arena.blob(0, 0)[131072] == 0, "expected unmarked byte");
+        arena.close();
+        require(arena.open(files, layers, experts, 2, err, backing), "reuse: " + err);
+        require(arena.load_gib_per_second() == 0, "a matching arena should skip loading");
+        arena.close();
+        fs::rename(dir.path / "experts.bin", dir.path / "previous.bin");
+        markers.emplace_back(131072, 'Z');   // outside all three sampled regions
+        create_experts(dir.path, total, markers);
+        require(!arena.open(files, layers, experts, 2, err, backing) &&
+                    err.find("shared arena source changed") != std::string::npos,
+                "refuse stale expert bytes after a same-size pack replacement");
+    }
 }
 
 void test_v8_spare_best_fit() {
@@ -910,6 +926,9 @@ void test_v8_spare_best_fit() {
     cache.close();
 }
 
+
+#include "file_expert_source_shared_test.inc"
+
 }  // namespace
 
 int main() {
@@ -929,6 +948,7 @@ int main() {
         test_v8_mixed_layout();
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
+        test_shared_complement_pool();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

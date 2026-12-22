@@ -131,7 +131,7 @@ private:
     model::SplitSpec split_spec(const model::GpuCards& c) const override;
     bool split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string& err) override;
     std::string split_part(size_t card) const override;
-    model::Result split_fit(int64_t want, uint64_t vision_extra);
+    model::Result split_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);
     model::Result split_pools();
     std::vector<uint64_t> split_free_;      ///< each card's free bytes before the load
     int64_t split_want_ = 0;
@@ -169,7 +169,7 @@ private:
 
 /// [vision] The device bytes a request's pictures take beyond the prompt path's buffers they borrow (0 without --vision or
 /// with a pack without the tower).
-uint64_t vision_room(const Pack& pack, bool vision, bool drafter);
+uint64_t vision_room(const Pack& pack, bool vision, bool drafter, int64_t stage_cells = 0);
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(MuseGlimmerModel& model, std::string& err);
