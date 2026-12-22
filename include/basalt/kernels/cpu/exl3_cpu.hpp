@@ -94,22 +94,37 @@ void exl3_finish(Exl3Isa isa, float* v, const uint8_t* svh_f16, int r0, int r1);
 //
 // PAIR1 is the same trellis architecture with two differences: one codeword decodes to a PAIR of weights (the odd
 // weight's 16-bit window), and the tiles are stored pair-major, [OT/2][IT][2][n], so an output pair's whole K range
-// is one run.  The rate is the halfword count n (even, 24 .. 64) and a type id is kStqPairTypeBase + (n - 24) / 2.
+// is one run.  The rate is the halfword count n (even, 16 .. 64) and a type id is kStqPairTypeBase + (n - 24) / 2 for
+// n >= 24, or kStqPairExtTypeBase + (n - 16) / 2 for n < 24 (appended, so 192 .. 212 keep their meaning).
 //
 // decodePair(cw, row): product = cw * mult (uint32 wrap); w0 = halfSum(product & mask0); w1 = halfSum(rotl(product,
 // rot) & mask1); halfSum(h) = f16(f16(h & 0xffff) + f16(h >> 16)), then * 4096 and one more f16 rounding.  The
 // constants are Sushi's PAIR1_ROWS (expert_exl3.zig) verbatim; every ISA produces the same fp16 bits.
 inline constexpr int kStqPairTypeBase = 192;
-inline constexpr int kStqPairMinN = 24;
+inline constexpr int kStqPairMinN = 16;
 inline constexpr int kStqPairMaxN = 64;
+inline constexpr int kStqPairExtTypeBase = 213;
+inline constexpr int kStqPairExtCount = 4;
 
-/// Types kStqPairTypeBase + (n - 24) / 2, n even in 24 .. 64.
+/// Types kStqPairTypeBase + (n - 24) / 2 for even n in 24 .. 64, and kStqPairExtTypeBase + (n - 16) / 2 for
+/// even n in 16 .. 22.
 inline bool stq_pair_supported(int type) noexcept {
-    if (type < kStqPairTypeBase || type > kStqPairTypeBase + (kStqPairMaxN - kStqPairMinN) / 2) return false;
-    return true;
+    if (type >= kStqPairTypeBase && type <= kStqPairTypeBase + (kStqPairMaxN - 24) / 2) return true;
+    return type >= kStqPairExtTypeBase && type < kStqPairExtTypeBase + kStqPairExtCount;
 }
 /// The halfword count n of a PAIR1 type; 0 for any other type.
-inline int stq_pair_n(int type) noexcept { return stq_pair_supported(type) ? kStqPairMinN + 2 * (type - kStqPairTypeBase) : 0; }
+inline int stq_pair_n(int type) noexcept {
+    if (type >= kStqPairTypeBase && type <= kStqPairTypeBase + (kStqPairMaxN - 24) / 2)
+        return 24 + 2 * (type - kStqPairTypeBase);
+    if (type >= kStqPairExtTypeBase && type < kStqPairExtTypeBase + kStqPairExtCount)
+        return kStqPairMinN + 2 * (type - kStqPairExtTypeBase);
+    return 0;
+}
+/// The type id of an even PAIR1 rate n in 16 .. 64; 0 for any other n.
+inline int stq_pair_type_from_n(int n) noexcept {
+    if (n < kStqPairMinN || n > kStqPairMaxN || n % 2) return 0;
+    return n < 24 ? kStqPairExtTypeBase + (n - kStqPairMinN) / 2 : kStqPairTypeBase + (n - 24) / 2;
+}
 /// Bytes of a matrix's pair-major trellis: (n_in/16) * (n_out/16) tiles of 2*n bytes = n_in * n_out * n / 128.
 inline size_t stq_pair_matrix_bytes(int type, int64_t n_in, int64_t n_out) noexcept {
     return (size_t) (n_in * n_out * stq_pair_n(type) / 128);

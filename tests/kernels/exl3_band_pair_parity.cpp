@@ -31,7 +31,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-int pair_type(int n) { return cpu::kStqPairTypeBase + (n - cpu::kStqPairMinN) / 2; }
+int pair_type(int n) { return cpu::stq_pair_type_from_n(n); }
 
 void put_f16(uint8_t* p, float x) {
     uint32_t u;
@@ -383,21 +383,21 @@ int main() {
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
 
-    const std::vector<int> all_low = {24, 26, 28, 30, 32, 34, 36, 38, 40, 42};
-    const std::vector<int> all_low_rot = {36, 38, 40, 42, 24, 26, 28, 30, 32, 34};
-    std::vector<int> all_21, all_21_rot;
-    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) all_21.push_back(n);
-    for (size_t i = 0; i < all_21.size(); ++i) all_21_rot.push_back(all_21[(i + 7) % all_21.size()]);
+    const std::vector<int> all_low = {16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42};
+    const std::vector<int> all_low_rot = {32, 34, 36, 38, 40, 42, 16, 18, 20, 22, 24, 26, 28, 30};
+    std::vector<int> all_25, all_25_rot;
+    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) all_25.push_back(n);
+    for (size_t i = 0; i < all_25.size(); ++i) all_25_rot.push_back(all_25[(i + 7) % all_25.size()]);
 
     const std::vector<CaseSpec> cases = {
         // LOW_RATE (max_n <= 42) at 5120x2304 (nb = 40 -> NWARP=4, nb = 18 -> NWARP=8), NARROW + WIDE + multi-chunk + empty
-        {"low-rate 5120x2304 all-10", 5120, 2304, all_low, all_low_rot,
+        {"low-rate 5120x2304 all-14", 5120, 2304, all_low, all_low_rot,
          {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13}, false, true},
         // Extreme activation scales (zero, 1e-35, 1e-28, 1e18, 1e24) on LOW_RATE NWARP=4/8
         {"low-rate extreme scales", 5120, 2304, {28, 30, 34, 36, 38, 40, 42}, {42, 38, 36, 34, 30, 28, 24},
          {5, 6, 7, 8, 1, 4, 9}, true, false},
-        // FULL / mixed (all 21 rates up to N=64) at 5120x2304: split_mixed=true (10 KIND=1 + 11 KIND=2 -> both band-pair)
-        {"mixed-21 split bp+bp 5120x2304", 5120, 2304, all_21, all_21_rot,
+        // FULL / mixed (all 25 rates up to N=64) at 5120x2304: split_mixed=true (14 KIND=1 + 11 KIND=2 -> both band-pair)
+        {"mixed-25 split bp+bp 5120x2304", 5120, 2304, all_25, all_25_rot,
          {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 5, 6, 7, 8, 3, 4, 6, 8, 11}, false, false},
         // Mixed split_mixed=true with 1 high-rate expert (band-pair LOW_RATE + rows_v8 fallback) + empty group
         {"mixed split bp+rows 5120x2304", 5120, 2304,
