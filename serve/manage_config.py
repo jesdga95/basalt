@@ -16,7 +16,7 @@ from pathlib import Path
 
 from serve.config import (build_parser, check_engine_flags, config_dir, engine_flags_of, engine_groups,
                           load_config_file, read_config, without_secrets)
-from serve.engine.vision import model_plan
+from serve.engine.vision import check_gpu, model_plan
 
 BACKUPS = 3                                 # the rolling <config>.bak-N kept beside the file
 # a pack file's name as the catalog lists it: one path step, nothing above the models folder (serve/manage.py reads
@@ -97,6 +97,8 @@ def _validate(raw: dict, config_path: str, engine_bin: str | None) -> None:
         for i, entry in enumerate(cfg.models):
             for group in engine_groups([w for words in (entry.shared_words, entry.own_words) for w in words]):
                 check_engine_flags(group, known, f"models[{i}]")
+        for entry in _entries_of(raw):                   # the engine's own gpu rule: a mode needs two or more cards
+            check_gpu(entry.get("gpu"), entry.get("gpu-mode"), entry.get("gpu-share"))
     finally:
         Path(tmp).unlink(missing_ok=True)
 
@@ -200,16 +202,17 @@ def remove_entry(config_path: str | None, alias: str, engine_bin: str | None) ->
 def pack_capabilities(engine_bin: str, path: str, gpu: str) -> dict:
     """What the engine itself says this pack runs: the KV formats with their default, the spec default, the context
     ceiling, and each gpu-mode's verdict on the intended cards, with the engine's own refusal text. Three --gpu-plan
-    runs that parse the pack by the model's own rules and load nothing. A mode refused with "does not run" reads
-    unsupported; a verdict of any other kind (a capacity answer while the cards are busy, say) reads allowed, so a
-    settings page never narrows a choice on a verdict it does not understand."""
+    runs that parse the pack by the model's own rules and load nothing. The engine's own error on a mode — an arch
+    cap like "takes at most 2 cards" as much as "does not run it" — refuses the mode; a verdict the page could not
+    ask for (no engine binary, a run that failed on the machine) reads allowed, so the page never narrows a choice
+    on what it does not know."""
     def one(mode: str) -> dict:
         try:
             model_plan(engine_bin, path, gpu or None, [], mode=mode)
             return {"ok": True, "reason": None}
         except ValueError as e:
             reason = str(e)
-            return {"ok": "does not run" not in reason, "reason": reason}
+            return {"ok": "could not check" in reason, "reason": reason}
     modes = {mode: one(mode) for mode in ("peer", "split")}
     try:
         plan = model_plan(engine_bin, path, None, [])

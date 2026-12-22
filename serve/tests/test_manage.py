@@ -263,6 +263,40 @@ class Config_test(unittest.TestCase):
             manage_config_save(str(self.cfg), raw)
         self.assertNotIn("totals-reset", self.read()["models"][0])
 
+    def test_a_gpu_mode_with_one_card_is_refused_before_the_write(self):
+        """The engine refuses a mode over one card at start, which takes the whole server down; a save that would
+        end there is refused here instead."""
+        raw = json.loads(self.cfg.read_text())
+        raw["models"][0]["gpu-mode"] = "split"
+        raw["models"][0]["gpu"] = "0"
+        before = self.cfg.read_text()
+        with self.assertRaises(ValueError):
+            manage_config_save(str(self.cfg), raw)
+        self.assertEqual(self.cfg.read_text(), before)
+        raw = json.loads(self.cfg.read_text())
+        raw["models"][0]["gpu-mode"] = "split"
+        raw["models"][0]["gpu"] = "0, 2"                         # two cards, spaces and all: it saves
+        out = manage_config_save(str(self.cfg), raw)
+        self.assertEqual(out["changed"], ["models[0].gpu", "models[0].gpu-mode"])
+
+    def test_pack_capabilities_reads_an_engine_plan_error_as_a_refusal(self):
+        """The engine's plan error on a mode is a decline even when it words it as a cap ("takes at most 2 cards")
+        rather than "does not run"; a stub engine that cannot be asked at all leaves the mode allowed."""
+        from serve.manage_config import pack_capabilities
+        stub = self.here / "engine-stub"
+        stub.write_text("#!/bin/sh\n"
+                        'case "$*" in *--gpu-mode\\ split*) echo \'{"arch":"deepseek41",'
+                        '"error":"gpu-mode split: Test-8B takes at most 2 cards; gpu names 3"}\' ;; *) '
+                        'echo \'{"arch":"deepseek41","kv":{"supported":["fp8","fp16"],"default":"fp8"}}\' ;; esac\n')
+        stub.chmod(0o755)
+        out = pack_capabilities(str(stub), "/x/pack.basalt", "0,1,2")
+        self.assertFalse(out["modes"]["split"]["ok"])
+        self.assertIn("takes at most 2 cards", out["modes"]["split"]["reason"])
+        self.assertTrue(out["modes"]["peer"]["ok"])
+        stub.write_text("#!/bin/sh\nexit 3\n")
+        out = pack_capabilities(str(stub), "/x/pack.basalt", "0,1,2")
+        self.assertTrue(out["modes"]["split"]["ok"], "a run that failed on the machine does not narrow the choice")
+
     def test_a_save_that_changes_nothing_says_so(self):
         raw = json.loads(self.cfg.read_text())
         out = manage_config_save(str(self.cfg), raw)
