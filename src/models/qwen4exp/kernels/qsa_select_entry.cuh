@@ -51,8 +51,9 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
         basalt::log::error("basalt", "qsa_block_scores: unsupported indexer geometry or pooled row stride");
         core::end_engine(1);
     }
-    // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
-    if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
+    // Captured decode has no host count of live blocks. Keep the grid bounded at every solo width and
+    // read the extent from steps on device. A grid sized for max_blocks would launch work for unused KV.
+    if (active_blocks <= 0 && nq <= kVerifySegMaxT) {
         const dim3 g((unsigned) score_grid_ctas());
         const auto go = [&](auto kernel, dim3 grid) {
             launch_pdl(kernel, grid, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,

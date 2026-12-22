@@ -4,6 +4,7 @@
 // reference by its activation rounding only; each token's rows are the same bits alone and beside the others.
 #include "native_expert_parity.hpp"
 #include "basalt/kernels/cpu/mxfp4_avx512.hpp"
+#include "../../src/kernels/cpu/sectors/async.hpp"
 
 #include <numeric>
 
@@ -441,7 +442,7 @@ struct SpExperts {
             std::vector<uint8_t> blob_c = blob;
             const std::vector<uint8_t> dc = permute_down_colmajor_ref(blob.data() + f.down_off, (int) GH, (int) GF);
             std::memcpy(blob_c.data() + f.down_off, dc.data(), dc.size());
-            if (b == 0 && cpu::cpu_avx512_ok() && cpu::mxfp4_sparse_down_fits((int) GH, (int) GF)) {   // the CPU tier's permute
+            if (b == 0 && cpu::mxfp4_sparse_down_fits((int) GH, (int) GF)) {   // the CPU tier's permute
                 std::vector<uint8_t> cpu_c(blob.begin() + (long) f.down_off, blob.begin() + (long) f.down_off + (long) dc.size());
                 cpu::mxfp4_permute_down_colmajor(cpu_c.data(), (int) GH, (int) GF);
                 if (cpu_c != dc) { std::printf("down colmajor: the test's permute and the CPU tier's disagree\n"); return; }
@@ -487,7 +488,7 @@ struct SpCall {
         cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
         bk::quantize_q8_1_rows(dx, (int64_t) (x.size() / GH), GH, dxq, s);
     }
-    // the plan: rm and cm expert tables at dptr and dptr + cap_g
+    // The canonical and transformed expert tables are at dptr and dptr + cap_g.
     void plan(const SpExperts& X, const std::vector<int>& n, const std::vector<int32_t>& tok) {
         G = (int) n.size();
         std::vector<unsigned long long> p((size_t) 2 * cap_g, 0);
@@ -506,8 +507,8 @@ struct SpCall {
         cudaMemcpy(dtok, tok.data(), E * 4, cudaMemcpyHostToDevice);
     }
     void call(const bk::NativeExpertLayout& L, cudaStream_t s) {
-        bk::native_expert_grouped(L, dptr + (L.colmajor_down ? cap_g : 0), dstart, dn, ddst, dtok, cap_g, cap_e, dxq, dscr,
-                                  dout, s);
+        const auto* table = dptr + (L.colmajor_down || L.down_sectors ? cap_g : 0);
+        bk::native_expert_grouped(L, table, dstart, dn, ddst, dtok, cap_g, cap_e, dxq, dscr, dout, s);
     }
     std::vector<float> out() const {
         std::vector<float> o((size_t) E * GH);
@@ -553,6 +554,138 @@ std::vector<float> sp_tokens(int ntok, int64_t GH, const std::vector<float>& bia
     for (int t = 0; t < ntok; ++t)
         for (int64_t i = 0; i < GH; ++i) x[(size_t) t * GH + i] = i < 32 ? bias[t % bias.size()] : nd(rng);
     return x;
+}
+
+// After the column-major checks, reuse those allocations for three private resident experts.
+int check_down_sectors(const SpExperts& X, cudaStream_t s) {
+    using namespace cpu::sectors;
+    int dev = 0;
+    cudaDeviceProp prop{};
+    if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return 1;
+    if (prop.major != 12 || prop.minor != 0 || prop.sharedMemPerBlockOptin < kParity) return 0;
+    auto L = X.L;
+    L.down_sectors = true;
+    uint8_t* planes[3];
+    for (int g = 0; g < 3; ++g) {
+        auto* dst = reinterpret_cast<uint8_t*>(X.cm[g]);
+        if (cudaMemcpy(dst, reinterpret_cast<void*>(X.rm[g]), L.bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) return 1;
+        planes[g] = dst + L.down_off;
+    }
+    bool valid = false;
+    if (!bk::resident_mxfp4(planes, 3, false, valid) || !valid) return 1;
+    std::vector<uint8_t> original(kPlane), got(kPlane);
+    const auto* src = reinterpret_cast<uint8_t*>(X.rm[0]) + L.down_off;
+    if (cudaMemcpy(original.data(), src, kPlane, cudaMemcpyDeviceToHost) != cudaSuccess ||
+        cudaMemcpy(got.data(), planes[0], kPlane, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+    if constexpr (basalt::platform::kX86) {
+        if (cpu::cpu_avx512_ok()) {
+            auto packed = original;
+            if (!arrange(packed.data()) || packed != got) return 1;
+        }
+    }
+    revert(got.data());
+    if (got != original) return 1;
+
+    // Ten routes per token select the paired lookup through width three. Exercise full
+    // triples and partial tails, with sparse, zero and dense rows scattered in reverse.
+    std::vector<float> prior[3][32];
+    double worst_abs = 0, worst_rel = 0, worst_scaled = 0;
+    for (int rows : {1, 2, 3, 4, 8, 16, 32}) {
+        SpCall C(X.GH, X.GF, 10 * rows, 10 * rows, rows);
+        C.tokens(sp_tokens(rows, X.GH, {0.9f, 100.f, -6.f, 0.5f}, 11), s);
+        const std::vector<int> n = {rows, std::max(1, rows - 1), 1};
+        std::vector<int32_t> tok, dst;
+        for (int count : n)   // same seeded tokens, different positions as the window grows
+            for (int i = count - 1; i >= 0; --i) tok.push_back(i);
+        C.plan(X, n, tok);
+        for (int i = C.E - 1; i >= 0; --i) dst.push_back(i);
+        const size_t bytes = (size_t) C.E * X.GH * sizeof(float);
+        if (cudaMemcpy(C.ddst, dst.data(), dst.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) return 1;
+        std::vector<float> expected((size_t) C.E * X.GH), actual(expected.size());
+        C.call(X.L, s);
+        if (cudaStreamSynchronize(s) != cudaSuccess ||
+            cudaMemcpy(expected.data(), C.dout, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+        const auto hq = C.hq();
+        for (bool chain : {true, false}) {
+            if (cudaMemsetAsync(C.dout, 0xff, bytes, s) != cudaSuccess) return 1;
+            const bool prev = bk::native_grouped_set_dependents(chain);
+            C.call(L, s);
+            bk::native_grouped_set_dependents(prev);
+            if (cudaStreamSynchronize(s) != cudaSuccess ||
+                cudaMemcpy(actual.data(), C.dout, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+            if (std::memcmp(expected.data(), actual.data(), bytes)) {
+                std::printf("down sectors: mismatch at %d rows, chained=%d, max abs %.3e\n", rows, chain, maxabs(expected, actual));
+                return 1;
+            }
+        }
+        for (int g = 0, e = 0; g < C.G; ++g) {
+            for (int j = 0; j < n[g]; ++j, ++e) {
+                const float* y = actual.data() + (size_t) dst[e] * X.GH;
+                auto& first = prior[g][tok[e]];
+                if (first.empty()) first.assign(y, y + X.GH);
+                else if (std::memcmp(first.data(), y, X.GH * sizeof(float))) {
+                    std::printf("down sectors: expert %d token %d changed at %d rows, position %d\n", g, tok[e], rows, j);
+                    return 1;
+                }
+                double density = 0, peak = 0;
+                const auto ref = sp_ref(X, g, hq.data() + (size_t) e * X.GF / 32 * 36, density);
+                for (double v : ref) peak = std::max(peak, std::fabs(v));
+                for (int64_t i = 0; i < X.GH; ++i) {
+                    const double d = std::fabs(y[i] - ref[i]);
+                    if (!std::isfinite(d) || (peak == 0 && d != 0)) return 1;
+                    worst_abs = std::max(worst_abs, d);
+                    if (ref[i] != 0) worst_rel = std::max(worst_rel, d / std::fabs(ref[i]));
+                    if (peak != 0) worst_scaled = std::max(worst_scaled, d / peak);
+                }
+            }
+        }
+        if (rows == 2 || rows == 3) {
+            // Replay DOWN alone on the same resident q8_1 rows. Count each expert's weights once per call.
+            constexpr int calls = 32, replays = 8;
+            const int phase = bk::native_expert_phase();
+            bk::native_expert_set_mode(-1, 2);
+            auto time_down = [&](const bk::NativeExpertLayout& layout) {
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                cudaEvent_t start = nullptr, end = nullptr;
+                if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return false;
+                for (int i = 0; i < calls; ++i) C.call(layout, s);
+                float ms = 0;
+                bool ok = cudaStreamEndCapture(s, &graph) == cudaSuccess &&
+                          cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == cudaSuccess &&
+                          cudaEventCreate(&start) == cudaSuccess && cudaEventCreate(&end) == cudaSuccess &&
+                          cudaGraphLaunch(exec, s) == cudaSuccess && cudaEventRecord(start, s) == cudaSuccess;
+                for (int i = 0; ok && i < replays; ++i) ok = cudaGraphLaunch(exec, s) == cudaSuccess;
+                ok = ok && cudaEventRecord(end, s) == cudaSuccess && cudaEventSynchronize(end) == cudaSuccess &&
+                     cudaEventElapsedTime(&ms, start, end) == cudaSuccess;
+                if (start) cudaEventDestroy(start);
+                if (end) cudaEventDestroy(end);
+                if (exec) cudaGraphExecDestroy(exec);
+                if (graph) cudaGraphDestroy(graph);
+                if (ok) {
+                    const double us = ms * 1000.0 / (calls * replays);
+                    std::printf("warm DOWN %d rows, %d experts, %d entries, %s: %.3f us/call, %.1f logical GB/s\n",
+                                rows, C.G, C.E, layout.down_sectors ? "sectors" : "row-major", us, C.G * kPlane / (1000.0 * us));
+                }
+                return ok;
+            };
+            const bool ok = time_down(X.L) && time_down(L);
+            bk::native_expert_set_mode(-1, phase);
+            if (!ok) return 1;
+        }
+    }
+    std::printf("down sectors vs row-major max abs 0, relative 0, vs FP64 max abs %.3e, relative (nonzero) %.3e, "
+                "relative to row peak %.3e\n", worst_abs, worst_rel, worst_scaled);
+    if (worst_scaled > 1e-5) return 1;
+    if (!bk::resident_mxfp4(planes, 3, true, valid) ||
+        cudaMemcpy(got.data(), planes[0], kPlane, cudaMemcpyDeviceToHost) != cudaSuccess || got != original) return 1;
+    // An unsupported final scale must signal rejection and survive rollback byte for byte.
+    original[kPlane - 17] = 171;
+    if (cudaMemset(planes[0] + kPlane - 17, 171, 1) != cudaSuccess ||
+        !bk::resident_mxfp4(planes, 1, false, valid) || valid || !bk::resident_mxfp4(planes, 1, true, valid) ||
+        cudaMemcpy(got.data(), planes[0], kPlane, cudaMemcpyDeviceToHost) != cudaSuccess || got != original) return 1;
+    std::printf("down sectors 768x4096: bitwise equal to row-major at 1, 2, 3, 4, 8, 16 and 32 rows, rollback exact\n");
+    return 0;
 }
 
 }  // namespace
@@ -725,6 +858,7 @@ int check_down_colmajor(cudaStream_t s) {
                         (long long) GF - 1, worst, worst_r, single_ok ? "exact" : "NOT EXACT");
             if (worst > 1e-5 || worst_r > 1e-5 || !single_ok || cudaGetLastError() != cudaSuccess) ++failures;
         }
+        if (GH == 768) failures += check_down_sectors(X, s);
     }
     return failures;
 }

@@ -20,6 +20,8 @@ struct ToolForm {
     /// up to the tool's name (call_join NAME call_join_end, then the call). The header of the first call is no part of the
     /// grammar, which starts at the trigger.
     std::string call_join, call_join_end;
+    /// Prefix before NAME + call_join_end on the first call when ToolGrammarOptions::include_head enforces a forced opening.
+    std::string call_head;
     bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the

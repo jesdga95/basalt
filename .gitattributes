@@ -5,3 +5,6 @@ docs/community/preset.json text eol=lf
 docs/community/runs/**/*.json text eol=lf
 # the engine build compares the table with the rows written from it by SHA-256 (cmake/flag_table.cmake)
 data/flags.toml text eol=lf
+# shell scripts are read by bash and the allowlists are read line by line, so they stay LF on every checkout
+*.sh text eol=lf
+tools/*.allow text eol=lf

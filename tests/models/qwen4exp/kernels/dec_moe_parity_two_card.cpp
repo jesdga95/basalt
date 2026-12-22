@@ -252,6 +252,31 @@ void two_card_checks(LayerCase& c) {
             }
             ck(cudaSetDevice(0), "dev0");
             if (bench) {
+                // The host waits for a completion on every ring. Empty rings publish none.
+                if (np == 0) {
+                    int e = 0;
+                    while (e < NE && !(res0[e] < 0 && res1[e] >= 0)) ++e;
+                    if (e == NE) {
+                        std::fprintf(stderr, "no peer expert available for the ring benchmark\n");
+                        ++g_fail;
+                        return;
+                    }
+                    ids[0] = e;
+                    np = 1;
+                    ck(cudaMemcpy(d_ids, ids.data(), (size_t) n * 4, cudaMemcpyHostToDevice), "bench ids");
+                }
+                // The wide and eviction cases overwrite some rings. Rebuild the entire timed fixture.
+                run_window(true, false, RINGS);
+                ck(cudaStreamSynchronize(s0), "bench route");
+                ck(cudaSetDevice(1), "dev1");
+                ck(cudaStreamSynchronize(s1), "bench peer");
+                ck(cudaSetDevice(0), "dev0");
+                for (int r = 0; r < RINGS; ++r) {
+                    if (h_rings[r].n_peer == np && h_rings[r].n_tok == T) continue;
+                    std::fprintf(stderr, "bad peer benchmark fixture at ring %d\n", r);
+                    ++g_fail;
+                    return;
+                }
                 auto wall = [&](bool peer_on, bool vram) {
                     double best = 1e30;
                     for (int rep = 0; rep < 5; ++rep) {
@@ -267,7 +292,7 @@ void two_card_checks(LayerCase& c) {
                     }
                     return best;
                 };
-                // the peer alone, rung from the host (the rings the window above left in mapped memory)
+                // the peer alone, rung from the host (the refreshed rings in mapped memory)
                 {
                     unsigned long long* h_st = hmap<unsigned long long>((size_t) RINGS * 8);
                     std::memset(h_words, 0, 256);
