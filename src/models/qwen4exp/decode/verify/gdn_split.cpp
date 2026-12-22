@@ -156,6 +156,11 @@ void Verifier::gs_init() {
     constexpr int kBlockCols = 256;
     const int nk0 = gs_plan(g, device_, dm_->pdev);
     if (nk0 == 0) return;
+    if (dm_rows_ > basalt::kernels::kDmMixMaxT) {   // the peer's mixer kernel holds kDmMixMaxT rows of a window
+        basalt::log::warn("basalt verify", "the GDN mixer stays whole on CUDA0: windows of up to %d rows pass the split's %d",
+                          dm_rows_, (int) basalt::kernels::kDmMixMaxT);
+        return;
+    }
     const GdnHeadSlice sl{HK, HV, S, nk0, HK - nk0};
     auto blocked = [](int t) { return t == 11 || t == 12 || t == 13 || t == 14 || t == 23; };   // 256-value blocks
     // every GDN layer's tensors, as the verify window reads them

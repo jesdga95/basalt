@@ -1,5 +1,6 @@
 // src/models/deepseek41/prefill_ffn.cpp - PrefillFfnImpl setup, the routed and shared experts' main path and the dense matvec.
 #include "models/deepseek41/prefill_ffn_internal.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -9,6 +10,7 @@ PrefillFfnImpl::~PrefillFfnImpl() {
         if (p) p->close();
     stop_prefetch();
     if (copy_) cudaStreamSynchronize(copy_);
+    for (auto ev : file_free_) if (ev) cudaEventDestroy(ev);
     if (dq_st_) cudaStreamSynchronize(dq_st_);
     if (ids_st_) cudaStreamSynchronize(ids_st_);
     for (int i = 0; i < 2; ++i)
@@ -64,6 +66,10 @@ bool PrefillFfnImpl::init(std::string& err) {
     }
     PromptHost& host = m_.prompt_host();
     slot_ = host.slot;   // the products step from expert to expert in whole blocks of the layer's two formats
+    if (all_stq_ && host.ring && m_.cards() == 1 && !tier_->peer() && core::current_device_integrated()) {
+        const auto stride = prefillp::file_stride(slot_, platform::DirectFile::alignment());
+        if (stride * prefillp::kFileBanks * prefillp::kFileBatch <= slot_ * host.ring_pieces) file_stride_ = stride;
+    }
     const size_t K = (size_t) g_.n_used, n = (size_t) g_.n_embd;
     max_rows_ = prefillp::stage_rows(K, cap_);
     const size_t E = (size_t) cap_ * K, R = (size_t) max_rows_, ff = (size_t) g_.n_ff_exp;
