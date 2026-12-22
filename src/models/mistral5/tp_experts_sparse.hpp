@@ -22,7 +22,7 @@ namespace basalt::models::mistral5::tp_ex_sparse {
 inline bool enable_sparse_down(int NL, int NE, int width, int n_ff_exp, const std::vector<uint64_t>& blob_bytes,
                                std::vector<core::RamAllocation>& ram, std::vector<kernels::cpu::NativeFmt>& fmt,
                                size_t& down_off_out, size_t& down_bytes_out) {
-    if (!kernels::cpu::cpu_avx512_ok() || !kernels::cpu::mxfp4_sparse_down_fits(width, n_ff_exp))
+    if (!(kernels::cpu::cpu_avx512_ok() || kernels::cpu::cpu_avx2_ok()) || !kernels::cpu::mxfp4_sparse_down_fits(width, n_ff_exp))
         return false;
     const size_t db = (size_t) width * (size_t) (n_ff_exp / 32) * 17;   // one MXFP4 W_down [width][n_ff_exp]
     const size_t up_b = (size_t) n_ff_exp * (size_t) (width / 32) * 17;

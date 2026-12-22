@@ -78,7 +78,7 @@ card in the same way as the main card's.
   The halves split each product's dot products in another order than one card's kernels, so a few elements land one BF16 ulp
   apart from a one-card run, and later layers carry that as any reordering would.
 - **Experts:** each routed expert is computed whole on the card or the CPU that holds it (the same q8_1 up activations and,
-  on an AVX-512 host with column-major sparse `W_down`, direct FP32 down accumulation as on one card), so which experts sit
+  on an AVX2 or AVX-512 host with column-major sparse `W_down`, direct FP32 down accumulation as on one card), so which experts sit
   where changes the rounding as it does on one card.
 - **Prompt:** chunks of 64 rows or more scan the DeltaProduct state in BF16 on the tensor cores, 16 rows at a time (about
   3e-3 relative state error against FP64, where one card's FP32 scan is within 1e-6); smaller chunks and strip tails under
