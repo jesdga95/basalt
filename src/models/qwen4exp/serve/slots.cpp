@@ -11,6 +11,8 @@
 #include "regrow_refill.hpp"
 #include "session.hpp"
 
+#include <cstdlib>
+#include <string_view>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -772,12 +774,25 @@ void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     }
 }
 
+namespace {
+// cli/startup.cpp asks for this when the adapter says reads may go beside the windows; the environment can say otherwise
+bool kernels_loaded_at_start() {
+    static const bool eager = [] {
+        const char* v = std::getenv("CUDA_MODULE_LOADING");
+        return v != nullptr && std::string_view(v) == "EAGER";
+    }();
+    return eager;
+}
+}  // namespace
+
 bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
     why.clear();
     if (o.batch <= 1 || multi_gpu || tp.active || !stages.empty() || turns || peer.valid() || !xpeers.empty())
         why = "the model is not on one card";
     else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
     else if (mtp_on) why = "the MTP drafter";
+    // a first launch on the read's thread would load its kernel there, which can wait on a window that waits on the load
+    else if (!kernels_loaded_at_start()) why = "kernels load on first use";
     // a slot that keeps pictures reads through its own table rows (slot_read): one with none reads the identity rows as without vision
     else if (!mrope_host.empty() && (b < 0 || vis_slot[(size_t) b].range != 0 ||
                                      std::any_of(vis_slot[(size_t) b].imgs.begin(), vis_slot[(size_t) b].imgs.end(),

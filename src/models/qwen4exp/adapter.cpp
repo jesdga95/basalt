@@ -56,8 +56,12 @@ public:
         return elastic;
     }
     // on one card a read goes beside the windows while every expert is on the card (Engine::read_beside_ok); else the prompt
-    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them
-    bool reads_beside(const program::CommonOptions& o) const override { return o.gpu_mode.find_first_not_of(" \t") == std::string::npos; }
+    // path lends the expert cache's tail and the CPU pool, which the windows use, and reads between them. A start that names
+    // an MTP drafter never reads beside them, so it keeps lazy kernel loading (read_beside_ok asks for the eager one)
+    bool reads_beside(const program::CommonOptions& o) const override {
+        const std::string& drafter = static_cast<const Options&>(o).drafter;
+        return o.gpu_mode.find_first_not_of(" \t") == std::string::npos && drafter != "mtp" && drafter != "dmtp";
+    }
     // the prompt path's Gemm handles (prefill/gemm.cu) and the image encoder's set their workspace after their stream
     bool blas_own_workspaces() const override { return true; }
 #ifdef BASALT_QWEN4EXP_HAS_KERNEL_STACK
