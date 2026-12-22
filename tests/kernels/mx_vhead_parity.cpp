@@ -97,7 +97,10 @@ void dequant_row(const uint8_t* row, int qpr, float* out) {
     }
 }
 
-int level(float w, float sh) { return std::min(3, std::max(0, static_cast<int>(std::floor(w / sh + 2.0f)))); }
+int level(float w, float sh) {
+    if (sh == 0.0f) return 2;   // A rounded-zero step reconstructs every level as zero.
+    return std::min(3, std::max(0, static_cast<int>(std::floor(w / sh + 2.0f))));
+}
 
 // head_proxy.cuh's fit_group<true> on the CPU: the levels and the stored scale.
 float fit_group(const float* w, int* q) {
@@ -678,6 +681,30 @@ int main(int argc, char** argv) {
     if (only.empty() || only == "spread") run_set("spread", spread_scale);
     if (only.empty() || only == "flat") run_set("flat", flat_scale);
 
+    // Repack one tile with a zero group, an underflowing group and one where only some trials round to zero.
+    hw[0] = 127;
+    hw[1] = 127 - 26;
+    hw[2] = 127 - 24;
+    std::fill_n(hw.data() + 4, 32, 0);
+    for (int l = 32; l < 96; ++l) hw[4 + l] = f32_to_e4m3_cpu(l & 1 ? -1.f : 1.f);
+    ck(cudaMemcpy(w, hw.data(), kMxBlk, cudaMemcpyHostToDevice), "tiny weights");
+    k::mx_vproxy_pack(w, n_in, 16, proxy, s);
+    ck(cudaStreamSynchronize(s), "tiny pack");
+    ck(cudaMemcpy(hwq.data(), proxy, 32 * 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost), "tiny levels");
+    ck(cudaMemcpy(hsc.data(), static_cast<char*>(proxy) + vq * 32 * 4 * sizeof(uint32_t),
+                  64 * sizeof(__half), cudaMemcpyDeviceToHost), "tiny scales");
+    float dq[128];
+    dequant_row(hw.data(), 1, dq);
+    for (int g = 0; g < 3; ++g) {
+        int q[32];
+        const float sc = fit_group(dq + g * 32, q);
+        bool ok = cp.scale(0, g) == sc && (g < 2 ? sc == 0.f : sc > 0.f);
+        for (int l = 0; l < 32; ++l) ok &= cp.lvl(0, g, l) == q[l] && (g == 2 || q[l] == 2);
+        if (!ok) {
+            std::fprintf(stderr, "tiny proxy group %d differs from CPU or expected zero-step encoding\n", g);
+            fail = 1;
+        }
+    }
     fail |= allmax_pair_test();
     for (int sh = 0; sh < 2 && split_on; ++sh) {
         ck(cudaFree(sscr[sh]), "free shard scratch");
