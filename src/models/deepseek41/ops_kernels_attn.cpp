@@ -185,7 +185,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         a.sinks = (const float*) sk->ptr;
         a.pos = dp;
         a.rope = rope_[kind];
-        a.out = attn_;
+        a.xq_out = xq_;
         sparse_mqa(a, mws_, stream);
     } else {
         MqaBatchArgs ba;
@@ -201,7 +201,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ba.sinks = (const float*) sk->ptr;
         ba.qpos = qpos;
         ba.rope = rope_[kind];
-        ba.out = attn_;
+        ba.xq_out = xq_;
         const int kv_src = ratio ? kv_source(il) : -1;
         for (int i = 0; i < n_segs; ++i) {
             ba.seg[i].win = seg[i]->ring_[il];
@@ -216,7 +216,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
     return true;
 }
 

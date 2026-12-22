@@ -812,7 +812,7 @@ bool ExpertTier::plan_ext(std::string& err) {
         err = s_.name + ": cannot query the free device memory: " + why;
         return false;
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
+    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
         ext_n_ = 0;
     } else {
@@ -857,7 +857,7 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
             return false;
         }
     }
-    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && exact_per_layer_ <= 0;
+    const bool no_ext_source = homes_.main > 0 && cover_ == 0 && !direct_vram_ssd_ && exact_per_layer_ <= 0;
     if (per_layer_ >= n_expert_ || !cache_.valid() || no_ext_source) {
         ext_n_ = 0;
     } else {
@@ -909,11 +909,9 @@ void ExpertTier::grow_start() {
     busy_.resize((size_t) slot_total(), 0);
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
-    if (recalled()) {   // what a shrink or lend took off the card goes back first
-        restore_enqueue(true);
-        return;
-    }
-    seed_copies_enqueue(n, /*base_shares=*/false);
+    if (direct_vram_ssd_) seed_direct_ext();
+    else if (recalled()) restore_enqueue(true);   // what a shrink or lend took off the card goes back first
+    else seed_copies_enqueue(n, /*base_shares=*/false);
 }
 
 bool ExpertTier::grow_finish() { return finish_bulk(); }
@@ -985,7 +983,8 @@ void ExpertTier::report(const char* tag) const {
                           (double) pl->multi_bytes / 1e6, ms, (double) pl->multi_bytes / 1e6 / (ms > 0 ? ms : 1e-9));
     }
     if (reads_.is_open())
-        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
+        basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into %s (%s)", tag, (long long) read_,
+                          direct_vram_ssd_ ? "the staging ring" : "the RAM tier",
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)

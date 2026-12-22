@@ -21,9 +21,11 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
 - **Decode:** the MXFP8 projections and the routed experts on the card read 8-bit activations (q8_1: int8 codes with one
-  scale per 32 values), quantized from the FP32 rows once a product; experts the CPU computes read the same q8_1 activations in
-  the shared CPU kernels. The card and the CPU sum the same product in a different order, so a greedy reply can depend on which
-  experts sit where.
+  scale per 32 values), quantized from the FP32 rows once a product. CPU experts use 8-bit inputs for the up projection.
+  With all experts backed by RAM on one card and AVX2 + FMA or AVX-512 available, the column-major sparse `W_down` kernel
+  reads the FP32 squared-ReLU hidden rows directly and skips zero columns. The dense CPU path rounds those rows to Q8_0.
+  A second card quantizes an expert's input with the main card's own instruction sequence, so an expert gives the same rows on
+  either card. A greedy reply can depend on expert placement because the CPU and GPU products round differently.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
   fewer runs as decode windows. A prompt chunk's DeltaProduct scan sums a row's dot products of the state in a different order from a window's scan (all of
@@ -67,6 +69,21 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+### AVX2 CPU experts
+
+On a Core Ultra 9 285K and one RTX 5090 at 475 W, the same 417 conversations were scored with 5,600 GPU expert
+copies across 28 layers, FP8 KV, `--spec 0` and a 34,000-token context. The comparison uses the assistant reference,
+top 256 and 2,000 conversation bootstrap resamples. Each ± is one standard error.
+
+| CPU down projection | Mean KLD | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: |
+| Dense Q8_0 | 0.006014 ± 0.000158 | 97.279% ± 0.061% | 1.005329 ± 0.000206 |
+| Sparse FP32 | 0.005993 ± 0.000162 | 97.294% ± 0.060% | 1.005337 ± 0.000196 |
+
+The paired changes were −0.000020 ± 0.000022 KLD and +0.015 ± 0.020 percentage points of top-1 agreement.
+The scorer bounds missing reference IDs by the last logged probability on each row. The column-major layout also
+changes the GPU decode and prompt kernels, so these scores cover the complete layout change.
 
 ## Reproduce
 

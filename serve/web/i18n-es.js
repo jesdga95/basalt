@@ -294,6 +294,7 @@ window.BASALT_LOCALES.es = {
   "topbar.address": "Dirección",
   "topbar.copyAddress": "Copiar dirección",
   "topbar.copyModelTitle": "Copiar nombre del modelo",
+  "topbar.copyBuild": "Copiar versión y commit",
   "topbar.language": "Idioma",
   "topbar.sleepModel": "Dormir",
   "topbar.wakeModel": "Despertar",

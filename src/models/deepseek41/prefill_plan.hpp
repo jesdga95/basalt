@@ -23,6 +23,8 @@ constexpr int64_t kStageRows = 16384;              // (token, slot) rows one exp
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
 constexpr int kRing = 5;                           // layers of file experts read ahead
 constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
+constexpr size_t kFileBatch = 8;                   // active STQ experts per read submission
+constexpr size_t kFileBanks = 4;                   // two for read-ahead, two for the router's remaining misses
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
@@ -46,6 +48,64 @@ inline int64_t whole_from(int64_t stop, int window) { return stop > window ? sto
 inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
 /// `held`: the positions read. Forward and the start need nothing behind them.
 inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
+
+// A direct read can land in a pinned slot if both ends round out inside the expert
+// section. Otherwise FileReads handles the unaligned ends in its own scratch.
+struct FileSpan { uint64_t offset, bytes, skip; };
+
+inline FileSpan file_span(uint64_t section, uint64_t length, uint64_t offset, uint64_t bytes, uint64_t align) {
+    const uint64_t skip = offset % align, start = offset - skip;
+    const uint64_t whole = (skip + bytes + align - 1) / align * align;
+    if (start >= section && whole <= length && start - section <= length - whole) return {start, whole, skip};
+    return {offset, bytes, 0};
+}
+
+inline uint64_t file_stride(uint64_t largest, uint64_t align) {
+    return ((largest + align - 1) / align + 1) * align;
+}
+
+// Two launches share these slots. A short layer leaves less time to copy before its first product.
+struct EarlyExperts {
+    static constexpr int kSlots = 2 * kStageExperts;
+    // An early copy uses the layer's blob size. A per-expert layout can pack a smaller blob at the end of RAM.
+    static int limit(int rows, bool per_expert) { return per_expert ? 0 : std::clamp(rows / 32, 0, kSlots); }
+
+    struct Slot {
+        int expert = -1;
+        const uint8_t* src = nullptr;
+        uint8_t* dst = nullptr;
+
+        bool ready(uint64_t group, int e, const uint8_t* pinned) const {
+            return group < 2 && expert == e && src == pinned;
+        }
+    };
+    Slot slots[kSlots];
+
+    // Match both groups before assigning misses. A hit in the second group may occupy the first buffer.
+    void match(const std::vector<int>& used, int first) {
+        const auto end = used.begin() + std::min<size_t>(used.size(), first + kStageExperts);
+        Slot ordered[kSlots];
+        uint8_t* spare[kSlots];
+        int n = 0;
+        for (const Slot& s : slots) {
+            // An empty slot has expert -1, which no routed ID equals.
+            const auto it = std::lower_bound(used.begin(), end, s.expert);
+            if (it != end && *it == s.expert) {
+                const int i = (int) (it - used.begin());
+                Slot& dest = ordered[i < first ? i : kStageExperts + i - first];
+                if (!dest.src) {
+                    dest = s;
+                    continue;
+                }
+            }
+            spare[n++] = s.dst;
+        }
+        for (int i = kSlots - 1; i >= 0; --i) {
+            slots[i] = ordered[i];
+            if (!slots[i].src) slots[i].dst = spare[--n];
+        }
+    }
+};
 
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
