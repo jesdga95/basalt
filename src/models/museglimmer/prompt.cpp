@@ -39,13 +39,15 @@ struct PromptPath::Carve {
     }
 };
 
-void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
+                        size_t min_stage_bytes) {
     const size_t C = kChunk, E = (size_t) g.n_embd, qd = (size_t) g.n_head * g.hd, kd = (size_t) g.n_kv * g.hd, F = (size_t) g.n_ff;
     const bool use_draft = drafter && g.draft.layers > 0;
     io_ = c.take<int32_t>(2 * C);
     // The two projection outputs are dead during attention. Size their storage
-    // for one pair of expanded key and value planes, shared by every layer.
-    const size_t plane = std::max(C * E, ((size_t) stage_cells * kd + 1) / 2);
+    // for one pair of expanded key and value planes (or 2-slot host-VMM `int8` alias), shared by every layer.
+    const size_t min_floats = (min_stage_bytes + sizeof(float) - 1) / sizeof(float);
+    const size_t plane = std::max({C * E, ((size_t) stage_cells * kd + 1) / 2, min_floats});
     stage_bytes_ = plane * sizeof(float);
     x_ = c.take<float>(C * E), tmp_ = c.take<float>(plane), mlp_ = c.take<float>(plane);
     // Lay out qp_, qg_, att_ contiguously with qp_ first: during attn_qgkv (writes qg_) and attn_output (reads att_)
@@ -102,10 +104,11 @@ void PromptPath::layout(Carve& c, const Geometry& g, bool drafter, bool has_stq,
     }
 }
 
-uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8) {
+uint64_t PromptPath::bytes(const Geometry& g, bool drafter, bool has_stq, int64_t stage_cells, bool mx8,
+                           size_t min_stage_bytes) {
     PromptPath p;
     Carve c;
-    p.layout(c, g, drafter, has_stq, stage_cells, mx8);
+    p.layout(c, g, drafter, has_stq, stage_cells, mx8, min_stage_bytes);
     return c.at;
 }
 
@@ -201,7 +204,11 @@ bool PromptPath::unpark(std::string& err) {
     const bool has_stq = m_->pack().has_stq, mx8 = m_->pack().mx8;
     Carve c;
     const int64_t cells = (m_->kv_host_vmm() || (!m_->cut().split() && m_->kv_type() != KvType::F16)) ? m_->context() : 0;
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    const size_t min_stage_bytes =
+        (m_->kv_host_vmm() && !m_->cut().split() && m_->sessions() == 1)
+            ? host_vmm_alias_bytes(m_->geo(), m_->context(), m_->kv_type())
+            : 0;
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
     if (cudaMalloc(&base_, c.at) != cudaSuccess) {
         cudaGetLastError();
         base_ = nullptr;
@@ -209,7 +216,7 @@ bool PromptPath::unpark(std::string& err) {
         return false;
     }
     c = Carve{static_cast<uint8_t*>(base_)};
-    layout(c, m_->geo(), use_draft, has_stq, cells, mx8);
+    layout(c, m_->geo(), use_draft, has_stq, cells, mx8, min_stage_bytes);
     if (zero_) cudaMemset(zero_, 0, sizeof(float));
     return true;
 }
@@ -397,7 +404,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             prefetched_l = -1;
         }
         const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);
-        if (stage_host || (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096)) {
+        const bool need_stage = (stage_host && !used_prefetch) ||
+                                (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096);
+        if (need_stage) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
