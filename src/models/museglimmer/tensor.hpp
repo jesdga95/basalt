@@ -35,15 +35,21 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
 
 /// A prompt chunk in flight: each card's prompt path and stream, and what orders the exchange of the partial sums. A card's
 /// copy stream sends its packed rows into the other card's inbox, so the cards' streams are free for the other lane's chunk
-/// while the rows cross.
+/// while the rows cross. Without peer access the rows go out to the lane's own page-locked memory and in from there, a piece
+/// apart: the driver stages its peer copies too, but queues every lane's in one line, so a second chunk's first copy would
+/// wait for the first chunk's last one.
 struct PromptLane {
+    static constexpr int kPieces = 16;
+    static constexpr size_t kPieceBytes = 4u << 20;     ///< (at least: a send has at most kPieces)
     PromptPath* path[kTensorCards] = {};
     cudaStream_t stream[kTensorCards] = {};
     cudaStream_t copy[kTensorCards] = {};
-    cudaEvent_t packed[kTensorCards] = {};              ///< the card's partial is packed and its inbox is free
-    cudaEvent_t sent[kTensorCards] = {};                ///< the card's partial is in the other card's inbox
+    cudaEvent_t packed[kTensorCards] = {};              ///< the card's rows to send are ready and its inbox is free
+    cudaEvent_t sent[kTensorCards] = {};                ///< the card's rows are on the other card
+    cudaStream_t recv[kTensorCards] = {};               ///< without peer access: the copies in, on the receiving card
+    void* stage[kTensorCards] = {};                     ///< and what the card sends, in page-locked memory
+    cudaEvent_t left[kTensorCards][kPieces] = {};       ///< and piece i of it there
     std::vector<cudaEvent_t> read[kTensorCards];        ///< [layer] the chunk's attention has read the layer's cells
-    cudaEvent_t embedded = nullptr;                     ///< the main card's embedded rows are ready to copy
     cudaEvent_t committed = nullptr;                    ///< the chunk's rows are in the drafter's rings
 };
 
@@ -60,6 +66,7 @@ struct TensorShared {
     uint32_t* err_host = nullptr;
     uint64_t* gen_dev[kTensorCards] = {};
     TpLink decode_link[kTensorCards];
+    bool p2p = false;                        ///< the cards write each other's memory
     model::GraphLru<std::array<core::CapturedGraph, kTensorCards>> batch{128};
     /// Two chunks of a long read run at once: lane 0 on the sessions' own prompt paths and streams, lane 1 on these.
     PromptLane lanes[2];
@@ -69,6 +76,10 @@ struct TensorShared {
     ~TensorShared();
     bool init(const MuseGlimmerModel& m, int rows, std::string& err);
     bool init_lanes(const MuseGlimmerModel& m, std::string& err);
+    /// Queues `bytes` at `src` on card `r` to `dst` on the other card behind packed[0] and packed[1]; sent[r] follows them.
+    void send(PromptLane& a, int r, void* dst, const void* src, size_t bytes) const;
+    /// Card `r`'s stream goes on once its last send no longer reads its memory.
+    void wait_left(PromptLane& a, int r) const;
     bool sync() const;
 };
 
