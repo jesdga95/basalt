@@ -119,6 +119,12 @@ def index_columns():
     return columns
 
 
+def own_length(model, cell):
+    """The length a column of several sizes states for this one ("the E4B 131,072", "the E4B 131K"), else None."""
+    hit = re.search(rf"\bthe {re.escape(model['id'].rsplit('-', 1)[-1])} ([\d,]+)(K?)\b", cell)
+    return hit and int(hit.group(1).replace(",", "")) * (1000 if hit.group(2) else 1)
+
+
 def test_one_entry_per_engine_model():
     ids = [m["id"] for m in MODELS]
     assert len(ids) == len(set(ids))
@@ -160,7 +166,10 @@ def test_context_and_pack_follow_the_docs():
     for m in MODELS:
         context, pack = readme[m["guide"]]
         size = re.match(r"(\d+)([KM])\b", context)
-        if size:  # README states the length as 262K or 1M; a model whose pack states its own length has no number
+        own = own_length(m, context)
+        if own:
+            assert round(m["maxContext"] / 1000) == own // 1000, m["id"]
+        elif size:  # README states the length as 262K or 1M; a model whose pack states its own length has no number
             per = 1000 if size.group(2) == "K" else 1024 * 1024  # 262K is 262,144
             assert round(m["maxContext"] / per) == int(size.group(1)), m["id"]
         else:
@@ -170,8 +179,11 @@ def test_context_and_pack_follow_the_docs():
             assert not linked, m["id"]
         else:
             assert m["pack"] in linked, m["id"]
-        numbers = re.findall(r"\bto (\d{1,3}(?:,\d{3})+)", index_columns()[m["guide"]]["Context"])
-        if numbers:
+        length = index_columns()[m["guide"]]["Context"]
+        numbers = re.findall(r"\bto (\d{1,3}(?:,\d{3})+)", length)
+        if own_length(m, length):
+            assert m["maxContext"] == own_length(m, length), m["id"]
+        elif numbers:
             assert m["maxContext"] == int(numbers[-1].replace(",", "")), m["id"]
 
 
@@ -203,7 +215,9 @@ def test_input_follows_the_docs():
         size = m["id"].rsplit("-", 1)[-1]  # a column of several sizes names those that read text only
         text_only = images.startswith(("no", "not ported")) or f"the {size} pack reads text only" in images
         assert ("image" in m["input"]) == (not text_only), m["id"]
-        assert ("video" in m["input"]) == (not text_only and not video.startswith("no")), m["id"]
+        only = re.match(r"the (\S+) only\b", video)  # a column of several sizes names the one that reads video
+        reads = only.group(1) == size if only else not video.startswith("no")
+        assert ("video" in m["input"]) == (not text_only and reads), m["id"]
 
 
 def test_recommend():

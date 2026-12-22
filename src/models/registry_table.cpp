@@ -23,6 +23,7 @@ const ModelShape kShapes[] = {
     {"Gemma-4-26B-A4B", "gemma4", "gemma4", 30, 2816, 128, "", nullptr},
     {"Gemma-4-31B", "gemma4", "gemma4", 60, 5376, 0, "", nullptr},
     {"Gemma-4-12B", "gemma4", "gemma4", 48, 3840, 0, "", nullptr},
+    {"Gemma-4-E4B", "gemma4", "gemma4", 42, 2560, 0, "", nullptr},
     {"Inkling-2-Mini", "inkling2", "inkling2", 24, 2304, 128, "", nullptr},
     {"DeepSeek-V4.1-Flash", "deepseek41", "deepseek41", 40, 5120, 384, "fp8", nullptr},
     {"Hy4.1-flash", "hy4flash", "hy_v4_flash", 42, 3072, 512, "int8", nullptr, "dfly_logit_correction_rank", 128},
