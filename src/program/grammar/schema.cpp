@@ -935,9 +935,8 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
         } else {
             gbnf = json_schema_to_gbnf(schema, err, reply_form().answer_header);
         }
-        if (!reply_form().answer_header.empty()) {   // what opens the answer, or a call, starts the grammar; then only the end
-            out.triggers.words = {reply_form().answer_header};
-            if (!out.call_names.empty()) out.triggers.words.push_back(tool_form().trigger);
+        if (const std::string& header = reply_form().answer_header; !header.empty()) {   // the grammar starts at the answer's header or a call
+            out.triggers.words = out.call_names.empty() ? std::vector{header} : std::vector{header, tool_form().trigger};
             out.triggers.once = true;
         }
     } else if (kind->s == "gbnf") {
