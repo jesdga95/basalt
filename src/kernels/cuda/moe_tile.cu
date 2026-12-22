@@ -260,28 +260,42 @@ int persistent_grid(int items, bool pdl) {
 }
 
 template<class C>
-int gate_up_items(const Experts& e, const TilePlan& p) { return xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * e.ff / C::ROWS); }
+int gate_up_items(const Experts& e, const TilePlan& p) {
+    return xt::max_tiles_bounded(p.pairs, e.n_expert, C::TT, p.max_group_entries) * (2 * e.ff / C::ROWS);
+}
 
-template<class C>
-void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
-    auto* kt = xt::gate_up_tma<kHidden, C, true>;
-    auto* kf = xt::gate_up_tma<kHidden, C, false>;
+template<class C, bool Direct>
+void gate_up_dispatch(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
+    auto* kt = xt::gate_up_tma<kHidden, C, true, Direct>;
+    auto* kf = xt::gate_up_tma<kHidden, C, false, Direct>;
     const bool pdl = pdl_will_launch((const void*) kt);
-    const int grid = persistent_grid<C, xt::gate_up_tma<kHidden, C, true>, xt::gate_up_tma<kHidden, C, false>>(
+    const int grid = persistent_grid<C, xt::gate_up_tma<kHidden, C, true, Direct>, xt::gate_up_tma<kHidden, C, false, Direct>>(
         gate_up_items<C>(e, p), pdl);
     launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e),
                        xh, h);
 }
 
-template<int K, class C>
-void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
-    auto* kt = xt::down_tma<K, C, true>;
-    auto* kf = xt::down_tma<K, C, false>;
-    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
+template<class C>
+void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* h, cudaStream_t s) {
+    if (p.max_group_entries > 0 && p.max_group_entries <= C::TT) gate_up_dispatch<C, true>(e, p, xh, h, s);
+    else gate_up_dispatch<C, false>(e, p, xh, h, s);
+}
+
+template<int K, class C, bool Direct>
+void down_dispatch(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    auto* kt = xt::down_tma<K, C, true, Direct>;
+    auto* kf = xt::down_tma<K, C, false, Direct>;
+    const int items = xt::max_tiles_bounded(p.pairs, e.n_expert, C::TT, p.max_group_entries) * (kHidden / C::ROWS);
     const bool pdl = pdl_will_launch((const void*) kt);
-    const int grid = persistent_grid<C, xt::down_tma<K, C, true>, xt::down_tma<K, C, false>>(items, pdl);
+    const int grid = persistent_grid<C, xt::down_tma<K, C, true, Direct>, xt::down_tma<K, C, false, Direct>>(items, pdl);
     launch_kernel_mode(pdl, kt, kf, dim3((unsigned) grid), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e),
                        h, y);
+}
+
+template<int K, class C>
+void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, cudaStream_t s) {
+    if (p.max_group_entries > 0 && p.max_group_entries <= C::TT) down_dispatch<K, C, true>(e, p, h, y, s);
+    else down_dispatch<K, C, false>(e, p, h, y, s);
 }
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
@@ -325,6 +339,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     }
     check("moe gate_up_tile");
 }
+
 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;

@@ -72,6 +72,10 @@ __device__ __forceinline__ void cp_async8(void* dst, const void* src, uint64_t p
 __device__ __forceinline__ void cp_async16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(smem_u32(dst)), "l"(src) : "memory");
 }
+__device__ __forceinline__ void cp_async16_evict_first(void* dst, const void* src, uint64_t pol) {
+    asm volatile("cp.async.cg.shared::cta.global.L2::cache_hint [%0], [%1], 16, %2;"
+                 ::"r"(smem_u32(dst)), "l"(src), "l"(pol) : "memory");
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template<int N>
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
@@ -511,5 +515,10 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
 
 /// Tiles a call of `pairs` entries over at most `groups` groups can have.
 constexpr int max_tiles(int pairs, int groups, int tt) { return (pairs + tt - 1) / tt + (pairs < groups ? pairs : groups); }
+/// Tighter bound when every nonempty group has at most `max_group_entries` entries (one tile per group).
+constexpr int max_tiles_bounded(int pairs, int groups, int tt, int max_group_entries) {
+    return (max_group_entries > 0 && max_group_entries <= tt) ? (pairs < groups ? pairs : groups)
+                                                               : max_tiles(pairs, groups, tt);
+}
 
 }  // namespace basalt::kernels::xt
