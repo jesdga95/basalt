@@ -24,6 +24,10 @@ class Dialect:
     reasoning_close = ""                    # closes thinking the model left open, or that repeats one token
     reasoning_wrap_up = ""                  # closes thinking that reached its budget: a short wrap-up, then the close
     answer_lead = ""                        # opens the next block after reasoning_close when no tool call is forced
+
+    def answer_lead_for(self, tools) -> str:
+        """What opens the answer after a forced thinking close (`answer_lead` by default; may vary with `tools`)."""
+        return self.answer_lead
     reasoning_ban = ""                      # token text banned via logit_bias after a forced close so thinking cannot reopen
     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
@@ -52,6 +56,10 @@ class Dialect:
     def control_mark(self, tag: str) -> str:
         """The mark the Detokenizer writes for `tag`, one of `marked_controls`."""
         return frontend.LITERAL_TAGS[tag]
+
+    def openai_to_messages(self, req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+        """Parse Chat Completions input for both generation and /apply-template."""
+        return frontend.openai_to_messages(req, self.late_system)
 
     def template_kwargs(self, kwargs: dict) -> dict:
         """The frontend's template kwargs as this model's template names them: `preserve_reasoning` (keep earlier

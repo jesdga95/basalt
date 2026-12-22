@@ -41,7 +41,7 @@ void norm_pack(const float* x, const float* w, float eps, int64_t K, int T, void
 void norm_pack(const uint16_t* x, const float* w, float eps, int64_t K, int T, void* act, float* xn, void* stream);
 /// The device scratch for split-K sums (not FP8), sized with workspace_need over every call a model makes.
 struct Workspace {
-    float* partial = nullptr;    // [slices][16][rows] of the product in flight
+    float* partial = nullptr;    // scratch for the product in flight, in the kernel's tile layout
     int32_t* tickets = nullptr;  // per row tile, back to 0 after each product
     std::size_t partial_floats = 0, tickets_n = 0;
 };

@@ -57,6 +57,7 @@ int Engine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: failed 
     }
     if (multi_gpu) sp.set_stage(0, split_at[0], &stages[0]->sp);
     if (!multi_gpu && !tp.active && o.batch <= 0 && !o.no_pool) { sp.set_cpu_pool(&pool); sp.set_cpu_share(o.prefill_cpu_share); }   // the pool is idle while a prompt is read
+    sp.set_link_gbps(main_link_gbps);
     if (!sp.init(wt, g, ss, srcp, &xcache, host_res.data(), o.prefill_chunk, main_cs, err, borrow, borrow_bytes))
         return err.find("do not fit") != std::string::npos ? 2 : 1;
     return 0;
@@ -406,6 +407,7 @@ int Engine::init_prompt() {
         if (ok) {
             st.res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
             st.sp.set_stage(st.lo, -1, nullptr);
+            st.sp.set_link_gbps(st.link_gbps);
             ok = st.sp.init(st.wt, g, st.ss, srcp, &st.tier->cache(), st.res.data(), split_chunk_max,
                             (void*) st.stream, err, b_at, (uint64_t) (s_at - b_at));
         }
