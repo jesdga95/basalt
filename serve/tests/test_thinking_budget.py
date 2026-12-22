@@ -161,6 +161,47 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["usage"]["completion_tokens"], 20 + len(extra) + len(ThinkingEngine.ANSWER) + 1)
         self.assertEqual(b["usage"]["prompt_tokens"], len(first))
 
+    def test_the_usage_names_a_wrap_up_the_server_made(self):
+        """A budget or loop wrap-up is in the usage, never in the text; a thinking that ends on its own has none."""
+        code, b = self.openai(reasoning_budget_tokens=20)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "budget")
+        code, b = self.openai(reasoning_budget_tokens=len(ThinkingEngine.THOUGHT) + 5)
+        self.assertNotIn("reasoning_wrap_up", b["usage"]["completion_tokens_details"])
+        code, b = self.openai()
+        self.assertNotIn("reasoning_wrap_up", b["usage"]["completion_tokens_details"])
+        self.engine.THOUGHT = "Let me see. " + "0" * 400
+        code, b = self.openai(max_tokens=2000)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "loop")
+
+    def test_the_wrap_up_is_in_the_streamed_usage_of_every_api(self):
+        code, raw = self.openai(reasoning_budget_tokens=20, stream=True, stream_options={"include_usage": True})
+        chunks = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        usage = [c["usage"] for c in chunks if c.get("usage")]
+        self.assertEqual([u["completion_tokens_details"]["reasoning_wrap_up"] for u in usage], ["budget"])
+        code, b = self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "max_output_tokens": 600,
+                                              "reasoning_budget_tokens": 20})
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["output_tokens_details"]["reasoning_wrap_up"], "budget")
+        code, raw = self.post("/v1/responses", {"model": "basalt", "input": "2+2?", "max_output_tokens": 600,
+                                                "reasoning_budget_tokens": 20, "stream": True})
+        self.assertEqual(code, 200, raw)
+        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith("data: {")]
+        done = [e for e in events if e.get("type") == "response.completed"][-1]
+        self.assertEqual(done["response"]["usage"]["output_tokens_details"]["reasoning_wrap_up"], "budget")
+        for stream in (False, True):
+            with self.subTest(anthropic_stream=stream):
+                code, b = self.post("/v1/messages", {"model": "basalt", "max_tokens": 600, "stream": stream,
+                                                     "messages": [{"role": "user", "content": "2+2?"}],
+                                                     "reasoning_budget_tokens": 20})
+                self.assertEqual(code, 200, b)
+                if stream:
+                    deltas = [json.loads(line[6:]) for line in b.splitlines() if line.startswith("data: {")]
+                    usage = [d["usage"] for d in deltas if d.get("type") == "message_delta"][-1]
+                else:
+                    usage = b["usage"]
+                self.assertEqual(usage["reasoning_wrap_up"], "budget")
+
     def test_the_budget_caps_the_engine_pass(self):
         """The first pass asks for the budget's tokens only, so the engine stops on its last one and the next pass
         extends what it holds (an overshoot would be read again through the prompt path, which rounds differently)."""
@@ -491,6 +532,18 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
         extra = self.tok.encode(REASONING_WRAP_UP, parse_special=True)
         self.assertEqual(b["usage"]["completion_tokens"], 6144 - self.svc.wrap_up_cost() + len(extra) + len(ThinkingEngine.ANSWER) + 1)
+
+    def test_the_automatic_answer_room_is_reported_as_a_budget_wrap_up(self):
+        """No budget in the request: the answer room's own limit closes the thinking, and the usage names it."""
+        self.engine.max_context = 16384
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        code, b = self.openai(max_tokens=8192)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(b["usage"]["completion_tokens_details"]["reasoning_wrap_up"], "budget")
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT
+        code, b = self.openai(max_tokens=8192)
+        self.assertNotIn("reasoning_wrap_up", b["usage"]["completion_tokens_details"])
 
     def test_answer_room_on_both_apis_streaming_and_nonstreaming(self):
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4

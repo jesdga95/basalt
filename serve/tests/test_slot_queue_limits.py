@@ -101,6 +101,43 @@ class SlotLimits(Base):
 
 
 class NoLimit(SlotLimits):
+    def test_batch_capacity_belongs_to_the_whole_reply_between_passes(self):
+        # A forced tool call stops generating after thinking, then starts another pass on the same HTTP turn.
+        svc = self.svcs["A"]
+        for slots in (1, 2):
+            with self.subTest(slots=slots):
+                self.engines["A"].batch = slots
+                running = [self.router.join(svc, generation=True, forced=True) for _ in range(slots)]
+                waiting = self.router.join(svc, generation=True)
+                try:
+                    for turn in running:
+                        self.assertTrue(self.router.wait(turn, 5))
+                    self.assertFalse(self.router.wait(waiting, 0))
+                    self.assertEqual(self.queued(), ["A"])
+                    self.router.leave(running.pop())
+                    self.assertTrue(self.router.wait(waiting, 5))
+                finally:
+                    self.router.leave(waiting)
+                    for turn in running:
+                        self.router.leave(turn)
+
+    def test_cancel_waiting_forced_call_restores_engine_admission(self):
+        svc = self.svcs["A"]
+        self.engines["A"].batch = 1
+        first = self.router.join(svc, generation=True)
+        forced = self.router.join(svc, generation=True, forced=True)
+        last = self.router.join(svc, generation=True)
+        try:
+            self.assertTrue(self.router.wait(first, 5))
+            self.assertFalse(self.router.wait(forced, 0))
+            self.assertFalse(self.router.wait(last, 0))
+            self.router.leave(forced)
+            self.assertTrue(self.router.wait(last, 5))
+        finally:
+            self.router.leave(last)
+            self.router.leave(forced)
+            self.router.leave(first)
+
     def test_by_default_slot_waits_have_no_limit_and_stay_in_the_model(self):
         running, replies = self.hold()
         waiting = [self.chat_later("A", replies, f"w{i}") for i in range(4)]

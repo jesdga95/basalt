@@ -11,9 +11,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -26,6 +28,18 @@ size_t free_vram() {
     size_t f = 0, t = 0;
     basalt::core::gpu_mem_info(&f, &t);
     return f;
+}
+
+// Drivers that charge allocations against a system commit limit may retire released virtual memory asynchronously.
+size_t wait_for_freed(size_t before, size_t want, size_t tol) {
+    size_t freed = 0;
+    for (int i = 0; i <= 160; ++i) {
+        const size_t cur = free_vram();
+        freed = cur > before ? cur - before : 0;
+        if (freed + tol >= want) return freed;
+        if (i < 160) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return freed;
 }
 
 // every byte of the first `bytes` of `p` equals `v`
@@ -68,10 +82,18 @@ int main() {
     }
     // back 200000 cells: the old cells kept, the new ones zero, the same addresses
     const int64_t c0 = a.cells();
-    const size_t before = free_vram();
+    // On Linux UMA, cudaMemGetInfo includes unrelated host allocations. Check the arena's own mappings there.
+    const bool unified = basalt::core::current_device_unified_memory();
+    const bool shared_commit = unified && basalt::platform::available_commit().has_value();
+    const bool measure_free = !unified || shared_commit;
+    const uint64_t initial_bytes = a.mapped_bytes();
+    const size_t before = measure_free ? free_vram() : 0;
     const uint64_t add = a.grow_bytes(200000);
     if (add == 0 || !a.map(200000, err) || a.cells() < 200000) return fail("map more", err);
-    if (before - free_vram() + (4u << 20) < add) return fail("VRAM taken");
+    if (a.mapped_bytes() != initial_bytes + add) return fail("mapped growth");
+    const size_t tol = shared_commit ? (16u << 20) : (4u << 20);
+    const size_t taken_after = measure_free ? free_vram() : 0;
+    if (measure_free && (before < taken_after || before - taken_after + tol < add)) return fail("VRAM taken");
     for (size_t i = 0; i < page_bytes.size(); ++i) {
         if (a.array(i) != base[i]) return fail("address moved");
         const uint64_t b0 = (uint64_t) c0 / kPage * page_bytes[i], b1 = (uint64_t) 200000 / kPage * page_bytes[i];
@@ -79,9 +101,10 @@ int main() {
         if (!all(a.array(i) + b0, b1 - b0 - page_bytes[i], 0)) return fail("new cells zero");
     }
     // give back down to 10000: the VRAM back, the first cells as they were
-    const size_t mid = free_vram();
+    const size_t mid = measure_free ? free_vram() : 0;
     if (!a.unmap(10000, err) || a.cells() != c0) return fail("unmap", err);
-    if (free_vram() - mid + (4u << 20) < add) return fail("VRAM not given back");
+    if (a.mapped_bytes() != initial_bytes) return fail("mapped shrink");
+    if (measure_free && wait_for_freed(mid, (size_t) add, tol) + tol < add) return fail("VRAM not given back");
     for (size_t i = 0; i < page_bytes.size(); ++i)
         if (!all(a.array(i), (uint64_t) c0 / kPage * page_bytes[i], (uint8_t) (i + 1))) return fail("kept after unmap");
     // to nothing, then the whole context
@@ -218,7 +241,7 @@ int main() {
             },
         };
         // A paging driver can move its global free-memory reading when an already-held page is mapped.
-        const bool check_free_vram = !basalt::platform::gpu_memory_pages();
+        const bool check_free_vram = measure_free && !basalt::platform::gpu_memory_pages();
         basalt::core::KvReservoir res;
         if (!res.open(gran, pages)) return fail("open the reservoir");
         int dev = 0;

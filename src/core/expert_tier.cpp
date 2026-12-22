@@ -260,7 +260,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             copies = (int) std::min<int64_t>(copies, cap_per_layer_);
         }
     }
-    // On a unified-memory GPU (integrated without a separate NVML carve-out), GPU VRAM and host RAM draw from one
+    // On a unified-memory GPU, GPU allocations and host RAM can draw from one
     // physical pool: main_homes is not allocated yet, so subtract its planned bytes and full-context prompt reserve
     // before sizing the RAM tier, and keep homes on the GPU rather than duplicating every expert into copies-only.
     // Subtract only the excess of vram_floor over the effective RAM reserve here since `usable` already deducts it.
@@ -269,9 +269,26 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     auto homes_commit = [&](int homes) { return main_homes_bytes(homes) + homes_room(homes) - reserve.homes; };
     const uint64_t unified_gpu_reserve =
         reserve.homes + (unified && vram_floor > eff_ram_reserve ? vram_floor - eff_ram_reserve : 0);
+    // Only device homes may use the dedicated part of a shared pool. Keep the host tier inside its own
+    // usable budget, which already accounts for the effective RAM reserve and earlier split tiers.
+    auto pool_room = [&]() -> uint64_t {
+        size_t own_free = 0, own_total = 0;
+        if (!core::nvml_device_memory(own_free, own_total)) return usable;
+        size_t rt_free = 0, rt_total = 0;
+        if (cudaMemGetInfo(&rt_free, &rt_total) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return usable;
+        }
+        const uint64_t shared = rt_total > own_total ? rt_total - own_total : 0;
+        const uint64_t pool = core::unified_pool_available(std::min(shared, avail), std::min(own_free, own_total),
+                                                          platform::available_commit());
+        const uint64_t free = std::min<uint64_t>(pool, rt_free);
+        return free > eff_ram_reserve ? free - eff_ram_reserve : 0;
+    };
     auto ram_avail_for = [&](uint64_t host_usable, int homes) -> uint64_t {
-        return unified ? core::policy::unified_ram_available_bytes(host_usable, homes_commit(homes), unified_gpu_reserve)
-                       : host_usable;
+        if (!unified) return host_usable;
+        return std::min(host_usable, core::policy::unified_ram_available_bytes(pool_room(), homes_commit(homes),
+                                                                              unified_gpu_reserve));
     };
     // places per layer above the reserve, less the spare each layer keeps, in `bytes` of usable RAM.
     // For v8 per-expert layers:
@@ -330,9 +347,10 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             ? core::policy::v8_cap_places(n_expert_, main_homes, peer_slots, slice_room, compact_ram_total,
                                           one_each_ram, main_homes_bytes(eff_main))
             : slice_room / one_each_ram;
-    // (a model that keeps its homes, or a unified-memory GPU where copies-only would duplicate every expert in the same
-    // DRAM, reads ram_cap as 0 so plan_homes keeps the main card's homes)
-    const int ram_cap = (unified || s_.keep_homes) ? 0
+    // Keep GPU homes on unified memory unless a diagnostic requests a specific RAM tier.
+    const int ram_cap = s_.keep_homes ? 0
+                        : s_.diag_tier_ram >= 0 ? -1
+                        : unified ? 0
                         : ram_given ? -1
                         : (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
@@ -389,10 +407,19 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
                     if (s_.resident_budget > 0)
                         want_ram = (int) std::min<uint64_t>((uint64_t) want_ram, s_.resident_budget / one_each_ram);
                 }
+                const uint64_t pool = pool_room();
+                if (pool > usable) {
+                    const uint64_t room = core::ram_tier_room(usable, plan_extra + tier_extra, true);
+                    const int dev_homes = std::min(n_expert_, main_homes + peer_slots);
+                    if (!any_per_expert || room < cold_ram_bytes(dev_homes)) {
+                        const uint64_t places = room / one_each_ram;
+                        want_ram = std::min(want_ram, places ? (int) std::min<uint64_t>(places - 1, left) : 0);
+                    }
+                }
                 const int carve = any_per_expert || reserve.per_off > 0
-                    ? core::policy::unified_carve_homes_by_bytes(usable, main_homes, homes_commit, one_each_ram,
+                    ? core::policy::unified_carve_homes_by_bytes(pool, main_homes, homes_commit, one_each_ram,
                                                                  unified_gpu_reserve, plan_extra + tier_extra, want_ram, min_main)
-                    : core::policy::unified_carve_homes(usable, main_homes, one_each, one_each_ram, unified_gpu_reserve,
+                    : core::policy::unified_carve_homes(pool, main_homes, one_each, one_each_ram, unified_gpu_reserve,
                                                         plan_extra + tier_extra, want_ram, min_main);
                 main_homes -= carve;
             }

@@ -189,8 +189,8 @@ __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const
 
 __device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
     for (int q = 0; q < a.n_x; ++q)
-        *(volatile uint32_t*) a.xseq_m[q] = a.ring | (uint32_t) a.n_tok << 16 | (nx[q] > 0 ? 1u << 28 : 0u) |
-                                            (a.rows ? 1u << 29 : 0u);
+        doorbell_store_release(a.xseq_m[q], a.ring | (uint32_t) a.n_tok << 16 | (nx[q] > 0 ? 1u << 28 : 0u) |
+                                 (a.rows ? 1u << 29 : 0u));
 }
 
 // both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
@@ -198,7 +198,7 @@ __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_
                               uint32_t ring, unsigned long long* S) {
     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
     while (!pd || !cd) {
-        if (!pd && *peer_done >= ring) { pd = true; S[2] = dm_clock(); }
+        if (!pd && doorbell_load_relaxed(const_cast<const uint32_t*>(peer_done)) >= ring) { pd = true; S[2] = dm_clock(); }
         if (!cd && doorbell_load_relaxed(host_flag) >= ring) { cd = true; S[4] = dm_clock(); }
         if (!pd || !cd) __nanosleep(32);
     }

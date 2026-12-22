@@ -67,14 +67,13 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     basalt::kernels::wait_abort_release();   // the bounded device waits (mid chain, commit finisher) fall through
     if (tp_sync_ != nullptr) basalt::kernels::tp_sync_abort(*tp_sync_);
     if (dm_ != nullptr) {   // the peer window stops at its next ring; CUDA0's waits on it pass
-        *(volatile uint32_t*) (dm_->h_w + 0) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 16) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 48) = UINT32_MAX;   // the mixer's doorbell and done word
-        *(volatile uint32_t*) (dm_->h_w + 52) = UINT32_MAX;
-        *(volatile uint32_t*) (dm_->h_w + 60) = UINT32_MAX;   // the release word the combine polls with further peers
+        auto release = [](uint32_t* word) {
+            std::atomic_ref<uint32_t>(*word).store(UINT32_MAX, std::memory_order_release);
+        };
+        for (int offset : {0, 16, 48, 52, 60}) release(dm_->h_w + offset);
         for (DecMoe::XPeer& x : dm_->xp) {
-            *(volatile uint32_t*) (x.h_w + 0) = UINT32_MAX;
-            *(volatile uint32_t*) (x.h_w + 16) = UINT32_MAX;
+            release(x.h_w);
+            release(x.h_w + 16);
         }
         dm_->tag_dirty = true;
     }
@@ -157,9 +156,13 @@ void Verifier::diag(std::FILE* f) const {
     // outside a verify stage these are the last window's numbers (it finished), not the stalled work's
     const char* where = progress().where.load();
     const bool current = where != nullptr && std::strncmp(where, "verify window", 13) == 0;
+    // Staging clears the ring before the first poll updates cur_layer_. A host
+    // step ahead of the GPU's last ring belongs to the previous window.
+    const uint32_t rang = rd(h_seq_);
+    const uint32_t step = cur_layer_ + 1;
     std::fprintf(f, "  verify window%s (layers %lld-%lld, device %d): %d tokens at position %lld, host at layer step %u; the GPU rang %u; flags: "
                     "served %u, plan (A) %u, copies (B) %u, hand-off %u\n", current ? "" : " (last window, not the current stage)",
-                 (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, cur_layer_ + 1, rd(h_seq_), rd(h_flag_),
+                 (long long) lb_, (long long) (le_ - 1), device_, last_t_, (long long) last_pos0_, step <= rang ? step : 0, rang, rd(h_flag_),
                  rd(h_flagA_), rd(h_flagB_), rd(h_flag_ + 12));
     if (tail_on()) std::fprintf(f, "  %s\n", dm_note().c_str() + 2);
 }
