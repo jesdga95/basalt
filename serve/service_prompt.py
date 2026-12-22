@@ -99,6 +99,14 @@ class ServicePrompt:
         supported, default = self.effort_tiers()
         return {"supported_efforts": supported, "default_effort": default}
 
+    def effort_caps(self) -> dict:
+        """The reasoning-effort fields from llama.cpp's /props `chat_template_caps`."""
+        if not self.dialect.caps["supports_reasoning_effort"]:
+            return {"reasoning_effort_levels": [], "reasoning_effort_rejected": []}
+        supported = self.supported_efforts()
+        return {"reasoning_effort_levels": [tier for tier in reversed(supported) if tier != "none"],
+                "reasoning_effort_rejected": [tier for tier in reversed(EFFORT_TIERS) if tier not in supported]}
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
         (same prefix, cache kept) and follows as a short system turn right before it."""
