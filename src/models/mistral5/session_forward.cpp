@@ -96,6 +96,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     ex->end_window(rows, stream_);
     win_pos_ = pos0;
     win_rows_ = rows;
+    win_inplace_ = rows == 1;
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
@@ -165,7 +166,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             float* conv = rec_conv_ + (size_t) b.state * stride * cc;
             // the records keep the inputs and the prepared rows
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+            gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
         gdp_conv_prompt(w.proj, P, b.gdp.conv, cst, rows, s, w.conv, ab, lab, b.gdp.a_log, b.gdp.dt_bias, stream_);

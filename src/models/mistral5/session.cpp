@@ -511,6 +511,8 @@ bool Session::settle(int64_t pos, std::string& err) {
         }
     } else if (n < win_rows_) {
         gdp_commit(rec_conv_, rec_ab_, gs_, g_.gdp_layers(), n, gs, stream_);
+    } else if (win_inplace_) {
+        // The one-row window updated gs_ in place; gs_win_ was not written.
     } else if (graphs_.empty()) {
         // Batch windows read both addresses from the segment table staged each time.
         // Once a solo graph captures them the two buffers must stay in their roles.
@@ -533,6 +535,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     }
     win_pos_ = pos;
     win_rows_ = 0;
+    win_inplace_ = false;
     return true;
 }
 
