@@ -64,7 +64,9 @@ void Session::reset() {
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int Session::round_rows(int slots) const {
     if (e_.ver.zero_doorbell()) {
-        const int b = batch_rows(), want = slots * max_window();
+        // Budget for lookup proposals up to the per-segment limit. The planner packs only the
+        // rows actually proposed, so a neural-only round still uses the drafter's block width.
+        const int b = batch_rows(), want = slots * std::min(max_lookup_window(), basalt::kernels::kSegMaxT);
         return b > 0 && want >= 2 * b ? want / b * b : b;
     }
     const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyHostPlanRows;
@@ -101,8 +103,7 @@ int Session::batch_capacity() const {
 // rows only for greedy, unconstrained proposals.
 int Session::max_window() const {
     const int capacity = max_lookup_window();
-    if (e_.df_on && e_.o.batch <= 1 && e_.o.suffix_draft > 0 && e_.o.gpus.mode == basalt::program::GpuMode::One &&
-        e_.o.kv_disk.empty() && !e_.o.kv_resident)
+    if (e_.wide_lookup())
         return std::min(capacity, e_.dflash2.config().block);
     return capacity;
 }
@@ -112,12 +113,18 @@ bool Session::skip_draft_for_series(int rows) const {
 }
 
 int Session::max_lookup_window() const {
-    // a batch of several slots is a segment a slot: the segmented kernels hold kSegMaxT rows.  One slot is the window
-    // its own verifier takes (--spec, up to kVerifySegMaxT), as the one-slot verifier always did.
-    return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1)
-                     : e_.batch_spec ? (e_.o.batch > 1 ? std::min(e_.S, basalt::kernels::kSegMaxT)
-                                                       : std::min(e_.S, basalt::kernels::kVerifySegMaxT)) : 1;
+    // Request storage must fit the widest round even if several slots were active at admission.
+    if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
+    return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
 }
+
+int Session::window_limit(int64_t) const {
+    // The first window may fall back to a segment if the slot cannot bind its solo graphs.
+    // Only an already bound slot can use the extra rows, and only while it runs alone.
+    if (e_.solo() || e_.S <= basalt::kernels::kSegMaxT) return 0;
+    return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ ? 0 : basalt::kernels::kSegMaxT;
+}
+
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {

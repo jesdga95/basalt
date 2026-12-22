@@ -300,8 +300,10 @@ public:
                                           std::min<int64_t>(runtime_.o.max_context - pos, max_new - produced_n), sbuf_.data()))
                 return true;
         }
-        const int usual = drafts_ahead(T, max_window());
-        const int n = grammar_window || rt_.o.reproducible ? usual : rt_.session().next_drafts(usual, T, a);
+        // Forced prompt rows count toward neither the draft window nor its accepted proposals.
+        const int rows = T - e0;
+        const int usual = drafts_ahead(rows, max_window());
+        const int n = grammar_window || rt_.o.reproducible ? usual : rt_.session().next_drafts(usual, rows, a - e0);
         rt_.session().set_draft_launch_hook(&hook);
         const basalt::model::Result dr = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n);
         rt_.session().set_draft_launch_hook(nullptr);
@@ -400,6 +402,7 @@ private:
     std::vector<Block> blocks_;
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
+    int forced_ = 0;   // the window's forced prompt rows before its emitted row
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     bool drafter_before_ = false, drafter_after_ = false;   // the drafter ran before this round's window, after it
