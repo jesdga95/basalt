@@ -513,6 +513,96 @@ int main() {
                 cudaStreamDestroy(st_cpu);
                 cudaEventDestroy(ev_ready);
             }
+
+            // Decoupled stage_experts < launch_experts with fused_act + reduce_primary: exercises zero-copy wide
+            // launches, fused act_quant, dynamic low-T shrink/extra_stage expansion, release_reduce(), high-T regrow,
+            // done_event(), and lazy fallback when !use_reduce or !act_quant.
+            {
+                basalt::prefill::PeerShare::Dims dd = d;
+                dd.launch_experts = 16;
+                dd.stage_experts = 4;
+                dd.launch_rows = 2048;
+                dd.stage_bufs = 2;
+                dd.bufs = 3;
+                dd.group_bytes = g.stride * (size_t) dd.stage_experts;
+                dd.fused_act = true;
+                dd.reduce_primary = true;
+                basalt::prefill::PeerShare dyn;
+                if (!dyn.open(0, 1, dd, err)) throw std::runtime_error(err);
+                if (!dyn.done_event() || dyn.stage_capacity() != 8) ++fail;
+                basalt::prefill::PeerShare::Layer Lf = Lz;
+                Lf.act_quant = [](const float* gu, void* hq, const basalt::prefill::PeerShare::Launch& lv, void* stream) {
+                    mmq::swiglu_clamped_quantize(gu, nullptr, hq, kDown, lv.rows, FF, 0.0f, stream, nullptr, true);
+                };
+                // 1) High-T run with fused act_quant + peer reduction
+                dyn.prepare(Lf, ex);
+                cudaMemsetAsync(dacc, 0, (size_t) T * N * 4, st);
+                basalt::prefill::PeerShare::Reduce red_hi{dw, (int64_t) T * K, dacc, false};
+                if (!dyn.run(Lf, dx, T, ex, ddst, st, err, &red_hi)) throw std::runtime_error(err);
+                if (!dyn.join(st, err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(st), "dyn hi");
+                std::vector<float> got_hi((size_t) T * N);
+                cudaMemcpy(got_hi.data(), dacc, got_hi.size() * 4, cudaMemcpyDeviceToHost);
+                double fmax_rel = 0;
+                for (int t = 0; t < T; ++t) {
+                    double nrm = 0;
+                    for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+                    for (int c = 0; c < N; ++c) {
+                        const double df = std::fabs((double) got_hi[(size_t) t * N + c] - (double) got_acc[(size_t) t * N + c]);
+                        fmax_rel = std::max(fmax_rel, df / std::max(nrm, 1e-30));
+                    }
+                }
+                // 2) Low-T transition (T/4) triggers dynamic launch-buffer/d_acc/d_act shrink + extra staging expansion
+                const int T_lo = T / 4;
+                std::vector<std::vector<int32_t>> tok_lo(E), pair_lo(E);
+                std::vector<basalt::prefill::PeerShare::Expert> ex_lo = ex;
+                for (int e = 0; e < E; ++e) {
+                    for (size_t j = 0; j < tok[(size_t) e].size(); ++j) {
+                        if (tok[(size_t) e][j] < T_lo) {
+                            tok_lo[(size_t) e].push_back(tok[(size_t) e][j]);
+                            pair_lo[(size_t) e].push_back(rt.pairs[(size_t) e][j]);
+                        }
+                    }
+                    ex_lo[(size_t) e].tok = tok_lo[(size_t) e].data();
+                    ex_lo[(size_t) e].pair = pair_lo[(size_t) e].data();
+                    ex_lo[(size_t) e].n = (int) tok_lo[(size_t) e].size();
+                }
+                dyn.prepare(Lf, ex_lo);
+                cudaMemsetAsync(dacc, 0, (size_t) T_lo * N * 4, st);
+                basalt::prefill::PeerShare::Reduce red_lo{dw, (int64_t) T * K, dacc, false};
+                if (!dyn.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_lo)) throw std::runtime_error(err);
+                if (!dyn.join(st, err)) throw std::runtime_error(err);
+                // Second low-T layer exercises prepare() with the expanded staging ring
+                const int cap_after_lo = dyn.stage_capacity();
+                dyn.prepare(Lf, ex_lo);
+                cudaMemsetAsync(dacc, 0, (size_t) T_lo * N * 4, st);
+                red_lo.active = false;
+                if (!dyn.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_lo)) throw std::runtime_error(err);
+                if (!dyn.join(st, err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(st), "dyn lo");
+                std::vector<float> got_lo((size_t) T_lo * N);
+                cudaMemcpy(got_lo.data(), dacc, got_lo.size() * 4, cudaMemcpyDeviceToHost);
+                double lmax_rel = 0;
+                for (int t = 0; t < T_lo; ++t) {
+                    double nrm = 0;
+                    for (int c = 0; c < N; ++c) nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+                    for (int c = 0; c < N; ++c) {
+                        const double df = std::fabs((double) got_lo[(size_t) t * N + c] - (double) got_acc[(size_t) t * N + c]);
+                        lmax_rel = std::max(lmax_rel, df / std::max(nrm, 1e-30));
+                    }
+                }
+                // 3) release_reduce() + regrow back to high-T + lazy !use_reduce & !act_quant fallbacks
+                dyn.release_reduce();
+                if (dyn.stage_capacity() != 8) ++fail;
+                cudaMemsetAsync(ddst, 0, (size_t) T * K * N * 4, st);
+                if (!dyn.run(Lz, dx, T, ex, ddst, st, err)) throw std::runtime_error(err);
+                if (!dyn.join(st, err)) throw std::runtime_error(err);
+                ck(cudaStreamSynchronize(st), "dyn fallback");
+                std::printf("peer share dynamic (16x4, fused_act+reduce_primary, cap_lo=%d, hi_active=%d, lo_active=%d): "
+                            "hi max rel %.3g, lo max rel %.3g\n",
+                            cap_after_lo, (int) red_hi.active, (int) red_lo.active, fmax_rel, lmax_rel);
+                if (!red_hi.active || !red_lo.active || cap_after_lo < 8 || fmax_rel > 2e-3 || lmax_rel > 2e-3) ++fail;
+            }
             cudaFree(dw);
             cudaFree(dacc);
         }
