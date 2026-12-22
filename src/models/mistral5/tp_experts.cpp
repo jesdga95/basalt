@@ -158,6 +158,86 @@ bool TpExpertStore::attach(TpWorker& worker, std::string& err) {
     bool synced[2] = {true, true};
     for (int r = 0; r < 2; ++r) p.on_rank(r, worker, [&] { synced[r] = cudaStreamSynchronize(nullptr) == cudaSuccess; });
     if (!synced[0] || !synced[1]) return refuse(err, "the tables did not upload");
+    if (!p.cfg.peer_devs.empty()) {
+        core::PeerExperts::set_capacity(p.rows_cap * p.k);
+        p.peer_L = kernels::native_expert_layout(39, 39, p.width, p.cfg.n_ff_exp);
+        kernels::native_expert_gateless(p.peer_L, p.cfg.clamp);
+        p.peer_L.colmajor_down = p.sparse_down_on;
+        p.layer_peer.assign((size_t) p.NL, -1);
+        const int np = (int) p.cfg.peer_devs.size();
+        p.peers.resize((size_t) np);
+        int64_t total_peer_ex = 0;
+        for (int pi = 0; pi < np; ++pi) {
+            const int pdev = p.cfg.peer_devs[(size_t) pi];
+            p.peers[(size_t) pi] = std::make_unique<core::PeerExperts>();
+            core::PeerExperts& pr = *p.peers[(size_t) pi];
+            if (!pr.open_plain(pdev, p.NL, p.NE, p.width, p.cfg.n_ff_exp, p.out_m, err))
+                return refuse(err, "tp2 peer open_plain GPU " + std::to_string(pdev) + ": " + err);
+            pr.set_lead_quantizer(true);
+            std::vector<std::pair<int, int>> picks;
+            std::vector<int64_t> sbytes;
+            const uint64_t room = pr.room();
+            uint64_t used_b = 0;
+            for (int l = 0; l < p.NM; ++l) {
+                const uint64_t bb = p.blob_bytes(l);
+                const uint64_t sb = (bb + 255ull) & ~255ull;
+                int cold_i = 0;
+                for (int e = 0; e < p.NE; ++e) {
+                    if (p.owner[(size_t) l * p.NE + e] != kCpu) continue;
+                    if ((cold_i++ % np) != pi) continue;
+                    if (used_b + sb + (256ull << 20) > room) continue;
+                    picks.emplace_back(l, e);
+                    sbytes.push_back((int64_t) sb);
+                    used_b += sb;
+                }
+            }
+            // Shadow-cache the coldest main-GPU experts (first evicted by KV growth / prompt lend()) in spare peer VRAM.
+            constexpr uint64_t kShadowMargin = 768ull << 20;
+            size_t shadow_n = 0;
+            if (used_b + kShadowMargin < room) {
+                std::vector<std::pair<int, int>> main_ex;
+                main_ex.reserve((size_t) p.NM * p.NE / 2);
+                for (int l = 0; l < p.NM; ++l)
+                    for (int e = 0; e < p.NE; ++e)
+                        if (p.owner[(size_t) l * p.NE + e] != kCpu) main_ex.emplace_back(l, e);
+                std::sort(main_ex.begin(), main_ex.end(), [&](auto a, auto b) {
+                    const size_t ia = (size_t) a.first * p.NE + a.second, ib = (size_t) b.first * p.NE + b.second;
+                    const uint32_t ra = ia < p.rank.size() ? p.rank[ia] : (uint32_t) p.slot[ia];
+                    const uint32_t rb = ib < p.rank.size() ? p.rank[ib] : (uint32_t) p.slot[ib];
+                    return ra > rb;
+                });
+                int sh_i = 0;
+                for (const auto& [l, e] : main_ex) {
+                    if ((sh_i++ % np) != pi) continue;
+                    const uint64_t sb = (p.blob_bytes(l) + 255ull) & ~255ull;
+                    if (used_b + sb + kShadowMargin > room) break;
+                    picks.emplace_back(l, e);
+                    sbytes.push_back((int64_t) sb);
+                    used_b += sb;
+                    ++shadow_n;
+                }
+            }
+            if (!picks.empty()) {
+                if (!pr.open_slots(sbytes, err))
+                    return refuse(err, "tp2 peer open_slots GPU " + std::to_string(pdev) + ": " + err);
+                const core::OnDevice on(pdev);
+                for (size_t idx = 0; idx < picks.size(); ++idx) {
+                    const int l = picks[idx].first, e = picks[idx].second;
+                    if (cudaMemcpy(pr.slot_ptr((int32_t) idx), p.host_blob(l, e), p.blob_bytes(l),
+                                   cudaMemcpyHostToDevice) != cudaSuccess)
+                        return refuse(err, "tp2 peer upload failed on GPU " + std::to_string(pdev));
+                    pr.admit(l, e, (int32_t) idx);
+                }
+                if (!pr.preload_kernels(err))
+                    return refuse(err, "tp2 peer preload_kernels GPU " + std::to_string(pdev) + ": " + err);
+            }
+            total_peer_ex += (int64_t) picks.size();
+            basalt::log::info("basalt mistral5", "tp2 peer GPU %d: %zu experts resident (%zu shadow, %.2f GiB)",
+                              pdev, picks.size(), shadow_n, (double) used_b / 1073741824.0);
+        }
+        basalt::log::info("basalt mistral5", "tp2 peer offload active: %lld experts on %d peer cards (lru-frozen, kv-elastic)",
+                          (long long) total_peer_ex, np);
+    }
     p.server = std::thread([&p] { p.serve(); });
     int64_t n[3] = {0, 0, 0};
     for (const uint8_t o : p.owner) ++n[o];
@@ -174,6 +254,19 @@ const uint8_t* TpExpertStore::resident_dev(int rank, int l, int e) const {
     const Impl& p = *impl_;
     const size_t idx = (size_t) l * p.NE + e;
     return rank >= 0 && rank <= 1 && p.owner[idx] == rank ? p.slot_ptr(rank, p.slot[idx]) : nullptr;
+}
+const std::vector<int>& TpExpertStore::peer_devs() const { return impl_->cfg.peer_devs; }
+int TpExpertStore::peer_card_index(int l) const {
+    return (l >= 0 && l < (int) impl_->layer_peer.size()) ? impl_->layer_peer[(size_t) l] : -1;
+}
+const uint8_t* TpExpertStore::peer_resident_dev(int ci, int l, int e) const {
+    if (ci < 0 || ci >= (int) impl_->peers.size() || !impl_->peers[(size_t) ci]) return nullptr;
+    return impl_->peers[(size_t) ci]->slot_ptr(l, e);
+}
+const uint8_t* TpExpertStore::peer_resident_dev(int l, int e) const {
+    for (size_t ci = 0; ci < impl_->peers.size(); ++ci)
+        if (const uint8_t* p = peer_resident_dev((int) ci, l, e)) return p;
+    return nullptr;
 }
 const uint8_t* TpExpertStore::host_blob(int l, int e) const { return impl_->host_blob(l, e); }
 bool TpExpertStore::host_pinned(int l, int) const { return (size_t) l < impl_->pinned.size() && impl_->pinned[(size_t) l]; }
