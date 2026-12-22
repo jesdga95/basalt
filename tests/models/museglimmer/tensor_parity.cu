@@ -1,8 +1,9 @@
 // tests/models/museglimmer/tensor_parity.cu - two-card Muse Glimmer TP parity test, plus optional TP kernel and
-// 104-node graph microbenches (--bench). --p2p puts the exchange in the receiving card's VRAM. Every TP kernel is checked at the model width against the FP32 fused kernel
-// it replaces (where one exists) and a CPU double reference, at rows 1, 16, 64 and 512, with symmetry, row-position
-// and batch-width checks.
+// 104-node graph microbenches (--bench). --p2p puts the exchange in the receiving card's VRAM. Every TP kernel is checked at
+// the model width against the FP32 fused kernel it replaces (where one exists) and a CPU double reference, at rows 1, 16, 64
+// and 512, with symmetry, row-position and batch-width checks.
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/tp_rows.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/models/museglimmer/kernels.hpp"
 
@@ -689,6 +690,96 @@ int main(int argc, char** argv) {
                     else if (mode == 2) prev_xn = gn0;
                 }
             }
+        }
+    }
+
+    // The prompt chunks' sum: each card packs its partial (tp_pack_rows), the packed rows cross by a copy, both cards sum them.
+    // Against the FP32 fused kernel over the exact sum and against the CPU's double sum of the coded partials.
+    {
+        const size_t rb = bk::tp_row_bytes(kWidth);
+        uint8_t* d_box[2][2] = {};   // [card][partial]
+        for (int r = 0; r < 2; ++r) {
+            check_cuda(cudaSetDevice(r), "dev");
+            for (uint8_t*& b : d_box[r]) check_cuda(cudaMalloc(&b, (size_t) kMaxRows * rb), "malloc packed");
+        }
+        // a partial as tp_pack_rows codes it: per 32 values a BF16 scale (the largest magnitude / 127, rounded up), int8 codes
+        const auto coded = [](const std::vector<float>& y, size_t n) {
+            std::vector<float> back(n);
+            for (size_t g = 0; g < n; g += 32) {
+                float m = 0.f;
+                for (size_t i = 0; i < 32; ++i) m = std::max(m, std::fabs(y[g + i]));
+                const float want = m * (1.0f / 127.0f);
+                uint32_t b;
+                std::memcpy(&b, &want, 4);
+                if (b & 0xffffu) b = (b & 0xffff0000u) + 0x10000u;
+                const float scale = bk::f32_from_bf16((uint16_t) (b >> 16)), inv = scale > 0.f ? 1.0f / scale : 0.f;
+                for (size_t i = 0; i < 32; ++i) back[g + i] = std::nearbyintf(y[g + i] * inv) * scale;
+            }
+            return back;
+        };
+        std::vector<float> prev_x;
+        for (int rows : kRows) {
+            const size_t n = (size_t) rows * kWidth;
+            const auto run = [&](const std::vector<float>& x, const std::vector<float>& y0, const std::vector<float>& y1) {
+                for (int r = 0; r < 2; ++r) {
+                    host_to_device(d_x[r], x, rows, r, st[r], "up x");
+                    host_to_device(d_p[r], r == 0 ? y0 : y1, rows, r, st[r], "up p");
+                    check_cuda(cudaSetDevice(r), "dev");
+                    bk::tp_pack_rows(d_p[r], d_box[r][r], rows, kWidth, st[r]);
+                    check_cuda(cudaStreamSynchronize(st[r]), "sync pack");
+                }
+                for (int r = 0; r < 2; ++r) {
+                    check_cuda(cudaSetDevice(r), "dev");
+                    check_cuda(cudaMemcpyPeerAsync(d_box[r][1 - r], r, d_box[1 - r][1 - r], 1 - r, (size_t) rows * rb, st[r]), "cross");
+                    mg::tp_sum_add_norm(d_x[r], d_box[r][0], d_box[r][1], d_w[r], 1e-8f, rows, kWidth, st[r]);
+                }
+            };
+            run(h_x, h_y0, h_y1);
+            const std::vector<float> g0 = device_to_host(d_x[0], rows, 0, st[0], "down x0"), g1 = device_to_host(d_x[1], rows, 1, st[1], "down x1");
+            host_to_device(ref_x, h_x, rows, 0, st[0], "up ref x");
+            host_to_device(ref_p, h_ysum, rows, 0, st[0], "up ref p");
+            check_cuda(cudaSetDevice(0), "dev0");
+            mg::add_norm(ref_x, ref_p, d_w[0], 1e-8f, rows, kWidth, st[0]);
+            const std::vector<float> rx = device_to_host(ref_x, rows, 0, st[0], "down ref x");
+            const std::vector<float> c0 = coded(h_y0, n), c1 = coded(h_y1, n);
+            std::vector<double> cx;
+            cpu_add_norm(h_x.data(), c0.data(), c1.data(), h_w.data(), 1e-8f, rows, kWidth, false, cx);
+            const Err to_ref = max_err(g0, rx), to_cpu = max_err(g0, cx);
+            const bool sym = std::memcmp(g0.data(), g1.data(), n * sizeof(float)) == 0;
+            const bool same = prev_x.empty() || prefix_matches(g0, prev_x);
+            bool place = true;
+            if (rows == 64) {
+                run(swapped_rows(h_x, rows, kWidth, 0, 63), swapped_rows(h_y0, rows, kWidth, 0, 63), swapped_rows(h_y1, rows, kWidth, 0, 63));
+                place = permuted_matches(device_to_host(d_x[0], rows, 0, st[0], "down place x"), g0, rows, 0, 63);
+            }
+            const bool ok = sym && same && place && to_ref.abs <= 5e-2 && to_cpu.abs <= 1e-4 && to_cpu.rel <= 1e-2;
+            std::printf("%s %-28s %-4s rows=%3d sym=%d same=%d place=%s x.ref=%.2e/%.2e x.cpu=%.2e/%.2e\n", ok ? "ok" : "FAIL",
+                        "tp_pack_rows+sum_add_norm", "int8", rows, (int) sym, (int) same, rows == 64 ? (place ? "1" : "0") : "-",
+                        to_ref.abs, to_ref.rel, to_cpu.abs, to_cpu.rel);
+            fails += !ok;
+            prev_x = g0;
+        }
+        if (bench) {
+            std::printf("\n=== PROMPT SUM MICROBENCH (H=%d, %d rows) ===\n", kWidth, kMaxRows);
+            const int rows = kMaxRows;
+            const double fp32 = (double) rows * kWidth * 4, packed = (double) rows * (double) rb;
+            const auto time_us = [&](auto&& launch) {
+                check_cuda(cudaSetDevice(0), "dev0");
+                for (int i = 0; i < 20; ++i) launch();
+                check_cuda(cudaStreamSynchronize(st[0]), "sync");
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int i = 0; i < 200; ++i) launch();
+                check_cuda(cudaStreamSynchronize(st[0]), "sync");
+                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200;
+            };
+            const double tp = time_us([&] { bk::tp_pack_rows(d_p[0], d_box[0][0], rows, kWidth, st[0]); });
+            const double ts = time_us([&] { mg::tp_sum_add_norm(d_x[0], d_box[0][0], d_box[0][1], d_w[0], 1e-8f, rows, kWidth, st[0]); });
+            std::printf("tp_pack_rows     rows=%d  %.2f us/call  %.1f GB/s\n", rows, tp, (fp32 + packed) / tp / 1e3);
+            std::printf("tp_sum_add_norm  rows=%d  %.2f us/call  %.1f GB/s\n", rows, ts, (2 * fp32 + 2 * packed) / ts / 1e3);
+        }
+        for (int r = 0; r < 2; ++r) {
+            check_cuda(cudaSetDevice(r), "dev");
+            for (uint8_t* b : d_box[r]) cudaFree(b);
         }
     }
 
