@@ -52,6 +52,12 @@ public:
         f.call_join_end = "<|message|>";
         return f;
     }
+    // The reply's messages: " to=self<|message|>" the thinking, " to=user<|message|>" the answer, to=NAME a call.
+    program::grammar::ReplyForm reply_form() const override {
+        program::grammar::ReplyForm f;
+        f.answer_header = " to=user<|message|>";
+        return f;
+    }
     PreTokenizer pretokenizer() const override { return {"museglimmer", pretok_museglimmer, true}; }
     // gpu-mode split over up to 8 cards (split.hpp); no peer: a dense model has no experts to lend
     // the split fills the main card first: a later card is often the slower one

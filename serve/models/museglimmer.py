@@ -155,6 +155,7 @@ class GlimmerParser:
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         self.recipient = ""
+        self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
         self._prev_word = False
         self._reset_call()
 
@@ -240,7 +241,7 @@ class GlimmerParser:
         self.buf = b[at + 1:]
         self.recipient = recipient
         self._prev_word = False
-        if recipient == "self":
+        if recipient == "self" or recipient == "commentary" and self.json_answer:
             self.state = "reasoning"
         elif recipient in ("user", "commentary", "") or not self.tools:
             self.state = "content"
@@ -568,6 +569,11 @@ class MuseGlimmer(Dialect):
 
     def parser(self, thinking, tools, stream_tools=True):
         return GlimmerParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
+        parser = self.parser(thinking, tools, stream_tools=stream_tools)
+        parser.json_answer = isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object")
+        return parser
 
     def literal_tags(self, controls):
         # the template breaks "<|", "<image>" and "<video>" in every text ("< |", "< video>") to keep it from reading as

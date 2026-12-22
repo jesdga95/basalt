@@ -142,6 +142,57 @@ void test_message_per_call_form() {
     CHECK(ok(one, fact5) && !pre(one, fact5 + "<eom>"));              // parallel calls off: one call
 }
 
+// A reply of messages with their recipients in front: a JSON answer is held from its message's header on, the thinking
+// before it is free, and with tools a call is held from its own trigger on.
+void test_answer_header_form() {
+    const ToolForm saved = tool_form();
+    const ReplyForm saved_reply = reply_form();
+    ToolForm f;
+    f.call_open = "<fc>\n";
+    f.call_close = "</fc>";
+    f.fn_open = "<inv name=\"";
+    f.fn_mid = "\">\n";
+    f.fn_close = "</inv>\n";
+    f.param_open = "<p name=\"";
+    f.param_mid_text = f.param_mid_value = "\">";
+    f.param_close = "</p>\n";
+    f.text_end = "</p>";
+    f.trigger = "<fc>";
+    set_tool_form(f);
+    ReplyForm r;
+    r.answer_header = " to=user<msg>";
+    set_reply_form(r);
+    std::string err;
+    const std::string schema = R"("schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})";
+    const RequestGrammar plain = grammar_from_request("{\"kind\":\"json_schema\"," + schema + "}", err);
+    const RequestGrammar tools = grammar_from_request("{\"kind\":\"json_schema\"," + schema +
+                                                      R"(,"tools":[{"name":"ping"},{"name":"pong"}]})", err);
+    set_tool_form(saved);
+    set_reply_form(saved_reply);
+    CHECK(err.empty() && plain.grammar && tools.grammar);
+    if (!plain.grammar || !tools.grammar) return;
+    const auto run = [](const RequestGrammar& g, const std::string& text, bool& ends) {
+        GrammarState s(g.grammar, g.triggers);
+        for (char c : text)
+            if (!s.accept(std::string_view(&c, 1))) return false;
+        ends = s.active() && s.accepting();
+        return true;
+    };
+    const std::string think = " to=self<msg>{\"n\": is it 5?} <eom><start>assistant";
+    const std::string ping = "<fc>\n<inv name=\"ping\">\n</inv>\n</fc>";
+    bool ends = false;
+    for (const RequestGrammar* g : {&plain, &tools}) {
+        CHECK(g->triggers.lazy());
+        CHECK(run(*g, think + " to=user<msg>{\"n\": 5}", ends) && ends);
+        CHECK(run(*g, " to=user<msg>{\"n\": 5}", ends) && ends);        // thinking is not required
+        CHECK(!run(*g, think + " to=user<msg>The number", ends));          // the answer is the value alone
+        CHECK(!run(*g, think + " to=user<msg>{\"n\": 5} and more", ends));
+        CHECK(run(*g, think + " to=user<msg>{\"n\": ", ends) && !ends);
+    }
+    CHECK(run(tools, think + " to=ping<msg>" + ping, ends) && ends);
+    CHECK(!run(tools, think + " to=ping<msg><fc>\n<inv name=\"other", ends));
+}
+
 void test_shared_block_tool_form() {
     // calls_share_block = true accepts adjacent and newline-separated calls inside one block
     const ToolForm saved = tool_form();
