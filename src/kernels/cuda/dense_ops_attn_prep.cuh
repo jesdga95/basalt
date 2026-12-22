@@ -194,5 +194,87 @@ __global__ void dyn_conv2_kernel(const float* x, const float* dyn, int64_t ld_dy
     else out16[i] = __bfloat16_as_ushort(__float2bfloat16_rn(acc));
 }
 
+// One block of 512 threads per row: fuses dyn_conv2_add into `res` with RMSNorm + BF16 pack over rows [norm_row0, T),
+// matching dyn_conv2_kernel<1> followed by wgemm::norm_pack_kernel<float> bit for bit.
+constexpr int kConvNormThreads = 512;
+constexpr int kConvNormHeld = 16;
+__global__ void __launch_bounds__(kConvNormThreads) dyn_conv2_add_norm_pack_kernel(
+    const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* res,
+    const float* __restrict__ norm_w, float eps, uint16_t* out16, float* xn, int64_t H, int group, int norm_row0,
+    WindowSegs segs) {
+    __shared__ float red[32];
+    pdl_launch_dependents();
+    const int tid = threadIdx.x;
+    const bool held = H <= (int64_t) kConvNormHeld * kConvNormThreads;
+    const int n = held ? (int) (H > tid ? (H - tid + kConvNormThreads - 1) / kConvNormThreads : 0) : 0;
+    float wv[kConvNormHeld], b0[kConvNormHeld], b1[kConvNormHeld];
+    if (held) {
+#pragma unroll
+        for (int j = 0; j < kConvNormHeld; ++j) {
+            const int64_t c = tid + j * kConvNormThreads;
+            const bool live = j < n;
+            wv[j] = live ? norm_w[c] : 0.0f;
+            b0[j] = live ? base[c] : 0.0f;
+            b1[j] = live ? base[H + c] : 0.0f;
+        }
+    }
+    pdl_wait();
+    const int64_t t = blockIdx.x;
+    const int64_t groups = H / group;
+    const bool has_prev = t > seg_first(segs, (int) t);
+    const float* dr = dyn + t * ld_dyn;
+    const int64_t row_off = t * H;
+    const bool do_norm = t >= norm_row0;
+    const int64_t out_off = (t - norm_row0) * H;
+    if (held) {
+        float xv[kConvNormHeld];
+#pragma unroll
+        for (int j = 0; j < kConvNormHeld; ++j) {
+            if (j < n) {
+                const int64_t c = tid + j * kConvNormThreads;
+                const int64_t i = row_off + c;
+                float acc = (b0[j] + dr[c / group]) * x[i];
+                if (has_prev) acc += (b1[j] + dr[groups + c / group]) * x[i - H];
+                const float r = res[i] + acc;
+                res[i] = r;
+                xv[j] = r;
+            } else {
+                xv[j] = 0.0f;
+            }
+        }
+        if (!do_norm) return;
+        float ss = 0.0f;
+#pragma unroll
+        for (int j = 0; j < kConvNormHeld; ++j)
+            if (j < n) ss = fmaf(xv[j], xv[j], ss);
+        const float inv = rsqrtf(block_sum(ss, red) / (float) H + eps);
+#pragma unroll
+        for (int j = 0; j < kConvNormHeld; ++j)
+            if (j < n) {
+                const int64_t c = tid + j * kConvNormThreads;
+                const float v = xv[j] * inv * wv[j];
+                if (xn) xn[out_off + c] = v;
+                out16[out_off + c] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+            }
+        return;
+    }
+    float ss = 0.0f;
+    for (int64_t c = tid; c < H; c += kConvNormThreads) {
+        const int64_t i = row_off + c;
+        float acc = (base[c] + dr[c / group]) * x[i];
+        if (has_prev) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
+        const float r = res[i] + acc;
+        res[i] = r;
+        ss = fmaf(r, r, ss);
+    }
+    if (!do_norm) return;
+    const float inv = rsqrtf(block_sum(ss, red) / (float) H + eps);
+    for (int64_t c = tid; c < H; c += kConvNormThreads) {
+        const float v = res[row_off + c] * inv * norm_w[c];
+        if (xn) xn[out_off + c] = v;
+        out16[out_off + c] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
+    }
+}
+
 }  // namespace
 }  // namespace basalt::kernels

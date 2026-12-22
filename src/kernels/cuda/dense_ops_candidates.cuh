@@ -54,7 +54,7 @@ __device__ __forceinline__ float candidate_dot(const float* h, const uint16_t* p
 // for an argmax pick), conf the best entry's share (*id and *conf: the position's outputs).  Returns the picked
 // candidate's index, -1 when the row has none.
 __device__ int candidate_pick(const float* row, const float* score, int top, int p, const CandidateDraw& draw,
-                              int32_t* id, float* conf) {
+                              int32_t* id, float* conf, bool has_tail_lse = false, bool unit_u_scale = true) {
     int best = -1;
     int first_valid = -1;
     float best_s = -INFINITY;
@@ -105,7 +105,16 @@ __device__ int candidate_pick(const float* row, const float* score, int top, int
         for (int k = 0; k < top; ++k) draw.q_p[(size_t) p * top + k] = k == best ? 1.0f : 0.0f;
     }
     *id = __float_as_int(row[2 + 2 * pick]);
-    *conf = z > 0.0f ? 1.0f / z : 0.0f;
+    float c_out = z > 0.0f ? 1.0f / z : 0.0f;
+    // Include off-shortlist mass in conf (leaving draw.q_p over the sampleable top-k untouched).
+    if (has_tail_lse && unit_u_scale && finite_best && z > 0.0f && isfinite(row[0])) {
+        const float tail = row[0];
+        const float m_all = fmaxf(best_s, tail);
+        const float e_b = expf(best_s - m_all);
+        const float denom = fmaf(z, e_b, expf(tail - m_all));
+        c_out = denom > 0.0f ? e_b / denom : 0.0f;
+    }
+    *conf = c_out;
     return pick;
 }
 
@@ -117,7 +126,8 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
                                       float* __restrict__ conf, CandidateDraw draw,
                                       const float* __restrict__ u_scale, const float* __restrict__ c_scale,
                                       int64_t lp_slot, int64_t h_slot, int64_t anchor_slot, int64_t out_slot,
-                                      SelectorRows sel, const CandidateDraw* __restrict__ draws = nullptr) {
+                                      SelectorRows sel, const CandidateDraw* __restrict__ draws = nullptr,
+                                      bool has_tail_lse = false) {
     __shared__ float score[64];
     __shared__ int32_t prev_s;
     const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
@@ -139,7 +149,7 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
         }
         __syncthreads();
         if (r == 0) {
-            const int pick = candidate_pick(row, score, top, p, draw, ids + p, conf + p);
+            const int pick = candidate_pick(row, score, top, p, draw, ids + p, conf + p, has_tail_lse, u_scale == nullptr);
             prev_s = pick >= 0 ? __float_as_int(row[2 + 2 * pick]) : -1;
         }
         __syncthreads();
@@ -221,7 +231,7 @@ __global__ void candidate_pairs_kernel(const float* __restrict__ lp_rows, int st
 constexpr int kWalkThreads = 512, kWalkStates = 4096;
 __device__ __forceinline__ int walk_pick(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ pairs,
                                          int p, int state, const CandidateDraw& draw, const float* __restrict__ u_scale,
-                                         const float* __restrict__ c_scale, int32_t* id, float* conf) {
+                                         const float* __restrict__ c_scale, int32_t* id, float* conf, bool has_tail_lse) {
     const float* row = lp_rows + (size_t) p * stride;
     const bool has_prev = state < top;   // state top: no predecessor
     const float* pr = pairs + ((size_t) p * top + (has_prev ? state : 0)) * top;
@@ -230,7 +240,7 @@ __device__ __forceinline__ int walk_pick(const float* __restrict__ lp_rows, int 
         const int32_t cand = __float_as_int(row[2 + 2 * k]);
         score[k] = candidate_score(row, k, cand >= 0 && has_prev ? pr[k] : 0.0f, p, u_scale, c_scale);
     }
-    return candidate_pick(row, score, top, p, draw, id, conf);
+    return candidate_pick(row, score, top, p, draw, id, conf, has_tail_lse, u_scale == nullptr);
 }
 
 __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const float* __restrict__ lp_rows, int stride, int top,
@@ -238,13 +248,16 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
                                                                      const float* __restrict__ pairs, int32_t* __restrict__ ids,
                                                                      float* __restrict__ conf, CandidateDraw draw,
                                                                      const float* __restrict__ u_scale,
-                                                                     const float* __restrict__ c_scale) {
+                                                                     const float* __restrict__ c_scale,
+                                                                     const CandidateDraw* draw_dev = nullptr,
+                                                                     bool has_tail_lse = false) {
     pdl_wait();
+    const CandidateDraw d = draw_dev != nullptr ? *draw_dev : draw;
     __shared__ int8_t picks[kWalkStates];   // [position in the chunk][state]: the pick, -1 none
     __shared__ uint8_t walked[kWalkStates / 2];
     __shared__ int state0;
     const int tid = threadIdx.x, states = top + 1, chunk = kWalkStates / 2 / states;
-    CandidateDraw quiet = draw;
+    CandidateDraw quiet = d;
     quiet.q_ids = nullptr;
     quiet.q_p = nullptr;
     if (tid == 0) state0 = *anchor >= 0 ? 0 : top;
@@ -253,7 +266,8 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
         for (int i = tid; i < np * states; i += kWalkThreads) {
             int32_t id;
             float c;
-            picks[i] = (int8_t) walk_pick(lp_rows, stride, top, pairs, p0 + i / states, i % states, quiet, u_scale, c_scale, &id, &c);
+            picks[i] = (int8_t) walk_pick(lp_rows, stride, top, pairs, p0 + i / states, i % states, quiet, u_scale, c_scale, &id, &c,
+                                          has_tail_lse);
         }
         __syncthreads();
         if (tid == 0) {
@@ -267,7 +281,8 @@ __global__ void __launch_bounds__(kWalkThreads) candidate_walk_kernel(const floa
         }
         __syncthreads();
         for (int j = tid; j < np; j += kWalkThreads)
-            (void) walk_pick(lp_rows, stride, top, pairs, p0 + j, walked[j], draw, u_scale, c_scale, ids + p0 + j, conf + p0 + j);
+            (void) walk_pick(lp_rows, stride, top, pairs, p0 + j, walked[j], d, u_scale, c_scale, ids + p0 + j, conf + p0 + j,
+                             has_tail_lse);
         __syncthreads();
     }
 }

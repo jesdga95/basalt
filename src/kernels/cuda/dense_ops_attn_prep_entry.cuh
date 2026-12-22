@@ -148,4 +148,13 @@ void dyn_conv2_bf16(const float* x, const float* dyn, int64_t ld_dyn, const floa
     check("dyn_conv2_bf16");
 }
 
+void dyn_conv2_add_norm_pack(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* res,
+                             const float* norm_w, float eps, void* out16, float* xn, int64_t T, int64_t H, int group,
+                             int norm_row0, void* stream, const WindowSegs* segs) {
+    if (T <= 0) return;
+    launch_pdl(dyn_conv2_add_norm_pack_kernel, dim3((unsigned) T), dim3(kConvNormThreads), 0, (cudaStream_t) stream, x, dyn,
+               ld_dyn, base, res, norm_w, eps, (uint16_t*) out16, xn, H, group, norm_row0, segs ? *segs : WindowSegs{});
+    check("dyn_conv2_add_norm_pack");
+}
+
 }  // namespace basalt::kernels
