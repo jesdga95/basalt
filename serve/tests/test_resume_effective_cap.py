@@ -244,7 +244,7 @@ class ResumeProtocolTests(unittest.TestCase):
         self.assertEqual(eng.last["effective_prompt"], 140)
         self.assertEqual(eng.last["effective_cap"], 8044)
 
-    def slot_run(self, mode, tokens, produced, reason, *, cap=128, soft=None):
+    def slot_run(self, mode, tokens, produced, reason, *, cap=128, soft=None, later=()):
         eng = _bare_process_engine(batch=2)
         eng.info["continuous"] = 1
         eng.slot_busy[0] = True
@@ -268,6 +268,8 @@ class ResumeProtocolTests(unittest.TestCase):
                 eng.lines.put(f"BADM 1 {mode}")
                 if tokens:
                     eng.slot_q[1].put("BT 1 " + " ".join(map(str, tokens)))
+                if later:
+                    eng.slot_q[1].put("BT 1 " + " ".join(map(str, later)))
                 eng.slot_q[1].put(f"BDONE 1 {produced} {reason} 1.0")
 
         eng._release_control = handoff
@@ -290,6 +292,36 @@ class ResumeProtocolTests(unittest.TestCase):
                     list(gen)
                 self.assertEqual(eng.slot_busy, [True, False])
                 self.assertNotIn("BSTOP 1", eng._sent)
+
+    def test_slot_close_at_eos_checks_for_a_missing_token(self):
+        for mode, tokens in ((1, [66, 257]), (2, [65, 66, 257])):
+            with self.subTest(mode=mode):
+                eng, gen = self.slot_run(mode, tokens, 4, "stop")
+                # Service stops reading at EOS, before the generator reaches BDONE.
+                self.assertEqual(next(gen), 65)
+                self.assertEqual(next(gen), 66)
+                self.assertEqual(next(gen), 257)
+                with self.assertRaisesRegex(EngineError, "slot 1.*received 3"):
+                    gen.close()
+                self.assertEqual(eng.slot_busy, [True, False])
+                self.assertEqual(eng.slot_held[1], 0)
+
+    def test_slot_close_on_the_admission_token_counts_it_once(self):
+        eng, gen = self.slot_run(1, [66, 67], 3, "cancel")
+        self.assertEqual(next(gen), 65)
+        gen.close()
+        self.assertEqual(eng._sent.count("BSTOP 1"), 1)
+        self.assertEqual(eng.slot_busy, [True, False])
+        self.assertEqual(eng.slot_held[1], 5)
+
+    def test_slot_close_counts_the_rest_of_the_window_and_queued_tokens(self):
+        eng, gen = self.slot_run(1, [66, 67], 5, "cancel", later=[68, 69])
+        self.assertEqual(next(gen), 65)
+        self.assertEqual(next(gen), 66)
+        gen.close()
+        self.assertEqual(eng._sent.count("BSTOP 1"), 1)
+        self.assertEqual(eng.slot_busy, [True, False])
+        self.assertEqual(eng.slot_held[1], 7)
 
     def test_requested_soft_stop_keeps_the_last_window(self):
         soft = threading.Event()
