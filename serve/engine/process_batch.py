@@ -381,10 +381,12 @@ class EngineBatch:
                                 return
                             if held["gen"] == self.gen:
                                 # the engine holds a bounded number of prompts and newer requests' may have pushed this
-                                # one out while it waited: it is held again before the request asks again
-                                self._send(f"PFREE {handle}")
+                                # one out while it waited: it is held again before the request asks again, and before
+                                # the old handle goes, so a read of it that gave way waits for the new one
+                                old = handle
                                 handle, _ = self._hold_prompt(ids, embeddings)
                                 held["handle"] = handle
+                                self._send(f"PFREE {old}")
                             continue
                         cont = bool(self._ctl_result and self._ctl_result[1])
                         yielded_here = (not cont and self._yielded is not None and self._yielded[0] == slot

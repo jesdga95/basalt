@@ -337,6 +337,7 @@ public:
         if (positions < backed_) trim_to(kept_positions(positions, kv_step(), 0, m_.context()));
     }
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t positions) override;
     void kv_room_take() override;
     ExpertCounts expert_counts() const override;

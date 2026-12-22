@@ -50,6 +50,11 @@ void advise_hugepages(void* p, uint64_t bytes);
 /// Windows).
 void advise_no_hugepages(void* p, uint64_t bytes);
 
+/// Whether a block of 2 MiB or more can ask for transparent huge pages here: Linux with the kernel's mode "always" or
+/// "madvise". Never on Windows or macOS, or with the mode "never". Read once, so the answer is the same for the life of the
+/// process: a caller may choose how to allocate by it and release the same way.
+bool hugepages_on_request();
+
 /// Whether the huge-page hint is held back from (all or part of) a region that is about to be filled (the defrag
 /// policy would stall the fill): what is not hinted fills on base pages, and `collapse_hugepages` gives it its huge
 /// pages afterwards.

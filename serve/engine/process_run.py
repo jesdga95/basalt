@@ -134,6 +134,9 @@ class EngineRun:
                 if line.startswith("PROMPT "):              # the answer to a held prompt, for whoever sent it
                     prompt_q.put(line)
                     continue
+                if line.startswith("WAIT "):                # bounded heartbeat: the scheduler waits for room, not hung
+                    self.batch_progress = time.monotonic()
+                    continue
                 if slot_q and slot_progress(line):
                     # only a real slot window (BT with tokens) or a completion (BDONE) is shared progress; BP and an
                     # empty BT are not, so a waiting request cannot be kept alive by them
