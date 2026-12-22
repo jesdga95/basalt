@@ -73,6 +73,7 @@ function bootManage({ posts, models } = {}) {
                                  server: [{ key: "port", type: "int", choices: null, default: 8080, action: null }] } });
       }
       sent.push([_url, body]);
+      if (_url === "api/manage/restart") return { ok: false, status: 409, json: async () => ({ error: { message: "a request is running or a model is loading; try again when it is done" } }) };
       if (_url === "api/manage/delete" && !body.confirm) return ok({ file: body.file, files: [body.file], bytes: 5, alias: null, totals: null });
       if (_url === "api/manage/delete") return ok({ status: "deleted", file: body.file, alias: null, files: [body.file], bytes: 5, changed: [] });
       return ok({ status: "ok" });
@@ -100,7 +101,7 @@ function bootManage({ posts, models } = {}) {
   };
   const source = web("manage.js")
     .replace("return { start, stop, unlocked, state };", `
-    globalThis.mgr = { drawCatalog, deleteCard, setDeleting: d => { deleting = d; }, deleting: () => deleting, setCaps: (a, c) => { caps[a] = c; } };
+    globalThis.mgr = { drawCatalog, deleteCard, drawSettings, setDeleting: d => { deleting = d; }, deleting: () => deleting, setCaps: (a, c) => { caps[a] = c; }, setPending: c => { pending = c; } };
     return { start, stop, unlocked, state };`);
   vm.runInNewContext(source, ctx);
   const view = ctx.BTViews.manage;
@@ -278,6 +279,36 @@ async function main() {
     const un = t.sent.find(([p, b]) => p === "api/manage/delete" && b.unregister);
     assert.ok(un, "the unregister post goes out");
     assert.deepEqual(un[1], { alias: "m1", unregister: true, confirm: true });
+  }
+
+  // ---- the restart callout names the changes in words, not the server's config paths
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.ctx.mgr.setPending(["models[4] added (deepseek-v4-1-flash-1214-ud-iq1_m)", "models[4].alias", "models[4].gpu", "models[4].gpu-mode", "engine.prefill-cpu-share"]);
+    t.ctx.mgr.drawSettings();
+    const html = t.getEl("#mgr-settings").innerHTML;
+    assert.ok(html.includes("added deepseek-v4-1-flash-1214-ud-iq1_m"), "the new entry reads as added, by name");
+    assert.ok(html.includes("alias, gpu, gpu-mode"), "the entry's changed settings are grouped on one line");
+    assert.ok(html.includes("engine: prefill-cpu-share"), "engine keys read as section: key");
+    assert.ok(!html.includes("models[4]"), "no raw config index reaches the callout");
+  }
+
+  // ---- a restart the server refuses names the refusal inside the callout, beside its button
+  {
+    const t = bootManage();
+    t.view.start();
+    await t.settle(); await t.settle();
+    t.ctx.mgr.setPending(["models[0].kv"]);
+    t.click({ do: "restart" });
+    await t.settle(); await t.settle();
+    const html = t.getEl("#mgr-settings").innerHTML;
+    assert.ok(t.sent.some(([p]) => p === "api/manage/restart"), "the restart went out");
+    assert.ok(html.includes("a request is running or a model is loading"), "the refusal is on the page");
+    const at = html.indexOf("mgr-callout");
+    assert.ok(at >= 0 && html.slice(at, at + 700).includes("a request is running"), "the refusal sits inside the callout, beside the button");
+    assert.ok(html.includes("data-do=\"restart\""), "the button stays for the retry");
   }
 
   console.log("Web manage view: passed");

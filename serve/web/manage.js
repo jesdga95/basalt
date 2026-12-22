@@ -15,6 +15,7 @@ let job = null;                        // the download job's last snapshot
 let registering = null;                // the finished pack waiting for its alias: {file, alias, bytes}
 let cfg = null, cfgErr = null;         // the config as on disk, and what reading it said
 let dirty = false, savedNote = null;   // unsaved edits, and the last save's changed list
+let saveErr = null, restartErr = null; // what the server refused, shown beside the Save and Restart buttons
 let restarting = false;                // a restart was asked: the page waits for the server to come back
 let deleting = null;                   // a delete being confirmed: {file, step, plan}
 let settingsSel = 0;                   // which model entry the settings tab edits
@@ -87,17 +88,37 @@ function packName(p) { return p.model || p.file.replace(/\.basalt$/, ""); }
 function partsNote(p) {
   return p.part_count > 1 ? BTI18N.t("manage.parts", { n: p.part_count }) : "";
 }
+/* the pending changes in words: the server's paths (`models[2].kv`, `engine.max-context`, `models[4] added (alias)`)
+   grouped per model and section, so the callout names the settings rather than the indexes */
+function humanizeChanges() {
+  const lines = [], groups = new Map();   // model index -> { added, removed, keys[] }, in first-seen order
+  for (const c of pending) {
+    let m = /^models\[(\d+)\] (added|removed) \((.*)\)$/.exec(c);
+    if (m) { const g = groups.get(+m[1]) || { keys: [] }; g[m[2]] = m[3]; groups.set(+m[1], g); continue; }
+    m = /^models\[(\d+)\]\.([-\w]+)$/.exec(c);
+    if (m) { const g = groups.get(+m[1]) || { keys: [] }; g.keys.push(m[2]); groups.set(+m[1], g); continue; }
+    m = /^(server|engine)\.([-\w]+)$/.exec(c);
+    if (m) { lines.push(`${m[1]}: ${m[2]}`); continue; }
+    lines.push(c);
+  }
+  const aliasOf = i => (cfg && cfg.config && cfg.config.models && cfg.config.models[i] || {}).alias || `#${i}`;
+  for (const [i, g] of groups) {
+    const a = aliasOf(i);
+    const head = g.added ? `added ${g.added}` : g.removed ? `removed ${g.removed}` : a;
+    lines.push(g.keys.length ? `${head}: ${g.keys.join(", ")}` : head);
+  }
+  return lines;
+}
 function restartCallout() {
   if (restarting) return `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
     <p>${esc(BTI18N.t("manage.restarting"))}</p></div>`;
   if (!pending.length) return "";
+  const err = restartErr ? `<p class="mgr-err">${esc(restartErr)}</p>` : "";
+  const lines = humanizeChanges().map(l => `<p class="mono">${esc(l)}</p>`).join("");
   return `<div class="mgr-callout"><b>${esc(BTI18N.t("manage.restartTitle"))}</b>
     <p>${esc(BTI18N.t("manage.restartNote"))}</p>
-    <p class="mono">${esc(pending.join(", "))}</p>
+    ${err}${lines}
     <div class="mgr-acts"><button type="button" class="btn" data-do="restart">${esc(BTI18N.t("manage.restartNow"))}</button></div></div>`;
-}
-function noteChanges(changed) {
-  for (const c of changed || []) if (!pending.includes(c)) pending.push(c);
 }
 function deleteCard() {
   if (!deleting) return "";
@@ -298,6 +319,7 @@ function drawSettings() {
   h += section(BTI18N.t("manage.engineSection"), engineRows + addControl("engine", "", c.engine), "alt");
   h += section(BTI18N.t("manage.serverSection"), objectRows("server", c.server, "", ["models-dir", "mock-engine", "script", "tokenizer"]) + addControl("server", "", c.server), "alt");
   h += `<div class="mgr-acts"><button type="button" class="btn" data-do="save"${dirty && !restarting ? "" : " disabled"}>${esc(BTI18N.t("manage.save"))}</button></div>`;
+  if (saveErr) h += `<p class="mgr-err">${esc(saveErr)}</p>`;
   if (savedNote && !savedNote.changed.length) h += `<p class="mgr-note">${esc(BTI18N.t("manage.savedNothing"))}</p>`;
   h += restartCallout();
   set(el, h);
@@ -319,7 +341,7 @@ function setValueByKey(key, value) {
   return true;
 }
 function onEdit(input) {
-  if (setValueByKey(input.dataset.key, typeOf(input, input.dataset.was))) drawSettings();
+  setValueByKey(input.dataset.key, typeOf(input, input.dataset.was));   // no redraw: a keystroke must not steal the field's focus
 }
 function typeOf(input, was) {
   if (input.type === "checkbox") return input.checked;
@@ -380,7 +402,7 @@ async function delGo(file, step) {
   try {
     const out = await post("api/manage/delete", { file, confirm: true });
     deleting = null;
-    noteChanges(out.changed); savedNote = out.changed && out.changed.length ? { changed: out.changed } : null;
+    pending = out.changed || []; savedNote = pending.length ? { changed: pending } : null;
     packs = null;
     await refreshCatalog(); refreshConfig();
   } catch (err) { deleting = null; packsErr = err.message; drawCatalog(); drawFoot(); }
@@ -434,17 +456,17 @@ function drawFoot() {
    the state stream in the top bar reconnects on its own. */
 async function restartNow() {
   if (restarting) return;
-  restarting = true;
+  restarting = true; restartErr = null;
   drawSettings(); drawFoot();
   try { await post("api/manage/restart", {}); }
-  catch (err) { restarting = false; cfgErr = err.message; drawSettings(); drawFoot(); return; }
+  catch (err) { restarting = false; restartErr = err.message; drawSettings(); drawFoot(); return; }
   const poll = setInterval(async () => {
     let up = false;
     try { up = (await fetch("health", { cache: "no-store" })).ok; } catch (_) { /* down while the engines stop */ }
     if (!up) return;
     clearInterval(poll);
     packs = null; cfg = null; job = null; savedNote = null; dirty = false; registering = null; restarting = false;
-    pending = [];
+    pending = []; saveErr = null; restartErr = null;
     drawInstalled(); refreshCatalog(); refreshConfig();
     refreshJob().then(() => { if (job && job.state === "downloading") pollJob(); });
   }, 2000);
@@ -481,13 +503,12 @@ document.addEventListener("click", async e => {
     BTBar.control(act === "load" ? "v1/load" : act === "unload" ? "v1/unload" : act, t.dataset.m);
     setTimeout(drawInstalled, 400);
   } else if (act === "pull") startPull(t.dataset.repo, t.dataset.file);
-  else if (act === "cancel") { await post("api/manage/pull/cancel", {}).catch(() => {}); }
   else if (act === "register") {
     const alias = ($("#mgr-alias") || {}).value || registering.alias;
     try {
       const out = await post("api/manage/register", { file: registering.file, alias });
       registering = null;
-      noteChanges(out.changed); savedNote = { changed: out.changed };
+      pending = out.changed || []; savedNote = { changed: pending };
       tab = "settings";
       document.querySelectorAll("#mgr-tabs [data-t]").forEach(b => b.setAttribute("aria-selected", String(b.dataset.t === "settings")));
       ["installed", "catalog", "settings"].forEach(n => { $(`#mgr-${n}`).hidden = n !== "settings"; });
@@ -505,7 +526,7 @@ document.addEventListener("click", async e => {
       unreg = null;
       try {
         const out = await post("api/manage/delete", { alias, unregister: true, confirm: true });
-        noteChanges(out.changed);
+        pending = out.changed || [];
         refreshConfig(); refreshCatalog(); drawInstalled();
       } catch (err) { packsErr = err.message; drawCatalog(); drawFoot(); }
     } else {
@@ -556,9 +577,9 @@ document.addEventListener("click", async e => {
   else if (act === "save") {
     try {
       const out = await post("api/manage/config", { config: cfg.config });
-      dirty = false; noteChanges(out.changed); savedNote = { changed: out.changed };
+      dirty = false; saveErr = null; pending = out.changed || []; savedNote = { changed: pending };
       drawSettings();
-    } catch (err) { cfgErr = err.message; savedNote = null; drawSettings(); }
+    } catch (err) { saveErr = err.message; savedNote = null; drawSettings(); }
   }
 });
 document.addEventListener("input", e => { if (e.target.closest("#mgr-settings") && e.target.dataset.key) onEdit(e.target); });
