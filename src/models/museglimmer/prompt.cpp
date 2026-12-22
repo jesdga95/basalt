@@ -325,7 +325,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
-        if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
+        if (mx8 || m.layer(l).has_stq_attn_in()) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
         else fp4d::rms_norm_quantize(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, a4_, gs_, nullptr, st);
     };
     if (l0 == 0) attn_input(0);
@@ -422,8 +422,16 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
             mx::Product p = one(w.qgkv, mxa_);
             p.dst = qg_, p.ld_dst = QG;
             mx::run(p, st);
-        } else if (w.stq_qgkv.blob) stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
-        else fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        } else if (w.stq_qgkv.blob) {
+            stq_prompt_gemm(dense_of(w.stq_qgkv), tmp_, false, qg_, QG, rows, stq_, st);
+        } else if (w.stq_q.blob) {
+            stq_prompt_gemm(dense_of(w.stq_q), tmp_, false, qg_, QG, rows, stq_, st);
+            stq_prompt_gemm(dense_of(w.stq_agate), tmp_, false, qg_ + qd, QG, rows, stq_, st);
+            stq_prompt_gemm(dense_of(w.stq_k), tmp_, false, qg_ + 2 * qd, QG, rows, stq_, st);
+            stq_prompt_gemm(dense_of(w.stq_v), tmp_, false, qg_ + 2 * qd + kd, QG, rows, stq_, st);
+        } else {
+            fp4d::product(w.qgkv.w, w.qgkv.scale, QG, E, a4_, gs_, rows, qg_, QG, false, st);
+        }
         if (has(l, {At::Q, At::Gate, At::K, At::V})) {   // the projections' input again, not rounded to FP4
             stq_rms_norm_f32(x_, w.attn_norm, g.rms_eps, rows, E, tmp_, st);
             adapt(l, {{At::Q, qg_}, {At::Gate, qg_ + qd}, {At::K, qg_ + 2 * qd}, {At::V, qg_ + 2 * qd + kd}}, QG, tmp_);
@@ -513,7 +521,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         }
         FfnEnd fe;
         fe.x = x_, fe.mlp = mlp_, fe.n_post = w.post_ffw, fe.eps_post = g.post_eps, fe.eps = g.rms_eps;
-        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).stq_qgkv.blob != nullptr);
+        const bool next_stq = (l + 1 < g.n_layers) && (mx8 || m.layer(l + 1).has_stq_attn_in());
         if (next_stq) fe.next_w = m.layer(l + 1).attn_norm, fe.xn = tmp_;
         ffn_end(fe, rows, E, st);
         if (has(l, {At::Stream})) adapt(l, {{At::Stream, x_}}, E, x_);

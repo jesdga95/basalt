@@ -168,6 +168,7 @@ struct PromptGemmArgs {
     int64_t ld_y;
     int K, M, row0, strip_rows, n, n_mat;
     uint32_t mult, mask0, mask1;
+    int exl3_k2;
 };
 
 constexpr int kPromptWarps = 8;
@@ -175,6 +176,8 @@ constexpr int kPromptWarps = 8;
 template<int N>
 struct StaticPromptPolicy {
     using LW = StaticPairWin<N>;
+    static constexpr int kSubs = 2;
+    static constexpr int kTiles = 4;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const PromptGemmArgs&) { return N; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PromptGemmArgs&,
@@ -186,11 +189,27 @@ struct StaticPromptPolicy {
 template<int KIND>
 struct DynPromptPolicy {
     using LW = DynPairWin<KIND>;
+    static constexpr int kSubs = 2;
+    static constexpr int kTiles = 4;
     static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
     static __device__ __forceinline__ int rate_n(const PromptGemmArgs& a) { return a.n; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PromptGemmArgs& a,
                                                 uint32_t (&af)[4]) {
         lw.frag(w, a.mult, a.mask0, a.mask1, af);
+    }
+};
+
+template<int K2>
+struct Exl3PromptPolicy {
+    using LW = Exl3TileWin<K2>;
+    static constexpr int kN = 8 * K2;
+    static constexpr int kSubs = kN <= 64 ? 2 : 4;
+    static constexpr int kTiles = 8 / kSubs;
+    static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
+    static __device__ __forceinline__ int rate_n(const PromptGemmArgs&) { return kN; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PromptGemmArgs&,
+                                                uint32_t (&af)[4]) {
+        lw.frag(w, af);
     }
 };
 
@@ -213,14 +232,17 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
     const int kt_n = a.K / 16, nb = a.K / kHad;
     const int pb_base = (a.row0 >> 5) + 2 * block_n;
     const uint32_t* wbase = (m == 0 ? a.w0 : a.w1);
-    const int w_grp = tid < n ? 0 : 1;
-    const int w_idx = tid < n ? tid : (tid - n);
-    const bool w_active = tid < 2 * n;
+    constexpr int kSubs = Policy::kSubs;
+    constexpr int kTiles = Policy::kTiles;
+    const int u4_per_sub = (kTiles * n) >> 2;
+    const int w_grp = tid < u4_per_sub ? 0 : 1;
+    const int w_idx = tid < u4_per_sub ? tid : (tid - u4_per_sub);
+    const bool w_active = tid < 2 * u4_per_sub;
     const uint32_t* pt_my = wbase + (size_t) (pb_base + w_grp) * (size_t) kt_n * (size_t) n;
 
     auto issue_w = [&](int stage, int hidx) {
         if (w_active) {
-            const uint4* src_w = reinterpret_cast<const uint4*>(pt_my + (size_t) (4 * hidx) * (size_t) n);
+            const uint4* src_w = reinterpret_cast<const uint4*>(pt_my + (size_t) (kTiles * hidx) * (size_t) n);
             cp_async_cg_16(reinterpret_cast<uint4*>(wsmem[stage][w_grp]) + w_idx, src_w + w_idx);
         }
     };
@@ -236,9 +258,9 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
     const __half* load_hi_row = hi_m + (size_t) load_tok_global * (size_t) a.K;
 
     auto issue_b = [&](int stage, int hidx) {
-        const uint4* src_b = reinterpret_cast<const uint4*>(load_hi_row + (size_t) (64 * hidx)) + load_half;
+        const uint4* src_b = reinterpret_cast<const uint4*>(load_hi_row + (size_t) (16 * kTiles * hidx)) + load_half;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < kTiles; ++i) {
             uint4* dst_b = reinterpret_cast<uint4*>(bsmem[stage][i][load_tok_local]) + load_half;
             cp_async_cg_16(dst_b, src_b + 2 * i);
         }
@@ -258,11 +280,11 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                 uint32_t dh0[4][2] = {};
                 uint32_t dh1[4][2] = {};
 #pragma unroll 1
-                for (int half = 0; half < 2; ++half) {
-                    const bool has_next = (half == 0) || (b + 1 < nb);
+                for (int half = 0; half < kSubs; ++half) {
+                    const bool has_next = (half + 1 < kSubs) || (b + 1 < nb);
                     if (has_next) {
-                        issue_b(stage ^ 1, 2 * b + half + 1);
-                        issue_w(stage ^ 1, 2 * b + half + 1);
+                        issue_b(stage ^ 1, kSubs * b + half + 1);
+                        issue_w(stage ^ 1, kSubs * b + half + 1);
                         cp_async_commit();
                     }
                     if (has_next) cp_async_wait<1>();
@@ -270,7 +292,7 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                     __syncthreads();
                     const uint32_t* wcur = wsmem[stage][warp_n];
 #pragma unroll 1
-                    for (int i = 0; i < 4; ++i) {
+                    for (int i = 0; i < kTiles; ++i) {
                         uint2 bv[4];
 #pragma unroll
                         for (int g = 0; g < 4; ++g) bv[g] = bsmem[stage][i][32 * warp_m + 8 * g + gid][tig];
@@ -315,11 +337,11 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                 float dh0[4][4] = {};
                 float dh1[4][4] = {};
 #pragma unroll 1
-                for (int half = 0; half < 2; ++half) {
-                    const bool has_next = (half == 0) || (b + 1 < nb);
+                for (int half = 0; half < kSubs; ++half) {
+                    const bool has_next = (half + 1 < kSubs) || (b + 1 < nb);
                     if (has_next) {
-                        issue_b(stage ^ 1, 2 * b + half + 1);
-                        issue_w(stage ^ 1, 2 * b + half + 1);
+                        issue_b(stage ^ 1, kSubs * b + half + 1);
+                        issue_w(stage ^ 1, kSubs * b + half + 1);
                         cp_async_commit();
                     }
                     if (has_next) cp_async_wait<1>();
@@ -327,7 +349,7 @@ __device__ __forceinline__ void prompt_gemm_stage(const PromptGemmArgs& a, unsig
                     __syncthreads();
                     const uint32_t* wcur = wsmem[stage][warp_n];
 #pragma unroll 1
-                    for (int i = 0; i < 4; ++i) {
+                    for (int i = 0; i < kTiles; ++i) {
                         uint2 bv[4];
 #pragma unroll
                         for (int g = 0; g < 4; ++g) bv[g] = bsmem[stage][i][32 * warp_m + 8 * g + gid][tig];
@@ -438,8 +460,12 @@ void validate_prompt_mat(const StqDenseMat& m, int M, const StqPromptScratch& sc
     if (!m.trellis || !m.suh || !m.svh) throw std::invalid_argument("stq_prompt: null matrix pointer");
     if (m.rows <= 0 || m.K <= 0 || m.rows % kHad != 0 || m.K % kHad != 0)
         throw std::invalid_argument("stq_prompt: shape not divisible by 128");
-    if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1))
+    if (m.exl3_k2 > 0) {
+        if (!exl3_valid_k2_dev(m.exl3_k2))
+            throw std::invalid_argument("stq_prompt: invalid EXL3 exl3_k2");
+    } else if (m.rate_n < 24 || m.rate_n > 64 || (m.rate_n & 1)) {
         throw std::invalid_argument("stq_prompt: invalid PAIR1 rate_n");
+    }
     if (M < 1 || M > sc.max_rows) throw std::invalid_argument("stq_prompt: M outside 1..max_rows");
 }
 
@@ -447,6 +473,24 @@ template<bool ACC_F16>
 void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
     const dim3 grd((unsigned) (a.n_mat * (a.strip_rows / 64)), (unsigned) ((a.M + 127) / 128));
     const dim3 blk(32 * kPromptWarps);
+    if (a.exl3_k2 > 0) {
+        switch (a.exl3_k2) {
+            case 2: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<2>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 3: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<3>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 4: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<4>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 5: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<5>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 6: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<6>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 7: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<7>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 8: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<8>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 10: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<10>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 12: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<12>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 14: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<14>, ACC_F16>, grd, blk, 0, st, a); break;
+            case 16: bk::launch_pdl(stq_prompt_gemm_kernel<Exl3PromptPolicy<16>, ACC_F16>, grd, blk, 0, st, a); break;
+            default: throw std::invalid_argument("stq_prompt: unsupported EXL3 k2");
+        }
+        check_cuda("stq_prompt_gemm_exl3");
+        return;
+    }
     switch (a.n) {
         case 40: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<40>, ACC_F16>, grd, blk, 0, st, a); break;
         case 48: bk::launch_pdl(stq_prompt_gemm_kernel<StaticPromptPolicy<48>, ACC_F16>, grd, blk, 0, st, a); break;
@@ -462,7 +506,8 @@ void launch_prompt_gemm_t(const PromptGemmArgs& a, cudaStream_t st) {
 
 PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, const __half* hi, const float* inv,
                                 float* out, int64_t ld_y, int M, int row0, int strip_rows) {
-    const PairRow pr = pair_row(m0.rate_n);
+    const int n0 = m0.exl3_k2 > 0 ? 8 * m0.exl3_k2 : m0.rate_n;
+    const PairRow pr = m0.exl3_k2 > 0 ? PairRow{} : pair_row(n0);
     PromptGemmArgs a{};
     a.w0 = reinterpret_cast<const uint32_t*>(m0.trellis);
     a.w1 = m1 ? reinterpret_cast<const uint32_t*>(m1->trellis) : nullptr;
@@ -474,11 +519,12 @@ PromptGemmArgs make_prompt_args(const StqDenseMat& m0, const StqDenseMat* m1, co
     a.M = M;
     a.row0 = row0;
     a.strip_rows = strip_rows;
-    a.n = m0.rate_n;
+    a.n = n0;
     a.n_mat = m1 ? 2 : 1;
     a.mult = pr.mult;
     a.mask0 = pr.mask0;
     a.mask1 = pair_mask1_rot3(pr);
+    a.exl3_k2 = m0.exl3_k2;
     return a;
 }
 
@@ -502,7 +548,7 @@ void run_swiglu_strips_fp16(const StqDenseMat& gate, const StqDenseMat& up, cons
         const int strip = std::min(StqPromptScratch::kStripRows, F - f0);
         float* ug = sc.u_gu;
         float* uu = sc.u_gu + (size_t) M * (size_t) strip;
-        if (gate.rate_n == up.rate_n) {
+        if (gate.exl3_k2 == up.exl3_k2 && gate.rate_n == up.rate_n) {
             launch_prompt_gemm_t<false>(make_prompt_args(gate, &up, hi_in, sc.inv_in, sc.u_gu, strip, M, f0, strip), st);
         } else {
             launch_prompt_gemm_t<false>(make_prompt_args(gate, nullptr, hi_in, sc.inv_in, ug, strip, M, f0, strip), st);

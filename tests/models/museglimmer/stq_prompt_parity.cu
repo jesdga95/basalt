@@ -45,6 +45,7 @@ struct HostStqMat {
     std::vector<uint16_t> suh, svh;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    int exl3_k2 = 0;
     uint8_t* d_trellis = nullptr;
     uint16_t *d_suh = nullptr, *d_svh = nullptr;
 
@@ -52,6 +53,7 @@ struct HostStqMat {
         rows = r;
         K = k;
         rate_n = n;
+        exl3_k2 = 0;
         std::mt19937 rng(seed);
         const size_t tbytes = (size_t) rows * (size_t) K * (size_t) rate_n / 128u;
         trellis.resize(tbytes);
@@ -68,6 +70,11 @@ struct HostStqMat {
             svh[(size_t) i] = basalt::kernels::f16_from_f32((rng() & 1 ? 1.f : -1.f) * sd(rng));
     }
 
+    void fill_random_exl3(int64_t r, int64_t k, int k2, uint32_t seed) {
+        fill_random(r, k, 8 * k2, seed);
+        exl3_k2 = k2;
+    }
+
     void upload() {
         need_cuda(cudaMalloc(&d_trellis, trellis.size()), "malloc trellis");
         need_cuda(cudaMalloc(&d_suh, suh.size() * 2), "malloc suh");
@@ -77,7 +84,7 @@ struct HostStqMat {
         need_cuda(cudaMemcpy(d_svh, svh.data(), svh.size() * 2, cudaMemcpyHostToDevice), "copy svh");
     }
 
-    mg::StqDenseMat dev() const { return {d_trellis, d_suh, d_svh, rows, K, rate_n}; }
+    mg::StqDenseMat dev() const { return {d_trellis, d_suh, d_svh, rows, K, rate_n, exl3_k2}; }
 
     ~HostStqMat() {
         if (d_trellis) cudaFree(d_trellis);
@@ -329,12 +336,203 @@ void run_bench(const mg::StqPromptScratch& sc, cudaStream_t st) {
             }
             std::printf("\n");
         }
+        HostStqMat me;
+        me.fill_random_exl3(c.rows, c.K, 6, 9950);
+        me.upload();
+        std::printf("\n%s (EXL3 k2=6 / 3.0 bpw):\n", c.name);
+        for (int M : Ms) {
+            std::printf("  M=%4d:", M);
+            for (int mi = 0; mi < 3; ++mi) {
+                mg::stq_set_prompt_mode(modes[mi]);
+                for (int w = 0; w < 3; ++w) mg::stq_prompt_gemm(me.dev(), d_x, false, d_y, c.rows, M, sc, st);
+                need_cuda(cudaStreamSynchronize(st), "warm");
+                constexpr int kIter = 10;
+                need_cuda(cudaEventRecord(e0, st), "r0");
+                for (int it = 0; it < kIter; ++it) mg::stq_prompt_gemm(me.dev(), d_x, false, d_y, c.rows, M, sc, st);
+                need_cuda(cudaEventRecord(e1, st), "r1");
+                need_cuda(cudaEventSynchronize(e1), "sync");
+                float ms = 0.f;
+                need_cuda(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                const double avg_ms = (double) ms / kIter;
+                const double tflops = 2.0 * (double) M * (double) c.rows * (double) c.K / (avg_ms * 1e9);
+                std::printf("  [%s %6.3f ms (%5.1f TF/s)]", mnames[mi], avg_ms, tflops);
+            }
+            std::printf("\n");
+        }
     }
     mg::stq_set_prompt_mode(prev_mode);
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
     cudaFree(d_x);
     cudaFree(d_y);
+}
+
+void fwht128_f64(double* v) {
+    for (int step = 1; step < 128; step <<= 1) {
+        for (int i = 0; i < 128; i += 2 * step) {
+            for (int j = 0; j < step; ++j) {
+                const double a = v[i + j], b = v[i + j + step];
+                v[i + j] = a + b;
+                v[i + j + step] = a - b;
+            }
+        }
+    }
+    const double inv = 1.0 / std::sqrt(128.0);
+    for (int i = 0; i < 128; ++i) v[i] *= inv;
+}
+
+void exl3_dense_ref_f64(int k2, const uint8_t* trellis_pm, const uint16_t* suh_f16, const uint16_t* svh_f16,
+                        int n_in, int n_out, const float* x, int ld_x, int nt, float* y, int ld_y) {
+    const int kt_n = n_in / 16, pb_n = n_out / 32;
+    const size_t tile_bytes = (size_t) k2 * 16u;
+    std::vector<double> hx((size_t) nt * (size_t) n_in);
+    for (int t = 0; t < nt; ++t) {
+        for (int k = 0; k < n_in; ++k)
+            hx[(size_t) t * (size_t) n_in + (size_t) k] =
+                (double) x[(size_t) t * (size_t) ld_x + (size_t) k] * (double) basalt::kernels::f32_from_f16(suh_f16[k]);
+        for (int b = 0; b < n_in; b += 128) fwht128_f64(hx.data() + (size_t) t * (size_t) n_in + b);
+    }
+    std::vector<double> u((size_t) nt * (size_t) n_out, 0.0);
+    uint16_t st[256];
+    double wtile[256];
+    for (int pb = 0; pb < pb_n; ++pb) {
+        for (int kt = 0; kt < kt_n; ++kt) {
+            for (int s2 = 0; s2 < 2; ++s2) {
+                const uint8_t* tp = trellis_pm + (((size_t) pb * (size_t) kt_n + (size_t) kt) * 2u + (size_t) s2) * tile_bytes;
+                cpu::exl3_tile_states(tp, k2, st);
+                for (int i = 0; i < 256; ++i) wtile[cpu::kExl3Perm[i]] = (double) cpu::exl3_mul1_value(st[i]);
+                const int r0 = pb * 32 + s2 * 16, k0 = kt * 16;
+                for (int t = 0; t < nt; ++t) {
+                    const double* xt = hx.data() + (size_t) t * (size_t) n_in + k0;
+                    double* ut = u.data() + (size_t) t * (size_t) n_out + r0;
+                    for (int r = 0; r < 16; ++r) {
+                        double acc = 0.0;
+                        for (int k = 0; k < 16; ++k) acc += wtile[k * 16 + r] * xt[k];
+                        ut[r] += acc;
+                    }
+                }
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        double* ut = u.data() + (size_t) t * (size_t) n_out;
+        for (int b = 0; b < n_out; b += 128) fwht128_f64(ut + b);
+        for (int r = 0; r < n_out; ++r)
+            y[(size_t) t * (size_t) ld_y + (size_t) r] = (float) (ut[r] * (double) basalt::kernels::f32_from_f16(svh_f16[r]));
+    }
+}
+
+void test_exl3_prompt(const mg::StqPromptScratch& sc, cudaStream_t st) {
+    const int k2s[] = {2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16};
+    const mg::StqPromptMode modes[] = {mg::StqPromptMode::Fp16, mg::StqPromptMode::Hybrid, mg::StqPromptMode::Mxfp8All};
+    const char* mtags[] = {"fp16->f32", "fp16->f16", "mxfp8"};
+    const double mtols[] = {1e-3, 2e-3, 0.06};
+
+    constexpr int rows = 256, K = 256, M = 17;
+    const std::vector<float> x = make_inputs(M, K, 9101);
+    float *d_x = nullptr, *d_y = nullptr;
+    need_cuda(cudaMalloc(&d_x, x.size() * 4), "exl3 pr x");
+    need_cuda(cudaMalloc(&d_y, (size_t) M * rows * 4), "exl3 pr y");
+    need_cuda(cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "exl3 pr cp x");
+    std::vector<float> y_gpu((size_t) M * rows), y_f64((size_t) M * rows);
+
+    for (int mi = 0; mi < 3; ++mi) {
+        mg::stq_set_prompt_mode(modes[mi]);
+        double worst = 0.0;
+        for (int k2 : k2s) {
+            HostStqMat m;
+            m.fill_random_exl3(rows, K, k2, (uint32_t) (9200 + k2));
+            m.upload();
+            mg::stq_prompt_gemm(m.dev(), d_x, false, d_y, rows, M, sc, st);
+            need_cuda(cudaStreamSynchronize(st), "exl3 pr sync");
+            need_cuda(cudaMemcpy(y_gpu.data(), d_y, y_gpu.size() * 4, cudaMemcpyDeviceToHost), "exl3 pr cp y");
+            exl3_dense_ref_f64(k2, m.trellis.data(), m.suh.data(), m.svh.data(), K, rows, x.data(), K, M, y_f64.data(), rows);
+            worst = std::max(worst, agg_rel_err(y_gpu.data(), y_f64.data(), y_gpu.size()));
+        }
+        check(worst < mtols[mi], std::string("EXL3 prompt [") + mtags[mi] +
+                                     "] all 11 bitrates (1.0..8.0 bpw) vs CPU f64 (worst=" + std::to_string(worst) + ")");
+    }
+    cudaFree(d_x);
+    cudaFree(d_y);
+
+    // Strided separate attn_k (256x6656, ld_y=8704, k2=10) + chunk-split invariance & mixed-rate EXL3 norm+MLP.
+    for (int mi = 1; mi < 3; ++mi) {
+        mg::stq_set_prompt_mode(modes[mi]);
+        constexpr int r = 256, k = 6656, ld = 8704, kFull = 512, kSplit = 177;
+        HostStqMat mk;
+        mk.fill_random_exl3(r, k, 10, (uint32_t) (9300 + mi));
+        mk.upload();
+        const std::vector<float> xk = make_inputs(kFull, k, (uint32_t) (9310 + mi));
+        float *dx = nullptr, *dy = nullptr;
+        need_cuda(cudaMalloc(&dx, xk.size() * 4), "exl3 strided x");
+        need_cuda(cudaMalloc(&dy, (size_t) kFull * ld * 4), "exl3 strided y");
+        need_cuda(cudaMemcpy(dx, xk.data(), xk.size() * 4, cudaMemcpyHostToDevice), "exl3 strided cp x");
+        need_cuda(cudaMemset(dy, 0, (size_t) kFull * ld * 4), "exl3 strided z");
+
+        mg::stq_prompt_gemm(mk.dev(), dx, false, dy, ld, kFull, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "exl3 strided full");
+        std::vector<float> y_full((size_t) kFull * ld, 0.f), y_ref((size_t) 2 * ld, 0.f);
+        need_cuda(cudaMemcpy(y_full.data(), dy, y_full.size() * 4, cudaMemcpyDeviceToHost), "exl3 strided cp full");
+        exl3_dense_ref_f64(10, mk.trellis.data(), mk.suh.data(), mk.svh.data(), k, r, xk.data(), k, 2, y_ref.data(), ld);
+        const double rel = agg_rel_err(y_full.data(), y_ref.data(), y_ref.size());
+
+        std::vector<float> y_split((size_t) kFull * ld, 0.f);
+        need_cuda(cudaMemset(dy, 0, (size_t) kFull * ld * 4), "exl3 strided z2");
+        mg::stq_prompt_gemm(mk.dev(), dx, false, dy, ld, kSplit, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "exl3 strided s0");
+        need_cuda(cudaMemcpy(y_split.data(), dy, (size_t) kSplit * ld * 4, cudaMemcpyDeviceToHost), "exl3 strided cp s0");
+        need_cuda(cudaMemset(dy, 0, (size_t) kFull * ld * 4), "exl3 strided z3");
+        mg::stq_prompt_gemm(mk.dev(), dx + (size_t) kSplit * k, false, dy, ld, kFull - kSplit, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "exl3 strided s1");
+        need_cuda(cudaMemcpy(y_split.data() + (size_t) kSplit * ld, dy, (size_t) (kFull - kSplit) * ld * 4,
+                             cudaMemcpyDeviceToHost), "exl3 strided cp s1");
+        const bool split_ok = std::memcmp(y_split.data(), y_full.data(), y_full.size() * 4) == 0;
+        check(rel < mtols[mi] && split_ok, std::string("EXL3 [") + mtags[mi] +
+                                               "] strided attn_k (256x6656 ld=8704 k2=10) parity (agg_rel=" +
+                                               std::to_string(rel) + ") & chunk-split invariance");
+        cudaFree(dx);
+        cudaFree(dy);
+    }
+
+    // EXL3 mixed-rate multi-strip norm+MLP (k2 = 10 / 8 / 10, F = 4608) in Fp16 and Hybrid (MXFP8 MLP).
+    for (int mi = 0; mi < 2; ++mi) {
+        mg::stq_set_prompt_mode(mi == 0 ? mg::StqPromptMode::Fp16 : mg::StqPromptMode::Hybrid);
+        constexpr int E = 512, F = 4608, kFull = 200;
+        HostStqMat mgate, mup, mdown;
+        mgate.fill_random_exl3(F, E, 10, 9401);
+        mup.fill_random_exl3(F, E, 8, 9402);
+        mdown.fill_random_exl3(E, F, 10, 9403);
+        mgate.upload();
+        mup.upload();
+        mdown.upload();
+        const std::vector<float> xm = make_inputs(kFull, E, 9410);
+        const std::vector<float> nw = make_inputs(1, E, 9411);
+        float *dx = nullptr, *dnw = nullptr, *dxn = nullptr, *dy = nullptr;
+        need_cuda(cudaMalloc(&dx, xm.size() * 4), "exl3 mlp x");
+        need_cuda(cudaMalloc(&dnw, nw.size() * 4), "exl3 mlp nw");
+        need_cuda(cudaMalloc(&dxn, xm.size() * 4), "exl3 mlp xn");
+        need_cuda(cudaMalloc(&dy, (size_t) kFull * E * 4), "exl3 mlp y");
+        need_cuda(cudaMemcpy(dx, xm.data(), xm.size() * 4, cudaMemcpyHostToDevice), "exl3 mlp cp x");
+        need_cuda(cudaMemcpy(dnw, nw.data(), nw.size() * 4, cudaMemcpyHostToDevice), "exl3 mlp cp nw");
+
+        mg::stq_rms_norm_f32(dx, dnw, 1e-6f, kFull, E, dxn, st);
+        mg::stq_prompt_mlp(mgate.dev(), mup.dev(), mdown.dev(), dxn, false, dy, E, kFull, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "exl3 mlp sep");
+        std::vector<float> y_sep((size_t) kFull * E), y_fus((size_t) kFull * E);
+        need_cuda(cudaMemcpy(y_sep.data(), dy, y_sep.size() * 4, cudaMemcpyDeviceToHost), "exl3 mlp cp sep");
+
+        mg::stq_prompt_norm_mlp(mgate.dev(), mup.dev(), mdown.dev(), dx, dnw, 1e-6f, dy, E, kFull, sc, st);
+        need_cuda(cudaStreamSynchronize(st), "exl3 mlp fus");
+        need_cuda(cudaMemcpy(y_fus.data(), dy, y_fus.size() * 4, cudaMemcpyDeviceToHost), "exl3 mlp cp fus");
+        const double rel_fus = agg_rel_err(y_fus.data(), y_sep.data(), y_sep.size());
+        check(rel_fus < 1e-4, std::string("EXL3 [") + (mi == 0 ? "fp16" : "hybrid-mxfp8") +
+                                  "] mixed-rate (5/4/5 bpw) norm+MLP fused vs separate (agg_rel=" +
+                                  std::to_string(rel_fus) + ")");
+        cudaFree(dx);
+        cudaFree(dnw);
+        cudaFree(dxn);
+        cudaFree(dy);
+    }
 }
 
 }  // namespace
@@ -376,6 +574,7 @@ int main(int argc, char** argv) {
     }
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Hybrid, "hybrid-mxfp8", 0.08);
+    test_exl3_prompt(sc, st);
     if (bench) run_bench(sc, st);
 
     cudaFree(sc_buf);

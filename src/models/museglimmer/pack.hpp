@@ -53,15 +53,17 @@ struct TensorRef {
     uint64_t offset = 0;             ///< absolute file offset
     uint64_t bytes = 0;
     std::string section = "gguf";    ///< the pack section holding the tensor
-    int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), 0 for other types
+    int rate_n = 0;                  ///< STQ_PAIR1 rate n (24..64 even), or 8 * exl3_k2 for EXL3 mul1
+    int exl3_k2 = 0;                 ///< EXL3 mul1 rate 2*bpw ({2..8,10,12,14,16}), 0 for PAIR1 / other types
 };
 
-/// A dense STQ-Trellis (PAIR1) matrix as the loader sees it: one blob in the `stq` section,
+/// A dense STQ-Trellis (PAIR1) or EXL3 (mul1) matrix as the loader sees it: one blob in the `stq` section,
 /// trellis pair-major [rows/32][K/16][2][rate_n] uint16 followed by suh[K] and svh[rows] fp16.
 struct StqMat {
     const uint8_t* blob = nullptr;
     int64_t rows = 0, K = 0;
     int rate_n = 0;
+    int exl3_k2 = 0;
     uint64_t bytes = 0;
     const uint8_t* trellis() const { return blob; }
     const uint16_t* suh() const { return (const uint16_t*) (blob + (uint64_t) rows * K * rate_n / 128); }
@@ -72,7 +74,8 @@ struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
-    bool has_stq = false;            ///< at least one STQ_PAIR1 tensor in the `stq` section
+    bool has_stq = false;            ///< at least one STQ_PAIR1 or EXL3_MUL1 tensor in the `stq` section
+    bool has_exl3 = false;           ///< at least one EXL3_MUL1 tensor in the `stq` section
     bool mx8 = false;                ///< an 8-bit pack: the text matrices are MXFP8 (text_table, from the embedding's type)
 
     const TensorRef* find(const std::string& n) const {
@@ -87,9 +90,24 @@ inline bool stq_pair_type(int type_id, int& n) {
     n = 24 + 2 * (type_id - 192);
     return true;
 }
+/// Whether `k2` is a supported EXL3 mul1 rate (2 * bpw).
+inline bool exl3_valid_k2(int k2) {
+    return (k2 >= 2 && k2 <= 8) || (k2 >= 10 && k2 <= 16 && (k2 & 1) == 0);
+}
+/// Whether `type_id` is a dense EXL3 mul1 type (160 + k2), and its k2 (0 otherwise).
+inline bool exl3_dense_type(int type_id, int& k2) {
+    const int c = type_id - 160;
+    if (!exl3_valid_k2(c)) return false;
+    k2 = c;
+    return true;
+}
 /// Bytes of an STQ-PAIR1 blob: pair-major trellis plus suh[K] and svh[rows] fp16.
 inline uint64_t stq_pair_blob_bytes(int64_t rows, int64_t K, int n) {
     return (uint64_t) rows * (uint64_t) K * (uint64_t) n / 128 + 2 * ((uint64_t) K + (uint64_t) rows);
+}
+/// Bytes of a dense EXL3 mul1 blob: pair-major trellis [rows/32][K/16][2][4*k2] u32 plus suh[K] and svh[rows] fp16.
+inline uint64_t exl3_dense_blob_bytes(int64_t rows, int64_t K, int k2) {
+    return stq_pair_blob_bytes(rows, K, 8 * k2);
 }
 
 constexpr int kTypeMxfp8 = 46;

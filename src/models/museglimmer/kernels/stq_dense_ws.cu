@@ -24,6 +24,8 @@ struct StaticWsPolicy {
     using LW = StaticPairWin<N>;
     static constexpr bool kStatic = true;
     static constexpr int kN = N;
+    static constexpr int kSubs = 2;
+    static constexpr int kTiles = 4;
     static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return N; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
@@ -37,11 +39,28 @@ struct DynWsPolicy {
     using LW = DynPairWin<KIND>;
     static constexpr bool kStatic = false;
     static constexpr int kN = 0;
+    static constexpr int kSubs = 2;
+    static constexpr int kTiles = 4;
     static __device__ __forceinline__ LW make(int lane, int n) { return LW(lane, n); }
     static __device__ __forceinline__ int rate_n(const DenseRowsArgs& a, int m) { return m == 0 ? a.n : a.n1; }
     static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams& pp,
                                                 uint32_t (&af)[4]) {
         lw.frag(w, pp.mult, pp.mask0, pp.mask1, af);
+    }
+};
+
+template<int K2>
+struct Exl3WsPolicy {
+    using LW = Exl3TileWin<K2>;
+    static constexpr bool kStatic = true;
+    static constexpr int kN = 8 * K2;
+    static constexpr int kSubs = kN <= 64 ? 2 : 4;
+    static constexpr int kTiles = 8 / kSubs;
+    static __device__ __forceinline__ LW make(int lane, int) { return LW(lane); }
+    static __device__ __forceinline__ int rate_n(const DenseRowsArgs&, int) { return kN; }
+    static __device__ __forceinline__ void frag(const LW& lw, const uint32_t (&w)[LW::NW], const PairParams&,
+                                                uint32_t (&af)[4]) {
+        lw.frag(w, af);
     }
 };
 
@@ -69,16 +88,19 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
+    constexpr int kSubs = Policy::kSubs;
+    constexpr int kTiles = Policy::kTiles;
+    const int u4_per_sub = (kTiles * n) >> 2;
     auto issue_half = [&](int stage, int hidx) {
-        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
+        const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (kTiles * hidx) * (size_t) n);
         uint4* dst4 = (uint4*) sm.wsmem[warp][stage];
-        if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
-        if constexpr (!Policy::kStatic || Policy::kN > 32) {
-            if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
+        if (lane < u4_per_sub) cp_async_cg_16(dst4 + lane, src4 + lane);
+        if constexpr (!Policy::kStatic || ((kTiles * Policy::kN) >> 2) > 32) {
+            if (lane + 32 < u4_per_sub) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
         }
         cp_async_commit();
     };
-    if (b0 < b1) issue_half(0, 2 * b0);
+    if (b0 < b1) issue_half(0, kSubs * b0);
     bk::pdl_wait();
 
     const int gid = lane >> 2, tig = lane & 3;
@@ -99,16 +121,16 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
             uint32_t dh0[G_MAX][2] = {};
             uint32_t dh1[G_MAX][2] = {};
 #pragma unroll 1
-            for (int half = 0; half < 2; ++half) {
-                const bool has_next = (half == 0) || (b + 1 < b1);
-                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
+            for (int half = 0; half < kSubs; ++half) {
+                const bool has_next = (half + 1 < kSubs) || (b + 1 < b1);
+                if (has_next) issue_half(stage ^ 1, kSubs * b + half + 1);
                 if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
                 const uint32_t* cur = sm.wsmem[warp][stage];
-                const uint2* xh_i = hi_m + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
+                const uint2* xh_i = hi_m + (size_t) (8 * b + kTiles * half) * (size_t) kt_stride;
 #pragma unroll 1
-                for (int i = 0; i < 4; ++i) {
+                for (int i = 0; i < kTiles; ++i) {
                     uint2 hv[G_MAX];
 #pragma unroll
                     for (int g = 0; g < G_MAX; ++g) hv[g] = __ldg(xh_i + t_off[g]);
@@ -210,6 +232,23 @@ struct LaunchWs32 {
 
 template<class Launcher>
 void dispatch_ws(const DenseRowsArgs& a, dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st) {
+    if (a.exl3_k2 > 0) {
+        switch (a.exl3_k2) {
+            case 2: Launcher::template run<Exl3WsPolicy<2>>(grd, blk, blk_per_sm, st, a); break;
+            case 3: Launcher::template run<Exl3WsPolicy<3>>(grd, blk, blk_per_sm, st, a); break;
+            case 4: Launcher::template run<Exl3WsPolicy<4>>(grd, blk, blk_per_sm, st, a); break;
+            case 5: Launcher::template run<Exl3WsPolicy<5>>(grd, blk, blk_per_sm, st, a); break;
+            case 6: Launcher::template run<Exl3WsPolicy<6>>(grd, blk, blk_per_sm, st, a); break;
+            case 7: Launcher::template run<Exl3WsPolicy<7>>(grd, blk, blk_per_sm, st, a); break;
+            case 8: Launcher::template run<Exl3WsPolicy<8>>(grd, blk, blk_per_sm, st, a); break;
+            case 10: Launcher::template run<Exl3WsPolicy<10>>(grd, blk, blk_per_sm, st, a); break;
+            case 12: Launcher::template run<Exl3WsPolicy<12>>(grd, blk, blk_per_sm, st, a); break;
+            case 14: Launcher::template run<Exl3WsPolicy<14>>(grd, blk, blk_per_sm, st, a); break;
+            case 16: Launcher::template run<Exl3WsPolicy<16>>(grd, blk, blk_per_sm, st, a); break;
+            default: break;
+        }
+        return;
+    }
     if (a.n_mat == 2 && a.n != a.n1) {
         // Mixed-rate dual: stq_dense_swiglu / stq_dense_mlp keep both rates within one Dyn bucket.
         if (a.n <= 42 && a.n1 <= 42) Launcher::template run<DynWsPolicy<1>>(grd, blk, blk_per_sm, st, a);

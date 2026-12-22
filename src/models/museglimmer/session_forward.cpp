@@ -265,8 +265,16 @@ void Session::layers(Shared& x, int l0, int l1, int rows, cudaStream_t st, bool 
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
         const LayerShape& s = w.sh;
-        if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
-        else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        if (w.stq_qgkv.blob) {
+            stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
+        } else if (w.stq_q.blob) {
+            stq_dense_gemm(dense_of(w.stq_q), x.act, true, x.qg, QG, rows, x.stq, st);
+            stq_dense_gemm(dense_of(w.stq_agate), x.act, true, x.qg + qd, QG, rows, x.stq, st);
+            stq_dense_gemm(dense_of(w.stq_k), x.act, true, x.qg + 2 * qd, QG, rows, x.stq, st);
+            stq_dense_gemm(dense_of(w.stq_v), x.act, true, x.qg + 2 * qd + kd, QG, rows, x.stq, st);
+        } else {
+            product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        }
         adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
