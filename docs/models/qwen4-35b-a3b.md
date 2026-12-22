@@ -115,7 +115,9 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
-  `--kv-disk DIR` backs the streamed INT8 K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only the VRAM resident slots, compact scales, and a small staging ring in RAM. It requires `--kv int8`, an explicit positive `--kv-resident N` (min 20,480), and a single active conversation.
+  With `--kv int8`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead. Set `--kv-resident N` explicitly
+  (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation with
+  conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.
