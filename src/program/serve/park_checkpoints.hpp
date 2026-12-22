@@ -20,6 +20,21 @@ inline bool can_handoff_checkpoints(const std::vector<core::ConversationCheckpoi
     return true;
 }
 
+// A handoff keeps the payload in the cache budget. Only the destination
+// vector's entries need fresh RAM, since the live buffers already exist.
+struct ParkCheckpointBytes {
+    size_t image;
+    size_t allocation;
+};
+
+inline ParkCheckpointBytes park_checkpoint_bytes(const std::vector<core::ConversationCheckpoint>& checks, bool handoff) {
+    size_t payload = 0;
+    for (const auto& c : checks) payload += c.bytes();
+    if (!handoff) return {payload, payload};
+    const size_t entries = checks.size() * sizeof(core::ConversationCheckpoint);
+    return {entries + payload, entries};
+}
+
 // Move the settled buffers in order. The live vector may have spare capacity
 // that would push an otherwise identical park over its byte budget.
 inline void handoff_checkpoints(std::vector<core::ConversationCheckpoint>& from,
