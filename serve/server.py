@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import faulthandler
 import json
-import math
 import os
 import secrets
 import signal
@@ -39,13 +38,13 @@ from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
 from serve.engine import lifeline  # noqa: E402
-from serve.engine import suspend  # noqa: E402
+from serve.start_checks import check_model_cache, check_settings, check_start, pack_model  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
 from serve.engine.flags import flag_int, flag_value  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
-from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
+from serve.engine.vision import (EngineVision, Vision, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, listen_socket, serve  # noqa: E402
@@ -213,36 +212,6 @@ def replica_configs(cfg: dict) -> list[dict]:
     return replicas
 
 
-def pack_model(a) -> bool:
-    """Whether the model is a pack the engine loads (the scripted engine of a config file reads no model files)."""
-    return bool(a.model) and not (a.mock_engine and a.config)
-
-
-def check_settings(a, file_engine: list[str], cli_engine: list[str]) -> None:
-    """What one configured model's settings alone say, with no engine and no file read; fail() for what stops the start."""
-    try:
-        check_gpu(a.gpu, a.gpu_mode, a.gpu_share)
-    except ValueError as e:
-        fail(str(e))
-    pool = gpu_text(a.gpu_mode) == "pool"
-    if pool and a.mock_engine:
-        fail("gpu-mode pool needs the engine, not --mock-engine")
-    if not a.mock_engine and not (a.model and a.engine_bin):
-        fail("the server needs --model and the engine binary: run it as basalt serve --config FILE (or --mock-engine)")
-    if (file_engine or cli_engine) and not a.model:
-        fail("engine flags need --model")
-    if "--gpu-plan" in file_engine:
-        fail(f"--config {a.config}: --gpu-plan is a command-line dry run for one explicit model")
-    if pack_model(a):
-        if not a.engine_bin:
-            fail("--model needs --engine-bin BINARY")
-        try:                                            # no engine to ask yet: the words that are never engine flags
-            check_engine_flags(file_engine, None, f"--config {a.config}")
-            check_engine_flags(cli_engine, None, "command line")
-        except ValueError as e:
-            fail(str(e))
-
-
 def plan_of(a, file_engine: list[str], cli_engine: list[str]):
     """The engine's gpu plan for a model (see model_plan), or the ValueError it gave; None for a model with no engine to
     ask. It runs the engine, so the models' plans are asked for at once."""
@@ -267,7 +236,10 @@ def print_gpu_plan(settings) -> int:
     if problems:
         fail(problems[0])
     words = [word for word in cli_engine if word != "--gpu-plan"]
-    check_settings(a, file_engine, words)
+    try:
+        check_settings(a, file_engine, words)
+    except ValueError as e:
+        fail(str(e))
     words = ["--serve", *words]
     if a.vision != "off":
         words.append("--vision" if a.vision == "dynamic" else "--vision-external")
@@ -575,31 +547,6 @@ RAM_FLOOR_BEAT_MIB = 1024    # kept free above the engines' own RAM reserve whil
 RAM_RESERVE_DEFAULT_MIB = 2048
 
 
-def check_model_cache(a, models: int) -> None:
-    """The model cache's setting against the options and the number of models; fail() for one that cannot work."""
-    if a.model_cache_mib < 0:
-        fail(f"--model-cache-mib {a.model_cache_mib} must be 0 (off) or more")
-    if not a.model_cache_mib:
-        return
-    if models < 2:
-        fail("--model-cache-mib parks a model when the router switches to another: it needs two or more models in --config")
-    if a.mock_engine:
-        fail("--model-cache-mib needs the engine, not --mock-engine")
-    if not suspend.available():
-        fail("--model-cache-mib needs the driver's process suspend, which is Linux only: it parks a model as an engine "
-             "asleep in RAM (idle-sleep uses the same)")
-
-
-def check_router_limits(a) -> None:
-    """The router's own settings, before the server listens; fail() for one out of range."""
-    if a.max_loaded_models < 1:
-        fail(f"--max-loaded-models {a.max_loaded_models} must be at least 1")
-    if a.max_queue < 0:
-        fail(f"--max-queue {a.max_queue} must be 0 (no limit) or more")
-    if not (a.queue_timeout >= 0 and math.isfinite(a.queue_timeout)):
-        fail(f"--queue-timeout {a.queue_timeout} must be 0 (no limit) or more seconds")
-
-
 def co_resident_refusal(max_loaded: int, cards: dict[str, frozenset]) -> str | None:
     """Why `max-loaded-models` above 1 cannot work with these models (name -> the cards it uses), or None. Two loaded
     models never share a card: no engine setting caps what an engine takes of a card's VRAM, so a second engine on it
@@ -619,7 +566,10 @@ def model_cache_plan(a, services: list[Service]) -> tuple[int, int]:
     """The model cache's budget and RAM floor in MiB, from the options and the models' own `ram-reserve-mib`; (0, 0) when
     off. The floor is the highest reserve of any model and a margin, so the cache ends a parked model before the
     engines' own RAM guard acts. A setting that cannot work stops the start."""
-    check_model_cache(a, len(services))
+    try:
+        check_model_cache(a, len(services))
+    except ValueError as e:
+        fail(str(e))
     if not a.model_cache_mib:
         return 0, 0
     reserves = [flag_int(getattr(s.engine, "spawn", (None, []))[1], "--ram-reserve-mib") for s in services]
@@ -674,14 +624,10 @@ def main() -> int:
         return 2
     # everything the settings alone can say is checked before the server listens, so a bad start exits at once; what
     # needs the engine is checked after, while the page is already up
-    for m, _, file_engine, cli_engine in settings:
-        check_settings(m, file_engine, cli_engine)
-    aliases = [m[0].alias for m in settings if m[0].alias]
-    for alias in aliases:
-        if aliases.count(alias) > 1:
-            fail(f"--config: {alias!r} names two models: give each its own alias")
-    check_model_cache(a, len(settings))
-    check_router_limits(a)
+    try:
+        check_start(settings)
+    except ValueError as e:
+        fail(str(e))
     if (a.image_url_host or a.image_dir) and not a.mock_engine and all(m[0].vision == "off" for m in settings):
         fail("--image-url-host and --image-dir need --vision (image input is off)")
     try:
