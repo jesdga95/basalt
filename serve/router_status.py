@@ -87,7 +87,8 @@ class RouterStatus:
         m["live"]["queued"] += len(waiting)
         m["live"]["queue"] = m["live"]["queue"] + waiting
         startup = {"startup": self.registry.status()} if self.registry is not None else {}
-        return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.extra_fields()}
+        return {**m, "models": self.models(), "swap": self.swap_status(), **startup, **self.extra_fields(),
+                "build": self.build()}
 
     def _pool_slots(self, svc, reqs) -> list:
         """A pool's requests with their slots numbered across the pool, as its slot rows are."""

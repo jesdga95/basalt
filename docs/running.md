@@ -1,6 +1,6 @@
 # Running the server
 
-Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. The engine version: `bin/basalt --version`. Several models: [models and the router](configuration/models.md).
+Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/basalt --help`. The engine version and the commit it was built from: `bin/basalt --version`. Several models: [models and the router](configuration/models.md).
 
 ## Start-up
 
@@ -111,6 +111,8 @@ context from the start prints its size and tokens. A model whose KV grows with t
 - `ceiling`: the tokens all slots hold together at that ceiling, the value `/v1/status` gives as
   `context.elastic_kv_ceiling` and keeps current as other allocations take or free VRAM. A slot's first conversation also
   backs the slot's own state, so conversations spread over many slots hold somewhat fewer tokens than one long one.
+- With `--kv-pool` the line reads `held 4.0/4.0GiB` instead of `backed/ceiling`: the first figure is the floor the card
+  holds from the start, the second its ceiling, and `elastic` appears only when the ceiling is above the held floor.
 - DeepSeek's line states the caches of one whole conversation.
 
 The configured `--max-context` limits one conversation. It does not reserve that many tokens. If the elastic KV

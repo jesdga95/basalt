@@ -50,6 +50,18 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
     return flags
 
 
+def engine_build_of(engine_bin: str) -> dict | None:
+    """{"version": "0.10.0", "commit": "2b6848c5cb" or None} of the engine binary, as `--version` prints it
+    (v0.10.0 (2b6848c5cb); the version alone outside a git checkout); None when it cannot be run or says neither."""
+    try:
+        run = subprocess.run([engine_bin, "--version"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    said = re.fullmatch(r"v(\S+)(?: \(([^()\s]+)\))?", run.stdout.strip()) if run.returncode == 0 else None
+    return {"version": said[1], "commit": said[2]} if said else None
+
+
 def server_options(ap: argparse.ArgumentParser) -> dict:
     """{name: action} of the server's own options under their names in the flag table (a switch's --no- form is not one),
     apart from --config."""
@@ -279,7 +291,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     for section in (server, shared, *entries):
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
-                refuse(ValueError("api-key can't be set in a config file; pass --api-key on the command line"))
+                refuse(ValueError("api-key can't be set in a config file; pass --api-key or --api-key-file on the command line"))
     here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []

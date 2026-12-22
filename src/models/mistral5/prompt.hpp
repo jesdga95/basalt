@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -40,7 +41,7 @@ struct PromptBuffers {
 /// The device buffers of a run of routed-expert products over up to max_pairs (row, slot) pairs.
 struct ExpertBufs {
     void* sort_scr = nullptr;
-    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 3, [n_expert + 1]
+    int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr, *blk = nullptr;   // [n_expert + 1], [max_pairs] x 2, [n_expert + 1]
     void* xq_h = nullptr;   // MXFP8 planes of H [max_pairs][n_ff_exp]
     /// The MXFP8 hidden planes shared with the dense MLP and the mixer's projection.
     static size_t hidden_bytes(const Geometry& g, int rows);
@@ -53,7 +54,7 @@ struct ExpertBufs {
 /// [n_latent]. The buffers hold max_pairs pairs (rows * n_used at least) and size the products' grids.
 void expert_products(const Geometry& g, const ExpertBufs& b, const unsigned long long* up_blobs,
                      const unsigned long long* dn_blobs, const void* xq_lat, int64_t lat_rows, const int32_t* ids, int rows,
-                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false);
+                     int64_t max_pairs, float* out, cudaStream_t st, bool colmajor_down = false, bool down_sectors = false);
 
 class PromptPath {
 public:
@@ -83,6 +84,16 @@ public:
     int pass_cap() const { return (int) pass_streams_.size(); }
     /// The most chunks of a read handed to the path at once, so at most that many rows (times kMaxChunk) to begin().
     int pass_limit() const;
+    /// A short last piece of a read, of at most kTailRides rows, rides in the read's last pass as one more chunk with a stream
+    /// of its own, sized to it (a chunk of the pass limit would be a whole sweep of the staging for a few rows). `rows` is that
+    /// piece (0: none); set before begin() so that it lends the room, and before the read's passes are planned.
+    static constexpr int kTailRides = 4096;
+    void ride(int rows) { ride_ = std::min(rows, kTailRides); }
+    int tail_ride() const { return ride_; }
+    /// The chunks a pass takes: pass_cap() of the full width and, when begin() had room for it, the short one.
+    int pass_slots() const { return pass_cap() + (tail_streams_ ? 1 : 0); }
+    /// The most rows the short last chunk of a pass holds (0: there is no stream for it).
+    int tail_stream_rows() const { return tail_streams_ ? tail_rows_ : 0; }
     /// The work's streams and rows to chunk `s` of the pass.
     void use(int s);
     /// Keep each layer's staging after its experts run: every chunk of a pass but its last.
@@ -186,6 +197,10 @@ private:
     static constexpr int kPassChunks = 3;   // the chunks of a pass at most: a stop waits for the pass in hand
     std::vector<float*> pass_streams_;
     std::vector<int32_t*> pass_io_;
+    float* tail_streams_ = nullptr;     // the short last chunk's streams [tail_rows_][kStreams][E] and its rows [2][rows_]
+    int32_t* tail_io_ = nullptr;
+    int tail_rows_ = 0;
+    int ride_ = 0;                      // the rows of the read's short last piece (ride())
     bool hold_ = false, first_pending_ = false;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;
