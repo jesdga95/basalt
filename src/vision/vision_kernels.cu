@@ -10,6 +10,19 @@ namespace {
 constexpr int E = 1152, H = 16, D = 72, DP = 80;   // the 1152-wide towers: 16 heads of 72, padded to 80
 constexpr int BQ = 64, BK = 64;
 
+__device__ __forceinline__ float clamp_val(float x, float lo, float hi) {
+    if (lo > -INFINITY) x = fmaxf(x, lo);
+    if (hi < INFINITY) x = fminf(x, hi);
+    return x;
+}
+
+// the clamp of a kernel that has a variant without one: that variant costs what it did before the bounds existed
+template <bool BOUNDED>
+__device__ __forceinline__ float bounded(float x, const ClampRange& c) {
+    if constexpr (BOUNDED) return clamp_val(x, c.lo, c.hi);
+    else return x;
+}
+
 __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.79788456080286535587989211986876f * x * (1.0f + 0.044715f * x * x)));
 }
@@ -128,12 +141,12 @@ __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
 
 // Flash attention, one head and 64 queries a block (4 warps, 16 query rows each), the queries [q_begin, q_end) over all n
 // keys.  QK^T over the HDP (zero-padded) columns in HDP / 16 k-steps; P.V over the HD real columns in HD / 8 n-tiles.
-template <int HD, int HDP>
+template <int HD, int HDP, int HEADS = H>
 __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
                                                     const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
-                                                    int q_begin, int q_end, float scale_log2) {
+                                                    int q_begin, int q_end, float scale_log2, float out_lo, float out_hi) {
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
-    constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = H * HD;
+    constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = HEADS * HD;
     __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
     const int h = blockIdx.y, q0 = q_begin + blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gq = lane >> 2, tg = lane & 3;
@@ -242,8 +255,12 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
 #pragma unroll
     for (int dt = 0; dt < NT; ++dt) {
         const int col = h * HD + dt * 8 + tg * 2;
-        if (ra < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (ra - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][0] * i0, o[dt][1] * i0);
-        if (rb < q_end) *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (rb - q_begin) * OW + col]) = __floats2bfloat162_rn(o[dt][2] * i1, o[dt][3] * i1);
+        if (ra < q_end)
+            *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (ra - q_begin) * OW + col]) =
+                __floats2bfloat162_rn(clamp_val(o[dt][0] * i0, out_lo, out_hi), clamp_val(o[dt][1] * i0, out_lo, out_hi));
+        if (rb < q_end)
+            *reinterpret_cast<__nv_bfloat162*>(&O[(size_t) (rb - q_begin) * OW + col]) =
+                __floats2bfloat162_rn(clamp_val(o[dt][2] * i1, out_lo, out_hi), clamp_val(o[dt][3] * i1, out_lo, out_hi));
     }
 }
 
@@ -303,21 +320,23 @@ __global__ void qkv_plain_k(const float* g, const float* bias, __half* q, __half
 }
 
 // one warp a row: y = x / sqrt(mean(x^2) + eps) * w, as bf16
-__global__ void rmsnorm_k(const float* x, const float* w, __nv_bfloat16* y, int n, float eps) {
+template <int W>
+__global__ void rmsnorm_k(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, float out_lo, float out_hi) {
+    constexpr int I = W / 32;
     const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (row >= n) return;
-    const float* xr = x + (size_t) row * E;
-    float v[36];
+    const float* xr = x + (size_t) row * W;
+    float v[I];
     float q = 0;
 #pragma unroll
-    for (int i = 0; i < 36; ++i) { v[i] = xr[i * 32 + lane]; q += v[i] * v[i]; }
+    for (int i = 0; i < I; ++i) { v[i] = xr[i * 32 + lane]; q += v[i] * v[i]; }
 #pragma unroll
     for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
-    const float inv = 1.0f / sqrtf(q / E + eps);
+    const float inv = 1.0f / sqrtf(q / W + eps);
 #pragma unroll
-    for (int i = 0; i < 36; ++i) {
+    for (int i = 0; i < I; ++i) {
         const int c = i * 32 + lane;
-        y[(size_t) row * E + c] = __float2bfloat16_rn(v[i] * inv * w[c]);
+        y[(size_t) row * W + c] = __float2bfloat16_rn(clamp_val(v[i] * inv * w[c], out_lo, out_hi));
     }
 }
 
@@ -435,7 +454,6 @@ __global__ void to_bf16_k(const float* x, __nv_bfloat16* y, size_t count) {
 }
 
 // ---- the pooled tower -------------------------------------------------------------------------------------------------
-constexpr int PPAIRS = 36, PHALF = 18;   // rotated pairs a head, and a half's (one axis)
 
 // pool-order row -> patch row and column (cells of k x k patches)
 __device__ __forceinline__ void pool_pos(int t, int gx, int k, int& py, int& px) {
@@ -465,106 +483,123 @@ __global__ void pool_patch_rows_k(const uint8_t* rgb, int w, int gx, int k, __nv
     }
 }
 
+template <int W>
 __global__ void pool_embed_k(float* x, const float* tables, int gx, int k, int size) {
     const int t = blockIdx.x;
     int py, px;
     pool_pos(t, gx, k, py, px);
-    const float *cx = tables + (size_t) px * E, *cy = tables + ((size_t) size + py) * E;
-    for (int c = threadIdx.x; c < E; c += blockDim.x) x[(size_t) t * E + c] += cx[c] + cy[c];
+    const float *cx = tables + (size_t) px * W, *cy = tables + ((size_t) size + py) * W;
+    for (int c = threadIdx.x; c < W; c += blockDim.x) x[(size_t) t * W + c] += cx[c] + cy[c];
 }
 
+template <int HD>
 __global__ void rope_pool_k(float* tab, int n, int gx, int k, float theta) {
+    constexpr int PAIRS = HD / 2, HALF = PAIRS / 2;
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= n) return;
     int py, px;
     pool_pos(t, gx, k, py, px);
-    for (int j = 0; j < PPAIRS; ++j) {
-        const int f = j % PHALF;
-        const float inv = 1.0f / powf(theta, (float) (2 * f) / (float) PPAIRS);
-        const float th = (float) (j < PHALF ? px : py) * inv;
+    for (int j = 0; j < PAIRS; ++j) {
+        const int f = j % HALF;
+        const float inv = 1.0f / powf(theta, (float) (2 * f) / (float) PAIRS);
+        const float th = (float) (j < HALF ? px : py) * inv;
         float sn, cs;
         sincosf(th, &sn, &cs);
-        tab[((size_t) t * PPAIRS + j) * 2] = cs;
-        tab[((size_t) t * PPAIRS + j) * 2 + 1] = sn;
+        tab[((size_t) t * PAIRS + j) * 2] = cs;
+        tab[((size_t) t * PAIRS + j) * 2 + 1] = sn;
     }
 }
 
-// one block a row, a warp a (part, head) of the 48: the head's RMS over its 72 values, then q and k turned pair by pair
+// one block a row, a warp a (part, head): optional output clamp, head RMS over HD values, then q and k turned pair by pair
+template <int W, int HEADS, int HD, int HDP, bool BOUNDED>
 __global__ void qkv_normed_k(const float* g, const float* qn, const float* kn, const float* rope, __half* q, __half* k, __half* v,
-                             int n, float eps) {
-    __shared__ float hv[8][D];
+                             int n, float eps, ClampRange q_clamp, ClampRange k_clamp, ClampRange v_clamp) {
+    constexpr int PAIRS = HD / 2, HALF = PAIRS / 2;
+    __shared__ float hv[8][HD];
     const int t = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const float* r = g + (size_t) t * 3 * E;
-    const float* tr = rope + (size_t) t * PPAIRS * 2;
-    for (int item = warp; item < 3 * H; item += blockDim.x >> 5) {
-        const int part = item / H, hd = item % H;
-        const float* src = r + part * E + hd * D;
+    const float* r = g + (size_t) t * 3 * W;
+    const float* tr = rope + (size_t) t * PAIRS * 2;
+    for (int item = warp; item < 3 * HEADS; item += blockDim.x >> 5) {
+        const int part = item / HEADS, hd = item % HEADS;
+        const float* src = r + part * W + hd * HD;
+        const ClampRange cl = part == 0 ? q_clamp : part == 1 ? k_clamp : v_clamp;
         float ss = 0.f;
-        for (int d = lane; d < D; d += 32) ss += src[d] * src[d];
-        const float inv = 1.0f / sqrtf(warp_sum(ss) / D + eps);
+        for (int d = lane; d < HD; d += 32) {
+            const float sv = bounded<BOUNDED>(src[d], cl);
+            ss += sv * sv;
+        }
+        const float inv = 1.0f / sqrtf(warp_sum(ss) / HD + eps);
         const float* w = part == 0 ? qn : kn;
-        __half* dst = (part == 0 ? q : part == 1 ? k : v) + ((size_t) hd * n + t) * DP;
+        __half* dst = (part == 0 ? q : part == 1 ? k : v) + ((size_t) hd * n + t) * HDP;
         if (part == 2) {
-            for (int d = lane; d < D; d += 32) dst[d] = __float2half_rn(src[d] * inv);
+            for (int d = lane; d < HD; d += 32) dst[d] = __float2half_rn(bounded<BOUNDED>(src[d], cl) * inv);
             continue;
         }
-        for (int d = lane; d < D; d += 32) hv[warp][d] = src[d] * inv * w[d];
+        for (int d = lane; d < HD; d += 32) hv[warp][d] = bounded<BOUNDED>(src[d], cl) * inv * w[d];
         __syncwarp();
-        for (int d = lane; d < D; d += 32) {
-            const int half = d / PPAIRS, i = d % PPAIRS, j = half * PHALF + i % PHALF;   // the pair's table entry
+        for (int d = lane; d < HD; d += 32) {
+            const int half = d / PAIRS, i = d % PAIRS, j = half * HALF + i % HALF;   // the pair's table entry
             const float c = tr[2 * j], s = tr[2 * j + 1];
-            const float a = hv[warp][d], b = hv[warp][i < PHALF ? d + PHALF : d - PHALF];
-            dst[d] = __float2half_rn(i < PHALF ? a * c - b * s : a * c + b * s);
+            const float a = hv[warp][d], b = hv[warp][i < HALF ? d + HALF : d - HALF];
+            dst[d] = __float2half_rn(i < HALF ? a * c - b * s : a * c + b * s);
         }
         __syncwarp();
     }
 }
 
-// one warp a row: x += rms(g) * w
-__global__ void norm_residual_k(float* x, const float* g, const float* w, int n, float eps) {
+// one warp a row: x += rms(clamp(g)) * w
+template <int W>
+__global__ void norm_residual_k(float* x, const float* g, const float* w, int n, float eps, float g_lo, float g_hi) {
+    constexpr int I = W / 32;
     const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (row >= n) return;
-    const float* gr = g + (size_t) row * E;
-    float v[36], q = 0.f;
+    const float* gr = g + (size_t) row * W;
+    float v[I], q = 0.f;
 #pragma unroll
-    for (int i = 0; i < 36; ++i) { v[i] = gr[i * 32 + lane]; q += v[i] * v[i]; }
-    const float inv = 1.0f / sqrtf(warp_sum(q) / E + eps);
-    float* xr = x + (size_t) row * E;
+    for (int i = 0; i < I; ++i) { v[i] = clamp_val(gr[i * 32 + lane], g_lo, g_hi); q += v[i] * v[i]; }
+    const float inv = 1.0f / sqrtf(warp_sum(q) / W + eps);
+    float* xr = x + (size_t) row * W;
 #pragma unroll
-    for (int i = 0; i < 36; ++i) xr[i * 32 + lane] += v[i] * inv * w[i * 32 + lane];
+    for (int i = 0; i < I; ++i) xr[i * 32 + lane] += v[i] * inv * w[i * 32 + lane];
 }
 
-__global__ void gelu_gate_k(const float* g, __nv_bfloat16* y, size_t total, int f) {
+__global__ void gelu_gate_k(const float* g, __nv_bfloat16* y, size_t total, int f, ClampRange gate_clamp, ClampRange up_clamp,
+                            ClampRange out_clamp) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const size_t t = i / f;
     const int c = (int) (i - t * f);
     const float* r = g + t * 2 * f;
-    y[i] = __float2bfloat16_rn(gelu_tanh(r[c]) * r[f + c]);
+    const float gv = clamp_val(r[c], gate_clamp.lo, gate_clamp.hi);
+    const float uv = clamp_val(r[f + c], up_clamp.lo, up_clamp.hi);
+    y[i] = __float2bfloat16_rn(clamp_val(gelu_tanh(gv) * uv, out_clamp.lo, out_clamp.hi));
 }
 
 // one warp a pooled row: the k^2 patch rows summed in order, the mean scaled, standardised and RMS-normed
+template <int W>
 __global__ void pool_finish_k(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps) {
+    constexpr int I = W / 32;
     const int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x & 31;
     if (row >= m) return;
     const int kk = k * k;
-    const float* xr = x + (size_t) row * kk * E;
-    const float root = sqrtf((float) E);
-    float v[36], q = 0.f;
+    const float* xr = x + (size_t) row * kk * W;
+    const float root = sqrtf((float) W);
+    float v[I], q = 0.f;
 #pragma unroll
-    for (int i = 0; i < 36; ++i) {
+    for (int i = 0; i < I; ++i) {
         const int c = i * 32 + lane;
         float s = 0.f;
-        for (int p = 0; p < kk; ++p) s += xr[(size_t) p * E + c];
+        for (int p = 0; p < kk; ++p) s += xr[(size_t) p * W + c];
         v[i] = (s / (float) kk * root - bias[c]) * scale[c];
         q += v[i] * v[i];
     }
-    const float inv = 1.0f / sqrtf(warp_sum(q) / E + eps);
+    const float inv = 1.0f / sqrtf(warp_sum(q) / W + eps);
 #pragma unroll
-    for (int i = 0; i < 36; ++i) y[(size_t) row * E + i * 32 + lane] = __float2bfloat16_rn(v[i] * inv);
+    for (int i = 0; i < I; ++i) y[(size_t) row * W + i * 32 + lane] = __float2bfloat16_rn(v[i] * inv);
 }
 
 inline unsigned blocks(size_t total, int per) { return (unsigned) ((total + per - 1) / per); }
+inline bool has_bounds(const ClampRange& c) { return c.lo > -INFINITY || c.hi < INFINITY; }
 
 }  // namespace
 
@@ -583,10 +618,14 @@ void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, _
     qkv_epilogue_k<<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
 }
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
-                      int head_dim, float scale_log2, cudaStream_t s) {
-    const dim3 grid(blocks((size_t) (q_end - q_begin), BQ), H);
-    if (head_dim == 64) attention_k<64, 64><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
-    else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
+                      int head_dim, float scale_log2, cudaStream_t s, int heads, ClampRange out_clamp) {
+    const dim3 grid(blocks((size_t) (q_end - q_begin), BQ), heads);
+    if (head_dim == 64 && heads == 12)
+        attention_k<64, 64, 12><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2, out_clamp.lo, out_clamp.hi);
+    else if (head_dim == 64)
+        attention_k<64, 64, 16><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2, out_clamp.lo, out_clamp.hi);
+    else
+        attention_k<D, DP, H><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2, out_clamp.lo, out_clamp.hi);
 }
 void launch_bias_residual(float* x, const float* g, const float* bias, int n, int cols, cudaStream_t s) {
     bias_residual_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(x, g, bias, (size_t) n * cols, cols);
@@ -607,8 +646,10 @@ void launch_embed_finish_interp(float* x, const float* bias, const float* pos_ta
 void launch_qkv_plain(const float* g, const float* bias, __half* q, __half* k, __half* v, int n, cudaStream_t s) {
     qkv_plain_k<<<n, 256, 0, s>>>(g, bias, q, k, v, n);
 }
-void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s) {
-    rmsnorm_k<<<blocks(n, 4), 128, 0, s>>>(x, w, y, n, eps);
+void launch_rmsnorm(const float* x, const float* w, __nv_bfloat16* y, int n, float eps, cudaStream_t s, int cols,
+                    ClampRange out_clamp) {
+    if (cols == 768) rmsnorm_k<768><<<blocks(n, 4), 128, 0, s>>>(x, w, y, n, eps, out_clamp.lo, out_clamp.hi);
+    else rmsnorm_k<E><<<blocks(n, 4), 128, 0, s>>>(x, w, y, n, eps, out_clamp.lo, out_clamp.hi);
 }
 void launch_bias_gelu_erf(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s) {
     bias_gelu_erf_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
@@ -645,25 +686,42 @@ void launch_to_bf16(const float* x, __nv_bfloat16* y, size_t count, cudaStream_t
 void launch_pool_patch_rows(const uint8_t* rgb, int w, int gx, int k, __nv_bfloat16* rows, int n, cudaStream_t s) {
     if (n > 0) pool_patch_rows_k<<<n, 256, 0, s>>>(rgb, w, gx, k, rows);
 }
-void launch_pool_embed(float* x, const float* tables, int n, int gx, int k, int size, cudaStream_t s) {
-    if (n > 0) pool_embed_k<<<n, 128, 0, s>>>(x, tables, gx, k, size);
+void launch_pool_embed(float* x, const float* tables, int n, int gx, int k, int size, cudaStream_t s, int cols) {
+    if (n <= 0) return;
+    if (cols == 768) pool_embed_k<768><<<n, 128, 0, s>>>(x, tables, gx, k, size);
+    else pool_embed_k<E><<<n, 128, 0, s>>>(x, tables, gx, k, size);
 }
-void launch_rope_pool(float* tab, int n, int gx, int k, float theta, cudaStream_t s) {
-    if (n > 0) rope_pool_k<<<blocks(n, 128), 128, 0, s>>>(tab, n, gx, k, theta);
+void launch_rope_pool(float* tab, int n, int gx, int k, float theta, cudaStream_t s, int head_dim) {
+    if (n <= 0) return;
+    if (head_dim == 64) rope_pool_k<64><<<blocks(n, 128), 128, 0, s>>>(tab, n, gx, k, theta);
+    else rope_pool_k<D><<<blocks(n, 128), 128, 0, s>>>(tab, n, gx, k, theta);
 }
 void launch_qkv_normed(const float* g, const float* q_norm, const float* k_norm, const float* rope, __half* q, __half* k,
-                       __half* v, int n, float eps, cudaStream_t s) {
-    if (n > 0) qkv_normed_k<<<n, 256, 0, s>>>(g, q_norm, k_norm, rope, q, k, v, n, eps);
+                       __half* v, int n, float eps, cudaStream_t s, int cols, int heads, int head_dim, ClampRange q_clamp,
+                       ClampRange k_clamp, ClampRange v_clamp) {
+    if (n <= 0) return;
+    if (cols == 768 && heads == 12 && head_dim == 64)
+        qkv_normed_k<768, 12, 64, 64, true><<<n, 256, 0, s>>>(g, q_norm, k_norm, rope, q, k, v, n, eps, q_clamp, k_clamp, v_clamp);
+    else if (has_bounds(q_clamp) || has_bounds(k_clamp) || has_bounds(v_clamp))
+        qkv_normed_k<E, H, D, DP, true><<<n, 256, 0, s>>>(g, q_norm, k_norm, rope, q, k, v, n, eps, q_clamp, k_clamp, v_clamp);
+    else
+        qkv_normed_k<E, H, D, DP, false><<<n, 256, 0, s>>>(g, q_norm, k_norm, rope, q, k, v, n, eps, q_clamp, k_clamp, v_clamp);
 }
-void launch_norm_residual(float* x, const float* g, const float* w, int n, float eps, cudaStream_t s) {
-    if (n > 0) norm_residual_k<<<blocks(n, 4), 128, 0, s>>>(x, g, w, n, eps);
+void launch_norm_residual(float* x, const float* g, const float* w, int n, float eps, cudaStream_t s, int cols,
+                          ClampRange in_clamp) {
+    if (n <= 0) return;
+    if (cols == 768) norm_residual_k<768><<<blocks(n, 4), 128, 0, s>>>(x, g, w, n, eps, in_clamp.lo, in_clamp.hi);
+    else norm_residual_k<E><<<blocks(n, 4), 128, 0, s>>>(x, g, w, n, eps, in_clamp.lo, in_clamp.hi);
 }
-void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream_t s) {
-    if (n > 0) gelu_gate_k<<<blocks((size_t) n * f, 256), 256, 0, s>>>(g, y, (size_t) n * f, f);
+void launch_gelu_gate(const float* g, __nv_bfloat16* y, int n, int f, cudaStream_t s, ClampRange gate_clamp,
+                      ClampRange up_clamp, ClampRange out_clamp) {
+    if (n > 0) gelu_gate_k<<<blocks((size_t) n * f, 256), 256, 0, s>>>(g, y, (size_t) n * f, f, gate_clamp, up_clamp, out_clamp);
 }
 void launch_pool_finish(const float* x, const float* bias, const float* scale, __nv_bfloat16* y, int m, int k, float eps,
-                        cudaStream_t s) {
-    if (m > 0) pool_finish_k<<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
+                        cudaStream_t s, int cols) {
+    if (m <= 0) return;
+    if (cols == 768) pool_finish_k<768><<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
+    else pool_finish_k<E><<<blocks(m, 4), 128, 0, s>>>(x, bias, scale, y, m, k, eps);
 }
 
 }  // namespace basalt::vision
