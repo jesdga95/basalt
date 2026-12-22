@@ -769,12 +769,15 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     return slice * chunks * kSdsaMaxHeads * (sizeof(Part) + kSdsaHeadDim * sizeof(float)) + 256;
 }
 
-int sdsa_pass_rows(int limit, void* stream) {
+int sdsa_pass_rows(int limit, void* stream, int heads, KvFmt fmt, bool decouple_scores) {
     // One block per row. A few blocks in a last wave can cost nearly a full wave.
-    // Move them into the next pass when they share the last indexer tile with this wave.
-    const int wave = kRowBlocksPerSm * multiprocessors((cudaStream_t) stream);
+    // Move them into the next pass when they share the last indexer tile (or always when the attend loop is decoupled).
+    const int bsm = fmt == KvFmt::Bf16 ? kRowBlocksPerSm : (heads <= 8 ? 4 : 3);
+    const int wave = bsm * multiprocessors((cudaStream_t) stream);
     const int full = limit / wave * wave;
-    return full && (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
+    if (!full) return limit;
+    if (decouple_scores) return full;
+    return (full - 1) / kScoreRows == (limit - 1) / kScoreRows ? full : limit;
 }
 
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

@@ -51,7 +51,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
-    cold_window_ = rows == kSoloRows;   // exclude the wide shape until its graph is cached
+    window_cold_ = rows == kSoloRows;   // exclude the wide shape until its graph is cached
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
     bool ok = true;
@@ -64,7 +64,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
             const uint64_t key = single_window_graph_key(keys, ex->all_on_card(), head, rows);
             auto it = graphs_.find(key);
             if (it != graphs_.end()) {
-                cold_window_ = false;
+                window_cold_ = false;
                 ok = it->second.launch(stream_, err);
             } else if (direct_.insert(key).second || nocapture_.count(key) != 0) {   // a shape's first window runs direct, as does one whose graph found no device memory
                 embed_streams(m_.embedding(), w_.io, rows, g_.n_embd, w_.streams, stream_);
@@ -113,6 +113,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     }
     win_pos_ = pos0;
     win_rows_ = rows;
+    win_inplace_ = rows == 1;
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
@@ -157,9 +158,8 @@ void Session::bf16(const Work& work, const uint16_t* w, int64_t n_out, int64_t K
     bk::bf16_gemv_fp32_mmvf_multi(x, K, w, y, ld_y, K, n_out, rows, stream_);
 }
 
-// The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. A window leaves the kept state as it is and records its
-// rows; a prompt slice's rows are kept as they go. A batch window's products run over every row, the recurrence over each
-// segment's rows on its session's state and records.
+// The DeltaProduct of the rows' mixer inputs (w.xa) into w.upd. One row updates the kept state in place. Longer
+// windows record their rows for settlement. A batch runs products over every row and recurrence per segment.
 void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq, SnapshotRows cuts, bool packed, float* parallel) {
     const GdpShape& s = g_.gdp;
     const int E = g_.n_embd;
@@ -193,7 +193,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
             float* conv = wide ? w.conv : rec_conv_ + (size_t) b.state * kRows * cc;
             // A wide window retains the raw input and recomputes prepared rows only for a partial commit.
             gdp_conv_prep(w.proj, P, b.gdp.conv, cst, rows, s, conv, in, ab, abw, b.gdp.a_log, b.gdp.dt_bias, stream_);
-            gdp_scan(conv, ab, abw, st, gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);
+            gdp_scan(conv, ab, abw, st, rows == 1 ? st : gs_win_ + (size_t) b.state * sf, rows, s, w.go, stream_);   // one row: in place
         }
     } else {
         const bool split = cuts.root || cuts.earlier || cuts.nearby || cuts.interior;
@@ -331,7 +331,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         // Spend the pooled capacity only in the largest bucket, filling one complete 32-row score tile.
         const bool full = prompt_end && kb == (1 << 20) && nrows % 32 == 0;
         const int64_t cap = !full && w.xln == w.scores ? (1 << 24) : w.score_cap;
-        const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, cap / std::max<int64_t>(kb, 1)));
+        const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, cap / std::max<int64_t>(kb, 1)));
+        const int pass = !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
         // Each prompt chunk reuses the same index keys across score slices. Gather them into the unused
         // tail of the convolution buffer. Attention itself continues to read the original KV cells.
         SdsaCache index = sc;
@@ -343,7 +344,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             rows >= 2048 && pass % 32 == 0 && H == 4 && g_.idx_dim == kIdxDim && qd == 4096 &&
             row0 == 0 && nrows == rows && segs_.empty() && !use_q8 && w.att == w.conv && w.iq != w.qf &&
             g_.gdp.conv_cols() > qd && (size_t) rows * (g_.gdp.conv_cols() - qd) * sizeof(float) >=
-                                           ((size_t) prompt_end + 127) / 128 * 128 * kIdxRowBytes) {
+                                           idx_panel_key_bytes((int) prompt_end)) {
             panels = reinterpret_cast<uint32_t*>(w.conv + (size_t) rows * qd);
             idx_panels(sc, (int) prompt_end, w.qf, rows / 32 * 32, panels, w.iq, stream_);
         } else if (prompt_end > 262144 && prompt_end <= kb && kb <= 1048576 && rows == 4096 && pass == 32 &&
@@ -354,46 +355,42 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             index.cs = kIdxRowBytes;
             idx_gather(sc, (int) prompt_end, index.idx, stream_);
         }
-        // Scores may fit only 32 or 64 rows at long context. The selection
-        // buffer fits w.pass rows independently. Queue complete lists there
-        // and run many one-block attention rows together on the same stream.
         const bool screen = panels && kb == (1 << 20) && g_.top_k == 2048 && m_.slots() == 1 && !m_.experts()->peer();
-        int queued = 0;
-        for (int r0 = row0; r0 < row0 + nrows; r0 += pass) {   // the scores' scratch holds a pass
-            const int n = std::min(pass, row0 + nrows - r0);
-            const int64_t live = prompt_end - rows + r0 + n;
-            int32_t* selected = w.sel + (size_t) queued * g_.top_k;
-            const bool screened = screen && n == 32 &&
-                idx_panel_select(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, panels,
-                                 (int) live, w.scores, (int) kb, selected, w.top_scr, stream_);
-            if (!screened) {
-                if (panels && n % 32 == 0)
-                    idx_panel_scores(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, n, g_.top_k,
-                                     panels, (int) live, w.scores, kb, stream_);
-                else if (n == 32 && H == 4 && prompt_end && kb >= 524288 && segs_.empty())
-                    idx_scores_packed(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, g_.top_k,
-                                      index, kb, w.scores, w.iq, stream_);
-                else
-                    idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc, kb, w.scores,
-                               kb, stream_, fragments);
-                // Balance full prompt selection slices only. Captured windows keep the bucket.
-                const bool balance = (kb == 262144 && n == 64 && live <= 229376) ||
-                                     (kb == 524288 && n == 32) || (kb == 1048576 && (n == 16 || n == 32));
-                const int64_t bound = balance && live > kb / 2 && segs_.empty() ? live : kb;
-                idx_topk(w.scores, kb, pos + r0, n, g_.top_k, bound, selected, w.top_scr, stream_);
+        // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
+        // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
+        const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
+        for (int g0 = row0; g0 < row0 + nrows; g0 += group) {
+            const int gn = std::min(group, row0 + nrows - g0);
+            for (int r0 = g0; r0 < g0 + gn; r0 += pass) {   // the scores' scratch holds a pass
+                const int n = std::min(pass, g0 + gn - r0);
+                const int64_t live = prompt_end - rows + r0 + n;
+                int32_t* selected = w.sel + (size_t) (r0 - g0) * g_.top_k;
+                const bool screened = screen && n == 32 &&
+                    idx_panel_select(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, panels,
+                                     (int) live, w.scores, (int) kb, selected, w.top_scr, stream_);
+                if (!screened) {
+                    if (panels && n % 32 == 0)
+                        idx_panel_scores(w.iq + (size_t) r0 * kIdxDim, w.qw + (size_t) r0 * H, pos + r0, n, g_.top_k,
+                                         panels, (int) live, w.scores, kb, stream_);
+                    else if (n == 32 && H == 4 && prompt_end && kb >= 524288 && segs_.empty())
+                        idx_scores_packed(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, g_.top_k,
+                                          index, kb, w.scores, w.iq, stream_);
+                    else
+                        idx_scores(w.qf + (size_t) r0 * H * g_.idx_dim, w.qw + (size_t) r0 * H, pos + r0, n, H, g_.top_k, sc,
+                                   kb, w.scores, kb, stream_, fragments);
+                    // Balance full prompt selection slices only. Captured windows keep the bucket.
+                    const bool balance = (kb == 262144 && n == 64 && live <= 229376) ||
+                                         (kb == 524288 && n == 32) || (kb == 1048576 && (n == 16 || n == 32));
+                    const int64_t bound = balance && live > kb / 2 && segs_.empty() ? live : kb;
+                    idx_topk(w.scores, kb, pos + r0, n, g_.top_k, bound, selected, w.top_scr, stream_);
+                }
+                if (use_q8)
+                    sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
+                                     w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
             }
-            if (use_q8) {
-                sdsa_attend_q8_1(w.proj + (size_t) r0 * ld, ld, pos + r0, w.sel, n, g_.n_head, g_.top_k, scale, sc, kb,
-                                 w.attn_scr, static_cast<uint8_t*>(w.xq) + (size_t) r0 * q8_row_bytes, stream_);
-            } else {
-                const int first = r0 - queued;
-                queued += n;
-                const int left = row0 + nrows - r0 - n;
-                if (left && queued + std::min(pass, left) <= w.pass) continue;
-                sdsa_attend_rows(w.proj + (size_t) first * ld, ld, pos + first, w.sel, queued, g_.n_head,
-                                 g_.top_k, scale, sc, w.att + (size_t) first * qd, stream_);
-                queued = 0;
-            }
+            if (!use_q8)   // a prompt chunk: a block per row, no chunk scratch
+                sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g_.n_head, g_.top_k, scale, sc,
+                                 w.att + (size_t) g0 * qd, stream_);
         }
     };
     if (segs_.empty() || state == -1) {

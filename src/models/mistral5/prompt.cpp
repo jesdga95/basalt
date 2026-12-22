@@ -941,7 +941,7 @@ void PromptPath::experts(int l, const int32_t* ids, int rows, float* out, cudaSt
     }
     expert_products(g, eb_, reinterpret_cast<const unsigned long long*>(up_ptrs_ + (size_t) l * NE),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + (size_t) l * NE), xq_lat_, rows, ids, rows,
-                    (int64_t) rows * g.n_used, out, st, -1, m_.tier()->fmt(l).down_sectors, m_.tier()->sparse_down());
+                    (int64_t) rows * g.n_used, out, st, m_.tier()->sparse_down(), m_.tier()->fmt(l).down_sectors);
     if (staging_ && !hold_) {   // only the last chunk releases the layer's staging
         require_stage(cudaEventRecord(done_[l & 1], st));
         if (l + 2 < g.n_moe) issue(l + 2);
@@ -957,7 +957,7 @@ void PromptPath::run_group(int l, int rows, float* out, int32_t* plan, int block
     group.blk = plan;
     expert_products(g, group, reinterpret_cast<const unsigned long long*>(up_ptrs_ + offset),
                     reinterpret_cast<const unsigned long long*>(dn_ptrs_ + offset), xq_lat_, rows, nullptr, rows,
-                    (int64_t) rows * g.n_used, out, st, blocks, m_.tier()->fmt(l).down_sectors, m_.tier()->sparse_down());
+                    (int64_t) rows * g.n_used, out, st, m_.tier()->sparse_down(), m_.tier()->fmt(l).down_sectors, nullptr, blocks);
 }
 
 void PromptPath::finish_experts(int l, int rows, float* out, cudaStream_t st) {

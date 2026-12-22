@@ -309,15 +309,21 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     // A full series can use the model's lookup window. Only the short copy extensions use WideVerify.
     const int64_t remaining = std::min<int64_t>(room, sl.max_new - sl.produced);
     const int copy_cap = (int) std::min<int64_t>({remaining, s.max_lookup_window(), WideVerify::kRows});
+    const bool greedy = sp.greedy || sp.temperature <= 0.0f;
     const bool guarded = sl.guard && sl.guard->on();
     const int lookup = basalt::spec::SuffixDrafter::lookup_rows(most, s.max_lookup_window(), remaining,
-                                                               sp.greedy || sp.temperature <= 0.0f, guarded);
-    const bool solo_copy = lone_round && bs.size() == 1 && !o.reproducible && !w.confident &&
+                                                               greedy, guarded);
+    const bool solo_copy = o.gpus.cards.size() == 1 && lone_round && bs.size() == 1 && !o.reproducible && !w.confident &&
                            plain_copy(sl, s) && verify_plain_ids(sl, sp);
     const bool forecast = solo_copy && !sl.n_dr && sl.produced >= 24 && copy_cap >= 8;
     if (sl.sfx && most >= 2) {
-        const int series = lookup > most ? series_window(*sl.sfx, (size_t) sl.produced, lookup, sl.sbuf.data(),
-                                                        sl.dr, sl.n_dr, forecast) : 0;
+        const int extra = lone_round && greedy && !guarded
+            ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
+        const int rows = extra > lookup && extra <= remaining ? extra : lookup;
+        if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
+        int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, forecast) : 0;
+        // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
+        if (rows > lookup && series + 1 != rows) series = 0;
         if (series > 0) {
             w.T = series + 1;
             w.from_sfx = true;
@@ -431,7 +437,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     }
     // A series can stop anywhere between 16 and 32. Trim only its suffix,
     // before building the sampler history, request and accounting.
-    if (T > WideVerify::kRows / 2 && T <= WideVerify::kRows && s.max_window() == 4 && !o.reproducible) {
+    if (o.gpus.cards.size() == 1 && T > WideVerify::kRows / 2 && T <= WideVerify::kRows && s.max_window() == 4 && !o.reproducible) {
         const bool low_ram = basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Ok;
         w.T = T = std::min(T, sl.wide_verify.rows(sl.windows, low_ram));
     }
@@ -611,6 +617,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     sl.drafts_offered += T - 1;
     sl.drafts_accepted += std::max(0, emit_a);
     ++sl.windows;
+    // A short tail after a shared round cannot amortize a new solo graph.
+    sl.solo_windows = lone_round ? sl.solo_windows + 1 : 0;
     std::string line = emit_a >= 0 ? ("BT " + std::to_string(b)) : std::string();
     const char* fin = nullptr;
     const int64_t sent0 = sl.produced;
@@ -674,7 +682,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             w.want = 0;
         }
     }
-    if (w.want > 0 && lone_round && bs.size() == 1 && !o.reproducible && sl.produced >= 24 &&
+    if (w.want > 0 && o.gpus.cards.size() == 1 && lone_round && bs.size() == 1 && !o.reproducible && sl.produced >= 24 &&
         plain_copy(sl, s) && verify_plain_ids(sl, slot_sampling[(size_t) b])) {
         const int bound = s.window_limit(sl.p);
         const int cap =

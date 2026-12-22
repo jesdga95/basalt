@@ -212,19 +212,20 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 }
 
 // The prompt path's room back to the tier, before windows decode.
-bool Session::prompt_end(std::string& err) { return prompt_->end(stream_, err); }
+bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
 // A staged pass still has a substantial transfer cost even when only nonempty experts are required.
 // Retain the original crossover and the same prompt arithmetic on each side of the boundary.
 int Session::chunk_from() const {
     constexpr int kCopiedFrom = 320;
-    return m_.experts()->off_card() ? kCopiedFrom : 2 * kRows;
+    return m_.experts_off() ? kCopiedFrom : 2 * kRows;
 }
 
 // The bytes the expert copies a lend closed need to open again, before a read that runs as chunks: the server's idle
 // conversations leave VRAM for them first (pool_yield_read). Otherwise the conversations a burst of requests left
 // beside the card keep its room, and every later prompt reads in windows. 0 while a read holds the copies.
 uint64_t Session::prompt_room_wanted(int64_t tokens) {
+    if (m_.tp2()) return 0;   // the tensor pair's prompt borrows from its expert store as it begins
     if (tokens <= chunk_from() || prompt_->began()) return 0;
     size_t free_b = 0, total_b = 0;
     if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
@@ -237,7 +238,7 @@ uint64_t Session::prompt_room_wanted(int64_t tokens) {
 // A full single-user part, with a safe chunk tail even on a narrow plan.
 // Leave shorter tails and explicit reproducibility on the usual split path.
 bool Session::prefill_checkpoint(int64_t pos, int64_t end) const {
-    return m_.slots() == 1 && g_.gdp.conv > 1 && g_.gdp.conv - 1 <= kRows &&
+    return document_checkpoints() && g_.gdp.conv > 1 && g_.gdp.conv - 1 <= kRows &&
            g_.gdp.heads * (1 + g_.gdp.n) % 4 == 0 &&
            end >= 4096 && end <= 49152 && end % 4096 > 320 && pos < end &&
            pos >= end - 128 && pos % 4096 >= g_.gdp.conv - 1;
@@ -251,6 +252,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (model::Result b = ensured(r.pos + r.n_tokens); !b.ok()) return b;
     std::string err;
     stale_ = true;   // until the rows are in (an error or an exception leaves it set)
+    if (m_.tp2()) {
+        if (!prefill_tp2(r, err)) return {model::Status::Error, "mistral5: " + err};
+        return {};
+    }
     struct StopScope {
         const std::function<bool()>*& p;
         ~StopScope() { p = nullptr; }
@@ -393,6 +398,7 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
 // The picture's rows read as a prompt's tokens are: chunks, a short block in windows.
 model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
                                           const model::PrefillCallbacks&) {
+    if (m_.tp2()) return {model::Status::NotImplemented, "mistral5: --gpu-mode tensor reads no picture rows"};
     if (stale_ && pos > 0) return stale();
     if (n_rows < 1) return {model::Status::Error, "mistral5: a picture of no rows"};
     if (pos + n_rows > m_.context()) return {model::Status::Refused, "mistral5: the prompt runs past the context"};

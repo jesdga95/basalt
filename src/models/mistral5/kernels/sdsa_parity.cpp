@@ -64,8 +64,7 @@ std::vector<int32_t> cpu_topk_ref(const float* scores, int64_t n, int top_k) {
 }
 
 void test_idx_scores_parity(cudaStream_t st) {
-    constexpr int kH = 4, kTop = 2048;
-    constexpr int n_keys = 4096, n_wide = 32;
+    constexpr int kH = 4, kTop = 2048, n_keys = 4096, n_wide = 32;
     auto q_raw = rnd((size_t) n_wide * kH * kIdxDim, -2.f, 2.f, 101);
     auto kw_raw = rnd((size_t) n_keys * (kIdxDim + kH), -2.f, 2.f, 102);
     auto kn = rnd(kIdxDim, 0.5f, 1.5f, 103);
@@ -73,26 +72,19 @@ void test_idx_scores_parity(cudaStream_t st) {
     std::vector<int32_t> kpos((size_t) n_keys);
     std::iota(kpos.begin(), kpos.end(), 0);
 
-    SdsaCache cache{};
-    cache.fmt = KvFmt::Fp8;
+    SdsaCache cache{}, strided{};
+    cache.fmt = strided.fmt = KvFmt::Fp8;
     cache.idx = zeros<uint8_t>((size_t) n_keys * kIdxRowBytes);
-    const int64_t strided_cs = 720;
-    SdsaCache strided{};
-    strided.fmt = KvFmt::Fp8;
-    strided.cs = strided_cs;
-    strided.idx = zeros<uint8_t>((size_t) n_keys * strided_cs);
+    strided.cs = 720;
+    strided.idx = zeros<uint8_t>((size_t) n_keys * strided.cs);
 
-    float* d_kw = dev(kw_raw);
-    float* d_kn = dev(kn);
-    float* d_kb = dev(kb);
+    float *d_kw = dev(kw_raw), *d_kn = dev(kn), *d_kb = dev(kb);
     int32_t* d_kpos = dev(kpos);
     float* d_q = dev(q_raw);
     float* d_qf = zeros<float>((size_t) n_wide * kH * kIdxDim);
     float* d_qw = zeros<float>((size_t) n_wide * kH);
-    idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, cache, nullptr,
-                nullptr, st);
-    idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, (int) n_keys, 0, 0.04419417f, strided, nullptr,
-                nullptr, st);
+    for (const auto& c : {cache, strided})
+        idx_prepare(nullptr, d_kw, kIdxDim + kH, d_kn, d_kb, 1e-6f, d_kpos, n_keys, 0, 0.04419417f, c, nullptr, nullptr, st);
 
     std::vector<int32_t> qpos((size_t) n_wide);
     for (int r = 0; r < n_wide; ++r) qpos[(size_t) r] = r == 0 ? 3500 : (r == 2 ? 1500 : 2100 + r * 60);
@@ -701,7 +693,8 @@ void test_attend_and_q8_parity(cudaStream_t st) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
             } else {
-                const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+                float sc[4];
+                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
                 for (int d = 0; d < kSdsaHeadDim; ++d) {
                     const uint8_t c = row[part * kSdsaHeadDim + d];
                     const double raw = fmt == KvFmt::Fp8 ? (double) host_e4m3(c) : (double) (int8_t) c;
@@ -804,7 +797,8 @@ void test_attend_h8_parity(cudaStream_t st) {
                 const uint16_t* bp = reinterpret_cast<const uint16_t*>(row) + part * kSdsaHeadDim;
                 for (int d = 0; d < kSdsaHeadDim; ++d) out_v[d] = (double) host_bf16(bp[d]);
             } else {
-                const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+                float sc[4];
+                std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
                 for (int d = 0; d < kSdsaHeadDim; ++d) {
                     const uint8_t cd = row[part * kSdsaHeadDim + d];
                     out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(cd) : (double) (int8_t) cd) * (double) sc[part * 2 + (d >= 128)];
@@ -923,7 +917,9 @@ void test_attend_stress(cudaStream_t st) {
         kv_store(dk, dv, kSdsaHeadDim, d_all, (int) n_keys, c, st);
         const auto hkv = host(c.kv, (size_t) n_keys * kv_row_bytes(fmt)); const size_t rb = kv_row_bytes(fmt);
         auto dec = [&](int64_t key, int part, double out_v[kSdsaHeadDim]) {
-            const uint8_t* row = hkv.data() + (size_t) key * rb; const float* sc = reinterpret_cast<const float*>(row + 2 * kSdsaHeadDim);
+            const uint8_t* row = hkv.data() + (size_t) key * rb;
+            float sc[4];
+            std::memcpy(sc, row + 2 * kSdsaHeadDim, sizeof(sc));
             for (int d = 0; d < kSdsaHeadDim; ++d)
                 out_v[d] = (fmt == KvFmt::Fp8 ? (double) host_e4m3(row[part * kSdsaHeadDim + d]) : (double) (int8_t) row[part * kSdsaHeadDim + d]) * (double) sc[part * 2 + (d >= 128)];
         };
@@ -969,6 +965,7 @@ void test_attend_stress(cudaStream_t st) {
 }
 
 #include "sdsa_parity_panels.inc"
+#include "sdsa_parity_tiny.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -991,6 +988,7 @@ int main(int argc, char** argv) {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
         test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
+        test_attend_tiny_weights(st);
         if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");

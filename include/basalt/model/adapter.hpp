@@ -349,6 +349,10 @@ public:
     virtual int max_window() const { return 1; }
     /// Rows the session can verify from an exact history match. Neural draft storage still uses max_window().
     virtual int max_lookup_window() const { return max_window(); }
+    /// The count of consecutive solo windows resets on a shared round. Other totals span the request.
+    struct SeriesHistory { int64_t windows, solo_windows, offered, accepted; };
+    /// A lone slot may borrow otherwise idle rows for a complete series proposal. Zero keeps the usual lookup limit.
+    virtual int solo_series_rows(const SeriesHistory&) const { return 0; }
     /// A solo slot may take drafts from the request that drew its first token in this session.
     virtual bool draft_on_admission() const { return false; }
     /// Whether a fully verified greedy series of this width can save the next neural draft pass.

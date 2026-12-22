@@ -82,10 +82,17 @@ int run_case(const Case& c, cudaStream_t s, bool bench) {
     ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "up");
     k::native_quantize_q8_1(dx, xq, NIN, TM, s);
     ck(cudaStreamSynchronize(s), "quantize");
-    if (!k::qsa_qproj_half_supported(c.type, dw, NIN, NOUT)) {
+    // Wider windows use the full projection, which tiles its columns.
+    for (int cols : {0, TM + 1, 16, 32}) {
+        if (k::qsa_qproj_half_supported(c.type, dw, NIN, NOUT, cols)) {
+            std::printf("%s: split projection accepted %d columns\n", c.name, cols);
+            ++fails;
+        }
+    }
+    if (!k::qsa_qproj_half_supported(c.type, dw, NIN, NOUT, TM)) {
         std::printf("%-7s not taken by the halves (dense_tc does not tile this shape)\n", c.name);
         cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(yref); cudaFree(yh);
-        return 0;
+        return fails;
     }
     // the double reference: dequantized rows times the q8_1 columns' values
     std::vector<uint8_t> hq(qcol * TM);

@@ -450,7 +450,12 @@ __global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict
     bk::pdl_wait();
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;   // n is a multiple of 32: only whole warps return
-    const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f), r = v * v;
+    const float xi = x[i];
+    float r = 0.0f;
+    if (xi > 0.0f) {
+        const float v = fmaxf(cap * tanhf(xi / cap), 0.0f);
+        r = v * v;
+    }
     if constexpr (!CodesOnly) y[i] = r;
     q8_1_put(r, yq, i);
 }
