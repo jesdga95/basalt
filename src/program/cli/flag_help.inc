@@ -32,6 +32,8 @@
 "  --kv-disk DIR        disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\n"
 "                       holding the full K/V in RAM (requires --kv int8, explicit --kv-resident N\n"
 "                       above the window's minimum, single active conversation)\n"
+"  --kv-host-vmm        back the global layers' elastic KV cache cells with NVIDIA host NUMA VMM\n"
+"                       (pinned host RAM mapped into the GPU) instead of VRAM\n"
 "  --serve              stay resident and take requests on stdin (the server's mode)\n"
 "  --exp NAME=VALUE[,...]  diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\n"
 "                       logits on stderr; beside_loan=1 makes a prompt read beside decoding slots\n"
