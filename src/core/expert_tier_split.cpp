@@ -2,6 +2,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/memory.hpp"
