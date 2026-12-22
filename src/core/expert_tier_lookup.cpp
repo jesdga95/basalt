@@ -435,6 +435,102 @@ void ExpertTier::finish_cpu() {
     }
 }
 
+bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err) {
+    if (!await_reads(err)) return false;
+    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
+    const size_t base = (size_t) layer * n_expert_;
+    read_layer_ = layer;
+    blobs_.clear();
+    for (int i = 0; i < k; ++i) {
+        reading[i] = false;
+        const int e = ids[i];
+        if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (!peers_.empty() && peer_blob(layer, e))) {
+            for (int j = 0; j < i; ++j) {
+                if (!reading[j] || ids[j] != e) continue;
+                reading[i] = true;
+                read_index_[i] = read_index_[j];
+                break;
+            }
+            continue;
+        }
+        int32_t slot;
+        if (!vacant_ram_.empty() && !vacant_ram_[(size_t) layer].empty()) {
+            slot = vacant_ram_[(size_t) layer].back();
+            vacant_ram_[(size_t) layer].pop_back();
+        } else {
+            const int v = core::policy::pick_victim(&ram_idx_[base], &stamp_[base], n_expert_, ids, k);
+            if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
+            slot = ram_idx_[base + v];
+            ram_idx_[base + v] = -1;
+        }
+        ram_idx_[base + e] = slot;
+        const auto read = (int) blobs_.size();
+        read_index_[i] = read;
+        read_experts_[read] = e;
+        blobs_.push_back({blob_off_at(layer, e), blob_bytes_at(layer, e),
+                          ram_[(size_t) layer] + (size_t) slot * el.blob_bytes, &read_states_[read]});
+        reading[i] = true;
+    }
+    if (blobs_.empty()) return true;
+    read_ += (int64_t) blobs_.size();
+    reads_.start(blobs_);
+    return true;
+}
+
+bool ExpertTier::await_reads(std::string& err) {
+    if (reads_.wait(err)) return true;
+    // A failed blob may have partially overwritten its place. Invalidate its mapping after the whole batch settles.
+    if (vacant_ram_.empty()) vacant_ram_.resize((size_t) n_layers_);
+    for (size_t i = 0; i < blobs_.size(); ++i) {
+        if (read_states_[i].load(std::memory_order_acquire) == FileReads::State::Ready) continue;
+        int32_t& slot = ram_idx_[(size_t) read_layer_ * n_expert_ + read_experts_[i]];
+        vacant_ram_[(size_t) read_layer_].push_back(slot);
+        slot = -1;
+    }
+    return false;
+}
+
+bool ExpertTier::run_reading_cpu(int layer, const float* x, const Lookup& lk, const int* start, const int* tok,
+                                 const int* row, float* rows, std::string& err) {
+    bool dispatched[kMaxK] = {};
+    Lookup sub = lk;
+    for (;;) {
+        const FileReads::ReadState* first_pending = nullptr;
+        bool any_ready = false;
+        for (int i = 0; i < lk.k; ++i) {
+            sub.reading[i] = false;
+            if (!lk.reading[i] || dispatched[i]) continue;
+            const auto& state = read_states_[read_index_[i]];
+            switch (state.load(std::memory_order_acquire)) {
+                case FileReads::State::Pending:
+                    if (!first_pending) first_pending = &state;
+                    break;
+                case FileReads::State::Ready:
+                    sub.reading[i] = true;
+                    any_ready = true;
+                    break;
+                case FileReads::State::Failed:
+                    (void) await_reads(err);
+                    return false;
+            }
+        }
+        if (!any_ready) {
+            if (!first_pending) break;
+            if (!reads_.wait_one(*first_pending, err)) {
+                (void) await_reads(err);
+                return false;
+            }
+            continue;
+        }
+        for (int i = 0; i < lk.k; ++i)
+            if (sub.reading[i]) dispatched[i] = true;
+        if (start) start_cpu_rows(layer, x, sub, start, tok, row, rows, /*reading=*/true);
+        else start_cpu(layer, x, sub, rows, /*reading=*/true);
+        finish_cpu();
+    }
+    return await_reads(err);
+}
+
 int32_t ExpertTier::oldest_slot(int layer, bool homes_too, uint64_t& best, uint64_t need_bytes) const {
     int32_t slot = -1;
     best = ~0ull;
