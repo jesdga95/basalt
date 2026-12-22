@@ -26,23 +26,36 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     std::string err;
     const cudaStream_t ps = r.beside ? sh_->prompt.beside_stream() : stream_;
     if (r.beside) cudaStreamSynchronize(stream_);   // after the session's own work
-    const int64_t stop = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
+    const int64_t end = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0);
+    const bool pipeline = !r.beside && !r.between && split_ahead(m_.pack(), m_.cut(), m_.has_drafter());
+    bool staged = false;
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
-        if (r.stop && r.stop()) break;
+        // Drain a chunk already started on the first card, but never start another after a stop.
+        const bool halt = r.stop && r.stop();
+        if (halt && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         if ((at + n - 1) % kChunk >= kRows) {   // the prompt path
-            const bool drafted = ds_ && draft_reaches(*ds_, at, n, stop);
-            const bool kv_only = at + n < stop;
+            const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
+            const bool kv_only = at + n < end;
+            const int left = r.n_tokens - t0 - n;
+            const int next = pipeline && !halt && left > kRows ? std::min(kChunk, left) : 0;
             try {
-                if (m_.cut().split()) split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only);
+                if (m_.cut().split())
+                    split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next,
+                                 next > 0 && ds_ && draft_reaches(*ds_, at + n, next, end), at + n + next < end);
                 else sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, -1, drafted, kv_only);
+                staged = next > 0;
+                if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps, staged);
+                else if (ds_) note_skip(*ds_, at, n);
             } catch (const std::exception& e) {
+                if (pipeline) {
+                    cudaStreamSynchronize(ps);
+                    split_sync();
+                }
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
-            if (drafted) sh_->prompt.draft_commit(*ds_, n, at, ps);
-            else if (ds_) note_skip(*ds_, at, n);
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
@@ -67,6 +80,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
         }
+        if (halt) break;
     }
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the prompt failed"};
     stale_ = false;

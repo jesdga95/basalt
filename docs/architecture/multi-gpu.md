@@ -199,7 +199,8 @@ Model-specific peer behaviour worth knowing when extending:
   state on its card.
 - **Muse Glimmer** split: a window runs one graph per card, the fp32 residual and the next layer's bf16 input crossing in
   mapped page-locked memory, the final-normed rows back to the main card for the head; a prompt chunk or a picture runs each
-  card's prompt path in turn. Its window products plan by the main card's SM count and a later card's prompt products run the
+  card's prompt path in turn. For a two-card NVFP4 text prompt, the main card can start the next chunk as soon as the
+  second has taken its input. A stop drains that chunk and reports the completed rows. Its window products plan by the main card's SM count and a later card's prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs

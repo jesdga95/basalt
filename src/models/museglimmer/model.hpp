@@ -44,6 +44,16 @@ constexpr bool tap_after(int l) {
     return false;
 }
 
+// Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
+// the others in its unused projection matrix. A split with STQ needs the main card's second sum buffer for layer inputs.
+inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
+    if (pack.has_stq || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (!draft) return true;
+    int taps = 0;
+    for (int l : kTapLayers) taps += l >= cut.begin(1);
+    return (taps - 1) * kChunk <= pack.geo.n_embd;
+}
+
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale.
 struct Mat {
     const uint8_t* w = nullptr;
