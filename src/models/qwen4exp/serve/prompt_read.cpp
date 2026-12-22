@@ -242,6 +242,10 @@ void Engine::copy_loan_batches(const std::vector<const uint8_t*>& blobs) {
 
 bool Engine::finish_loan_return(bool wait, std::string& e) {
     LoanReturn& job = loan_return_;
+    if (wait && o.batch > 1 && !job.failed.empty()) {
+        e = "expert loan return failed: " + job.failed;
+        return false;
+    }
     if (!job.state.active() && !job.residency_pending) return true;
     const basalt::core::OnDevice on(0);
     cudaError_t upload_error = cudaSuccess;
@@ -265,6 +269,7 @@ bool Engine::finish_loan_return(bool wait, std::string& e) {
             const std::string& copy_error = job.copy_error.empty() ? events.error : job.copy_error;
             copy_failed = !copy_error.empty();
             copy_error_text = copy_error;
+            if (copy_failed) job.failed = copy_error;
             if (!copy_error.empty() || upload_error != cudaSuccess) {
                 basalt::log::warn("basalt batch", "async loan return: %zu/%zu slots landed; copies: %s; residency: %s",
                                   *restored, total, copy_error.empty() ? "ok" : copy_error.c_str(),
