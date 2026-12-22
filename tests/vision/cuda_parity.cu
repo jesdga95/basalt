@@ -106,6 +106,7 @@ void test_attention() {
         const int DPh = Dh == 72 ? 80 : 64, W = H * Dh;
         std::printf("attention (fp16 q,k,v, 16 heads x %d, full, bf16 out)\n", Dh);
         const float scale_log2 = (1.0f / std::sqrt((float) Dh)) * 1.4426950408889634f;
+        double max_abs = 0, max_rel = 0;
         for (int n : {1, 5, 64, 100, 1000, 4096}) {
             std::vector<__half> q((size_t) H * n * DPh, to_half(0)), k = q, v = q;
             std::vector<double> qd((size_t) H * n * Dh), kd = qd, vd = qd;
@@ -153,6 +154,9 @@ void test_attention() {
                         for (int u = 0; u < n; ++u) acc += sc[u] * vd[((size_t) h * n + u) * Dh + d];
                         ref.push_back(acc / sum);
                         got.push_back(__bfloat162float(o1[(size_t) t * W + h * Dh + d]));
+                        const double err = std::fabs(got.back() - ref.back());
+                        max_abs = std::max(max_abs, err);
+                        if (ref.back() != 0) max_rel = std::max(max_rel, err / std::fabs(ref.back()));
                     }
                 }
             }
@@ -162,6 +166,7 @@ void test_attention() {
             if (!same) ++g_fail;
             cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout);
         }
+        std::printf("  attention d=%d vs FP64: max abs %.3e relative %.3e\n", Dh, max_abs, max_rel);
         for (int n : {1024, 4096, 16384}) {
             std::vector<__half> z((size_t) H * n * DPh, to_half(0.5f));
             __half *dq = dev(z), *dk = dev(z), *dv = dev(z);
