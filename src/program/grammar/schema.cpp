@@ -25,6 +25,8 @@ std::string join(const std::vector<std::string>& v, const std::string& sep) {
     return o;
 }
 
+bool read_json(const std::string& text, JsonValue& v, std::string& err) { return JsonReader::parse(text, v, err); }
+
 // Follows local $ref links ("#/a/b") to the schema they name; null if one does not resolve.
 const JsonValue* deref(const JsonValue* root, const JsonValue* s) {
     for (int guard = 0; s && s->is(Type::Object) && guard < 32; ++guard) {
@@ -64,7 +66,7 @@ const JsonValue* deref(const JsonValue* root, const JsonValue* s) {
 
 std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err, const std::string& header) {
     JsonValue schema;
-    if (!JsonReader::parse(schema_json, schema, err)) return "";
+    if (!read_json(schema_json, schema, err)) return "";
     try {
         const SchemaDocument doc = build_schema_document(schema);
         if (header.empty()) return schema_document_to_gbnf(doc);
@@ -482,18 +484,15 @@ bool flatten_union(const JsonValue* params, JsonValue& out) {
 void mark_any_order_node(SchemaNode& node) {
     if ((node.kind == SchemaNode::Object || node.kind == SchemaNode::AllOf) && !node.keys_in_order)
         node.keys_any_order = true;
-    for (auto& prop : node.properties)
-        if (prop.schema) mark_any_order_node(*prop.schema);
+    for (auto& prop : node.properties) if (prop.schema) mark_any_order_node(*prop.schema);
     if (node.additional_properties) mark_any_order_node(*node.additional_properties);
     if (node.items) mark_any_order_node(*node.items);
-    for (auto& child : node.children)
-        if (child) mark_any_order_node(*child);
+    for (auto& child : node.children) if (child) mark_any_order_node(*child);
 }
 
 void mark_any_order(SchemaDocument& doc) {
     if (doc.root) mark_any_order_node(*doc.root);
-    for (auto& kv : doc.refs)
-        if (kv.second) mark_any_order_node(*kv.second);
+    for (auto& kv : doc.refs) if (kv.second) mark_any_order_node(*kv.second);
 }
 
 ToolForm g_tool_form;
@@ -509,7 +508,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         return "";
     }
     JsonValue tools;
-    if (!JsonReader::parse(tools_json, tools, err)) return "";
+    if (!read_json(tools_json, tools, err)) return "";
     if (!tools.is(Type::Array) || tools.items.empty()) {
         err = "tools: expected a non-empty array";
         return "";
@@ -857,7 +856,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     if (!opt.answer_schema.empty()) {
         c.set_excluded_string_tag("");   // answer JSON is not wrapped in a tool parameter closing tag
         JsonValue answer;
-        if (!JsonReader::parse(opt.answer_schema, answer, err)) return "";
+        if (!read_json(opt.answer_schema, answer, err)) return "";
         try {
             SchemaDocument d = build_schema_document(answer);
             const std::string& header = reply_form().answer_header;
@@ -897,7 +896,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
     err.clear();
     RequestGrammar out;
     JsonValue req;
-    if (!JsonReader::parse(grammar_json, req, err)) return out;
+    if (!read_json(grammar_json, req, err)) return out;
     const JsonValue* kind = req.is(Type::Object) ? req.get("kind") : nullptr;
     if (!kind || !kind->is(Type::String)) {
         err = "grammar: missing kind";
