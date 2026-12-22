@@ -411,7 +411,12 @@ int main() {
         CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 0}}, 1, 0, blob, row_b, row_b, 2) == 2);
         CHECK(cpu_prefill_take(shared, {{1, 1}, {1, 1}}, 1, 0, blob, row_b, row_b, 2) == 1);
 
-        // 7. Invalid rates return 0 cleanly.
+        // 7. Compute-bound large chunk (PCIe bytes already hidden behind GPU compute) returns 0 even with conservative rows0.
+        std::vector<CpuExpertRows> ram_8k(149, {120, 40});
+        CHECK(cpu_prefill_take(r, ram_8k, /*main_rows=*/28400, /*main_bytes=*/0.0, /*blob=*/3.5e6,
+                               row_b, row_b, 12288) == 0);
+
+        // 8. Invalid rates return 0 cleanly.
         CpuPrefillRates bad{};
         CHECK(cpu_prefill_take(bad, ram_short, 4000, 0.0, blob, row_b, row_b, 12288) == 0);
     }

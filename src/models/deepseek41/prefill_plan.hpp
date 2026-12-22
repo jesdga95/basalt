@@ -458,6 +458,11 @@ inline int cpu_prefill_take(const CpuPrefillRates& r, const std::vector<CpuExper
     int64_t taken = 0;
     double cpu_compute = 0.0;
     for (size_t k = 1; k <= max_k; ++k) {
+        // Offloading a RAM expert to the CPU only helps while H2D bytes limit the GPU. Once PCIe is already
+        // hidden behind GPU compute, moving more rows risks stalling finish_share() behind CPU compute and return H2D.
+        const double prev_bytes = main_bytes + (double) (N - (k - 1)) * blob;
+        const int64_t prev_rows = main_rows + (all - taken);
+        if (prev_bytes / r.link0 <= (double) prev_rows / r.rows0) break;
         const auto& expert = ram_rows[k - 1];
         const int64_t c = expert.pairs;
         if (taken + c > max_cpu_rows) break;
