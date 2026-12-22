@@ -163,7 +163,7 @@ __global__ void __launch_bounds__(kDmThreads) dm_route_kernel(DmRouteArgs a) {
             *(volatile uint32_t*) a.peer_seq_m = a.ring | (uint32_t) a.n_tok << 16 | (s_npeer > 0 ? 1u << 28 : 0u) |
                                                  (a.rows ? 1u << 29 : 0u);
             dm_xring_doorbells(a, s_nx);
-            *(volatile uint32_t*) a.host_seq_m = a.ring;
+            doorbell_store_release(a.host_seq_m, a.ring);
             __threadfence_system();
         }
     }
@@ -180,7 +180,7 @@ __global__ void dm_wait_kernel(const DmPlan* plan, const volatile uint32_t* peer
         return;
     }
     if (plan->counts[2] > 0 && (trigger & 2) == 0) while (*peer_done < ring) spin_pause();
-    if (plan->counts[3] > 0) while (*host_flag < ring) spin_pause();
+    if (plan->counts[3] > 0) while (doorbell_load_relaxed(host_flag) < ring) spin_pause();
     __threadfence_system();
     pdl_wait();   // started during the down kernel: its rows are complete once this returns
 }

@@ -8,7 +8,7 @@ namespace basalt::kernels {
 
 using DoorbellWord = cuda::atomic_ref<uint32_t, cuda::thread_scope_system>;
 
-__device__ __forceinline__ uint32_t doorbell_load_relaxed(const uint32_t* word) {
+__device__ __forceinline__ uint32_t doorbell_load_relaxed(const volatile uint32_t* word) {
     return DoorbellWord(*const_cast<uint32_t*>(word)).load(cuda::memory_order_relaxed);
 }
 
@@ -22,6 +22,11 @@ __device__ __forceinline__ void doorbell_store_relaxed(uint32_t* word, uint32_t 
 
 __device__ __forceinline__ void doorbell_store_release(uint32_t* word, uint32_t value) {
     DoorbellWord(*word).store(value, cuda::memory_order_release);
+}
+
+__device__ __forceinline__ void doorbell_wait_ge(const uint32_t* word, uint32_t want) {
+    while (doorbell_load_relaxed(word) < want) spin_pause();
+    cuda::atomic_thread_fence(cuda::memory_order_acquire, cuda::thread_scope_system);
 }
 
 // A non-null abort word takes priority on each designated poll; abort_every is positive.

@@ -148,19 +148,11 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         const uint32_t want = ++expected;
         bool rang = false;
         bool mid_graph = false;
-        // VOLATILE, because the device writes this through mapped pinned memory and a cached host line would
-        // never see it.  Read through a volatile pointer so the compiler re-issues the load every iteration -
-        // otherwise this whole spin collapses into `while (true) { }`.
-        volatile uint32_t* const seq = s.db->h_seq;
+        std::atomic_ref<uint32_t> seq(*s.db->h_seq);
         for (;;) {
-            // **THE PER-ITERATION DRIVER CALL IS REQUIRED.**  Throttling it, with or without
-            // `__threadfence_system()` in the ring kernel and a volatile read here, breaks the protocol.
-            // The call is not merely flushing submission and it is not a missing fence either: the device's
-            // write to mapped pinned memory becomes host-visible only when the driver is entered.  The fence and the volatile read are kept because they are correct and cost nothing -
-            // without them the ring's ordering against `x_f`/`ids`/`weights` is unstated - but they do not
-            // remove the need for the call, and nothing here should be read as claiming they do.
+            // Poll the driver on every iteration to keep graph submission moving.
             const cudaError_t q = cudaEventQuery(probe);
-            if (!rang && *seq >= want) {
+            if (!rang && seq.load(std::memory_order_acquire) >= want) {
                 rang = true;
                 mid_graph = (q != cudaSuccess);
             }
@@ -387,8 +379,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     if (le != cudaSuccess) { err = std::string("session_run_token: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs);   // one flush, so the driver submits the graph now
     constexpr int flush_us = 2000;   // only notices faults
-    volatile uint32_t* const seq = s.db->h_seq;
-    volatile uint32_t* const flag = s.db->h_flag;
+    std::atomic_ref<uint32_t> seq(*s.db->h_seq), flag(*s.db->h_flag);
     using Clock = std::chrono::steady_clock;
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const uint32_t want = (uint32_t) (l + 1);
@@ -396,7 +387,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         auto last_flush = t0;
         uint32_t spins = 0;
         progress_at("token: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
+        while (seq.load(std::memory_order_acquire) < want) {
             basalt::platform::cpu_relax();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
@@ -405,7 +396,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
                 last_flush = now;
                 ++tg.flushes;
                 const cudaError_t q = cudaStreamQuery(cs);
-                if (q != cudaErrorNotReady && *seq < want) {
+                if (q != cudaErrorNotReady && seq.load(std::memory_order_acquire) < want) {
                     err = "session_run_token: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return false;
@@ -422,7 +413,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
         if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, s.k, y_miss_host);
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
-        *flag = want;
+        flag.store(want, std::memory_order_release);
         const auto t2 = Clock::now();
         tg.ms_wait += std::chrono::duration<double, std::milli>(t1 - t0).count();
         tg.ms_pool += std::chrono::duration<double, std::milli>(t2 - t1).count();

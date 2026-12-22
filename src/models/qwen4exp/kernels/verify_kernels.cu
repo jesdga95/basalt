@@ -3,6 +3,7 @@
 // The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
 // elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "resident_plan.cuh"
 #include "basalt/kernels/gdn_commit.cuh"
@@ -431,10 +432,9 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     resident_plan_block((int) threadIdx.x, ids, n, k, res, n_expert, cache_base, slot_off, blob, pl, capx, skip, ring,
                         plan_err, tally);
 }
-__global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
+__global__ void wait_flag_ge_or_kernel(const uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
-    while (*flag < value) spin_pause();
-    __threadfence_system();
+    doorbell_wait_ge(flag, value);
 }
 __global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile int32_t* src, int n,
                                        const uint32_t* skip, uint32_t value) {

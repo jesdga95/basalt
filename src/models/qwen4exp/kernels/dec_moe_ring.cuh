@@ -46,7 +46,7 @@ __device__ __forceinline__ bool dm_grid_sync(const DmWatch& w, unsigned int* bar
             if (v >= target) break;
             spin_pause();
             if ((++spins & 255u) != 0u) continue;
-            if (*(volatile unsigned int*) w.abort != 0u) { ok = false; break; }
+            if (dm_counter(w.abort) != 0u) { ok = false; break; }
             if (blockIdx.x == 0 && *w.seq_m == 0xffffffffu) {
                 dm_abort(w, nullptr, 3u, 2u, -1, v, target);
                 ok = false;

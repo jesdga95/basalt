@@ -206,7 +206,7 @@ bool rendezvous(TpDmaBarrier& bar, std::atomic<uint64_t> TpDmaBarrier::Rank::*fi
                 const uint32_t* h_abort) {
     (bar.r[rank].*field).store(ep, std::memory_order_release);
     while ((bar.r[1 - rank].*field).load(std::memory_order_acquire) < ep) {
-        if (h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(h_abort) != 0u) return false;
+        if (h_abort && std::atomic_ref<const uint32_t>(*h_abort).load(std::memory_order_acquire)) return false;
         std::this_thread::yield();
     }
     return true;
@@ -547,8 +547,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
 
 void tp_sync_free(TpSync pair[2]) {
     uint8_t* h = pair[0].h_region ? pair[0].h_region : pair[1].h_region;
-    if (h) *reinterpret_cast<volatile uint32_t*>(h) = 1u;   // abort: no kernel spins past this
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (h) std::atomic_ref<uint32_t>(*reinterpret_cast<uint32_t*>(h)).store(1u, std::memory_order_release);
     TpDmaBarrier* bar = static_cast<TpDmaBarrier*>(pair[0].dma_bar ? pair[0].dma_bar : pair[1].dma_bar);
     for (int r = 0; r < 2; ++r) {
         if (pair[r].dev >= 0) {
@@ -588,15 +587,12 @@ void tp_sync_free(TpSync pair[2]) {
 }
 
 void tp_sync_abort(const TpSync& sync) {
-    if (sync.h_abort != nullptr) {
-        *reinterpret_cast<volatile uint32_t*>(sync.h_abort) = 1u;
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-    }
+    if (sync.h_abort) std::atomic_ref<uint32_t>(*sync.h_abort).store(1u, std::memory_order_release);
 }
 
 bool tp_sync_timed_out(const TpSync& sync) {
-    return (sync.h_timeout != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_timeout) != 0u) ||
-           (sync.h_abort != nullptr && *reinterpret_cast<const volatile uint32_t*>(sync.h_abort) != 0u);
+    return (sync.h_timeout && std::atomic_ref<uint32_t>(*sync.h_timeout).load(std::memory_order_acquire)) ||
+           (sync.h_abort && std::atomic_ref<uint32_t>(*sync.h_abort).load(std::memory_order_acquire));
 }
 
 bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
@@ -663,10 +659,8 @@ bool tp_sync_recover(TpSync pair[2], int wait_ms, std::string& err) {
         err = std::string("the link's counters could not be reset: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    *reinterpret_cast<volatile uint32_t*>(pair[0].h_timeout) = 0u;
-    *reinterpret_cast<volatile uint32_t*>(pair[0].h_abort) = 0u;
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    std::atomic_ref<uint32_t>(*pair[0].h_timeout).store(0u, std::memory_order_release);
+    std::atomic_ref<uint32_t>(*pair[0].h_abort).store(0u, std::memory_order_release);
     return true;
 }
 

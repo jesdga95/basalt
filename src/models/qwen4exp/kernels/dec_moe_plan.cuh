@@ -4,6 +4,7 @@
 // brings before it.
 #pragma once
 
+#include "basalt/kernels/doorbell.cuh"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
@@ -198,7 +199,7 @@ __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_
     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
     while (!pd || !cd) {
         if (!pd && *peer_done >= ring) { pd = true; S[2] = dm_clock(); }
-        if (!cd && *host_flag >= ring) { cd = true; S[4] = dm_clock(); }
+        if (!cd && doorbell_load_relaxed(host_flag) >= ring) { cd = true; S[4] = dm_clock(); }
         if (!pd || !cd) __nanosleep(32);
     }
     __threadfence_system();

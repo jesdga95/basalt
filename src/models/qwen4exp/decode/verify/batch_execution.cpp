@@ -278,8 +278,7 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         return false;
     }
     (void) cudaStreamQuery(cs_);
-    volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
+    std::atomic_ref<uint32_t> seq(*h_seq_);
     const int64_t steps = ar_on() ? 0 : le_ - lb_;   // the zero-doorbell graph rings no layer
     if (ple_defer_n_ > 0) {   // the GPU runs the window's head while the rows are gathered; the graph waits for the hand-off
         const size_t n = ple_defer_n_;
@@ -298,14 +297,14 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         auto last_flush = a;
         uint32_t spins = 0;
         progress_at("verify batch: waiting for the GPU to reach layer", l);
-        while (*seq < want) {
+        while (seq.load(std::memory_order_acquire) < want) {
             basalt::platform::cpu_relax();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(2000)) {
                 last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
+                if (q != cudaErrorNotReady && seq.load(std::memory_order_acquire) < want) {
                     const bool drained = release_gpu_waits(5000);
                     err = "verify batch: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
@@ -333,17 +332,17 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (std::atomic_ref<uint32_t>(*h_flagA_).load(std::memory_order_acquire) != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
             sink_.start[0] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagA_, want);
             raise_flag(h_flagB_, want);
         }
-        *flag = want;
+        raise_flag(h_flag_, want);
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }

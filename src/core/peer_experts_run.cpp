@@ -366,8 +366,7 @@ bool PeerExperts::raise(int64_t layer, const int32_t* ids, const int32_t* kind, 
             return false;
         return true;
     }
-    std::atomic_thread_fence(std::memory_order_release);   // the plan before the word
-    *(volatile uint32_t*) go_ = go_seq_;
+    std::atomic_ref<uint32_t>(*go_).store(go_seq_, std::memory_order_release);
     return ok;
 }
 

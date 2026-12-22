@@ -488,26 +488,24 @@ void Session::publish(int g0, int G) {
 
 // The published ids have landed (the stream goes on meanwhile); a launch that failed never writes them.
 bool Session::await_ids(std::string& err) {
-    const volatile uint32_t* seq = h_words_;
-    if (*seq == sc_->seq_want) {
-        std::atomic_thread_fence(std::memory_order_acquire);
+    std::atomic_ref<uint32_t> seq(*h_words_);
+    if (seq.load(std::memory_order_acquire) == sc_->seq_want) {
         return true;
     }
     (void) cudaStreamQuery(stream_);   // flush the driver queue before spinning
     {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
         core::window_sync::HostSpin spin;
         for (int s = 0; s < (1 << 22); ++s) {
-            if (*seq == sc_->seq_want) {
-                std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq.load(std::memory_order_acquire) == sc_->seq_want) {
                 return true;
             }
             platform::cpu_relax();
         }
     }
     core::window_sync::host_sync(stream_);
-    if (*seq == sc_->seq_want) return true;
+    if (seq.load(std::memory_order_acquire) == sc_->seq_want) return true;
     err = "the router's ids did not arrive";
-    sc_->seq_want = *seq;
+    sc_->seq_want = seq.load(std::memory_order_acquire);
     return false;
 }
 

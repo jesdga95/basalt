@@ -128,8 +128,7 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
             const int e0 = sm.start[g], e1 = sm.start[g + 1];
             if (g != g_staged) {
                 if (tid == 0) {
-                    while (*(volatile unsigned int*) (done + g) < (unsigned int) nga) __nanosleep(20);
-                    __threadfence();
+                    dm_wait_count(done + g, nga);
                 }
                 __syncthreads();
                 dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);

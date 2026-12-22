@@ -167,8 +167,7 @@ struct ExpertTierSpec {
 
 // The word a model's weighted sum waits for on its own stream: armed with the value the sum was queued behind, the
 // host writes it once the CPU pool's and any second card's rows landed - or on any way out of the block, so a stream
-// never waits for good. The fence matters: what the host wrote before the word must be visible to the work queued
-// behind it.
+// never waits for good. The release publishes the rows to the waiting kernel.
 struct JoinWord {
     uint32_t* word = nullptr;
     uint32_t value = 0;
@@ -176,8 +175,7 @@ struct JoinWord {
     ~JoinWord() { raise(); }
     void raise() {
         if (!armed) return;
-        std::atomic_thread_fence(std::memory_order_release);   // the rows before the word
-        *(volatile uint32_t*) word = value;
+        std::atomic_ref<uint32_t>(*word).store(value, std::memory_order_release);
         armed = false;
     }
 };

@@ -777,12 +777,16 @@ void window_checks(LayerCase& c, int T) {
                     if (kind == 1 && (L.gu_row * 8 > 11776 || L.d_row * 32 > 11776)) continue;
                     // its shared rows hold 12 entries of a group: a wider window's group has no such kernel
                     if (kind == 1 && T > 12) continue;
-                    ck(cudaMemsetAsync(d_p3, 0, (size_t) K::kDmCap * H * 4, s0), "memset");
-                    K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
-                    ck(cudaStreamSynchronize(s0), "vram kind");
-                    const auto t3 = down(d_p3, (size_t) n * H);
-                    std::snprintf(what, sizeof what, "VRAM kind %d T=%d (%d groups)", kind, T, P.counts[0]);
-                    report(what, l, ndiff_rows(a3, t3, rows), rows.size() * H);
+                    // Reuse the same completion counters across launches. Poison rows so a stale
+                    // gate/up completion cannot pass by leaving the previous result in place.
+                    for (int pass = 0; pass < 3; ++pass) {
+                        ck(cudaMemsetAsync(d_p3, 0xff, (size_t) K::kDmCap * H * 4, s0), "memset");
+                        K::dec_moe_vram(L, d_plan, d_xq2, d_vscr, d_p3, d_vsync, s0, kind, n);
+                        ck(cudaStreamSynchronize(s0), "vram kind");
+                        const auto t3 = down(d_p3, (size_t) n * H);
+                        std::snprintf(what, sizeof what, "VRAM kind %d T=%d (%d groups) pass %d", kind, T, P.counts[0], pass);
+                        report(what, l, ndiff_rows(a3, t3, rows), rows.size() * H);
+                    }
                 }
                 cudaFree(d_p3);
             }

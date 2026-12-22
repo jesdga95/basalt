@@ -1,6 +1,8 @@
 // include/basalt/kernels/tp_sync.cuh - device-side flag, store and load helpers the two-GPU TP=2 kernels share
 // (src/kernels/cuda/tp_allreduce.cu, tp_allreduce_fp8.cu, tp_head.cu, and model-specific TP kernels).
 #pragma once
+
+#include "basalt/kernels/doorbell.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -41,9 +43,9 @@ __device__ __forceinline__ uint64_t ld_acquire_gpu_u64(const uint64_t* ptr) {
 // A wait that times out or sees the abort word: the timeout word marks the pair as failed (the host fails the window
 // and resets the pair, tp_sync_recover) and the abort word ends every other wait of the pair on both cards at once.
 __device__ __forceinline__ void give_up(const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    *reinterpret_cast<volatile uint32_t*>(timeout_flag) = 1u;
-    atomicExch_system(const_cast<uint32_t*>(abort_flag), 1u);
-    __threadfence_system();
+    // Each writer publishes the same value. Mapped memory need not support atomic exchange.
+    doorbell_store_release(timeout_flag, 1u);
+    doorbell_store_release(const_cast<uint32_t*>(abort_flag), 1u);
 }
 
 __device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
@@ -52,7 +54,7 @@ __device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t 
     uint32_t spins = 0;
     while (ld_acquire_gpu_u64(sig) < target) {
         if ((++spins & 4095u) == 0u) {
-            if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
+            if (doorbell_load_relaxed(abort_flag) != 0u ||
                 (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
                 break;
@@ -132,7 +134,7 @@ __device__ __forceinline__ void spin_wait_sig(const uint64_t* sig, uint64_t targ
     uint32_t spins = 0;
     while (ld_acquire_sys_u64(sig) < target) {
         if ((++spins & 4095u) == 0u) {
-            if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
+            if (doorbell_load_relaxed(abort_flag) != 0u ||
                 (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
                 break;

@@ -49,7 +49,7 @@ struct Verifier::PleAsync {
     const uint32_t* rows = nullptr;
     size_t n_tokens = 0;
     float* out = nullptr;
-    volatile uint32_t* flag8 = nullptr;
+    uint32_t* flag8 = nullptr;
     bool ok = true;
     double elapsed_ms = 0.0;
     std::string err;
@@ -65,7 +65,7 @@ struct Verifier::PleAsync {
                 const uint32_t* r = rows;
                 const size_t nt = n_tokens;
                 float* dst = out;
-                volatile uint32_t* f8 = flag8;
+                uint32_t* f8 = flag8;
                 lk.unlock();
                 const Clock::time_point tp = Clock::now();
                 std::string e;
@@ -73,7 +73,7 @@ struct Verifier::PleAsync {
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 basalt::platform::store_fence();
                 // Always raise flag8 so ple_s_ never hangs; on failure run_end sees ok==false and discards window.
-                *f8 = 1;
+                Verifier::raise_flag(f8, 1);
                 const double ms = ms_since(tp);
                 lk.lock();
                 ok = res;
@@ -99,7 +99,7 @@ void Verifier::ple_async_start(basalt::kernels::PleTable* table, const uint32_t*
         ple_async_->rows = rows;
         ple_async_->n_tokens = T;
         ple_async_->out = h_ple_;
-        ple_async_->flag8 = (volatile uint32_t*) (h_flag_ + 8);
+        ple_async_->flag8 = h_flag_ + 8;
         ple_async_->ok = true;
         ple_async_->err.clear();
         ple_async_->elapsed_ms = 0.0;
@@ -434,8 +434,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
     const int T = fl_.T;
     const bool do_ple = fl_.do_ple, ple_early = fl_.ple_early;
     const uint32_t* const ple_rows = fl_.ple_rows.data();
-    volatile uint32_t* const seq = h_seq_;
-    volatile uint32_t* const flag = h_flag_;
+    std::atomic_ref<uint32_t> seq(*h_seq_);
     const int64_t steps = le_ - lb_;
     while (fl_.k < steps) {
         const int64_t k = fl_.k;
@@ -447,13 +446,13 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             fl_.spins = 0;
             progress_at("verify window: waiting for the GPU to reach layer", l);
         }
-        if (*seq < want) {
+        if (seq.load(std::memory_order_acquire) < want) {
             if ((++fl_.spins & 1023u) != 0) return 0;
             const auto now = Clock::now();
             if (now - fl_.last_flush > std::chrono::microseconds(2000)) {
                 fl_.last_flush = now;
                 const cudaError_t q = cudaStreamQuery(cs_);
-                if (q != cudaErrorNotReady && *seq < want) {
+                if (q != cudaErrorNotReady && seq.load(std::memory_order_acquire) < want) {
                     const bool drained = release_gpu_waits(5000);
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")" +
@@ -490,14 +489,14 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
         basalt::platform::store_fence();
-        if (*(volatile uint32_t*) h_flagA_ != want) {        // the pool did not publish a plan: an empty one
+        if (std::atomic_ref<uint32_t>(*h_flagA_).load(std::memory_order_acquire) != want) {        // the pool did not publish a plan: an empty one
             sink_.counts[0] = 0;
             sink_.counts[1] = 0;
             sink_.counts[2] = 0;
             sink_.start[0] = 0;
             sink_.start2[0] = 0;
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            *(volatile uint32_t*) h_flagA_ = want;
+            raise_flag(h_flagA_, want);
             raise_flag(h_flagB_, want);
         }
         // Layer 1's pre(1, 0) copies h_ple_ -> ple_ after Layer 0's wait_flag_ge(m_flag_, 1).
@@ -515,7 +514,7 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
             basalt::platform::store_fence();
             ms_host += ms_since(tp);
         }
-        *flag = want;
+        raise_flag(h_flag_, want);
         if (tail_on() && T <= dm_rows_ && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
@@ -555,8 +554,8 @@ bool Verifier::window_intact(std::string& err) {
 void Verifier::ar_handoff() {
     std::atomic_thread_fence(std::memory_order_seq_cst);
     basalt::platform::store_fence();
-    *(volatile uint32_t*) h_flag_ = 1;
-    *(volatile uint32_t*) (h_flag_ + 8) = 1;
+    raise_flag(h_flag_, 1);
+    raise_flag(h_flag_ + 8, 1);
 }
 
 bool Verifier::ar_plan_intact(std::string& err) {
@@ -689,7 +688,7 @@ void Verifier::set_plan_slot() {
     sink_.staging_cap = kStagingHost;
 }
 
-// Flag B only rises.
+// Never lower a flag after the watchdog releases the window.
 void Verifier::raise_flag(uint32_t* flag, uint32_t value) {
     std::atomic_ref<uint32_t> f(*flag);
     uint32_t cur = f.load();
@@ -705,7 +704,7 @@ void Verifier::raise_flag_b(void* ctx) {
 void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
     basalt::platform::store_fence();
-    *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
+    raise_flag(v->h_flagA_, v->cur_layer_ + 1);
 }
 
 }  // namespace basalt::core

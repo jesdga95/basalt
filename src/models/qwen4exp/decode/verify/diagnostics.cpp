@@ -59,10 +59,10 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
     // them with no API call; UINT32_MAX is past every ring.  (The skip words are device memory, but wait_flag_ge_or
     // also returns on its flag.)  A host function raising flag B later only raises.
     for (uint32_t* p : {h_flag_, h_flagA_, h_flagB_})
-        if (p != nullptr) *(volatile uint32_t*) p = UINT32_MAX;
+        if (p != nullptr) std::atomic_ref<uint32_t>(*p).store(UINT32_MAX, std::memory_order_release);
     if (h_flag_ != nullptr) {
-        *(volatile uint32_t*) (h_flag_ + 8) = UINT32_MAX;
-        *(volatile uint32_t*) (h_flag_ + 12) = UINT32_MAX;   // the hand-off a later stage's graph waits for
+        std::atomic_ref<uint32_t>(h_flag_[8]).store(UINT32_MAX, std::memory_order_release);
+        std::atomic_ref<uint32_t>(h_flag_[12]).store(UINT32_MAX, std::memory_order_release);   // the hand-off a later stage's graph waits for
     }
     basalt::kernels::wait_abort_release();   // the bounded device waits (mid chain, commit finisher) fall through
     if (tp_sync_ != nullptr) basalt::kernels::tp_sync_abort(*tp_sync_);
@@ -98,7 +98,7 @@ bool Verifier::release_gpu_waits(int timeout_ms) {
 std::string Verifier::dm_note() const {
     const DecMoe* d = dm_;
     if (d == nullptr) return "";
-    auto rd = [](const uint32_t* p) { return *(const volatile uint32_t*) p; };
+    auto rd = [](const uint32_t* p) { return std::atomic_ref<const uint32_t>(*p).load(std::memory_order_acquire); };
     const uint32_t seq = rd(h_seq_);
     std::string s = "; device plan: ring " + std::to_string(seq) + " published";
     if (seq >= 1 && (int64_t) seq <= d->rings) {
