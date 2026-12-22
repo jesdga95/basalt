@@ -302,6 +302,75 @@ int main() {
         t0.reset();
     }
 
+    // 4b. lead_copies=true beside a peer card: descending seed_stamp and copy_first across lend/reclaim.
+    if (n_dev >= 2) {
+        uint64_t free1 = 0, total1 = 0;
+        std::string why1;
+        CHECK(cudaSetDevice(1) == cudaSuccess);
+        const bool mem1_ok = core::device_memory(-1, free1, total1, why1);
+        CHECK(cudaSetDevice(0) == cudaSuccess);
+        // The peer allocates its worker buffers before measuring expert room.
+        const uint64_t keep1 = (uint64_t) 24 * one_each + (12ull << 20);
+        if (mem1_ok && free1 > keep1) {
+            core::ExpertTierSpec sp = make_spec(0, /*keep_homes=*/false, "lead-copies");
+            sp.lead_copies = true;
+            sp.diag_tier_ram = -1;
+            sp.diag_tier_vram = kExperts;
+            sp.share_stride = blob;
+            sp.share_max_tokens = 16;
+            sp.lend_segment = core::vmm::granularity();
+            sp.peer_reserve_mib = (int) ((free1 - keep1) >> 20);
+            sp.gpus.mode = program::GpuMode::Peer;
+            sp.gpus.cards.resize(2);
+            sp.gpus.cards[0].device = 0;
+            sp.gpus.cards[1].device = 1;
+            core::ExpertTier tier(sp);
+            core::LoadPlan plan;
+            core::ExpertTier::Reserve res;
+            bool ok = tier.open(res, h_rows, plan, err);
+            if (ok) { core::Loader loader; ok = loader.run(plan, err) && tier.attach(err); }
+            if (!ok) std::fprintf(stderr, "lead copies: %s\n", err.c_str());
+            CHECK(ok);
+            if (ok) {
+                std::vector<int> ram_only, both;
+                // locate returns the main copy first. Query peer residency independently for duplicates.
+                const auto* peer = tier.peer_for(0);
+                for (int e = 0; e < kExperts; ++e) {
+                    if (!tier.locate(0, e).dev) continue;
+                    if (peer && peer->has(0, e)) both.push_back(e);
+                    else ram_only.push_back(e);
+                }
+                CHECK(!ram_only.empty() && !both.empty());
+                if (ram_only.size() >= 2) {
+                    const int32_t pair[] = {ram_only[0], ram_only[1]};
+                    uint64_t rec[2]{};
+                    tier.stamps_of(0, pair, 2, rec);
+                    CHECK(rec[0] > rec[1]);
+                }
+                for (int e : both) {
+                    const int32_t id = e;
+                    tier.begin_token();
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(0, &id, 1, lk, err));
+                }
+                tier.settle();
+                uint64_t free_b = 0, total_b = 0;
+                std::string why;
+                CHECK(core::device_memory(-1, free_b, total_b, why));
+                const int64_t before = tier.slots();
+                const uint64_t want = (free_b > tier.free_floor() ? free_b - tier.free_floor() : 0) + sp.lend_segment;
+                CHECK(tier.lend(want));
+                CHECK(tier.slots() < before);
+                int kept0 = 0, ram_kept = 0;
+                for (int e = 0; e < kExperts; ++e) kept0 += tier.locate(0, e).dev != nullptr;
+                for (int e : ram_only) ram_kept += tier.locate(0, e).dev != nullptr;
+                CHECK(ram_kept == std::min<int>((int) ram_only.size(), kept0));
+                CHECK(tier.reclaim(err, /*restore=*/true));
+                CHECK(tier.slots() == before);
+            }
+        }
+    }
+
     // 5-7. Multi-class bin-packing (D2D BFS relocation), homes-mode isolation, plan_ext_classes rank_off,
     //      and full-card weighted-base rebalancing.
     {

@@ -204,8 +204,11 @@ int cache_size(Context& context) {
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b);
+                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
         o.window_rows = rows;
+        // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
+        // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
+        if (o.batch <= 1 && rows < want) o.spec = rows;
         context.window_arena_planned =
             o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
         // the start's graphs of the batch windows' bucketed row counts: what is left beside every expert, never a slot of
@@ -265,8 +268,10 @@ int cache_size(Context& context) {
             pf.resident_budget = o.resident_budget;
             basalt::platform::HostMemory hm;
             pf.ram_known = basalt::platform::host_available_memory(hm);
-            pf.pinnable = hm.pinnable;
-            pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+            const uint64_t ram_res = basalt::platform::ram_reserve();
+            const uint64_t plan_res = basalt::core::plan_reserve(ram_res);
+            pf.pinnable = pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0;
+            pf.ram_reserve = plan_res > ram_res ? plan_res - ram_res : 0;
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;

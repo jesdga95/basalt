@@ -218,6 +218,7 @@ public:
     /// The last ensure failed only because the device lacked the memory.
     bool out_of_memory() const;
     uint64_t backing_bytes() const;
+    uint64_t pool_held_bytes() const;
     bool save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const;
     /// Restores from kv[at..]; `at` moves past what it read. False when kv holds no drafter cells of that shape.
     bool restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream);
