@@ -137,6 +137,24 @@ def main():
                             if memory.get("verdict") != "no" or f"--max-context {context} is outside" not in memory.get("why", ""):
                                 print(f"FAIL {pack}: --kv-pool {floor} did not reject context {context}")
                                 failed += 1
+                    pool_args = ("--kv", "fp8", "--spec", "0", "--max-context", "32768", "--max-running", "3")
+                    default, _ = plan(basalt, copy, env, *pool_args)
+                    elastic, _ = plan(basalt, copy, env, *pool_args, "--kv-pool", "on")
+                    reserved, _ = plan(basalt, copy, env, *pool_args, "--kv-pool", "full")
+                    default_kv = default["memory"]["cards"][0]["kv"]
+                    auto_kv = elastic["memory"]["cards"][0]["kv"]
+                    full_kv = reserved["memory"]["cards"][0]["kv"]
+                    ceiling = auto_kv.get("pool")
+                    if default_kv != auto_kv or auto_kv["bytes"] != 0:
+                        print(f"FAIL {pack}: the default and explicit elastic pool must not reserve KV")
+                        failed += 1
+                    if ceiling is not None:
+                        if ceiling <= auto_kv["full"] or full_kv.get("pool") != ceiling:
+                            print(f"FAIL {pack}: the elastic pool and full reservation must have the same all-slot ceiling")
+                            failed += 1
+                        if reserved["memory"]["verdict"] != "no" and full_kv["bytes"] != ceiling:
+                            print(f"FAIL {pack}: the full plan did not reserve the all-slot ceiling")
+                            failed += 1
             os.remove(copy)
     return 1 if failed else 0
 

@@ -105,13 +105,17 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
   `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With the default floor and one slot on one card, automatic expert
   copies can use the space for cells beyond the default context until the conversation needs it. The engine checks
-  that the full context fits at startup. Fixed placements and expert homes still reserve the full amount.
-  `--kv-pool on|N|full` sets the pool's floor: `on` (the default) holds nothing from start and the pool grows as
-  conversations do, up to every slot at the whole context; `N` holds N tokens from start (whole conversations of the
-  context and the rest in one); `full` reserves every slot's full context at startup, avoiding preemption and RAM
-  parking caused by KV pool pressure. A held floor is taken from the shared reservoir before the expert tier opens.
-  Above a numeric floor the pool remains elastic and can still come under pressure. Pages above the floor map as
-  conversations grow, and a floor that does not fit is refused with the largest token count that does.
+  that one full context fits at startup. In the default `--kv-pool on` mode, additional slots can grow to their full
+  contexts as device memory allows. They share free VRAM and can borrow lendable expert cache space without reserving
+  their KV pages at startup. Fixed placements and expert homes still reserve room for one full context.
+  `--gpu-plan` reports the single-context footprint in `kv.full` (at least the held floor when requested) and the
+  optional all-slot logical ceiling in `kv.pool`; the latter is not a promise that every slot fits in VRAM at once.
+  `--kv-pool on|N|full` sets the pool's floor: `on` (the default) holds nothing from start; `N` holds N tokens from
+  start (whole conversations of the context and the rest in one); `full` reserves every slot's full context at startup,
+  avoiding preemption and RAM parking caused by KV pool pressure. A held floor is taken from the shared reservoir
+  before the expert tier opens. Above a numeric floor the pool remains elastic and can still come under pressure.
+  Pages above the floor map as conversations grow, and a floor that does not fit is refused with the largest token
+  count that does.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their
   first launch, the prompt products' pools and the graphs. When RAM holds all experts and only some copies fit back
   after a prompt, the tier leaves room for kernel modules without reserving the session a second time.

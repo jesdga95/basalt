@@ -149,7 +149,7 @@ public:
     PromptPath& prompt() const { return *prompt_; }
     BatchScratch& batch() const { return *batch_; }
     bool shared_init(std::string& err);
-    /// The sessions' KV pool: every slot at the whole context's cells and state, its pages mapping as conversations grow
+    /// The shared KV pool: each slot can map its whole context as device memory allows, up to the all-slot logical cap
     /// (continuous.md).
     core::SharedKvPool& kv_pool() const { return kv_pool_; }
     int reserve_mib() const { return reserve_mib_; }
@@ -231,8 +231,11 @@ uint64_t scratch_bytes(const Geometry& g, int rows, int verify_rows, int64_t con
 struct Sizing {
     int slots = 1, batch_rows = 0, verify_rows = kRows;
     uint64_t cells = 0, max_cells = 0, graphs = 0, pool = 0, need = 0, lendable = 0;
+    uint64_t single_context = 0, pool_pages = 0;  ///< the single-conversation footprint and page-rounded all-slot ceiling
 };
 Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t context, const model::LoadRequest& req);
+/// The page-rounded shape of one conversation beside every slot's fixed state, for logical pool reporting.
+core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, int rows, int64_t context, int sessions, uint64_t gran);
 core::KvFloorShape kv_floor_shape(const Geometry& g, KvFmt kv, bool mtp, const Sizing& sz, int64_t context,
                                   uint64_t gran, int reserve_mib, const std::vector<ExpertLayer>& experts);
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.

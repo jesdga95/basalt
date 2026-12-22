@@ -179,7 +179,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages
-    c.kv_full = sz.pool;
+    c.kv_full = sz.single_context;
+    c.kv_pool = sz.pool_pages;
     c.kv_per_token = cell_bytes(g, kv, mtp);
     const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
 
