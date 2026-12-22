@@ -96,18 +96,14 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     // after a read that counts its progress the blocks start on its counts, not its end, and the last block of the
     // launch to finish (the ring's block among them) zeroes the counts
     const bool counted = a.ring_on && a.ring.pub_ctr != nullptr;
-    const unsigned finishers = (unsigned) nwork + (counted ? 1u : 0u);
     auto finish = [&] {
-        if (tid == 0) {
+        if (counted && tid == 0) {
             __threadfence();
-            if (atomicInc(&g_dm_glue1_work[1], finishers - 1u) == finishers - 1u) {
-                __threadfence();   // acquire all workers' claims and publication reads before resetting
-                g_dm_glue1_work[0] = 0u;
-                if (counted) {
-                    a.ring.pub_ctr[0] = 0u;
-                    a.ring.pub_ctr[1] = 0u;
-                    a.ring.pub_ctr[2] = 0u;
-                }
+            if (atomicInc(&g_dm_glue1_work[1], gridDim.x - 1) == gridDim.x - 1) {
+                __threadfence();   // acquire every block's publication reads before resetting
+                a.ring.pub_ctr[0] = 0u;
+                a.ring.pub_ctr[1] = 0u;
+                a.ring.pub_ctr[2] = 0u;
             }
         }
     };
@@ -208,12 +204,12 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     const int nx = (int) (2 * L.n_ff + GU_ROWS - 1) / GU_ROWS;
     const int items = nx * ng;   // one (row block, group) item each
     const auto* xq = (const block_q8_1*) a.xq;
-    // the first item is the block's own, the rest are taken off the launch's counter as blocks free up; the
-    // last block to finish zeroes the counters for the next launch
+    // Each processed item takes exactly one ticket, including the final out-of-range lookahead.
+    // The last ticket wraps the queue. An empty launch leaves it at zero.
     __shared__ int s_next[2];
     int it = wb;
     for (int i = 0; it < items; ++i) {
-        if (tid == 0) s_next[i & 1] = nwork + (int) atomicAdd(&g_dm_glue1_work[0], 1u);
+        if (tid == 0) s_next[i & 1] = nwork + (int) atomicInc(&g_dm_glue1_work[0], (unsigned) items - 1u);
         const int bx = it % nx, g = it / nx;
         dm_gu_item<TG, false>((const uint8_t*) s_ptr[g], s_start[g], s_start[g + 1], s_tok, xq, L, bx, gate, up, nullptr,
                               warp, lane);
