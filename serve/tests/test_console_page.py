@@ -246,6 +246,12 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertIn("<dt>Last restore</dt>", restored)                 # a tier that only ever restored is still active
         for gone in rows:
             self.assertNotIn(gone, restored)
+        # a seeded zero budget is said `off`; a tier the engine never reported is unknown, so it has no row
+        unseeded = self.draw(self.slot, self.gpu, {"cache_mib": 6144, "cache_slots": 4, "parked": 2, "bytes": 5})["cache"]
+        self.assertIn("<dt>RAM tier</dt>", unseeded)
+        self.assertNotIn("<dt>Disk tier</dt>", unseeded)
+        self.assertIn('<dt>Disk tier</dt><dd class="off">',
+                      self.draw(self.slot, self.gpu, {**both_on, "disk_mib": 0})["cache"])
 
     def test_the_expert_map_without_a_per_expert_map_is_the_tier_split(self):
         out = self.draw(self.slot, self.gpu)
