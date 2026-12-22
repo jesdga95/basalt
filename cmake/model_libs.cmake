@@ -9,6 +9,10 @@ add_library(artifact INTERFACE)
 target_include_directories(artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(artifact INTERFACE platform warnings)
 
+# LoRA adapters and control vectors read from their files (host only)
+add_library(adapter_files STATIC src/adapter/adapter.cpp src/adapter/read_gguf.cpp src/adapter/read_peft.cpp)
+target_link_libraries(adapter_files PUBLIC artifact platform warnings)
+
 # ---- model adapters ---------------------------------------------------
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps

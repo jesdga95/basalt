@@ -1,0 +1,481 @@
+// tests/adapter/adapter_read_test.cpp - the adapter readers on files written here (no model, no GPU).
+//   1. one adapter as PEFT and as GGUF: the products B A of both equal the ones it was made from, through fused tensors that
+//      feed several places, another order of heads, every expert's own factors, one-hot inputs, 16-bit and Q8_0 types;
+//   2. several files at one place, scales, layer ranges, control vectors in both modes;
+//   3. what is refused, and the line it is refused with;
+//   4. damaged files: every truncation of the headers and random changes to them end in an error or a sound adapter.
+#include "basalt/adapter/adapter.hpp"
+
+#include "basalt/artifact/dequant.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace ad = basalt::adapter;
+namespace fs = std::filesystem;
+
+namespace {
+
+int g_fail = 0;
+void check(bool ok, const std::string& what) {
+    if (!ok) ++g_fail;
+    std::printf("  %-90s %s\n", what.c_str(), ok ? "ok" : "FAIL");
+}
+
+std::mt19937 rng(7);
+using Mat = std::vector<double>;   // row major
+
+Mat random(int rows, int cols) {
+    Mat m((size_t) rows * cols);
+    // eighths: exact in every type a file may use
+    for (double& v : m) v = (double) ((int) (rng() % 65) - 32) / 8.0;
+    return m;
+}
+
+fs::path dir() {
+    static const fs::path d = [] {
+        const fs::path p = fs::temp_directory_path() / ("adapter_read_test_" + std::to_string(std::random_device{}()));
+        fs::create_directories(p);
+        return p;
+    }();
+    return d;
+}
+void write(const fs::path& p, const std::string& bytes) { std::ofstream(p, std::ios::binary).write(bytes.data(), (std::streamsize) bytes.size()); }
+
+template <class V> void put(std::string& b, V v) { b.append(reinterpret_cast<const char*>(&v), sizeof v); }
+void put_str(std::string& b, const std::string& s) { put<uint64_t>(b, s.size()); b += s; }
+
+uint16_t half(float v) {   // of an eighth between -4 and 4
+    if (v == 0) return 0;
+    int e;
+    const float m = std::frexp(std::fabs(v), &e);
+    return (uint16_t) ((v < 0 ? 0x8000 : 0) | ((e + 14) << 10) | (int) ((m * 2 - 1) * 1024));
+}
+enum : int { F32 = 0, F16 = 1, Q8 = 8, BF16 = 30 };   // ggml's numbers
+std::string values(const std::vector<double>& v, int type) {
+    std::string b;
+    if (type == Q8) {   // blocks of 32: the scale 1/8 holds an eighth exactly
+        for (size_t i = 0; i < v.size(); i += 32) {
+            put<uint16_t>(b, half(0.125f));
+            for (size_t k = 0; k < 32; ++k) b += (char) (int8_t) std::lround(v[i + k] * 8);
+        }
+        return b;
+    }
+    for (double x : v) {
+        const float f = (float) x;
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        if (type == F32) put(b, f);
+        else put<uint16_t>(b, type == F16 ? half(f) : (uint16_t) (u >> 16));
+    }
+    return b;
+}
+
+struct T {
+    std::string name;
+    std::vector<uint64_t> dims;   // GGUF order for a GGUF file, outermost first for safetensors
+    std::vector<double> v;
+    int type = F32;
+};
+using Meta = std::vector<std::pair<std::string, std::string>>;
+
+std::string gguf(const std::vector<T>& ts, const Meta& text, double alpha = 0, size_t* header = nullptr, const std::string& alpha_key = "adapter.lora.alpha") {
+    std::string b, data;
+    put<uint32_t>(b, 0x46554747u);
+    put<uint32_t>(b, 3);
+    put<uint64_t>(b, ts.size());
+    put<uint64_t>(b, text.size() + (alpha != 0));
+    for (const auto& [k, v] : text) { put_str(b, k); put<uint32_t>(b, 8); put_str(b, v); }
+    if (alpha != 0) { put_str(b, alpha_key); put<uint32_t>(b, 6); put<float>(b, (float) alpha); }
+    for (const T& t : ts) {
+        put_str(b, t.name);
+        put<uint32_t>(b, (uint32_t) t.dims.size());
+        for (uint64_t d : t.dims) put<uint64_t>(b, d);
+        put<uint32_t>(b, (uint32_t) t.type);
+        put<uint64_t>(b, data.size());
+        data += values(t.v, t.type);
+        data.resize((data.size() + 31) / 32 * 32);
+    }
+    if (header) *header = b.size();
+    b.resize((b.size() + 31) / 32 * 32);
+    return b + data;
+}
+std::string safetensors(const std::vector<T>& ts, size_t* header = nullptr) {
+    std::string h = "{\"__metadata__\":{\"format\":\"pt\"}", data;
+    for (const T& t : ts) {
+        const std::string raw = values(t.v, t.type);
+        h += ",\"" + t.name + "\":{\"dtype\":\"" + (t.type == F32 ? "F32" : t.type == F16 ? "F16" : "BF16") + "\",\"shape\":[";
+        for (size_t i = 0; i < t.dims.size(); ++i) h += (i ? "," : "") + std::to_string(t.dims[i]);
+        h += "],\"data_offsets\":[" + std::to_string(data.size()) + "," + std::to_string(data.size() + raw.size()) + "]}";
+        data += raw;
+    }
+    h += "}";
+    std::string b;
+    put<uint64_t>(b, h.size());
+    if (header) *header = 8 + h.size();
+    return b + h + data;
+}
+
+const Meta kLora = {{"general.architecture", "toy"}, {"general.type", "adapter"}, {"adapter.type", "lora"}};
+
+// ---- a toy model: two products read from one fused GGUF tensor, the second with its blocks in another order; experts; an
+// embedding; a head outside the layers; a residual stream
+constexpr int H = 24, Q = 16, Z = 12, F = 8, E = 5, V = 64;
+enum { kQkv, kZ, kDown, kEmbed, kHead, kResidual, kOut, kPlaces };
+ad::Places toy() {
+    ad::Places p;
+    p.archs = {"toy"};
+    p.list.resize(kPlaces);
+    const std::vector<int> order{0, 2, 1, 3};
+    using K = ad::Place::Kind;
+    p.list[kQkv] = {K::Product, 1, H, Q, 0, {{"blk.1.fused.weight", Q + Z, 0, Q, 0, {}, {}}}, {{"layers.1.attn.q", 0, 0, 0, 0, {}, {}}}};
+    p.list[kZ] = {K::Product, 1, H, Z, 0, {{"blk.1.fused.weight", Q + Z, Q, Z, 0, {}, {}}}, {{"layers.1.attn.z", 0, 0, 0, 0, {}, {0, Z / 4, order}}}};
+    p.list[kDown] = {K::Product, 2, F, H, E, {{"blk.2.down_exps.weight", 0, 0, 0, 0, {}, {}}}, {{"layers.2.mlp.experts.down_proj", 0, 0, 0, 0, {}, {}}}};
+    p.list[kEmbed] = {K::Embedding, -1, V, H, 0, {{"token_embd.weight", 0, 0, 0, 0, {}, {}}}, {{"embed_tokens", 0, 0, 0, 0, {}, {}}}};
+    p.list[kHead] = {K::Product, -1, H, V, 0, {{"output.weight", 0, 0, 0, 0, {}, {}}}, {{"lm_head", 0, 0, 0, 0, {}, {}}}};
+    p.list[kResidual] = {K::Residual, 2, H, H, 0, {}, {}};
+    p.list[kOut] = {K::Product, 1, Z, H, 0, {{"blk.1.out.weight", 0, 0, 0, 0, {}, {}}}, {{"layers.1.attn.out", 0, 0, 0, 0, {0, Z / 4, order}, {}}}};
+    return p;
+}
+
+double at(const std::vector<uint8_t>& raw, ad::Num type, size_t i) {
+    if (type == ad::Num::F32) { float v; std::memcpy(&v, raw.data() + i * 4, 4); return v; }
+    uint16_t v;
+    std::memcpy(&v, raw.data() + i * 2, 2);
+    return type == ad::Num::F16 ? basalt::fp16_to_fp32(v) : basalt::bf16_to_fp32(v);
+}
+/// scale B A of one place (of one expert), [out][in].
+Mat product(const ad::Factors& f, const ad::Place& p, int e = 0) {
+    Mat m((size_t) p.out * p.in);
+    for (int r = 0; r < f.rank; ++r)
+        for (int j = 0; j < p.out; ++j)
+            for (int i = 0; i < p.in; ++i)
+                m[(size_t) j * p.in + i] += (double) f.scale * at(f.b, f.type, ((size_t) e * f.rank + r) * p.out + j) *
+                                            at(f.a, f.type, ((size_t) e * f.rank + r) * p.in + i);
+    return m;
+}
+/// scale B [out][r] times A [r][in].
+Mat times(const Mat& b, const Mat& a, int out, int r, int in, double scale) {
+    Mat m((size_t) out * in);
+    for (int j = 0; j < out; ++j)
+        for (int k = 0; k < r; ++k)
+            for (int i = 0; i < in; ++i) m[(size_t) j * in + i] += scale * b[(size_t) j * r + k] * a[(size_t) k * in + i];
+    return m;
+}
+bool close_to(const Mat& a, const Mat& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (!(std::fabs(a[i] - b[i]) <= 1e-5 * (1 + std::fabs(b[i])))) return false;
+    return true;
+}
+Mat transposed(const Mat& m, int rows, int cols) {
+    Mat t(m.size());
+    for (int i = 0; i < rows; ++i)
+        for (int j = 0; j < cols; ++j) t[(size_t) j * rows + i] = m[(size_t) i * cols + j];
+    return t;
+}
+std::vector<int> z_order() {   // the PEFT file's index of each of the pack's Z values
+    std::vector<int> o;
+    for (int b : {0, 2, 1, 3})
+        for (int i = 0; i < Z / 4; ++i) o.push_back(b * (Z / 4) + i);
+    return o;
+}
+
+std::vector<ad::File> files(const std::string& path, float scale = 1.0f, int first = -1, int last = -1, const std::string& mode = "") {
+    std::vector<ad::File> v(1);
+    v[0].path = path;
+    v[0].scale = scale;
+    v[0].first_layer = first;
+    v[0].last_layer = last;
+    v[0].mode = mode;
+    return v;
+}
+std::vector<ad::File> joined(const std::vector<std::vector<ad::File>>& lists) {
+    std::vector<ad::File> v;
+    for (const auto& l : lists) v.insert(v.end(), l.begin(), l.end());
+    return v;
+}
+
+void refused(const std::string& what, const std::vector<ad::File>& from, const std::string& why, uint64_t room = 1 << 20) {
+    ad::Adapter a;
+    std::string err;
+    if (ad::read(from, toy(), room, a, err)) err = "(read)";
+    const bool ok = err.find(why) != std::string::npos && err.find('\n') == std::string::npos;
+    check(ok, "refused: " + what);
+    if (!ok) std::printf("      got: %s\n", err.c_str());
+}
+
+const std::string kConfig = R"({"peft_type":"LORA","r":2,"lora_alpha":6,"bias":"none","target_modules":["q"],"init_lora_weights":true,
+ "use_dora":false,"use_rslora":false,"target_parameters":["model.layers.2.mlp.experts.down_proj"]})";
+fs::path peft(const std::string& name, const std::vector<T>& ts, const std::string& config = kConfig) {
+    const fs::path d = dir() / name;
+    fs::create_directories(d);
+    write(d / "adapter_model.safetensors", safetensors(ts));
+    write(d / "adapter_config.json", config);
+    return d;
+}
+
+/// Reads damaged copies of `whole`: each must end in an error or in an adapter whose sizes agree with its places.
+void damage(const char* what, const std::string& whole, size_t header, const std::function<std::string(const std::string&)>& store) {
+    const ad::Places places = toy();
+    size_t read = 0, tried = 0;
+    bool sound = true;
+    const auto run = [&](const std::string& bytes) {
+        const std::string path = store(bytes);
+        ad::Adapter a;
+        std::string err, merr;
+        uint64_t n = 0;
+        ++tried;
+        const bool ok = ad::read(files(path), places, 1 << 20, a, err);
+        if (ad::measure(files(path), places, n, merr) && ok) sound &= n >= a.bytes();
+        if (!ok) { sound &= !err.empty(); return; }
+        ++read;
+        for (const ad::Factors& f : a.at) {
+            const ad::Place& p = places.list[(size_t) f.place];
+            const size_t u = f.type == ad::Num::F32 ? 4 : 2, e = (size_t) std::max(p.experts, 1);
+            sound &= f.rank <= ad::kMaxRank && f.a.size() == e * f.rank * p.in * u && f.b.size() == e * f.rank * p.out * u;
+        }
+    };
+    for (size_t n = 0; n < header; ++n) run(whole.substr(0, n));
+    const size_t cut = read;
+    for (int i = 0; i < 4000; ++i) {
+        std::string b = whole;
+        for (int k = 1 + (int) (rng() % 3); k > 0; --k) {
+            const size_t p = rng() % header;
+            switch (rng() % 4) {
+                case 0: b[p] = (char) rng(); break;
+                case 1: b[p] = (char) (b[p] ^ (1 << (rng() % 8))); break;
+                case 2: b[p] = (char) 0xff; break;
+                default: for (size_t q = p; q < std::min(p + 8, header); ++q) b[q] = (char) (rng() % 2 ? 0xff : 0); break;
+            }
+        }
+        run(b);
+    }
+    check(cut == 0, std::string(what) + ": no truncated header is read");
+    check(sound, std::string(what) + ": " + std::to_string(tried) + " damaged files, " + std::to_string(read) + " still sound");
+}
+
+}  // namespace
+
+int main() {
+    std::printf("adapter_read_test\n");
+    const ad::Places places = toy();
+    std::string err;
+
+    // ---- 1. one adapter, two formats
+    constexpr int R = 2;
+    const double scale = 6.0 / R;
+    const Mat aq = random(R, H), bq = random(Q, R), az = random(R, H), bz = random(Z, R), ao = random(R, Z), bo = random(H, R),
+              ah = random(R, H), bh = random(V, R), av = random(R, V), bv = random(H, R);
+    std::vector<Mat> ae, be;
+    for (int e = 0; e < E; ++e) { ae.push_back(random(R, F)); be.push_back(random(H, R)); }
+    Mat peft_ae((size_t) E * R * F), peft_be((size_t) H * R * E), gg_ae, gg_be;
+    for (int e = 0; e < E; ++e) {
+        for (int r = 0; r < R; ++r) {
+            for (int i = 0; i < F; ++i) peft_ae[((size_t) e * R + r) * F + i] = ae[e][(size_t) r * F + i];
+            for (int j = 0; j < H; ++j) peft_be[((size_t) j * R + r) * E + e] = be[e][(size_t) j * R + r];
+        }
+        gg_ae.insert(gg_ae.end(), ae[e].begin(), ae[e].end());
+        gg_be.insert(gg_be.end(), be[e].begin(), be[e].end());
+    }
+    const std::string m = "base_model.model.model.", lm = "base_model.model.model.language_model.";
+    const std::vector<T> st = {
+        {lm + "layers.1.attn.q.lora_A.weight", {R, H}, aq}, {lm + "layers.1.attn.q.lora_B.weight", {Q, R}, bq, BF16},
+        {lm + "layers.1.attn.z.lora_A.weight", {R, H}, az, F16}, {lm + "layers.1.attn.z.lora_B.default.weight", {Z, R}, bz},
+        {m + "layers.1.attn.out.lora_A.weight", {R, Z}, ao}, {m + "layers.1.attn.out.lora_B.weight", {H, R}, bo},
+        {lm + "layers.2.mlp.experts.lora_A.weight", {E * R, F}, peft_ae, BF16}, {lm + "layers.2.mlp.experts.lora_B.weight", {H, R * E}, peft_be, BF16},
+        {lm + "embed_tokens.lora_embedding_A", {R, V}, av}, {lm + "embed_tokens.lora_embedding_B", {H, R}, bv},
+        {"base_model.model.lm_head.lora_A.weight", {R, H}, ah}, {"base_model.model.lm_head.lora_B.weight", {V, R}, bh}};
+    const fs::path pdir = peft("whole", st);
+
+    // the GGUF: both products in one tensor of twice the rank, the second one's and the output's heads in the pack's order
+    const std::vector<int> zo = z_order();
+    Mat fa = aq, fb((size_t) (Q + Z) * 2 * R), ao_pack((size_t) R * Z);
+    fa.insert(fa.end(), az.begin(), az.end());
+    for (int j = 0; j < Q; ++j) for (int r = 0; r < R; ++r) fb[(size_t) j * 2 * R + r] = bq[(size_t) j * R + r];
+    for (int j = 0; j < Z; ++j) for (int r = 0; r < R; ++r) fb[(size_t) (Q + j) * 2 * R + R + r] = bz[(size_t) zo[(size_t) j] * R + r];
+    for (int i = 0; i < Z; ++i) for (int r = 0; r < R; ++r) ao_pack[(size_t) r * Z + i] = ao[(size_t) r * Z + zo[(size_t) i]];
+    for (double& v : fb) v *= 2;   // alpha / rank halves with the doubled rank
+    const std::vector<T> gg = {
+        {"blk.1.fused.weight.lora_a", {H, 2 * R}, fa}, {"blk.1.fused.weight.lora_b", {2 * R, Q + Z}, fb, BF16},
+        {"blk.1.out.weight.lora_a", {Z, R}, ao_pack, F16}, {"blk.1.out.weight.lora_b", {R, H}, bo},
+        {"blk.2.down_exps.weight.lora_a", {F, R, E}, gg_ae, F16}, {"blk.2.down_exps.weight.lora_b", {R, H, E}, gg_be, F16},
+        {"token_embd.weight.lora_a", {R, V}, transposed(av, R, V)}, {"token_embd.weight.lora_b", {R, H}, bv},
+        {"output.weight.lora_a", {H, R}, ah}, {"output.weight.lora_b", {R, V}, bh, BF16}};
+    write(dir() / "whole.gguf", gguf(gg, kLora, 6.0));
+
+    std::map<int, Mat> want;
+    want[kQkv] = times(bq, aq, Q, R, H, scale);
+    Mat bz_pack((size_t) Z * R);
+    for (int j = 0; j < Z; ++j) for (int r = 0; r < R; ++r) bz_pack[(size_t) j * R + r] = bz[(size_t) zo[(size_t) j] * R + r];
+    want[kZ] = times(bz_pack, az, Z, R, H, scale);
+    want[kOut] = times(bo, ao_pack, H, R, Z, scale);
+    want[kHead] = times(bh, ah, V, R, H, scale);
+    want[kEmbed] = times(bv, av, H, R, V, scale);
+    for (const auto& [what, path] : std::vector<std::pair<std::string, fs::path>>{
+             {"PEFT", pdir}, {"PEFT by its file", pdir / "adapter_model.safetensors"}, {"GGUF", dir() / "whole.gguf"}}) {
+        ad::Adapter a;
+        uint64_t bytes = 0;
+        const bool ok = ad::read(files(path.string()), places, 1 << 20, a, err);
+        check(ok, what + ": read");
+        if (!ok) { std::printf("      %s\n", err.c_str()); continue; }
+        check(a.at.size() == 6 && a.id != 0, what + ": every place once, an id");
+        const bool fused = what == "GGUF";
+        check(ad::measure(files(path.string()), places, bytes, err) && (fused ? bytes > a.bytes() : bytes == a.bytes()),
+              what + (fused ? ": less than its headers give, without the ranks of the other part" : ": the size its headers give is the size it takes"));
+        check(std::all_of(a.at.begin(), a.at.end(), [](const ad::Factors& f) { return f.rank == 2; }), what + ": rank 2 everywhere");
+        for (const ad::Factors& f : a.at) {
+            if (f.place == kDown) {
+                bool all = f.type != ad::Num::F32;
+                for (int e = 0; e < E; ++e) all &= close_to(product(f, places.list[kDown], e), times(be[(size_t) e], ae[(size_t) e], H, R, F, scale));
+                check(all, what + ": every expert's product, in the file's 16 bits");
+            } else {
+                check(f.type == ad::Num::F32 && close_to(product(f, places.list[(size_t) f.place]), want[f.place]),
+                      what + ": place " + std::to_string(f.place) + "'s product");
+            }
+        }
+    }
+    {   // Q8_0, and a file that states no alpha
+        ad::Places wide = toy();
+        wide.list[kHead].in = 32;
+        const Mat a32 = random(R, 32), b32 = random(V, 32);
+        const Mat a_r32 = random(32, 32);
+        write(dir() / "q8.gguf", gguf({{"output.weight.lora_a", {32, 32}, a_r32, Q8}, {"output.weight.lora_b", {32, V}, b32, Q8}}, kLora));
+        ad::Adapter a;
+        uint64_t bytes = 0;
+        const std::string p = (dir() / "q8.gguf").string();
+        const bool ok = ad::read(files(p), wide, 1 << 20, a, err) && a.at.size() == 1;
+        check(ok && a.at[0].type == ad::Num::F32 && a.at[0].scale == 1.0f && close_to(product(a.at[0], wide.list[kHead]), times(b32, a_r32, V, 32, 32, 1.0)),
+              "Q8_0 factors, widened; no alpha: the user's scale alone");
+        check(ad::measure(files(p), wide, bytes, err) && bytes == a.bytes(), "Q8_0: the size its headers give is the size it takes");
+        write(dir() / "other_key.gguf", gguf({{"output.weight.lora_a", {32, R}, a32}, {"output.weight.lora_b", {R, V}, bh}}, kLora, 6.0, nullptr, "adapter.lora_alpha"));
+        check(ad::read(files((dir() / "other_key.gguf").string()), wide, 1 << 20, a, err) && a.at[0].scale == 1.0f, "alpha under another key is not read, as in llama.cpp");
+    }
+
+    // ---- 2. sums, scales, layers, vectors
+    {
+        ad::Adapter none;
+        uint64_t held = 1;
+        none.id = 7;
+        check(ad::read({}, places, 0, none, err) && none.id == 0 && none.at.empty() && ad::measure({}, places, held, err) && held == 0,
+              "no files: the base model, and not a byte");
+        ad::Adapter one, again, two, range;
+        const std::string g = (dir() / "whole.gguf").string();
+        check(ad::read(files(g), places, 1 << 20, one, err) && ad::read(files(g), places, 1 << 20, again, err) && one.id == again.id, "the same file, the same id");
+        check(ad::read(files(g, 0.5f), places, 1 << 20, again, err) && one.id != again.id, "another scale, another id");
+        check(ad::read(joined({files(g, 0.5f), files(pdir.string(), 2.0f)}), places, 1 << 20, two, err), "a GGUF and a PEFT file together");
+        bool sum = two.at.size() == 6;
+        for (const ad::Factors& f : two.at)
+            for (int e = 0; e < std::max(places.list[(size_t) f.place].experts, 1); ++e) {
+                Mat w = f.place == kDown ? times(be[(size_t) e], ae[(size_t) e], H, R, F, scale) : want[f.place];
+                for (double& v : w) v *= 2.5;
+                sum &= close_to(product(f, places.list[(size_t) f.place], e), w);
+            }
+        check(sum, "their sum at every place, each by its scale");
+        check(ad::read(files(g, 1.0f, 2, 2), places, 1 << 20, range, err) && range.at.size() == 1 && range.at[0].place == kDown, "layers 2-2 keeps layer 2");
+
+        Mat d = random(1, H);
+        double len = 0;
+        for (double v : d) len += v * v;
+        for (double& v : d) v = (float) (v / std::sqrt(len) * 2.0);   // a direction of length 2
+        write(dir() / "v.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}}));
+        const std::string v = (dir() / "v.gguf").string();
+        ad::Adapter p, add;
+        bool ok = ad::read(files(v, 0.5f, -1, -1, "project"), places, 1 << 20, p, err) && p.at.size() == 1 && p.at[0].rank == 1;
+        if (ok) {
+            const Mat got = product(p.at[0], places.list[kResidual]);
+            for (size_t j = 0; j < H; ++j) for (size_t i = 0; i < H; ++i) ok &= std::fabs(got[j * H + i] + d[j] * d[i] / 4.0) < 1e-6;
+        }
+        check(ok, "project: -s v v^T, v at length 1, s its length by the scale");
+        ok = ad::read(files(v, 0.5f, -1, -1, "add"), places, 1 << 20, add, err) && add.at.size() == 1 && add.at[0].rank == 0 && add.at[0].bias.size() == H;
+        for (size_t j = 0; ok && j < H; ++j) ok = add.at[0].bias[j] == (float) (0.5 * d[j]);
+        check(ok, "add: the direction by the scale, no factors");
+        check(ad::read(joined({files(v, 0.5f, -1, -1, "add"), files(v, 1.0f, -1, -1, "project"), files(g)}), places, 1 << 20, add, err) && add.at.size() == 7, "vectors and a LoRA together");
+        write(dir() / "hint.gguf", gguf({{"direction.2", {H}, d}}, {{"general.architecture", "controlvector"}, {"controlvector.mode_hint", "project"}}));
+        check(ad::read(files((dir() / "hint.gguf").string()), places, 1 << 20, p, err) && p.at[0].rank == 1, "a vector that states its mode");
+
+        refused("a vector without a mode", files(v), "needs mode=add or mode=project");
+        refused("a mode on a LoRA", files(g, 1.0f, -1, -1, "add"), "mode is for control vectors");
+        refused("a projection of strength 20", files(v, 10.0f, -1, -1, "project"), "has strength 20");
+        refused("a scale of 0", files(g, 0.0f), "a scale of 0");
+        refused("layers it does not touch", files(g, 1.0f, 7, 9), "nothing in it for the layers");
+        refused("more memory than there is", files(g), "MiB there is room for", 100);
+        write(dir() / "zero.gguf", gguf({{"direction.2", {H}, Mat(H, 0.0)}}, {{"general.architecture", "controlvector"}}));
+        refused("a direction of zeros", files((dir() / "zero.gguf").string(), 1.0f, -1, -1, "project"), "direction.2 is zero");
+        write(dir() / "streams.gguf", gguf({{"direction.2", {H, 4}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
+        refused("several directions a layer", files((dir() / "streams.gguf").string(), 1.0f, -1, -1, "add"), "several directions");
+    }
+
+    // ---- 3. refusals
+    refused("no such file", files((dir() / "none.gguf").string()), "cannot open");
+    refused("a pickle", files((dir() / "adapter_model.bin").string()), "neither a .gguf file nor a directory");
+    write(dir() / "m.gguf", "not a gguf file, but long enough");
+    refused("another file by the name", files((dir() / "m.gguf").string()), "not a GGUF file");
+    const auto bad = [&](const std::string& what, const std::vector<T>& ts, const std::string& why, const Meta& meta = kLora) {
+        write(dir() / "bad.gguf", gguf(ts, meta, 1.0));
+        refused(what, files((dir() / "bad.gguf").string()), why);
+    };
+    const T la{"output.weight.lora_a", {H, R}, ah}, lb{"output.weight.lora_b", {R, V}, bh};
+    bad("another model's architecture", {la, lb}, "made for another model (other)", {{"general.architecture", "other"}, {"general.type", "adapter"}, {"adapter.type", "lora"}});
+    bad("a model file", {la, lb}, "neither a LoRA adapter", {{"general.architecture", "toy"}});
+    bad("one factor alone", {la}, "one factor of two");
+    bad("a target without a place", {{"blk.1.hc_attn_up.weight.lora_a", {H, R}, ah}, {"blk.1.hc_attn_up.weight.lora_b", {R, V}, bh}}, "blk.1.hc_attn_up.weight is not supported");
+    bad("another width", {{"output.weight.lora_a", {Q, R}, bq}, lb}, "made for another model (16 wide, this model's is 24)");
+    bad("ranks that differ", {la, {"output.weight.lora_b", {1, V}, random(1, V)}}, "do not fit each other");
+    bad("rank 300", {{"output.weight.lora_a", {H, 300}, random(300, H)}, {"output.weight.lora_b", {300, V}, random(300, V)}}, "rank 300, at most 256");
+    bad("a tensor that is no factor", {la, lb, {"output.bias", {V}, random(1, V)}}, "output.bias is not supported");
+    bad("a name with control characters", {{"a\nb\x1b.lora_a", {H, R}, ah}, {"a\nb\x1b.lora_b", {R, V}, bh}}, "a?b? is not supported");
+    {
+        Mat inf = ah;
+        inf[3] = HUGE_VAL;
+        bad("an infinite factor", {{"output.weight.lora_a", {H, R}, inf}, lb}, "not finite");
+    }
+    const std::vector<T> head = {st[10], st[11]};
+    const auto option = [&](const std::string& what, const std::string& json, const std::string& why, const std::vector<T>& ts) {
+        refused(what, files(peft("bad", ts, json).string()), why);
+    };
+    const std::string base = R"({"peft_type":"LORA","r":2,"lora_alpha":6)";
+    option("DoRA", base + R"(,"use_dora":true})", "use_dora is not supported", head);
+    option("a new use_ option", base + R"(,"use_magic":true})", "use_magic is not supported", head);
+    option("a bias", base + R"(,"bias":"all"})", "bias is not supported", head);
+    option("PiSSA", base + R"(,"init_lora_weights":"pissa_niter_4"})", "init_lora_weights pissa_niter_4", head);
+    option("whole modules beside the factors", base + R"(,"modules_to_save":["lm_head"]})", "modules_to_save is not supported", head);
+    option("a pattern that is no path", base + R"(,"alpha_pattern":{".*head":4}})", "is not a plain module path", head);
+    option("another rank than its configuration", R"({"peft_type":"LORA","r":4,"lora_alpha":6})", "differs from the r", head);
+    option("another PEFT method", R"({"peft_type":"IA3"})", "peft_type is not LORA", head);
+    option("the vision tower's layers", base + "}", "visual.layers.1.attn.q is not supported",
+           {{"base_model.model.model.visual.layers.1.attn.q.lora_A.weight", {R, H}, aq}, {"base_model.model.model.visual.layers.1.attn.q.lora_B.weight", {Q, R}, bq}});
+    option("two parameters of the experts", base + R"(,"target_parameters":["mlp.experts.down_proj","mlp.experts.up_proj"]})", "several parameters", {st[6], st[7]});
+    option("experts without their parameter's name", base + "}", "mlp.experts is not supported", {st[6], st[7]});
+    {
+        ad::Adapter a;
+        const fs::path d = peft("rs", head, base + R"(,"use_rslora":true,"alpha_pattern":{"^lm_head$":3}})");
+        check(ad::read(files(d.string()), places, 1 << 20, a, err) && std::fabs(a.at[0].scale - 3.0 / std::sqrt(2.0)) < 1e-6, "rank-stabilized scale, a module's own alpha");
+    }
+
+    // ---- 4. damaged files; the start's lines for the few that are still sound would fill the log
+    std::fflush(stderr);
+    {
+        const fs::path d = peft("fuzz", st);
+        size_t n = 0;
+        const std::string s = safetensors(st, &n);
+        damage("safetensors", s, n, [&](const std::string& b) { write(d / "adapter_model.safetensors", b); return d.string(); });
+        write(d / "adapter_model.safetensors", s);
+        damage("adapter_config.json", kConfig, kConfig.size(), [&](const std::string& b) { write(d / "adapter_config.json", b); return d.string(); });
+        const std::string g = gguf(gg, kLora, 6.0, &n);
+        damage("GGUF", g, n, [&](const std::string& b) { write(dir() / "fuzz.gguf", b); return (dir() / "fuzz.gguf").string(); });
+    }
+    std::error_code ec;
+    fs::remove_all(dir(), ec);
+    std::printf("%s\n", g_fail ? "FAIL" : "PASS");
+    return g_fail != 0;
+}
