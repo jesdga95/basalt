@@ -30,6 +30,31 @@ struct Want {
     double sum, abs, s0, s1, s2;
 };
 
+bool test_weights() {
+    // Includes both halfway cases at the bottom of the scaled FP16 range, signed zeros and its largest normal binade.
+    std::vector<uint16_t> w = {0, 0x8000, 0x2c00, 0xac80, 0x2cc0, 0x3f80, 0xbf80, 0x4044};
+    const std::vector<uint16_t> want = {0, 0x8000, 0, 0x8001, 2, 0x7400, 0xf400, 0x7a20};
+    float scale = 0.f;
+    if (!stage_vision_weights(w.data(), w.size(), scale) || scale != std::ldexp(1.f, -14) || w != want) return false;
+    uint16_t peak = 0xff7f;
+    if (!stage_vision_weights(&peak, 1, scale) || scale != std::ldexp(1.f, 112) || peak != 0xfbf8) return false;
+    uint16_t tiny = 0x3380;
+    if (!stage_vision_weights(&tiny, 1, scale) || scale != std::ldexp(1.f, -24) || tiny != 0x3c00) return false;
+    // Both signs, a small weight in the middle and a peak in the tail. All blocks must use the same scale.
+    std::vector<uint16_t> mixed(2051, 0x3f80), converted(2051, 0x7400);
+    mixed[7] = 0xbf80;
+    converted[7] = 0xf400;
+    mixed[1200] = 0x2cc0;
+    converted[1200] = 2;
+    mixed.back() = 0x4044;
+    converted.back() = 0x7a20;
+    if (!stage_vision_weights(mixed.data(), mixed.size(), scale) || mixed != converted) return false;
+    for (uint16_t bad : {0x7f80, 0xff80, 0x7fc0}) {
+        if (stage_vision_weights(&bad, 1, scale)) return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -39,7 +64,8 @@ int main() {
         {900, 300, 308, 924, 374, 159636.004689, 762272.083145, -1.793648, 0.111563, -0.686893},
         {2000, 1000, 784, 1540, 1568, 678059.727529, 3233894.769391, -1.776178, 0.143664, 1.164397},
     };
-    int fail = 0;
+    int fail = !test_weights();
+    if (fail) std::printf("FAIL vision weight scaling\n");
     for (const Want& t : wants) {
         const ImagePlan p = plan_image(t.w, t.h, 1540);
         std::vector<float> img;

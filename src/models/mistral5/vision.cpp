@@ -1,5 +1,5 @@
 // src/models/mistral5/vision.cpp - Mistral 5 image input: the release's preprocessing (mistral_common's image encoder)
-// and the image encoder on the card, its products on cuBLAS (BF16 in, fp32 out), its weights streamed a layer at a time
+// and the image encoder on the card, its products on cuBLAS (FP16 in, FP32 accumulation), its weights streamed a layer at a time
 // from page-locked RAM.
 #include "models/mistral5/vision.hpp"
 
@@ -9,9 +9,11 @@
 #include "models/mistral5/pack.hpp"
 
 #include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 
@@ -21,7 +23,6 @@ namespace {
 
 constexpr int kTypeF32 = 0, kTypeBF16 = 30;
 constexpr int kCell = 28;                 // pixels a merged cell spans (14-pixel patches, 2x2)
-constexpr int kQueryBlock = 256;          // the attention's query rows a pass
 constexpr uint64_t kCublasWorkspace = 32ull << 20;
 // mistral_common's DATASET_MEAN and DATASET_STD
 constexpr float kMean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
@@ -127,9 +128,11 @@ struct LayerSlices {
 };
 
 struct ImageEncoder::Impl {
-    int W = 0, F = 0, heads = 0, hd = 0, patch = 0, image = 0, layers = 0, E = 0;
+    int W = 0, F = 0, heads = 0, patch = 0, image = 0, layers = 0, E = 0;
     float theta = 1e4f, eps = 1e-5f, text_eps = 1e-5f;
     LayerSlices ls;
+    float adapter_scale = 1.f;
+    std::vector<float> layer_scale;
     // the global tensors' offsets in `globals`
     uint64_t g_patch = 0, g_ln_pre = 0, g_pre_proj = 0, g_merger = 0, g_ad_in = 0, g_ad_out = 0, g_bytes = 0;
     uint8_t* host = nullptr;   // page-locked: globals then every layer's slices
@@ -166,7 +169,7 @@ struct ImageEncoder::Impl {
         r.q = (uint16_t*) take((uint64_t) n * W * 2);
         r.k = (uint16_t*) take((uint64_t) n * W * 2);
         r.v = (uint16_t*) take((uint64_t) n * W * 2);
-        r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) heads * std::min(n, kQueryBlock) * n * 6);
+        r.big_bytes = (uint64_t) n * 3 * W * 4;
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (E + 1024) * 4);
         r.big = take(r.big_bytes);
@@ -194,20 +197,49 @@ uint64_t ImageEncoder::staged_bytes(const Geometry& g) {
     return globals + (uint64_t) g.v_layers * layer;
 }
 
+// A single power of two fills the FP16 exponent range for the matrices streamed together. Undo it in the
+// FP32 product, before adding the residual. Only subnormals need rounding: FP16 has three more mantissa bits.
+bool stage_vision_weights(uint16_t* w, size_t count, float& scale) {
+    uint16_t peak = 0;
+    for (size_t i = 0; i < count; ++i) peak = std::max(peak, (uint16_t) (w[i] & 0x7fff));
+    if (peak >= 0x7f80) return false;
+    const int shift = std::min(24, 15 - ((int) (peak >> 7) - 127));
+    const unsigned bias = (127 - 15 - shift) << 7;
+    scale = std::ldexp(1.f, -shift);
+    const float up = std::ldexp(1.f, shift);
+    // Check the low end a block at a time so the common, exact conversion vectorizes.
+    constexpr size_t block = 1024;
+    for (size_t b = 0; b < count; b += block) {
+        const size_t end = std::min(b + block, count);
+        uint16_t low = 0x7fff;
+        for (size_t i = b; i < end; ++i) low = std::min(low, (uint16_t) (w[i] & 0x7fff));
+        if (low >= bias + 128) {
+            for (size_t i = b; i < end; ++i)
+                w[i] = (uint16_t) ((w[i] & 0x8000u) | (((w[i] & 0x7fffu) - bias) << 3));
+        } else {
+            for (size_t i = b; i < end; ++i) {
+                const float x = std::bit_cast<float>((uint32_t) w[i] << 16);
+                const __half_raw h = __float2half_rn(x * up);
+                w[i] = h.x;
+            }
+        }
+    }
+    return true;
+}
+
 bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
     m->W = g.v_width;
     m->F = g.v_ff;
     m->heads = g.v_heads;
-    m->hd = g.v_width / g.v_heads;
     m->patch = g.v_patch;
     m->image = g.v_image;
     m->layers = g.v_layers;
     m->E = g.n_embd;
     m->theta = g.v_theta;
     m->text_eps = g.rms_eps;
-    if (m->patch * g.v_merge != kCell || m->hd % 4) {
+    if (m->patch * g.v_merge != kCell || m->W != m->heads * kVisionHeadDim) {
         err = "an image encoder of another patch or head size";
         return false;
     }
@@ -226,7 +258,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
         {"v.adapter_in", kTypeBF16, (uint64_t) E * W * 2, &m->g_ad_in},
         {"v.adapter_out", kTypeBF16, (uint64_t) E * E * 2, &m->g_ad_out},
     };
-    // the patch embedding widened to fp32 (the pixels stay fp32), the rest as stored
+    // Widen the patch embedding for the FP32 pixels. The projection matrices keep their size.
     uint64_t o = 0;
     for (Want& w : globals) {
         *w.at = o;
@@ -279,6 +311,13 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
             }
         }
     }
+    auto stage_matrices = [&](uint8_t* data, uint64_t bytes, float& scale) {
+        if (stage_vision_weights((uint16_t*) data, bytes / 2, scale)) return true;
+        err = "non-finite encoder weights";
+        return false;
+    };
+    if (!stage_matrices(m->host + m->g_merger, m->g_bytes - m->g_merger, m->adapter_scale)) return false;
+    m->layer_scale.resize(m->layers);
     for (int l = 0; l < m->layers; ++l) {
         uint8_t* base = m->host + m->g_bytes + (uint64_t) l * ls.bytes;
         const std::string b = "v.blk." + std::to_string(l) + ".";
@@ -287,7 +326,8 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
             !read(b + "ffn_gate_up", kTypeBF16, (uint64_t) 2 * F * W * 2, base + ls.gate_up) ||
             !read(b + "ffn_down", kTypeBF16, (uint64_t) W * F * 2, base + ls.down) ||
             !read(b + "attn_norm", kTypeF32, (uint64_t) W * 4, base + ls.attn_norm) ||
-            !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm))
+            !read(b + "ffn_norm", kTypeF32, (uint64_t) W * 4, base + ls.ffn_norm) ||
+            !stage_matrices(base, ls.attn_norm, m->layer_scale[l]))
             return false;
     }
     impl_ = std::move(m);
@@ -331,7 +371,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
 
 bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err) {
     const Impl& m = *impl_;
-    const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
+    const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads;
     const int pp = 3 * m.patch * m.patch, nm = n / 4;
     if (p.cols < 1 || p.rows < 1 || n > m.max_patches() || planar.size() != (size_t) 3 * p.w() * p.h()) {
         err = "a picture outside the encoder's plan";
@@ -351,17 +391,19 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
     if (ok) {
         r = m.carve(base, n);
-        cublasSetStream(blas, s);
-        cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
-        cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);
+        // The merger writes FP16. A split-K product must reduce in FP32 before applying its scale.
+        ok = blas_ok(cublasSetStream(blas, s), "encoder stream", err) &&
+             blas_ok(cublasSetWorkspace(blas, r.ws, kCublasWorkspace), "encoder workspace", err) &&
+             blas_ok(cublasSetMathMode(blas, CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION), "encoder math", err);
     }
     const float one = 1.f, zero = 0.f;
-    // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
-    auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
+    // Y[rows][out] (+)= scale * X[rows][in] . Wt[out][in]^T
+    auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, float scale,
                       cudaDataType out_t, bool accumulate) {
-        return ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
-                                          accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "an encoder product", err);
+        ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &scale, Wt, CUDA_R_16F, in,
+                                         X, CUDA_R_16F, in, accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT), "an encoder product", err);
+        return ok;
     };
     const uint8_t* host_layers = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
@@ -391,53 +433,38 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
             const int b = l & 1;
             cudaStreamWaitEvent(s, ready[b], 0);
             const uint8_t* L = r.layer[b];
+            const float scale = m.layer_scale[l];
             const uint16_t* qkv_w = (const uint16_t*) (L + m.ls.qkv);
             float* qkv = (float*) r.big;
-            v_rms_bf16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
-            if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, CUDA_R_16BF, CUDA_R_32F, false)) break;
-            v_qkv_rope(qkv, n, gx, H, hd, m.theta, r.q, r.k, r.v, s);
-            // attention a block of queries at a time: scores [H][qb][n] fp32, then probabilities BF16 after them
-            for (int q0 = 0; ok && q0 < n; q0 += kQueryBlock) {
-                const int qb = std::min(kQueryBlock, n - q0);
-                float* sc = (float*) r.big;
-                uint16_t* pr = (uint16_t*) (r.big + (uint64_t) H * qb * n * 4);
-                const float scale = 1.f / std::sqrt((float) hd);
-                ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, n, qb, hd, &scale, r.k, CUDA_R_16BF, W,
-                                                        hd, r.q + (size_t) q0 * W, CUDA_R_16BF, W, hd, &zero, sc, CUDA_R_32F, n,
-                                                        (long long) qb * n, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "the encoder's scores", err);
-                if (!ok) break;
-                v_softmax_bf16(sc, (int64_t) H * qb, n, pr, s);
-                ok = blas_ok(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, qb, n, &one, r.v, CUDA_R_16BF, W, hd,
-                                                        pr, CUDA_R_16BF, n, (long long) qb * n, &zero, r.h + (size_t) q0 * W,
-                                                        CUDA_R_16BF, W, hd, H, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "the encoder's attention", err);
-            }
-            if (!linear(r.h, L + m.ls.out, r.x, n, W, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
-            v_rms_bf16(r.x, (const float*) (L + m.ls.ffn_norm), n, W, m.eps, r.h, s);
-            // the MLP a chunk of rows at a time: gate|up fp32, then the gated product BF16 after it
+            v_rms_f16(r.x, (const float*) (L + m.ls.attn_norm), n, W, m.eps, r.h, s);
+            if (!linear(r.h, qkv_w, qkv, n, W, 3 * W, scale, CUDA_R_32F, false)) break;
+            v_qkv_rope(qkv, n, gx, H, m.theta, r.q, r.k, r.v, s);
+            v_attention(r.q, r.k, r.v, r.h, n, H, 0, n, s);
+            if (!linear(r.h, L + m.ls.out, r.x, n, W, W, scale, CUDA_R_32F, true)) break;
+            v_rms_f16(r.x, (const float*) (L + m.ls.ffn_norm), n, W, m.eps, r.h, s);
+            // the MLP a chunk of rows at a time: gate|up fp32, then the gated product FP16 after it
             const int chunk = (int) std::max<uint64_t>(1, std::min<uint64_t>(n, r.big_bytes / ((uint64_t) F * 10)));
             for (int r0 = 0; ok && r0 < n; r0 += chunk) {
                 const int rc = std::min(chunk, n - r0);
                 float* gu = (float*) r.big;
                 uint16_t* act = (uint16_t*) (r.big + (uint64_t) rc * 2 * F * 4);
-                if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, CUDA_R_16BF, CUDA_R_32F, false)) break;
+                if (!linear(r.h + (size_t) r0 * W, L + m.ls.gate_up, gu, rc, W, 2 * F, scale, CUDA_R_32F, false)) break;
                 v_swiglu(gu, rc, F, act, s);
-                if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, CUDA_R_16BF, CUDA_R_32F, true)) break;
+                if (!linear(act, L + m.ls.down, r.x + (size_t) r0 * W, rc, F, W, scale, CUDA_R_32F, true)) break;
             }
             cudaEventRecord(freed[b], s);
             if (ok && l + 2 < m.layers) fetch(l + 2);
         }
         if (ok) {
             // the 2x2 merge, then the adapter: gelu(x . in^T) . out^T
-            v_rms_bf16(r.x, (const float*) (r.globals + m.g_pre_proj), n, W, m.text_eps, r.h, s);
+            v_rms_f16(r.x, (const float*) (r.globals + m.g_pre_proj), n, W, m.text_eps, r.h, s);
             v_unfold2(r.h, gx, gy, W, r.q, s);
-            linear(r.q, r.globals + m.g_merger, r.k, nm, 4 * W, W, CUDA_R_16BF, CUDA_R_16BF, false);
+            linear(r.q, r.globals + m.g_merger, r.k, nm, 4 * W, W, m.adapter_scale, CUDA_R_16F, false);
             float* a = (float*) r.big;
-            linear(r.k, r.globals + m.g_ad_in, a, nm, W, E, CUDA_R_16BF, CUDA_R_32F, false);
-            if (ok) v_gelu_bf16(a, (int64_t) nm * E, r.v, s);
+            linear(r.k, r.globals + m.g_ad_in, a, nm, W, E, m.adapter_scale, CUDA_R_32F, false);
+            if (ok) v_gelu_f16(a, (int64_t) nm * E, r.v, s);
             float* y = a + (size_t) nm * E;
-            linear(r.v, r.globals + m.g_ad_out, y, nm, E, E, CUDA_R_16BF, CUDA_R_32F, false);
+            linear(r.v, r.globals + m.g_ad_out, y, nm, E, E, m.adapter_scale, CUDA_R_32F, false);
             out.resize((size_t) nm * E);
             ok = ok && cuda_ok(cudaMemcpyAsync(out.data(), y, out.size() * 4, cudaMemcpyDeviceToHost, s), "the rows", err) &&
                  cuda_ok(cudaStreamSynchronize(s), "the encoder", err);
@@ -456,6 +483,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     if (s) cudaStreamDestroy(s);
     if (cs) cudaStreamDestroy(cs);
     if (base) cudaFree(base);
+    if (ok && !std::all_of(out.begin(), out.end(), [](float x) { return std::isfinite(x); })) {
+        err = "non-finite encoder output";
+        return false;
+    }
     return ok;
 }
 

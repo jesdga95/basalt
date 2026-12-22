@@ -36,7 +36,10 @@ ImagePlan plan_image(int w, int h, int image_size);
 /// 0-255 values, then (v / 255 - mean) / std with the CLIP statistics.
 void preprocess(const vision::Image& src, const ImagePlan& p, std::vector<float>& planar);
 
-/// --vision: the encoder's BF16 weights staged in page-locked RAM once; an encode streams them through the card a layer at
+/// Stage a group of BF16 matrices as FP16 in place, returning the scale of their products. Reject non-finite weights.
+bool stage_vision_weights(uint16_t* w, size_t count, float& scale);
+
+/// --vision: the encoder's weights staged in page-locked RAM once; an encode streams them through the card a layer at
 /// a time and takes its work buffers for the picture, then gives them back.
 class ImageEncoder {
 public:
