@@ -170,11 +170,32 @@ cudaError_t PromptPath::alloc_all() {
     // When both fit in the loan, put work at the deep end. The first layers have many
     // copies there and we can read them before work starts. On a smaller loan take staging first.
     const size_t bytes = staging_bytes();   // includes a zeroed page past the last blob
-    const bool deep = stage_n_ > 0 && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
+    const bool peer_direct = std::any_of(direct_.begin(), direct_.end(), [](char d) { return d != 0; });
     bool ok = true;
-    if (stage_n_ > 0 && !deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
+    // Peer-to-peer DMA requires cudaMalloc memory: ExpertTier's segmented VMM arena grants access only to the main card.
+    // Keep staging out of the loan when direct peer copies are active, falling back to the loan if free VRAM is tight.
+    const auto take_staging = [&] {
+        if (!peer_direct) return (uint8_t*) bufs_.take(bytes, ok);
+        if (!ok) return (uint8_t*) nullptr;
+        size_t free_b = 0, total_b = 0;
+        const uint64_t floor_b = m_.tier() ? m_.tier()->free_floor() : 0;
+        if (core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= floor_b && free_b - floor_b >= bytes) {
+            bool own_ok = true;
+            void* p = core::device_take(bufs_.owned, bytes, own_ok);
+            if (own_ok) return (uint8_t*) p;
+        }
+        const cudaError_t last = cudaPeekAtLastError();
+        if (last != cudaSuccess && last != cudaErrorMemoryAllocation) {
+            ok = false;
+            return (uint8_t*) nullptr;
+        }
+        if (last == cudaErrorMemoryAllocation) (void) cudaGetLastError();
+        return (uint8_t*) bufs_.take(bytes, ok);
+    };
+    const bool deep = stage_n_ > 0 && !peer_direct && bufs_.left >= bytes + prompt_work_bytes(g, rows_, m_.context(), true);
+    if (stage_n_ > 0 && !deep) staging_ = take_staging();
     if (ok) ok = work_layout(*w_, g, rows_, m_.context(), bufs_);
-    if (ok && deep) staging_ = (uint8_t*) bufs_.take(bytes, ok);
+    if (ok && deep) staging_ = take_staging();
     const auto a = [&](size_t b) { return bufs_.take(b, ok); };
     // Keep the tier budget. Products run in order, so the router can borrow the routed
     // output. Once the experts have been combined, the latent, indexer and key products
