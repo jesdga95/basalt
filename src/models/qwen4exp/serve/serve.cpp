@@ -57,6 +57,7 @@ int Engine::init_slots() {
     bt_dr_acc = 0;
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
+    reset_solo_rule(-1);
     solo_rule_on_ = basalt::core::exp_flag("mtp_rule", 0) != 0;
     solo_skip_on_ = solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
     solo_rule_.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
@@ -270,8 +271,12 @@ void Engine::state_kv_ceiling() {
     for (int k = 0; k <= (int) stages.size(); ++k) {
         if (k > 0) kv_room_info += " ";
         const int dev = k == 0 ? 0 : stages[(size_t) k - 1]->dev;
-        kv_room_info += basalt::core::kv_room_word(basalt::core::LoadProgress::cuda(dev),
-                                                   (uint64_t) kv_ceiling_side(kv_side(k), c.cells).grow_bytes, c.cells);
+        const std::string target = basalt::core::LoadProgress::cuda(dev);
+        kv_room_info += basalt::core::kv_room_word(target, (uint64_t) kv_ceiling_side(kv_side(k), c.cells).grow_bytes, c.cells);
+        if ((size_t) k < kv_pools.size() && kv_pools[(size_t) k] != nullptr) {
+            if (const uint64_t held = kv_pools[(size_t) k]->reservoir.floor_bytes(); held > 0)
+                kv_room_info += " " + basalt::core::kv_floor_word(target, held);
+        }
     }
 }
 

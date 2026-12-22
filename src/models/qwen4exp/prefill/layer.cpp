@@ -54,6 +54,7 @@ bool Prefill::Run::Chunk::layer(size_t step) {
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
+    if (!stage_history(l)) return false;
     const core::LayerView v(*m.wt, l);
     if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
         if (!ple_land()) return false;

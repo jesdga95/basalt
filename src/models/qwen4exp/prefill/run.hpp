@@ -94,6 +94,8 @@ struct Prefill::Run::Chunk {
     /// where a half's output product writes: under TP this rank's FP32 partial (tp_bo32), else the BF16 rows of bo
     void* out_rows() const { return m.tp_sync != nullptr ? (void*) m.tp_bo32 : (void*) m.bo; }
     i8::Epilogue out_epi() const { return m.tp_sync != nullptr ? i8::Epilogue::Store : i8::Epilogue::StoreBF16; }
+    bool use_sparse_history(const core::QsaState& st, int64_t gdn_ahead, int stage_mode) const;
+    bool stage_history(int64_t l);
     bool gdn(const core::LayerView& v);
     bool qsa(const core::LayerView& v);
     bool moe(int64_t l, const core::LayerView& v);
@@ -145,6 +147,9 @@ struct Prefill::Run::Chunk {
     std::vector<core::LoopStep> steps;   // the chunk's layer visits (loop_hooks.hpp): each layer once without the looped adapter
     size_t step_i = 0;
     const core::LoopStep* cur = nullptr;
+    enum class HistoryStage : uint8_t { Undecided, InlineFull, AsyncFull, Sparse };
+    int64_t qsa_index = 0, gdn_index = 0;
+    HistoryStage history_stage = HistoryStage::Undecided;
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet

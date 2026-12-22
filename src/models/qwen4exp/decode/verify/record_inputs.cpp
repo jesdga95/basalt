@@ -53,7 +53,7 @@ bool Verifier::WindowRecorder::inputs() {
     ple_side = ple_on && !v_.batch_rec_ && (dm || v_.ar_on()) && v_.lb_ <= 1 && v_.le_ > 1 && !v_.prof_on_ &&
                           v_.ple_s_ != nullptr && v_.ple_s2_ != nullptr && v_.ev_ple_val_ != nullptr && v_.ev_ple_fork_ != nullptr && v_.ev_ple_join_ != nullptr &&
                           ss.ple.w.key_bf16 != nullptr && ss.ple.w.value_bf16 != nullptr;
-    if (!v_.batch_rec_) v_.ple_side_[v_.ar_off_ ? 1 : 0] = ple_side;
+    if (!v_.batch_rec_) v_.ple_side_[v_.ar_off_ ? 1 : 0][(int) T] = ple_side;   // a wider solo graph must not rewrite a narrower one's
     ple_open = false;
     if (ple_side && v_.lb_ == 1 && !ple_fork()) return false;
     // ---- the async commit's remainder (a no-op when none is pending): nothing later in the window reads or writes
@@ -62,9 +62,9 @@ bool Verifier::WindowRecorder::inputs() {
     // launches order after it
     if (v_.finisher_on() && !v_.batch_rec_ && cs == v_.cs_) {
         const GdnCommitLayers fa = v_.commit_gdn_args();
-        if (fa.n_layers > 0) {
-            gdn_commit_finish(fa, v_.commit_ctl_, cs, v_.fin_blocks_, "gdn_commit_finish@window_graph");
-        }
+        if (fa.n_layers > 0)
+            gdn_commit_finish(fa, v_.commit_ctl_, cs, v_.fin_blocks_, v_.solo_max_t(),
+                              "gdn_commit_finish@window_graph");
     }
     // ---- the window's inputs, from mapped staging
     {   // the window's rows of each section only (the position sections are MT rows apart)

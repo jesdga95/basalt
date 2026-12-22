@@ -44,7 +44,21 @@ struct Prefill::Impl {
     uint32_t* hist = nullptr;                // routed-entry counts per (layer, expert); see route_hist_reset
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
-    cudaStream_t cs = nullptr, copy = nullptr;
+    cudaStream_t cs = nullptr, copy = nullptr, history_copy = nullptr;
+    cudaEvent_t stage_available = nullptr, stage_append_done = nullptr, history_done = nullptr;
+    bool history_busy = false;
+    double link_gbps = 0.0;                           // host-to-device rate (GB/s) from startup plan or device_rates
+    double card_bw_gbps = 0.0;                        // device memory bandwidth (GB/s) from device_rates
+    bool sync_history_copy(std::string& err) {
+        if (history_copy == nullptr) return true;
+        const cudaError_t st = cudaStreamSynchronize(history_copy);
+        history_busy = false;
+        if (st != cudaSuccess) {
+            err = std::string("prefill: history copy stream: ") + cudaGetErrorString(st);
+            return false;
+        }
+        return true;
+    }
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers
