@@ -50,6 +50,10 @@ inline size_t eviction_victim(const uint64_t* stamps, size_t n, int64_t cap) {
 /// prompt again.
 constexpr size_t kSlotCheckpoints = 3;
 
+/// The checkpoints inside long prompt parts (ConversationCheckpoint::kPeriodic) a chain keeps beside those, its deepest.
+/// They take only what the pool's other checkpoints leave (pool_most does not count them) and are the first to go.
+constexpr size_t kStrides = 4;
+
 /// The most checkpoints the chains can hold together.  `slots` 0: the solo chain alone, `prompt_cache`.  One slot: the
 /// solo chain and slot 0's kSlotCheckpoints (slot 0 is the solo session: no request sets the solo chain aside).  More
 /// slots: `prompt_cache` in the solo chain and in the chain of a request working in another slot, kSlotCheckpoints in

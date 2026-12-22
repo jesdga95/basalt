@@ -23,7 +23,7 @@ public:
     /// The layers 0 .. layers() - 1 go card to card.
     int layers() const;
     /// The peer card's blob of (layer, e), null when it does not hold the expert (or the main card does); true when that changed.
-    bool set(int layer, int e, const uint8_t* blob);
+    bool set(int layer, int e, int card, const uint8_t* blob);
     /// The tables set so far to the cards, once they changed (`sync`: and wait for them).
     bool push(cudaStream_t main, bool sync, std::string& err);
     /// Has every peer card's chain for a window of `rows` rows queued by a thread of its own (the launches may wait on the
