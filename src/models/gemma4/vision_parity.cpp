@@ -48,12 +48,14 @@ bool write_bytes(const std::string& path, const void* p, size_t n) {
 int main(int argc, char** argv) {
     std::string model, dump;
     int reps = 3, cells = 280, fail = 0;
+    bool dump_layers = false;
     std::vector<std::string> images;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--dump" && i + 1 < argc) dump = argv[++i];
         else if (a == "--reps" && i + 1 < argc) reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--cells" && i + 1 < argc) cells = std::max(1, std::atoi(argv[++i]));
+        else if (a == "--layers") dump_layers = true;
         else if (model.empty()) model = a;
         else images.push_back(a);
     }
@@ -94,8 +96,11 @@ int main(int argc, char** argv) {
         const vision::Image in = encoder_input(img, alpha, plan);
         const double t_prep = ms_since(t0);
         std::vector<float> out, pooled;
+        std::vector<std::pair<std::string, std::vector<float>>> layer_taps;
         auto tap = [&](const std::string& n, const float* p, size_t c) {
             if (n == "pooled") pooled.assign(p, p + c);
+            else if (dump_layers && (n == "embed" || n.rfind("layer_out.", 0) == 0))
+                layer_taps.emplace_back(n, std::vector<float>(p, p + c));
         };
         if (!gpu.encode_padded(in, out, tap)) { std::printf("  encode: %s\n", gpu.last_error().c_str()); ++fail; continue; }
         const auto t1 = Clock::now();
@@ -107,8 +112,10 @@ int main(int argc, char** argv) {
         if (dump.empty()) continue;
         const std::string base = dump + "/" + stem(path);
         const std::string dims = std::to_string(in.w) + " " + std::to_string(in.h) + "\n";
-        if (!write_bytes(base + ".rgb", in.rgb.data(), in.rgb.size()) || !write_bytes(base + ".dims", dims.data(), dims.size()) ||
-            !write_bytes(base + ".f32", out.data(), out.size() * 4) || !write_bytes(base + ".pooled.f32", pooled.data(), pooled.size() * 4)) {
+        bool ok_w = write_bytes(base + ".rgb", in.rgb.data(), in.rgb.size()) && write_bytes(base + ".dims", dims.data(), dims.size()) &&
+                    write_bytes(base + ".f32", out.data(), out.size() * 4) && write_bytes(base + ".pooled.f32", pooled.data(), pooled.size() * 4);
+        for (const auto& [ln, lv] : layer_taps) ok_w = ok_w && write_bytes(base + "." + ln + ".f32", lv.data(), lv.size() * 4);
+        if (!ok_w) {
             std::printf("  cannot write the dump\n");
             ++fail;
         }

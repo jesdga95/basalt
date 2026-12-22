@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -39,6 +40,9 @@ public:
     /// A picture file's rows [cells][n_embd] (the cells in raster order); opens the region when none is open. `w` and
     /// `h` take the size the processor read the picture at (the plan's), so the server can tell what the encoder kept.
     bool encode(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, int& w, int& h, std::string& err);
+    /// Encodes `n_frames` contiguous w x h RGB frames with `max_cells` soft-token budget per frame, calling `group(rows, cells)` per frame.
+    bool encode_frames(const std::vector<uint8_t>& frames, int n_frames, int w, int h, int max_cells,
+                       const std::function<bool(const std::vector<float>&, int)>& group, ImagePlan& plan, std::string& err);
     /// The region goes back to the driver and its room to the lender.
     void release() { region_.release(); }
 

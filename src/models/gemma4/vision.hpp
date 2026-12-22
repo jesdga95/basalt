@@ -35,4 +35,7 @@ bool plan_image(int w, int h, int patch, int k, int max_cells, ImagePlan& p, std
 /// as the processor's RGB conversion composites it, resized to the plan's size when it says so (Pillow-style bicubic).
 vision::Image encoder_input(const vision::Image& src, const std::vector<uint8_t>& alpha, const ImagePlan& p);
 
+/// Uniform frame indices matching HF Gemma4VideoProcessor (floor i * total / n), capped by max_frames and total.
+std::vector<int64_t> sample_video_frames(int64_t total, double src_fps, double req_fps, int max_frames);
+
 }  // namespace basalt::models::gemma4
