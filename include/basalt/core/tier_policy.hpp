@@ -295,6 +295,71 @@ inline int32_t local_slot(const PeerBlocks& b, int homes_peer, int layer, int n)
     return (int32_t) ((layer - b.lo[(size_t) owner_of(b, layer)]) * homes_peer + n);
 }
 
+/// Split homes: every second card holds a share of every layer's second-card homes, instead of a block of layers. The
+/// layer's peer rank n (0 <= n < total) goes to card `card[n]` as that card's `at[n]`-th slot of the layer, the same in every
+/// layer; card c numbers its own slots from 0, layer by layer, `per[c]` to a layer.
+struct PeerSplit {
+    std::vector<int> per;        ///< [card] its slots in each layer
+    std::vector<uint8_t> card;   ///< [n] the card holding peer rank n of a layer
+    std::vector<int> at;         ///< [n] which of that card's slots in the layer it takes
+    bool on() const { return !card.empty(); }
+    int total() const { return (int) card.size(); }
+    int32_t local(int layer, int n) const { return (int32_t) ((int64_t) layer * per[card[(size_t) n]] + at[(size_t) n]); }
+};
+
+/// What each card holds of every layer when the block deal gave card c `homes` slots in each layer of its block
+/// (`block_unit[c]`: the bytes of one slot in each of those layers) and `all_unit` is the bytes of one slot in every layer:
+/// the most slots a layer that fit in those bytes, so no card holds more than the block deal gave it.
+inline std::vector<int> split_counts(int homes, const std::vector<uint64_t>& block_unit, uint64_t all_unit) {
+    std::vector<int> per(block_unit.size(), 0);
+    if (homes <= 0 || all_unit == 0) return per;
+    for (size_t c = 0; c < per.size(); ++c) per[c] = (int) std::min<uint64_t>((uint64_t) homes, (uint64_t) homes * block_unit[c] / all_unit);
+    return per;
+}
+
+/// The hottest peer ranks go round the cards by smooth weighted round robin: each rank to the card with the most credit
+/// among those with slots left, so a card's share of the hot ranks follows its weight and each card ends with exactly
+/// `per[c]`. `weight[c]` <= 0 or a missing weight counts as `per[c]` (the cards' slot shares). Deterministic: the same
+/// counts and weights give the same split, ties to the lower card.
+inline PeerSplit split_homes(const std::vector<int>& per, const std::vector<double>& weight = {}) {
+    PeerSplit s;
+    s.per = per;
+    const size_t n = per.size();
+    int total = 0;
+    for (int p : per) total += p;
+    std::vector<double> w(n), credit(n, 0.0);
+    for (size_t c = 0; c < n; ++c) w[c] = c < weight.size() && weight[c] > 0 ? weight[c] : (double) per[c];
+    std::vector<int> used(n, 0);
+    for (int r = 0; r < total; ++r) {
+        double live = 0;
+        for (size_t c = 0; c < n; ++c)
+            if (used[c] < per[c]) {
+                credit[c] += w[c];
+                live += w[c];
+            }
+        size_t best = n;
+        for (size_t c = 0; c < n; ++c)
+            if (used[c] < per[c] && (best == n || credit[c] > credit[best])) best = c;
+        credit[best] -= live;
+        s.card.push_back((uint8_t) best);
+        s.at.push_back(used[best]++);
+    }
+    return s;
+}
+
+/// The split of only the first `homes` peer ranks of a layer, when the plan keeps fewer second-card homes than were dealt;
+/// each card keeps the slots of those ranks (the empty split when none).
+inline PeerSplit split_trim(const PeerSplit& s, int homes) {
+    PeerSplit t;
+    t.per.assign(s.per.size(), 0);
+    for (int n = 0; n < homes && n < s.total(); ++n) {
+        t.card.push_back(s.card[(size_t) n]);
+        t.at.push_back(s.at[(size_t) n]);
+        ++t.per[s.card[(size_t) n]];
+    }
+    return t;
+}
+
 /// Exact uniform peer homes per layer when each peer slot is sized to its assigned expert's 256-byte-aligned blob
 /// (`ranked_bytes[layer][rank_offset[layer] + s]`). Each peer card `c` owns `[blocks.lo[c], blocks.hi[c])` and must fit
 /// all `h` slots across its block plus `read_past` within `room[c] - reserve[c]`. Caps at `n_expert - rank_offset[l]`.
