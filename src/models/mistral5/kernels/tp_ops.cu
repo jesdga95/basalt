@@ -158,8 +158,8 @@ __device__ __forceinline__ uint32_t exchange_signal(uint64_t ep, uint64_t* my_ep
         __threadfence_system();
         const uint32_t arrived = atomicAdd(arrive_cnt, 1u) + 1u;
         if (arrived == (uint32_t) gridDim.x) {
-            *arrive_cnt = 0u;
-            *my_epoch = ep;
+            atomicExch(arrive_cnt, 0u);
+            st_release_gpu_u64(my_epoch, ep);
             st_release_sys_u64(peer_sig, ep);
         }
         return arrived;
@@ -268,13 +268,15 @@ latent_masked_sum_kernel(const float* e, const float* w, const int32_t* ids, con
 // A block per row (width <= 4096, so a thread holds at most 4 float4 of it).
 // Wait on host doorbell while also exiting early on a TP pair abort.
 __device__ __forceinline__ bool doorbell_spin_tp(const uint32_t* flag, uint32_t want, const uint32_t* bell_abort,
-                                                 const uint32_t* tp_abort, int abort_every) {
+                                                 const uint32_t* tp_abort, uint32_t* timeout_flag, int abort_every) {
     int until_abort = abort_every;
     for (;;) {
         if (--until_abort == 0) {
-            if ((bell_abort && bk::doorbell_load_relaxed(bell_abort)) ||
-                (tp_abort && bk::doorbell_load_relaxed(tp_abort)))
+            if (bell_abort && bk::doorbell_load_relaxed(bell_abort)) {
+                if (tp_abort && timeout_flag) give_up(tp_abort, timeout_flag);
                 return false;
+            }
+            if (tp_abort && bk::doorbell_load_relaxed(tp_abort)) return false;
             until_abort = abort_every;
         }
         if (bk::doorbell_load_relaxed(flag) == want) {
@@ -310,7 +312,7 @@ tp_latent_ar_norm_kernel(const float* e, const float* w, const int32_t* ids, con
     const bool row_cpu = load_slots<kMerge>(s, w, ids, own_mask, ring_tab, r, k);
     if constexpr (kMerge) {
         if (row_cpu) {
-            if (tid == 0) s_host_ok = doorbell_spin_tp(&bell->done, *seq, &bell->abort, sa.abort_flag, 8);
+            if (tid == 0) s_host_ok = doorbell_spin_tp(&bell->done, *seq, &bell->abort, sa.abort_flag, sa.timeout_flag, 8);
             __syncthreads();
         }
     }
@@ -446,23 +448,25 @@ tp_add_ar_kernel(const float* a, const float* b, float* out, int n_elems, SyncAr
     float4* out4 = reinterpret_cast<float4*>(out);
 
     float4 reg[kRegs];
-    int ri = 0;
-    for (int i = gtid; i < nv; i += gstride) {
-        const float4 t = add4(a4[i], b4[i]);
-        if (ri < kRegs) reg[ri++] = t;
-        st_wt_v4_f32(peer_v + i, t);
+#pragma unroll
+    for (int r = 0; r < kRegs; ++r) {
+        const int i = gtid + r * gstride;
+        if (i < nv) { reg[r] = add4(a4[i], b4[i]); st_wt_v4_f32(peer_v + i, reg[r]); }
     }
+    for (int i = gtid + kRegs * gstride; i < nv; i += gstride) st_wt_v4_f32(peer_v + i, add4(a4[i], b4[i]));
     __syncthreads();
     bk::pdl_launch_dependents();
     if (tid == 0)
         exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
                                sa.timeout_flag);
     __syncthreads();
-    ri = 0;
-    for (int i = gtid; i < nv; i += gstride) {
-        const float4 t = ri < kRegs ? reg[ri++] : add4(a4[i], b4[i]);
-        out4[i] = pair_sum(sa.rank, t, ld_cg_v4_f32(my_v + i));
+#pragma unroll
+    for (int r = 0; r < kRegs; ++r) {
+        const int i = gtid + r * gstride;
+        if (i < nv) out4[i] = pair_sum(sa.rank, reg[r], ld_cg_v4_f32(my_v + i));
     }
+    for (int i = gtid + kRegs * gstride; i < nv; i += gstride)
+        out4[i] = pair_sum(sa.rank, add4(a4[i], b4[i]), ld_cg_v4_f32(my_v + i));
 }
 
 // ---- tp_mtp_sdsa_moe_ar ---------------------------------------------------------------------------------------------
@@ -487,20 +491,16 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
     const int slot = (int) (ep & (TpSync::kSlots - 1));
     const int ne = width_e >> 2, nl = width_l >> 2, nv = ne + nl;
     float4* peer_v = reinterpret_cast<float4*>(sa.peer_recv + (size_t) slot * sa.stride) + r * nv;
-    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride) + r * nv;
     const float4* sp4 = reinterpret_cast<const float4*>(sdsa_partial) + r * ne;
-    x_in += r * width_e, res_out += r * width_e;
-    if (nl > 0) lat_out += r * width_l;
-
-    Slots s;
-    if (nl > 0) load_slots(s, rw, ids, own_mask, nullptr, r, k);
-    auto partial = [&](int v) { return v < ne ? sp4[v] : masked_vec(s, ex_rows, nullptr, false, r, k, width_l, v - ne); };
     float4 reg[kRegs];
-    int ri = 0;
-    for (int v = tid; v < nv; v += kOneThreads) {
-        const float4 p = partial(v);
-        if (ri < kRegs) reg[ri++] = p;
-        st_wt_v4_f32(peer_v + v, p);
+    {
+        Slots s;
+        if (nl > 0) load_slots(s, rw, ids, own_mask, nullptr, r, k);
+        auto partial = [&](int v) { return v < ne ? sp4[v] : masked_vec(s, ex_rows, nullptr, false, r, k, width_l, v - ne); };
+#pragma unroll
+        for (int i = 0; i < kRegs; ++i)
+            if (const int v = tid + i * kOneThreads; v < nv) { reg[i] = partial(v); st_wt_v4_f32(peer_v + v, reg[i]); }
+        for (int v = tid + kRegs * kOneThreads; v < nv; v += kOneThreads) st_wt_v4_f32(peer_v + v, partial(v));
     }
     __syncthreads();
     bk::pdl_launch_dependents();
@@ -508,21 +508,24 @@ tp_mtp_ar_kernel(const float* x_in, const float* sdsa_partial, float* res_out, c
         exchange<kMulti, kP2P>(ep, sa.my_epoch, sa.my_sig, sa.peer_sig, sa.arrive_cnt, sa.local_ready, sa.abort_flag,
                                sa.timeout_flag);
     __syncthreads();
-
-    const float4* x4 = reinterpret_cast<const float4*>(x_in);
-    float4* res4 = reinterpret_cast<float4*>(res_out);
-    float4* lat4 = reinterpret_cast<float4*>(lat_out);
+    const float4* my_v = reinterpret_cast<const float4*>(sa.my_recv + (size_t) slot * sa.stride) + r * nv;
+    const float4* x4 = reinterpret_cast<const float4*>(x_in + r * width_e);
+    float4* res4 = reinterpret_cast<float4*>(res_out + r * width_e);
+    float4* lat4 = reinterpret_cast<float4*>(nl > 0 ? lat_out + r * width_l : lat_out);
     float ss = 0.f;
-    ri = 0;
-    for (int v = tid; v < nv; v += kOneThreads) {
-        const float4 p = ri < kRegs ? reg[ri++] : partial(v);
+    auto finish = [&](int v, float4 p) {
         const float4 t = pair_sum(sa.rank, p, ld_cg_v4_f32(my_v + v));
-        if (v < ne) {
-            res4[v] = add4(x4[v], t);
-        } else {
-            lat4[v - ne] = t;   // scaled below, by this same thread
-            ss += sq4(t);
-        }
+        if (v < ne) res4[v] = add4(x4[v], t);
+        else { lat4[v - ne] = t; ss += sq4(t); }
+    };
+#pragma unroll
+    for (int i = 0; i < kRegs; ++i)
+        if (const int v = tid + i * kOneThreads; v < nv) finish(v, reg[i]);
+    if (tid + kRegs * kOneThreads < nv) {
+        Slots s;
+        if (nl > 0) load_slots(s, rw, ids, own_mask, nullptr, r, k);
+        for (int v = tid + kRegs * kOneThreads; v < nv; v += kOneThreads)
+            finish(v, v < ne ? sp4[v] : masked_vec(s, ex_rows, nullptr, false, r, k, width_l, v - ne));
     }
     if (nl == 0) return;   // uniform across the block
     const float inv = 1.0f / sqrtf(block_sum<kOneThreads>(ss) / (float) width_l + eps);
@@ -733,8 +736,8 @@ void tp_latent_merge_allreduce_norm(const float* e, const float* w, const int32_
     if (k < 0 || k > kSlotsMax) throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: more than 16 slots a row");
     need_sync(sync, "tp_latent_merge_allreduce_norm");
     cudaStream_t cs = (cudaStream_t) stream;
-    if (!aligned16(e) || !aligned16(out) || !aligned16(norm) || (bell != nullptr && !aligned16(host_rows)))
-        throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: 16-byte alignment required");
+    if (!norm || !aligned16(e) || !aligned16(out) || !aligned16(norm) || (bell != nullptr && !aligned16(host_rows)))
+        throw std::runtime_error("mistral5 tp_latent_merge_allreduce_norm: non-null norm and 16-byte alignment required");
     const bool fast = k >= 1 && (width & 3) == 0 && width <= 4096 && rows <= kBatchCap &&
                       (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
