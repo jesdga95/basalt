@@ -599,6 +599,15 @@ class SlotReaderProgressTest(unittest.TestCase):
         self.assertFalse(deadline.expired(1000.3, e.batch_progress))
         self.assertTrue(deadline.expired(1000.3, 0.0))
 
+    def test_a_wait_heartbeat_refreshes_batch_progress(self):
+        clock = FakeClock(1000.0)
+        e = self._reader_engine(["WAIT 0 1234"])
+        self._pump(e, clock)
+        self.assertEqual(e.batch_progress, 1000.0)
+        deadline = ProgressDeadline(0.2, now=clock)
+        self.assertFalse(deadline.expired(1000.15, e.batch_progress))
+        self.assertTrue(deadline.expired(1000.25, 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()
