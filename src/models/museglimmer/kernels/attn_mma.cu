@@ -136,8 +136,10 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const int W = sh.window;
     // RG rows of one segment a block (a warp a row), chunk ch of each: the tiles of their keys' union [kmin, kmax] staged
     // once, each warp computing its own row's tiles as a block of one row would
-    const int r0 = (blockIdx.y / sh.n_kv) * RG;
-    const int h = blockIdx.y % sh.n_kv, ch = blockIdx.x;
+    const bool shared = RG > 1 && a.tree != nullptr;
+    const int group = shared ? blockIdx.x : blockIdx.y;
+    const int r0 = (group / sh.n_kv) * RG;
+    const int h = group % sh.n_kv, ch = shared ? blockIdx.y : blockIdx.x;
     int kmin = INT_MAX, kmax = -1, wlo = 0, whi = -1, jhi[RG];
     for (int j = 0; j < RG; ++j) {
         jhi[j] = -1;
@@ -493,7 +495,8 @@ void attn_chunks(const Attn& d, int rows, cudaStream_t st) {
     const int64_t keys = d.sh.window > 0 && d.max_keys > d.sh.window ? d.sh.window : d.max_keys;
     // a window's rows share their tiles: kDecRows rows of one segment a block with a shared prefix for global INT8 trees
     const int rg = rows > 1 && (!d.tree || (d.sh.window == 0 && d.kv_type == KvType::I8)) && d.kv.at.n == 0 ? kDecRows : 1;
-    const dim3 grid((unsigned) chunk_bound(keys), (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv));
+    const unsigned chunks = (unsigned) chunk_bound(keys), groups = (unsigned) ((rows + rg - 1) / rg * d.sh.n_kv);
+    const dim3 grid = rg > 1 && d.tree ? dim3(groups, chunks) : dim3(chunks, groups);
     if (rg > 1) launch<kDecRows>(a, rows, grid, st);
     else launch<1>(a, rows, grid, st);
     check("attn_chunks");
