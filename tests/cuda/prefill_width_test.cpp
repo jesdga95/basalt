@@ -59,7 +59,7 @@ void check_width(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g, int6
                  const uint16_t* w, const std::vector<uint16_t>& wide_x,
                  const std::vector<float>& wide_y, uint16_t* x, float* y) {
     const int64_t N = g.N, K = g.K, ldy = N;
-    // Narrow: row r of the wide problem sits at (r + 7) % batch_rows.  Wider: the first WIDE rows stay in place.
+    // At or below WIDE, rotate by seven rows. Above WIDE the first WIDE rows stay in place.
     std::vector<uint16_t> host_x((size_t) K * batch_rows);
     for (int64_t r = 0; r < batch_rows; r++) {
         const int64_t src = batch_rows <= WIDE ? (r + 7) % batch_rows : r;
@@ -125,6 +125,8 @@ void run_geometry(basalt::prefill::Gemm& gemm, bool bf16, const Geometry& g) {
     uint64_t hash = 1469598103934665603ull;   // the wide product's bits, to compare two builds of a kernel
     for (float v : wide_y) { uint32_t u; std::memcpy(&u, &v, sizeof u); hash = (hash ^ u) * 1099511628211ull; }
     std::printf("  %-10s T=%lld product hash %016llx\n", g.name, (long long) WIDE, (unsigned long long) hash);
+    // Isolate position from width. The launch shape and all operands are unchanged except for the row permutation.
+    check_width(gemm, bf16, g, WIDE, w, wide_x, wide_y, x, y);
     for (int64_t rows : NARROW) check_width(gemm, bf16, g, rows, w, wide_x, wide_y, x, y);
     check_width(gemm, bf16, g, WIDER, w, wide_x, wide_y, x, y);
 
