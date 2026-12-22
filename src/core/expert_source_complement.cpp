@@ -319,7 +319,7 @@ bool FileExpertSource::plan_cache_complement(
     std::string room_err;
     if (empty_deferred) { room_short = true; room_err = deferred_err; }
     uint64_t budget = std::numeric_limits<uint64_t>::max();
-    if (bytes > 0 || lend) {
+    if (bytes > 0 || lend || empty_deferred) {
         // with a budget, the reading it was sized from - a second reading a few MB lower (the engine's own allocations,
         // the file cache) could fail a budget the first one had clamped.  (A budget that leaves experts to the files turns
         // `lend` off.)
@@ -364,7 +364,6 @@ bool FileExpertSource::plan_cache_complement(
             }
         }
     }
-    if (empty_deferred) budget = 0;   // an owner populates nothing: the canonical over-budget fallback below rejects it
     // The prompt path's lend region: its slots' experts are streamed from here during a prompt and copied back into
     // their slots after it, so the ones that fit next to the free places are kept here too (from the last slot down:
     // a short prompt lends only the last few).  The rest keep the mapped-file fallback.
