@@ -220,12 +220,24 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         }
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
-        if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
-            fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
-        } else {
-            fe.next_w = m_.output_norm(), fe.xn = x.xn;
+        const bool steer = bk::cvec().covers(l);
+        if (!steer) {   // the next layer's attention input, or the final norm
+            if (l + 1 < g_.n_layers) {
+                fe.next_w = m_.layer(l + 1).attn_norm, fe.act = x.act;
+            } else {
+                fe.next_w = m_.output_norm(), fe.xn = x.xn;
+            }
         }
         ffn_end(fe, rows, E, st);
+        if (steer) {
+            // the vector rides between the write and the next reader: ffn_end ran without its fused tail (the write's
+            // arithmetic is the fused path's own), and the tail re-runs off the steered residual, so the next layer's
+            // input - or the head's - norms the steered row; the final layer's act copy is unread (the head's pack
+            // overwrites it, or no head runs)
+            bk::cvec_apply(x.x, l, rows, (int64_t) E, nullptr, 0, nullptr, 0, false, 1, st);
+            const float* next_w = l + 1 < g_.n_layers ? m_.layer(l + 1).attn_norm : m_.output_norm();
+            wg::norm_pack(x.x, next_w, g_.rms_eps, E, rows, x.act, l + 1 < g_.n_layers ? nullptr : x.xn, st);
+        }
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
