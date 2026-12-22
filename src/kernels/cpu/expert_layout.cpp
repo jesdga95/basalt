@@ -65,9 +65,9 @@ bool cpu_avx512_vnni_ok() {
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
-        // AVX2 (5), F (16), DQ (17), BW (30), VL (31), and VNNI (ecx 11); no VBMI required
-        return ((ebx >> 5) & 1u) && ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) &&
-               ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u);
+        // AVX2 (5), BMI2 (8), F (16), DQ (17), BW (30), VL (31), and VNNI (ecx 11); no VBMI required
+        return ((ebx >> 5) & 1u) && ((ebx >> 8) & 1u) && ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) &&
+               ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u);
     }();
     return ok;
 }

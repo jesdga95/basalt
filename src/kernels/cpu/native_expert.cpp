@@ -336,7 +336,7 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
         traits(act_type)->from_float(x, dst, n);
         return;
     }
-    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512 = cpu_avx512_vnni_ok();
     if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
         if (avx512) {
             quantize_q8_K_avx512(x, dst, n);
@@ -405,10 +405,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
     // only: an AVX-512 CPU keeps the ggml dot for it.
-    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512 = cpu_avx512_vnni_ok();
+    static const bool avx512_ggml = cpu_avx512_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
-    static const bool cpu512 = avx512;
+    static const bool cpu512 = avx512_ggml;
     // only the NVFP4 rows below take the softcapped SwiGLU: a softcapped layer of another type takes the ggml dot
     const bool soft = f.gate_softcap > 0.f || f.up_softcap > 0.f;
     if (f.up_type != f.gu_type) {   // gate and up of two types: each half on its type's row kernel
@@ -428,8 +429,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni) &&
-            kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni)) {
+        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512_ggml, avxvnni) &&
+            kq256_use_type(f.up_type, nt, avx2, avx512_ggml, avxvnni)) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -451,7 +452,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni)) {
+    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512_ggml, avxvnni)) {
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -517,7 +518,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         return;
     }
-    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512 = cpu_avx512_vnni_ok();
+    static const bool avx512_ggml = cpu_avx512_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
@@ -532,7 +534,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
+    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512_ggml, avxvnni)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

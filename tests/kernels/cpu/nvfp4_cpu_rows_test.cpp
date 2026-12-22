@@ -292,7 +292,7 @@ int main() {
     std::vector<Mode> modes = {Mode::Avx2Base, Mode::Avx2Disp};
     if (cpu::cpu_avxvnni_ok()) modes.push_back(Mode::Avx2Dpbusd);
     if (cpu::cpu_avxvnni_int8_ok()) modes.push_back(Mode::Avx2Vnni);
-    if (cpu::cpu_avx512_ok()) modes.push_back(Mode::Avx512);
+    if (cpu::cpu_avx512_vnni_ok()) modes.push_back(Mode::Avx512);
     int bad = 0;
     for (Mode m : modes) {
         bad += check(64, 7, true, false, m);
