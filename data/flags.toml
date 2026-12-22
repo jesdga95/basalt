@@ -79,6 +79,12 @@ kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480; from
 kv-disk.flag = {value = "DIR", type = "string", models = ["qwen4exp"], by_hand = false}
 kv-disk.help = "disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\nholding the full K/V in RAM (requires --kv int8, explicit --kv-resident N\nabove the window's minimum, single active conversation)"
 kv-disk.doc = {type = "directory", default = "none (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Back streamed INT8 K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, compact scales, and a small staging ring in RAM. Requires `--kv int8`, an explicit positive `--kv-resident N` (min 20,480; from 10 verify rows, 2,056 cells a row), and a single active conversation."}
+kv-sink.flag = {value = "N", type = "count", limit = "i32", default = 0, models = ["qwen4exp"]}
+kv-sink.help = "FP16 shadow KV for the first N attention-sink tokens (default {default} = off;\nwith quantized --kv; not with --kv-resident, --kv-disk or --gpu-mode tensor)"
+kv-sink.doc = {type = "tokens", default = "0 (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep an FP16 shadow copy of the first N attention-sink tokens alongside quantized K/V (`nvfp4`, `int8`, `k8v4`, `k8v5`). Ignored under `--kv fp16`; not with `--kv-resident`, `--kv-disk` or `--gpu-mode tensor`."}
+kv-tail.flag = {value = "N", type = "count", limit = "i32", default = 0, models = ["qwen4exp"]}
+kv-tail.help = "FP16 shadow KV rolling window for the most recent N tokens (default {default} = off;\nwith quantized --kv; not with --kv-resident, --kv-disk or --gpu-mode tensor)"
+kv-tail.doc = {type = "tokens", default = "0 (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep an FP16 shadow rolling ring of the most recent N tokens alongside quantized K/V (`nvfp4`, `int8`, `k8v4`, `k8v5`). Ignored under `--kv fp16`; not with `--kv-resident`, `--kv-disk` or `--gpu-mode tensor`."}
 serve.flag = {by_hand = true}
 serve.help = "stay resident and take requests on stdin (the server's mode)"
 exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"], by_hand = true}

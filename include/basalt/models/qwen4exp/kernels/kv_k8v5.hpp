@@ -15,6 +15,7 @@
 #pragma once
 
 #include "basalt/kernels/kv_k8v5.cuh"
+#include "basalt/models/qwen4exp/kernels/kv_shadow.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
@@ -46,6 +47,6 @@ void kv_append_k8v5(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_table, i
 /// Q8_0 blocks, V from its Q5_1 blocks).
 void kv_gather_k8v5_step(const uint8_t* k_q80, const uint8_t* v_q51, const int32_t* page_table, const int32_t* ids,
                          const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
-                         uint16_t* v_scratch, void* stream);
+                         uint16_t* v_scratch, void* stream, const QsaShadowKv* shadow = nullptr);
 
 }  // namespace basalt::kernels

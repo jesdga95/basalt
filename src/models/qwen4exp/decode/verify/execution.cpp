@@ -314,6 +314,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         cudaStreamWaitEvent(cs_, wait_ev_, 0);
         wait_ev_ = nullptr;
     }
+    session_shadow_prepare(ss, pos0, cs_);
     *(volatile int32_t*) h_head_from_ = head_sampling_ ? std::clamp(head_from_, 0, T) : T;
     head_from_ = 0;
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -347,6 +348,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
+    session_shadow_advance(ss, pos0 + T);
     lz_pending_ = false;   // the window applies the lazy layers (lazy_on) before their GDN kernels
     // tensor mode raises the zero-doorbell hand-off right after the graph's launch (before any host-side launch such as
     // taps_hook_ or post_launch), so a lazy module load in those hooks cannot deadlock behind a rank spinning on m_flag_

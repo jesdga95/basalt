@@ -43,7 +43,8 @@ constexpr uint64_t kMiB = 1ull << 20;
 
 // The session sizes use the same KV format and resident window as run_engine. Clear both on the way out.
 struct KvSwitches {
-    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows) {
+    KvSwitches(const std::string& kv, int64_t resident, const std::string& disk_dir, int window_rows,
+               int32_t kv_sink = 0, int32_t kv_tail = 0) {
         basalt::core::qsa_set_kv_int8(kv == "int8");
         basalt::core::qsa_set_kv_fp4(kv == "nvfp4");
         basalt::core::qsa_set_kv_hybrid(kv == "k8v4");
@@ -52,6 +53,8 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_disk_dir(disk_dir);
         // the streamed KV's floor and the disk's staging follow the window this run resolves
         basalt::core::qsa_set_kv_window_rows(window_rows);
+        const bool sh = kv != "fp16";
+        basalt::core::qsa_set_kv_shadow(sh ? kv_sink : 0, sh ? kv_tail : 0);
     }
     ~KvSwitches() {
         basalt::core::qsa_set_kv_int8(false);
@@ -61,6 +64,7 @@ struct KvSwitches {
         basalt::core::qsa_set_kv_resident(0);
         basalt::core::qsa_set_kv_disk_dir("");
         basalt::core::qsa_set_kv_window_rows(0);   // back to main's 8
+        basalt::core::qsa_set_kv_shadow(0, 0);
     }
 };
 
@@ -455,10 +459,21 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
             return;
         }
     }
+    if ((raw_o.kv_sink > 0 || raw_o.kv_tail > 0) && ask.kv != "fp16") {
+        if (raw_o.kv_resident > 0) {
+            p.reason = "qwen4exp: --kv-sink/--kv-tail cannot be combined with --kv-resident";
+            return;
+        }
+        if (!raw_o.kv_disk.empty()) {
+            p.reason = "qwen4exp: --kv-sink/--kv-tail cannot be combined with --kv-disk";
+            return;
+        }
+    }
     // every size below is the asked KV format's: the sessions', the floor's conversations' (read by plan_kv_floor) and the
     // drafter's.  The window width follows the asked batch: if the run's slots fall back to solo, the start narrows
     // --spec back to this window (sessions.cpp) and never widens past it, so no run outgrows the sized page tables
-    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o));
+    const KvSwitches kv_switches(ask.kv, raw_o.kv_resident, raw_o.kv_disk, cli::kv_stream_window_rows(raw_o),
+                                 raw_o.kv_sink, raw_o.kv_tail);
     const PlanPack& k = ask.reads->get<PlanPack>([&](PlanPack& t) { read_pack(ask, raw_o, split, t); });
     if (!k.reason.empty()) {
         p.reason = k.reason;

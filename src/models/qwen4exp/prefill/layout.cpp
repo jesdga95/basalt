@@ -149,14 +149,16 @@ uint64_t qsa_attn_bytes(size_t T, int64_t max_blocks, bool bf) {
                                                                               max_blocks));
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
-                       const basalt::kernels::QsaShapes& s, bool bf) {
+                       const basalt::kernels::QsaShapes& s, bool bf, bool sh_chunk = false) {
     Alloc a; a.count_only = true; bool ok = true;
+    const size_t sh_n = sh_chunk ? T * (size_t) s.n_head_kv * (size_t) s.head_dim : 0;
     if (bf) {
         a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 512, ok); a.take<uint16_t>(T * 2 * ZV, ok); a.take<uint16_t>(T * ZV, ok);
         a.take<float>(T * IDXD, ok); a.take<float>(T * IDXQ, ok); a.take<uint8_t>(qsa_attn_bytes(T, max_blocks, true), ok);
         a.take<uint16_t>(T * ZV, ok);
         a.take<int32_t>(T * (size_t) cap, ok);
         a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
+        if (sh_chunk) { a.take<uint16_t>(sh_n, ok); a.take<uint16_t>(sh_n, ok); }
         return a.used;
     }
     a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 2 * ZV, ok); a.take<float>(T * ZV, ok);
@@ -165,6 +167,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+    if (sh_chunk) { a.take<uint16_t>(sh_n, ok); a.take<uint16_t>(sh_n, ok); }
     return a.used;
 }
 const MmqPlan& mmq_plan() {
@@ -450,11 +453,13 @@ bool Prefill::carve(size_t T, void* alloc) {
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
         const uint64_t moe_bytes = moe_set_bytes(T, m.g->n_expert, fz, fp4_fz);
         const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        const bool sh_chunk = ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_primary()].shadow_tail > 0;
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
-               qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
+               qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16, sh_chunk) <= others)
             m.sel_batch *= 2;
-        const uint64_t region = std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16));
+        const uint64_t region =
+            std::max(others, qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s, m.qsa_bf16, sh_chunk));
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
@@ -500,6 +505,9 @@ bool Prefill::carve(size_t T, void* alloc) {
             m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
             m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         }
+        const size_t sh_n = sh_chunk ? T * (size_t) s.n_head_kv * (size_t) s.head_dim : 0;
+        m.shadow_chunk_k = sh_chunk ? b.take<uint16_t>(sh_n, ok) : nullptr;
+        m.shadow_chunk_v = sh_chunk ? b.take<uint16_t>(sh_n, ok) : nullptr;
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -629,7 +637,9 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    const bool sh_chunk = ss.qsa_alloc > 0 && ss.qsa_states[ss.qsa_primary()].shadow_tail > 0;
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense),
+                                       qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap), sh_chunk),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     if (!tp || mmq_plan().fallback)

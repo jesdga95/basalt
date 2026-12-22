@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
+#include "kv_shadow.cuh"
 #include "basalt/kernels/packed_byte.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_fm.cuh"

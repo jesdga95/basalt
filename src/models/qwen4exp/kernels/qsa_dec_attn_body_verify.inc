@@ -26,6 +26,7 @@ template <int STG> struct VSmem {
     alignas(16) uint16_t vs[STG][VT][NSC];
     alignas(16) __half tile[VT][VROW];
     int row[VSPAN];                  // pool row of each entry of the span, -1 masked
+    int cell[VSPAN];                 // logical cell id of each entry of the span, -1 masked
 };
 __device__ __forceinline__ void v_wait(int pending) {   // cp.async groups still allowed in flight
     switch (pending) {
@@ -98,10 +99,12 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
             first = rw.first;
             len = rw.len;
         }
+        const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
         // the packet of RP rows z falls in; it runs as one block when every row selects its whole prefix
+        // (disabled under shadow KV so adjacent rows never share a tile across the q_pos - N tail boundary)
         const int leader = first + (z - first) / RP * RP;
         const int pend = min(leader + RP, first + len);
-        bool all_prefix = true;
+        bool all_prefix = !pools.shadow.enabled();
         int max_ids = 0;
         for (int r = leader; r < pend; ++r) {
             const int32_t* st = a.steps + (size_t) r * kStepCount;
@@ -120,8 +123,10 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         const int e0 = span * VSPAN;
         if (e0 >= max_ids) return;   // the merge reads only the spans a row's width reaches
         const int ntiles = min(VTPS, (max_ids - e0 + VT - 1) / VT);
-        const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
         const int32_t* ids = a.ids + (size_t) r0 * a.cap;
+        const int q_pos = __ldg(a.steps + (size_t) r0 * kStepCount + kStepPos);
+        int sh_sink = 0, sh_vf = 0x7fffffff;
+        shadow_load_meta(pools.shadow, sh_sink, sh_vf);
         const int g = warp >> 1, w = warp & 1;   // this warp's row of the packet and its 16 entries of each tile
         const bool live = g < nr && g < RP;
         const int row = r0 + (live ? g : 0);
@@ -140,13 +145,14 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         }
         for (int j = t; j < ntiles * VT; j += NT) {
             const int e = e0 + j;
-            int r = -1;
+            int r = -1, c = -1;
             if (e < max_ids) {
-                const int cell = all_prefix ? e : __ldg(ids + e);
-                const int page = pools.page_table[cell / a.page_size];
-                if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
+                c = all_prefix ? e : __ldg(ids + e);
+                const int page = pools.page_table[c / a.page_size];
+                if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (c % a.page_size);
             }
             sm.row[j] = r;
+            sm.cell[j] = c;
         }
         auto stage = [&](int i, bool key) {
             const int* rr = sm.row + i * VT;
@@ -169,8 +175,15 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         auto expand = [&](int i, bool key) {
             const int8_t(*src)[HD] = key ? sm.kc[i % STG] : sm.vc[i % STG];
             const uint16_t(*sc)[NSC] = key ? sm.ks[i % STG] : sm.vs[i % STG];
+            const int* cc = sm.cell + i * VT;
             for (int j = t; j < VT * (HD / 8); j += NT) {
                 const int c = j / (HD / 8), o = j % (HD / 8);
+                const uint16_t* sp = pools.shadow.enabled()
+                    ? shadow_row_ptr(pools.shadow, !key, cc[c], q_pos, kvh, a.n_kv_heads, HD, sh_sink, sh_vf) : nullptr;
+                if (sp != nullptr) {
+                    *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) = __ldg(reinterpret_cast<const uint4*>(sp + o * 8));
+                    continue;
+                }
                 const uint2 packed = *reinterpret_cast<const uint2*>(&src[c][o * 8]);
                 *reinterpret_cast<uint4*>(&sm.tile[c][o * 8]) =
                     v_expand8(packed, __ushort_as_half(sc[c][o * 8 / KV_Q8_GROUP]));
@@ -476,11 +489,17 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
         if (e0 >= n_ids) return;
         const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[z].slot].pools() : a.p;
         const int32_t* ids = a.ids + (size_t) z * a.cap;
+        const int q_pos = __ldg(st + kStepPos);
+        int sh_sink = 0, sh_vf = 0x7fffffff;
+        shadow_load_meta(pools.shadow, sh_sink, sh_vf);
 
-        auto load_rows = [&](int tile_base) -> int {
+        auto load_cell = [&](int tile_base) -> int {
             const int e = tile_base + (lane & 15);
             if (e >= n_ids) return -1;
-            const int cell = is_prefix ? e : __ldg(ids + e);
+            return is_prefix ? e : __ldg(ids + e);
+        };
+        auto row_of_cell = [&](int cell) -> int {
+            if (cell < 0) return -1;
             const int page = pools.page_table[cell / a.page_size];
             return page >= 0 ? (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size) : -1;
         };
@@ -499,7 +518,8 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
             }
         };
 
-        const int rows0 = load_rows(e0 + warp * 16);
+        const int cell0 = load_cell(e0 + warp * 16);
+        const int rows0 = row_of_cell(cell0);
         stage_warp(rows0, pools.k_q4, sm.s.kr[warp]);
         cp_async_commit();
         stage_warp(rows0, pools.v_q4, sm.s.vr[warp]);
@@ -524,13 +544,24 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
         for (int n = 0; n < HD / 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
         float m_run[2] = {NEG, NEG}, l_run[2] = {0.0f, 0.0f};
 
+        int cur_cell = cell0;
         int cur_rows = rows0;
         const int ntiles = min(VTPS, (n_ids - e0 + VT - 1) / VT);
         for (int tile = 0; tile < ntiles; ++tile) {
             const bool more = tile + 1 < ntiles;
-            const int next_rows = more ? load_rows(e0 + (tile + 1) * VT + warp * 16) : -1;
+            const int next_cell = more ? load_cell(e0 + (tile + 1) * VT + warp * 16) : -1;
+            const int next_rows = more ? row_of_cell(next_cell) : -1;
             cp_async_wait<1>();
             __syncwarp();
+            const bool has_sh = pools.shadow.enabled() &&
+                __any_sync(0xffffffffu, cur_cell >= 0 && shadow_cell_hit(pools.shadow, cur_cell, q_pos, sh_sink, sh_vf));
+            auto sh_ptr = [&](bool is_v, int k_local) -> const uint16_t* {
+                const int c = __shfl_sync(0xffffffffu, cur_cell, k_local);
+                return c >= 0 ? shadow_row_ptr(pools.shadow, is_v, c, q_pos, kvh, a.n_kv_heads, HD, sh_sink, sh_vf)
+                              : nullptr;
+            };
+            const uint16_t* sk0 = has_sh ? sh_ptr(false, gid) : nullptr;
+            const uint16_t* sk1 = has_sh ? sh_ptr(false, gid + 8) : nullptr;
             float sq[4][4] = {};
             const unsigned char* kbase = sm.s.kr[warp];
             const int k_off = 2 + 2 * lid;
@@ -558,6 +589,11 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
                     kf[1] = hmul2_u32_d(__byte_perm(d1[0], d1[1], sel), sc1);
                     kf[2] = hmul2_u32_d(__byte_perm(d0[2], d0[3], sel), sc0);
                     kf[3] = hmul2_u32_d(__byte_perm(d1[2], d1[3], sel), sc1);
+                    if (has_sh) {
+                        const int kd = (2 * bi + h) * 16 + 2 * lid;
+                        if (sk0 != nullptr) { kf[0] = shadow_load_h2(sk0, kd); kf[2] = shadow_load_h2(sk0, kd + 8); }
+                        if (sk1 != nullptr) { kf[1] = shadow_load_h2(sk1, kd); kf[3] = shadow_load_h2(sk1, kd + 8); }
+                    }
                     mma_16816(sq[(2 * bi + h) & 3], kf, qf[2 * bi + h][0], qf[2 * bi + h][1]);
                 }
             }
@@ -608,6 +644,10 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
             __syncwarp();
             const unsigned char* vbase = sm.s.vr[warp];
             const int key = 2 * lid, v_off = 2 + 2 * gid;
+            const uint16_t* sv0 = has_sh ? sh_ptr(true, key) : nullptr;
+            const uint16_t* sv1 = has_sh ? sh_ptr(true, key + 1) : nullptr;
+            const uint16_t* sv8 = has_sh ? sh_ptr(true, key + 8) : nullptr;
+            const uint16_t* sv9 = has_sh ? sh_ptr(true, key + 9) : nullptr;
 #pragma unroll
             for (int bi = 0; bi < 8; ++bi) {
                 const unsigned char* p0p = vbase + key * NV4_ROWB + 18 * bi;
@@ -640,12 +680,18 @@ __global__ void __launch_bounds__(64) verify_attn_nvfp4(AttnArgs a) {
                     vf[1] = hmul2_u32_d(__byte_perm(d0[1], d0[3], sel), s01);
                     vf[2] = hmul2_u32_d(__byte_perm(d1[0], d1[2], sel), s89);
                     vf[3] = hmul2_u32_d(__byte_perm(d1[1], d1[3], sel), s89);
+                    if (has_sh) {
+                        const int dv = (2 * bi + h) * 16 + 2 * gid;
+                        shadow_patch_v_pair(sv0, sv1, dv, vf[0], vf[1]);
+                        shadow_patch_v_pair(sv8, sv9, dv, vf[2], vf[3]);
+                    }
                     mma_16816(acc[2 * bi + h], vf, pb0, pb1);
                 }
             }
             __syncwarp();
             if (more) stage_warp(next_rows, pools.v_q4, sm.s.vr[warp]);
             cp_async_commit();
+            cur_cell = next_cell;
             cur_rows = next_rows;
         }
         cp_async_wait<0>();

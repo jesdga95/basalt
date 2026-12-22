@@ -66,6 +66,7 @@ template <int KV_MODE> struct ChunkSmem {
     float sp[G][CHUNK];        // scores
     alignas(16) float spt[CHUNK][G];   // probabilities, cell-major
     long long row[CHUNK];      // pool row of each cell, -1 masked or past the width
+    int cell[CHUNK];           // logical cell id of each entry, -1 masked or past the width
 };
 
 struct AttnArgs {
@@ -141,6 +142,9 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     // unused), then the query heads' registers (8 of the 256 dimensions per lane)
     const int cell = (t < CHUNK && c0 + t < a.cap) ? ids[c0 + t] : 0;
     const int n_ids = __ldg(step + kStepWidth);
+    const int q_pos = __ldg(step + kStepPos);
+    int sh_sink = 0, sh_vf = 0x7fffffff;
+    shadow_load_meta(pools.shadow, sh_sink, sh_vf);
     float qr[G][8];
 #pragma unroll
     for (int h = 0; h < G; ++h) {
@@ -154,11 +158,14 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     const int slot = kvh * a.n_chunks + chunk;
     if (t < CHUNK) {
         long long r = -1;
+        int c_id = -1;
         if (t < n_here) {
+            c_id = cell;
             const long long page = (long long) pools.page_table[cell / a.page_size];
             if (page >= 0) r = (page * a.n_kv_heads + kvh) * a.page_size + (cell % a.page_size);
         }
         sm.row[t] = r;
+        sm.cell[t] = c_id;
     }
     __syncthreads();
     {
@@ -208,8 +215,13 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         float kk[NC][8];
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
-            if (ok[j]) k8_from<KV_MODE>(sm, cc[j], lane * 8, kk[j]);
-            else {
+            if (ok[j]) {
+                const uint16_t* sk = (KV_MODE != 0 && pools.shadow.enabled())
+                    ? shadow_row_ptr(pools.shadow, false, sm.cell[cc[j]], q_pos, kvh, a.n_kv_heads, HD, sh_sink, sh_vf)
+                    : nullptr;
+                if (sk != nullptr) shadow_load_f16x8(sk, lane * 8, kk[j]);
+                else k8_from<KV_MODE>(sm, cc[j], lane * 8, kk[j]);
+            } else {
 #pragma unroll
                 for (int e = 0; e < 8; ++e) kk[j][e] = 0.0f;
             }
@@ -271,7 +283,18 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
 #pragma unroll 8
     for (int c = 0; c < CHUNK; ++c) {
         float v0, v1;
-        if constexpr (KV_MODE == 0) {
+        const uint16_t* sv = (KV_MODE != 0 && pools.shadow.enabled() && c < n_here && sm.row[c] >= 0)
+            ? shadow_row_ptr(pools.shadow, true, sm.cell[c], q_pos, kvh, a.n_kv_heads, HD, sh_sink, sh_vf) : nullptr;
+        if (sv != nullptr) {
+            if constexpr (KV_MODE == 6) {
+                v0 = __half2float(__ushort_as_half(__ldg(sv + d)));
+                v1 = __half2float(__ushort_as_half(__ldg(sv + d + Q4_BYTES)));
+            } else {
+                const uint32_t u = shadow_load_h2(sv, 2 * t);
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&u));
+                v0 = f.x; v1 = f.y;
+            }
+        } else if constexpr (KV_MODE == 0) {
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
             v0 = f.x; v1 = f.y;
         } else if constexpr (KV_MODE == 6) {

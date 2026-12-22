@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "kv_shadow.cuh"
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"
@@ -36,15 +37,44 @@ namespace {
 
 // ---- the union of a tile's selections: ascending blocks, a byte of membership per cell ----
 __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
-                                                    int n_q, int cap, int limit, UnionTile* __restrict__ tiles) {
+                                                    int n_q, int cap, int limit, UnionTile* __restrict__ tiles,
+                                                    int sh_tail_len) {
     __shared__ unsigned bits[UWORDS];
     __shared__ int pre[UWORDS];
     __shared__ int wsum[8], wmax[8];
     const int t = threadIdx.x, lane = t & 31, w = t >> 5;
     const int q = blockIdx.x * UQ + w;
     const int n = q < n_q ? __ldg(steps + (size_t) q * kStepCount + kStepWidth) : 0;
+    const int q_pos = q < n_q ? __ldg(steps + (size_t) q * kStepCount + kStepPos) : -1;
     const int32_t* my = ids + (size_t) q * cap;
     UnionTile& tile = tiles[blockIdx.x];
+    if (sh_tail_len > 0) {
+        if (lane == 0) wsum[w] = n > 0 ? q_pos : 0x7fffffff;
+        if (lane == 0) wmax[w] = n > 0 ? q_pos : -1;
+        __syncthreads();
+        int lo_q = 0x7fffffff, hi_q = -1;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { lo_q = min(lo_q, wsum[i]); hi_q = max(hi_q, wmax[i]); }
+        int straddle = 0;
+        if (hi_q > lo_q && hi_q >= sh_tail_len) {
+            const int cut_lo = lo_q - sh_tail_len, cut_hi = hi_q - sh_tail_len;
+            for (int i = lane; i < n; i += 32) {
+                const int cell = __ldg(my + i);
+                if (cell > cut_lo && cell <= cut_hi) { straddle = 1; break; }
+            }
+        }
+        const int warp_straddle = __any_sync(0xffffffffu, straddle != 0);
+        if (lane == 0) wsum[w] = warp_straddle ? 1 : 0;
+        __syncthreads();
+        int any_straddle = 0;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) any_straddle |= wsum[i];
+        if (any_straddle) {
+            if (t == 0) { tile.count = UFALLBACK; tile.live = 0u; }
+            return;
+        }
+        __syncthreads();
+    }
     int hi = n > 0 ? __ldg(my + n - 1) >> 2 : -1;
     if (lane == 0) wmax[w] = hi;
     __syncthreads();
@@ -226,12 +256,13 @@ bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids
 }
 
 template <bool Q8, bool GATE, bool BF>
-bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
-                 const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
+bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, const int32_t* steps, int groups,
+                 int64_t n_q, const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq,
+                 cudaStream_t st) {
     if (!union_attn_ready<Q8, GATE, BF>()) return false;
     const int bytes = (int) sizeof(UnionSmem<Q8>);
     union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
-        q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
+        q, pools, tiles, steps, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 
@@ -287,17 +318,18 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
             const int v = e ? std::atoi(e) : ULIMIT;
             return v < 1 ? 1 : v > ULIMIT ? ULIMIT : v;
         }();
-        union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
+        const int sh_tail_len = (q8 && pools.shadow.enabled()) ? pools.shadow.tail_len : 0;
+        union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles, sh_tail_len);
         // the tiles within the cap walk their union; the wider ones take split-D, per query
         if (q8)
-            ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+            ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, steps, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                      : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                      : launch_attn<true, false, BF>(q, pools, tiles, steps, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<true, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
         else
-            ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+            ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, steps, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                      : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+                      : launch_attn<false, false, BF>(q, pools, tiles, steps, groups, n_q, s, attn, q_full, out16, rq, st) &&
                             launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
     }
     const cudaError_t e = cudaGetLastError();

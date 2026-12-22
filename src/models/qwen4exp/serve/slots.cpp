@@ -596,7 +596,7 @@ bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std:
     // the indexer's spare pooled row is a copy of the partial block's dead keys, on every stage
     const size_t row = (size_t) pos / (size_t) basalt::kernels::qsa_real_shapes().idx_block;
     for (size_t k = 0; k <= stages.size(); ++k) {
-        const basalt::core::SessionState& t = stage_state(k, b);
+        basalt::core::SessionState& t = stage_state(k, b);
         basalt::core::ConversationStateSizes z;
         if (!basalt::core::conversation_session_sizes(g, t, z, e)) return false;
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
@@ -608,6 +608,7 @@ bool Engine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std:
                 return false;
             }
         }
+        basalt::core::session_shadow_rewind(t, pos, k == 0 ? nullptr : (void*) stages[k - 1]->stream);
     }
     if (tp.active) {
         const basalt::core::SessionState& t = tp_slot_state(b);
@@ -727,6 +728,7 @@ bool Engine::slot_restore_cells(int b, const std::vector<basalt::core::Conversat
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i)
             if (!basalt::core::conversation_kv_restore(kv[i], u.qsa_states[u.qsa_ord0 + j], g, positions, true, e)) return false;
+        basalt::core::session_shadow_invalidate(u, positions, nullptr);
     }
     if (tp.active) {
         basalt::core::SessionState& u = tp_slot_state(b);
@@ -784,12 +786,14 @@ bool Engine::slot_copy_cells(int from, int to, int64_t positions, std::string& e
     if (draft_cells() && !mtp.copy_store(from, to, positions, e, true)) return false;
     for (size_t k = 0; k <= stages.size(); ++k) {
         const basalt::core::SessionState& s = stage_state(k, from);
-        const basalt::core::SessionState& t = stage_state(k, to);
+        basalt::core::SessionState& t = stage_state(k, to);
         if (s.qsa_alloc != t.qsa_alloc) { e = "cells of another layout"; return false; }
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; j < t.qsa_alloc; ++j)
             if (!basalt::core::conversation_kv_copy(s.qsa_states[s.qsa_ord0 + j], t.qsa_states[t.qsa_ord0 + j], g, positions, true, e))
                 return false;
+        basalt::kernels::kv_shadow_track_copy(t.shadow_track, s.shadow_track);
+        basalt::core::session_shadow_rewind(t, positions, nullptr);
     }
     if (tp.active) {
         const basalt::core::SessionState& s = tp_slot_state(from);
@@ -860,6 +864,7 @@ bool Engine::slot_restore_cells_read(int b, const std::vector<basalt::core::Conv
             return false;
     }
     if (!basalt::core::conversation_kv_restore(kv, to, g, positions, e)) return false;
+    basalt::core::session_shadow_invalidate(u, positions, nullptr);
     if (draft_cells()) {   // as slot_restore_cells: the main sequence holds the image's cells from its held_from
         mtp.restored_main(positions, shapes.back().held_from);
         if (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)) return false;

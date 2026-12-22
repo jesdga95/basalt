@@ -34,6 +34,7 @@ struct Smem {
     float lsum[16];
     float mrow[16];
     long long row[CH];
+    int cell[CH];
 };
 
 template <int KV_MODE>
@@ -50,6 +51,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    const int q_pos = __ldg(steps + (size_t) qi * kStepCount + kStepPos);
+    int sh_sink = 0, sh_vf = 0x7fffffff;
+    shadow_load_meta(p.shadow, sh_sink, sh_vf);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, tig = lane & 3;
 
@@ -82,12 +86,15 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         const int nh = min(CH, n - c0);
         if (t < CH) {
             long long r = -1;
+            int c_id = -1;
             if (t < nh) {
                 const int cell = ids[c0 + t];
+                c_id = cell;
                 const long long page = (long long) p.page_table[cell / page_size];
                 r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
             }
             S.row[t] = r;
+            S.cell[t] = c_id;
         }
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
@@ -104,7 +111,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 int8_t* kd = &S.k[c][b * K8V5_BLOCK];
                 __half* vd = &S.v[c][b * K8V5_BLOCK];
                 float ks = 0.0f;
-                if (r >= 0) {
+                const uint16_t* sv = (r >= 0 && p.shadow.enabled())
+                    ? shadow_row_ptr(p.shadow, true, S.cell[c], q_pos, kvh, n_kv_heads, HD, sh_sink, sh_vf) : nullptr;
+                if (sv != nullptr) {
+                    ks = 1.0f;
+#pragma unroll
+                    for (int q = 0; q < K8V5_BLOCK / 8; ++q)
+                        reinterpret_cast<uint4*>(vd)[q] = __ldg(reinterpret_cast<const uint4*>(sv + b * K8V5_BLOCK) + q);
+                } else if (r >= 0) {
                     const block_q8_0_kv* kb = reinterpret_cast<const block_q8_0_kv*>(p.k_q80 + r * KBYTES) + b;
                     ks = __half2float(__ushort_as_half(__ldg(&kb->d)));
 #pragma unroll
@@ -138,12 +152,21 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 if (r >= 0) kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + r * HD) + pc);   // mode 3: K is INT8
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.k[c][0]) + pc * 16) = kx;
             }
-            {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
+            {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row (or copy FP16 shadow directly)
                 constexpr int BLKS = HD / QK4_0;
                 constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
                 for (int i = t; i < CH * BLKS; i += THREADS) {
                     const int c = i / BLKS, b = i % BLKS;
                     const long long r = S.row[c];
+                    const uint16_t* sv = (r >= 0 && p.shadow.enabled())
+                        ? shadow_row_ptr(p.shadow, true, S.cell[c], q_pos, kvh, n_kv_heads, HD, sh_sink, sh_vf) : nullptr;
+                    if (sv != nullptr) {
+#pragma unroll
+                        for (int q = 0; q < QK4_0 / 8; ++q)
+                            reinterpret_cast<uint4*>(&S.v[c][b * QK4_0])[q] =
+                                __ldg(reinterpret_cast<const uint4*>(sv + b * QK4_0) + q);
+                        continue;
+                    }
 #pragma unroll
                     for (int j = 0; j < QK4_0; ++j) S.v[c][b * QK4_0 + j] = __half(0);
                     if (r >= 0) {
@@ -162,9 +185,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const int c = i / 4, g = i % 4;
                 const long long r = S.row[c];
                 float a = 0.0f, b = 0.0f;
-                if (r >= 0) {   // K as int8, V dequantized to fp16 (scale 1)
-                    const float s = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
-                    a = isfinite(s) ? s : 0.0f;   // a group saved before the write clamp holds inf: inf * 0 is a NaN
+                if (r >= 0) {   // K as int8 (or FP16 shadow with scale 1), V dequantized to fp16 (scale 1)
+                    if (p.shadow.enabled() && shadow_cell_hit(p.shadow, S.cell[c], q_pos, sh_sink, sh_vf)) {
+                        a = 1.0f;
+                    } else {
+                        const float s = __half2float(__ushort_as_half(p.k_scale[r * (HD / KV_Q8_GROUP) + g]));
+                        a = isfinite(s) ? s : 0.0f;   // a group saved before the write clamp holds inf: inf * 0 is a NaN
+                    }
                     b = 1.0f;
                 }
                 S.ks[c][g] = a;
@@ -177,6 +204,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
 #pragma unroll
         for (int nt = 0; nt < CH / 32; ++nt) {
             const int cb = (warp + 4 * nt) * 8;
+            const uint16_t* sk = (p.shadow.enabled() && S.row[cb + gid] >= 0)
+                ? shadow_row_ptr(p.shadow, false, S.cell[cb + gid], q_pos, kvh, n_kv_heads, HD, sh_sink, sh_vf) : nullptr;
             float sc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
             for (int g = 0; g < NG; ++g) {
@@ -193,8 +222,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig]));
-                    b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig + 8]));
+                    if (sk != nullptr) {
+                        b[0] = shadow_load_h2(sk, k0 + 2 * tig);
+                        b[1] = shadow_load_h2(sk, k0 + 2 * tig + 8);
+                    } else {
+                        b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig]));
+                        b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.k[cb + gid][k0 + 2 * tig + 8]));
+                    }
                     mma16816(tg, ah, b);
 #ifndef D1_NO_QLO
                     mma16816(tg, al, b);

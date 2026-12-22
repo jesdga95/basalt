@@ -386,18 +386,21 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
             const uint8_t vbyte = kv8_q5_lane(kv[1], vd, vm, vqh);
             if (page >= 0) kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(a.v_q51 + (uint64_t) rowp * kv8_value_bytes(HD)) + b32, lane, vd, vm, vqh, vbyte);
             if (a.host.v_q51 != nullptr) kv8_store_q5(reinterpret_cast<block_q5_1_kv*>(a.host.v_q51 + (uint64_t) hrow * kv8_value_bytes(HD)) + b32, lane, vd, vm, vqh, vbyte);
+            shadow_write_elem(a.shadow, pos, h, d, n_kv, HD, kv[0], kv[1]);
         } else if (a.k_q4 != nullptr) {
             float kv[] = {y, v};
             fwht_row(kv, row, d);
             kp[d] = kv[0];
             append_fp4_row(kv[0], d, pos, h, n_kv, page_size, a.page_table, a.k_q4, a.host.k_q4);
             append_fp4_row(kv[1], d, pos, h, n_kv, page_size, a.page_table, a.v_q4, a.host.v_q4);
+            shadow_write_elem(a.shadow, pos, h, d, n_kv, HD, kv[0], kv[1]);
         } else if (KV8) {
             kp[d] = y;
             append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, a.host.k_q,
                           a.host.k_scale, a.host.ring_blocks, sums);
             append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, a.host.v_q,
                           a.host.v_scale, a.host.ring_blocks, sums);
+            shadow_write_elem(a.shadow, pos, h, d, n_kv, HD, y, v);
         } else {
             // qsa.cu's kv_append_kernel, per row: [page][kv_head][page_size][head_dim]. The value is held to the
             // finite half range, as the INT8 append and the prefill append hold it: past fp16's max it would store inf.
@@ -470,6 +473,7 @@ __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl)
     a.k_pool = sl.k_pool; a.v_pool = sl.v_pool; a.page_table = sl.page_table;
     a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.block_pos = sl.block_pos;
     a.max_cells = sl.max_cells; a.pooled_stride = sl.pooled_stride;
+    a.shadow = sl.shadow;
 }
 
 // kv_post_kernel with each row's slot from the table: blocks [0, n * n_kv) the rows' K/V, then one block per segment

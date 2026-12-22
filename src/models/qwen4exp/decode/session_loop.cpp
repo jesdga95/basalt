@@ -73,6 +73,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     // replay, and those hold whatever was last written there.  `layer.hpp` documents the requirement: the
     // per-token staging must run before each replay.  **A single-token test cannot see a position that never
     // advances**, so a multi-token run is the check.
+    session_shadow_prepare(s, pos, stream);
     stage_token(g, pos, pos_base, s);
 
     // ---- **THE TOKEN PATH ALLOCATES NOTHING.**
@@ -255,6 +256,7 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         gr.ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ring).count();
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: final sync"; return false; }
+    session_shadow_advance(s, pos + 1);
     return true;
 }
 
@@ -262,6 +264,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
                    SessionState& s, const float* parts, void* stream, bool sync_every_layer,
                    std::string& err) {
     cudaStream_t cs = (cudaStream_t) stream;
+    session_shadow_prepare(s, pos, stream);
     int64_t qsa_index = 0;
     int64_t gdn_index = 0;
 
@@ -298,6 +301,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
             }
         }
     }
+    session_shadow_advance(s, pos + 1);
     return true;
 }
 
@@ -381,6 +385,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     if (y_miss_host != tg.y_src) { err = "session_run_token: the staging buffer is not the captured one"; return false; }
     cudaStream_t cs = (cudaStream_t) stream;
     ++tg.calls;
+    session_shadow_prepare(s, pos, stream);
     stage_token(g, pos, pos_base, s);
     doorbell_reset(*s.db);
     const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
@@ -430,6 +435,7 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     progress_at("token: waiting for the GPU to finish the token");
     const cudaError_t se = cudaStreamSynchronize(cs);
     if (se != cudaSuccess) { err = std::string("session_run_token: ") + cudaGetErrorString(se); return false; }
+    session_shadow_advance(s, pos + 1);
     progress_at("decode");
     progress_beat();
     return true;

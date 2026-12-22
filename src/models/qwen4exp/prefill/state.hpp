@@ -89,6 +89,7 @@ struct Prefill::Impl {
     /// The QSA layer's BF16 rows (the default int8/FP16 KV without rotation, qsa_bf16): K, V, q_full and q, in place of
     /// the FP32 ones above, which stay null then.  `attn` is then only the union and selection scratch (attn_bytes).
     uint16_t *Kb = nullptr, *Vb = nullptr, *Qfb = nullptr, *qb = nullptr;
+    uint16_t *shadow_chunk_k = nullptr, *shadow_chunk_v = nullptr;   // transient [T, n_head_kv, head_dim] FP16 shadow chunk
     bool qsa_bf16 = false;
     uint64_t attn_bytes = 0;
     uint16_t* attn_h = nullptr;

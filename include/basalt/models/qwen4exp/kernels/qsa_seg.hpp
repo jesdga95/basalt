@@ -51,6 +51,7 @@ struct QsaSegSlot {
     int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next
     uint8_t *k_q4 = nullptr, *v_q4 = nullptr;   ///< NVFP4 pools; the host copies travel in `host`
     bool kv_fp4 = false;                        ///< the pools hold NVFP4 (E2M1 + E4M3/16)
+    QsaShadowKv shadow;                         ///< optional dual-write FP16 shadow KV for this slot/layer
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
@@ -58,6 +59,7 @@ struct QsaSegSlot {
         p.k_q80 = k_q80; p.v_q51 = v_q51;
         p.k_q4 = k_q4; p.v_q4 = v_q4; p.kv_fp4 = kv_fp4;
         p.page_table = page_table;
+        p.shadow = shadow;
         return p;
     }
 };

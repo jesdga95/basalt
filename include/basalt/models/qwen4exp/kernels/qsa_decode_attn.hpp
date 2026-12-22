@@ -14,6 +14,7 @@
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/kv_shadow.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include <cstdint>
@@ -33,6 +34,7 @@ struct QsaAttnPools {
     const uint8_t* v_q51 = nullptr;     ///< k8v5 Q5_1 V blocks [page][kv_head][page_size][head_dim / 32 * 24]
     const int32_t* page_table = nullptr;
     bool kv_fp4 = false;                ///< when k_q4/v_q4 are non-null: NVFP4 (E2M1 + E4M3/16)
+    QsaShadowKv shadow;                 ///< optional dual-write FP16 shadow KV (disabled when k == nullptr)
 };
 
 /// Scratch floats for `cap` selected cells: partial accumulators, maxima and sums.

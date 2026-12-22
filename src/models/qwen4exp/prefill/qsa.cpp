@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_shadow.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
@@ -207,14 +208,22 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     const bool bulk_d2h = staged && !disk_kv && m.history_copy != nullptr && !st.kv_hybrid &&
                           (p0 % s.page_size == 0) && ((p0 + T) % s.page_size == 0);
     const basalt::kernels::KvHostPools* host_w = (disk_kv || bulk_d2h) ? nullptr : &st.host;
+    const basalt::kernels::QsaShadowKv sh = core::qsa_shadow_kv(st);
+    const bool use_sh_chunk = sh.enabled() && sh.tail_len > 0 && m.shadow_chunk_k != nullptr;
+    uint16_t* const sh_ck = use_sh_chunk ? m.shadow_chunk_k : nullptr;
+    uint16_t* const sh_cv = use_sh_chunk ? m.shadow_chunk_v : nullptr;
     if (m.qsa_bf16) {   // the default int8 / FP16 KV or NVFP4
         if (st.kv_fp4)
             basalt::kernels::kv_append_fp4_bf16(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kb, m.Vb, s, m.cs,
-                                                host_w, staged ? &m.stage : nullptr);
-        else
+                                                host_w, staged ? &m.stage : nullptr,
+                                                sh.enabled() ? &sh : nullptr, sh_ck, sh_cv);
+        else {
             kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
+            if (sh.enabled())
+                basalt::kernels::kv_shadow_append_bf16(sh, p0, T, m.Kb, m.Vb, s, m.cs, sh_ck, sh_cv);
+        }
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * s.n_head_kv, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
@@ -222,6 +231,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                   staged ? &m.stage : nullptr, (int) s.n_head_kv);
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
                                       nullptr, staged ? &m.stage : nullptr);
+        if (sh.enabled())
+            basalt::kernels::kv_shadow_append_f32(sh, p0, T, m.Kc, m.Vc, s, m.cs, sh_ck, sh_cv);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * s.n_head_kv, m.cs);
@@ -239,6 +250,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr, (int) s.n_head_kv);
+        if (sh.enabled())
+            basalt::kernels::kv_shadow_append_f32(sh, p0, T, m.Kc, m.Vc, s, m.cs, sh_ck, sh_cv);
     }
     if (disk_kv) {
         const int64_t b0 = p0 / s.page_size;
@@ -440,6 +453,11 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
+    if (use_sh_chunk) {
+        pools.shadow.chunk_k = sh_ck;
+        pools.shadow.chunk_v = sh_cv;
+        pools.shadow.chunk_pos0 = (int32_t) p0;
+    }
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
     // accuracy but not bitwise (qsa_prompt_attn.hpp). For a shape it does not take: the
     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
@@ -482,6 +500,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
     }
+    if (use_sh_chunk)
+        basalt::kernels::kv_shadow_commit(sh, sh_ck, sh_cv, p0, T, s, m.cs);
     // the o-projection: from the plane the attention filled (rows_i8) or the TP rows filled, else from its FP16 rows
     if (tp_rows)
         tp_quant_rows_f16(m.attn_h, m.gemm.i8_plane(), T, ZV, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,

@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "kv_shadow.cuh"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "kernels/cuda/fp4_cvt.cuh"   // e2m1x8_f16x2 for the body's NVFP4 decode
 #include "fwht256.cuh"   // fwht256_regs, which the body's gated NVFP4 kernel rotates q and its output with (the body

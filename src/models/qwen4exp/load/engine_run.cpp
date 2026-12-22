@@ -316,6 +316,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     basalt::core::qsa_set_kv_fp4(o.kv == "nvfp4");
     basalt::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     basalt::core::qsa_set_kv_k8v5(o.kv == "k8v5");     // K8V5: rotated Q8_0 K + rotated Q5_1 V, 928 B/cell
+    const int32_t sh_sink = o.kv == "fp16" ? 0 : o.kv_sink;
+    const int32_t sh_tail = o.kv == "fp16" ? 0 : o.kv_tail;
+    basalt::core::qsa_set_kv_shadow(sh_sink, sh_tail);
+    struct KvShadowGuard {
+        ~KvShadowGuard() { basalt::core::qsa_set_kv_shadow(0, 0); }
+    } kv_shadow_guard;
+    if (sh_sink > 0 || sh_tail > 0)
+        basalt::log::info("basalt generate", "kv shadow: fp16 sink=%d tail=%d (ring=%d)",
+                          sh_sink, sh_tail, basalt::kernels::kv_shadow_tail_cap(sh_tail));
     // --spec past the window's rows is refused here, before prompt lookup's bonus and the auto-sized cache rewrite
     // o.spec: validate_generation_options alone would read the already-narrowed value and pass --spec 100.
     if (const char* reason = cli::spec_window_error(o)) {

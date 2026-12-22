@@ -129,7 +129,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
     __shared__ float sp[G][CHUNK];                // scores, then probabilities
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
+    __shared__ int scell[CHUNK];                  // logical cell id of each entry
     const int n_ids = __ldg(step + kStepWidth);
+    const int q_pos = __ldg(step + kStepPos);
     const int chunk = blockIdx.x, kvh = blockIdx.y;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
@@ -147,17 +149,22 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         }
         p = tab.slots[sl].pools();
     }
+    int sh_sink = 0, sh_vf = 0x7fffffff;
+    shadow_load_meta(p.shadow, sh_sink, sh_vf);
     for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
     if (t < CHUNK) {
         long long r = -1;
+        int c_id = -1;
         if (t < n_here) {
             const int cell = ids[c0 + t];
+            c_id = cell;
             const long long page = (long long) p.page_table[cell / page_size];
             // a block the KV streaming could not make resident keeps page -1 (ctl[3]); its cells are masked
             // (score -FLT_MAX, weight 0) instead of being read from before the pool.
             if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
         }
         srow[t] = r;
+        scell[t] = c_id;
     }
     __syncthreads();
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
@@ -167,7 +174,10 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             continue;
         }
         float k8[8];
-        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+        const uint16_t* sk = (KV_MODE != 0 && p.shadow.enabled())
+            ? shadow_row_ptr(p.shadow, false, scell[c], q_pos, kvh, n_kv_heads, HD, sh_sink, sh_vf) : nullptr;
+        if (sk != nullptr) shadow_load_f16x8(sk, lane * 8, k8);
+        else load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
@@ -198,7 +208,11 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     for (int c = 0; c < n_here; ++c) {
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
-        if constexpr (KV_MODE == 0) {
+        const uint16_t* sv = (KV_MODE != 0 && p.shadow.enabled())
+            ? shadow_row_ptr(p.shadow, true, scell[c], q_pos, kvh, n_kv_heads, HD, sh_sink, sh_vf) : nullptr;
+        if (sv != nullptr) {
+            v = __half2float(__ushort_as_half(__ldg(sv + t)));
+        } else if constexpr (KV_MODE == 0) {
             v = __half2float(__ushort_as_half(p.v_pool[srow[c] * HD + t]));
         } else if constexpr (KV_MODE == 1) {
             const float sc0 = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));

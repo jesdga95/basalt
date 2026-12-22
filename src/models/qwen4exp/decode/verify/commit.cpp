@@ -334,6 +334,7 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
             ss_->ple_prev[0] = ss_->ple_prev[1];
             ss_->ple_prev[1] = last_tokens_[t];
         }
+    if (parts & 2) session_shadow_commit_host(*ss_, last_pos0_ + n_keep);
     if ((orig_parts & 1) && ss_->kv_disk != nullptr && next_ == nullptr) {
         const int64_t complete_blocks = (fl_.pos0 + n_keep) / shapes_of(*g_).page_size;
         if (!ss_->kv_disk->flush_all_layers(complete_blocks, err, 64)) return false;

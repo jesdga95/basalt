@@ -140,8 +140,13 @@ uint64_t KvArena::need(const Array& a, int64_t cells) const {
 
 void KvArena::recount() {
     int64_t pages = pages_;
-    for (const Array& a : arrays_)
+    for (const Array& a : arrays_) {
+        if (a.page_bytes == 0) {
+            if (a.mapped() < a.tail_bytes) pages = 0;
+            continue;
+        }
         pages = std::min<int64_t>(pages, (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes));
+    }
     cells_ = ring_ && pages >= pages_ ? INT64_MAX / 4 : std::max<int64_t>(pages * page_cells_ - margin_, 0);
 }
 

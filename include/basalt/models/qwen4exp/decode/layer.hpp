@@ -34,6 +34,7 @@
 #include "basalt/core/weights.hpp"
 
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_shadow.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/models/qwen4exp/kernels/ple.hpp"
@@ -279,6 +280,13 @@ struct QsaState {
     void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
     basalt::kernels::KvDiskBacking* kv_disk = nullptr;   ///< non-owning; shared per SessionState when --kv-disk is active
     int kv_disk_layer = -1;
+    /// Dual-write FP16 shadow KV (sink [0, shadow_sink) + rolling ring [shadow_sink, shadow_sink + shadow_tail_cap)).
+    uint16_t* shadow_k = nullptr;
+    uint16_t* shadow_v = nullptr;
+    int32_t* shadow_meta = nullptr;  ///< non-owning pointer to SessionState::shadow_meta_dev ({sink_valid, valid_from})
+    int32_t shadow_sink = 0;
+    int32_t shadow_tail = 0;
+    int32_t shadow_tail_cap = 0;
 };
 
 /// The state's K/V format as the `kv_mode` codes of the attention kernels (`kernels/qsa_dec_attn_body_verify.inc`'s
@@ -339,6 +347,7 @@ bool qsa_kv_external();
 /// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
 /// that holds no conversation costs no VRAM).
 void qsa_set_kv_lazy(bool lazy);
+bool qsa_kv_lazy();
 /// One session's elastic states share their K/V pools: each pool array of every layer is a tenant of one range per page size
 /// (the pool arrays of equal page bytes interleave, tenant t at t pages' bytes into each page's stride), so a conversation
 /// maps one allocation granule for every granule's worth of positions and not a granule of every array of every layer. The
@@ -356,6 +365,9 @@ struct QsaKvGroup {
     /// when a page holds one pooled row; -1: each state keeps its pooled keys in its own range.
     int pooled = -1;
     int64_t pooled_taken = 0;           ///< pooled tenants taken so far
+    /// The arena's fixed-size shadow array (page_bytes = 0, tail_bytes = layers * shadow_layer_bytes), backed while any cell is mapped.
+    int shadow = -1;
+    int64_t shadow_taken = 0;           ///< shadow tenants taken so far
 };
 void qsa_set_kv_group(QsaKvGroup* group);
 int64_t qsa_kv_elastic();
@@ -371,6 +383,12 @@ bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
+/// Dual-write FP16 shadow KV (`--kv-sink`, `--kv-tail`): 0/0 disables shadow (default, zero VRAM/overhead).
+void qsa_set_kv_shadow(int32_t sink_len, int32_t tail_len);
+int32_t qsa_kv_sink();
+int32_t qsa_kv_tail();
+/// Build the kernel-facing QsaShadowKv descriptor for a state (disabled when shadow_k is null).
+basalt::kernels::QsaShadowKv qsa_shadow_kv(const QsaState& st);
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
 inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it

@@ -51,6 +51,9 @@ __global__ void __launch_bounds__(256, 2)
     if (tiles[qi / UQ].count != UFALLBACK) return;
     const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     if (end <= 0) return;
+    const int q_pos = __ldg(steps + (size_t) qi * kStepCount + kStepPos);
+    int sh_sink = 0, sh_vf = 0x7fffffff;
+    shadow_load_meta(p.shadow, sh_sink, sh_vf);
     const int32_t* my = ids + (size_t) qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int seq = warp >> 1, slice = warp & 1;
@@ -136,11 +139,19 @@ __global__ void __launch_bounds__(256, 2)
         }
     };
     // decodes one D half of the pair's 16 rows (the swizzle stays inside the half)
-    auto expand = [&](int half) {
+    auto expand = [&](int half, bool is_v, int cells) {
         if constexpr (Q8) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
+                const int k_loc = j * 2 + (lane >> 4), row = first_key + k_loc, d = half * 128 + (lane & 15) * 8;
+                const int cell = __shfl_sync(0xffffffffu, cells, k_loc);
+                const uint16_t* sp = (p.shadow.enabled() && cell != kNoCell)
+                    ? shadow_row_ptr(p.shadow, is_v, cell, q_pos, head, n_kv_heads, 256, sh_sink, sh_vf) : nullptr;
+                if (sp != nullptr) {
+                    *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) =
+                        __ldg(reinterpret_cast<const uint4*>(sp + d));
+                    continue;
+                }
                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
                 // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
                 const __half sc0 = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
@@ -169,6 +180,7 @@ __global__ void __launch_bounds__(256, 2)
     constexpr float scale = 1.4426950408889634f / 16.0f;
 
     int cell0 = load_cell(0);
+    int cur_cell = cell0;
     int rows = make_row(cell0, load_page(cell0));
     stage(true, rows);
     cp_commit();
@@ -178,7 +190,7 @@ __global__ void __launch_bounds__(256, 2)
     for (int start = 0; start < end; start += N) {
         cp_wait0();
         pair_sync();   // K arrived (and the previous stage's PV is done with the decoded tile)
-        expand(slice);   // each D warp decodes the K half it staged and reads
+        expand(slice, false, cur_cell);   // each D warp decodes the K half it staged and reads
         __syncwarp();   // ... and only then stages V's codes over that half
         stage(false, rows);
         cp_commit();
@@ -210,10 +222,11 @@ __global__ void __launch_bounds__(256, 2)
         // each D warp decodes V into the partner's half: the only bytes of it still read are the partner's logits,
         // which this warp has just read
         __syncwarp();
-        expand(slice ^ 1);
+        expand(slice ^ 1, true, cur_cell);
         pair_sync();   // V decoded (and the K area's logits read before the next K lands)
         const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
         if (start + N < end) {
+            cur_cell = a_cell;
             rows = make_row(a_cell, a_page);
             stage(true, rows);
             cp_commit();

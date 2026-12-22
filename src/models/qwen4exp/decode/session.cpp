@@ -60,6 +60,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
+    n += 2 * sizeof(int32_t);                    // shadow_meta_dev
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
@@ -149,6 +150,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
     // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
+    s.shadow_meta_dev = (int32_t*) take(2 * sizeof(int32_t));
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) s.qsa_states[s.qsa_ord0 + j].shadow_meta = s.shadow_meta_dev;
+    session_shadow_reset(s, nullptr);
     s.R = s.block.R;
     return used;
 }
@@ -168,6 +172,7 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
     n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
     if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, elastic_kv), SESSION_STATE_ALIGN);
     n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
+    n += align_up(2 * sizeof(int32_t), SESSION_STATE_ALIGN);
     return n + 4096;
 }
 
@@ -222,6 +227,13 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     qsa_set_kv_group(nullptr);
     if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
     s.ple_hist = (float*) take(ple_hist_bytes());
+    s.shadow_meta_dev = (int32_t*) take(2 * sizeof(int32_t));
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) s.qsa_states[s.qsa_ord0 + j].shadow_meta = s.shadow_meta_dev;
+    if (s.qsa_alloc > 0 && s.qsa_states[s.qsa_ord0].shadow_k != nullptr) {
+        const QsaState& q0 = s.qsa_states[s.qsa_ord0];
+        basalt::kernels::kv_shadow_track_reset(s.shadow_track, q0.shadow_sink);
+        if (!qsa_kv_lazy()) session_shadow_sync(s, nullptr);
+    }
     return used;
 }
 
@@ -230,6 +242,7 @@ void slot_state_remap(SessionState& s) {
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    session_shadow_reset(s, nullptr);
 }
 
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream) {
@@ -240,6 +253,7 @@ void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream) {
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    session_shadow_reset(s, stream);
 }
 
 void session_release(SessionState& s) {
@@ -443,6 +457,7 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    session_shadow_reset(s, stream);
 }
 
 namespace {
@@ -477,6 +492,8 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
     s.ple.scratch = (float*) take(ple_run_scratch_bytes());
     s.ple.token = &s.ple_token;
     s.ple.prev = s.ple_prev;
+    s.shadow_meta_dev = (int32_t*) take(2 * sizeof(int32_t));
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) s.qsa_states[s.qsa_ord0 + j].shadow_meta = s.shadow_meta_dev;
     s.R = nullptr;
     return used;
 }
@@ -503,6 +520,7 @@ void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream)
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
+    session_shadow_reset(s, stream);
 }
 
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
@@ -529,7 +547,86 @@ bool session_copy_state(SessionState& dst, const SessionState& src, const ModelG
         err = "a session state copy could not be queued";
         return false;
     }
+    dst.shadow_track = src.shadow_track;
+    if (dst.shadow_meta_dev != nullptr && src.shadow_meta_dev != nullptr &&
+        !copy(dst.shadow_meta_dev, src.shadow_meta_dev, 2 * sizeof(int32_t))) {
+        err = "a session state copy could not be queued";
+        return false;
+    }
     return true;
+}
+
+namespace {
+bool session_shadow_dims(const SessionState& s, int32_t& sink_len, int32_t& tail_len, int32_t& tail_cap) {
+    if (s.qsa_states == nullptr || s.qsa_alloc <= 0) return false;
+    const QsaState& q = s.qsa_states[s.qsa_ord0];
+    if (q.shadow_k == nullptr || (q.shadow_sink <= 0 && q.shadow_tail <= 0)) return false;
+    sink_len = q.shadow_sink;
+    tail_len = q.shadow_tail;
+    tail_cap = q.shadow_tail_cap;
+    return true;
+}
+}  // namespace
+
+void session_shadow_sync(SessionState& s, void* stream) {
+    int32_t sink_len = 0, tail_len = 0, tail_cap = 0;
+    if (!session_shadow_dims(s, sink_len, tail_len, tail_cap) || s.shadow_meta_dev == nullptr) return;
+    const int32_t meta[2] = {s.shadow_track.sink_valid, s.shadow_track.valid_from};
+    if (stream != nullptr) {
+        (void) cudaMemcpyAsync(s.shadow_meta_dev, meta, sizeof meta, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    } else {
+        (void) cudaMemcpy(s.shadow_meta_dev, meta, sizeof meta, cudaMemcpyHostToDevice);
+    }
+    s.shadow_track.synced_sink = meta[0];
+    s.shadow_track.synced_valid_from = meta[1];
+}
+
+void session_shadow_reset(SessionState& s, void* stream) {
+    int32_t sink_len = 0, tail_len = 0, tail_cap = 0;
+    if (!session_shadow_dims(s, sink_len, tail_len, tail_cap)) return;
+    basalt::kernels::kv_shadow_track_reset(s.shadow_track, sink_len);
+    session_shadow_sync(s, stream);
+}
+
+void session_shadow_advance(SessionState& s, int64_t pos_end) {
+    int32_t sink_len = 0, tail_len = 0, tail_cap = 0;
+    if (!session_shadow_dims(s, sink_len, tail_len, tail_cap)) return;
+    basalt::kernels::kv_shadow_track_advance(s.shadow_track, pos_end);
+}
+
+void session_shadow_commit_host(SessionState& s, int64_t pos_end) {
+    int32_t sink_len = 0, tail_len = 0, tail_cap = 0;
+    if (!session_shadow_dims(s, sink_len, tail_len, tail_cap)) return;
+    basalt::kernels::kv_shadow_track_rewind(s.shadow_track, pos_end, sink_len, tail_cap);
+}
+
+void session_shadow_prepare(SessionState& s, int64_t pos0, void* stream) {
+    int32_t sink_len = 0, tail_len = 0, tail_cap = 0;
+    if (!session_shadow_dims(s, sink_len, tail_len, tail_cap)) return;
+    if (pos0 < s.shadow_track.tail_hi)
+        basalt::kernels::kv_shadow_track_rewind(s.shadow_track, pos0, sink_len, tail_cap);
+    const int64_t need_floor = tail_len > 0 ? pos0 - (int64_t) tail_len + 1 : INT64_MAX;
+    const bool vf_matters = tail_len > 0 && s.shadow_track.valid_from != s.shadow_track.synced_valid_from &&
+                            (s.shadow_track.synced_valid_from < 0 ||
+                             std::max<int64_t>(s.shadow_track.valid_from, s.shadow_track.synced_valid_from) > need_floor);
+    if (s.shadow_track.sink_valid != s.shadow_track.synced_sink || vf_matters)
+        session_shadow_sync(s, stream);
+}
+
+void session_shadow_rewind(SessionState& s, int64_t pos, void* stream) {
+    int32_t sink_len = 0, tail_len = 0, tail_cap = 0;
+    if (!session_shadow_dims(s, sink_len, tail_len, tail_cap)) return;
+    basalt::kernels::kv_shadow_track_rewind(s.shadow_track, pos, sink_len, tail_cap);
+    if (s.shadow_track.sink_valid != s.shadow_track.synced_sink ||
+        s.shadow_track.valid_from != s.shadow_track.synced_valid_from)
+        session_shadow_sync(s, stream);
+}
+
+void session_shadow_invalidate(SessionState& s, int64_t pos, void* stream) {
+    int32_t sink_len = 0, tail_len = 0, tail_cap = 0;
+    if (!session_shadow_dims(s, sink_len, tail_len, tail_cap)) return;
+    basalt::kernels::kv_shadow_track_invalidate(s.shadow_track, pos);
+    session_shadow_sync(s, stream);
 }
 
 }  // namespace basalt::core

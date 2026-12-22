@@ -1,6 +1,7 @@
 // src/models/qwen4exp/kernels/kv_q4.cu - see include/basalt/models/qwen4exp/kernels/kv_q4.hpp. Q4_0 blocks for K8V4 V and the shared NVFP4 layout
 // (with KV-streaming integration and a deterministic group maximum).
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "kv_shadow.cuh"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -135,7 +136,8 @@ __global__ void kv_append_fp4_bf16_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
                                           const int32_t* __restrict__ table, int64_t pos0,
                                           const uint16_t* __restrict__ K_bf16, const uint16_t* __restrict__ V_bf16,
                                           int kv_heads, int head_dim, int page_size, int64_t total_rows,
-                                          KvHostPools host, KvHostPools stage) {
+                                          KvHostPools host, KvHostPools stage, QsaShadowKv sh,
+                                          uint16_t* __restrict__ sh_chunk_k, uint16_t* __restrict__ sh_chunk_v) {
     const int64_t row_idx = (int64_t) blockIdx.x * blockDim.y + threadIdx.y;
     if (row_idx >= total_rows) return;
     const bool is_v = (row_idx & 1) != 0;
@@ -152,6 +154,15 @@ __global__ void kv_append_fp4_bf16_kernel(uint8_t* __restrict__ k_q4, uint8_t* _
         reg[b] = __uint_as_float((uint32_t) src[b * 32 + lane] << 16);
     }
     fwht256_regs(reg, lane, 1.0f / 16.0f);
+
+    if (sh.enabled()) {
+        uint16_t* dst_chunk = is_v ? sh_chunk_v : sh_chunk_k;
+#pragma unroll
+        for (int b = 0; b < 8; ++b) {
+            const uint16_t h16 = f16_from_f32(q8_1_finite(reg[b]));
+            shadow_write_side_elem(sh, is_v, pos, t, h, b * 32 + lane, kv_heads, head_dim, h16, dst_chunk);
+        }
+    }
 
     const long long page = (long long) table[pos / page_size];
     const long long vram_row = (page * kv_heads + h) * page_size + (pos % page_size);
@@ -176,7 +187,8 @@ template <bool FP4>
 __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint8_t* __restrict__ v_q4,
                                     const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                     const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                                    uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
+                                    QsaShadowKv sh) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int blocks_per_head = head_dim / QK4_0;                        // 8
     const int bytes_per_head = blocks_per_head * sizeof(block_q4_0);    // 144
@@ -192,8 +204,20 @@ __global__ void kv_gather_q4_kernel(const uint8_t* __restrict__ k_q4, const uint
     const int b = rem % blocks_per_head;
 
     const int cell = ids[id];
-    const long long page = (long long) table[cell / page_size];
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + (b * QK4_0 + t);
+    if (sh.enabled()) {
+        int sink_valid, tail_valid;
+        shadow_load_meta(sh, sink_valid, tail_valid);
+        const int q_pos = __ldg(step + kStepPos);
+        const uint16_t* sk = shadow_row_ptr(sh, false, cell, q_pos, h, kv_heads, head_dim, sink_valid, tail_valid);
+        if (sk != nullptr) {
+            const uint16_t* sv = shadow_row_ptr(sh, true, cell, q_pos, h, kv_heads, head_dim, sink_valid, tail_valid);
+            k_scratch[dst_offset] = __ldg(sk + b * QK4_0 + t);
+            v_scratch[dst_offset] = __ldg(sv + b * QK4_0 + t);
+            return;
+        }
+    }
+    const long long page = (long long) table[cell / page_size];
     if (page < 0) {
         k_scratch[dst_offset] = 0;
         v_scratch[dst_offset] = 0;
@@ -277,34 +301,37 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
 
 void kv_append_fp4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
                         const uint16_t* K_bf16, const uint16_t* V_bf16, const QsaShapes& s, void* stream,
-                        const KvHostPools* host, const KvHostPools* stage) {
+                        const KvHostPools* host, const KvHostPools* stage, const QsaShadowKv* shadow,
+                        uint16_t* shadow_chunk_k, uint16_t* shadow_chunk_v) {
     if (T <= 0) return;
     need_256(s, "kv_append_fp4_bf16");
     const int64_t total_rows = T * s.n_head_kv * 2;
     const int64_t num_blocks = (total_rows + 3) / 4;
     const KvHostPools h = host ? *host : KvHostPools{}, st = stage ? *stage : KvHostPools{};
+    const QsaShadowKv sh = shadow ? *shadow : QsaShadowKv{};
     kv_append_fp4_bf16_kernel<<<dim3((unsigned) num_blocks), dim3(32, 4), 0, (cudaStream_t) stream>>>(
         k_q4, v_q4, page_table, pos0, K_bf16, V_bf16, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
-        total_rows, h, st);
+        total_rows, h, st, sh, shadow_chunk_k, shadow_chunk_v);
     check("kv_append_fp4_bf16 launch");
 }
 
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
-                       uint16_t* v_scratch, void* stream, bool fp4) {
+                       uint16_t* v_scratch, void* stream, bool fp4, const QsaShadowKv* shadow) {
     if (max_ids <= 0) return;
     const int blocks_per_head = (int) (s.head_dim / QK4_0);
     const int64_t total_blocks = max_ids * s.n_head_kv * blocks_per_head;
     const int rows_per_block = 4;
     const unsigned num_blocks = (unsigned) ((total_blocks + rows_per_block - 1) / rows_per_block);
+    const QsaShadowKv sh = shadow ? *shadow : QsaShadowKv{};
     if (fp4)
         kv_gather_q4_kernel<true><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
             k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
-            v_scratch);
+            v_scratch, sh);
     else
         kv_gather_q4_kernel<false><<<dim3(num_blocks), dim3(32, rows_per_block), 0, (cudaStream_t) stream>>>(
             k_q4, v_q4, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
-            v_scratch);
+            v_scratch, sh);
     check("kv_gather_q4 launch");
 }
 

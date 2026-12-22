@@ -4,6 +4,7 @@
 // dequantizes with the stored bits agree exactly. Ties round to even (`__float2int_rn`), the contract in
 // kv_k8v5.hpp for Q8_0 and the nearest-integer rule for Q5_1's codes.
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "kv_shadow.cuh"
 #include "basalt/kernels/f16_bits.hpp"
 
 #include <cuda_runtime.h>
@@ -113,7 +114,8 @@ __global__ void kv_append_k8v5_batch_kernel(uint8_t* __restrict__ k_q80, uint8_t
 __global__ void kv_gather_k8v5_kernel(const uint8_t* __restrict__ k_q80, const uint8_t* __restrict__ v_q51,
                                       const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                       const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                      uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                                      uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
+                                      QsaShadowKv sh) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const int per = head_dim / 4;
     const long long total = n_ids * kv_heads * per;
@@ -123,8 +125,20 @@ __global__ void kv_gather_k8v5_kernel(const uint8_t* __restrict__ k_q80, const u
     const int rem = (int) (i % (kv_heads * (long long) per));
     const int h = rem / per, q4 = rem - h * per;
     const int cell = ids[id];
-    const int page = table[cell / page_size];
     const long long dst = (id * kv_heads + h) * (long long) per + q4;
+    if (sh.enabled()) {
+        int sink_valid, tail_valid;
+        shadow_load_meta(sh, sink_valid, tail_valid);
+        const int q_pos = __ldg(step + kStepPos);
+        const uint16_t* sk = shadow_row_ptr(sh, false, cell, q_pos, h, kv_heads, head_dim, sink_valid, tail_valid);
+        if (sk != nullptr) {
+            const uint16_t* sv = shadow_row_ptr(sh, true, cell, q_pos, h, kv_heads, head_dim, sink_valid, tail_valid);
+            reinterpret_cast<ushort4*>(k_scratch)[dst] = __ldg(reinterpret_cast<const ushort4*>(sk) + q4);
+            reinterpret_cast<ushort4*>(v_scratch)[dst] = __ldg(reinterpret_cast<const ushort4*>(sv) + q4);
+            return;
+        }
+    }
+    const int page = table[cell / page_size];
     if (page < 0) {
         const ushort4 zero = make_ushort4(0, 0, 0, 0);
         reinterpret_cast<ushort4*>(k_scratch)[dst] = zero;
@@ -180,14 +194,15 @@ void kv_append_k8v5(uint8_t* k_q80, uint8_t* v_q51, const int32_t* page_table, i
 
 void kv_gather_k8v5_step(const uint8_t* k_q80, const uint8_t* v_q51, const int32_t* page_table, const int32_t* ids,
                          const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
-                         uint16_t* v_scratch, void* stream) {
+                         uint16_t* v_scratch, void* stream, const QsaShadowKv* shadow) {
     validate(s, "kv_gather_k8v5");
     if (max_ids <= 0) return;
     const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
     const unsigned blocks = (unsigned) ((total + 255) / 256);
+    const QsaShadowKv sh = shadow ? *shadow : QsaShadowKv{};
     kv_gather_k8v5_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
         k_q80, v_q51, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
-        v_scratch);
+        v_scratch, sh);
     check("kv_gather_k8v5 launch");
 }
 

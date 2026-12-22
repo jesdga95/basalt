@@ -6,6 +6,7 @@
 // The host and resident pools use the same block granule for KV streaming.
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/kv_shadow.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 
 #include <cstdint>
@@ -51,11 +52,13 @@ void kv_append_q4(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64
 /// packs into NVFP4 blocks in VRAM, host, and staging pools in one launch.
 void kv_append_fp4_bf16(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, int64_t pos0, int64_t T,
                         const uint16_t* K_bf16, const uint16_t* V_bf16, const QsaShapes& s, void* stream,
-                        const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr);
+                        const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr,
+                        const QsaShadowKv* shadow = nullptr, uint16_t* shadow_chunk_k = nullptr,
+                        uint16_t* shadow_chunk_v = nullptr);
 
 /// Gather step[kStepWidth] cells named by `ids` into FP16 scratch [id][kv_head][head_dim] (still rotated).
 void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* page_table, const int32_t* ids,
                        const int32_t* step, int64_t max_ids, const QsaShapes& s, uint16_t* k_scratch,
-                       uint16_t* v_scratch, void* stream, bool fp4 = false);
+                       uint16_t* v_scratch, void* stream, bool fp4 = false, const QsaShadowKv* shadow = nullptr);
 
 }  // namespace basalt::kernels

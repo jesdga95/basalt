@@ -11,6 +11,7 @@
 // also runs in a batch window: the 4-bit pools come from each row's slot in the segment table, not the launch args.
 #pragma once
 
+#include "basalt/models/qwen4exp/kernels/kv_shadow.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
@@ -45,6 +46,7 @@ struct QsaDecKvPost {
     int pooled_stride = 0;              ///< floats from a pooled row to the next
     float eps = 1e-6f;
     int part = 0;                       ///< 0: K/V rows and indexer; 1: K/V rows only; 2: indexer only
+    QsaShadowKv shadow;                 ///< optional dual-write FP16 shadow KV (disabled when k == nullptr)
 };
 
 struct QsaDecQPost {

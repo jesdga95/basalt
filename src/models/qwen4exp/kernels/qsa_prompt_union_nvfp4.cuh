@@ -48,6 +48,9 @@ __global__ void __launch_bounds__(256, 2)
     if (qi >= n_q) return;
     const int end = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     if (end <= 0) return;
+    const int q_pos = __ldg(steps + (size_t) qi * kStepCount + kStepPos);
+    int sh_sink = 0, sh_vf = 0x7fffffff;
+    shadow_load_meta(p.shadow, sh_sink, sh_vf);
     const int32_t* my = ids + (size_t) qi * cap;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
     const int seq = warp >> 1, slice = warp & 1;
@@ -127,6 +130,7 @@ __global__ void __launch_bounds__(256, 2)
     constexpr float scale = 1.4426950408889634f / 16.0f;
 
     int cell0 = load_cell(0);
+    int cur_cell = cell0;
     int rows = make_row(cell0, load_page(cell0));
     stage_half(true, rows);
     cp_commit();
@@ -139,6 +143,15 @@ __global__ void __launch_bounds__(256, 2)
     for (int start = 0, phase = 0; start < end; start += N, phase ^= 1) {
         cp_wait1();
         __syncwarp();
+        const bool has_sh = p.shadow.enabled() &&
+            __any_sync(0xffffffffu, cur_cell != kNoCell && shadow_cell_hit(p.shadow, cur_cell, q_pos, sh_sink, sh_vf));
+        auto sh_ptr = [&](bool is_v, int k_local) -> const uint16_t* {
+            const int c = __shfl_sync(0xffffffffu, cur_cell, k_local);
+            return c != kNoCell ? shadow_row_ptr(p.shadow, is_v, c, q_pos, head, n_kv_heads, 256, sh_sink, sh_vf)
+                                : nullptr;
+        };
+        const uint16_t* sk0 = has_sh ? sh_ptr(false, gid) : nullptr;
+        const uint16_t* sk1 = has_sh ? sh_ptr(false, gid + 8) : nullptr;
         float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         float score_odd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         const uint8_t* kbase = s.c.k_raw[warp] + slice * 8;
@@ -172,6 +185,11 @@ __global__ void __launch_bounds__(256, 2)
                 kf[1] = hmul2_u32(__byte_perm(d1[0], d1[1], sel), sc1);
                 kf[2] = hmul2_u32(__byte_perm(d0[2], d0[3], sel), sc0);
                 kf[3] = hmul2_u32(__byte_perm(d1[2], d1[3], sel), sc1);
+                if (has_sh) {
+                    const int kd = (slice * 8 + 2 * bi + h) * 16 + 4 * lid;
+                    if (sk0 != nullptr) { const uint2 u0 = shadow_load_h4(sk0, kd); kf[0] = u0.x; kf[2] = u0.y; }
+                    if (sk1 != nullptr) { const uint2 u1 = shadow_load_h4(sk1, kd); kf[1] = u1.x; kf[3] = u1.y; }
+                }
                 mma(h == 0 ? score : score_odd, kf, qf[2 * bi + h][0], qf[2 * bi + h][1]);
             }
         }
@@ -179,6 +197,7 @@ __global__ void __launch_bounds__(256, 2)
         for (int i = 0; i < 4; ++i) score[i] += score_odd[i];
 
         const bool has_next = start + N < end;
+        const int next_cell = has_next ? a_cell : kNoCell;
         const int next_rows = has_next ? make_row(a_cell, a_page) : -1;
         __syncwarp();
         if (has_next) stage_half(true, next_rows);
@@ -240,6 +259,10 @@ __global__ void __launch_bounds__(256, 2)
         __syncwarp();
         const uint8_t* vbase = s.c.v_raw[warp] + slice * 8;
         const int key = 2 * lid, v_off = 2 + 2 * gid;
+        const uint16_t* sv0 = has_sh ? sh_ptr(true, key) : nullptr;
+        const uint16_t* sv1 = has_sh ? sh_ptr(true, key + 1) : nullptr;
+        const uint16_t* sv8 = has_sh ? sh_ptr(true, key + 8) : nullptr;
+        const uint16_t* sv9 = has_sh ? sh_ptr(true, key + 9) : nullptr;
 #pragma unroll
         for (int bi = 0; bi < 4; ++bi) {
             const uint8_t* p0 = vbase + key * S::HSTRIDE + 18 * bi;
@@ -272,6 +295,11 @@ __global__ void __launch_bounds__(256, 2)
                 vf[1] = hmul2_u32(__byte_perm(d0[1], d0[3], sel), s01);
                 vf[2] = hmul2_u32(__byte_perm(d1[0], d1[2], sel), s89);
                 vf[3] = hmul2_u32(__byte_perm(d1[1], d1[3], sel), s89);
+                if (has_sh) {
+                    const int dv = (slice * 8 + 2 * bi + h) * 16 + 2 * gid;
+                    shadow_patch_v_pair(sv0, sv1, dv, vf[0], vf[1]);
+                    shadow_patch_v_pair(sv8, sv9, dv, vf[2], vf[3]);
+                }
                 mma(acc[2 * bi + h], vf, pf[0], pf[1]);
             }
         }
@@ -282,6 +310,7 @@ __global__ void __launch_bounds__(256, 2)
             a_page = load_page(a_cell);
             c2 = load_cell(start + 3 * N);
         }
+        cur_cell = next_cell;
         cp_commit();
     }
     cp_wait0();

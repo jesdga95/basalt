@@ -186,6 +186,9 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     }
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
+    const int q_pos = __ldg(steps + (size_t) qi * kStepCount + kStepPos);
+    int sh_sink = 0, sh_vf = 0x7fffffff;
+    shadow_load_meta(p.shadow, sh_sink, sh_vf);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int gid = lane >> 2, lid = lane & 3;
 
@@ -376,6 +379,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
     };
     const int c0 = my_tiles > 0 ? cell_of(warp) : -1;
     [[maybe_unused]] int cell_a = -1;   // fp16's own pipeline: tile j + 1's cell while tile j runs
+    int cur_cell = c0, next_cell = -1;
     long long r0 = -1, r_a = -1;
     int cell_p = -1;
     if constexpr (KIND == KV3_FP16) {   // fp16's prologue: tile 1's cell is fetched
@@ -386,6 +390,7 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         cell_a = my_tiles > 1 ? cell_of(warp + NWARP) : -1;
     } else {   // int8 and NVFP4: r_a (tile j + 1's row) and cell_p (tile j + 2's cell)
         const int c1 = my_tiles > 1 ? cell_of(warp + NWARP) : -1;   // are computed before the first issue, so the
+        next_cell = c1;
         cell_p = my_tiles > 2 ? cell_of(warp + 2 * NWARP) : -1;     // first loop iteration's issue has them ready
         r0 = row_of(c0);   // the first tile's row, computed directly
         r_a = row_of(c1);
@@ -406,6 +411,16 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         cp_async_wait1();   // this tile's K is in (its V may still be coming)
         __syncwarp();
         if constexpr (KIND == KV3_NVFP4) decode_nvfp4_scales(stg);   // only the raw K tile's scales, now
+        const bool has_sh = (KIND != KV3_FP16) && p.shadow.enabled() &&
+            __any_sync(0xffffffffu, cur_cell >= 0 && shadow_cell_hit(p.shadow, cur_cell, q_pos, sh_sink, sh_vf));
+        auto sh_ptr = [&](bool is_v, int k_local) -> const uint16_t* {
+            const int c = __shfl_sync(0xffffffffu, cur_cell, k_local);
+            return c >= 0 ? shadow_row_ptr(p.shadow, is_v, c, q_pos, kvh, n_kv_heads, HD, sh_sink, sh_vf) : nullptr;
+        };
+        auto sh_hit = [&](int k_local) -> bool {
+            const int c = __shfl_sync(0xffffffffu, cur_cell, k_local);
+            return c >= 0 && shadow_cell_hit(p.shadow, c, q_pos, sh_sink, sh_vf);
+        };
 
         // q.k: 16 k steps per cell pair; each 64-dim group's partial is scaled by that group's K scale
         float score[2][4];
@@ -422,6 +437,9 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 mma16816(score[1], a, b + 2);
             }
         } else if constexpr (KIND == KV3_INT8) {
+            const int k_row = lane >> 2, k_off = 4 * (lane & 3);
+            const uint16_t* sk0 = has_sh ? sh_ptr(false, k_row) : nullptr;
+            const uint16_t* sk1 = has_sh ? sh_ptr(false, k_row + 8) : nullptr;
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
             float acc[2][4];
@@ -434,15 +452,18 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * kb + (a_mat >> 1))));
                 ldsm_x2(rb, smem_addr(k_s + swz16(lane & 15, KROW, kb)));
                 uint32_t b[2];
-                widen_codes(rb[0], b[0], b[1]);
+                if (has_sh && sk0 != nullptr) { const uint2 u = shadow_load_h4(sk0, 16 * kb + k_off); b[0] = u.x; b[1] = u.y; }
+                else widen_codes(rb[0], b[0], b[1]);
                 mma16816(acc[0], a, b);
-                widen_codes(rb[1], b[0], b[1]);
+                if (has_sh && sk1 != nullptr) { const uint2 u = shadow_load_h4(sk1, 16 * kb + k_off); b[0] = u.x; b[1] = u.y; }
+                else widen_codes(rb[1], b[0], b[1]);
                 mma16816(acc[1], a, b);
             }
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 const int key = nt * 8 + 2 * lid;
-                const float ks0 = __half2float(ksc[key * 4 + g]), ks1 = __half2float(ksc[(key + 1) * 4 + g]);
+                const float ks0 = (has_sh && sh_hit(key)) ? 1.0f : __half2float(ksc[key * 4 + g]);
+                const float ks1 = (has_sh && sh_hit(key + 1)) ? 1.0f : __half2float(ksc[(key + 1) * 4 + g]);
                 score[nt][0] = fmaf(ks0, acc[nt][0], score[nt][0]);
                 score[nt][1] = fmaf(ks1, acc[nt][1], score[nt][1]);
                 score[nt][2] = fmaf(ks0, acc[nt][2], score[nt][2]);
@@ -457,6 +478,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                    // the second), not to the accumulator's key 2(lane & 3), so the group scale goes into the
                    // fragment and - as in the fp16 path - all 16 groups accumulate straight into score.
             const int k_row = lane >> 2, k_off = 4 * (lane & 3);
+            const uint16_t* sk0 = has_sh ? sh_ptr(false, k_row) : nullptr;
+            const uint16_t* sk1 = has_sh ? sh_ptr(false, k_row + 8) : nullptr;
             // two accumulator chains per n-tile, the even (h = 0) and odd (h = 1) k-steps: the 16-deep HMMA
             // dependency chain per score halves, and the chains add together before the softmax (an FP32
             // reassociation, so the score bits change, well inside the error bounds)
@@ -480,9 +503,11 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                     const int g = 2 * b + h;
                     uint32_t a[4], bb[2];
                     ldsm_x4(a, smem_addr(S.q + swz16(a_row, QROW, 2 * g + (a_mat >> 1))));
-                    nv4_k_frag_decoded(d0, h, __half2half2(ksc[k_row * 16 + g]), bb[0], bb[1]);
+                    if (has_sh && sk0 != nullptr) { const uint2 u = shadow_load_h4(sk0, 16 * g + k_off); bb[0] = u.x; bb[1] = u.y; }
+                    else nv4_k_frag_decoded(d0, h, __half2half2(ksc[k_row * 16 + g]), bb[0], bb[1]);
                     mma16816(h == 0 ? score[0] : score_odd[0], a, bb);
-                    nv4_k_frag_decoded(d1, h, __half2half2(ksc[(k_row + 8) * 16 + g]), bb[0], bb[1]);
+                    if (has_sh && sk1 != nullptr) { const uint2 u = shadow_load_h4(sk1, 16 * g + k_off); bb[0] = u.x; bb[1] = u.y; }
+                    else nv4_k_frag_decoded(d1, h, __half2half2(ksc[(k_row + 8) * 16 + g]), bb[0], bb[1]);
                     mma16816(h == 0 ? score[1] : score_odd[1], a, bb);
                 }
             }
@@ -590,6 +615,31 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                 down = __float2half2_rn(ldexpf(1.0f, -shift));
             }
             const int key = 2 * lid;
+            const uint16_t* sv0 = has_sh ? sh_ptr(true, key) : nullptr;
+            const uint16_t* sv1 = has_sh ? sh_ptr(true, key + 1) : nullptr;
+            const uint16_t* sv8 = has_sh ? sh_ptr(true, key + 8) : nullptr;
+            const uint16_t* sv9 = has_sh ? sh_ptr(true, key + 9) : nullptr;
+            auto patch_v_scaled = [&](const uint16_t* ra, const uint16_t* rb, int dv, uint32_t& ev, uint32_t& od) {
+                if (ra == nullptr && rb == nullptr) return;
+                const uint32_t qa = __byte_perm(ev, od, 0x5410u), qb = __byte_perm(ev, od, 0x7632u);
+                uint32_t ua = qa, ub = qb;
+                if (ra != nullptr) {
+                    const uint32_t raw = shadow_load_h2(ra, dv);
+                    if constexpr (KIND == KV3_INT8) {
+                        const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&raw), down);
+                        ua = *reinterpret_cast<const uint32_t*>(&h2);
+                    } else ua = raw;
+                }
+                if (rb != nullptr) {
+                    const uint32_t raw = shadow_load_h2(rb, dv);
+                    if constexpr (KIND == KV3_INT8) {
+                        const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&raw), down);
+                        ub = *reinterpret_cast<const uint32_t*>(&h2);
+                    } else ub = raw;
+                }
+                ev = __byte_perm(ua, ub, 0x5410u);
+                od = __byte_perm(ua, ub, 0x7632u);
+            };
 #pragma unroll
             for (int db = 0; db < 16; db += 2) {
                 uint32_t r[4];
@@ -629,6 +679,11 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
                         decode_v_pair(r[2 * h], s01, e0, o0);
                         decode_v_pair(r[2 * h + 1], s89, e1, o1);
                     }
+                    if (has_sh) {
+                        const int dv = (db + h) * 16 + 2 * (lane >> 2);
+                        patch_v_scaled(sv0, sv1, dv, e0, o0);
+                        patch_v_scaled(sv8, sv9, dv, e1, o1);
+                    }
                     const uint32_t be[2] = {e0, e1}, bo[2] = {o0, o1};
                     mma16816(o[db + h][0], pa, be);
                     mma16816(o[db + h][1], pa, bo);
@@ -642,6 +697,8 @@ __global__ void __launch_bounds__(THREADS, 2) prompt_attn_warp_kernel(const floa
         if constexpr (KIND == KV3_FP16) {   // fp16's own cell pipeline
             cell_a = j + 2 < my_tiles ? cell_of(warp + (j + 2) * NWARP) : -1;
         } else {   // tile j + 2's row for the next iteration's issues, and tile j + 3's cell one iteration further ahead
+            cur_cell = next_cell;
+            next_cell = cell_p;
             r_a = j + 2 < my_tiles ? row_of(cell_p) : -1;
             cell_p = j + 3 < my_tiles ? cell_of(warp + (j + 3) * NWARP) : -1;
         }

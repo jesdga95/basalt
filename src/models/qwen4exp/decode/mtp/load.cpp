@@ -17,10 +17,13 @@ namespace {
 struct DraftKvFormat {
     bool hybrid, int8, k8v5, external;
     int64_t elastic;
+    int32_t sink, tail;
     explicit DraftKvFormat(bool stores)
-        : hybrid(qsa_kv_hybrid()), int8(qsa_kv_int8()), k8v5(qsa_kv_k8v5()), external(qsa_kv_external()), elastic(qsa_kv_elastic()) {
+        : hybrid(qsa_kv_hybrid()), int8(qsa_kv_int8()), k8v5(qsa_kv_k8v5()), external(qsa_kv_external()), elastic(qsa_kv_elastic()),
+          sink(qsa_kv_sink()), tail(qsa_kv_tail()) {
         qsa_set_kv_hybrid(false);
         qsa_set_kv_k8v5(false);
+        qsa_set_kv_shadow(0, 0);
         if (hybrid || k8v5) qsa_set_kv_int8(true);
         if (stores) qsa_set_kv_elastic(0);
     }
@@ -30,6 +33,7 @@ struct DraftKvFormat {
         qsa_set_kv_k8v5(k8v5);
         qsa_set_kv_elastic(elastic);
         qsa_set_kv_external(external);
+        qsa_set_kv_shadow(sink, tail);
     }
 };
 

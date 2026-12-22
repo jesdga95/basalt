@@ -29,14 +29,15 @@ struct UnionSmem {
         alignas(16) uint16_t queries[8 * UHEADS * 256];
     };
     int rows[N];
+    int cells[N];
     unsigned mask[N / 4];
 };
 
 template <bool Q8, bool GATE, bool BF>
 __global__ void __launch_bounds__(256, 1)
-    union_attn_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
-                      int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
-                      uint16_t* __restrict__ o16, RowQ rq) {
+    union_attn_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles,
+                      const int32_t* __restrict__ steps, int n_q, int n_kv_heads, int page_size,
+                      float* __restrict__ attn, const void* __restrict__ qfull, uint16_t* __restrict__ o16, RowQ rq) {
     using S = UnionSmem<Q8>;
     constexpr int N = S::N;
     extern __shared__ __align__(16) unsigned char smem_raw[];
@@ -53,6 +54,12 @@ __global__ void __launch_bounds__(256, 1)
     const bool live = qi < n_q && ((tile.live >> warp) & 1u);
     const int n_head = n_kv_heads * UHEADS;
     const int end = count * 4;
+    // All live queries in a non-fallback union tile share the exact same shadow membership (union_kernel routes
+    // tiles that straddle q_pos - N to split-D).
+    const int first_live = tile.live != 0u ? group * UQ + (__ffs(tile.live) - 1) : group * UQ;
+    const int q_pos0 = (first_live < n_q) ? __ldg(steps + (size_t) first_live * kStepCount + kStepPos) : 0;
+    int sh_sink = 0, sh_vf = 0x7fffffff;
+    shadow_load_meta(p.shadow, sh_sink, sh_vf);
 
     // queries: FP16 rows (query, head) swizzled, then B fragments in registers
     for (int i = t; i < UQ * UHEADS * 32; i += 256) {
@@ -93,9 +100,10 @@ __global__ void __launch_bounds__(256, 1)
     struct Rows {
         unsigned m;
         int row[4];
+        int cell[4];
     };
     auto fetch = [&](int start) {
-        Rows f{0u, {-1, -1, -1, -1}};
+        Rows f{0u, {-1, -1, -1, -1}, {-1, -1, -1, -1}};
         if (t < N / 4) {
             const int e = start / 4 + t;
             int id = -1;
@@ -110,6 +118,7 @@ __global__ void __launch_bounds__(256, 1)
                     const int cell = id * 4 + r;
                     const int page = __ldg(p.page_table + cell / page_size);
                     f.row[r] = (page * n_kv_heads + head) * page_size + (cell % page_size);
+                    f.cell[r] = cell;
                 }
         }
         return f;
@@ -118,7 +127,10 @@ __global__ void __launch_bounds__(256, 1)
         if (t < N / 4) {
             s.mask[t] = f.m;
 #pragma unroll
-            for (int r = 0; r < 4; ++r) s.rows[t * 4 + r] = f.row[r];
+            for (int r = 0; r < 4; ++r) {
+                s.rows[t * 4 + r] = f.row[r];
+                s.cells[t * 4 + r] = f.cell[r];
+            }
         }
         __syncthreads();
     };
@@ -152,10 +164,18 @@ __global__ void __launch_bounds__(256, 1)
         }
     };
     // Q8: the packed codes times their per-64 scale, as FP16, into dec (exact codes 1024 + (c + 128) - 1152)
-    auto expand = [&]() {
+    auto expand = [&](bool is_v) {
         if constexpr (Q8) {
             for (int i = t; i < N * 32; i += 256) {
                 const int row = i / 32, d = (i % 32) * 8;
+                const int cell = s.cells[row];
+                const uint16_t* sp = (p.shadow.enabled() && cell >= 0)
+                    ? shadow_row_ptr(p.shadow, is_v, cell, q_pos0, head, n_kv_heads, 256, sh_sink, sh_vf) : nullptr;
+                if (sp != nullptr) {
+                    *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) =
+                        __ldg(reinterpret_cast<const uint4*>(sp + d));
+                    continue;
+                }
                 const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
                 // a group saved before the write clamp holds inf: inf * 0 is a NaN, so the scale reads as 0
                 const __half sc0 = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
@@ -194,7 +214,7 @@ __global__ void __launch_bounds__(256, 1)
     for (int start = 0; start < end; start += N) {
         cp_wait0();
         __syncthreads();
-        expand();   // K decoded (Q8)
+        expand(false);   // K decoded (Q8)
         if constexpr (Q8) stage(false);   // V's codes into the packed slot
         else stage(false);
         cp_commit();
@@ -222,7 +242,7 @@ __global__ void __launch_bounds__(256, 1)
         }
         cp_wait0();
         __syncthreads();   // every warp's QK is done with K; V has arrived
-        expand();          // V decoded (Q8)
+        expand(true);      // V decoded (Q8)
         const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
         if (start + N < end) {
             publish(ahead);   // FP16: the K half is free, QK is done in every warp (the sync above)

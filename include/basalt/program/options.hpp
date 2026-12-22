@@ -66,6 +66,9 @@ struct CommonOptions {
     /// --kv-resident N: K/V streaming, N cells of each attention layer in VRAM and the rest in page-locked RAM (0: all in
     /// VRAM), for the models that take it
     int64_t kv_resident = model::flag_default::kv_resident;
+    /// --kv-sink N / --kv-tail N: dual-write FP16 shadow KV for the first N sink tokens and rolling last N tail tokens (0: off)
+    int kv_sink = model::flag_default::kv_sink;
+    int kv_tail = model::flag_default::kv_tail;
     /// --ple-io direct|ram: how the n-gram table is read (direct = unbuffered SSD reads, ram = memory-mapped in RAM),
     /// for the models with an n-gram table
     std::string ple_io = model::flag_default::ple_io;

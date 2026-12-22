@@ -492,6 +492,15 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
             if (e != cudaSuccess) { error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e); return false; }
         }
     }
+    if (from.shadow_k != nullptr && to.shadow_k != nullptr &&
+        from.shadow_sink == to.shadow_sink && from.shadow_tail_cap == to.shadow_tail_cap) {
+        auto shapes = basalt::kernels::qsa_real_shapes();
+        shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
+        const size_t sh_half = (size_t) (basalt::kernels::kv_shadow_layer_bytes(shapes, to.shadow_sink, to.shadow_tail) / 2);
+        if (!transfer(to.shadow_k, from.shadow_k, sh_half, error) ||
+            !transfer(to.shadow_v, from.shadow_v, sh_half, error))
+            return false;
+    }
     return settle_resident(to, g, upto, error);
 }
 

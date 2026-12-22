@@ -142,6 +142,7 @@ bool Prefill::Run::Chunk::execute() {
     ++owner.stats_.chunks;
     if (!inputs()) return false;
     if (!start_stream()) return false;
+    core::session_shadow_prepare(ss, p0, m.cs);
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
         // As at the chunk boundaries, and without it a one-chunk read's layers have no bounded interval - the
@@ -169,6 +170,7 @@ bool Prefill::Run::Chunk::execute() {
             }
         }
     }
+    core::session_shadow_advance(ss, p0 + T);
     return true;
 }
 

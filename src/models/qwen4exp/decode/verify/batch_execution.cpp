@@ -269,6 +269,8 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         }
     }
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
+    for (int sg = 0; sg < S; ++sg)
+        session_shadow_prepare(*slots_[(size_t) rows[sg]], pos[sg], cs_);
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const Clock::time_point run0 = Clock::now();
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(last_cap_)], cs_);
@@ -277,6 +279,8 @@ bool Verifier::run_slot_segs_one(const int* rows, const int* lens, int S, const 
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
         return false;
     }
+    for (int sg = 0; sg < S; ++sg)
+        session_shadow_advance(*slots_[(size_t) rows[sg]], pos[sg] + (lens != nullptr ? lens[sg] : 1));
     (void) cudaStreamQuery(cs_);
     volatile uint32_t* const seq = h_seq_;
     volatile uint32_t* const flag = h_flag_;
@@ -426,6 +430,11 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
                 sx.ple_prev[1] = last_tokens_[r0 + j];
             }
         }
+    for (int sg = 0, r0 = 0; sg < last_nseg_; r0 += last_seg_len_[sg], ++sg) {
+        SessionState& sx = *slots_[(size_t) last_seg_slot_[sg]];
+        const int k = n_keep != nullptr ? n_keep[sg] : last_seg_len_[sg];
+        session_shadow_commit_host(sx, last_pos_b_[r0] + k);
+    }
     commit_next_keep_.assign(n_keep != nullptr ? n_keep : nullptr, n_keep != nullptr ? n_keep + last_nseg_ : nullptr);
     // tensor mode: rank 1's verifier commits the same rows (its own KV and states) beside rank 0's
     if (tp_peer_ != nullptr && !tp_peer_->commit_slots_begin(n_keep, err)) return false;

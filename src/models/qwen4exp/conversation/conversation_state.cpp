@@ -445,6 +445,7 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
         if (!conversation_kv_restore(*kv, targets, g, upto, error) ||
             !conversation_checkpoint_restore(image.live, ss, g, error))
             return ConversationRestore::transfer_failed;
+        session_shadow_invalidate(ss, upto, nullptr);
         return ConversationRestore::restored;
     }
     for (size_t j = 0; j < owned_qsa(ss); ++j)
@@ -452,6 +453,7 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
             return ConversationRestore::transfer_failed;
     if ((draft && !conversation_kv_restore(image.kv.back(), *draft, g, upto, false, error)) ||
         !conversation_checkpoint_restore(image.live, ss, g, error)) return ConversationRestore::transfer_failed;
+    session_shadow_invalidate(ss, upto, nullptr);
     return ConversationRestore::restored;
 }
 

@@ -90,6 +90,9 @@ struct SessionState {
     /// `session_capture`/`session_loop`/`session_token` need no new parameter to reach it.  A `PleRun` whose
     /// `ready()` is false is skipped, which is the behaviour without the PLE.
     PleRun ple;
+    /// Dual-write FP16 shadow KV dynamic validity (device int32[2] = {sink_valid_len, tail_valid_from}, capturable).
+    int32_t* shadow_meta_dev = nullptr;
+    basalt::kernels::QsaShadowTrack shadow_track;
 };
 
 /// Bytes for a whole session at `max_cells` of context.  Every layer's state is sized at once, because the token path
@@ -173,6 +176,15 @@ void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream)
 bool session_copy_state(SessionState& dst, const SessionState& src, const ModelGeometry& g, int64_t layer_lo,
                         int64_t layer_hi, int64_t cell0, int64_t cell1, const DeviceCopy& copy, std::string& err,
                         const DeviceCopy2D& copy_2d = {});
+
+/// Dual-write FP16 shadow KV host-to-device metadata sync and lifecycle updates (no-op when shadow is off).
+void session_shadow_sync(SessionState& s, void* stream);
+void session_shadow_reset(SessionState& s, void* stream);
+void session_shadow_advance(SessionState& s, int64_t pos_end);
+void session_shadow_commit_host(SessionState& s, int64_t pos_end);
+void session_shadow_prepare(SessionState& s, int64_t pos0, void* stream);
+void session_shadow_rewind(SessionState& s, int64_t pos, void* stream);
+void session_shadow_invalidate(SessionState& s, int64_t pos, void* stream);
 
 /// One token: layers 0..47 in order, each a `block_layer`, and the residual is updated in place.
 ///

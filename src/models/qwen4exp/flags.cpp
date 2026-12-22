@@ -167,6 +167,37 @@ const model::KvFormats& kv_formats() {
 std::optional<int> finish_flags(Options& o) {
     if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt generate")) return code;
     if (o.kv.empty()) o.kv = model::kv_default(kv_formats());
+    if (o.kv_sink < 0 || o.kv_tail < 0) {
+        basalt::log::error("basalt generate", "--kv-sink and --kv-tail must be >= 0");
+        return 2;
+    }
+    constexpr int32_t kKvShadowMax = 1 << 20;
+    if (o.kv_sink > kKvShadowMax || o.kv_tail > kKvShadowMax) {
+        basalt::log::error("basalt generate", "--kv-sink and --kv-tail must be <= %d", kKvShadowMax);
+        return 2;
+    }
+    if (o.kv_sink > 0 || o.kv_tail > 0) {
+        const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
+        const bool tensor_mode = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "tensor") == 0;
+        if (o.kv_resident > 0) {
+            basalt::log::error("basalt generate", "--kv-sink/--kv-tail does not support --kv-resident streaming");
+            return 2;
+        }
+        if (!o.kv_disk.empty()) {
+            basalt::log::error("basalt generate", "--kv-sink/--kv-tail does not support --kv-disk");
+            return 2;
+        }
+        if (tensor_mode) {
+            basalt::log::error("basalt generate", "--kv-sink/--kv-tail does not support --gpu-mode tensor");
+            return 2;
+        }
+        if (o.kv == "fp16") {
+            basalt::log::info("basalt generate", "--kv-sink %d --kv-tail %d ignored under --kv fp16 (cache is already FP16)",
+                              o.kv_sink, o.kv_tail);
+            o.kv_sink = 0;
+            o.kv_tail = 0;
+        }
+    }
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
         return 2;
