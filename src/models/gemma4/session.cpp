@@ -164,6 +164,11 @@ Session::~Session() {
     graphs_.clear();
     for (int part = 0; part < (m_.split() ? 2 : 1); ++part) {
         const core::OnDevice here(m_.card_device(part));
+        const MoeBranch& branch = moe_[part];
+        if (branch.stream) cudaStreamSynchronize(branch.stream);
+        if (branch.fork) cudaEventDestroy(branch.fork);
+        if (branch.join) cudaEventDestroy(branch.join);
+        if (branch.stream) cudaStreamDestroy(branch.stream);
         for (void* p : bufs_[part]) cudaFree(p);
     }
     for (void* p : pinned_) cudaFreeHost(p);
@@ -183,6 +188,19 @@ bool Session::init(std::string& err) {
         if (cudaStreamCreateWithFlags(&second_stream_, cudaStreamNonBlocking) != cudaSuccess) {
             err = "cannot create the second card's stream";
             return false;
+        }
+    }
+    if (g_.moe()) {
+        for (int part = 0; part < (m_.split() ? 2 : 1); ++part) {
+            const core::OnDevice here(m_.card_device(part));
+            MoeBranch& branch = moe_[part];
+            if (cudaStreamCreateWithFlags(&branch.stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&branch.fork, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&branch.join, cudaEventDisableTiming) != cudaSuccess) {
+                cudaGetLastError();
+                err = "cannot create the MoE branch stream";
+                return false;
+            }
         }
     }
     bool ok = true;

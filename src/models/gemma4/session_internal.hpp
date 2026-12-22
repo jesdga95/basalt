@@ -142,6 +142,7 @@ public:
                                      const model::PrefillCallbacks&) override;
     // session_decode.cpp
     model::Result set_logit_bias(const float* bias) override;
+    bool slot_logit_bias() const override { return true; }
     model::Result resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) override;
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override;
     std::string info_words() const override;
@@ -211,6 +212,12 @@ private:
     const Geometry& g_;
     cudaStream_t stream_ = nullptr, main_stream_ = nullptr, second_stream_ = nullptr;
     std::array<std::vector<void*>, 2> bufs_;
+    // Each card runs its routed experts beside its own dense MLP.
+    struct MoeBranch {
+        cudaStream_t stream = nullptr;
+        cudaEvent_t fork = nullptr, join = nullptr;
+    };
+    std::array<MoeBranch, 2> moe_;
     std::vector<void*> pinned_;
     std::vector<SegKv> caches_;              // [layer]
     std::array<core::PooledKv, 2> pooled_;   // each card's full cells, rings, and fixed regions

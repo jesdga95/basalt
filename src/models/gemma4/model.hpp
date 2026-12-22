@@ -1,4 +1,4 @@
-// src/models/gemma4/model.hpp - a loaded Gemma 4 pack: every weight on the main card (the projections FP8 E4M3 with a
+// src/models/gemma4/model.hpp - a loaded Gemma 4 pack: each layer on its assigned card (the projections FP8 E4M3 with a
 // scale per matrix, or the MLP's NVFP4 planes, the experts of a layer in one run of NVFP4 blobs, the head FP8 rows with a
 // scale per row), the token embedding in mapped host memory.
 #pragma once
@@ -256,6 +256,10 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, bool drafter, int
                                   int hi = -1, bool head = true);
 /// The split-K workspace of the decode window's NVFP4 MLP products (floats of partial sums, tickets); 0 for FP8.
 void mlp_workspace(const Geometry& g, int64_t n_ff_pad, bool mlp_nvfp4, size_t& partial, size_t& tickets, int rows);
+/// The tier reserves the two payloads. The allocator also accounts for the tail padding below.
+uint64_t expert_stage_reserve(uint64_t slot, int experts);
+/// Resident weights and staging at the requested number of homes, with optional RAM fallback.
+uint64_t expert_placed_bytes(const ExpertRoom& room, int n_expert, int n_used, int homes, bool ram);
 /// Two staging buffers of `experts` off-card experts (`slot` bytes each) and the zeroed tail the products read past.
 uint64_t expert_stage_bytes(uint64_t slot, int experts);
 

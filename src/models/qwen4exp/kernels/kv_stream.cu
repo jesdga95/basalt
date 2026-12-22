@@ -307,7 +307,8 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
     // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
-    // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
+    // than qsa_kv_resident_min() / page_size slots - 5,120 for an 8-row window, more as the window widens - so this
+    // is a guard, not a limit.
     if (m.n_slots < kKvStreamMinSlots) {
         basalt::log::error("basalt", "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
                              "slot twice", (long long) m.n_slots, RT);
@@ -550,6 +551,29 @@ __global__ void copy_selected_history(Runs planes, ResidentRuns res, const uint3
     copy_selected_history_stage(planes, res, mask, pages, cells_per_page, kv_heads, partial, page, lane);
 }
 
+// The marked pages that a resident slot holds: copied device to device and unmarked, one warp a page.
+__global__ void take_resident_pages(Runs planes, ResidentRuns res, uint32_t* __restrict__ mask, int pages,
+                                    int cells_per_page, int kv_heads) {
+    const int lane = (int) (threadIdx.x & 31);
+    const int page = (int) (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
+    if (page >= pages || res.page_table[page] < 0) return;
+    copy_selected_history_stage(planes, res, mask, pages, cells_per_page, kv_heads, 0, page, lane);
+    __syncwarp();   // every lane has read the mask
+    if (lane == 0) atomicAnd(mask + (page >> 5), ~(1u << (page & 31)));
+}
+
+// Clears `mask` and marks the pages of [0, past) that the selections name.
+cudaError_t mark_selected_pages(const int32_t* ids, const int32_t* steps, int64_t rows, int64_t cap, int64_t past,
+                                int page_size, uint32_t* mask, cudaStream_t cs) {
+    const int64_t pages = (past + page_size - 1) / page_size;
+    if (const cudaError_t e = cudaMemsetAsync(mask, 0, (size_t) ((pages + 31) / 32) * sizeof(*mask), cs); e != cudaSuccess)
+        return e;
+    const unsigned gy = (unsigned) std::min<int64_t>(rows, 65535);
+    mark_selected_history<<<dim3((unsigned) ((cap + 255) / 256), gy), 256, 0, cs>>>(ids, steps, rows, cap, past,
+                                                                                    page_size, mask);
+    return cudaPeekAtLastError();
+}
+
 }  // namespace
 
 bool kv_stage_selected_ready(int fmt, const QsaShapes& s) {
@@ -595,16 +619,8 @@ bool kv_stage_selected(const QsaAttnPools& stage, const KvHostPools& host, int f
     }
     const int pages = (int) ((past + s.page_size - 1) / s.page_size);
     const auto cs = (cudaStream_t) stream;
-    if (const cudaError_t e = cudaMemsetAsync(page_mask, 0, (size_t) ((pages + 31) / 32) * sizeof(*page_mask), cs);
+    if (const cudaError_t e = mark_selected_pages(ids, steps, rows, cap, past, (int) s.page_size, page_mask, cs);
         e != cudaSuccess) {
-        (void) cudaGetLastError();
-        basalt::log::error("basalt", "kv_stream: clearing selected history mask: %s", cudaGetErrorString(e));
-        return false;
-    }
-    const unsigned gy = (unsigned) std::min<int64_t>(rows, 65535);
-    mark_selected_history<<<dim3((unsigned) ((cap + 255) / 256), gy), 256, 0, cs>>>(
-        ids, steps, rows, cap, past, (int) s.page_size, page_mask);
-    if (const cudaError_t e = cudaPeekAtLastError(); e != cudaSuccess) {
         (void) cudaGetLastError();
         basalt::log::error("basalt", "kv_stream: marking selected history pages: %s", cudaGetErrorString(e));
         return false;
@@ -845,10 +861,11 @@ __global__ void disk_pack_stage_kernel(QsaAttnPools stage, int64_t stage_off, in
     }
 }
 
+// Block idx of the staging buffers goes to stage block `stage_off + idx`, or to miss_slots[idx] when stage_off < 0.
 __global__ void disk_unpack_stage_kernel(QsaAttnPools stage, int64_t stage_off, int64_t count, KvDiskDev d) {
     const int half_scale_elems = d.half_scale_bytes / (int) sizeof(uint16_t);
     for (int64_t idx = (int64_t) blockIdx.x; idx < count; idx += (int64_t) gridDim.x) {
-        const int64_t sslot = stage_off + idx;
+        const int64_t sslot = stage_off < 0 ? (int64_t) d.miss_slots[idx] : stage_off + idx;
         const uint8_t* src_codes = d.stage_codes + idx * kKvDiskPageBytes;
         const uint16_t* src_scales = d.stage_scales + idx * 2 * half_scale_elems;
         copy_vec16(const_cast<int8_t*>(stage.k_q) + sslot * d.half_code_bytes, src_codes, d.half_code_bytes,
@@ -905,6 +922,30 @@ void kv_disk_unpack_to_stage(const QsaAttnPools& stage, int64_t stage_off, int64
     const unsigned blocks = (unsigned) std::min<int64_t>(count, 96);
     disk_unpack_stage_kernel<<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(stage, stage_off, count, disk);
     check("disk unpack stage");
+}
+
+void kv_disk_unpack_selected(const QsaAttnPools& stage, int64_t count, const KvDiskDev& disk, void* stream) {
+    kv_disk_unpack_to_stage(stage, -1, count, disk, stream);
+}
+
+bool kv_disk_select_blocks(const QsaAttnPools& stage, const QsaAttnPools& resident, const QsaShapes& s,
+                           int64_t n_blocks, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
+                           uint32_t* block_mask, void* stream) {
+    const auto cs = (cudaStream_t) stream;
+    cudaError_t e = mark_selected_pages(ids, steps, rows, cap, n_blocks * s.page_size, (int) s.page_size, block_mask, cs);
+    if (e == cudaSuccess && resident.page_table != nullptr) {
+        const Runs planes = runs_of(stage, KvHostPools{}, kKvInt8, s), slots = runs_of(resident, KvHostPools{}, kKvInt8, s);
+        ResidentRuns res{};
+        for (int a = 0; a < slots.n; ++a) res.src[a] = slots.dst[a];
+        res.page_table = resident.page_table;
+        take_resident_pages<<<(unsigned) ((n_blocks + 7) / 8), 256, 0, cs>>>(planes, res, block_mask, (int) n_blocks,
+                                                                             (int) s.page_size, (int) s.n_head_kv);
+        e = cudaPeekAtLastError();
+    }
+    if (e == cudaSuccess) return true;
+    (void) cudaGetLastError();
+    basalt::log::error("basalt", "kv_stream: selecting disk blocks: %s", cudaGetErrorString(e));
+    return false;
 }
 
 }  // namespace basalt::kernels

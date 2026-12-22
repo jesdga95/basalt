@@ -220,6 +220,8 @@ public:
     virtual bool slots_copy_checkpoints() const { return slots_share_cells(); }
     virtual int64_t idle_copy_limit() const { return 0; }
     virtual bool slot_copy_possible(int, int64_t) { return true; }
+    /// Whether some other slot can take slot `b`'s cells below `positions`.
+    virtual bool checkpoint_copies(int, int64_t) const { return bs.size() > 1 && slots_copy_checkpoints(); }
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
@@ -346,8 +348,8 @@ public:
     /// Says once per reason that a conversation goes on without its checkpoint or parked copy.
     void note_state_refused(const char* what, const std::string& why);
     /// Past the pool (check_pool x check_bytes, or more checkpoints than the chains hold), the least recently used
-    /// checkpoint of every chain goes.
-    void trim_check_pool();
+    /// checkpoint of every chain goes, the strides first.  `strides_only`: after a chain was copied, only those.
+    void trim_check_pool(bool strides_only = false);
     /// Windows run while a conversation's checkpoints are read where they lie (write_beside): no chain is trimmed.
     bool checks_read = false;
     /// The checkpoints of the largest running state every chain holds together: the pool --checkpoint-pool-mib fits
@@ -505,6 +507,7 @@ public:
     // ---- the slots: the slots of the batch windows
     struct BSlot {
         bool active = false, stop = false;
+        double resume_said = -1;       ///< the busy clock when a failed resume was last logged (once a second)
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
@@ -559,6 +562,7 @@ public:
         std::vector<int32_t> sbuf;   // a copy proposal can be wider than the neural drafts
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
+        int64_t solo_windows = 0;   ///< consecutive windows with no other active slot
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
         // the request's part before the slot, for the summary line its end prints (as a solo request's): the prompt clause,
         // the decode time, drafts and expert lookups of its first window

@@ -36,10 +36,10 @@ class ServiceStatus:
         return self._rate_of(s, rate)
 
     @staticmethod
-    def _rate_of(s, rate):
+    def _rate_of(s, rate, now=None):
         if not s.get("busy") or not s.get("first_token"):
             return 0.0
-        now = time.time()
+        now = time.time() if now is None else now
         newest = rate[-1] if rate else None
         oldest = next(((t, g) for t, g in rate if now - t <= RATE_WINDOW_S), None)
         if newest and oldest and newest[0] - oldest[0] >= RATE_MIN_SPAN_S:

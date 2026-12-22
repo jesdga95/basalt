@@ -215,7 +215,9 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
         wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     }
-    TierExperts* ex = m_.experts(m_.card_of(l0));
+    const int part = m_.card_of(l0);
+    const MoeBranch& branch = moe_[part];
+    TierExperts* ex = m_.experts(part);
     const bool off = ex && ex->off_card();
     for (int l = l0; l < l1; ++l) {   // a layer starts with its attention's input in x.act
         const LayerWeights& w = m_.layer(l);
@@ -251,8 +253,28 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         a.act = x.act;
         attn_rows(a, qd, rows);
         product(w.o, x.tmp, E, rows);
-        // the MLP
+        // the parallel dense MLP and routed MoE branches read x.x independently and join before ffn_end
         add_norm(x.x, x.tmp, w.post_attn, g_.rms_eps, rows, E, stream_);
+        FfnEnd fe;
+        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
+        if (g_.moe()) {   // fork routed MoE onto branch.stream while stream_ runs the dense MLP concurrently
+            cudaEventRecord(branch.fork, stream_);
+            cudaStreamWaitEvent(branch.stream, branch.fork, 0);
+            moe_inputs(x.x, w.pre_ffw2, g_.rms_eps, rows, E, x.xr, x.xq, branch.stream);
+            bk::RouterArgs ra;
+            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
+            bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, branch.stream);
+            if (off) ex->ring(l, rows, x.xr, w.pre_ffw2, x.ids, branch.stream);
+            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex->tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, branch.stream);
+            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
+            L.gelu = true;
+            const int pairs = rows * g_.n_used;
+            bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
+                                      x.xq, x.ex_scr, x.ex_rows, branch.stream);
+            if (off) ex->merge(l, rows, x.ids, x.ex_rows, branch.stream);
+            cudaEventRecord(branch.join, branch.stream);
+            fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
+        }
         wg::norm_pack(x.x, w.ffn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
         {
             wg::Call c;
@@ -265,23 +287,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
         }
         gelu_pack(x.g, x.u, rows, g_.n_ff, F, F, x.act, stream_);
         product(w.down, x.mlp, E, rows);
-        FfnEnd fe;
-        fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.scalar = w.scalar, fe.eps = g_.rms_eps;
-        if (g_.moe()) {   // the router reads the residual unweighted-normed; the experts its pre_ffw2 norm
-            moe_inputs(x.x, w.pre_ffw2, g_.rms_eps, rows, E, x.xr, x.xq, stream_);
-            bk::RouterArgs ra;
-            ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = g_.n_used, ra.weight_scale = 1.f, ra.gate = bk::RouterGate::Softmax;
-            bk::router(x.xr, w.router, nullptr, rows, ra, x.rlog, x.ids, x.rw, stream_);
-            if (off) ex->ring(l, rows, x.xr, w.pre_ffw2, x.ids, stream_);
-            bk::moe_plan(x.ids, rows, g_.n_used, g_.n_expert, ex->tab(l), x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, stream_);
-            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
-            L.gelu = true;
-            const int pairs = rows * g_.n_used;
-            bk::native_expert_grouped(L, x.ex_ptr, x.ex_start, x.ex_ng, x.ex_dst, x.ex_tok, std::min(pairs, g_.n_expert), pairs,
-                                      x.xq, x.ex_scr, x.ex_rows, stream_);
-            if (off) ex->merge(l, rows, x.ids, x.ex_rows, stream_);
-            fe.experts = x.ex_rows, fe.weights = x.rw, fe.k = g_.n_used, fe.n1 = w.post_ffw1, fe.n2 = w.post_ffw2;
-        }
+        if (g_.moe()) cudaStreamWaitEvent(stream_, branch.join, 0);
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
             fe.next_w = l + 1 == m_.cut() ? m_.cut_norm() : m_.layer(l + 1).attn_norm;
             fe.act = x.act;
