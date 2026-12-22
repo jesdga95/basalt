@@ -4,8 +4,10 @@
 #include "models/mistral5/pass_plan.hpp"
 
 #include <cstdio>
+#include <vector>
 
 namespace {
+using basalt::models::mistral5::grid_lead;
 using basalt::models::mistral5::pass_chunks;
 
 int failures = 0;
@@ -24,9 +26,29 @@ int main_chunks(int rows, int chunk, int cap, int window_rows) {
     if (chunks > 1 && rows - (chunks - 1) * chunk <= window_rows) --chunks;
     return chunks;
 }
+
+// Where the chunks of a read [from, to) end when it comes in calls that end at multiples of `call` rows. On the grid they are the same however
+// many chunks a call brings, and wherever the read starts.
+std::vector<int64_t> chunk_ends(int64_t from, int64_t to, int call) {
+    std::vector<int64_t> ends;
+    while (from < to) {
+        const int64_t stop = std::min(to, (from / call + 1) * call);
+        for (int64_t at = from + grid_lead(from, (int) (stop - from), R); at < stop; at += R)
+            if (at > from) ends.push_back(at);
+        ends.push_back(from = stop);
+    }
+    return ends;
+}
 }  // namespace
 
 int main() {
+    for (const int64_t from : {0, 1, 200, 12768, R - 200, R, R + 200, 20000, 2 * R, 3 * R - 1, 3 * R, 3 * R + 5000, 7 * R + 9})
+        for (const int64_t rows : {1, 300, 5000, R, R + 1, 40000, 3 * R, 100000, 9 * R + 77})
+            for (const int pass : {2, 3})
+                if (chunk_ends(from, from + rows, pass * R) != chunk_ends(from, from + rows, R)) {
+                    std::printf("FAIL: a read of %lld rows at %lld: other chunks with %d a call\n", (long long) rows, (long long) from, pass);
+                    ++failures;
+                }
     // no stream for a short chunk
     expect(pass_chunks(R, R, 1, 0, W), 1, "one chunk");
     expect(pass_chunks(2 * R + 3000, R, 1, 0, W), 1, "one slot, more rows: the next pass takes the rest");

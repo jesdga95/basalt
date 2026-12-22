@@ -92,6 +92,14 @@ public:
     static constexpr int kTailRides = 4096;
     void ride(int rows) { ride_ = std::min(rows, kTailRides); }
     int tail_ride() const { return ride_; }
+    /// The rows a read still brings, this call's and later ones': begin() opens buffers and a pass for those too, so that a first
+    /// call of few chunks does not leave the read with a pass of as few. 0: only the rows begin() is given.
+    void expect(int rows) { expect_ = rows; }
+    /// The rows worth handing over in one call: a pass of full chunks, as many as the last read found room for. One chunk when every
+    /// expert is on the card.
+    int pass_rows() const;
+    /// Decode windows ran while the path was open: they can move the tier's copies the open tables point at, so begin() opens anew.
+    void windows_ran() { aged_ = began_; }
     /// The chunks a pass takes: pass_cap() of the full width and, when begin() had room for it, the short one.
     int pass_slots() const { return pass_cap() + (tail_streams_ ? 1 : 0); }
     /// The most rows the short last chunk of a pass holds (0: there is no stream for it).
@@ -200,6 +208,10 @@ private:
     int32_t* tail_io_ = nullptr;
     int tail_rows_ = 0;
     int ride_ = 0;                      // the rows of the read's short last piece (ride())
+    int expect_ = 0;                    // the rows the read still brings (expect())
+    int asked_ = 1;                     // the chunks the open pass was asked to hold; it holds pass_cap()
+    bool aged_ = false;                 // windows_ran()
+    int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
     bool hold_ = false, first_pending_ = false;
     // the copies in one direction, queued by issue() as one batched call (flush_copies)
     std::vector<void*> batch_dst_;

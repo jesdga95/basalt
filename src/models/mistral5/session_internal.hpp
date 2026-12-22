@@ -238,6 +238,11 @@ public:
     /// With other slots: a read's chunks on the grid, each read on the serving thread between their rounds (never beside
     /// them: the prompt path lends the expert tier the windows read, and gives it back before the next round).
     int prefill_window_rows() const override { return m_.slots() > 1 ? kGridRows : 0; }
+    /// With no slot decoding: up to a pass of grid chunks at once, so the experts off the card are copied in once for all of them.
+    /// Every chunk still ends on the grid (prefill_chunk).
+    int prefill_alone_rows() const override;
+    /// A last piece that can ride in a pass comes in the call of the pass before it.
+    int prefill_alone_min_rows() const override;
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows,
                                model::ImageGrid& grid) override;

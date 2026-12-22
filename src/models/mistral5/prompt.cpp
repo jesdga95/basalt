@@ -237,6 +237,8 @@ void PromptPath::free_all() {
 
 int PromptPath::pass_limit() const { return kPassChunks; }
 
+int PromptPath::pass_rows() const { return m_.experts()->all_on_card() ? kMaxChunk : room_rows_; }
+
 void PromptPath::use(int s) {
     const bool tail = s >= pass_cap();   // the short last chunk's
     w_->streams = tail ? tail_streams_ : pass_streams_[(size_t) s];
@@ -244,10 +246,16 @@ void PromptPath::use(int s) {
 }
 
 bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& err) {
+    rows = std::max(rows, expect_);
     // the buffers' rows: the read's, in steps of kMinChunk, at most kMaxChunk
     if (!began_) fit_ = kMaxChunk;   // a fresh read tries the widest buffers again
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
-    if (began_ && rows_ >= want) return true;
+    // open buffers serve when they are wide enough and their pass was asked for as many chunks (it may hold fewer, for want of room)
+    const auto held = [&] {
+        const int rem = rows % rows_, chunks = (rows + rows_ - 1) / rows_ - (ride_ > 0 && rem > 0 && rem <= ride_ ? 1 : 0);
+        return !staging_ || pass_cap() < asked_ || chunks <= asked_;
+    };
+    if (began_ && !aged_ && rows_ >= want && held()) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -264,6 +272,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         if (!restore_tier(st, err)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
+        room_rows_ = kMaxChunk;
         return true;
     };
     const auto most_off = [&] {
@@ -359,7 +368,9 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
+    asked_ = 1;
     if (most > 0 && rows > rows_) {
+        asked_ = whole();
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
             err = "cannot query free memory for prompt passes";
@@ -491,12 +502,15 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         return false;
     }
     began_ = true;
+    // what a pass held for want of room, until a pass holds as many chunks again as were asked for
+    if (pass_cap() < asked_) room_rows_ = std::max(1, pass_cap() * rows_ / kMaxChunk) * kMaxChunk;
+    else if (asked_ * rows_ > room_rows_) room_rows_ = pass_limit() * kMaxChunk;
     return true;
 }
 
 bool PromptPath::end(cudaStream_t st, std::string& err) {
     if (!began_) return true;
-    began_ = false;
+    began_ = aged_ = false;
     cudaStreamSynchronize(st);
     free_all();
     return restore_tier(st, err);
