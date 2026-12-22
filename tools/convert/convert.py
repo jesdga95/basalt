@@ -849,6 +849,8 @@ def main():
             ap.error(f"missing input: {a.chat_template}")
         from_exl3(a)
         return
+    if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
+        ap.error("unsupported checkpoint architecture: qwen3_5_moe")
     if a.checkpoint and Path(a.checkpoint).is_dir() and checkpoint_model_type(Path(a.checkpoint)) == "deepseek_v41":
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.dry_run or a.drafter \
                 or a.dflash2 or a.head or a.trunk or a.experts_mxfp8 or a.mlp_nvfp4 or a.head_i8 or a.dense_i8 \
@@ -927,10 +929,6 @@ def main():
             if a.head:
                 ap.error("--head goes with a qwen35 checkpoint")
             from_checkpoint(a)
-            return
-        if checkpoint_model_type(Path(a.checkpoint)) == "qwen3_5_moe":
-            import checkpoint_qwen35moe as M
-            M.build(a, Job, fingerprint, die)
             return
         import checkpoint_qwen35 as Q
         Q.build(a, Job, fingerprint, die)
