@@ -760,22 +760,41 @@ int main(int argc, char** argv) {
             prev_x = g0;
         }
         if (bench) {
-            std::printf("\n=== PROMPT SUM MICROBENCH (H=%d, %d rows) ===\n", kWidth, kMaxRows);
-            const int rows = kMaxRows;
-            const double fp32 = (double) rows * kWidth * 4, packed = (double) rows * (double) rb;
-            const auto time_us = [&](auto&& launch) {
-                check_cuda(cudaSetDevice(0), "dev0");
-                for (int i = 0; i < 20; ++i) launch();
-                check_cuda(cudaStreamSynchronize(st[0]), "sync");
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int i = 0; i < 200; ++i) launch();
-                check_cuda(cudaStreamSynchronize(st[0]), "sync");
-                return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200;
+            // a whole prompt chunk in buffers of its own, one launch a sync: past the L2 and with no launch beside it
+            constexpr int rows = 2048;
+            check_cuda(cudaSetDevice(0), "dev0");
+            float *y = nullptr, *x = nullptr;
+            uint8_t* box[2] = {};
+            const size_t n = (size_t) rows * kWidth;
+            check_cuda(cudaMalloc(&y, n * 4), "malloc bench y");
+            check_cuda(cudaMalloc(&x, n * 4), "malloc bench x");
+            for (uint8_t*& p : box) check_cuda(cudaMalloc(&p, (size_t) rows * rb), "malloc bench packed");
+            check_cuda(cudaMemset(x, 0, n * 4), "memset bench x");
+            for (int r = 0; r < rows; r += kMaxRows)
+                check_cuda(cudaMemcpy(y + (size_t) r * kWidth, h_y0.data(), (size_t) kMaxRows * kWidth * 4, cudaMemcpyHostToDevice), "up bench y");
+            const auto best_us = [&](auto&& launch) {
+                double best = 1e30;
+                for (int i = 0; i < 40; ++i) {
+                    check_cuda(cudaStreamSynchronize(st[0]), "sync bench");
+                    const auto t0 = std::chrono::steady_clock::now();
+                    launch();
+                    check_cuda(cudaStreamSynchronize(st[0]), "sync bench");
+                    best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+                }
+                return best;
             };
-            const double tp = time_us([&] { bk::tp_pack_rows(d_p[0], d_box[0][0], rows, kWidth, st[0]); });
-            const double ts = time_us([&] { mg::tp_sum_add_norm(d_x[0], d_box[0][0], d_box[0][1], d_w[0], 1e-8f, rows, kWidth, st[0]); });
-            std::printf("tp_pack_rows     rows=%d  %.2f us/call  %.1f GB/s\n", rows, tp, (fp32 + packed) / tp / 1e3);
-            std::printf("tp_sum_add_norm  rows=%d  %.2f us/call  %.1f GB/s\n", rows, ts, (2 * fp32 + 2 * packed) / ts / 1e3);
+            const double copy = best_us([&] { cudaMemcpyAsync(x, y, n * 4, cudaMemcpyDeviceToDevice, st[0]); });
+            const double tp = best_us([&] { bk::tp_pack_rows(y, box[0], rows, kWidth, st[0]); });
+            bk::tp_pack_rows(y, box[1], rows, kWidth, st[0]);
+            const double ts = best_us([&] { mg::tp_sum_add_norm(x, box[0], box[1], d_w[0], 1e-8f, rows, kWidth, st[0]); });
+            const double fp32 = (double) n * 4, packed = (double) rows * (double) rb;
+            std::printf("\n=== PROMPT SUM MICROBENCH (H=%d, %d rows) ===\n", kWidth, rows);
+            std::printf("device copy      %.1f us  %.1f GB/s\n", copy, 2 * fp32 / copy / 1e3);
+            std::printf("tp_pack_rows     %.1f us  %.1f GB/s\n", tp, (fp32 + packed) / tp / 1e3);
+            std::printf("tp_sum_add_norm  %.1f us  %.1f GB/s\n", ts, (2 * fp32 + 2 * packed) / ts / 1e3);
+            cudaFree(y);
+            cudaFree(x);
+            for (uint8_t* p : box) cudaFree(p);
         }
         for (int r = 0; r < 2; ++r) {
             check_cuda(cudaSetDevice(r), "dev");
