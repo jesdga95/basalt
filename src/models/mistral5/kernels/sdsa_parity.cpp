@@ -510,7 +510,7 @@ void test_idx_topk_mixed_depth(cudaStream_t st) {
     }
 }
 
-// The select over deep score rows (the chunk and merge launches together), scores as a score call leaves them.
+// The select over deep score rows (all of its launches together), scores as a score call leaves them.
 void bench_idx_topk_depth(cudaStream_t st) {
     constexpr int kTop = 2048, kMaxRows = 4; constexpr int64_t kMaxDepth = 500000;
     std::vector<float> tailed((size_t) kMaxRows * kMaxDepth);

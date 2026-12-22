@@ -13,7 +13,7 @@ namespace {
 constexpr int kTopThreads = 1024;
 constexpr int kTopHistBins = 2048;       // 11 bits (passes 0 & 1); 1024 bins (10 bits) for pass 2
 constexpr int kTopChunkKeys = 8192;      // 8192 floats = 8 floats/thread (single global read, register-cached)
-constexpr int kTopChunkMinKeys = 32768;  // split into 2 stages once max_keys >= 32768
+constexpr int kTopChunkMinKeys = 32768;  // a row is split into chunks once max_keys >= 32768
 constexpr int kTopMaxChunks = 64;
 
 __device__ __forceinline__ uint32_t order_key(float f) {
