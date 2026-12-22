@@ -70,6 +70,14 @@ placement (16,384 tokens on one card that holds every expert in VRAM, up to 65,5
 [guide](../models/qwen38-flash-next.md#long-prompts)). Prompts above the cap read in the fewest equal chunks under it. The CPU computes a fixed 0.6 of streamed prompt experts.
 Split reads across cards match a main-card read: KLD mean 0.0008 (65,535 tokens) and 0.0005 (122,879), top-1 64 of 64 in both.
 
+The dense selector rotates a fixed 64-row product by seven positions. The test changes the selected algorithm for the
+640 × 2,560 shared expert projection. On the NVFP4-DQ6_K pack, the 100-chunk Flash-Next BF16 gate scored 25,500
+positions with INT8 KV, T = 3 and frozen expert tiers. Against the original selector, mean KLD moved from 0.061902
+to 0.062077, top-1 agreement from 91.8157% to 91.6980%, and the perplexity ratio to BF16 from 1.009952 to 1.010540.
+The paired differences were +0.000175 ± 0.000558, −0.1176 ± 0.1192 percentage points and +0.000588 ± 0.001295
+respectively (one standard error, jackknifing over chunks). The point estimates are slightly worse. This gate
+does not resolve a quality difference and does not establish bitwise identity.
+
 Measured prefill numbers (NVIDIA-checkpoint NVFP4 pack, 400 W + 180 W, T 3, int8 KV, 100-chunk gate unless noted):
 
 | Measurement | Result |
