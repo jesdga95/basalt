@@ -604,7 +604,7 @@ void ExpertPool::native_down_range(int e, int r0, int r1) {
     if (jf.sparse_down) {   // the FP32 h straight from the up step, skipping its zero columns
         const float* ff[MAXT];
         for (int t = 0; t < j.nt; ++t) ff[t] = sb.ff[t];
-        static const bool avx512 = cpu_avx512_vnni_ok();
+        static const bool avx512 = cpu_avx512_novbmi_ok();
         if (avx512) mxfp4_512_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
         else mxfp4_256_sparse_down_rows(j.blob + jf.down_off, (int) jf.n_embd, (int) jf.n_ff, ff, j.nt, j.out, r0, r1);
         return;

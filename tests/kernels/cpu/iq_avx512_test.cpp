@@ -17,6 +17,7 @@
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/iq_avx2.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 
@@ -80,6 +81,56 @@ double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+int check_novbmi_gate_up() {
+    if (!cpu::cpu_avx512_novbmi_ok()) {
+        std::printf("no-VBMI gate/up SKIPPED: this CPU lacks the required AVX-512 set\n");
+        return 0;
+    }
+    constexpr int tokens = 17, rows = 9;
+    int bad = 0;
+    for (int type : {16, 18, 21, 22}) {
+        cpu::NativeFmt f;
+        std::string err;
+        if (!cpu::native_fmt(type, 20, H, FF, f, err)) return 1;
+        std::vector<uint8_t> blob(f.bytes);
+        fill(blob, type, 860 + type, 0);
+        std::vector<std::vector<uint8_t>> act(tokens, std::vector<uint8_t>(f.act_bytes));
+        std::mt19937 rng(17);
+        const void* ap[tokens];
+        float single[tokens][rows], wide[tokens][rows], old[tokens][rows], selected[tokens][rows];
+        float *wp[tokens], *op[tokens], *sp[tokens];
+        std::vector<float> x(H);
+        for (int t = 0; t < tokens; ++t) {
+            for (float& v : x) v = ((int) (rng() % 2001) - 1000) / 400.f;
+            cpu::native_quant_act(f, x.data(), act[t].data());
+            ap[t] = act[t].data(); wp[t] = wide[t]; op[t] = old[t]; sp[t] = selected[t];
+            float* one[] = {single[t]};
+            cpu::iq512_novbmi_gu_rows(type, blob.data(), f.gu_row, f.up_off, H, ap + t, 1, one, 1, rows - 1);
+        }
+        double max_abs = 0, max_rel = 0;
+        uint64_t hash = 1469598103934665603ull;
+        for (int nt = 1; nt <= tokens; ++nt) {
+            for (int t = 0; t < nt; ++t) wide[t][0] = wide[t][rows - 1] = 123.f;
+            cpu::iq512_novbmi_gu_rows(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, wp, 1, rows - 1);
+            cpu::iq256_gu_rows(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, op, 1, rows - 1);
+            cpu::native_gu_rows(f, blob.data(), ap, nt, sp, 1, rows - 1);
+            for (int t = 0; t < nt; ++t) {
+                bad += wide[t][0] != 123.f || wide[t][rows - 1] != 123.f;
+                for (int r = 1; r < rows - 1; ++r) {
+                    const double delta = std::fabs((double) wide[t][r] - old[t][r]);
+                    bad += !std::isfinite(wide[t][r]) || wide[t][r] != single[t][r] || wide[t][r] != selected[t][r];
+                    max_abs = std::max(max_abs, delta);
+                    max_rel = std::max(max_rel, delta / std::max(1e-3, std::fabs((double) old[t][r])));
+                }
+                fnv(hash, wide[t] + 1, rows - 2);
+            }
+        }
+        std::printf("  no-VBMI type %d: widths 1-17 hash %016llx, old AVX2 max abs %.6g rel %.6g\n",
+                    type, (unsigned long long) hash, max_abs, max_rel);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -89,12 +140,13 @@ int main(int argc, char** argv) {
         print |= a == "--print";
         bench |= a == "--bench";
     }
-    if (!cpu::cpu_avx512_vnni_ok()) {
+    const int novbmi_bad = check_novbmi_gate_up();
+    if (!cpu::cpu_avx512_ok()) {
         std::printf("iq_avx512_test SKIPPED: this CPU lacks the AVX-512 set the kernels need\n");
-        return 0;
+        return novbmi_bad != 0;
     }
     std::printf("iq_avx512_test: %s\n", cpu::cpu_name().c_str());
-    int bad = 0;
+    int bad = novbmi_bad;
     for (const Frozen& fz : kFrozen) {
         const int type = fz.type;
         cpu::NativeFmt f;

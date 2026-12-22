@@ -337,7 +337,7 @@ void quantize_act(int act_type, const float* x, void* dst, int64_t n) {
         traits(act_type)->from_float(x, dst, n);
         return;
     }
-    static const bool avx512 = cpu_avx512_vnni_ok();
+    static const bool avx512 = cpu_avx512_ok();
     if (act_type == GGML_TYPE_Q8_K) {   // ggml's reference quantizer is scalar
         if (avx512) {
             quantize_q8_K_avx512(x, dst, n);
@@ -407,11 +407,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     // formats without one.  A token's rows round the same alone as in a group, so greedy output does not depend on
     // the number of drafts in a window.  A format with only an AVX-2 kernel (IQ4_XS) takes it on AVX-2 CPUs
     // only: an AVX-512 CPU keeps the ggml dot for it.
-    static const bool avx512 = cpu_avx512_vnni_ok();
-    static const bool avx512_ggml = cpu_avx512_ok();
+    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
-    static const bool cpu512 = avx512_ggml;
+    static const bool cpu512 = avx512;
     // only the NVFP4 rows below take the softcapped SwiGLU: a softcapped layer of another type takes the ggml dot
     const bool soft = f.gate_softcap > 0.f || f.up_softcap > 0.f;
     if (f.up_type != f.gu_type) {   // gate and up of two types: each half on its type's row kernel
@@ -431,8 +431,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
             return;
         }
-        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512_ggml, avxvnni) &&
-            kq256_use_type(f.up_type, nt, avx2, avx512_ggml, avxvnni)) {
+        if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni) &&
+            kq256_use_type(f.up_type, nt, avx2, avx512, avxvnni)) {
             gu_rows_kq(f, blob, act, nt, ff, r0, r1);
             return;
         }
@@ -445,6 +445,11 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             iq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
         }
+        if (!avx512 && cpu_avx512_novbmi_ok() && iq512_novbmi_supported(f.gu_type) &&
+            f.tail == 0 && f.n_embd > 0 && f.n_embd % 256 == 0) {
+            iq512_novbmi_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+            return;
+        }
         if (avx2 && iq256_supported(f.gu_type)) {
             iq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
             return;
@@ -454,7 +459,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         gu_rows_iq_exact_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
-    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512_ggml, avxvnni)) {
+    if (f.tail == 0 && kq256_use_type(f.gu_type, nt, avx2, avx512, avxvnni)) {
         gu_rows_kq(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -485,17 +490,17 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
     }
     // NVFP4 on AVX-512: the multi-token kernel, bitwise equal per token to the ggml dot it replaces (the layer's SwiGLU
     // included).
-    if (avx512 && f.gu_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (avx512_novbmi && f.gu_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
     // The same on AVX2 CPUs, bitwise equal per token to the AVX2 ggml dot.
-    if (!avx512 && avx2 && f.gu_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (!avx512_novbmi && avx2 && f.gu_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
     // MXFP4 multi-token AVX-512 / AVX2 / AVX-VNNI / NEON kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
-    if (avx512 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (avx512_novbmi && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
@@ -540,8 +545,8 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         else exl3_down_rows(exl3_isa(), f, blob, (const float* const*) hq, nt, out, r0, r1);
         return;
     }
-    static const bool avx512 = cpu_avx512_vnni_ok();
-    static const bool avx512_ggml = cpu_avx512_ok();
+    static const bool avx512 = cpu_avx512_ok();
+    static const bool avx512_novbmi = cpu_avx512_novbmi_ok();
     static const bool avx2 = cpu_avx2_ok();
     static const bool avxvnni = cpu_avxvnni_ok();
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles once per block instead of once per token;
@@ -556,7 +561,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
     const int n = (int) f.n_ff;
     // Multi-token K-quant, Q5_0, Q5_1, and Q8_0 rows amortize weight loads and bit-unpacking across tokens.
-    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512_ggml, avxvnni)) {
+    if (f.tail == 0 && kq256_use_type(f.d_type, nt, avx2, avx512, avxvnni)) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
@@ -567,15 +572,15 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (avx512 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (avx512_novbmi && f.d_type == GGML_TYPE_NVFP4 && nvfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_512_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
-    if (!avx512 && avx2 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (!avx512_novbmi && avx2 && f.d_type == GGML_TYPE_NVFP4 && nvfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         nvfp4_256_down_rows(blob + f.down_off, f.d_row, n, sd, hq, nt, out, r0, r1);
         return;
     }
-    if (avx512 && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
+    if (avx512_novbmi && f.d_type == GGML_TYPE_MXFP4 && mxfp4_512_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_512_down_rows(blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

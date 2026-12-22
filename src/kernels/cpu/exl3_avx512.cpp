@@ -1,7 +1,7 @@
 // src/kernels/cpu/exl3_avx512.cpp - the EXL3 rows on AVX-512 (F + BW + VL + DQ).  See exl3_cpu.hpp for the format
 // and exl3_avx2.cpp for the table math; this widens the trellis state decode and dot product to 512 bits (16 states
 // per register instead of 8), computing the exact same integers and float chain as the AVX2 and scalar kernels.
-// Compiled for AVX-512 VNNI without VBMI and reached behind cpu_avx512_vnni_ok(), so nothing here can fault on an older CPU.
+// Compiled for AVX-512 VNNI without VBMI and reached behind cpu_avx512_novbmi_ok(), so nothing here can fault on an older CPU.
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/log.hpp"
 
