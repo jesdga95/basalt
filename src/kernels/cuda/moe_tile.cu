@@ -75,7 +75,7 @@ using GateUp = xt::TmaCfg<kHidden, 8, 32, 2, false, 256, 4>;
 using GateUpMidCompact = xt::TmaCfg<kHidden, 4, 16, 2, false, 512>;
 using GateUpCompact = xt::TmaCfg<kHidden, 8, 16, 3>;
 constexpr int kSmallGateUp = 8;
-constexpr int kBulkGateUp = 192;
+constexpr int kBulkGateUp = 8;
 constexpr int kCompactGateUp = 256;
 constexpr int kMidGateUp = 1024;
 
