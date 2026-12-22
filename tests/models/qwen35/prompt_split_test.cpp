@@ -72,6 +72,11 @@ basalt::model::GpuCards two_cards(basalt::program::GpuMode mode, int cut = 0) {
         k.device = d;
         k.index = d;
         k.label = "GPU " + std::to_string(d);
+        cudaDeviceProp properties{};
+        const auto status = cudaGetDeviceProperties(&properties, d);
+        if (status != cudaSuccess) die("cudaGetDeviceProperties", cudaGetErrorString(status));
+        k.info.cc_major = properties.major;
+        k.info.cc_minor = properties.minor;
         c.cards.push_back(k);
     }
     return c;
