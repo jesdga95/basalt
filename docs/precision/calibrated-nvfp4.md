@@ -22,7 +22,7 @@ two cases:
 
 - **Calibrated or `--expert-device cuda` (`nvfp4_gptq_cuda`):** Qwen4 MoE's `CheckpointExperts` runs `fp4q_rows` and
   `fp4q_gptq` in torch when `--expert-device cuda` is passed.
-- **Uncalibrated BF16 rows (`fp4q_cuda`):** `checkpoint_qwen35.fp4q_bf16` (used by the Gemma 4, Qwen 3.5/3.6, Hy4-flash
+- **Uncalibrated BF16 rows (`fp4q_cuda`):** `checkpoint_qwen35.fp4q_bf16` (used by the Gemma 4, Qwen3.8-27B, Hy4-flash
   and Inkling 2 converters) calls `tools/convert/fp4q_cuda.cu` when its shared library is built beside `fp4q_cuda.py`,
   producing output bit-identical to `fp4q_rows` without torch, and falls back silently to `fp4q_rows` on the CPU when
   the library is absent or no GPU answers. Build from `tools/convert/`:

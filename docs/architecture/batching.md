@@ -185,9 +185,8 @@ held already.
 
 Every model batches through the shared driver and the shared rounds: no separate batching path.
 
-- **Qwen3.8-27B and Qwen3.6-35B-A3B** (the dense stack, `src/dense`) are on the driver. A window holds up to 128 rows
-  (`kBatch`, two of the window gemm's 64-row groups); a decode window's routed experts run on tensor cores whatever its rows
-  (W4A16, FP32 chains, `moe_tile.cu`); its kernels read device-resident segment tables (GDN's `BatchTable` through
+- **Qwen3.8-27B** (the dense stack, `src/dense`) is on the driver. A window holds up to 128 rows
+  (`kBatch`, two of the window gemm's 64-row groups). Its kernels read device-resident segment tables (GDN’s `BatchTable` through
   `dec_gdn_rec_seg_split`, attention's `AttnBatchMeta` and per-layer `AttnSegKv` through `attn_qk_prepare_segs_dev` and
   `gqa_decode_attn_segs_dev`), which carry each segment's cache and recurrent-state addresses beside its rows. `batch_reserve`
   settles a session (the last window's GDN commit on its side stream; the driver readies every session before it waits on any,
