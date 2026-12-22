@@ -396,8 +396,8 @@ mmap-experts.flag = {models = ["qwen4exp"]}
 mmap-experts.help = "opt OUT of the default resident RAM copy, back to a file mapping.\nThe A/B arm: the mmap's rate depends on the OS page cache holding\nthe experts, so cold and warm runs differ."
 mmap-experts.doc = {type = "switch", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Use a file mapping instead of the RAM copy. The first rounds after a restart run slower while pages fault in, so drop them from benchmarks."}
 shared-expert-arena.flag = {value = "FILE", type = "string", models = ["qwen4exp"]}
-shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model."
-shared-expert-arena.doc = {type = "file path", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`)."}
+shared-expert-arena.help = "back the resident arena with one MAP_SHARED file.\nPut this file on /dev/shm, not ordinary SSD storage.\nA small header binds an existing backing file to the same model.\nThe first engine fills it; one that finds it filled reads nothing."
+shared-expert-arena.doc = {type = "file path", default = "off", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. One shared file for the resident arena across processes (put it on `/dev/shm`). The first engine fills it. Later engines reuse it while the source file is unchanged. After replacing or modifying the pack, use a new arena file."}
 resident-cpu-experts.flag = {models = ["qwen4exp"]}
 resident-cpu-experts.help = "with mmap and a static profile, keep the experts the GPU cache does not\nhold resident in ordinary RAM (and the prompt path's lend region as far as\nRAM allows); adaptive swaps exchange them, so none is read from the file again."
 resident-cpu-experts.doc = {type = "switch", default = "off (implied by `resident-experts`)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. With `mmap-experts`: keep RAM-resident experts in ordinary RAM."}
