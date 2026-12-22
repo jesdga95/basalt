@@ -53,11 +53,40 @@ bool Verifier::WindowRecorder::run() {
         return true;
     }
     // the layers are done, so are a solo window's taps: the drafter's commit of its rows may start beside the head
-    // (df_taps_event; beside the layers it would slow their full-GPU kernels by as much as it saves)
-    if (v_.df_taps_event() != nullptr && !v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty() &&
-        std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) == v_.df_layers_.end())
-        cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+    // (inline inside the captured verify graph on df_s_, or via df_taps_event fallback)
+    if (!v_.batch_rec_ && cs == v_.cs_ && !v_.df_layers_.empty() &&
+        std::find(v_.df_layers_.begin(), v_.df_layers_.end(), (int) g.n_layers - 1) == v_.df_layers_.end()) {
+        if (!fork_df_commit()) {
+            if (!err.empty()) return false;
+            if (v_.df_taps_event() != nullptr)
+                cudaEventRecordWithFlags(v_.df_taps_ev_, cs, cudaEventRecordExternal);
+        }
+    }
     return head();
+}
+
+bool Verifier::WindowRecorder::fork_df_commit() {
+    if (df_forked || !v_.df_chk_fn_ || !v_.df_rec_fn_ || v_.batch_rec_ || cs != v_.cs_ || v_.lb_ != 0 ||
+        v_.le_ != g.n_layers || v_.next_ != nullptr || dm || v_.prof_on_ || v_.df_s_ == nullptr ||
+        v_.ev_df_fork_ == nullptr || v_.ev_df_join_ == nullptr || v_.df_layers_.empty() ||
+        !v_.df_chk_fn_(v_.ss_, T))
+        return false;
+    if (cudaEventRecord(v_.ev_df_fork_, cs) != cudaSuccess ||
+        cudaStreamWaitEvent(v_.df_s_, v_.ev_df_fork_, 0) != cudaSuccess) {
+        err = "verify: dflash2 inline fork failed";
+        return false;
+    }
+    if (!v_.df_rec_fn_(v_.ss_, T, v_.df_s_, pdl, err)) {
+        if (err.empty()) err = "verify: dflash2 inline commit capture failed";
+        return false;
+    }
+    if (cudaEventRecord(v_.ev_df_join_, v_.df_s_) != cudaSuccess) {
+        err = "verify: dflash2 inline join event failed";
+        return false;
+    }
+    df_forked = true;
+    v_.df_rec_ok_ = true;
+    return true;
 }
 
 }  // namespace basalt::core

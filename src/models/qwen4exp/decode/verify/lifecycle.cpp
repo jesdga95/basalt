@@ -114,6 +114,7 @@ Verifier::~Verifier() {
     if (lz_s_) cudaStreamSynchronize(lz_s_);
     if (ple_s_) cudaStreamSynchronize(ple_s_);
     if (ple_s2_) cudaStreamSynchronize(ple_s2_);
+    if (df_s_) cudaStreamSynchronize(df_s_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     if (sh_hi_) cudaStreamSynchronize(sh_hi_);
     if (sh_hi2_) cudaStreamSynchronize(sh_hi2_);
@@ -169,6 +170,9 @@ Verifier::~Verifier() {
     if (ev_ple_fork_) cudaEventDestroy(ev_ple_fork_);
     if (ev_ple_join_) cudaEventDestroy(ev_ple_join_);
     if (ev_ple_val_) cudaEventDestroy(ev_ple_val_);
+    if (df_s_) cudaStreamDestroy(df_s_);
+    if (ev_df_fork_) cudaEventDestroy(ev_df_fork_);
+    if (ev_df_join_) cudaEventDestroy(ev_df_join_);
     for (cudaStream_t q : qs_)
         if (q) cudaStreamDestroy(q);
     for (cudaEvent_t e : qev_)
@@ -189,9 +193,10 @@ Verifier::~Verifier() {
         tally_drop(tally_);
         cudaFree(tally_);
     }
+    if (route_done_) cudaFree(route_done_);
     if (arena_) cudaFree(arena_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
-                     h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
+                     h_flagA_, h_plan_, h_flagB_, h_done_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
         if (h) cudaFreeHost(h);
 }
@@ -292,6 +297,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
         vhead_scratch_ = b.take<uint8_t>(basalt::kernels::i8p_vhead_scratch_bytes());
         head_keep_d_ = b.take<int32_t>(1);
     }
+    done_meta_d_ = b.take<uint32_t>(4);
     hist_snap_ = b.take<float>(T * HS);
     ple_win_ = b.take<float>(2 * T * HC * N);
     ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
@@ -411,6 +417,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
+              mapped(64, (void**) &h_done_, (void**) &m_done_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
               mapped(64, (void**) &h_head_from_, (void**) &m_head_from_) &&
               mapped(64, (void**) &h_pprev_, (void**) &m_pprev_) &&
@@ -496,7 +503,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             cudaStreamCreateWithFlags(&ple_s2_, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_ple_fork_, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_ple_join_, cudaEventDisableTiming) != cudaSuccess ||
-            cudaEventCreateWithFlags(&ev_ple_val_, cudaEventDisableTiming) != cudaSuccess) {
+            cudaEventCreateWithFlags(&ev_ple_val_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&df_s_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_df_fork_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_df_join_, cudaEventDisableTiming) != cudaSuccess) {
             err = "verify: side stream create failed";
             return false;
         }
@@ -597,6 +607,15 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             cudaGetLastError();
             if (tally_) cudaFree(tally_);
             tally_ = nullptr;
+        }
+    }
+    if (all_resident_ && route_done_ == nullptr) {
+        if (cudaMalloc((void**) &route_done_, sizeof(uint32_t)) != cudaSuccess ||
+            cudaMemsetAsync(route_done_, 0, sizeof(uint32_t), cs_) != cudaSuccess ||
+            cudaStreamSynchronize(cs_) != cudaSuccess) {
+            cudaGetLastError();
+            if (route_done_) cudaFree(route_done_);
+            route_done_ = nullptr;
         }
     }
     if (tp_sync_ == nullptr && !dm_init(err)) return false;

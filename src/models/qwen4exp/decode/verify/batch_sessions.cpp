@@ -183,12 +183,14 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     SoloGraphs cur;
     std::copy(std::begin(exec_), std::end(exec_), std::begin(cur.exec));
     std::copy(std::begin(exec_nr_), std::end(exec_nr_), std::begin(cur.exec_nr));
-    for (int f = 0; f < 2; ++f)
+    for (int f = 0; f < 4; ++f)
         for (int k = 0; k < kCommitBuckets; ++k) cur.commit[f][k] = commit_exec_[f][k];
     std::copy(std::begin(stale_), std::end(stale_), std::begin(cur.stale));
     std::copy(std::begin(stale_nr_), std::end(stale_nr_), std::begin(cur.stale_nr));
-    for (int f = 0; f < 2; ++f)
+    for (int f = 0; f < 4; ++f)
         for (int k = 0; k < kCommitBuckets; ++k) cur.stale_commit[f][k] = stale_commit_[f][k];
+    std::copy(std::begin(df_inline_), std::end(df_inline_), std::begin(cur.df_inline));
+    std::copy(std::begin(df_inline_nr_), std::end(df_inline_nr_), std::begin(cur.df_inline_nr));
     cur.bound = ++bind_tick_;
     if (std::any_of(std::begin(cur.commit), std::end(cur.commit), [](const auto& row) { return std::any_of(std::begin(row), std::end(row), [](cudaGraphExec_t e) { return e != nullptr; }); }) ||
         std::any_of(std::begin(cur.exec), std::end(cur.exec), [](cudaGraphExec_t e) { return e != nullptr; }) ||
@@ -207,13 +209,15 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
     }
     std::copy(std::begin(nx.exec), std::end(nx.exec), std::begin(exec_));
     std::copy(std::begin(nx.exec_nr), std::end(nx.exec_nr), std::begin(exec_nr_));
-    for (int f = 0; f < 2; ++f)
+    for (int f = 0; f < 4; ++f)
         for (int k = 0; k < kCommitBuckets; ++k) commit_exec_[f][k] = nx.commit[f][k];
-    for (int t = 0; t < basalt::kernels::kVerifySegMaxT + 1; ++t) {
+    std::copy(std::begin(nx.df_inline), std::end(nx.df_inline), std::begin(df_inline_));
+    std::copy(std::begin(nx.df_inline_nr), std::end(nx.df_inline_nr), std::begin(df_inline_nr_));
+    for (int t = 0; t < kSoloCap; ++t) {
         stale_[t] = (other || nx.stale[t]) && exec_[t] != nullptr;
         stale_nr_[t] = (other || nx.stale_nr[t]) && exec_nr_[t] != nullptr;
     }
-    for (int f = 0; f < 2; ++f)
+    for (int f = 0; f < 4; ++f)
         for (int k = 0; k < kCommitBuckets; ++k)
             stale_commit_[f][k] = (other || nx.stale_commit[f][k]) && commit_exec_[f][k] != nullptr;
     ss_ = s;

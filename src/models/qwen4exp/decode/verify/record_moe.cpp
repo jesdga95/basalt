@@ -73,14 +73,14 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     // or company (expert_tile.cuh), so the same entry gives the same row on every path below
     const int tty = v_.tile_type(l);
     auto tiles = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, const int32_t* gd,
-                     const int32_t* gt, float* dst_buf) {
+                     const int32_t* gt, float* dst_buf, int max_group_entries = 0) {
         const auto& f = lay.fmt[(size_t) l];
         basalt::kernels::moe::Experts ex;
         ex.n_expert = (int) g.n_expert;
         ex.hidden = (int) f.n_embd;
         ex.ff = (int) f.n_ff;
         ex.type = tty;
-        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K};
+        const basalt::kernels::moe::TilePlan tp{gp, gs, gn, gd, gt, n * (int) K, max_group_entries};
         uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
         basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
         basalt::kernels::moe::down_tile(ex, tp, h16, dst_buf, cs);
@@ -131,7 +131,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         stamp(l, 19);
         if (tty != 0) {
             PdlScope ps(pdl);   // after the plan's kernel; the tiles wait for their inputs (moe_tile.cu)
-            tiles(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out);
+            tiles(p_ptr, p_start, p_counts, p_dst, p_tok, parts_out, kGroupMaxEntries);
         } else {
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
         }
@@ -265,7 +265,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     } else if (n > 1) {   // one launch for the window's rows
         try {
             PdlScope pc(pdl);   // after the experts' last kernel
-            native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
+            native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs,
+                                     fuse_sh_gate_ ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else
     for (int t = 0; t < T; ++t) {
@@ -280,7 +281,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
 // the widest window whose combine layer l's first read forms once a token: the FP8 read's stream route, else one token
 int Verifier::WindowRecorder::comb_columns(int64_t l) const {
     const WeightRef* wd = l < g.n_layers ? LayerView(wt, l).get("hc_attn_down.weight") : nullptr;
-    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8StreamColumns : 1;
+    return wd != nullptr && N == 2048 && basalt::kernels::hc_fp8_mix_has(wd->data) ? basalt::kernels::kHcFp8CombineColumns : 1;
 }
 
 void Verifier::WindowRecorder::flush_comb() {
