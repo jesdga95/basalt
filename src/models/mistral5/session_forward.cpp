@@ -47,7 +47,7 @@ bool Session::check(std::string& err) {
 
 // A window of `rows` rows at pos0 (rows <= w_.R): its graph by shape, launched once its staging is out. `embeds`
 // (device rows) stand in for the tokens' embeddings, launched direct.
-bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, bool vhead) {
+bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
     stage(w_, tokens, rows, pos0);
@@ -395,7 +395,7 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
 // state into the session's tap for a window or w.hn for a prompt, the head over the last `head` rows into the logits. A
 // sublayer's write into the streams waits for the next reads, and goes with them in one stream_step; a window's reads
 // for a product also leave their q8_1 codes in w.xq.
-void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, bool vhead) {
+void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int only_block, int vhead) {
     const int E = g_.n_embd;
     const float eps = g_.rms_eps;
     const int32_t* pos = w.io + w.R;
@@ -508,7 +508,8 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
         return;
     }
     bk::native_quantize_q8_1(x, w.xq, E, head, stream_);
-    bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_);
+    bk::mx_vhead(m_.vproxy(), m_.head().w, w.xq, logits_, E, (int) m_.head().rows, head, m_.vhead_scratch(), stream_,
+                 nullptr, 0, vhead > 1 ? kVheadDepth : 0.0f);
 }
 
 bool Session::ensure_exact_logits(std::string& err) {

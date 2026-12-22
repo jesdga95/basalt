@@ -205,7 +205,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_kernel(const u
                                                                           float* __restrict__ y, int n_out,
                                                                           VScratch* __restrict__ vs,
                                                                           const int* __restrict__ col_from,
-                                                                          int64_t ld_y) {
+                                                                          int64_t ld_y, float depth) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int XBLK = v_xblk(N_IN);
     constexpr int VQ = v_quads(N_IN);
@@ -328,11 +328,12 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_kernel(const u
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
-        unsigned run = 0, row_v = 0;
-        int row = -1;
+        unsigned run = 0, row_v = 0, top_v = 0;
+        int row = -1, top = -1;
 #pragma unroll
         for (int i = VHIST / 32 - 1; i >= 0; --i)
             if (row < 0) {
+                if (top < 0 && tot[i] > 0) { top = i; top_v = v[i]; }
                 if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
                 else run += tot[i];
             }
@@ -346,6 +347,10 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_kernel(const u
             }
             const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
             bin = row * 32 + 31 - __clz((int) m);
+        }
+        if (depth > 0.0f && bin > 0) {   // every row within `depth` of the best one too
+            const int best = top * 32 + 31 - __clz((int) __ballot_sync(0xffffffffu, top_v > 0u));
+            bin = min(bin, max(0, best - (int) (depth * VBIN)));
         }
         if (lane == 0)
             vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
@@ -382,7 +387,7 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
                                                                               float* __restrict__ y, int n_out,
                                                                               int ncols, VScratch* __restrict__ vs,
                                                                               const int* __restrict__ col_from,
-                                                                              int64_t ld_y) {
+                                                                              int64_t ld_y, float depth) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int XBLK = v_xblk(N_IN);
     constexpr int VQ = v_quads(N_IN);
@@ -513,11 +518,12 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
         for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
 #pragma unroll
         for (int i = 0; i < VHIST / 32; ++i) tot[i] = __reduce_add_sync(0xffffffffu, v[i]);
-        unsigned run = 0, row_v = 0;
-        int row = -1;
+        unsigned run = 0, row_v = 0, top_v = 0;
+        int row = -1, top = -1;
 #pragma unroll
         for (int i = VHIST / 32 - 1; i >= 0; --i)
             if (row < 0) {
+                if (top < 0 && tot[i] > 0) { top = i; top_v = v[i]; }
                 if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
                 else run += tot[i];
             }
@@ -531,6 +537,10 @@ __global__ void __launch_bounds__(v_warps(N_IN) * WARP) mx_vscore_wide_kernel(co
             }
             const unsigned m = __ballot_sync(0xffffffffu, run + suf >= (unsigned) VKEEP);
             bin = row * 32 + 31 - __clz((int) m);
+        }
+        if (depth > 0.0f && bin > 0) {   // every row within `depth` of the best one too
+            const int best = top * 32 + 31 - __clz((int) __ballot_sync(0xffffffffu, top_v > 0u));
+            bin = min(bin, max(0, best - (int) (depth * VBIN)));
         }
         if (lane == 0)
             vs->thr[c] = bin > 0 ? (float) (bin - VHIST / 2) / VBIN - VDELTA : __int_as_float(0xff800000);
@@ -657,22 +667,22 @@ int vscore_grid(int n_out) {
 
 template <int N_IN, int NC>
 void vscore_launch(const void* proxy, const void* x, float* y, int n_out, int64_t ld_y, VScratch* vs,
-                   const int* col_from, cudaStream_t s) {
+                   const int* col_from, cudaStream_t s, float depth) {
     const unsigned grid = (unsigned) vscore_grid<N_IN>(n_out);
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(N_IN, n_out));
     launch_pdl(mx_vscore_kernel<N_IN, NC>, dim3(grid), dim3(v_warps(N_IN) * WARP), 0, s, wq, sc, (const Q81Block*) x, y,
-               n_out, vs, col_from, ld_y);
+               n_out, vs, col_from, ld_y, depth);
 }
 
 template <int N_IN>
 void vscore_wide_launch(const void* proxy, const void* x, float* y, int n_out, int64_t ld_y, int ncols,
-                        VScratch* vs, const int* col_from, cudaStream_t s) {
+                        VScratch* vs, const int* col_from, cudaStream_t s, float depth) {
     const unsigned grid = (unsigned) vscore_grid<N_IN>(n_out);
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(N_IN, n_out));
     launch_pdl(mx_vscore_wide_kernel<N_IN>, dim3(grid), dim3(v_warps(N_IN) * WARP), vscore_wide_smem<N_IN>(ncols), s, wq,
-               sc, (const Q81Block*) x, y, n_out, ncols, vs, col_from, ld_y);
+               sc, (const Q81Block*) x, y, n_out, ncols, vs, col_from, ld_y, depth);
 }
 
 int sm_count() {
@@ -689,7 +699,7 @@ int sm_count() {
 
 template <int N_IN>
 void vscore_dispatch(const void* proxy, const void* x_q8_1, float* y, int n_out, int64_t ld_y, int ncols,
-                     VScratch* vs, const int* col_from, cudaStream_t s) {
+                     VScratch* vs, const int* col_from, cudaStream_t s, float depth) {
     static std::atomic<bool> ready[64];
     const int dev = cur_device();
     if (!ready[dev].load(std::memory_order_acquire)) {
@@ -706,15 +716,15 @@ void vscore_dispatch(const void* proxy, const void* x_q8_1, float* y, int n_out,
         }
     }
     switch (ncols) {
-        case 1: vscore_launch<N_IN, 1>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
-        case 2: vscore_launch<N_IN, 2>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
-        case 3: vscore_launch<N_IN, 3>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
-        case 4: vscore_launch<N_IN, 4>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
-        case 5: vscore_launch<N_IN, 5>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
-        case 6: vscore_launch<N_IN, 6>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
-        case 7: vscore_launch<N_IN, 7>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
-        case 8: vscore_launch<N_IN, 8>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s); break;
-        default: vscore_wide_launch<N_IN>(proxy, x_q8_1, y, n_out, ld_y, ncols, vs, col_from, s); break;
+        case 1: vscore_launch<N_IN, 1>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s, depth); break;
+        case 2: vscore_launch<N_IN, 2>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s, depth); break;
+        case 3: vscore_launch<N_IN, 3>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s, depth); break;
+        case 4: vscore_launch<N_IN, 4>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s, depth); break;
+        case 5: vscore_launch<N_IN, 5>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s, depth); break;
+        case 6: vscore_launch<N_IN, 6>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s, depth); break;
+        case 7: vscore_launch<N_IN, 7>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s, depth); break;
+        case 8: vscore_launch<N_IN, 8>(proxy, x_q8_1, y, n_out, ld_y, vs, col_from, s, depth); break;
+        default: vscore_wide_launch<N_IN>(proxy, x_q8_1, y, n_out, ld_y, ncols, vs, col_from, s, depth); break;
     }
 }
 
@@ -791,14 +801,14 @@ void vhead_check(const char* what) {
 }  // namespace
 
 void mx_vhead_score(const void* proxy, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* scratch,
-                    void* stream, const int* col_from, int64_t ld_y) {
+                    void* stream, const int* col_from, int64_t ld_y, float depth) {
     int64_t ld = 0;
     if (!vhead_args("mx_vhead_score", proxy, x_q8_1, y, n_in, n_out, ncols, scratch, ld_y, ld)) std::exit(1);
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
-    if (n_in == 2048) vscore_dispatch<2048>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
-    else if (n_in == 3072) vscore_dispatch<3072>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
-    else vscore_dispatch<4096>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s);
+    if (n_in == 2048) vscore_dispatch<2048>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s, depth);
+    else if (n_in == 3072) vscore_dispatch<3072>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s, depth);
+    else vscore_dispatch<4096>(proxy, x_q8_1, y, n_out, ld, ncols, vs, col_from, s, depth);
     vhead_check("mx_vhead_score");
 }
 
@@ -817,12 +827,12 @@ void mx_vhead_rescore(const void* weights, const void* x_q8_1, float* y, int n_i
 }
 
 void mx_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-              void* scratch, void* stream, const int* col_from, int64_t ld_y) {
+              void* scratch, void* stream, const int* col_from, int64_t ld_y, float depth) {
     if (!weights) {
         basalt::log::error("basalt", "mx_vhead: no head weights");
         std::exit(1);
     }
-    mx_vhead_score(proxy, x_q8_1, y, n_in, n_out, ncols, scratch, stream, col_from, ld_y);
+    mx_vhead_score(proxy, x_q8_1, y, n_in, n_out, ncols, scratch, stream, col_from, ld_y, depth);
     mx_vhead_rescore(weights, x_q8_1, y, n_in, n_out, ncols, scratch, stream, col_from, ld_y);
 }
 

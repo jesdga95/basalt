@@ -10,6 +10,7 @@
 #include "models/mistral5/experts.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace basalt::models::mistral5 {
@@ -124,7 +125,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
             }
             continue;
         }
-        const bool vhead = vhead_safe && m_.vproxy() && bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head);
+        // With no top_k and top_p at 1, min_p alone ends the list: every row it can keep is within -log(min_p) of the best.
+        const bool to_depth = want && !(last && r.logits) && no_modifiers && r.sampling != nullptr && r.sampling->top_k <= 0 &&
+                              r.sampling->top_p == 1.0f && r.sampling->min_keep <= 1 && r.sampling->min_p <= 1.0f &&
+                              r.sampling->min_p >= std::exp(-kVheadDepth) && r.sampling->tfs_z <= 0.0f &&
+                              (r.sampling->typical_p <= 0.0f || r.sampling->typical_p >= 1.0f) && r.sampling->top_a <= 0.0f &&
+                              r.sampling->xtc_prob <= 0.0f && r.sampling->smooth_factor <= 0.0f &&
+                              r.sampling->dyna_low == r.sampling->dyna_high;
+        const int vhead = !m_.vproxy() || !bk::mx_vhead_supported(g_.n_embd, g_.n_vocab, head) ? 0 : vhead_safe ? 1 : to_depth ? 2 : 0;
         if (!forward(r.tokens + t0, n, r.pos + t0, head, nullptr, err, vhead)) return {model::Status::Error, "mistral5: " + err};
         hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
         head_rows_ = head;

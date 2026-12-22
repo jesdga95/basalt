@@ -27,6 +27,8 @@ namespace basalt::models::mistral5 {
 
 // A single session can use a wider verification window. Batch windows keep the per-slot record stride.
 constexpr int kSoloRows = 2 * kRows;
+// The logits below a row's best that mx_vhead scores exactly for a min_p list without a top_k: min_p down to exp(-7), 0.0009.
+constexpr float kVheadDepth = 7.0f;
 static_assert(kSoloRows <= 32);
 
 constexpr int64_t kDefaultContext = 32768;
