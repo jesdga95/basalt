@@ -142,31 +142,25 @@ public:
         }
         return n;
     }
-    /// Graph row count for an R-row batch window: zero-doorbell windows round up to a bucketed count (padded with masked
-    /// rows) so un-trimmed counts reuse the warmed graphs; doorbell windows stay exact so CPU experts never run on padding.
+    /// Zero-doorbell graphs mask padded rows to reuse buckets. CPU experts require exact row counts.
     int batch_graph_rows(int R) const {
         return ar_on() ? batch_graph_bucket(R, max_t_) : R;
     }
     uint64_t batch_graph_charge() const;
-    /// Called before on-demand window graphs are captured (they take device memory): the engine makes `bytes` of room above
-    /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
+    /// Optional callback to free bytes above the VRAM reserve before on-demand graph capture.
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
     Verifier() = default;
     ~Verifier();
-    /// Frees the window's device graphs and arenas, so the card's room is back. The window cannot run again after it.
-    /// Each card's memory is freed on that card.
+    /// Free graphs and arenas on their owning cards. The verifier cannot run again.
     void give_back();
     Verifier(const Verifier&) = delete;
     Verifier& operator=(const Verifier&) = delete;
-    /// The peer expert tier the window drives itself (persistent kernel, mapped rings) instead of the pool launching it
-    /// per layer.  Before init.
+    /// Before init, assign the expert tier that the verifier drives through a persistent kernel and mapped rings.
     void set_peer(PeerExperts* peer) { peer_ = peer; }
-    /// A further peer card's expert tier, served like the first by a persistent kernel of its own (its own ring,
-    /// doorbell and done word); only with the device-planned MoE tail.  Before init, after set_peer.
+    /// After set_peer and before init, add a peer with its own ring and kernel for the device-planned MoE tail.
     void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }
-    /// The CPU pool and the expert source the window's CPU tier runs on: between doorbells the parked workers predict
-    /// the next layer's CPU experts (its router on this layer's FFN input) and read the likeliest into their caches.
-    /// Before init; only with the device-planned MoE tail.
+    /// Before init, enable CPU expert prefetch for the device-planned tail. Between doorbells, parked workers use
+    /// the current FFN input to predict which experts the next layer will need.
     void set_cpu_warm(basalt::kernels::cpu::ExpertPool* pool, ExpertSource* src) { warm_pool_ = pool; warm_src_ = src; }
     /// Stops the warm-up batch if one is live.
     void stop_cpu_warm() { if (warm_pool_ != nullptr) warm_pool_->idle_stop(); }
@@ -195,30 +189,24 @@ public:
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err, int max_seg = basalt::kernels::kSegMaxT,
               int max_solo = basalt::kernels::kVerifySegMaxT);
-    /// The device arena init carves for windows of up to max_t rows over a session of `max_cells` cells and `k` routed
-    /// experts a token, with a head of this form (null: none) and `n_vocab` rows: what a start sizes its expert cache
-    /// beside, and what --gpu-plan counts, from the pack and the flags alone.
+    /// Device bytes for one session with max_cells cells, max_t rows and k experts per token. Both startup cache
+    /// sizing and --gpu-plan use this estimate from the model geometry, head format and flags.
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
                                 int64_t max_cells, int max_t);
-    /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
-    /// rows with `k` routed experts a token.
+    /// Device bytes for the additional sessions in init_slots, with max_t rows and k experts per token.
     static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
-    /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
-    /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
+    /// Load kernel modules and tables before measuring free memory for the expert cache.
     static void prepare_device();
-    /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
-    /// kVerifyMaxT only bounds the graphs, not this verifier.
+    /// The planner must respect this verifier's capacity even when kVerifyMaxT is larger.
     int max_t() const { return max_t_; }
     /// The bytes of the device arena init carved.
     uint64_t arena_held() const { return arena_held_; }
     /// Additional complete series width, captured on first use in a lone slot.
     void enable_series() { allow_series_ = true; }
     int series_rows() const { return series_rows_; }
-    /// Ordinary solo widths are a contiguous range captured at startup. The optional series
-    /// graph is separate and must not change sizing or eligibility for the split vocabulary head.
+    /// Startup widths 1 through solo_max_t size the split vocabulary head. The series graph is separate.
     int solo_max_t() const { return max_t_ < solo_max_t_ ? max_t_ : solo_max_t_; }
-    /// The rows of a batch window the device-planned MoE tail holds (0: the tail is off; a window of more rows plans its
-    /// experts on the host).
+    /// Maximum rows planned on the device. The host plans larger windows, or all windows if zero.
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
     // Without a peer, this path sends nonresident experts to the CPU. Residency-dependent routing is excluded.
     // Solo windows of more rows than the tail holds plan on the host; segmented windows have a device row limit.
