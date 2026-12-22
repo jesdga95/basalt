@@ -122,12 +122,25 @@ private:
         template <class U> struct rebind { using other = NoInit<U>; };
         NoInit() = default;
         template <class U> NoInit(const NoInit<U>&) noexcept {}
+        // A block of at least one huge page starts on a huge page boundary and asks for huge pages, where the system gives them
+        // on request, so the copy of a conversation's cells into fresh memory faults 2 MiB at a time, not 4 KiB: the base page
+        // faults were most of its time. Allocation and release choose by the same answer (fixed for the process). Elsewhere
+        // alloc_reclaimable/free_reclaimable handle it.
+        static constexpr size_t huge_bytes = size_t(2) << 20;
+        static bool huge(size_t bytes) { return bytes >= huge_bytes && basalt::platform::hugepages_on_request(); }
         T* allocate(size_t n) {
             if (n > SIZE_MAX / sizeof(T)) throw std::bad_alloc();
-            return static_cast<T*>(basalt::platform::alloc_reclaimable(n * sizeof(T)));
+            const size_t bytes = n * sizeof(T);
+            if (!huge(bytes)) return static_cast<T*>(basalt::platform::alloc_reclaimable(bytes));
+            void* p = basalt::platform::alloc_aligned(bytes, huge_bytes);
+            if (!p) throw std::bad_alloc();
+            basalt::platform::advise_hugepages(p, bytes);
+            return static_cast<T*>(p);
         }
         void deallocate(T* p, size_t n) noexcept {
-            basalt::platform::free_reclaimable(p, n * sizeof(T));
+            const size_t bytes = n * sizeof(T);
+            if (!huge(bytes)) basalt::platform::free_reclaimable(p, bytes);
+            else basalt::platform::free_aligned(p);
         }
         template <class U> void construct(U* p) { ::new (static_cast<void*>(p)) U; }
         template <class U, class... A> void construct(U* p, A&&... a) { ::new (static_cast<void*>(p)) U(std::forward<A>(a)...); }

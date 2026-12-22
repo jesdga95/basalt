@@ -326,6 +326,25 @@ int run_conversation_cache_test() {
         check(!bytes.read(tail.data(), bytes.size()-1, 2), "range check rejects a truncated payload");
         check(bytes.allocation_peak(SIZE_MAX) == SIZE_MAX, "allocation estimate rejects overflow");
     }
+    {   // where the system gives huge pages on request, a segment of a huge page or more starts on a huge page boundary
+        ConversationBuffer big;
+        big.resize(ConversationBuffer::segment_bytes + (3u << 20), 5);
+        size_t seen = 0;
+        big.visit(0, big.size(), [&](uint8_t* p, size_t n, size_t) {
+            check(n < (2u << 20) || !basalt::platform::hugepages_on_request() || reinterpret_cast<uintptr_t>(p) % (2u << 20) == 0,
+                  "a large segment starts on a huge page boundary");
+            ++seen;
+            return true;
+        });
+        check(seen == 2, "the payload is two segments");
+        auto copy = big;
+        check(copy == big, "a copy of huge page aligned segments holds the same bytes");
+        ConversationBuffer small;
+        small.resize(4096, 3);
+        std::vector<uint8_t> got(4096);
+        check(small.read(got.data(), 0, got.size()) && std::all_of(got.begin(), got.end(), [](uint8_t v) { return v == 3; }),
+              "a segment under a huge page holds its bytes");
+    }
     {   // A loaded media-sized exact tail grows without duplicating its capacity.
         ConversationBuffer bytes;
         const size_t first = 8 * 1024 * 1024 + 17;

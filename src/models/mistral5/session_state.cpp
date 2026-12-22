@@ -153,6 +153,14 @@ std::string Session::kv_pool_line() const {
     return line;
 }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pk_.empty()) return -1;
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    return pk_.fits_after(positions, m_.kv_pool(), other->pk_);
+}
+
 // The cells and the state are all on the main card (a second card holds experts only), so the INFO cards= line and
 // basalt_gpu_memory_part_bytes{part="kv"} carry what the slot maps: an idle slot's cached conversation too, which
 // basalt_kv_cache_used_tokens leaves out.
