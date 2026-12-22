@@ -495,6 +495,7 @@ void gemm_persist_kernel(const __grid_constant__ Args p) {
     persist_stage(p, (int) blockIdx.x, (int) gridDim.x, raw);
 }
 
+template <bool Pad>
 __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
                                                int64_t sc_ld, int8_t* __restrict__ codes, float* __restrict__ scales) {
     const int64_t nb = cols >> 5;
@@ -513,7 +514,8 @@ __global__ void quantize_q8_planes_vec4_kernel(const float* __restrict__ x, int6
     char4 q{(signed char) __float2int_rn(v.x * id), (signed char) __float2int_rn(v.y * id),
             (signed char) __float2int_rn(v.z * id), (signed char) __float2int_rn(v.w * id)};
     *reinterpret_cast<char4*>(codes + r * cols + (k << 5) + idx) = q;
-    store_act_scale<8>(scales + k * sc_ld, r, rows, sc_ld, d);
+    if constexpr (Pad) store_act_scale<8>(scales + k * sc_ld, r, rows, sc_ld, d);
+    else if ((lane & 7) == 0) scales[k * sc_ld + r] = d;
 }
 
 __global__ void quantize_q8_planes_scalar_kernel(const float* __restrict__ x, int64_t rows, int64_t cols, int64_t ld,
@@ -696,7 +698,9 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     const int64_t nblocks = rows * (cols >> 5);
     if (((uintptr_t) x & 15) == 0 && (ld & 3) == 0 && (((uintptr_t) act) & 3) == 0) {
         const unsigned grid = (unsigned) (((nblocks + 3) / 4 + 7) / 8);
-        quantize_q8_planes_vec4_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        const auto kernel = rows == act_scale_ld(rows) ? quantize_q8_planes_vec4_kernel<false>
+                                                       : quantize_q8_planes_vec4_kernel<true>;
+        kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
             x, rows, cols, ld, act_scale_ld(rows), static_cast<int8_t*>(act), act_scales(act, rows, cols));
     } else {
         const unsigned grid = (unsigned) ((nblocks + 7) / 8);
