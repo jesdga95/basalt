@@ -43,6 +43,10 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   FP32 bits; both are within 1e-6 of an FP64 reference.
 - **Indexer:** the scores that choose each row's best 2,048 keys use the FP8 indexer keys the release specifies; the attention
   itself reads the FP8 key and value rows.
+- **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
+  `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.
+  If the list overflows, misses required mass or lands too close to the cutoff, the full sampler retries
+  the whole window with the original logits and draw counters.
 - **Drafting:** the MTP drafter only proposes; verify keeps what plain decoding would have produced, and the kernels' sums are in
   a fixed order per row, so a row's bits do not depend on the rows beside it. Greedy output is the same with drafting on or off
   and at any window width when the experts sit in the same places. A start with `--spec 0` loads no drafter, so its expert cache

@@ -138,6 +138,9 @@ waits are in one queue, first come first served:
 - `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the
   Prometheus output `basalt_queue_refused_total{reason="full"|"timeout"}`.
 
+When a request forces a tool call, thinking and making the call count as one turn even with both limits off.
+Later requests can use other free slots, but cannot take that turn's place between the two passes.
+
 ## What a swap keeps
 
 | | Across a swap |

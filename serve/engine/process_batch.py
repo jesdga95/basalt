@@ -321,7 +321,11 @@ class EngineBatch:
                         while not self.slot_q[slot].empty():
                             self.slot_q[slot].get_nowait()
                         with self.slot_cv:              # another request waits to be admitted: the engine waits for it
-                            more = " more=1" if self.waiting > 0 else ""   # before its next round (BGEN more=1)
+                            # A peer handing its prompt to the engine has not joined _take_control yet.
+                            # Include it in the first admission without delaying a lone request.
+                            incoming = (not out and self.info.get("continuous") and self.batch > 1
+                                        and self.prompt_lock.locked() and sum(self.slot_busy) == 1)
+                            more = " more=1" if self.waiting or incoming else ""
                         head = (f"BGENI {slot} {left}{gen_keys()}{more} {embeddings}" if embeddings
                                 else f"BGEN {slot} {left}{gen_keys()}{more}")
                         self._reset_read()
