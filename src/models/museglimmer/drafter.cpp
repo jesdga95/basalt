@@ -7,6 +7,7 @@
 #include "models/museglimmer/session_internal.hpp"
 
 #include <cmath>
+#include <stdexcept>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -40,12 +41,31 @@ void Session::drafter_tap(int j, const float* x, int rows) {
     tap_into(m_.drafter(), j, x, rows, g_.n_embd, d.dact, d.dacc, d.dtmp, x_->ws, stream_);
 }
 
+// The later card runs no projection in the split. Its activation holds the last tap and its matrix holds the rest.
+void* PromptPath::saved_tap(int j) const {
+    return j == kTaps - 1 ? dact_ : wb_ + (size_t) (kTaps - 2 - j) * kChunk * m_->geo().n_embd;
+}
+
+void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st) {
+    const size_t bytes = (size_t) rows * m_->geo().n_embd * sizeof(uint16_t);
+    for (int j = 0; j < kTaps; ++j) {
+        if (kTapLayers[j] < m_->cut().begin(1)) continue;
+        if (cudaMemcpyPeerAsync(dact_, m_->device(), other.saved_tap(j), dev, bytes, st) != cudaSuccess)
+            throw std::runtime_error("cannot return the split prompt's taps");
+        project_tap(j, rows, tmp_, st);
+    }
+}
+
 // A chunk's taps and its commit run the prompt path's products (the BF16 tensor cores over the weights' values, as its
 // attention's): only the drafts depend on them.
 void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
     if (!m_->has_drafter()) return;
     const int E = m_->geo().n_embd;
     // Pack where the residual lives. Only the BF16 input to the projection crosses the split.
+    if (defer_taps_) {
+        wg::pack(x, E, E, rows, saved_tap(j), st);
+        return;
+    }
     wg::pack(x, E, E, rows, dact_, st);
     if (main_) {
         int dev = 0;
@@ -55,23 +75,23 @@ void PromptPath::drafter_tap(int j, const float* x, int rows, cudaStream_t st) {
         {
             const core::OnDevice on(m_->device());
             cudaStreamWaitEvent(main_st_, tap_sent_, 0);
-            main_->project_tap(j, rows, main_st_);
+            main_->project_tap(j, rows, main_->dacc_, main_st_);
             cudaEventRecord(tap_used_, main_st_);
         }
         cudaStreamWaitEvent(st, tap_used_, 0);
         return;
     }
-    project_tap(j, rows, st);
+    project_tap(j, rows, dacc_, st);
 }
 
-void PromptPath::project_tap(int j, int rows, cudaStream_t st) {
+void PromptPath::project_tap(int j, int rows, float* sum, cudaStream_t st) {
     const int E = m_->geo().n_embd;
     // the chunk's MLP output is spent once its layer has ended
-    product(m_->drafter().fc[j], j == 0 ? dacc_ : mlp_, E, dact_, rows, st);
-    if (j > 0) bk::add_scaled(dacc_, mlp_, nullptr, (int64_t) rows * E, st);
+    product(m_->drafter().fc[j], j == 0 ? sum : mlp_, E, dact_, rows, st);
+    if (j > 0) bk::add_scaled(sum, mlp_, nullptr, (int64_t) rows * E, st);
 }
 
-void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st) {
+void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, bool earlier) {
     if (!m_->has_drafter()) return;
     const Geometry& g = m_->geo();
     const DraftWeights& w = m_->drafter();
@@ -92,7 +112,8 @@ void PromptPath::draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream
     const int64_t kd = (int64_t) w.g.n_kv * w.g.hd;
     Ops ops{*this, w, kd, st};
     upload_positions(cpos_h_, cpos_, rows, pos0, st);
-    wg::norm_pack(dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
+    // The norm consumes the earlier sum before the context layers reuse its rows.
+    wg::norm_pack(earlier ? tmp_ : dacc_, w.hidden_norm, w.g.eps, g.n_embd, rows, dact_, nullptr, st);
     spec::dflash2::context_layers(ops, w.g.layers, draft_shape(g), dact_, tmp_, tmp_ + (size_t) rows * kd, cpos_, rows, ds.dk.data(),
                                   ds.dv.data(), pos0, ds.cells, st);
     note_commit(ds, pos0, rows);

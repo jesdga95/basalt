@@ -15,6 +15,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -55,9 +56,15 @@ public:
     /// On a split's later card the tap's packed rows go to the main card's path (taps_to) and its block runs there, in j order.
     void drafter_tap(int j, const float* x, int rows, cudaStream_t st);
     /// [split] A later card's taps: into the main card's activation buffer on `main_st`.
-    void taps_to(PromptPath* main, cudaStream_t main_st) { main_ = main, main_st_ = main_st; }
+    void taps_to(PromptPath* main, cudaStream_t main_st, bool defer) {
+        main_ = main, main_st_ = main_st, defer_taps_ = defer;
+    }
+    /// [split] Keep this chunk's partial tap sum in tmp_ while the next starts a fresh sum in dacc_.
+    void rotate_taps() { std::swap(tmp_, dacc_); }
+    /// [split] On the main card after both forwards: finish the earlier sum without touching the later one.
+    void finish_taps(const PromptPath& other, int dev, int rows, cudaStream_t st);
     /// The last chunk's rows (its tap sum) into a session's drafter rings at pos0 .. (drafter.cpp).
-    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st);
+    void draft_commit(DraftState& ds, int rows, int64_t pos0, cudaStream_t st, bool earlier = false);
     /// Layers l0 .. l1 - 1 of a chunk of `rows` rows at positions `pos` (device, pos0..). l0 == 0: from the embedded rows
     /// in x_rows(); l0 > 0: the caller has written x_rows() (the residual) and a4_rows(), gs_rows() (layer l0's attention
     /// input). After it, x_rows() holds the residual and, l1 < n_layers, a4_rows(), gs_rows() layer l1's attention input.
@@ -70,7 +77,8 @@ public:
 
 private:
     /// Project the packed rows in dact_ and add them to the tap sum, in layer order.
-    void project_tap(int j, int rows, cudaStream_t st);
+    void project_tap(int j, int rows, float* sum, cudaStream_t st);
+    void* saved_tap(int j) const;
     struct Carve;
     void layout(Carve& c, const Geometry& g, bool drafter, bool has_stq = false);
     /// [drafter] y [rows][ld] = act (bf16 [rows][w.K]) times w (NVFP4, its values written out as bf16), on the BF16 tensor
@@ -95,6 +103,7 @@ private:
     std::unique_ptr<MainCardBlas> main_bits_;                   // [split] on a later card: the main card's algorithms
     PromptPath* main_ = nullptr;                                // [split] on a later card: the main card's path, its taps' home
     cudaStream_t main_st_ = nullptr;
+    bool defer_taps_ = false;
     cudaEvent_t tap_sent_ = nullptr, tap_used_ = nullptr;       // a tap's rows on the main card, and taken there
     void* blas_ws_ = nullptr;
     float* zero_ = nullptr;                                     // the products' beta

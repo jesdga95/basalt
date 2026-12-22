@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <cstring>
+#include <stdexcept>
 
 namespace basalt::models::museglimmer {
 
@@ -222,11 +223,13 @@ bool Session::split_window(int rows, int head, int64_t full_keys, float* logits,
 
 // ---- a prompt chunk or a picture's rows: each card's prompt path in turn, the residual and the next layer's input
 // copied to the next card (no rounding at the cut); the main card's stream waits for the last card.
-void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0) {
+void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64_t pos0, bool staged, int next) {
     SplitShared& sp = *sh_->split;
     const int E = g_.n_embd;
-    if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
-    else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
+    if (!staged) {
+        if (tokens) sh_->prompt.chunk(tokens, n, pos0, caches_, stream_, false, m_.cut().end(0));
+        else sh_->prompt.picture(pic, n, pos0, caches_, stream_, m_.cut().end(0));
+    }
     const PromptPath* prev = &sh_->prompt;
     cudaStream_t prev_st = stream_;
     for (int c = 1; c < m_.cut().cards(); ++c) {
@@ -234,12 +237,12 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         SplitShared::Card& cd = sp.cards[(size_t) c];
         {
             const core::OnDevice on(before.dev);
-            cudaEventRecord(before.done, prev_st);
+            if (cudaEventRecord(before.done, prev_st) != cudaSuccess) throw std::runtime_error("split input event failed");
         }
         const core::OnDevice on(cd.dev);
         PromptPath& p = cd.sh->prompt;
-        p.taps_to(&sh_->prompt, stream_);
-        cudaStreamWaitEvent(cd.stream, before.done, 0);
+        p.taps_to(&sh_->prompt, stream_, next > 0);
+        if (cudaStreamWaitEvent(cd.stream, before.done, 0) != cudaSuccess) throw std::runtime_error("split input wait failed");
         const int32_t* pos = p.positions(n, pos0, cd.stream);
         cudaMemcpyPeerAsync(p.x_rows(), cd.dev, prev->x_rows(), before.dev, (size_t) n * E * 4, cd.stream);
         if (m_.layer(m_.cut().begin(c)).stq_qgkv.blob) {
@@ -248,6 +251,12 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
             cudaMemcpyPeerAsync(p.a4_rows(), cd.dev, prev->a4_rows(), before.dev, basalt::prefill::fp4_dense::act_bytes(n, E), cd.stream);
             cudaMemcpyPeerAsync(p.gs_rows(), cd.dev, prev->gs_rows(), before.dev, (size_t) n * 4, cd.stream);
         }
+        if (next) {
+            // The main card can reuse its rows once the second has read them, before it runs its layers.
+            if (cudaEventRecord(cd.done, cd.stream) != cudaSuccess) throw std::runtime_error("split hand-off event failed");
+            const core::OnDevice primary(before.dev);
+            if (cudaStreamWaitEvent(stream_, cd.done, 0) != cudaSuccess) throw std::runtime_error("split hand-off wait failed");
+        }
         p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false);
         prev = &p;
         prev_st = cd.stream;
@@ -255,9 +264,14 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
     const SplitShared::Card& last = sp.cards.back();
     {
         const core::OnDevice on(last.dev);
-        cudaEventRecord(last.done, prev_st);
+        if (cudaEventRecord(last.done, prev_st) != cudaSuccess) throw std::runtime_error("split prompt event failed");
     }
-    cudaStreamWaitEvent(stream_, last.done, 0);
+    if (next) {
+        if (m_.has_drafter()) sh_->prompt.rotate_taps();
+        sh_->prompt.chunk(tokens + n, next, pos0 + n, caches_, stream_, false, m_.cut().end(0));
+    }
+    if (cudaStreamWaitEvent(stream_, last.done, 0) != cudaSuccess) throw std::runtime_error("split prompt wait failed");
+    if (next && m_.has_drafter()) sh_->prompt.finish_taps(last.sh->prompt, last.dev, n, stream_);
 }
 
 }  // namespace basalt::models::museglimmer
