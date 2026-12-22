@@ -16,6 +16,9 @@ namespace basalt::core {
 constexpr int64_t kKvFloorFull = -1;   ///< the floor is everything the pool could need: --max-running x --max-context
 constexpr int64_t kKvFloorAuto = -2;   ///< auto: this value holds no floor; the model decides from the memory fit
 
+/// Whether a --kv-pool value holds a floor: on (0) and auto hold none; full and a token count do.
+inline bool kv_floor_held(int64_t floor) { return floor == kKvFloorFull || floor > 0; }
+
 /// A --kv-pool value: "on" -> 0 (elastic, no floor), "full" -> kKvFloorFull, a token count (a plain integer or one with a
 /// k or M suffix, x1000 and x1000000) -> that count. False with `err` for anything else.
 inline bool parse_kv_floor(const std::string& v, int64_t& floor, std::string& err) {

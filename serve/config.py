@@ -722,11 +722,11 @@ KV_POOL_TOKENS = re.compile(r"[1-9][0-9]{0,11}[kKM]?")
 
 
 def kv_pool_setting(text: str) -> str:
-    """argparse type: on, full, or a count of tokens: a whole number, with k (x1000) or M (x1000000)."""
+    """argparse type: on, full, auto, or a count of tokens: a whole number, with k (x1000) or M (x1000000)."""
     t = text.strip()
-    if t in ("on", "full") or KV_POOL_TOKENS.fullmatch(t):
+    if t in ("on", "full", "auto") or KV_POOL_TOKENS.fullmatch(t):
         return t
-    raise argparse.ArgumentTypeError(f"expected on, full or a count of tokens (300000, 300k, 1M; k is x1000, M is x1000000), not {text!r}")
+    raise argparse.ArgumentTypeError(f"expected on, full, auto or a count of tokens (300000, 300k, 1M; k is x1000, M is x1000000), not {text!r}")
 
 
 def running_count(text: str) -> int | tuple[int, ...]:
