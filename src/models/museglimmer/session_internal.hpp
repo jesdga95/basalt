@@ -117,7 +117,7 @@ protected:
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override;
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override;
     bool batch_forward(const model::BatchView& v, std::string&) override;
-    // a split runs its windows' graphs itself, one a card (split_window)
+    // A split submits the per-card graphs and optional head in split_window.
     bool batch_captured() const override { return !m_.cut().split(); }
     void batch_take(const model::BatchView& v, int i) override;
     bool batch_draw_together(const model::BatchView& v) override;
@@ -244,7 +244,8 @@ private:
     bool split_init(std::string& err);
     bool split_window(int rows, int head, int64_t full_keys, float* logits, uint64_t shape, std::string& err);
     void split_card_body(int card, int rows, int64_t full_keys);
-    void split_main_body(int rows, int head, int64_t full_keys, float* logits);
+    void split_main_body(int rows, int64_t full_keys);
+    void split_head_body(int rows, int head, float* logits);
     void split_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, bool staged = false, int next = 0);
     bool split_sync() const;
     // batch_draft.cpp: draft_begin of ss[0..count) (sessions of this model), as passes of as many blocks as the main
@@ -264,7 +265,7 @@ private:
     Shared* x_ = nullptr;                    // the scratch this session's forward runs on: sh_'s, or its side one
     std::map<uint64_t, core::CapturedGraph> graphs_;   // by window shape: global layers' bound, head rows, rows
     std::set<uint64_t> direct_;                        // the shapes whose first window has run
-    std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, one a card
+    std::map<uint64_t, std::vector<core::CapturedGraph>> split_graphs_;   // [split] by window shape, including the optional head
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;

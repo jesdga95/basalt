@@ -5,6 +5,12 @@
 
 namespace basalt::models::mistral5 {
 
+/// Combine two populated pools' kv_pool_fits_after results. A pool already fitting (-1) needs no release.
+constexpr int kv_pair_fits_after(int a, int b) {
+    if (a == 0 || b == 0) return 0;
+    return a == 1 || b == 1 ? 1 : -1;
+}
+
 enum class KvEnsureStep {
     Shrink,
     PartialLend,
