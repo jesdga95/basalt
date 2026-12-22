@@ -31,15 +31,18 @@ bool tensor_fits(const Geometry& g, std::string& err);
 /// The dry run of a tensor-parallel start (memory_plan.hpp).
 void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t want, KvType kv, model::MemoryPlan& p);
 
-/// What a tensor-parallel model's sessions share across the two cards: rank 1's stream and scratch, mapped page-locked
-/// exchange buffers for decode windows and prompt chunks, and the batch windows' graph LRU.
+/// What a tensor-parallel model's sessions share across the two cards: rank 1's stream and scratch, the exchange buffers of
+/// decode windows and prompt chunks, and the batch windows' graph LRU. With peer access both ways each card's inbox (what
+/// the other card sends it, and the flags it waits on) is in its own VRAM and the other card writes it; without, both
+/// cards' inboxes are in one mapped page-locked slab.
 struct TensorShared {
     int devs[kTensorCards] = {0, 0};
     cudaStream_t stream1 = nullptr;
     cudaEvent_t ev0 = nullptr;
     cudaEvent_t ev1 = nullptr;
     std::unique_ptr<Shared> sh1;
-    void* host_slab = nullptr;
+    void* host_slab = nullptr;               ///< the error word, and without peer access the inboxes
+    void* inbox[kTensorCards] = {};          ///< with peer access: card r's inbox, in card r's VRAM
     uint32_t* err_host = nullptr;
     uint64_t* gen_dev[kTensorCards] = {};
     uint64_t* pgen_dev[kTensorCards] = {};

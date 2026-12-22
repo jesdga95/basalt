@@ -2,6 +2,7 @@
 // per-card CUDA graphs for decode and batch windows, and concurrent sharded prompt chunks.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/log.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 
 #include <cmath>
@@ -14,34 +15,29 @@ namespace {
 
 constexpr size_t align128(size_t n) { return (n + 127) & ~(size_t) 127; }
 
-struct SlabLayout {
-    size_t dec_flags_off[2] = {};
-    size_t dec_buf_off[2] = {};
-    size_t bcast_x_off = 0;
-    size_t bcast_act_off = 0;
-    size_t prm_flags_off[2] = {};
-    size_t prm_buf_off[2] = {};
-    size_t err_off = 0;
+/// One card's inbox: the flags it waits on, then the partial sums and the embedded rows the other card sends it.
+struct InboxLayout {
+    size_t dec_flags = 0, prm_flags = 0;
+    size_t dec_buf = 0, prm_buf = 0;
+    size_t bcast_x = 0, bcast_act = 0;
     size_t total = 0;
 };
 
-SlabLayout slab_layout(int tile_rows, int E) {
-    SlabLayout L;
+InboxLayout inbox_layout(int tile_rows, int E) {
+    InboxLayout L;
     size_t at = 0;
-    const size_t flag_b = align128((size_t) tile_rows * sizeof(TpFlag));
-    const size_t fp32_dbl = align128(2 * (size_t) tile_rows * (size_t) E * sizeof(float));
-    const size_t bf16_dbl = align128(2 * (size_t) tile_rows * (size_t) E * sizeof(uint16_t));
-    L.dec_flags_off[0] = at; at += flag_b;
-    L.dec_flags_off[1] = at; at += flag_b;
-    L.dec_buf_off[0] = at; at += fp32_dbl;
-    L.dec_buf_off[1] = at; at += fp32_dbl;
-    L.bcast_x_off = at; at += fp32_dbl;
-    L.bcast_act_off = at; at += bf16_dbl;
-    L.prm_flags_off[0] = at; at += flag_b;
-    L.prm_flags_off[1] = at; at += flag_b;
-    L.prm_buf_off[0] = at; at += bf16_dbl;
-    L.prm_buf_off[1] = at; at += bf16_dbl;
-    L.err_off = at; at += 128;
+    const auto take = [&at](size_t bytes) {
+        const size_t p = at;
+        at += align128(bytes);
+        return p;
+    };
+    const size_t rows = 2 * (size_t) tile_rows * (size_t) E;   // two generations of every row slot
+    L.dec_flags = take((size_t) tile_rows * sizeof(TpFlag));
+    L.prm_flags = take((size_t) tile_rows * sizeof(TpFlag));
+    L.dec_buf = take(rows * sizeof(float));
+    L.prm_buf = take(rows * sizeof(uint16_t));
+    L.bcast_x = take(rows * sizeof(float));
+    L.bcast_act = take(rows * sizeof(uint16_t));
     L.total = at;
     return L;
 }
@@ -56,6 +52,7 @@ TensorShared::~TensorShared() {
         if (ev0) cudaEventDestroy(ev0);
         if (gen_dev[0]) cudaFree(gen_dev[0]);
         if (pgen_dev[0]) cudaFree(pgen_dev[0]);
+        if (inbox[0]) cudaFree(inbox[0]);
     }
     {
         const core::OnDevice on(devs[1]);
@@ -64,6 +61,7 @@ TensorShared::~TensorShared() {
         if (stream1) cudaStreamDestroy(stream1);
         if (gen_dev[1]) cudaFree(gen_dev[1]);
         if (pgen_dev[1]) cudaFree(pgen_dev[1]);
+        if (inbox[1]) cudaFree(inbox[1]);
     }
     if (host_slab) cudaFreeHost(host_slab);
 }
@@ -103,14 +101,29 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
         }
     }
 
-    const SlabLayout L = slab_layout(tile, E);
-    if (cudaHostAlloc(&host_slab, L.total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+    const InboxLayout L = inbox_layout(tile, E);
+    int fwd = 0, back = 0;   // (tensor_open enabled the pair)
+    const bool p2p = cudaDeviceCanAccessPeer(&fwd, devs[0], devs[1]) == cudaSuccess &&
+                     cudaDeviceCanAccessPeer(&back, devs[1], devs[0]) == cudaSuccess && fwd && back;
+    constexpr size_t kErrBytes = 128;
+    if (cudaHostAlloc(&host_slab, kErrBytes + (p2p ? 0 : 2 * L.total), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
         err = "out of page-locked memory for tensor-parallel exchange";
         return false;
     }
-    std::memset(host_slab, 0, L.total);
-    err_host = reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(host_slab) + L.err_off);
+    std::memset(host_slab, 0, kErrBytes + (p2p ? 0 : 2 * L.total));
+    err_host = static_cast<uint32_t*>(host_slab);
+    if (p2p) {
+        for (int r = 0; r < kTensorCards; ++r) {
+            const core::OnDevice on(devs[r]);
+            if (cudaMalloc(&inbox[r], L.total) != cudaSuccess || cudaMemset(inbox[r], 0, L.total) != cudaSuccess ||
+                cudaDeviceSynchronize() != cudaSuccess) {
+                cudaGetLastError();
+                err = "out of device memory for tensor-parallel exchange on CUDA" + std::to_string(devs[r]);
+                return false;
+            }
+        }
+    }
 
     for (int r = 0; r < kTensorCards; ++r) {
         const core::OnDevice on(devs[r]);
@@ -129,30 +142,34 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
             return false;
         }
         uint8_t* db = static_cast<uint8_t*>(d_base_v);
-        const int p = 1 - r;
+        const auto inbox_of = [&](int c) { return p2p ? static_cast<uint8_t*>(inbox[c]) : db + kErrBytes + (size_t) c * L.total; };
+        uint8_t* const mine = inbox_of(r);
+        uint8_t* const peer = inbox_of(1 - r);
         TpLink& dl = decode_link[r];
-        dl.tx = reinterpret_cast<float*>(db + L.dec_buf_off[r]);
-        dl.rx = reinterpret_cast<const float*>(db + L.dec_buf_off[p]);
-        dl.bcast_x = reinterpret_cast<float*>(db + L.bcast_x_off);
-        dl.bcast_act = reinterpret_cast<uint16_t*>(db + L.bcast_act_off);
-        dl.my_flags = reinterpret_cast<TpFlag*>(db + L.dec_flags_off[r]);
-        dl.peer_flags = reinterpret_cast<const TpFlag*>(db + L.dec_flags_off[p]);
+        dl.tx = reinterpret_cast<float*>(peer + L.dec_buf);
+        dl.rx = reinterpret_cast<const float*>(mine + L.dec_buf);
+        dl.bcast_x = reinterpret_cast<float*>(inbox_of(1) + L.bcast_x);
+        dl.bcast_act = reinterpret_cast<uint16_t*>(inbox_of(1) + L.bcast_act);
+        dl.my_flags = reinterpret_cast<TpFlag*>(peer + L.dec_flags);
+        dl.peer_flags = reinterpret_cast<const TpFlag*>(mine + L.dec_flags);
         dl.gen = gen_dev[r];
-        dl.err_flag = reinterpret_cast<uint32_t*>(db + L.err_off);
+        dl.err_flag = reinterpret_cast<uint32_t*>(db);
         dl.tile_rows = tile;
 
         TpLink& pl = prompt_link[r];
-        pl.tx = reinterpret_cast<float*>(db + L.prm_buf_off[r]);
-        pl.rx = reinterpret_cast<const float*>(db + L.prm_buf_off[p]);
+        pl.tx = reinterpret_cast<float*>(peer + L.prm_buf);
+        pl.rx = reinterpret_cast<const float*>(mine + L.prm_buf);
         pl.bcast_x = nullptr;
         pl.bcast_act = nullptr;
-        pl.my_flags = reinterpret_cast<TpFlag*>(db + L.prm_flags_off[r]);
-        pl.peer_flags = reinterpret_cast<const TpFlag*>(db + L.prm_flags_off[p]);
+        pl.my_flags = reinterpret_cast<TpFlag*>(peer + L.prm_flags);
+        pl.peer_flags = reinterpret_cast<const TpFlag*>(mine + L.prm_flags);
         pl.gen = pgen_dev[r];
-        pl.err_flag = reinterpret_cast<uint32_t*>(db + L.err_off);
+        pl.err_flag = reinterpret_cast<uint32_t*>(db);
         pl.tile_rows = tile;
         pl.bf16_exchange = true;
     }
+    basalt::log::info("basalt museglimmer", "gpu-mode tensor: CUDA%d and CUDA%d link over %s", devs[0], devs[1],
+                      p2p ? "P2P" : "host memory");
     return true;
 }
 
