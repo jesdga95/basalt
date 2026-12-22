@@ -153,6 +153,11 @@ struct Attn {
     float* scratch = nullptr;            ///< attn_scratch_floats
     void* act = nullptr;                 ///< the gated output as the next product's bf16 rows (window_gemm.hpp)
     const int32_t* tree = nullptr;       ///< the rows' key tables [rows][kTreeSlots] (kTreeSlots), or null
+    const uint16_t* stq_suh = nullptr;   ///< optional fused STQ attn_o input Hadamard+scale (head_dim == 128)
+    uint16_t* stq_hi = nullptr;          ///< StqDecodeScratch::act_hi (tile-major, stride stq_T rows)
+    float* stq_inv = nullptr;            ///< StqDecodeScratch::act_inv (stride stq_T rows)
+    int stq_r0 = 0;                      ///< first row index inside stq_T (for attn_rows chunking)
+    int stq_T = 0;                       ///< total rows T of the enclosing decode window
 };
 /// A tree window's kept path into place: in every layer's caches (`n` layers, k and v), the cell of position w0 + path[k]
 /// copied to the cell of w0 + k for k = 1 .. len - 1 in order (path[k] >= k and rising, so no source is overwritten
@@ -184,6 +189,9 @@ struct AttnPrompt {
     KvType kv_type = KvType::F16;
     SegKv kv;
     float* out = nullptr;                ///< [rows][n_head][hd]
+    void* stage_k = nullptr;
+    void* stage_v = nullptr;
+    size_t stage_bytes = 0;             ///< capacity of each stream-local staging plane
 };
 void attn_prompt(const AttnPrompt& a, int rows, void* stream);
 

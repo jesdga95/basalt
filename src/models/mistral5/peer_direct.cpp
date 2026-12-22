@@ -1,6 +1,7 @@
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
 
+#include "basalt/core/memcpy_batch.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -141,6 +142,7 @@ struct PeerDirect::Impl {
         c.last = s.last + l;
         c.done = done + (size_t) l * kPeerFlagStride;
         c.lost = s.lost;
+        c.arrive = s.arrive;
         c.layer = l;
         c.live = live ? 1 : 0;
         return c;
@@ -156,14 +158,15 @@ struct PeerDirect::Impl {
             for (int l : s.layers) {
                 const PeerChain c = chain_of(s, l, live);
                 peer_take(c, s.stream);
-                // the quantizer the host path's peer uses (its division is the IEEE one; native_quantize_q8_1's is fast-math, which
-                // rounds a few values of the row the other way): the rows are then bit for bit the host path's
-                bk::quantize_q8_1_rows(s.lat + (size_t) l * kPeerRows * LT, n, LT, s.exq, s.stream);
+                // the main card's quantizer (native_quantize_q8_1 is built with fast math, whose division rounds a few values of
+                // the row the other way from the plain kernel's): the rows are then bit for bit the main card's, and the host
+                // path's peer quantizes the same way (ExpertTierSpec::lead_quantizer)
+                bk::quantize_q8_1_rows(s.lat + (size_t) l * kPeerRows * LT, n, LT, s.exq, s.stream, /*lead_fm=*/true);
                 bk::moe_plan(s.ids + (size_t) l * kPeerPairs, n, k, E, s.tab + (size_t) l * E, s.ptr, s.start, s.ng, s.dst, s.tok,
                              s.stream);
                 bk::native_expert_grouped(L, s.ptr, s.start, s.ng, s.dst, s.tok, std::min(pairs, E), pairs, s.exq, s.scr, s.out,
                                           s.stream, std::min<int64_t>(pairs, core::policy::peer_groups(n)));
-                peer_return(c, s.out, rows, (size_t) pairs * LT * sizeof(float), main_dev, s.dev, s.stream);
+                peer_return(c, s.out, rows, s.dst, s.start, s.ng, pairs, LT, s.stream);
             }
         } catch (const std::exception& e) {
             bk::native_grouped_set_dependents(dep);
@@ -326,6 +329,20 @@ std::unique_ptr<PeerDirect> PeerDirect::make(core::ExpertTier& tier, const Geome
                 return nullptr;
             }
             (void) cudaGetLastError();
+        }
+        // The batched copy in the probe cannot run on the legacy null stream.
+        bool link_ok = false;
+        {
+            core::OnDevice on(p.main_dev);
+            link_ok = core::peer_copy_verified(s.dev, cudaStreamPerThread);
+        }
+        if (link_ok) {
+            core::OnDevice on(s.dev);
+            link_ok = core::peer_copy_verified(p.main_dev, cudaStreamPerThread);
+        }
+        if (!link_ok) {
+            why = "peer copy check failed between cards " + std::to_string(p.main_dev) + " and " + std::to_string(s.dev);
+            return nullptr;
         }
     }
     const size_t tab_n = (size_t) p.n_moe * p.E;

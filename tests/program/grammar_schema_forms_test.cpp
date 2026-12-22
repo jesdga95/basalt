@@ -118,6 +118,7 @@ void test_message_per_call_form() {
     f.param_close = "</p>\n";
     f.text_end = "</p>";
     f.trigger = "<fc>";
+    f.call_head = " to=";
     f.call_join = "<eom><start>to=";
     f.call_join_end = "<msg>";
     set_tool_form(f);
@@ -127,9 +128,16 @@ void test_message_per_call_form() {
     ToolGrammarOptions single;
     single.multiple_calls = false;
     auto one = Grammar::parse(tool_call_gbnf(tools, single, err), err);
+    ToolGrammarOptions head_multi;
+    head_multi.include_head = true;
+    auto g_head = Grammar::parse(tool_call_gbnf(tools, head_multi, err), err);
+    ToolGrammarOptions head_single;
+    head_single.multiple_calls = false;
+    head_single.include_head = true;
+    auto one_head = Grammar::parse(tool_call_gbnf(tools, head_single, err), err);
     set_tool_form(saved);
-    CHECK(g && one);
-    if (!g || !one) return;
+    CHECK(g && one && g_head && one_head);
+    if (!g || !one || !g_head || !one_head) return;
     const std::string fact5 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">5</p>\n</inv>\n</fc>";
     const std::string fact7 = "<fc>\n<inv name=\"fact\">\n<p name=\"n\">7</p>\n</inv>\n</fc>";
     const std::string ping = "<fc>\n<inv name=\"ping\">\n</inv>\n</fc>";
@@ -140,6 +148,64 @@ void test_message_per_call_form() {
     CHECK(!pre(g, fact5 + "<eom><start>to=ping<msg>" + fact7));      // the header names the call's tool
     CHECK(!pre(g, fact5 + "<eom><start>to=other"));                  // a tool of the request
     CHECK(ok(one, fact5) && !pre(one, fact5 + "<eom>"));              // parallel calls off: one call
+    CHECK(ok(g_head, " to=fact<msg>" + fact5));
+    CHECK(ok(g_head, " to=fact<msg>" + fact5 + "<eom><start>to=ping<msg>" + ping));
+    CHECK(!pre(g_head, " to=user<msg>hi"));
+    CHECK(!pre(g_head, " to=self<msg>plan"));
+    CHECK(!pre(g_head, " to=commentary<msg>wait"));
+    CHECK(!pre(g_head, " to=ping<msg>" + fact5));
+    CHECK(ok(one_head, " to=fact<msg>" + fact5) && !pre(one_head, " to=fact<msg>" + fact5 + "<eom>"));
+}
+
+// A reply of messages with their recipients in front: a JSON answer is held from its message's header on, the thinking
+// before it is free, and with tools a call is held from its own trigger on.
+void test_answer_header_form() {
+    const ToolForm saved = tool_form();
+    const ReplyForm saved_reply = reply_form();
+    ToolForm f;
+    f.call_open = "<fc>\n";
+    f.call_close = "</fc>";
+    f.fn_open = "<inv name=\"";
+    f.fn_mid = "\">\n";
+    f.fn_close = "</inv>\n";
+    f.param_open = "<p name=\"";
+    f.param_mid_text = f.param_mid_value = "\">";
+    f.param_close = "</p>\n";
+    f.text_end = "</p>";
+    f.trigger = "<fc>";
+    set_tool_form(f);
+    ReplyForm r;
+    r.answer_header = " to=user<msg>";
+    set_reply_form(r);
+    std::string err;
+    const std::string schema = R"("schema":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})";
+    const RequestGrammar plain = grammar_from_request("{\"kind\":\"json_schema\"," + schema + "}", err);
+    const RequestGrammar tools = grammar_from_request("{\"kind\":\"json_schema\"," + schema +
+                                                      R"(,"tools":[{"name":"ping"},{"name":"pong"}]})", err);
+    set_tool_form(saved);
+    set_reply_form(saved_reply);
+    CHECK(err.empty() && plain.grammar && tools.grammar);
+    if (!plain.grammar || !tools.grammar) return;
+    const auto run = [](const RequestGrammar& g, const std::string& text, bool& ends) {
+        GrammarState s(g.grammar, g.triggers);
+        for (char c : text)
+            if (!s.accept(std::string_view(&c, 1))) return false;
+        ends = s.active() && s.accepting();
+        return true;
+    };
+    const std::string think = " to=self<msg>{\"n\": is it 5?} <eom><start>assistant";
+    const std::string ping = "<fc>\n<inv name=\"ping\">\n</inv>\n</fc>";
+    bool ends = false;
+    for (const RequestGrammar* g : {&plain, &tools}) {
+        CHECK(g->triggers.lazy());
+        CHECK(run(*g, think + " to=user<msg>{\"n\": 5}", ends) && ends);
+        CHECK(run(*g, " to=user<msg>{\"n\": 5}", ends) && ends);        // thinking is not required
+        CHECK(!run(*g, think + " to=user<msg>The number", ends));          // the answer is the value alone
+        CHECK(!run(*g, think + " to=user<msg>{\"n\": 5} and more", ends));
+        CHECK(run(*g, think + " to=user<msg>{\"n\": ", ends) && !ends);
+    }
+    CHECK(run(tools, think + " to=ping<msg>" + ping, ends) && ends);
+    CHECK(!run(tools, think + " to=ping<msg><fc>\n<inv name=\"other", ends));
 }
 
 void test_shared_block_tool_form() {
@@ -660,5 +726,60 @@ void test_mixed_union_and_param_close_exclusion() {
     }
 
     set_tool_form(saved);
+
+    // Object-form tool_choice sets must_call / returns empty grammar for none, matching string forms.
+    {
+        const char* tools = R"("tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})";
+        auto req = [&](const char* choice) {
+            err.clear();
+            return grammar_from_request(std::string(R"({"kind":"tools","tool_choice":)") + choice + "," + tools, err);
+        };
+        auto s_auto = req(R"("auto")");
+        CHECK(s_auto.grammar && err.empty() && !s_auto.must_call);
+        auto o_auto = req(R"({"type":"auto"})");
+        CHECK(o_auto.grammar && err.empty() && !o_auto.must_call);
+        auto s_none = req(R"("none")");
+        CHECK(!s_none.grammar && err.empty());
+        auto o_none = req(R"({"type":"none"})");
+        CHECK(!o_none.grammar && err.empty());
+        auto s_req = req(R"("required")");
+        CHECK(s_req.grammar && err.empty() && s_req.must_call);
+        auto o_any = req(R"({"type":"any"})");
+        CHECK(o_any.grammar && err.empty() && o_any.must_call);
+        auto o_req = req(R"({"type":"required"})");
+        CHECK(o_req.grammar && err.empty() && o_req.must_call);
+        auto o_tool = req(R"({"type":"tool","name":"pong"})");
+        CHECK(o_tool.grammar && err.empty() && o_tool.must_call);
+        if (o_tool.grammar) {
+            GrammarState st(o_tool.grammar, o_tool.triggers);
+            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
+        }
+        auto o_fn = req(R"({"type":"function","function":{"name":"pong"}})");
+        CHECK(o_fn.grammar && err.empty() && o_fn.must_call);
+        if (o_fn.grammar) {
+            GrammarState st(o_fn.grammar, o_fn.triggers);
+            CHECK(!st.allows("<tool_call>\n<function=ping>") && st.allows("<tool_call>\n<function=pong>"));
+        }
+    }
+
+    // Negative maximum-only integer schemas forbid JSON leading zeros.
+    {
+        auto ok = [&](const char* schema, const char* text) {
+            err.clear();
+            auto g = Grammar::parse(json_schema_to_gbnf(schema, err), err);
+            if (!g) return false;
+            GrammarState st(g);
+            return st.accept(text) && st.accepting();
+        };
+        const char* max_neg5 = R"({"type":"integer","maximum":-5})";
+        for (const char* v : {"-5", "-10", "-999"}) CHECK(ok(max_neg5, v));
+        for (const char* v : {"-0", "-00", "-01", "-04", "-05", "-4", "5"}) CHECK(!ok(max_neg5, v));
+        const char* max_neg1 = R"({"type":"integer","maximum":-1})";
+        for (const char* v : {"-1", "-10"}) CHECK(ok(max_neg1, v));
+        for (const char* v : {"-0", "-01", "0"}) CHECK(!ok(max_neg1, v));
+        const char* max_neg25 = R"({"type":"integer","maximum":-25})";
+        for (const char* v : {"-25", "-100"}) CHECK(ok(max_neg25, v));
+        for (const char* v : {"-000", "-025", "-24"}) CHECK(!ok(max_neg25, v));
+    }
 }
 }  // namespace grammar_schema_test

@@ -71,6 +71,19 @@ int run_prompt_parts_test() {
               "the slot takes the checkpoint when it reaches it, mid-read or at the last token, and never without one");
     }
     {
+        using basalt::program::serve::lag_turn_checkpoint;
+        check(lag_turn_checkpoint(2060, 2060, 2061, 1),
+              "a one-row turn tail is read with the part before it when the checkpoint lags a row");
+        check(!lag_turn_checkpoint(2060, 2060, 2062, 1), "a tail longer than the lag stays its own part");
+        check(lag_turn_checkpoint(100, 100, 140, 40) && !lag_turn_checkpoint(100, 100, 141, 40),
+              "a turn tail fits the lag at the limit and not past it");
+        check(!lag_turn_checkpoint(100, 100, 100, 2048) && !lag_turn_checkpoint(100, 101, 101, 2048),
+              "a turn at the last token and an earlier stop keep their part");
+        check(!lag_turn_checkpoint(0, 0, 10, 2048) && !lag_turn_checkpoint(-1, -1, 10, 2048),
+              "the prompt's start or no turn checkpoint is no turn tail");
+        check(!lag_turn_checkpoint(100, 100, 101, 0), "a model without a checkpoint lag reads the tail as its own part");
+    }
+    {
         using Groups = std::vector<std::vector<size_t>>;
         struct Slot { int64_t p, pend_check; std::vector<int> pend; };
         std::vector<Slot> slots(8, Slot{8, 24, std::vector<int>(20)});
@@ -428,6 +441,65 @@ int run_prompt_parts_test() {
               "a turn token that opens the user's turn only: before a session model's last token");
         check(turn_boundary(ink, in, 0, kTurn, -1, false) == 32, "the same without a last-token read: before the last turn token");
         check(turn_boundary(ink, in, in - 1, kTurn, -1, true) == -1, "nothing past the resume: no checkpoint");
+        using basalt::program::serve::tail_role_boundary;
+        // two-token <turn><tail_role> opener
+        std::vector<int64_t> two;
+        turn(two, kSystem, 20);
+        turn(two, kUser, 20);
+        const int64_t two_tail = (int64_t) two.size();
+        turn(two, kSystem, 5);
+        const int64_t two_reply = (int64_t) two.size();
+        turn(two, kReply, 2);
+        check(tail_role_boundary(two, two_reply, 0, kTurn, kReply, kSystem) == two_tail,
+              "two-token tail role opener steps turn_at back before the tail turn");
+        // two-token template: bare tail_role_token in user prose must NOT match
+        std::vector<int64_t> prose;
+        turn(prose, kSystem, 10);
+        turn(prose, kUser, 5);
+        prose.push_back(kSystem);
+        prose.insert(prose.end(), 5, 7);
+        const int64_t prose_reply = (int64_t) prose.size();
+        turn(prose, kReply, 2);
+        check(tail_role_boundary(prose, prose_reply, 0, kTurn, kReply, kSystem) == prose_reply,
+              "two-token template ignores bare tail_role_token inside user prose");
+        // two-token template: leading [kTurn, kSystem] at index 0 with resume == 0 must not return 0
+        std::vector<int64_t> lead = {kTurn, kSystem, 7, 7, 7, kTurn, kReply};
+        check(tail_role_boundary(lead, 5, 0, kTurn, kReply, kSystem) == 5,
+              "two-token opener at index 0 with resume == 0 stays at turn_at");
+        // single-token <tail_role> opener (reply_role_token < 0) at exact distance 64
+        std::vector<int64_t> exact64(10, 7);
+        const int64_t exact64_tail = (int64_t) exact64.size();
+        exact64.push_back(999);
+        exact64.insert(exact64.end(), 63, 7);
+        const int64_t exact64_reply = (int64_t) exact64.size();
+        exact64.push_back(kTurn);
+        check(tail_role_boundary(exact64, exact64_reply, 0, kTurn, -1, 999) == exact64_tail,
+              "single-token tail role opener at exact distance 64 steps turn_at back");
+        // single-token <tail_role> opener at distance 65 must not match
+        std::vector<int64_t> far(10, 7);
+        far.push_back(999);
+        far.insert(far.end(), 64, 7);
+        const int64_t far_reply = (int64_t) far.size();
+        far.push_back(kTurn);
+        check(tail_role_boundary(far, far_reply, 0, kTurn, -1, 999) == far_reply,
+              "single-token tail role opener at distance 65 is ignored");
+        // single-token <tail_role> at index 0 with resume == 0 must stay at turn_at
+        std::vector<int64_t> single0 = {999, 7, 7, kTurn};
+        check(tail_role_boundary(single0, 3, 0, kTurn, -1, 999) == 3,
+              "single-token opener at index 0 with resume == 0 stays at turn_at");
+        // earlier turn_token stops the scan before an older single-token occurrence
+        std::vector<int64_t> blocked(10, 7);
+        blocked.push_back(999);
+        blocked.push_back(kTurn);
+        blocked.push_back(kUser);
+        blocked.insert(blocked.end(), 5, 7);
+        const int64_t blocked_reply = (int64_t) blocked.size();
+        blocked.push_back(kTurn);
+        check(tail_role_boundary(blocked, blocked_reply, 0, kTurn, -1, 999) == blocked_reply,
+              "a preceding turn_token stops the scan before an earlier tail_role_token");
+        // negative resume and out-of-range turn_at are clamped safely
+        check(tail_role_boundary(single0, 100, -5, kTurn, -1, 999) == 100,
+              "negative resume and turn_at > ids.size() are safe");
     }
     {
         using basalt::program::serve::idle_tail;

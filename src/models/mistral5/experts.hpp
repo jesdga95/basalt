@@ -24,7 +24,7 @@ class Mistral5Model;
 ///
 /// The tables follow the placement a window late: a window's choices go through the tier's lookups and promotions once
 /// the next window is launched (issue_copies, on the host while that window runs), the promotions' copies go out behind
-/// each layer's experts in that window (after the layer's recorded event) and land before the one after it, so no copy
+/// the last merge in each group of layers and land before the one after it, so no copy
 /// sits between two windows and a window never reads a slot being written. A prompt settles every copy first
 /// (prompt_begin).
 class TierExperts {
@@ -35,12 +35,18 @@ public:
 
     /// Some expert is (or may be) off the card: windows hand those pairs off and prompts stage them.
     bool off_card() const;
+    /// Every expert of every layer in the current tables resides on the main card.
+    bool all_on_card() const;
     /// Layer l's device table: n_expert blob addresses on the card, 0 off it.
     const unsigned long long* tab(int l) const;
 
+    /// The off-card tier's choice log doubles as the window router's output, rows * k IDs per layer.
+    int32_t* choices(int l, int rows) const;
+
     /// Before a window: the copies the one before carried land and the tables are written again (on `stream`) when the
-    /// placement moved. The doorbell's thread spins from here.
-    bool begin_window(cudaStream_t stream, std::string& err);
+    /// placement moved. A draft with its own unchanged layer can run while the copies finish. The doorbell's
+    /// thread spins from here.
+    bool begin_window(cudaStream_t stream, std::string& err, bool draft = false);
     /// After begin_window, when a second card can be reached card to card: has its chain for a window of `rows` rows queued
     /// (by a thread of its own, the launches may wait on the card), so the window's second-card pairs skip the host. Rows
     /// beyond kPeerRows, or no such card, leave the window on the doorbell.
@@ -49,19 +55,19 @@ public:
     /// to the second card that holds layer l's experts, when the window runs card to card.
     void peer_send(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     /// After layer l's router: the rows and choices of the pairs off the card to the host (`x` the experts' latent input
-    /// rows); and the window's choices into the log.
-    void ring(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
+    /// rows). The router has already written the choices into this layer's log.
+    void ring(int l, int rows, const float* x, cudaStream_t stream);
     /// A drafter's layer (no log, no CPU pool): only the pairs of the experts a second card holds go through the doorbell,
     /// and merge_peer lays their rows in; the rows of the others off the cards are left as they were (zeroed).
     bool peer() const;
     void ring_peer(int l, int rows, const float* x, const int32_t* ids, cudaStream_t stream);
     void merge_peer(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream);
-    /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the layer's event. While
+    /// After the card's own pairs: the host's rows of layer l into `out` (row r * k + slot); then the event if l ends a group. While
     /// it waits on the host, `warm_bytes` at `warm` (the next weights the window reads) come into L2.
-    void merge(int l, int rows, const int32_t* ids, float* out, cudaStream_t stream, const void* warm = nullptr,
+    void merge(int l, int rows, float* out, cudaStream_t stream, const void* warm = nullptr,
                size_t warm_bytes = 0);
     /// Once the window is launched: the window before's choices through the tier's lookups and promotions, then each
-    /// layer's queued copies go out behind its event.
+    /// layer's queued copies go out behind its group's event.
     void issue_copies();
     /// At the window's end (before its sync): the choices' log to the host, for the next window's issue_copies.
     void end_window(int rows, cudaStream_t stream);

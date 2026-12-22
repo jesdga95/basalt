@@ -1,5 +1,6 @@
 // src/kernels/cpu/expert_layout.cpp - the per-layer expert table.  See the header.
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/mxfp4_avx512.hpp"
 #include "basalt/kernels/cpu/neon.hpp"
 #include "basalt/platform/cpu.hpp"
 
@@ -7,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <vector>
 #include "basalt/platform/compiler.hpp"
 #include <sstream>
 
@@ -30,7 +32,7 @@ int cpu_isa_cap() { return 3; }   // no cap
 
 bool cpu_avx512_ok() {
     static const bool ok = [] {
-        if (cpu_isa_cap() < 3) return false;
+        if (cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;   // also requires FMA and F16C
         unsigned r[4] = {0, 0, 0, 0};
         auto cpuid = [&](unsigned leaf, unsigned sub) { platform::cpuid(leaf, sub, r); };
         cpuid(0, 0);
@@ -41,9 +43,12 @@ bool cpu_avx512_ok() {
         if ((xcr0 & 0xE6) != 0xE6) return false;          // the OS saves the AVX-512 state
         cpuid(7, 0);
         const unsigned ebx = r[1], ecx = r[2];
-        // F, BW, VL, VNNI, VBMI, and BMI2 (the i-quant rows' sign masks)
-        return ((ebx >> 16) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) && ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u) &&
-               ((ebx >> 8) & 1u);
+#if defined(BASALT_REQUIRE_AVX512CD)
+        if (!(ebx & (1u << 28))) return false;   // /arch:AVX512 also permits AVX512CD
+#endif
+        // F, DQ, BW, VL, VNNI, VBMI, and BMI2 (the i-quant rows' sign masks)
+        return ((ebx >> 16) & 1u) && ((ebx >> 17) & 1u) && ((ebx >> 30) & 1u) && ((ebx >> 31) & 1u) &&
+               ((ecx >> 11) & 1u) && ((ecx >> 1) & 1u) && ((ebx >> 8) & 1u);
     }();
     return ok;
 }
@@ -63,6 +68,19 @@ bool cpu_avx2_ok() {
         if ((xcr0 & 0x6) != 0x6) return false;            // the OS saves the SSE and AVX state
         cpuid(7, 0);
         return ((r[1] >> 5) & 1u) != 0;                    // AVX2
+    }();
+    return ok;
+}
+
+bool cpu_avx512_novbmi_ok() {
+    static const bool ok = [] {
+        if (cpu_isa_cap() < 3 || !cpu_avx2_ok()) return false;
+        if ((platform::xgetbv0() & 0xE6) != 0xE6) return false;
+        unsigned r[4] = {};
+        platform::cpuid(7, 0, r);
+        // F, DQ, CD, BW, VL, VNNI and BMI2; CD also covers MSVC's /arch:AVX512.
+        constexpr unsigned ebx_required = (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31) | (1u << 8);
+        return (r[1] & ebx_required) == ebx_required && (r[2] & (1u << 11)) != 0;
     }();
     return ok;
 }
@@ -347,6 +365,84 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     L.total = at;
     g_layout = L;
     return true;
+}
+
+static bool can_halve_ff() {
+    if (!g_layout.native || g_layout.fmt.empty()) return false;
+    for (const auto& f : g_layout.fmt) {
+        if (f.gu_type != 40 || f.up_type != 40 || f.d_type != 40) return false;
+        if (f.n_embd != 2048 || f.n_ff != 512) return false;
+        if (f.tail != 16) return false;
+    }
+    return true;
+}
+
+bool expert_layout_halve_ff(std::string& err) {
+    if (!can_halve_ff()) {
+        err = "the experts are not all NVFP4 2048 x 512, the only experts it splits";
+        return false;
+    }
+    ExpertLayout L = g_layout;
+    L.max_blob = 0;
+    uint64_t at = 0;
+    const uint64_t ne = (uint64_t) L.n_expert;
+    for (int64_t l = 0; l < L.n_layers; ++l) {
+        const auto& old = g_layout.fmt[(size_t) l];
+        NativeFmt f;
+        if (!native_fmt(old.gu_type, old.d_type, old.n_embd, old.n_ff / 2, f, err, old.swiglu_limit, old.up_type))
+            return false;
+        L.fmt[(size_t) l] = f;
+        L.offset[(size_t) l] = at;
+        L.bytes[(size_t) l] = f.bytes;
+        if (f.bytes > L.max_blob) L.max_blob = f.bytes;
+        at += f.bytes * ne;
+    }
+    L.total = at;
+    g_layout = std::move(L);
+    return true;
+}
+
+// ---- the column-major MXFP4 W_down (mxfp4_avx512.hpp): plain bytes, so every build has it ----
+bool mxfp4_sparse_down_fits(int n_embd, int n_ff) noexcept {
+    constexpr int kMaxN = 16384;   // the sparse rows' per-token column masks
+    return n_embd > 0 && n_ff > 0 && n_embd % 64 == 0 && n_ff % 32 == 0 && n_embd <= kMaxN && n_ff <= kMaxN;
+}
+
+void mxfp4_permute_down_colmajor(uint8_t* down_blob, int n_embd, int n_ff) {
+    if (!down_blob || !mxfp4_sparse_down_fits(n_embd, n_ff)) return;
+    const int n_groups = n_ff / 32;
+    const int n_chunks = n_embd / 64;
+    const size_t total = (size_t) n_embd * (size_t) n_groups * 17u;
+    thread_local std::vector<uint8_t> tmp;
+    if (tmp.size() < total) tmp.resize(total);
+    std::memcpy(tmp.data(), down_blob, total);
+
+    const uint8_t* src = tmp.data();
+    const size_t group_bytes = (size_t) n_embd * 17u;
+    const size_t col_stride = (size_t) (n_embd >> 1);
+    const size_t row_bytes = (size_t) n_groups * 17u;
+    for (int cg = 0; cg < n_groups; ++cg) {
+        uint8_t* g_dst = down_blob + (size_t) cg * group_bytes;
+        uint8_t* cols = g_dst + (size_t) n_embd;
+        for (int r = 0; r < n_embd; ++r) g_dst[r] = src[(size_t) r * row_bytes + (size_t) cg * 17u];
+        for (int ch = 0; ch < n_chunks; ++ch) {
+            const int r_lo_base = ch * 64;
+            const int r_hi_base = r_lo_base + 32;
+            const size_t ch_off = (size_t) ch * 32u;
+            for (int k = 0; k < 32; ++k) {
+                // block byte m holds column m (low nibble) and column m + 16 (high nibble)
+                const uint8_t* b_lo = src + (size_t) (r_lo_base + k) * row_bytes + (size_t) cg * 17u + 1u;
+                const uint8_t* b_hi = src + (size_t) (r_hi_base + k) * row_bytes + (size_t) cg * 17u + 1u;
+                for (int m = 0; m < 16; ++m) {
+                    const uint8_t vlo = b_lo[m];
+                    const uint8_t vhi = b_hi[m];
+                    cols[(size_t) m * col_stride + ch_off + (size_t) k] = (uint8_t) ((vlo & 0x0Fu) | ((vhi & 0x0Fu) << 4));
+                    cols[(size_t) (m + 16) * col_stride + ch_off + (size_t) k] =
+                        (uint8_t) (((vlo >> 4) & 0x0Fu) | (vhi & 0xF0u));
+                }
+            }
+        }
+    }
 }
 
 }  // namespace basalt::kernels::cpu

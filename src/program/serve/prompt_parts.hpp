@@ -18,6 +18,13 @@ inline bool fold_turn_prefix(int64_t at, int64_t to, int64_t turn, int64_t limit
     return slots > 1 && another_request && at == 0 && to == turn && to > 0 && to <= limit;
 }
 
+/// Whether a part that would stop at `turn` reads on to the prompt's last token `last` with the checkpoint saved at `turn`
+/// afterwards: the model's running state stays valid at `turn` up to `lag` rows past it, so the rows after it need no part
+/// of their own (a short one runs the prompt path on its own).
+inline bool lag_turn_checkpoint(int64_t to, int64_t turn, int64_t last, int64_t lag) {
+    return to == turn && turn > 0 && turn < last && last - turn <= lag;
+}
+
 /// Forced rows stop exactly at the turn checkpoint, then go on up to the last prompt token.
 inline int folded_prompt_rows(int64_t pos, int64_t pending, int64_t checkpoint, int width) {
     if (checkpoint > pos) pending = std::min(pending, checkpoint - pos);
@@ -193,6 +200,31 @@ struct SlotStart {
     const Checkpoint* at = nullptr;
     const std::vector<Checkpoint>* chain = nullptr;
 };
+
+/// (opt-in) a short turn of `--tail-role-token`'s role right before `turn_at` stays out of the checkpoint.
+/// Two-token opener templates (`reply_role_token >= 0`) match `<turn_token><tail_role_token>`; single-token opener
+/// templates (`reply_role_token < 0`) match `<tail_role_token>` within 64 tokens before `turn_at`.
+inline int64_t tail_role_boundary(const std::vector<int64_t>& ids, int64_t turn_at, int64_t resume,
+                                  int64_t turn_token, int64_t reply_role_token, int64_t tail_role_token) {
+    if (turn_at <= 0 || tail_role_token < 0) return turn_at;
+    const int64_t lim = std::min<int64_t>(turn_at, (int64_t) ids.size());
+    const int64_t floor = std::max<int64_t>(0, resume);
+    if (turn_token >= 0 && reply_role_token >= 0) {
+        for (int64_t i = lim - 1; i > floor; --i) {
+            if (ids[(size_t) i] == turn_token) {
+                if (i + 1 < lim && ids[(size_t) i + 1] == tail_role_token) return i;
+                break;
+            }
+        }
+        return turn_at;
+    }
+    const int64_t min_single = std::max<int64_t>(floor + 1, lim - 64);
+    for (int64_t i = lim - 1; i >= min_single; --i) {
+        if (turn_token >= 0 && ids[(size_t) i] == turn_token) break;
+        if (ids[(size_t) i] == tail_role_token) return i;
+    }
+    return turn_at;
+}
 
 /// The longest start of the prompt past `floor` tokens that a slot other than `own` holds with the request's control
 /// vector `cvec`: a checkpoint of a slot that decodes or keeps its conversation (the cells below a checkpoint never

@@ -2,6 +2,7 @@
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
+#include "basalt/models/qwen4exp/decode/series.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
 #include <utility>
@@ -64,7 +65,9 @@ void Session::reset() {
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int Session::round_rows(int slots) const {
     if (e_.ver.zero_doorbell()) {
-        const int b = batch_rows(), want = slots * max_window();
+        // Budget for lookup proposals up to the per-segment limit. The planner packs only the
+        // rows actually proposed, so a neural-only round still uses the drafter's block width.
+        const int b = batch_rows(), want = slots * std::min(max_lookup_window(), basalt::kernels::kSegMaxT);
         return b > 0 && want >= 2 * b ? want / b * b : b;
     }
     const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyHostPlanRows;
@@ -96,11 +99,56 @@ int Session::batch_capacity() const {
     if (e_.solo() || e_.turns) return 0;
     return std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t());
 }
-int Session::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+// A one-card DFlash start can reserve more verifier rows than the block supplies.
+// Ordinary decoding keeps its block width. The shared lookup policy uses the extra
+// rows only for greedy, unconstrained proposals.
+int Session::max_window() const {
+    const int capacity = max_lookup_window();
+    if (e_.wide_lookup())
+        return std::min(capacity, e_.dflash2.config().block);
+    return capacity;
+}
+
+bool Session::skip_draft_for_series(int rows) const {
+    return rows > max_window() && rows == max_lookup_window();
+}
+
+int Session::max_lookup_window() const {
+    // Request storage must fit the widest round even if several slots were active at admission.
+    if (e_.solo()) return e_.mtp_on || e_.df_on ? e_.S : 1;
+    return e_.batch_spec ? std::min(e_.S, e_.ver.solo_max_t()) : 1;
+}
+
+int Session::solo_series_rows(const SeriesHistory& h) const {
+    if (!e_.ver.series_rows() || !h.solo_windows) return 0;
+    if (!e_.solo_allowed() || !e_.solo_bound_ || e_.solo_b_ != b_) return 0;
+    // A shared round breaks the solo run. A short tail cannot amortize another graph.
+    const bool peer = e_.peer.valid();
+    if ((!peer || h.solo_windows != h.windows) && !series::ready(h.solo_windows, h.offered, h.accepted)) return 0;
+    if (e_.batch_adapt && e_.o.adapt_every > 0) {
+        // Count only earlier requests for a peer. Widening partway through the initial tier
+        // placement leaves fewer ranking rounds for the next request. A single card instead
+        // learns each request's own working set over its consecutive solo windows.
+        const int64_t rounds = peer ? prior_rounds_ : h.solo_windows / e_.o.adapt_every;
+        const int64_t off_gpu = e_.g.n_layers * e_.g.n_expert - e_.gpu_slots();
+        if (!series::cache_ready(rounds, off_gpu, e_.o.adapt_swaps)) return 0;
+    }
+    return e_.ver.series_rows();
+}
+
+int Session::window_limit(int64_t) const {
+    // The first window may fall back to a segment if the slot cannot bind its solo graphs.
+    // Only an already bound slot can use the extra rows, and only while it runs alone.
+    if (e_.solo() || e_.S <= basalt::kernels::kSegMaxT) return 0;
+    return e_.solo_allowed() && e_.solo_bound_ && e_.solo_b_ == b_ ? 0 : basalt::kernels::kSegMaxT;
+}
+
 // fold short prompts (<= kWindowReadMax) into batched decode windows when dflash2 handles the drafter context in
 // decode_kept (mtp/dmtp require slot_read's prefill/begin_request path; solo, turns and --short-read 0 stay on slot_read)
 int Session::prompt_fold_window() const {
-    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec ? e_.S : 1;
+    return !e_.solo() && !e_.turns && e_.o.short_read > 0 && e_.df_on && !e_.mtp_on && e_.batch_spec
+               ? std::min(e_.S, basalt::kernels::kSegMaxT)
+               : 1;
 }
 int64_t Session::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& Session::batch_shared() { return e_.slot_shared; }
@@ -616,6 +664,12 @@ void Session::kv_trim(int64_t positions) {
 
 std::string Session::kv_pool_line() const { return e_.kv_line(b_); }
 
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->e_ != &e_) return -1;
+    return e_.slot_kv_fits_after(b_, positions, other->b_);
+}
+
 std::vector<Session::CardKv> Session::kv_by_card() const { return e_.slot_kv_by_card(b_); }
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const { return e_.kv_unmapped_by_card(); }
@@ -653,6 +707,21 @@ size_t Session::cells_capture_bytes(int64_t positions, const basalt::core::Conve
     size_t i = 0;
     for (size_t k = 0; k <= e_.stages.size(); ++k) {
         const auto& u = e_.stage_state(k, b_);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
+            if (i >= reuse->kv.size()) return SIZE_MAX;
+            const auto& st = u.qsa_states[u.qsa_ord0 + j];
+            size_t peak = 0;
+            std::string err;
+            if (!basalt::core::conversation_kv_capture_bytes(reuse->kv[i], st, e_.g, positions, true, peak, err, reuse->unchanged_tokens > 0))
+                return SIZE_MAX;
+            const size_t fresh = basalt::core::conversation_kv_bytes(st, e_.g, positions, true);
+            const size_t extra = peak > fresh ? peak - fresh : 0;
+            if (extra > SIZE_MAX - bytes) return SIZE_MAX;
+            bytes += extra;
+        }
+    }
+    if (e_.tp.active) {
+        const auto& u = e_.tp_slot_state(b_);
         for (int64_t j = 0; j < u.qsa_alloc; ++j, ++i) {
             if (i >= reuse->kv.size()) return SIZE_MAX;
             const auto& st = u.qsa_states[u.qsa_ord0 + j];
@@ -725,7 +794,7 @@ Result Session::copy_cells_from(basalt::model::ModelSession& from, int64_t posit
 }
 
 int64_t Session::idle_copy_limit() const {
-    if (!copies_cells() || e_.multi_gpu || !e_.stages.empty() || e_.df_on || e_.dm_on || e_.peer.valid() ||
+    if (!copies_cells() || e_.multi_gpu || e_.tp.active || !e_.stages.empty() || e_.df_on || e_.dm_on || e_.peer.valid() ||
         !e_.xpeers.empty() || !e_.batch_spec || !e_.mtp_on || e_.o.kv != "int8") return 0;
     return e_.o.short_read;
 }
@@ -758,8 +827,8 @@ Result Session::copy_idle_end(basalt::model::ModelSession& from, int64_t positio
     return r;
 }
 
-// a layer split's later stages hold cells these do not reach
-bool Session::streams_cells() const { return e_.n_stages <= 1; }
+// a layer split's later stages or TP=2 rank 1 hold cells these do not reach
+bool Session::streams_cells() const { return e_.n_stages <= 1 && !e_.tp.active; }
 
 Result Session::cells_source(std::vector<basalt::core::ConversationKvSource>& kv, int64_t positions) {
     std::string err;
@@ -842,6 +911,7 @@ Result Session::prefill_chunk(const basalt::model::PrefillRequest& r) {
 }
 
 void Session::end_prompt() {
+    prior_rounds_ = e_.ba_rounds;
     if (!reading_) return;
     reading_ = false;
     std::string err;
