@@ -201,7 +201,18 @@ int Engine::init_verify() {
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), err, std::min(o.spec, (int) basalt::kernels::kSegMaxT), o.batch > 1 ? std::min(o.spec, (int) basalt::kernels::kSegMaxT) : std::min(o.spec, (int) basalt::kernels::kVerifySegMaxT)) ||
+    // A lone active slot can bind the solo graphs even on a multi-slot server. Batched commits
+    // still use the segmented kernels, whose per-slot bound is independent of the solo width.
+    const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
+    const int single = o.batch > 1 && !wide_lookup() ? segment : std::min(o.spec, basalt::kernels::kVerifySegMaxT);
+    // Borrow rows already provisioned for batch decode. Keep the MTP buffers and ordinary windows at --spec.
+    using basalt::program::GpuMode;
+    if (o.serve && o.batch > 1 && mtp_on && !dm_on && !df_on && o.suffix_draft > 0 &&
+        o.spec == basalt::kernels::kGlueMaxT && (o.mtp_max_t == 0 || o.mtp_max_t == o.spec) &&
+        (o.gpus.mode == GpuMode::One || o.gpus.mode == GpuMode::Peer) && o.kv_disk.empty() && !o.kv_resident)
+        ver.enable_series();
+    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o),
+                  err, segment, single) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
         (df_on && !dflash2.bind(multi_gpu ? &mtp_head : &native_head, n_vocab, err)) ||
         (dm_on && !dmtp.bind(&native_head, n_vocab, err))) {

@@ -649,7 +649,11 @@ struct StripeCost {
     double one_ns, full_ns;
 };
 constexpr StripeCost kStripes[] = {{8, 2, 463, 621}, {16, 2, 486, 812}, {32, 2, 530, 912}, {64, 1, 884, 884}};
-int pick_stripe(int v_heads, int sms) {
+int pick_stripe(int v_heads, int sms, bool bf16) {
+    // For 32 BF16 value heads, prefer one 64-column block per SM to a partial second
+    // row of 32-column blocks. The paired blocks set the finish time of the whole wave,
+    // which the linear interpolation below underestimates.
+    if (bf16 && v_heads == 32 && v_heads * (S / 64) <= sms && sms < v_heads * (S / 32)) return 64;
     int best = 64;
     double lowest = 1e300;
     for (const StripeCost& c : kStripes) {
@@ -732,7 +736,7 @@ void recurrence_impl(float* state, float* history, const In* qkv, const float* c
             cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
             sms[dev].store(n, std::memory_order_relaxed);
         }
-        switch (pick_stripe(HV, n)) {
+        switch (pick_stripe(HV, n, sizeof(In) == 2)) {
         case 8: launch_chunk<In, HK, HV, 8>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
         case 16: launch_chunk<In, HK, HV, 16>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;
         case 32: launch_chunk<In, HK, HV, 32>(state, history, qkv, conv_w, qk, ctl, y, (int) T, dev, s); break;

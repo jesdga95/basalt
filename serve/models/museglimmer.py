@@ -155,8 +155,19 @@ class GlimmerParser:
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict) and t.get("name")}
         self.recipient = ""
+        self.json_answer = False            # a JSON format: the answer is the value alone, so an update is not part of it
         self._prev_word = False
+        self.header_prefix = ""   # the initial prompt already ends in <|start|>assistant
         self._reset_call()
+
+    def message_prefix(self) -> str:
+        """Finish a truncated header before inserting the required tool recipient."""
+        if not self.buf:
+            return self.header_prefix
+        if ROLE.startswith(self.buf):
+            return ROLE[len(self.buf):]
+        # A recipient was already started. Close its empty message and open a fresh one for the call.
+        return MESSAGE + EOM + START + ROLE
 
     def _reset_call(self) -> None:
         self.sub = "between"
@@ -218,11 +229,13 @@ class GlimmerParser:
             out.append(Event("content", self.buf[:i]))
         self.buf, self.state = self.buf[i + n:], "header"
         self._reset_call()
+        self.header_prefix = START + ROLE
         return True
 
     def _header(self, out: list) -> bool:
         b = self.buf
         if b.startswith(M_START):
+            self.header_prefix = ROLE
             self.buf = b[1:]
             return True
         at = b.find(M_MESSAGE)
@@ -240,7 +253,7 @@ class GlimmerParser:
         self.buf = b[at + 1:]
         self.recipient = recipient
         self._prev_word = False
-        if recipient == "self":
+        if recipient == "self" or recipient == "commentary" and self.json_answer:
             self.state = "reasoning"
         elif recipient in ("user", "commentary", "") or not self.tools:
             self.state = "content"
@@ -272,6 +285,7 @@ class GlimmerParser:
             if i:
                 out.append(Event(kind, self.buf[:i].replace(M_MESSAGE, MESSAGE)))
             self.buf, self.state, self._prev_word = self.buf[i + n:], "header", False
+            self.header_prefix = START + ROLE
             return True
         keep = _bare_tail(self.buf, self._prev_word)
         if len(self.buf) > keep:
@@ -302,6 +316,7 @@ class GlimmerParser:
             self._emit_calls(out, self.buf[:i].replace(M_MESSAGE, MESSAGE))
             self.buf, self.state = self.buf[i + n:], "header"
             self._reset_call()
+            self.header_prefix = START + ROLE
             return True
 
         if self.sub == "value":
@@ -568,6 +583,11 @@ class MuseGlimmer(Dialect):
 
     def parser(self, thinking, tools, stream_tools=True):
         return GlimmerParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
+        parser = self.parser(thinking, tools, stream_tools=stream_tools)
+        parser.json_answer = isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object")
+        return parser
 
     def literal_tags(self, controls):
         # the template breaks "<|", "<image>" and "<video>" in every text ("< |", "< video>") to keep it from reading as

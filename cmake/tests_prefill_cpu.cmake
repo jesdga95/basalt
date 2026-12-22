@@ -118,7 +118,8 @@ if(BUILD_TESTING)
   add_executable(prefill_hc_up_mix_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_test.cpp)
   target_link_libraries(prefill_hc_up_mix_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_hc_up_mix_test COMMAND prefill_hc_up_mix_test --no-bench)
-  set_tests_properties(prefill_hc_up_mix_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  basalt_gpu_test(NAME prefill_hc_up_mix_a3b_test COMMAND prefill_hc_up_mix_test --a3b --no-bench)
+  set_tests_properties(prefill_hc_up_mix_test prefill_hc_up_mix_a3b_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the hc up product on 8-bit rows (FP8 and int8) fused with the mix, against a double-precision reference
   add_executable(prefill_hc_up_mix_q_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_q_test.cpp)
   target_link_libraries(prefill_hc_up_mix_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -153,7 +154,8 @@ if(BUILD_TESTING)
     tests/kernels/native_expert_parity_cpu.cpp
     tests/kernels/native_expert_parity_gpu_pair.cpp
     tests/kernels/native_expert_parity_mxfp4.cpp
-    tests/kernels/native_expert_parity_gateless.cpp)
+    tests/kernels/native_expert_parity_gateless.cpp
+    tests/kernels/native_expert_parity_lead_peer.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   if(BASALT_BUILD_BENCH)
@@ -244,6 +246,9 @@ if(BUILD_TESTING)
   # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
   basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
   basalt_gpu_test(NAME native_expert_parity_gateless COMMAND native_expert_parity --gateless)   # gateless squared-ReLU MXFP4 experts, CPU tier and GPU
+  # a second card's activation quantizer against the main card's, and the expert's rows from each
+  basalt_gpu_test(NAME native_expert_parity_lead_peer COMMAND native_expert_parity --lead-peer)
+  set_tests_properties(native_expert_parity_lead_peer PROPERTIES TIMEOUT 300)
   # the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
   basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
   # MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert
