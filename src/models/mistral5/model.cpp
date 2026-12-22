@@ -100,7 +100,15 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.single_context = z.cells + (uint64_t) z.slots * state_bytes(g, mtp, z.verify_rows);
     if (z.slots > 1 || req.kv_floor != 0) {
         const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-        if (gran != 0) z.pool_pages = kv_floor_shape(g, kv, mtp, z.verify_rows, context, z.slots, gran).plan.bytes(core::kKvFloorFull);
+        if (gran != 0) {
+            z.pool_pages = kv_floor_shape(g, kv, mtp, z.verify_rows, context, z.slots, gran).plan.bytes(core::kKvFloorFull);
+        } else {
+            // Without virtual memory management every session backs its whole context at once, so the pool
+            // and the need count one whole context per slot instead of one shared conversation.
+            const uint64_t per_context = cell_bytes(g, kv, mtp) * (uint64_t) context;
+            z.pool = (uint64_t) z.slots * (per_context + state) + slot_padding;
+            z.need += (uint64_t) (z.slots - 1) * per_context;
+        }
     }
     return z;
 }
