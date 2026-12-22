@@ -5,6 +5,7 @@
 //     with fused output Hadamard-128 * svh epilogue reusing dead K-loop SMEM (zero extra global round-trip)
 //   - Fused FP32 RMS norm + gate/up input Hadamard-128 + MXFP8 quantization (zero [M][E] normed FP32 write/read)
 //   - SwiGLU + fused down input Hadamard-128 + MXFP8 quantization
+#include "stq_dense_internal.cuh"
 #include "stq_prompt_internal.cuh"
 
 #include "basalt/kernels/pdl.hpp"
@@ -801,11 +802,7 @@ int max_strip_rows_for(size_t free_bytes, int K, int n_mat, int cap_rows) {
 int pick_strip_rows(size_t free_bytes, int K, int total, int M) {
     const int fit = max_strip_rows_for(free_bytes, K, 1, total);
     if (M <= kTmMinRows || fit < 2 * kTmBR) return std::min(fit, StqPromptScratch::kStripRows);
-    static const int sms = [] {
-        int dev = 0, n = 0;
-        cudaGetDevice(&dev);
-        return cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && n > 0 ? n : 1;
-    }();
+    const int sms = current_device_sm_count();
     const int tok = (M + kTmBT - 1) / kTmBT, all = (total + kTmBR - 1) / kTmBR;
     const auto rounds = [&](int t) { return (t * tok + sms - 1) / sms; };
     int best = 1, best_rounds = all * rounds(1);
