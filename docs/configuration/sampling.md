@@ -11,7 +11,7 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
-| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4 and Flash-Next each request keeps its own map, including when several requests decode together. |
+| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4, Flash-Next and Gemma 4 each request keeps its own map, including when several requests decode together. |
 | `top_p` | (0, 1] | Keep the smallest set reaching this probability. `1` is off. |
 | `top_k` | integer >= -1 | Keep the K likeliest tokens. `0` or `-1` is off. |
 | `min_p` | [0, 1] | Drop tokens below `min_p` times the top token's probability. |
@@ -45,6 +45,10 @@ its own system turn after the effort/tools turn when none leads); off by default
 `terse` option (config `"terse": true`, `--terse`) makes it the default for requests that set no `terse` switch.
 Turning it on, or changing it within a conversation, changes the first system turn, so a stored conversation or its
 checkpoint misses once and the prompt is read again.
+
+When the server closes the thinking itself, the usage says why in `reasoning_wrap_up`: `budget` (the token budget was reached) or
+`loop` (a repeated token or code block). It is in `usage.completion_tokens_details` on the chat endpoint, in `usage.output_tokens_details` on
+`/v1/responses` and in `usage` on the Messages endpoint, and is absent when the thinking ended on its own. It adds no text to the reply.
 
 A conversation whose last message is the assistant's own text (no tool calls), with thinking off, is a prefill: the reply goes on
 from that text, as llama.cpp's server and Anthropic's Messages API continue it. With thinking on, or on a template whose thinking
