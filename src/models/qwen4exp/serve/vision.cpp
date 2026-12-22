@@ -262,8 +262,9 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
 
 // ---- the encoder
 
-// Tensor mode keeps both halves of every expert resident. Sample the second card after the last startup allocation.
-void Engine::state_tp_vision_room() const {
+// Tensor mode keeps both halves of every expert resident, so an image is read in the second card's free VRAM. The limit
+// is taken once, after the last startup allocation: an image keeps its size, and so its rows, between a conversation's turns.
+void Engine::size_tp_vision() {
     if (!tp.active || !o.vision_in_engine) return;
     const basalt::core::OnDevice on_vis(tp.dev);
     size_t free_b = 0, total_b = 0;
@@ -273,20 +274,24 @@ void Engine::state_tp_vision_room() const {
                           cudaGetErrorString(status));
         return;
     }
+    constexpr size_t kSpare = (size_t) 128 << 20;   // left for what requests allocate on the card
+    const size_t room = free_b > kSpare ? free_b - kSpare : 0;
     const auto geo = vision_geometry();
     const auto bytes = [&](int tokens) { return vis_enc.arena_bytes(tokens); };
-    const int fit = tensor_image_tokens(free_b, geo.min_tokens, geo.max_tokens, bytes);
+    const int fit = tensor_image_tokens(room, geo.min_tokens, geo.max_tokens, bytes);
     if (fit == geo.max_tokens) return;
     if (!fit) {
-        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB free at startup, even a %d-token "
+        basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB for images, even a %d-token "
                           "image needs %zu MiB. Lower --max-running or --max-context",
-                          tp.dev, free_b >> 20, geo.min_tokens, bytes(geo.min_tokens) >> 20);
+                          tp.dev, room >> 20, geo.min_tokens, bytes(geo.min_tokens) >> 20);
         return;
     }
+    vis_max_tokens = fit;
     const int side = (int) std::sqrt((double) fit) * geo.patch * geo.merge;
-    basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB free at startup, %zu MiB needed for "
-                      "%d image tokens. Estimated limit %d tokens (%dx%d square). Lower --max-running or --max-context",
-                      tp.dev, free_b >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit, side, side);
+    basalt::log::warn("basalt serve", "TP=2 dynamic vision: CUDA%d has %zu MiB for images, %zu MiB needed for "
+                      "%d image tokens. Larger images are scaled to %d tokens (%dx%d square). Lower --max-running or "
+                      "--max-context for more",
+                      tp.dev, room >> 20, bytes(geo.max_tokens) >> 20, geo.max_tokens, fit, side, side);
 }
 
 // Outside tensor mode the encoder works in the last slots of the expert cache: the experts there are marked
@@ -470,7 +475,7 @@ Result Session::encode_image(const uint8_t* data, size_t bytes, std::vector<floa
     basalt::vision::Image img;
     std::string err;
     if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
-    const basalt::vision::Geometry geo = vision_geometry();
+    const basalt::vision::Geometry geo = image_geometry(vision_geometry(), e_.vis_max_tokens);
     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
     basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);
