@@ -805,11 +805,10 @@ a.tot { color: inherit; text-decoration: none; }
 /* wide: the drawer takes the whole page between the top bar and the footer, so navigation stays; the layout switches at once and
    only the contents fade in (chat.js adds .swap). Messages and composer sit in one centred column, code and tables use all of it. */
 @media (min-width: 421px) {
-  #chat.wide { --chg: max(16px, calc((100% - 1040px) / 2)); left: 0; width: auto; max-width: none; border-left: 0; box-shadow: none; }
+  #chat.wide { --chg: max(16px, calc((100% - 820px) / 2)); left: 0; width: auto; max-width: none; border-left: 0; box-shadow: none; }
   #chat.wide .chd, #chat.wide .clog, #chat.wide .cin, #chat.wide .copt { padding-inline: var(--chg); }
   #chat.wide .cm.a { max-width: 100%; }
   #chat.wide .cm.u { max-width: min(88%, 760px); }
-  #chat.wide .bb :is(p, ul, ol, blockquote, .hd, .tb, .wtx) { max-width: 78ch; }
   #chat.wide .buddy { right: calc(var(--chg) + 12px); }
   #chat.swap .clog, #chat.swap .cin, #chat.swap .copt { animation: chswap .16s ease-out; }
 }

@@ -27,7 +27,7 @@ benchmark run as the way to help without money. It never opens by itself.
 Chat in the top bar opens a drawer on the right, a test bench for the loaded model: one conversation, streamed from
 `POST /v1/chat/completions`. Enter sends, Shift+Enter starts a new line, Stop ends a reply, `+` starts a new chat and the
 button beside it expands the drawer to the whole page between the top bar and the footer and back. Wide keeps the messages and
-the composer in one centred column, with code and tables using all of it. Escape leaves the wide window first and closes the
+the composer in one centred column about 820 px wide, where text, code and tables share the same edges. Escape leaves the wide window first and closes the
 drawer second. On a phone the drawer already fills the window, so there is no button. The conversation, the wide window and both
 toggles are kept for the browser tab, so a reload keeps them and a new tab starts fresh.
 
