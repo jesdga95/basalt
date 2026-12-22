@@ -440,6 +440,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         finally:
                             try:
                                 gen.close()             # STOP and drain to this request's DONE under the fifo
+                            except EngineError as e:
+                                if not leaving and not cancel.is_set():
+                                    finish = "error"
+                                    print(f"[server] error: engine reported {e}", flush=True)
+                                    raise
                             except EngineSilent as e:   # the STOP was never acknowledged
                                 finish = "error"
                                 self._say_died(e)

@@ -5,7 +5,7 @@ import queue
 import time
 
 from serve.api.logprobs import parse_line as logprob_line, token as logprob_token
-from serve.engine.errors import EngineDied, EngineError
+from serve.engine.errors import EngineDied
 from serve.engine.process_control import DeadlinePassed, ProgressDeadline, ProgressPump, _NO_LINE
 from serve.prompt import PromptText, room_error
 
@@ -393,6 +393,8 @@ class EngineBatch:
                             sync_resume(admit0)
                         self._note_first_reused(first, last0)
                         phase = "slot" if cont else "none"
+                        # Count this admission's T before another request takes the control channel.
+                        received = len(out) - admit0 + len(pending)
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -448,6 +450,7 @@ class EngineBatch:
                     if line.startswith("BT "):
                         f = line.split()
                         tokens = f[2:]
+                        received += len(tokens)   # the consumer can close partway through this window
                         clock.window(len(tokens))           # a window with tokens: genuine progress
                         self._count_window(len(tokens))
                         lps, slot_lp[:] = list(slot_lp), []
@@ -469,16 +472,7 @@ class EngineBatch:
                         f = line.split()
                         self._note_bdone(slot, f)
                         self._bdone_last(f)
-                        # BDONE includes the admission's token, if any. The control channel may already
-                        # belong to another request, so count from this BGEN, including any T before BADM.
-                        received = len(out) - admit0
-                        if len(f) < 4 or not f[2].isdigit():
-                            raise EngineError(f"slot {slot} sent an invalid BDONE")
-                        if not cancel.is_set() and f[3] not in ("error", "room"):
-                            if int(f[2]) != received:
-                                raise EngineError(f"slot {slot} ended with {f[3]} after {f[2]} tokens, received {received}")
-                            if f[3] == "cancel" and not (stop_sent or going_solo):
-                                raise EngineError(f"slot {slot} cancelled without BSTOP after {received} tokens")
+                        self._check_bdone(slot, f, received, cancel.is_set(), stop_sent or going_solo)
                         # the slot holds the prompt and every token fed (all but the last)
                         self._hold(slot, size() + received - 1 if received else 0, cancelled=cancel.is_set())
                         note(slot)
@@ -518,6 +512,8 @@ class EngineBatch:
                     admit_line = self._drain_control(("BADM", "BWAIT"), born=born)
                     if admit_line and admit_line.startswith("BADM ") and admit_line.split()[2:3] in (["1"], ["2"]):
                         sync_resume(admit0)
+                        # The control drain can consume the admission token before BADM.
+                        received = int(admit_line.split()[2] == "1")
                         phase = "slot"
                 if drained and phase != "slot":
                     waited = bool(admit_line and admit_line.startswith("BWAIT")) or bool(
@@ -542,7 +538,7 @@ class EngineBatch:
                 if phase == "slot":
                     self._hold(slot, 0)
                     f = self._release_slot_when_done(slot, size(), wait_s=self.BDONE_WAIT_S, cancel=cancel,
-                                                     born=slot_gen)
+                                                     born=slot_gen, received=received)
                     if f is not None:
                         self._bdone_last(f)
                         self._carry_run(carry, first, last0, True)
