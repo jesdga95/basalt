@@ -840,7 +840,7 @@ const int32_t* Session::draw(const model::DecodeRequest& r, int t0, int rows, cu
     sampling_ = sp;
     if (compact) {
         *compact = m_.slots() == 1 && m_.batch_rows() == 0 && !history_len_ &&
-                   bk::try_sample_compact(logits_, rows, g_.n_vocab, sp, pick_, w_.xa,
+                   bk::try_sample_compact(active_logits(), rows, g_.n_vocab, sp, pick_, w_.xa,
                                           (size_t) w_.R * g_.n_embd * sizeof(float), st);
     }
     if (!compact || !*compact)

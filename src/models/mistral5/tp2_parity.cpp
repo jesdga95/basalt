@@ -6,6 +6,8 @@
 //      differences), plus exact greedy identity for --spec 4 against --spec 0 (full and split 32-row windows).
 //   3) Live tier (dynamic promotion) tensor-mode stability at --max-context 65536 --kv int8 --spec 4, including the
 //      lazy full-logit re-gather (copy_logits / row_logprobs after a greedy step) and CUDA graph replay.
+//   4) Batched sessions: 4 tensor sessions decoded together through decode_batch (one row each per round),
+//      slot 0 compared against its solo plain run (step-0 logits + greedy tokens).
 // Usage: mistral5_tp2_parity <model.basalt> [--quick] [--link auto|p2p|host] [--tier-vram N].
 // Exits 77 (skip) without two GPUs or a model path.
 #include "basalt/kernels/logprobs.hpp"
@@ -435,14 +437,73 @@ bool run_fixture_spec32(bm::ModelSession& sess, int64_t n_vocab, const std::stri
     return true;
 }
 
+// Pass 4 helper: every session prefills its own prompt, then all decode together
+// through decode_batch (one row per session per round, greedy). Slot 0's step-0
+// logits and tokens are captured for comparison against its solo plain run.
+bool run_fixture_batched(std::vector<bm::ModelSession*>& sess, int64_t n_vocab, const std::string& name,
+                         const std::vector<const std::vector<int32_t>*>& prompts, int n_gen, FixtureResult& out0,
+                         std::vector<std::vector<int32_t>>& all_tokens) {
+    const int n = (int) sess.size();
+    out0.name = name;
+    out0.logits0.assign((size_t) n_vocab, 0.0f);
+    out0.tokens.clear();
+    all_tokens.assign((size_t) n, {});
+    std::vector<int32_t> cur((size_t) n), nextv((size_t) n, -1);
+    std::vector<int64_t> pos((size_t) n, 0);
+    for (int i = 0; i < n; ++i) {
+        sess[(size_t) i]->kv_trim(0);
+        const std::vector<int32_t>& prompt = *prompts[(size_t) i];
+        const int64_t pf_n = (int64_t) prompt.size() - 1;
+        if (pf_n > 0) {
+            bm::PrefillRequest pr;
+            pr.tokens = prompt.data();
+            pr.n_tokens = (int) pf_n;
+            pr.pos = 0;
+            if (bm::Result r = sess[(size_t) i]->prefill_chunk(pr); !r.ok()) {
+                std::printf("[%s batch] slot %d prefill failed: %s\n", name.c_str(), i, r.message.c_str());
+                return false;
+            }
+        }
+        cur[(size_t) i] = prompt.back();
+        pos[(size_t) i] = pf_n;
+    }
+    bk::SamplerParams sp;
+    sp.greedy = true;
+    sp.temperature = 0.0f;
+    sp.seed = 1;
+    for (int step = 0; step < n_gen; ++step) {
+        std::vector<bm::DecodeRequest> reqs((size_t) n);
+        for (int i = 0; i < n; ++i) {
+            bm::DecodeRequest& dr = reqs[(size_t) i];
+            dr.tokens = &cur[(size_t) i];
+            dr.n_tokens = 1;
+            dr.pos = pos[(size_t) i];
+            dr.next_token = &nextv[(size_t) i];
+            dr.sampling = &sp;
+            if (i == 0 && step == 0) dr.logits = out0.logits0.data();
+        }
+        if (bm::Result r = sess[0]->decode_batch(sess.data(), reqs.data(), n); !r.ok()) {
+            std::printf("[%s batch] decode_batch step %d failed: %s\n", name.c_str(), step, r.message.c_str());
+            return false;
+        }
+        for (int i = 0; i < n; ++i) {
+            all_tokens[(size_t) i].push_back(nextv[(size_t) i]);
+            cur[(size_t) i] = nextv[(size_t) i];
+            ++pos[(size_t) i];
+        }
+    }
+    out0.tokens = all_tokens[0];
+    return true;
+}
+
 bm::LoadRequest make_req(const std::string& model_path, const std::string& profile_path,
-                         bool tensor, int spec, bool frozen, int tier_vram = -1) {
+                         bool tensor, int spec, bool frozen, int tier_vram = -1, int sessions = 1) {
     bm::LoadRequest req;
     req.paths = {model_path};
     req.kv = "int8";
     req.max_context = 65536;
     req.spec = spec;
-    req.sessions = 1;
+    req.sessions = sessions;
     req.expert_profile = profile_path;
     req.diag_tier_frozen = frozen;
     req.diag_tier_vram = tier_vram;
@@ -595,6 +656,25 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- Pass 4: tensor mode, 4 sessions decoded as one batch (slot 0 vs solo plain) ----
+    std::printf("=== mistral5_tp2_parity: Pass 4 (tensor mode, batched sessions) ===\n");
+    FixtureResult batch_out;
+    std::vector<std::vector<int32_t>> batch_tokens;
+    bool batch_ran = false;
+    {
+        bm::Started st;
+        bm::Result r = adapter->start(make_req(model_path, profile_path, true, 4, true, tier_vram, 4), st);
+        if (!r.ok()) {
+            std::printf("tensor batched start failed: %s\n", r.message.c_str());
+            return 1;
+        }
+        std::vector<bm::ModelSession*> sptrs;
+        for (auto& s : st.sessions) sptrs.push_back(s.get());
+        const std::vector<const std::vector<int32_t>*> prompts = {&prose_ids, &conv_ids, &struct_ids, &prose_ids};
+        batch_ran = run_fixture_batched(sptrs, n_vocab, "batch", prompts, n_gen_short, batch_out, batch_tokens);
+        if (!batch_ran) return 1;
+    }
+
     bool all_ok = true;
     {
         const ParityStats s = compare_fixture(ref_one, tp_one);
@@ -690,6 +770,28 @@ int main(int argc, char** argv) {
                     s.r_top1, s.r_top2, s.r_margin, s.g_top1, s.g_top2, s.g_margin,
                     s.tok_matches, s.tok_total, pass ? "PASS" : "FAIL");
         if (!pass) all_ok = false;
+    }
+
+    {
+        const ParityStats s = compare_fixture(tp_frozen[2], batch_out);
+        const bool top1_ok = s.top1_match == 1 || (s.r_margin <= 0.50 && s.g_top1 == s.r_top2);
+        const bool tokens_ok = batch_ran && s.tok_total == n_gen_short && s.tok_matches >= n_gen_short - 1;
+        const bool pass = batch_ran && s.nan_count == 0 && s.kl_div <= 0.05 && s.top8_overlap >= 6 && top1_ok &&
+                          s.cosine >= 0.95 && s.max_abs <= 6.0 && tokens_ok;
+        std::printf("  batch  %-7s: cosine=%.7f kl=%.5f top8=%d/8 max_abs=%.5f top1=%d (ref %d/%d +%.4f, tp %d/%d +%.4f) greedy=%d/%d -> %s\n",
+                    "prose", s.cosine, s.kl_div, s.top8_overlap, s.max_abs, s.top1_match,
+                    s.r_top1, s.r_top2, s.r_margin, s.g_top1, s.g_top2, s.g_margin,
+                    s.tok_matches, s.tok_total, pass ? "PASS" : "FAIL");
+        if (!pass) {
+            for (size_t t = 0; t < tp_frozen[2].tokens.size() && t < batch_out.tokens.size(); ++t) {
+                if (tp_frozen[2].tokens[t] != batch_out.tokens[t]) {
+                    std::printf("    first batch token diff at step %zu: solo=%d batched=%d\n",
+                                t, tp_frozen[2].tokens[t], batch_out.tokens[t]);
+                    break;
+                }
+            }
+            all_ok = false;
+        }
     }
 
     std::printf("mistral5_tp2_parity: %s\n", all_ok ? "ALL PASSED" : "FAILED");

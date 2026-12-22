@@ -28,6 +28,7 @@ namespace bk = basalt::kernels;
 
 bool Session::settle_tp2(int64_t pos, std::string& err) {
     if (pos == 0) {
+        batch_logits_ = nullptr;
         win_rows_ = 0; mtp_next_ = 0; div_win_ = div_ready_ = false, mtp_exact_ = -1;
         const size_t conv_b = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
         m_.tp_worker().run_pair(
@@ -51,7 +52,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     const int n = (int) kept;
     const bool full_win = (n == win_rows_);
     div_ready_ = false;
-    m_.tp_experts()->settle_rows(win_row0_, n);
+    m_.tp_experts()->settle_rows(win_row0_, n, win_seq_);
     const GdpShape& gs = g_.gdp;
     const int E = g_.n_embd;
     const int64_t cc = gs.conv_cols(), abw = (int64_t) gs.heads * (1 + gs.n);
@@ -183,6 +184,7 @@ bool Session::settle_tp2(int64_t pos, std::string& err) {
     }
     if (m_.mtp(0)) mtp_next_ = to;
     if (div_ok && n - 1 == div_a_) div_ready_ = true, div_pos_ = pos, div_anchor_ = div_pick_[(size_t) n - 1];
+    batch_logits_ = nullptr;
     win_pos_ = pos;
     win_rows_ = 0;
     return true;
