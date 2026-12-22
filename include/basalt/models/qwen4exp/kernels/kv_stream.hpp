@@ -18,8 +18,9 @@
 // updating the slot as well when the block is resident so resident slots never go stale. Page-aligned prompt appends
 // under `kv_mode == 1` write the staging pool and resident slots, then publish the new pages to the host copy via
 // `kv_save_to_host` on the history copy stream (complete before `Prefill::run` returns or invokes chunk callbacks).
-// Any path that overwrites `host` without updating mapped resident slots (snapshot restore, slot copy, prompt-split
-// state copy) must reset the residency map before the next prompt read so `kv_stage_selected` D2D reads stay coherent.
+// Any path that overwrites `host` (or the disk blocks of kv_disk.hpp) without updating mapped resident slots (snapshot
+// restore, slot copy, prompt-split state copy) must reset the residency map before the next prompt read so the D2D
+// reads of `kv_stage_selected` and `kv_disk_select_blocks` stay coherent.
 //
 // A RING (the MTP drafter, which only ever reads its last `window` cells) uses the same host copy with a static
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
