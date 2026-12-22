@@ -60,9 +60,13 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                                   peers_[c]->device(), se.c_str());
         }
     }
+    // Copies-only beside a second card (ram_places_ > homes_.ram, set by open() only for a lead-copies tier): the hottest
+    // experts the second card homes are held in RAM as well, as many a layer as the estimate counted (lead_dup_in_layer).
+    int most = cover_;
     for (int l = 0; l < n_layers_; ++l) {
         std::vector<int> held;
         int n_main = 0, n_peer = 0;
+        int dup_left = ram_places_ > homes_.ram ? core::policy::lead_dup_in_layer((int) base_n(l), homes_.ram, homes_.peer, ram_places_) : 0;
         for (int r = 0; r < n_expert_; ++r) {
             const int e = ranked(l, r);
             const size_t idx = (size_t) l * n_expert_ + e;
@@ -102,6 +106,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
                     ++n_peer;
                     peer_owner_[(size_t) slot] = e;
                     device_home[idx] = local;   // the load sink finds the card from the expert (home_card)
+                    if (dup_left > 0) {   // the peer ranks come in routing order: the first ones past the RAM head
+                        held.push_back(e);
+                        --dup_left;
+                    }
                     break;
                 }
                 case core::policy::Place::Ram: held.push_back(e); break;
@@ -110,17 +118,20 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
         }
         std::sort(held.begin(), held.end());
         for (size_t i = 0; i < held.size(); ++i) ram_idx_[(size_t) l * n_expert_ + held[i]] = (int32_t) i;
+        most = std::max(most, (int) held.size());
     }
+    cover_ = most;
     if (cover_ <= 0 && device_home.empty()) return true;
     ram_compact_.assign((size_t) n_layers_, 0);
     ram_compact_span_.assign((size_t) n_layers_, 0);
     ram_compact_off_.assign((size_t) n_layers_ * n_expert_, 0);
     if (cover_ > 0) {
         for (int l = 0; l < n_layers_; ++l) {
-            // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill,
-            // pack them contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
+            // When all RAM-homed experts of a v8 layer stay pinned in RAM with zero file spill, or the RAM tier also holds the
+            // lead copies (layers differ in how many they hold, so one slab size would over-allocate), pack them
+            // contiguously at their exact sizes (0 spare needed, saving ~35-45% RAM).
             // With homes_.main > 0, spare_[l] = -1 keeps GPU homes pinned while ext_ copies remain dynamic LRU.
-            if (has_per_expert(l) && homes_.file == 0) {
+            if ((has_per_expert(l) || lead_on_) && homes_.file == 0) {
                 ram_compact_[(size_t) l] = 1;
                 spare_[(size_t) l] = -1;
                 uint64_t off = 0;
@@ -694,18 +705,27 @@ void ExpertTier::seed_copies_enqueue(int64_t n_each, bool base_shares) {
     const bool sized = !base_cap_.empty() || !ext_cap_.empty();
     // Placement stamps each copy. Keep profile order so a later prompt loan
     // chooses survivors by recency independently of the expert sizes.
+    // A lead-copies tier stamps the hottest newest so a lend before any decode keeps them.
+    int64_t want_all = 0, got_all = 0;
     for (int l = 0; l < n_layers_; ++l) {
         const int64_t n = base_shares ? base_n(l) : n_each;
-        for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
+        const uint64_t top = lead_on_ ? tick_ + (uint64_t) std::max<int64_t>(n, 0) : 0;
+        if (lead_on_) tick_ = top;
+        int64_t placed = 0;
+        for (int64_t r = 0; r < n_expert_ && placed < n; ++r) {
             const int e = ranked(l, (int) r);
             if (!pinned(l, e) || res_[(size_t) l * n_expert_ + e] >= 0) continue;
-            if (!place_with_reloc(l, e, homes_.main == 0)) {
+            const uint64_t stamp = lead_on_ ? core::policy::seed_stamp(top, placed) : 0;
+            if (!place_with_reloc(l, e, homes_.main == 0, stamp)) {
                 if (sized) continue;
                 break;
             }
             ++placed;
         }
+        want_all += n, got_all += placed;
     }
+    basalt::log::info(s_.area.c_str(), "VRAM expert tier seed: %lld of %lld copy slots filled from the %d experts a layer held in RAM",
+                      (long long) got_all, (long long) want_all, cover_);
 }
 
 bool ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
