@@ -97,8 +97,9 @@ for quick checks and reproducing those numbers.
   ([Flash-Next prefill](qwen38-flash-next.md#prefill)). Inkling 2 Mini's halves run its FP4 experts.
 - **Determinism:** two runs of one build match row for row, with the tiers pinned (see [greedy identity](#greedy-identity)).
 - **Batch slots:** `tools/ppl_gate.py --parallel N` scores the chunks N at a time in batch slots (waves of `BGEN` requests with
-  `--max-running N`, a waited slot resubmitted as slots free) instead of one solo request at a time, so a setting that costs
-  accuracy only under real concurrency is judged under that concurrency. The rows land in the same `rows.tsv` as a solo run.
+  `--max-running N`). Requests that get `BWAIT` retry in submission order after the admitted slots finish. An entire round
+  waiting, five minutes without an admission or slot completion, or missing or duplicate scores fails the run. Each chunk
+  must cover the same positions in `rows.tsv` as in a solo run, once per pass.
 - **Paired report:** `tools/concurrent_kld.py suite OUT.json` writes the fixed-window manifest (the bench fixtures plus
   degenerate controls, deterministic by seed), and `concurrent_kld.py report --base DIR --arm NAME=DIR` summarises each arm's
   `rows.tsv` paired against the base run on their common rows (the paired row count, the mean paired |ΔKLD| and the identical-row

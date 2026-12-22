@@ -24,10 +24,13 @@ from __future__ import annotations
 
 import argparse
 import math
+import queue
 import struct
 import subprocess
 import sys
+import threading
 import time
+from collections import Counter
 from pathlib import Path
 
 ENGINE_BIN = Path(__file__).resolve().parents[1] / "bin" / "basalt"
@@ -241,6 +244,87 @@ def chunk_waves(nc, parallel):
     return [list(range(w, min(w + parallel, nc))) for w in range(0, nc, parallel)]
 
 
+def batch_replies(stream):
+    """Read the pipe on a thread so an idle engine can time out on Windows too."""
+    replies = queue.Queue()
+
+    def read():
+        try:
+            for line in stream:
+                replies.put(line)
+        finally:
+            replies.put(None)
+
+    threading.Thread(target=read, daemon=True).start()
+    return replies
+
+
+def run_wave(commands, send, replies, timeout=300):
+    """Let admitted requests finish before retrying slots for which the engine had no room."""
+    hits = look = off = 0
+    pp_ms = dec_ms = 0.0
+    pending = list(commands)
+    while pending:
+        send("".join(commands[b] for b in pending))
+        outstanding = set(pending)
+        waited = set()
+        deadline = time.monotonic() + timeout
+        while outstanding:
+            left = deadline - time.monotonic()
+            try:
+                if left <= 0:
+                    raise queue.Empty
+                line = replies.get(timeout=left)
+            except queue.Empty:
+                raise RuntimeError(f"no batch progress for {timeout}s, outstanding slots {sorted(outstanding)}") from None
+            if line is None:
+                raise RuntimeError("engine exited during a batch")
+            f = line.split()
+            if not f:
+                continue
+            if f[0] == "ERR":
+                raise RuntimeError(line.strip())
+            if f[0] == "DONE" and len(f) > 4:
+                pp_ms += float(f[3])
+            if f[0] not in ("BADM", "BWAIT", "BDONE"):
+                continue
+            b = int(f[1])
+            if b not in outstanding:
+                raise RuntimeError(f"unexpected slot response: {line.strip()}")
+            deadline = time.monotonic() + timeout
+            if f[0] == "BADM":
+                if f[2] == "0":
+                    raise RuntimeError(f"slot {b} was not admitted")
+                continue
+            outstanding.remove(b)
+            if f[0] == "BWAIT":
+                waited.add(b)
+                continue
+            if f[3] != "length":
+                raise RuntimeError(f"slot {b} ended early: {f[3]}")
+            hits += int(f[8]); look += int(f[9]); off += int(f[10])
+            dec_ms += float(f[4])
+        if len(waited) == len(pending):
+            raise RuntimeError(f"all slots waiting with no request left to release room: {pending}")
+        pending = [b for b in pending if b in waited]
+    return hits, look, off, pp_ms, dec_ms
+
+
+def complete_rows(rows, nc, first, end, passes):
+    """A truncated slot or duplicate row must not count as a successful quality run."""
+    counts = Counter()
+    if not rows.is_file():
+        return False
+    with rows.open() as f:
+        for line in f:
+            fields = line.split()
+            if len(fields) != 10:
+                return False
+            counts[int(fields[0]), int(fields[1])] += 1
+    return len(counts) == nc * (end - first) and all(
+        counts[k, pos] == passes for k in range(nc) for pos in range(first, end))
+
+
 def run(a) -> int:
     n_ctx, n_vocab, n_chunk, chunks = read_base(a.base)
     first = n_ctx // 2
@@ -287,6 +371,13 @@ def run(a) -> int:
             passes = max(1, getattr(a, "repeat", 1))
             t1 = time.time()
             sent = 0
+            if parallel > 1:
+                replies = batch_replies(eng.stdout)
+
+                def send(text):
+                    eng.stdin.write(text)
+                    eng.stdin.flush()
+
             for p in range(passes):
                 if parallel > 1:
                     max_new = n_ctx - 1 - first
@@ -295,37 +386,14 @@ def run(a) -> int:
                         for slot, k in enumerate(ks):
                             ids = ",".join(str(t) for t in chunks[k][:first + 1])
                             wave_lines[slot] = f"BGEN {slot} {max_new} ppl={k} ppl_t={a.t} {ids}\n"
-                            eng.stdin.write(wave_lines[slot])
-                        eng.stdin.flush()
-                        waiting = []
-                        done = 0
-                        for line in eng.stdout:
-                            if line.startswith("ERR"):
-                                print(f"pass {p + 1} wave {ks}: {line.strip()}")
-                                return 1
-                            f = line.split()
-                            if not f:
-                                continue
-                            if f[0] == "DONE" and len(f) > 4:
-                                pp_ms += float(f[3])
-                            elif f[0] == "BWAIT":
-                                waiting.append((int(f[1]), wave_lines[int(f[1])]))
-                            elif f[0] == "BADM" and f[2] == "0":
-                                print(f"pass {p + 1} wave {ks}: slot {f[1]} was not admitted; see", out / "engine.log")
-                                return 1
-                            elif f[0] == "BDONE":
-                                hits += int(f[8]); look += int(f[9]); off += int(f[10])
-                                dec_ms += float(f[4])
-                                done += 1
-                                if waiting:
-                                    wslot, wline = waiting.pop(0)
-                                    eng.stdin.write(wline)
-                                    eng.stdin.flush()
-                                if done >= len(ks):
-                                    break
-                        else:
-                            print(f"pass {p + 1} wave {ks}: the engine exited; see", out / "engine.log")
+                        try:
+                            wave_hits, wave_look, wave_off, pp, dec = run_wave(wave_lines, send, replies)
+                        except (RuntimeError, BrokenPipeError) as error:
+                            print(f"pass {p + 1} wave {ks}: {error}; see", out / "engine.log")
+                            eng.kill()
                             return 1
+                        hits += wave_hits; look += wave_look; off += wave_off
+                        pp_ms += pp; dec_ms += dec
                         sent += len(ks)
                         if a.progress and sent % a.progress < len(ks):
                             print(f"  {sent}/{passes * nc} windows, {time.time() - t1:.0f} s", flush=True)
@@ -365,17 +433,21 @@ def run(a) -> int:
                     eng.stdin.flush()
                 except OSError:
                     pass
+            # While the reader drains stdout, closing the pipe from this thread can block on readline.
+            try:
+                eng.wait(timeout=SHUTDOWN_TIMEOUT_S)
+            except subprocess.TimeoutExpired:
+                eng.kill()
+                eng.wait()
             for pipe in (eng.stdin, eng.stdout):
                 if pipe is not None:
                     try:
                         pipe.close()
                     except OSError:
                         pass
-            try:
-                eng.wait(timeout=SHUTDOWN_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                eng.kill()
-                eng.wait()
+    if parallel > 1 and not complete_rows(rows, nc, first, n_ctx - 1, passes):
+        print(f"incomplete or repeated batch scores in {rows}")
+        return 1
     extra = {"T": a.t, "load s": f"{t_load:.0f}", "run s": f"{t_run:.1f}", "passes": f"{passes}",
              "prompt ms/chunk": f"{pp_ms / max(1, sent):.0f}", "decode ms/chunk": f"{dec_ms / max(1, sent):.0f}",
              "decode routed experts": f"{look + off}: VRAM hits {100.0 * hits / max(1, look + off):.1f}%, "
