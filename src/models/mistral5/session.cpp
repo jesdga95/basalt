@@ -320,6 +320,7 @@ BatchScratch::~BatchScratch() {
     if (seg_of_h) cudaFreeHost(seg_of_h);
     if (tap_row_h) cudaFreeHost(tap_row_h);
     if (picks_h) cudaFreeHost(picks_h);
+    if (r1_logits_host) cudaFreeHost(r1_logits_host);
 }
 
 bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, int64_t context, int slots, bool mtp, std::string& err,

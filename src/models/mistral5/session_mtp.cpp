@@ -161,6 +161,123 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
+    if (m_.tp2()) {
+        if (count <= 1 || !m_.mtp(0) || m_.batch_rows() < count || count > 32 || !m_.draft_map(0) || !m_.draft_map(1)) {
+            for (int i = 0; i < count; ++i) {
+                Session* s = static_cast<Session*>(peers[i]);
+                if (model::Result r = s->draft_begin_tp2(anchors[i], pos[i], n[i]); !r.ok()) return r;
+                if (s->ds_.pending > 0 && i + 1 < count) {
+                    bool s0 = false, s1 = false;
+                    m_.tp_worker().run_pair([&] { s0 = core::window_sync::host_sync(s->stream_) == cudaSuccess; },
+                                            [&] { s1 = core::window_sync::host_sync(s->r1_.stream) == cudaSuccess; });
+                    if (!s0 || !s1 || m_.tp_timed_out_any()) {
+                        s->ds_.pending = 0;
+                        m_.tp_recover_or_exit(2000);
+                        return {model::Status::Error, "mistral5: tensor-mode drafter failed"};
+                    }
+                }
+            }
+            return {};
+        }
+        BatchScratch& b0 = m_.batch(0);
+        BatchScratch& b1 = m_.batch(1);
+        const int S = m_.batch_rows();
+        std::vector<Session*> on;
+        std::vector<int> at;
+        int most = 0;
+        for (int i = 0; i < count; ++i) {
+            Session* s = static_cast<Session*>(peers[i]);
+            int k = n[i];
+            if (model::Result r = s->draft_ready(pos[i], k); !r.ok()) return r;
+            if (k == 0) continue;
+            s->div_ready_ = false;
+            s->mtp_exact_ = pos[i], s->mtp_anchor_ = anchors[i];
+            m_.draft_ctx(nullptr, 0, anchors[i], stream_);
+            s->ds_.pending = k;
+            on.push_back(s), at.push_back(i);
+            most = std::max(most, k);
+        }
+        for (size_t r = 0; r < on.size();) {
+            const int i = at[r];
+            if (on[r]->ds_.pending == most || (pos[i] + most <= m_.context() && on[r]->ensured(pos[i] + most).ok())) {
+                ++r;
+                continue;
+            }
+            on[r]->ds_.pending = 0;
+            on.erase(on.begin() + (std::ptrdiff_t) r), at.erase(at.begin() + (std::ptrdiff_t) r);
+        }
+        if (on.empty()) return {};
+        const int rows = (int) on.size();
+        int64_t most_keys = 1;
+        segs_.clear();
+        for (size_t r = 0; r < on.size(); ++r) {
+            const int i = at[r];
+            const int64_t sg_keys = on[r]->keys_of(pos[i] + most - 2);
+            most_keys = std::max(most_keys, sg_keys);
+            segs_.push_back({on[r], (int) r, 1, pos[i], sg_keys});
+        }
+        const int slot = (int) (b0.stage_n++ % kStage);
+        m_.tp_worker().run_pair([&] { core::window_sync::host_sync(b0.stage_ev[slot]); },
+                                [&] { core::window_sync::host_sync(b1.stage_ev[slot]); });
+        auto stage_and_run = [&](int rank, BatchScratch& br, cudaStream_t st, std::string& er) -> bool {
+            for (size_t r = 0; r < on.size(); ++r) {
+                const int i = at[r];
+                for (int j = 0; j < kMaxDrafts; ++j) br.dr.io_h[(size_t) j * S + r] = (int32_t) (pos[i] - 1 + j);
+                br.dr.io_h[(size_t) kMaxDrafts * S + r] = anchors[i];
+                const float* hsrc = rank == 0 ? on[r]->h_last_ : on[r]->r1_.h_last;
+                cudaMemcpyAsync(br.dr.hin + r * (size_t) g_.n_embd, hsrc, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, st);
+            }
+            cudaMemcpyAsync(br.dr.io, br.dr.io_h, (size_t) (kMaxDrafts + 1) * S * 4, cudaMemcpyHostToDevice, st);
+            const int L = g_.sdsa_layers() + 1;
+            const uint8_t** h = br.row_kv_h + (size_t) slot * L * kBatchCap;
+            for (const Seg& sg : segs_)
+                h[(size_t) (L - 1) * kBatchCap + sg.row0] =
+                    (rank == 0 ? sg.s->mtp_cache_.kv : sg.s->r1_.mtp_cache.kv);
+            cudaMemcpyAsync(br.row_kv + (size_t) (L - 1) * kBatchCap, h + (size_t) (L - 1) * kBatchCap,
+                            (size_t) kBatchCap * sizeof(void*), cudaMemcpyHostToDevice, st);
+            cudaEventRecord(br.stage_ev[slot], st);
+            if (!m_.tp_gate().arrive(rank)) { er = "tensor-mode batch drafter gate aborted"; return false; }
+            try {
+                const bk::PdlScope pdl(true, true);
+                draft_rows_tp2(rank, rows, most, most_keys);
+            } catch (const std::exception& e) {
+                m_.tp_abort_all();
+                er = e.what();
+                return false;
+            }
+            if (const cudaError_t ce = cudaGetLastError(); ce != cudaSuccess) {
+                m_.tp_abort_all();
+                er = std::string("CUDA: ") + cudaGetErrorString(ce);
+                return false;
+            }
+            return true;
+        };
+        bool ok0 = false, ok1 = false;
+        std::string e0, e1;
+        m_.tp_worker().run_pair([&] { ok0 = stage_and_run(0, b0, stream_, e0); },
+                                [&] { ok1 = stage_and_run(1, b1, r1_.stream, e1); });
+        segs_.clear();
+        if (!ok0 || !ok1) {
+            for (Session* s : on) s->ds_.pending = 0;
+            m_.tp_recover_or_exit(2000);
+            return {model::Status::Error, "mistral5: tensor-mode batch drafter: " + (!ok0 ? e0 : e1)};
+        }
+        for (int r = 0; r < rows; ++r) {
+            Drafts& d = on[(size_t) r]->ds_;
+            cudaMemcpy2DAsync(d.io_h + kMaxDrafts + 1, 4, b0.dr.io + (size_t) (kMaxDrafts + 1) * S + r, (size_t) S * 4, 4,
+                              (size_t) d.pending, cudaMemcpyDeviceToHost, stream_);
+            cudaMemcpy2DAsync(d.lp_h, bk::kLogprobStride * 4, b0.dr.lp + (size_t) r * bk::kLogprobStride,
+                              (size_t) S * bk::kLogprobStride * 4, bk::kLogprobStride * 4, (size_t) d.pending,
+                              cudaMemcpyDeviceToHost, stream_);
+        }
+        std::string perr;
+        if (!m_.tp_experts()->prepare_behind_draft(m_.tp_worker(), perr)) {
+            for (Session* s : on) s->ds_.pending = 0;
+            m_.tp_recover_or_exit(2000);
+            return {model::Status::Error, "mistral5: " + perr};
+        }
+        return {};
+    }
     if (count <= 1 || !m_.mtp() || m_.batch_rows() < count) return model::ModelSession::draft_batch(peers, anchors, pos, n, count);
     BatchScratch& b = m_.batch();
     const int S = m_.batch_rows();
