@@ -84,7 +84,8 @@ void lay_own(int32_t*& pick, float*& lp, DraftState* ds, const Geometry& g, int 
 
 }  // namespace
 
-uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool kv_host_vmm) {
+uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions, bool drafter, int rows, bool kv_host_vmm,
+                      int kv_stage_slots) {
     const Geometry& g = pack.geo;
     const bool use_draft = drafter && g.draft.layers > 0;
     uint64_t sum = 0;
@@ -93,13 +94,14 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
         sum += core::cuda_malloc_bytes(std::max<size_t>(bytes, 16));
         return mark;
     };
-    const size_t kv_stage = kv_host_vmm ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
+    const int slots = kv_stage_slots >= 0 ? kv_stage_slots : (kv_host_vmm && sessions > 1 ? 1 : 0);
+    const size_t kv_stage = (kv_host_vmm && slots > 0) ? (size_t) context * (size_t) kv_cell_bytes(kv, g.n_kv, g.hd) : 0;
     {
         Shared s;
         lay_shared(s, g, std::max(rows, window_rows(sessions)), sessions > 1, count, true, use_draft, pack.has_stq, pack.mx8, kv_stage,
-                   kv_host_vmm ? 2 : 0);
+                   slots);
         if (sessions > 1)
-            lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8, kv_stage, kv_host_vmm ? 1 : 0);   // the side scratch
+            lay_shared(s, g, kRows, false, count, true, use_draft, pack.has_stq, pack.mx8, 0, 0);   // the side scratch
     }
     const int64_t stage_cells = (kv_host_vmm || kv != KvType::F16) ? context : 0;
     sum += core::cuda_malloc_bytes(PromptPath::bytes(g, use_draft, pack.has_stq, stage_cells, pack.mx8));
@@ -111,7 +113,7 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 }
 
 uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool has_stq, bool mx8, int64_t stage_cells,
-                          size_t kv_stage_bytes) {
+                          size_t kv_stage_bytes, int kv_stage_slots) {
     uint64_t sum = 0;
     alignas(16) static uint8_t mark[16];
     const auto count = [&](size_t bytes) -> void* {
@@ -119,7 +121,7 @@ uint64_t later_card_bytes(const Geometry& g, int sessions, bool drafter, bool ha
         return mark;
     };
     Shared s;
-    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq, mx8, kv_stage_bytes, kv_stage_bytes > 0 ? 2 : 0);
+    lay_shared(s, g, window_rows(sessions), false, count, false, false, has_stq, mx8, kv_stage_bytes, kv_stage_slots);
     return sum + core::cuda_malloc_bytes(PromptPath::bytes(g, drafter && g.draft.layers > 0, has_stq, stage_cells, mx8));
 }
 
@@ -135,11 +137,20 @@ bool Shared::init(const MuseGlimmerModel& m, int rows, bool main, std::string& e
         bufs.push_back(p);
         return p;
     };
-    const bool ping_pong = m.kv_host_vmm() && (main || !head);
-    const int stage_slots = ping_pong ? 2 : (m.kv_host_vmm() ? 1 : 0);
-    const size_t kv_stage =
-        stage_slots > 0 ? (size_t) m.context() * (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd) : 0;
-    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage, stage_slots);
+    const int n_slots = (m.kv_host_vmm() && (main || !head)) ? m.kv_stage_slots() : 0;
+    const bool alias = main && m.kv_alias_prompt();
+    const int alloc_slots = alias ? 0 : n_slots;
+    const size_t cell_b = (size_t) kv_cell_bytes(m.kv_type(), m.geo().n_kv, m.geo().hd);
+    const size_t kv_stage = alloc_slots > 0 ? (size_t) m.context() * cell_b : 0;
+    lay_shared(*this, m.geo(), R, main && m.sessions() > 1, a, head, m.has_drafter(), m.pack().has_stq, m.pack().mx8, kv_stage,
+               alloc_slots);
+    if (alias && m.kv_host_vmm()) {
+        kv_alias_prompt = true;
+        kv_alias_stride = (((size_t) m.context() * cell_b) + 255) & ~(size_t) 255;
+        kv_stage_slots = n_slots;
+        kv_cap_bytes = (size_t) m.context() * cell_b;
+    }
+    const bool ping_pong = m.kv_host_vmm() && (main || !head) && n_slots >= 2;
     if (ok && ws.tickets_n && cudaMemset(ws.tickets, 0, ws.tickets_n * 4) != cudaSuccess) ok = false;
     if (ok && m.has_drafter() && cudaEventCreateWithFlags(&draft_done, cudaEventDisableTiming) != cudaSuccess) ok = false;
     if (ok && ping_pong) {

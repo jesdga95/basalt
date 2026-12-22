@@ -89,6 +89,8 @@ struct Shared {
     void *kv_k[2] = {}, *kv_v[2] = {};                                   // ping-pong decode staging for host-VMM global KV
     uint64_t kv_cap_bytes = 0;
     int kv_stage_slots = 0;
+    bool kv_alias_prompt = false;
+    size_t kv_alias_stride = 0;
     cudaStream_t kv_copy = nullptr;
     cudaEvent_t kv_copy_ready[2] = {};
     cudaEvent_t kv_copy_done[2] = {};
