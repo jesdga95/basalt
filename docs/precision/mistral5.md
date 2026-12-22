@@ -33,7 +33,7 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   head's tokens in eight requests of 250 (greedy, seeded with four `top_k` settings, a JSON schema). Log probabilities,
   grammar redraws, copied logits and one-card batch windows read the whole head, so the scores below do too.
   On one card a `min_p` list with no `top_k` and no `top_p` reads the two stages as well: the rows within 7 logits of the best,
-  which hold every token a `min_p` of 0.001 keeps, are scored exactly with the same margin of 4. Six seeded requests of 600
+  which hold every token a `min_p` of 0.001 keeps, are scored exactly with the same margin of 4. Five seeded requests of 600
   tokens gave the whole head's tokens.
 - **Prompt:** the MXFP8 projections are W8A8 products on the FP8 block-scaled tensor cores (activations rounded to E4M3 per 32
   values); the experts run grouped by expert on the int8 tensor cores against their MXFP4 bytes in place. A read of 32 rows or
