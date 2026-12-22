@@ -553,6 +553,42 @@ inline uint64_t slot_state_room(uint64_t slot, int slots, bool frozen) {
     return slot * (uint64_t) (frozen && slots > 1 ? slots : 1);
 }
 
+/// Copies-only beside a second card: how many of a layer's `base_n` copy slots take an expert the second card homes.
+/// The RAM head (`homes_ram` experts) is held in RAM anyway; the slots past it fill from RAM too, up to `places` RAM
+/// places a layer, and never past what the second card homes (`homes_peer`). The start's estimate and the load both
+/// count with this, so they agree.
+inline int lead_dup_in_layer(int base_n, int homes_ram, int homes_peer, int places) {
+    const int upto = base_n < places ? base_n : places;
+    const int n = upto - homes_ram;
+    return n <= 0 ? 0 : n < homes_peer ? n : homes_peer;
+}
+
+/// The most RAM places a layer (from `homes_ram` up to `cap`) whose duplicates fit in `room_bytes`, where
+/// `bytes_for(places)` is the bytes of every layer's duplicates at that many places (never less as places grow).
+template <class BytesFn>
+inline int lead_places_fit(int homes_ram, int cap, uint64_t room_bytes, BytesFn&& bytes_for) {
+    int lo = homes_ram, hi = cap > homes_ram ? cap : homes_ram;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (bytes_for(mid) <= room_bytes) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
+/// The recency stamp of the `put`-th expert (from 0) a seed or a restore places in a layer, in routing order, out of a
+/// block of stamps ending at `top`: the first is the newest, so a lend that keeps the newest keeps the hottest, and a
+/// take-back that brings the newest first brings the hottest first, before any decode has stamped them.
+inline uint64_t seed_stamp(uint64_t top, int64_t put) { return top > (uint64_t) put ? top - (uint64_t) put : 1; }
+
+/// Whether a copy of one expert is kept (by a lend) or brought back (by a take-back) before a copy of another. In a lead
+/// tier an expert only RAM homes comes first: without its copy the CPU serves it, while the second card serves a copy the
+/// lend lost. Among the same kind the more recently used comes first. A tier with no lead copies has no such expert, and
+/// this is only the recency.
+inline bool copy_first(bool a_ram_homed, uint64_t a_stamp, bool b_ram_homed, uint64_t b_stamp) {
+    return a_ram_homed != b_ram_homed ? a_ram_homed : a_stamp > b_stamp;
+}
+
 /// Slots per layer a lent arena opens again with: all `lent` when they fit above the reserve, else what fits above the
 /// tier's own room and the reserve.
 inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor, uint64_t one_each, int64_t lent) {
