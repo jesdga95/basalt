@@ -103,8 +103,19 @@ bool device_is_integrated(int ordinal) {
     return integrated != 0;
 }
 
+double device_mem_bytes(int ordinal) {
+    int khz = 0, bits = 0;
+    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, ordinal) != cudaSuccess ||
+        cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, ordinal) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0.0;
+    }
+    return (khz > 0 && bits > 0) ? 2.0 * (double) khz * 1e3 * (double) bits / 8.0 : 0.0;
+}
+
 DeviceRates device_rates(int ordinal) {
     DeviceRates r;
+    r.mem_bytes = device_mem_bytes(ordinal);
     std::string bus;
     int sms = 0;
     if (!device_pci_bus_id(ordinal, bus) || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess) {

@@ -11,7 +11,7 @@ when the defaults raise the penalty with all three of `top_k`, `top_p` and `min_
 | Field | Type, values | What it does |
 | --- | --- | --- |
 | `temperature` | number >= 0 | `0` is greedy. Greedy requests stay exact under every other setting. |
-| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4 and Flash-Next each request keeps its own map, including when several requests decode together. |
+| `logit_bias` | token IDs mapped to numbers from -100 to 100 | Add a bias before penalties and sampling. `{"123": -100}` bans token 123. On Qwen4, Flash-Next and Gemma 4 each request keeps its own map, including when several requests decode together. |
 | `top_p` | (0, 1] | Keep the smallest set reaching this probability. `1` is off. |
 | `top_k` | integer >= -1 | Keep the K likeliest tokens. `0` or `-1` is off. |
 | `min_p` | [0, 1] | Drop tokens below `min_p` times the top token's probability. |

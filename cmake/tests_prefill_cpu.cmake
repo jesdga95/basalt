@@ -43,6 +43,7 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME prefill_ple_warm_race_test COMMAND prefill_ple_warm_race_test)
   set_tests_properties(prefill_ple_warm_race_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   add_executable(prefill_cancel_stream_sync_test tests/models/qwen4exp/prefill/prefill_cancel_stream_sync_test.cpp)
+  target_include_directories(prefill_cancel_stream_sync_test PRIVATE src)
   target_link_libraries(prefill_cancel_stream_sync_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_cancel_stream_sync_test COMMAND prefill_cancel_stream_sync_test)
   set_tests_properties(prefill_cancel_stream_sync_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
@@ -109,10 +110,20 @@ endif()
 if(BASALT_MODEL_QWEN4EXP)
 if(BUILD_TESTING)
   # the hc up product fused with the mix against cuBLAS + gr_mix_r (bitwise) and a double-precision reference
+  add_executable(prefill_native_bf16_test tests/models/qwen4exp/prefill/prefill_native_bf16_test.cpp)
+  target_link_libraries(prefill_native_bf16_test PRIVATE model_qwen4exp_prefill artifact ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_native_bf16_test COMMAND prefill_native_bf16_test)
+  set_tests_properties(prefill_native_bf16_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
   add_executable(prefill_hc_up_mix_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_test.cpp)
   target_link_libraries(prefill_hc_up_mix_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME prefill_hc_up_mix_test COMMAND prefill_hc_up_mix_test --no-bench)
-  set_tests_properties(prefill_hc_up_mix_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  basalt_gpu_test(NAME prefill_hc_up_mix_a3b_test COMMAND prefill_hc_up_mix_test --a3b --no-bench)
+  set_tests_properties(prefill_hc_up_mix_test prefill_hc_up_mix_a3b_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(prefill_norm_rope_test tests/models/qwen4exp/prefill/prefill_norm_rope_test.cpp)
+  target_link_libraries(prefill_norm_rope_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_norm_rope_test COMMAND prefill_norm_rope_test)
+  set_tests_properties(prefill_norm_rope_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the hc up product on 8-bit rows (FP8 and int8) fused with the mix, against a double-precision reference
   add_executable(prefill_hc_up_mix_q_test tests/models/qwen4exp/prefill/prefill_hc_up_mix_q_test.cpp)
   target_link_libraries(prefill_hc_up_mix_q_test PRIVATE model_qwen4exp_prefill model_qwen4exp_kernels ${_gpu_runtime_target})
@@ -147,7 +158,8 @@ if(BUILD_TESTING)
     tests/kernels/native_expert_parity_cpu.cpp
     tests/kernels/native_expert_parity_gpu_pair.cpp
     tests/kernels/native_expert_parity_mxfp4.cpp
-    tests/kernels/native_expert_parity_gateless.cpp)
+    tests/kernels/native_expert_parity_gateless.cpp
+    tests/kernels/native_expert_parity_lead_peer.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
   if(BASALT_BUILD_BENCH)
@@ -184,6 +196,12 @@ if(BUILD_TESTING)
   target_link_libraries(exl3_gpu_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
   basalt_gpu_test(NAME exl3_gpu_parity COMMAND exl3_gpu_parity)
   set_tests_properties(exl3_gpu_parity PROPERTIES TIMEOUT 300)
+  # multi-rate PAIR1 band-pair kernels (LOW_RATE / FULL, NWARP=4/5/6/8, NARROW/WIDE/multi-chunk, extreme scales)
+  add_executable(exl3_band_pair_parity tests/kernels/exl3_band_pair_parity.cpp)
+  target_include_directories(exl3_band_pair_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_band_pair_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_band_pair_parity COMMAND exl3_band_pair_parity)
+  set_tests_properties(exl3_band_pair_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   if(BASALT_MODEL_QWEN4EXP)
   # DEC_MOE's kernels on real GGUF experts, bitwise vs the path they replace (--bench: timings)
   add_executable(dec_moe_parity
@@ -232,6 +250,9 @@ if(BUILD_TESTING)
   # Gemma 4's GELU experts, NVFP4 and MXFP8 (the padded down), CPU tier and GPU against a double reference
   basalt_gpu_test(NAME native_expert_parity_gemma4 COMMAND native_expert_parity --gemma4)
   basalt_gpu_test(NAME native_expert_parity_gateless COMMAND native_expert_parity --gateless)   # gateless squared-ReLU MXFP4 experts, CPU tier and GPU
+  # a second card's activation quantizer against the main card's, and the expert's rows from each
+  basalt_gpu_test(NAME native_expert_parity_lead_peer COMMAND native_expert_parity --lead-peer)
+  set_tests_properties(native_expert_parity_lead_peer PROPERTIES TIMEOUT 300)
   # the AVX-512 Q8_K activation quantizer bit for bit against ggml's reference
   basalt_cpu_test(NAME native_expert_parity_q8k_quant COMMAND native_expert_parity --q8k-quant)
   # MXFP4 down experts at the deepseek41 geometry: dequantizer, the AVX-2/AVX-512 dots and one native expert
@@ -245,6 +266,11 @@ if(BUILD_TESTING)
   # NVFP4 on the CPU tier: AVX2/AVX-512 dots vs plain C, the expert with its tail scales vs a double reference
   basalt_gpu_test(NAME native_expert_parity_nvfp4 COMMAND native_expert_parity --synthetic nvfp4/nvfp4 nvfp4/nvfp4)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
+  add_executable(exl3_rows_parity tests/kernels/exl3_rows_parity.cpp)
+  target_include_directories(exl3_rows_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(exl3_rows_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME exl3_rows_parity COMMAND exl3_rows_parity)
+  set_tests_properties(exl3_rows_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 # real-weight checks: test programs, not part of a release
 if(BUILD_TESTING)
@@ -357,6 +383,7 @@ if(BUILD_TESTING)
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_native_test COMMAND pool_native_test)
+  set_tests_properties(pool_stress pool_shared_test pool_native_test PROPERTIES SKIP_RETURN_CODE 77)
   # Inkling 2's GSQ-RCO expert types (IQ gate/up over Q2_0 / IQ4_NL down, softcapped SwiGLU) on the pool against a double
   # reference of the dequantized blob, and batch independence
   add_executable(inkling2_native_expert_cpu_parity tests/models/inkling2/native_expert_cpu_parity.cpp)

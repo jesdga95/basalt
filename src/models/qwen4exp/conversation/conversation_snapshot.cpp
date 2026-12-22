@@ -266,7 +266,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         size_t page = 0, stride = 0;
         page_span(st, l, sizes[i], i, page, stride);
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                return paged_transfer(false, src[i], page, stride, p, n, at, error);
+                if (!paged_transfer(false, src[i], page, stride, p, n, at, error)) return false;
+                progress_beat();   // a long conversation can take longer than the watchdog interval to park
+                return true;
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
@@ -380,7 +382,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         size_t page = 0, stride = 0;
         page_span(st, l, src[i]->size(), i, page, stride);
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error);
+                if (!paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error)) return false;
+                progress_beat();
+                return true;
             })) return false;
     }
     return settle_resident(st, g, upto, error);

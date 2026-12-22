@@ -307,7 +307,8 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     }
     // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
     // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
-    // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
+    // than qsa_kv_resident_min() / page_size slots - 5,120 for an 8-row window, more as the window widens - so this
+    // is a guard, not a limit.
     if (m.n_slots < kKvStreamMinSlots) {
         basalt::log::error("basalt", "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
                              "slot twice", (long long) m.n_slots, RT);
@@ -354,27 +355,280 @@ void kv_ring_restore(const QsaAttnPools& slots, const KvHostPools& host, int fmt
     }
 }
 
+namespace {
+
+cudaError_t copy_blocks_to_host(const Runs& r, int64_t host_b0, int64_t dev_b0, int64_t n_blocks, cudaStream_t stream) {
+    for (int a = 0; a < r.n; ++a) {
+        const cudaError_t e = cudaMemcpyAsync((void*) (r.src[a] + (size_t) host_b0 * (size_t) r.len[a]),
+                                              r.dst[a] + (size_t) dev_b0 * (size_t) r.len[a],
+                                              (size_t) n_blocks * (size_t) r.len[a], cudaMemcpyDefault, stream);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
+}  // namespace
+
 void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, int64_t b0, int64_t b1, int64_t n_slots,
                   const QsaShapes& s, void* stream) {
     const Runs r = runs_of(slots, host, fmt, s);   // src: the host copy, dst: the ring
     for (int64_t b = b0; b < b1;) {
         const int64_t sl = b % n_slots, run = std::min<int64_t>(b1 - b, n_slots - sl);   // up to the ring's end
-        for (int a = 0; a < r.n; ++a)
-            if (cudaMemcpyAsync((void*) (r.src[a] + b * r.len[a]), r.dst[a] + sl * r.len[a], (size_t) (run * r.len[a]),
-                                cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
-                check("ring save");
+        if (copy_blocks_to_host(r, b, sl, run, (cudaStream_t) stream) != cudaSuccess) check("ring save");
         b += run;
     }
 }
 
-void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
+bool kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
                         const QsaShapes& s, void* stream) {
-    if (n_blocks <= 0) return;
+    if (host.ring_blocks > 0) {
+        basalt::log::error("basalt", "kv_stream: stage from host requires linear host pools (ring_blocks=%lld)",
+                           (long long) host.ring_blocks);
+        return false;
+    }
+    if (n_blocks <= 0) return true;
     const Runs r = runs_of(stage, host, fmt, s);
-    for (int a = 0; a < r.n; ++a)
-        if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
-                            (cudaStream_t) stream) != cudaSuccess)
-            check("stage");
+    for (int a = 0; a < r.n; ++a) {
+        const cudaError_t e = cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
+                                              (cudaStream_t) stream);
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::error("basalt", "kv_stream: stage from host: %s", cudaGetErrorString(e));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool kv_save_to_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t b0, int64_t b1,
+                     const QsaShapes& s, void* stream) {
+    if (host.ring_blocks > 0) {
+        basalt::log::error("basalt", "kv_stream: save to host requires linear host pools (ring_blocks=%lld)",
+                           (long long) host.ring_blocks);
+        return false;
+    }
+    if (b1 <= b0) return true;
+    const Runs r = runs_of(stage, host, fmt, s);   // r.src: host copy, r.dst: staging pool
+    const cudaError_t e = copy_blocks_to_host(r, b0, b0, b1 - b0, (cudaStream_t) stream);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::error("basalt", "kv_stream: save to host: %s", cudaGetErrorString(e));
+        return false;
+    }
+    return true;
+}
+
+namespace {
+
+struct ResidentRuns {
+    const uint8_t* src[4];
+    const int32_t* page_table;
+};
+
+__device__ void mark_selected_history_stage(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                                            int64_t rows, int64_t cap, int64_t past, int cells_per_page,
+                                            unsigned* __restrict__ mask, int64_t col, int lane, int64_t row0,
+                                            int64_t row_step) {
+    for (int64_t row = row0; row < rows; row += row_step) {
+        const int width = steps[(size_t) row * kStepCount + kStepWidth];
+        const int cell = (col < width && col < cap) ? ids[(size_t) row * cap + col] : -1;
+        const int page = (cell >= 0 && cell < past) ? cell / cells_per_page : -1;
+        const int previous = __shfl_up_sync(0xffffffffu, page, 1);
+        if (page >= 0 && (lane == 0 || page != previous))
+            atomicOr(mask + (page >> 5), 1u << (page & 31));
+    }
+}
+
+__global__ void mark_selected_history(const int32_t* __restrict__ ids, const int32_t* __restrict__ steps, int64_t rows,
+                                      int64_t cap, int64_t past, int cells_per_page, unsigned* __restrict__ mask) {
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int lane = (int) (threadIdx.x & 31);
+    mark_selected_history_stage(ids, steps, rows, cap, past, cells_per_page, mask, col, lane, blockIdx.y, gridDim.y);
+}
+
+__device__ void copy_selected_history_stage(const Runs& planes, const ResidentRuns& res,
+                                            const uint32_t* __restrict__ mask, int pages, int cells_per_page,
+                                            int kv_heads, int partial, int page, int lane) {
+    if (page >= pages || !(mask[page >> 5] & (1u << (page & 31)))) return;
+    const int sl = res.page_table != nullptr ? res.page_table[page] : -1;
+    const bool from_res = sl >= 0;
+    const size_t src_idx = from_res ? (size_t) sl : (size_t) page;
+    const bool is_partial = (page + 1 == pages && partial != 0);
+    if (!is_partial && planes.n == 4 && planes.len[0] == 2048 && planes.len[1] == 2048 && planes.len[2] == 64 &&
+        planes.len[3] == 64) {
+        // Standard INT8 page: copy all 4 planes with 4x ILP, pulling resident pages D2D and evicted pages via __ldcv.
+        const uint4* ks = reinterpret_cast<const uint4*>((from_res ? res.src[0] : planes.src[0]) + src_idx * 2048u);
+        const uint4* vs = reinterpret_cast<const uint4*>((from_res ? res.src[1] : planes.src[1]) + src_idx * 2048u);
+        const uint4* kss = reinterpret_cast<const uint4*>((from_res ? res.src[2] : planes.src[2]) + src_idx * 64u);
+        const uint4* vss = reinterpret_cast<const uint4*>((from_res ? res.src[3] : planes.src[3]) + src_idx * 64u);
+        uint4* kd = reinterpret_cast<uint4*>(planes.dst[0] + (size_t) page * 2048u);
+        uint4* vd = reinterpret_cast<uint4*>(planes.dst[1] + (size_t) page * 2048u);
+        uint4* ksd = reinterpret_cast<uint4*>(planes.dst[2] + (size_t) page * 64u);
+        uint4* vsd = reinterpret_cast<uint4*>(planes.dst[3] + (size_t) page * 64u);
+        uint4 kv[4], vv[4], sv{};
+        if (from_res) {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) kv[u] = ks[lane + u * 32];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) vv[u] = vs[lane + u * 32];
+            if (lane < 4) sv = kss[lane];
+            else if (lane < 8) sv = vss[lane - 4];
+        } else {
+#pragma unroll
+            for (int u = 0; u < 4; ++u) kv[u] = __ldcv(ks + lane + u * 32);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) vv[u] = __ldcv(vs + lane + u * 32);
+            if (lane < 4) sv = __ldcv(kss + lane);
+            else if (lane < 8) sv = __ldcv(vss + lane - 4);
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u) kd[lane + u * 32] = kv[u];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) vd[lane + u * 32] = vv[u];
+        if (lane < 4) ksd[lane] = sv;
+        else if (lane < 8) vsd[lane - 4] = sv;
+        return;
+    }
+    if (!is_partial && planes.n == 2 && planes.len[0] == 1152 && planes.len[1] == 1152) {
+        // Standard packed 4-bit page: overlap both K and V loads.
+        const uint4* ks = reinterpret_cast<const uint4*>((from_res ? res.src[0] : planes.src[0]) + src_idx * 1152u);
+        const uint4* vs = reinterpret_cast<const uint4*>((from_res ? res.src[1] : planes.src[1]) + src_idx * 1152u);
+        uint4* kd = reinterpret_cast<uint4*>(planes.dst[0] + (size_t) page * 1152u);
+        uint4* vd = reinterpret_cast<uint4*>(planes.dst[1] + (size_t) page * 1152u);
+        uint4 k0, k1, k2{}, v0, v1, v2{};
+        if (from_res) {
+            k0 = ks[lane]; k1 = ks[lane + 32];
+            v0 = vs[lane]; v1 = vs[lane + 32];
+            if (lane < 8) { k2 = ks[lane + 64]; v2 = vs[lane + 64]; }
+        } else {
+            k0 = __ldcv(ks + lane); k1 = __ldcv(ks + lane + 32);
+            v0 = __ldcv(vs + lane); v1 = __ldcv(vs + lane + 32);
+            if (lane < 8) { k2 = __ldcv(ks + lane + 64); v2 = __ldcv(vs + lane + 64); }
+        }
+        kd[lane] = k0; kd[lane + 32] = k1;
+        vd[lane] = v0; vd[lane + 32] = v1;
+        if (lane < 8) { kd[lane + 64] = k2; vd[lane + 64] = v2; }
+        return;
+    }
+    for (int plane = 0; plane < planes.n; ++plane) {
+        const int bytes = planes.len[plane];
+        const uint8_t* src = (from_res ? res.src[plane] : planes.src[plane]) + src_idx * (size_t) bytes;
+        uint8_t* dst = planes.dst[plane] + (size_t) page * (size_t) bytes;
+        if (is_partial) {
+            // The final old page can share cells with the just-appended chunk. Each KV head has its own cell axis.
+            const int cell_bytes = bytes / (kv_heads * cells_per_page);
+            for (int i = lane; i < bytes / 4; i += 32)
+                if (((i * 4) / cell_bytes) % cells_per_page < partial)
+                    reinterpret_cast<uint32_t*>(dst)[i] =
+                        from_res ? reinterpret_cast<const uint32_t*>(src)[i]
+                                 : __ldcv(reinterpret_cast<const uint32_t*>(src) + i);
+        } else {
+            const uint4* s4 = reinterpret_cast<const uint4*>(src);
+            uint4* d4 = reinterpret_cast<uint4*>(dst);
+            const int n4 = bytes >> 4;
+            const int n4_vec = n4 & ~127;
+            int i = lane;
+            for (; i < n4_vec; i += 128) {
+                uint4 v0, v1, v2, v3;
+                if (from_res) {
+                    v0 = s4[i]; v1 = s4[i + 32]; v2 = s4[i + 64]; v3 = s4[i + 96];
+                } else {
+                    v0 = __ldcv(s4 + i); v1 = __ldcv(s4 + i + 32);
+                    v2 = __ldcv(s4 + i + 64); v3 = __ldcv(s4 + i + 96);
+                }
+                d4[i] = v0; d4[i + 32] = v1; d4[i + 64] = v2; d4[i + 96] = v3;
+            }
+            for (; i < n4; i += 32)
+                d4[i] = from_res ? s4[i] : __ldcv(s4 + i);
+        }
+    }
+}
+
+__global__ void copy_selected_history(Runs planes, ResidentRuns res, const uint32_t* __restrict__ mask, int pages,
+                                      int cells_per_page, int kv_heads, int partial) {
+    const int lane = (int) (threadIdx.x & 31);
+    const int page = (int) (blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
+    copy_selected_history_stage(planes, res, mask, pages, cells_per_page, kv_heads, partial, page, lane);
+}
+
+}  // namespace
+
+bool kv_stage_selected_ready(int fmt, const QsaShapes& s) {
+    if (fmt != kKvF16 && fmt != kKvInt8 && fmt != kKvQ4 && fmt != kKvK8V5) return false;
+    if (s.page_size <= 0 || s.n_head_kv <= 0 || s.head_dim <= 0) return false;
+    if (fmt == kKvInt8 && (s.head_dim % KV_Q8_GROUP) != 0) return false;
+    if (fmt == kKvQ4 && (s.head_dim % QK4_0) != 0) return false;
+    if (fmt == kKvK8V5 && (s.head_dim % K8V5_BLOCK) != 0) return false;
+    const Runs planes = runs_of(QsaAttnPools{}, KvHostPools{}, fmt, s);
+    const int64_t rows_per_page = s.n_head_kv * s.page_size;
+    for (int a = 0; a < planes.n; ++a)
+        if (planes.len[a] <= 0 || (planes.len[a] % 16) != 0 || (planes.len[a] % rows_per_page) != 0 ||
+            ((planes.len[a] / rows_per_page) % 4) != 0)
+            return false;
+    return planes.n > 0;
+}
+
+bool kv_stage_selected(const QsaAttnPools& stage, const KvHostPools& host, int fmt, const QsaShapes& s,
+                       int64_t past, int64_t rows, int64_t cap, const int32_t* ids, const int32_t* steps,
+                       uint32_t* page_mask, void* stream, const QsaAttnPools* resident) {
+    if (host.ring_blocks > 0) {
+        basalt::log::error("basalt", "kv_stream: kv_stage_selected requires linear host pools (ring_blocks=%lld)",
+                           (long long) host.ring_blocks);
+        return false;
+    }
+    if (!kv_stage_selected_ready(fmt, s)) {
+        basalt::log::error("basalt", "kv_stream: kv_stage_selected geometry/format %d is unsupported", fmt);
+        return false;
+    }
+    if (past <= 0 || rows <= 0 || cap <= 0) return true;
+    if (ids == nullptr || steps == nullptr || page_mask == nullptr ||
+        (((uintptr_t) ids | (uintptr_t) steps | (uintptr_t) page_mask) & 3u) != 0) {
+        basalt::log::error("basalt", "kv_stream: kv_stage_selected ids/steps/page_mask pointers are null or misaligned");
+        return false;
+    }
+    const Runs planes = runs_of(stage, host, fmt, s);
+    for (int a = 0; a < planes.n; ++a) {
+        if (planes.src[a] == nullptr || planes.dst[a] == nullptr ||
+            (((uintptr_t) planes.src[a] | (uintptr_t) planes.dst[a]) & 15u) != 0) {
+            basalt::log::error("basalt", "kv_stream: kv_stage_selected plane %d pointers are null or misaligned", a);
+            return false;
+        }
+    }
+    const int pages = (int) ((past + s.page_size - 1) / s.page_size);
+    const auto cs = (cudaStream_t) stream;
+    if (const cudaError_t e = cudaMemsetAsync(page_mask, 0, (size_t) ((pages + 31) / 32) * sizeof(*page_mask), cs);
+        e != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::error("basalt", "kv_stream: clearing selected history mask: %s", cudaGetErrorString(e));
+        return false;
+    }
+    const unsigned gy = (unsigned) std::min<int64_t>(rows, 65535);
+    mark_selected_history<<<dim3((unsigned) ((cap + 255) / 256), gy), 256, 0, cs>>>(
+        ids, steps, rows, cap, past, (int) s.page_size, page_mask);
+    if (const cudaError_t e = cudaPeekAtLastError(); e != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::error("basalt", "kv_stream: marking selected history pages: %s", cudaGetErrorString(e));
+        return false;
+    }
+    ResidentRuns res{};
+    if (resident != nullptr && resident->page_table != nullptr && (((uintptr_t) resident->page_table) & 3u) == 0) {
+        const Runs rr = runs_of(*resident, host, fmt, s);
+        bool ok = rr.n == planes.n;
+        for (int a = 0; ok && a < rr.n; ++a)
+            ok = rr.dst[a] != nullptr && (((uintptr_t) rr.dst[a]) & 15u) == 0;
+        if (ok) {
+            for (int a = 0; a < rr.n; ++a) res.src[a] = rr.dst[a];
+            res.page_table = resident->page_table;
+        }
+    }
+    copy_selected_history<<<(unsigned) ((pages + 7) / 8), 256, 0, cs>>>(
+        planes, res, page_mask, pages, (int) s.page_size, (int) s.n_head_kv, (int) (past % s.page_size));
+    if (const cudaError_t e = cudaPeekAtLastError(); e != cudaSuccess) {
+        (void) cudaGetLastError();
+        basalt::log::error("basalt", "kv_stream: staging selected history pages: %s", cudaGetErrorString(e));
+        return false;
+    }
+    return true;
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
