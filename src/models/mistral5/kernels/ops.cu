@@ -106,6 +106,13 @@ __global__ void bf16_split_kernel(const float* __restrict__ x, uint16_t* __restr
     }
 }
 
+__global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict__ hl, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float hi = __uint_as_float((uint32_t) hl[i] << 16);
+        hl[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i] - hi));
+    }
+}
+
 constexpr int kMaxSlots = 16;   // latent_combine's slots a row at most
 
 template <bool Full>
@@ -794,6 +801,12 @@ void bf16_split(const float* x, uint16_t* out, int64_t n, void* stream) {
     if (n <= 0) return;
     bf16_split_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, out, n);
     check("bf16_split");
+}
+
+void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
+    if (n <= 0) return;
+    bf16_lo_kernel<<<elems_grid(n), 256, 0, (cudaStream_t) stream>>>(x, hi_lo, n);
+    check("bf16_lo");
 }
 
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
