@@ -193,9 +193,7 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
         add(q.sp_idx_pack + p_off, p.sp_idx_pack + p_off, (size_t) sn * (size_t) kSpIdxPackBytes);
     }
     if (nb.moe.layer >= 0) {
-        bk::RouterArgs ra;
-        ra.n_expert = (int) NE, ra.n_embd = (int) E, ra.k = (int) k, ra.weight_scale = g.routed_scale,
-        ra.gate = bk::RouterGate::Sigmoid;
+        const bk::RouterArgs ra = router_args(g);
         route_pf(g, p, w.xr, sn, nb.moe.router.w, nb.moe.bias, ra, nb.moe.lat_down.w, w.rlog + r0 * NE,
                  w.ids + r0 * k, w.rw + r0 * k, w.lat + r0 * LT, st, p.xb);
         // The latent's MXFP8 rows go to their place in the full [nr] planes (codes, then scales at scale_off(nr)).
