@@ -10,7 +10,8 @@ namespace {
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / 32;
-constexpr int kPart = 4 + 2 * kLogprobMaxTop;   // a chunk's scratch: max, (pad), exp sum (double), top ids, top values
+// a chunk's scratch, `cap` entries wide: max, (pad), exp sum (double), top ids, top values
+__host__ __device__ constexpr int part_floats(int cap) { return logprob_part_floats(cap); }
 constexpr int kMaxVocab = 1 << 20;              // the widest head the merge's shared memory holds
 
 // the better of two (value, id) entries: the larger value, ties to the lower id
@@ -38,9 +39,10 @@ __device__ void block_best(float& bv, int& bi, float* s_v, int* s_i, int tid) {
     __syncthreads();
 }
 
-// chunk `chunk` of row `row`: its max, the sum of exp(x - max) and its `top` likeliest entries (raw logits)
-__device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_vocab, int top, float* __restrict__ scratch, int chunk,
-                            int row, int tid) {
+// chunk `chunk` of row `row`: its max, the sum of exp(x - max) and its `top` likeliest entries (raw logits), into `part`.
+// `logits` starts at token `at0` of each row.
+__device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_vocab, int top, float* __restrict__ part, int cap,
+                            int at0, int chunk, int row, int tid) {
     // Keep the logits in registers. Each round clears one bit in the winning thread.
     static_assert(kLogprobChunk % kThreads == 0);
     constexpr int kItems = kLogprobChunk / kThreads;
@@ -52,7 +54,7 @@ __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_
     __shared__ double s_d[kWarps];
     const int i0 = chunk * kLogprobChunk;
     const int n = min(kLogprobChunk, n_vocab - i0);
-    const float* src = logits + (size_t) row * (size_t) ld + i0;
+    const float* src = logits + (size_t) row * (size_t) ld + (i0 - at0);
     float mx = -INFINITY;
 #pragma unroll
     for (int k = 0; k < kItems; ++k) {
@@ -76,7 +78,6 @@ __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
     if ((tid & 31) == 0) s_d[tid >> 5] = sum;
     __syncthreads();
-    float* part = scratch + ((size_t) row * row_logprobs_chunks(n_vocab) + chunk) * kPart;
     if (tid == 0) {
         double total = 0.0;
         for (int w = 0; w < kWarps; ++w) total += s_d[w];
@@ -95,14 +96,15 @@ __device__ void chunk_stage(const float* __restrict__ logits, int64_t ld, int n_
         if (bi < n_vocab && (bi - i0) % kThreads == tid) live &= ~(1u << ((bi - i0) / kThreads));
         if (tid == 0) {
             reinterpret_cast<int*>(part)[4 + j] = bi;
-            part[4 + kLogprobMaxTop + j] = bv;
+            part[4 + cap + j] = bv;
         }
     }
 }
 
-// row `row`: the chunks merged in order, then the top entries among their candidates
+// row `row`: the chunks merged in order, then the top entries among their candidates. Without `logits` the pick has no value.
 __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_vocab, const int32_t* __restrict__ picks, int top,
-                            float* __restrict__ out, const float* __restrict__ scratch, int row, int tid) {
+                            float* __restrict__ out, const float* __restrict__ scratch, int cap, int row, int tid) {
+    const int kPart = part_floats(cap);
     __shared__ float s_v[kWarps];
     __shared__ int s_i[kWarps];
     __shared__ double s_lse;
@@ -135,7 +137,7 @@ __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_
         const double inf_lp = (mx > 0.0f && sum > 0.0) ? (sum > 1.0 ? -log(sum) : 0.0) : (double) -INFINITY;
         s_lse = lse;
         s_inf_lp = inf_lp;
-        const int pick = picks[row];
+        const int pick = logits ? picks[row] : -1;
         if (pick >= 0 && pick < n_vocab) {
             const float lp = logits[(size_t) row * (size_t) ld + pick];
             if (isfinite(mx)) o[0] = (float) ((double) lp - lse);
@@ -162,7 +164,7 @@ __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_
             if (c < nc) {
                 const float* part = parts + (size_t) c * kPart;
                 const int id = reinterpret_cast<const int*>(part)[4 + next[l]];
-                const float v = part[4 + kLogprobMaxTop + next[l]];
+                const float v = part[4 + cap + next[l]];
                 if (id < n_vocab && better(v, id, bv, bi)) { bv = v; bi = id; }
             }
         }
@@ -187,14 +189,16 @@ __device__ void merge_stage(const float* __restrict__ logits, int64_t ld, int n_
 }
 
 __global__ void __launch_bounds__(kThreads) chunk_kernel(const float* __restrict__ logits, int64_t ld, int n_vocab, int top,
-                                                         float* __restrict__ scratch) {
-    chunk_stage(logits, ld, n_vocab, top, scratch, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
+                                                         float* __restrict__ parts, int cap, int first, int part_chunks) {
+    const int c = (int) blockIdx.x, row = (int) blockIdx.y;
+    chunk_stage(logits, ld, n_vocab, top, parts + ((size_t) row * part_chunks + c) * part_floats(cap), cap, first * kLogprobChunk,
+                first + c, row, (int) threadIdx.x);
 }
 
 __global__ void __launch_bounds__(kThreads) merge_kernel(const float* __restrict__ logits, int64_t ld, int n_vocab,
                                                          const int32_t* __restrict__ picks, int top,
-                                                         float* __restrict__ out, const float* __restrict__ scratch) {
-    merge_stage(logits, ld, n_vocab, picks, top, out, scratch, (int) blockIdx.x, (int) threadIdx.x);
+                                                         float* __restrict__ out, const float* __restrict__ scratch, int cap) {
+    merge_stage(logits, ld, n_vocab, picks, top, out, scratch, cap, (int) blockIdx.x, (int) threadIdx.x);
 }
 
 }  // namespace
@@ -205,9 +209,21 @@ void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* p
     if (n_rows <= 0 || n_vocab <= 0 || n_vocab > kMaxVocab) return;
     top = top < 0 ? 0 : top > kLogprobMaxTop ? kLogprobMaxTop : top;
     const cudaStream_t st = (cudaStream_t) stream;
-    chunk_kernel<<<dim3((unsigned) row_logprobs_chunks(n_vocab), (unsigned) n_rows), kThreads, 0, st>>>(logits, ld, n_vocab, top,
-                                                                                                        scratch);
-    merge_kernel<<<n_rows, kThreads, 0, st>>>(logits, ld, n_vocab, picks, top, out, scratch);
+    const int nc = row_logprobs_chunks(n_vocab);
+    chunk_kernel<<<dim3((unsigned) nc, (unsigned) n_rows), kThreads, 0, st>>>(logits, ld, n_vocab, top, scratch, kLogprobMaxTop, 0, nc);
+    merge_kernel<<<n_rows, kThreads, 0, st>>>(logits, ld, n_vocab, picks, top, out, scratch, kLogprobMaxTop);
+}
+
+void row_logprob_parts(const float* logits, int n_rows, int n_vocab, int first_chunk, int chunks, int top, float* parts,
+                       int part_chunks, void* stream, int64_t ld) {
+    if (n_rows <= 0 || chunks <= 0 || n_vocab <= 0 || n_vocab > kMaxVocab) return;
+    chunk_kernel<<<dim3((unsigned) chunks, (unsigned) n_rows), kThreads, 0, (cudaStream_t) stream>>>(logits, ld, n_vocab, top, parts,
+                                                                                                    top, first_chunk, part_chunks);
+}
+
+void row_logprobs_from_parts(const float* parts, int n_rows, int n_vocab, int top, float* out, void* stream) {
+    if (n_rows <= 0 || n_vocab <= 0 || n_vocab > kMaxVocab) return;
+    merge_kernel<<<n_rows, kThreads, 0, (cudaStream_t) stream>>>(nullptr, 0, n_vocab, nullptr, top, out, parts, top);
 }
 
 }  // namespace basalt::kernels

@@ -264,6 +264,7 @@ private:
     void tensor_begin(int rank, int rows);
     void tensor_layer(int l, int rank, int rows, bool tree);
     void tensor_head(int rows, int head, float* logits);
+    void tensor_draft_head(const void* packed, int rows, float* logits, cudaStream_t s);
     bool tensor_window(int rows, int head, float* logits, uint64_t shape, std::string& err, bool tree = false);
     void tensor_prompt(const int32_t* tokens, const float* rows, int n, int64_t pos0, int lane = 0);
     int tensor_read(const model::PrefillRequest& r, int t0);

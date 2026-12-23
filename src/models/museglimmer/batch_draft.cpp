@@ -28,6 +28,7 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     const int B = dg.block, E = g_.n_embd;
     const int64_t V = g_.n_vocab;
     const bool tree = count == 1 && !m_.cut().split();
+    const bool both = m_.draft_head1().rows > 0;   // [tensor] the other card scores half of the vocabulary
     struct Block {
         int slot, drafts, row;
     };
@@ -104,7 +105,8 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             wg::norm_pack(rows, w.norm, dg.eps, E, limit - start, packed + (size_t) (start - base) * E, nullptr, s);
             if (combine && end < act.size()) continue;
             const Mat& hm = m_.head();
-            product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
+            if (both) tensor_draft_head(packed, Rh, sh.hraw, s);
+            else product(sh, hm, sh.hraw, hm.rows, Rh, packed, s);
             // the head's plain rows score the candidates, as the release's drafter was trained (its candidate logits are
             // the head's output before the model's multiplier and softcap; those leave the model's argmax as it is, but
             // the selector's walk weighs the logprobs' spread: the plain rows accept about a third more drafts); the
@@ -121,8 +123,12 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
             const int row = b.row - base;
             const int depth = tree ? B - 1 : b.drafts;
             // Every block has the same B - 1 mask ids after its anchor, including the last pass's first block.
-            bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
-                             d.lp_scratch, s, m_.head().rows);
+            if (both)
+                bk::row_logprobs_from_parts(sh.tensor->head.parts + (size_t) row * bk::row_logprobs_chunks((int) V) * bk::logprob_part_floats(dg.top_k),
+                                            depth, (int) V, dg.top_k, d.lp, s);
+            else
+                bk::row_logprobs(sh.hraw + (size_t) row * m_.head().rows, depth, (int) V, d.tok + 1, dg.top_k, d.lp,
+                                 d.lp_scratch, s, m_.head().rows);
             if (tree) {
                 // draft_end offers the tree's nodes directly. Only a batch or a split needs the separate path.
                 bk::candidate_tree(d.lp, bk::kLogprobStride, dg.top_k, d.sel, w.pred, w.succ, dg.rank, ds.anchor, depth,

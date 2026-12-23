@@ -144,6 +144,14 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
     }
     const DraftGeometry& d = g.draft;
     if (d.layers == 0) return;
+    wg::Call h = c[4];
+    if (const int64_t r0 = draft_head_rows0(g); r0 > 0)   // [tensor] each card's rows of the drafts' head
+        for (const int64_t rows : {r0, g.vocab_rows() - r0}) {
+            h.m[0].rows = rows;
+            wg::workspace_need(h, p, t);
+            partial = std::max(partial, p);
+            tickets = std::max(tickets, t);
+        }
     // the drafter's products (drafter.cpp): a tap's block of fc, q k v, o, gate and up, down, k v of the context, the
     // convolutions' kernel projections and the selector's (BF16)
     const int64_t dq = (int64_t) d.n_head * d.hd, dk = (int64_t) d.n_kv * d.hd;
@@ -378,6 +386,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (pack_.mx8 ? !mx8_mat("token_embd", Vr, E, reads, file, embd_, err) || !mx8_mat("output", Vr, E, reads, file, head_, err)
                   : !mat("token_embd", Vr, E, reads, file, embd_, err) || !mat("output", Vr, E, reads, file, head_, err))
         return fail(err);
+    if (const int64_t r0 = tensor_ && req.draft ? draft_head_rows0(g) : 0; r0 > 0) {   // card 1's share of the drafts' head
+        load_dev_ = device_of(1);
+        if (!mat_row_slices("output", Vr, E, {{r0, Vr - r0}}, reads, file, draft_head1_, err)) return fail(err);
+        load_dev_ = device_;
+    }
     // [split] the final norm runs in the last layer's ffn_end: on that layer's card (on rank 0 in tensor mode)
     load_dev_ = tensor_ ? device_ : device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);

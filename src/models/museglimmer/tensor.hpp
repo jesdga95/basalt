@@ -54,6 +54,25 @@ struct PromptLane {
     cudaEvent_t committed = nullptr;                    ///< the chunk's rows are in the drafter's rings
 };
 
+/// The head's first rows, card 0's when both cards score the drafts (0: the geometry has no drafter or too small a head for
+/// two): whole chunks of row_logprobs, somewhat more than half, for the other card's rows cross both ways.
+int64_t draft_head_rows0(const Geometry& g);
+/// Card 1's device bytes for its share of the drafts' head beside its rows: a pass's logits and their chunks' results.
+uint64_t draft_head_bytes1(const Geometry& g, int rows);
+
+/// The drafts' head on both cards (Session::tensor_draft_head): the block's rows go to card 1, each card runs its rows of the
+/// head and takes their chunks' best (kernels::row_logprob_parts), and card 0 merges them.
+struct DraftHead {
+    cudaStream_t out = nullptr;                          ///< card 0's: the rows leave beside its own product
+    cudaEvent_t packed = nullptr, left = nullptr;        ///< card 0: the rows are ready; they are in page-locked memory
+    cudaEvent_t taken = nullptr, done = nullptr;         ///< card 1: it has read them; its results are in page-locked memory
+    cudaEvent_t merged = nullptr;                        ///< card 0: those have been read
+    uint16_t* rows_h = nullptr;                          ///< page-locked [R][n_embd]
+    float* parts_h = nullptr;                            ///< page-locked [R][card 1's chunks]
+    float *logits1 = nullptr, *parts1 = nullptr;         ///< card 1's
+    float* parts = nullptr;                              ///< card 0's [R][every chunk]
+};
+
 /// What a tensor-parallel model's sessions share across the two cards: rank 1's stream and scratch, and the exchange buffers of
 /// decode windows and prompt chunks. With peer access both ways each card's inbox (what
 /// the other card sends it, and the flags it waits on) is in its own VRAM and the other card writes it; without, both
@@ -68,6 +87,7 @@ struct TensorShared {
     uint64_t* gen_dev[kTensorCards] = {};
     uint32_t* ready[kTensorCards] = {};      ///< a decode product's marks of its finished tiles (wgemm::Call::ready), in gen_dev's room
     uint32_t ready_seq[kTensorCards] = {};
+    DraftHead head;                          ///< with a drafter
     double link_clocks = 0.0;                ///< clocks a byte takes over the slower card's link with both ways in use (peer access: 0)
     TpLink decode_link[kTensorCards];
     bool p2p = false;                        ///< the cards write each other's memory
@@ -80,6 +100,7 @@ struct TensorShared {
     ~TensorShared();
     bool init(const MuseGlimmerModel& m, int rows, std::string& err);
     bool init_lanes(const MuseGlimmerModel& m, std::string& err);
+    bool init_head(const MuseGlimmerModel& m, int rows, std::string& err);
     bool time_links(std::string& err);
     /// Queues `bytes` at `src` on card `r` to `dst` on the other card behind packed[0] and packed[1]; sent[r][part] follows
     /// them. `at`: where the part lies among what the card sends at once (page-locked memory holds it there).
