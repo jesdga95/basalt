@@ -1,0 +1,39 @@
+{
+  "submitter": "Samma79",
+  "date": "2026-12-23",
+  "commit": "14a54d7236",
+  "engine_version": "0.11.0",
+  "preset": "community-1",
+  "model": "Qwen3.8-Flash-Next",
+  "gpus": [
+    {
+      "name": "RTX 5090 Laptop GPU",
+      "vram_gib": 24,
+      "power_w": 175,
+      "pcie": "4.0 x16",
+      "h2d_gbps": 27.1,
+      "sm_mhz": 2550,
+      "mem_mhz": 14001
+    }
+  ],
+  "ram_gib": 91,
+  "cpu": "Intel Core Ultra 9 275HX, 24 cores",
+  "ram_gbps": 82.0,
+  "os": "Linux",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 5229.2,
+  "prefill_64k_tps": 6196.9,
+  "decode_tps": 221.5,
+  "decode_conv_tps": 151.5,
+  "decode_struct_tps": 266.6,
+  "decode_prose_tps": 138.9,
+  "accept_conv_pct": 72.4,
+  "accept_struct_pct": 98.3,
+  "accept_prose_pct": 69.3,
+  "draft_len_conv": 2.4,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 1.7,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8",
+  "notes": "Qwen3.8-FN-NVFP4-DQ8 pack (DQ8-quantized experts), RTX 5090 Laptop 24 GB, Linux, one card, engine 0.11.0. Long-context chat runs on this box average 115-135 t/s at 262k context."
+}
