@@ -12,8 +12,10 @@ Protocol (one line each):
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`, one the KV
     pool cannot back with nothing running that could give room back `ERR context_kv_room prompt=N: <message>` (the
     message ends with the pool's reason); the server answers each as a request over the context (a 400).
-  * any time after READY: `CONV parked=N bytes=N evictions=N refused=N [restored=N restored_ms=X] [disk_*]`, the
-    conversation cache's figures after a park or a restore (never a reply line, like INFO).  With a disk tier the
+  * any time after READY: `CONV parked=N bytes=N retained=N evictions=N dropped=N refused=N [restored=N restored_ms=X] [disk_*]`, the
+    conversation cache's figures after a park or a restore (never a reply line, like INFO).  `bytes` is what the RAM
+    tier's budget is charged, `retained` (the K/V held back for the next turn, no parked conversation of its own)
+    included; `dropped` is the `evictions` destroyed rather than handed to the disk tier.  With a disk tier the
     `disk_*` words carry its own figures since the start, kept apart from the RAM tier's: `disk_files`, `disk_bytes`,
     `disk_counted` (what the budget holds) and `disk_budget`, totals `disk_written`, `disk_written_bytes`,
     `disk_whole_bytes`, `disk_read_bytes`, `disk_restored`, `disk_evicted`, `disk_dropped`, the streamed-path subset
@@ -85,7 +87,7 @@ from serve.prompt import CLIP_KEY, REPLY_KEY
 from serve.util.loglevel import unstamp
 from serve.util.text import valid_think_close, valid_think_close_seq
 from serve.engine.progress import narrate_start, start_errors, start_failure_hint, start_last_line
-from serve.engine.process_lines import (engine_line, frame_pipes,
+from serve.engine.process_lines import (conversation_config, engine_line, frame_pipes,
                                         info_facts, info_kv_floors, info_kv_rooms, log_unparsed, pump_lines, relay_auto_flags,
                                         stamped_writer)
 from serve.engine.process_lines import AUTO_FLAGS, PreemptClock, conversation_facts, request_err  # noqa: F401
@@ -237,7 +239,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         else:
             self.__dict__["_net_read"] = value
 
-    # The prompt read of the request in progress on this thread (`progress` is the last line of any request):
+    # The prompt read of the request in progress on this thread (`progress` is shared only while reading):
     # {"read", "total", "ms"} from its PP/PL lines and "cache" from its RESUME line.
     def prompt_progress(self) -> dict:
         return dict(getattr(self._tl, "state", None) or {})
@@ -285,6 +287,16 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
 
     def _reset_read(self) -> None:
         self._tl.state = None
+
+    def _start_read(self) -> None:
+        """Reset shared progress only once this request owns the prompt read."""
+        self._end_read()
+        self._reset_read()
+
+    def _end_read(self) -> None:
+        """Retire the live figures, keeping this thread's final prompt_progress for its stream."""
+        self.progress = None
+        self.prefill_tok_s_mean = None
 
     def __init__(self, engine_bin: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False):
@@ -336,6 +348,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         with self._slot_drafts_lock:
             self.slot_drafts = {}
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
+        self.conv_cfg = conversation_config(args)   # the tiers' configured sizes: 0 = that tier off; the panel reads them under the engine's figures
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         if lazy:

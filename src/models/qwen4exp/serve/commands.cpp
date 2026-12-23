@@ -36,7 +36,7 @@ std::vector<basalt::model::ModelSession::CardExperts> Engine::cards_experts() {
 
 basalt::program::serve::LookupCounts Engine::lookup_counts() {
     const basalt::core::ExpertDispatch& d = drive.d;   // DONE's counts (done_counts)
-    return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads()};
+    return {d.cache_hits, d.cache_hits + d.cache_admitted + d.cache_refused, d.offload_entries, src.file_reads(), d.peer_entries};
 }
 
 // an expert's home as the start's tier report (report_expert_tiers) counts it: a card's cache, the peer tier, RAM, the file
