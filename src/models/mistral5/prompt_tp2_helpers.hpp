@@ -607,9 +607,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     for (const BlockWeights& bk_w : m.blocks(r)) {
         if (bk_w.moe.layer < 0) continue;
         b_moe = &bk_w;
-        bk::RouterArgs ra;
-        ra.n_expert = g.n_expert, ra.n_embd = E, ra.k = g.n_used, ra.weight_scale = g.routed_scale,
-        ra.gate = bk::RouterGate::Sigmoid;
+        const bk::RouterArgs ra = router_args(g);
         route_pf(g, tmp, w.xa, W, bk_w.moe.router.w, bk_w.moe.bias, ra, bk_w.moe.lat_down.w, w.rlog, w.ids, w.rw,
                  w.lat, st);
         gemm_xb_pf(tmp, bk_w.moe.lat_up.w, E, g.n_latent / 2, W, w.routed, E, false, st,

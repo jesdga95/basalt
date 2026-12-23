@@ -500,10 +500,8 @@ void Session::experts_beside(Work& w, int rows) {
 }
 
 void Session::moe_start(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring, bool beside) {
-    const int E = g_.n_embd, k = g_.n_used;
-    bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
-    ra.gate = g_.router_bias_logit ? bk::RouterGate::SigmoidLogitBias : bk::RouterGate::Sigmoid;
+    const int E = g_.n_embd;
+    const bk::RouterArgs ra = router_args(g_);
     if (w.prompt_rows(rows)) {   // a prompt chunk: the products on the tensor cores, every expert on the card or staged
         const auto* x_hi = reinterpret_cast<const uint16_t*>(x);
         prompt_->route(x_hi, x_hi + (size_t) rows * E, rows, mw.router.w, mw.bias, ra, mw.lat_down.w, w.rlog, w.ids, w.rw,
@@ -545,9 +543,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
 // (its doorbell visit costs no CPU pool).
 const int32_t* Session::moe_route(Work& w, const MoeWeights& mw, const float* x, int rows, bool ring) {
     const int E = g_.n_embd, LT = g_.n_latent, k = g_.n_used;
-    bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
-    ra.gate = g_.router_bias_logit ? bk::RouterGate::SigmoidLogitBias : bk::RouterGate::Sigmoid;
+    const bk::RouterArgs ra = router_args(g_);
     TierExperts& ex = *m_.experts();
     const bool off = ex.off_card() && ring;
     int32_t* ids = off ? ex.choices(mw.layer, rows) : w.ids;

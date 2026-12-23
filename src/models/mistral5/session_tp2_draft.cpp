@@ -69,9 +69,7 @@ void Session::draft_chain_tp2(int rank, int n, int64_t keys) {
         // the experts' and the mixer's norms of the one row (w.xa is free once mtp_concat has read it)
         bk::rms_norm_rows(ds.x, mt.moe.norm, 1, E, eps, w.xr, st);
         bk::rms_norm_rows(ds.x, mt.attn_norm, 1, E, eps, w.xa, st);
-        bk::RouterArgs ra;
-        ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale,
-        ra.gate = bk::RouterGate::Sigmoid;
+        const bk::RouterArgs ra = router_args(g_);
         bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w,
                                      w.lat, LT, LT, E, 1, st);
         bk::router_select(w.rlog, mt.moe.bias, 1, ra, w.ids, w.rw, st);
@@ -134,8 +132,7 @@ void Session::div_rows_tp2(int rank, Work& w, int rows, int64_t keys) {
     bk::native_quantize_q8_1(w.proj, w.xq, (int) mt.eh.K, rows, st);
     bk::native_mxfp8_mmvq(mt.eh.w, w.xq, x, (int) mt.eh.K, (int) mt.eh.rows, rows, st);
     bk::rms_norm_rows(x, mt.moe.norm, rows, E, eps, w.xr, st);
-    bk::RouterArgs ra;
-    ra.n_expert = g_.n_expert, ra.n_embd = E, ra.k = k, ra.weight_scale = g_.routed_scale, ra.gate = bk::RouterGate::Sigmoid;
+    const bk::RouterArgs ra = router_args(g_);
     bk::bf16_gemv_fp32_mmvf_pair(w.xr, E, mt.moe.router.w, w.rlog, g_.n_expert, g_.n_expert, mt.moe.lat_down.w, w.lat,
                                  LT, LT, E, rows, st);
     bk::router_select(w.rlog, mt.moe.bias, rows, ra, w.ids, w.rw, st);
