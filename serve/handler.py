@@ -118,7 +118,7 @@ BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/re
 def _serves(path: str, surface) -> bool:
     """Whether this listener answers `path`: one socket (surface None) answers everything; split, the page's own
     routes answer on the web listener and the client APIs on the API listener, each 404ing the other's."""
-    if path.startswith("/api/config/") and path not in CONFIG_ROUTES:
+    if (path == "/api/config" or path.startswith("/api/config/")) and path not in CONFIG_ROUTES:
         return False
     if surface is None or path in BOTH_PATHS:
         return True

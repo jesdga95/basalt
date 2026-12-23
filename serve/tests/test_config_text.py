@@ -281,9 +281,11 @@ class Routes(unittest.TestCase):
         before = self.path.read_bytes()
         mine = self.post("/api/config/read", {})[1]
         body = {"text": mine["text"].replace('"a"', '"b"'), "revision": mine["revision"]}
-        code, _ = self.post("/api/config/invalid", body)
-        self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual(code, 404)
+        for path in ("/api/config/", "/api/config/invalid"):
+            with self.subTest(path=path), mock.patch.object(self.httpd.router, "await_model") as lookup:
+                self.assertEqual(self.post(path, body)[0], 404)
+                lookup.assert_not_called()
+                self.assertEqual(self.path.read_bytes(), before)
 
     def test_who_reads_shows_and_saves(self):
         self.start_editor()
