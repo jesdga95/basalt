@@ -110,8 +110,8 @@ The page calls `POST /api/salty/propose` (`target`, `changes` or `remove`; write
 ## The config editor
 
 The cogwheel in the top bar opens the server's `--config` file as text, over the console. A change is marked where it is made: the
-new line with a `+`, the old one dim above it. Save writes the file; the X, Escape or a click outside closes it, and an unsaved
-edit is asked about first.
+new line with a `+`, the old one dim above it. Save writes the file, and the line beside it says how
+things stand. The X, Escape or a click outside closes the editor, after a question when there is an unsaved edit.
 
 - **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. Key names
   complete as you type them. Save is off while something is wrong.

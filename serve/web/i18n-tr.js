@@ -306,6 +306,8 @@ window.BASALT_LOCALES.tr = {
   "cfg.more": "{n} tane daha",
   "cfg.title": "Yapılandırma",
   "cfg.close": "Kapat",
+  "cfg.discard": "Vazgeç",
+  "cfg.edit": "Düzenle",
   "cfg.leave": "Düzenlemeni kaydetmeden kapatılsın mı?",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",

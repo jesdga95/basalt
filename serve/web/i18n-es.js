@@ -306,6 +306,8 @@ window.BASALT_LOCALES.es = {
   "cfg.more": "{n} más",
   "cfg.title": "Configuración",
   "cfg.close": "Cerrar",
+  "cfg.discard": "Descartar",
+  "cfg.edit": "Editar",
   "cfg.leave": "¿Cerrar sin guardar tu edición?",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",

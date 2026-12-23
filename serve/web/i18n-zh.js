@@ -306,6 +306,8 @@ window.BASALT_LOCALES.zh = {
   "cfg.more": "还有 {n} 个",
   "cfg.title": "配置",
   "cfg.close": "关闭",
+  "cfg.discard": "放弃",
+  "cfg.edit": "编辑",
   "cfg.leave": "不保存编辑并关闭吗？",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",

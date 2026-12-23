@@ -306,6 +306,8 @@ window.BASALT_LOCALES.hu = {
   "cfg.more": "további {n}",
   "cfg.title": "Konfiguráció",
   "cfg.close": "Bezárás",
+  "cfg.discard": "Elvetés",
+  "cfg.edit": "Szerkesztés",
   "cfg.leave": "Bezárod a módosításaid mentése nélkül?",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",

@@ -11,7 +11,7 @@ assert.ok(!cfgPaint('"<img>"').includes("<img"));
 
 // numbers follow the new file; an old line has none
 const rows = [[" ", "{"], ["-", "a"], ["+", "b"], ["+", "c"], [" ", "}"]];
-assert.deepEqual([...cfgLines(rows).matchAll(/<i>(.*?)<\/i>/g)].map(m => m[1]), ["1", "-", "2 +", "3 +", "4"]);
+assert.deepEqual([...cfgLines(rows).matchAll(/<i>(.*?)<\/i>/g)].map(m => m[1]), ["1  ", "-", "2 +", "3 +", "4  "]);
 assert.deepEqual([...cfgAdded(rows)], [2, 3]);
 assert.match(cfgLines([["-", "a"], ["+", "b"], ["?", "0"], ["-", "c"], ["?", "1"]], { pick: [["mine", "M"], ["theirs", "T"]] }), /data-a="mine">M<.*data-a="theirs">T<\/button><\/span><\/div><div class="cl rm">/);
 assert.ok(!cfgLines([["?", "1"]], { pick: [["mine", "M"]] }), "one place is asked about at a time");
