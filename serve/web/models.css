@@ -4,7 +4,7 @@
 .mcat-top { display: flex; align-items: flex-end; gap: 16px; }
 .mcat-title { margin: 0; font: 600 22px/1.2 var(--font-sans); letter-spacing: -.01em; }
 .mcat-sum { margin-top: 7px; font: var(--fs-meta)/1.4 var(--font-sans); color: var(--fg-3); }
-.mcat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.mcat-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; align-items: start; }
 .mcard { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .mcard h2 { font: 600 16px/1.2 var(--font-sans); text-wrap: balance; }
 .mhead { display: flex; align-items: flex-start; gap: 12px; }
