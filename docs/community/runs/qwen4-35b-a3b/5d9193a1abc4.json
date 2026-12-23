@@ -44,5 +44,5 @@
   "draft_len_struct": 6.9,
   "draft_len_prose": 2.1,
   "engine_args": "--gpu 0,1 --gpu-mode tensor --max-context 66661 --kv int8",
-  "notes": "Best decode of 10. With 2 GPUs vs 1 on v0.11.0 (10 runs each), median decode rose 4.8% and 64K prefill fell 63.5%. GPU J/1k tokens +31.9%. Tensor via host RAM, DFlash 2, Russian Fix rank 1."
+  "notes": "Best decode of 10. Tensor mode, DFlash 2, Russian Fix rank 1. Experts in VRAM. No GPU P2P. Compared with 1 GPU on v0.11.0, median decode rose 4.8% and 64K prefill fell 63.5% (10 runs each)."
 }
