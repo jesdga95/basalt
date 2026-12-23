@@ -168,17 +168,18 @@ __device__ __forceinline__ uint32_t exchange_signal(uint64_t ep, uint64_t* my_ep
 }
 
 template <bool kMulti, bool kP2P>
-__device__ __forceinline__ void exchange_wait(uint64_t ep, uint32_t arrived, uint64_t* my_sig, uint64_t* local_ready,
+__device__ __forceinline__ bool exchange_wait(uint64_t ep, uint32_t arrived, uint64_t* my_sig, uint64_t* local_ready,
                                               const uint32_t* abort_flag, uint32_t* timeout_flag) {
     if constexpr (!kMulti || kP2P) {
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        return spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
     } else if (arrived == (uint32_t) gridDim.x) {
-        spin_wait_sig(my_sig, ep, abort_flag, timeout_flag);
+        if (!spin_wait_sig(my_sig, ep, abort_flag, timeout_flag)) return false;
         st_release_gpu_u64(local_ready, ep);
     } else {
-        spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag);
+        if (!spin_wait_gpu_sig(local_ready, ep, abort_flag, timeout_flag)) return false;
         (void) ld_acquire_sys_u64(my_sig);
     }
+    return true;
 }
 
 template <bool kMulti, bool kP2P>

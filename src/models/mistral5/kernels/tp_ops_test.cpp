@@ -3,7 +3,8 @@
 // Every kernel runs on two real cards (exit 77 with fewer): the row gather across both halves of a vocab-sharded head
 // over P2P, the masked latent partial with NaNs in the slots it must skip, and the fused exchanges over both links
 // (P2P and host memory), direct and as captured CUDA graphs replayed with fresh inputs past the 4-slot ring's wrap. The
-// exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN. The decode
+// exchanges must give both ranks the same bits, match an FP64 (or exact FP32) reference and leak no NaN, and the decode
+// stream step and the drafter's fused all-reduce must leave their outputs alone when the peer's values do not come. The decode
 // stream step's wires, the vocab-sharded head in contiguous and striped layouts and draft-in-verify's kernels
 // (tp_ops_test_wire.inc); `--bench-ar` adds their latency, `--soak N` replays the step chain N times.
 // Also on one card: relu2_q8_1 without y, the up projection's fused ReLU^2 q8_1 epilogue and the router fused with the
@@ -933,11 +934,13 @@ int main(int argc, char** argv) {
             test_latent_ar(rk);
             test_add_ar(rk, "");
             test_mtp(rk, "");
-            test_mtp_ffn_ar_norm(rk);
+            test_mtp_ffn_failed_wait(rk);
+            test_mtp_ffn_ar_norm(rk);   // on the pair the failed waits left
             test_broadcast_i32(rk);
             test_ar_stream_step(rk);
             test_ar_step_chain(rk, soak, "");
             test_ar_step_recovery(rk);
+            test_ar_step_failed_wait(rk);
             test_draft_screen(rk, draft);
             if (bench_ar) bench_ar_wire(rk);
         }

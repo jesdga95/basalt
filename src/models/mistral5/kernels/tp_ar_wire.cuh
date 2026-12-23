@@ -11,6 +11,9 @@
 //   P2P        W bf16, round to nearest even, as W / 4 words that are their own arrival flags (tp_sync.cuh): no fence and
 //              no signal, and a row waits for its own words only;
 //   host link  W floats in the peer's FP32 slot, then the exchange's signal.
+//
+// A failed wait: every thread leaves its wait by itself, the row's threads agree at the first barrier after it, and a row
+// with a value missing stores nothing at all. The host drops the window and resets the pair (tp_sync_recover).
 #pragma once
 
 #include "basalt/kernels/pdl.hpp"
@@ -140,9 +143,12 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     // Trigger dependent pre-PDL weight preloads before the P2P wait so the next GEMV overlaps the exchange.
     basalt::kernels::pdl_launch_dependents();
     float4 peer;
+    bool failed;
     if constexpr (kWords) {
-        peer = wire_values(take_word(sa.my_words + word, sa.abort_flag, sa.timeout_flag));
-        if (tid == 0) {   // the last block to have read the epoch advances it
+        uint64_t theirs;
+        failed = !take_word(sa.my_words + word, theirs, sa.abort_flag, sa.timeout_flag);
+        peer = wire_values(theirs);
+        if (tid == 0) {   // the last block to have read the epoch advances it, whether or not the words came
             if constexpr (!kMulti) {
                 *sa.my_epoch = ep;
             } else if (atomicAdd(sa.arrive_cnt, 1u) + 1u == (uint32_t) gridDim.x) {
@@ -151,7 +157,8 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
             }
         }
     } else {
-        if (tid == 0) exchange_wait<kMulti, false>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
+        failed = tid == 0 &&
+                 !exchange_wait<kMulti, false>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
         __syncthreads();
         peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + vec) + tid);
     }
@@ -163,9 +170,7 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         xv[s].y = xv[s].y * ret[s] + u.y * wr[s];
         xv[s].z = xv[s].z * ret[s] + u.z * wr[s];
         xv[s].w = xv[s].w * ret[s] + u.w * wr[s];
-        xr[(size_t) s * nv + tid] = xv[s];
     }
-    if (a.reads == 0) return;
 
     float4 ov[2];
     float ss[2] = {0.f, 0.f};
@@ -186,13 +191,19 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
             ov[j] = make_float4(0.f, 0.f, 0.f, 0.f);
         }
     }
+    if (a.reads > 0) {
 #pragma unroll
-    for (int o = 16; o; o >>= 1) {
-        ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
-        ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o);
+        for (int o = 16; o; o >>= 1) {
+            ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
+            ss[1] += __shfl_xor_sync(0xffffffffu, ss[1], o);
+        }
+        if ((tid & 31) == 0) part[tid >> 5] = make_float2(ss[0], ss[1]);
     }
-    if ((tid & 31) == 0) part[tid >> 5] = make_float2(ss[0], ss[1]);
-    __syncthreads();
+    // The norm's barrier also settles the wait: the first store to global memory is below it.
+    if (__syncthreads_or(failed)) return;
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) xr[(size_t) s * nv + tid] = xv[s];
+    if (a.reads == 0) return;
     if (tid == 0) {
         float2 t = make_float2(0.f, 0.f);
         const int nw = blockDim.x >> 5;
@@ -244,8 +255,9 @@ tp_mtp_ffn_ar_norm_kernel(const float* __restrict__ a, const float* __restrict__
     const float4 nm = reinterpret_cast<const float4*>(norm)[tid];
 
     basalt::kernels::pdl_launch_dependents();
-    if (tid == 0) exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
-    __syncthreads();
+    const bool failed = tid == 0 &&
+        !exchange_wait<kMulti, kP2P>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
+    if (__syncthreads_or(failed)) return;
 
     const float4 x = add4(rv, pair_sum(sa.rank, loc, ld_cg_v4_f32(my_v + tid)));
     float ss = sq4(x);

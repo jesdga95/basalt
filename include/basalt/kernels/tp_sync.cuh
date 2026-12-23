@@ -46,7 +46,8 @@ __device__ __forceinline__ void give_up(const uint32_t* abort_flag, uint32_t* ti
     __threadfence_system();
 }
 
-__device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
+// The waits below return false when they gave up: what they waited for is not there, and nothing made of it may be stored.
+__device__ __forceinline__ bool spin_wait_gpu_sig(const uint64_t* sig, uint64_t target,
                                                   const uint32_t* abort_flag, uint32_t* timeout_flag) {
     const uint64_t t0 = global_ns();
     uint32_t spins = 0;
@@ -55,10 +56,11 @@ __device__ __forceinline__ void spin_wait_gpu_sig(const uint64_t* sig, uint64_t 
             if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
                 (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
-                break;
+                return false;
             }
         }
     }
+    return true;
 }
 
 __device__ __forceinline__ void st_wt_v4_f32(float4* ptr, float4 val) {
@@ -110,8 +112,10 @@ __device__ __forceinline__ uint64_t ld_relaxed_sys_u64(const uint64_t* ptr) {
     return val;
 }
 
-__device__ __forceinline__ uint64_t take_word(uint64_t* ptr, const uint32_t* abort_flag, uint32_t* timeout_flag) {
-    uint64_t v = ld_relaxed_sys_u64(ptr);
+// False: the word never came and v is kWordEmpty, which is no value of the peer's.
+__device__ __forceinline__ bool take_word(uint64_t* ptr, uint64_t& v, const uint32_t* abort_flag, uint32_t* timeout_flag) {
+    bool ok = true;
+    v = ld_relaxed_sys_u64(ptr);
     if (v == kWordEmpty) {
         const uint64_t t0 = global_ns();
         uint32_t spins = 0;
@@ -120,13 +124,14 @@ __device__ __forceinline__ uint64_t take_word(uint64_t* ptr, const uint32_t* abo
                 if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
                     (global_ns() - t0) > kTimeoutNs) {
                     give_up(abort_flag, timeout_flag);
+                    ok = false;
                     break;
                 }
             }
         }
     }
     st_relaxed_sys_u64(ptr, kWordEmpty);   // strong like the peer's store: a plain one would race with it
-    return v;
+    return ok;
 }
 
 // Strict total order matching sampler.cu: larger finite value wins, lower token id wins ties, -inf/NaN -> 0.
@@ -160,7 +165,7 @@ __device__ __forceinline__ uint64_t warp_max_u64(uint64_t v) {
     return v;
 }
 
-__device__ __forceinline__ void spin_wait_sig(const uint64_t* sig, uint64_t target,
+__device__ __forceinline__ bool spin_wait_sig(const uint64_t* sig, uint64_t target,
                                               const uint32_t* abort_flag, uint32_t* timeout_flag) {
     const uint64_t t0 = global_ns();
     uint32_t spins = 0;
@@ -169,10 +174,11 @@ __device__ __forceinline__ void spin_wait_sig(const uint64_t* sig, uint64_t targ
             if (*reinterpret_cast<const volatile uint32_t*>(abort_flag) != 0u ||
                 (global_ns() - t0) > kTimeoutNs) {
                 give_up(abort_flag, timeout_flag);
-                break;
+                return false;
             }
         }
     }
+    return true;
 }
 
 }  // namespace basalt::kernels::tp_detail
