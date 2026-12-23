@@ -256,6 +256,7 @@ private:
     bool emit_draft_pass(const int* sess, const int64_t* pos, int count, int out0, bool use_pos_dev, cudaStream_t s, std::string& err);
     void emit_solo_draft(int sess, cudaStream_t s);
     bool retire_scratch(std::string& err);
+    static bool vram_allows_graph();
     void sync_selector_ctx(const Dflash2CtxRows::Upload& u, cudaStream_t s);
     bool emit_commit_body(int sess, int n, cudaStream_t s, std::string& err, bool allow_pdl = true);
     bool warm_commit_graphs_impl(int sess, std::string& err);
@@ -375,6 +376,8 @@ private:
     bool df_batch_graph_on_ = true;
     bool batch_warmed_ = false;
     bool solo_warmed_ = false;
+    bool solo_vram_declined_ = false;
+    static constexpr size_t kMaxSoloGraphs = 16;
     struct BatchGraph {
         std::vector<int> key;   // [out0, sess[0..count-1]]
         cudaGraphExec_t exec = nullptr;

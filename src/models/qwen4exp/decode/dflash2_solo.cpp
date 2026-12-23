@@ -110,13 +110,36 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         std::lock_guard<std::mutex> guard(from_mu_);
         if (from_[(size_t) sess] > 0 && pos - c_.window < from_[(size_t) sess]) pos_ok = false;
     }
-    if (pos_ok && solo_warmed_) {
+    if (graphs_ && pos_ok && solo_warmed_) {
         SoloGraph* sg = nullptr;
-        for (SoloGraph& g : solo_graphs_)
-            if (g.sess == sess) { sg = &g; break; }
-        if (sg == nullptr && solo_graphs_.size() < 16) {
-            solo_graphs_.push_back(SoloGraph{sess, nullptr, false});
-            sg = &solo_graphs_.back();
+        for (size_t i = 0; i < solo_graphs_.size(); ++i) {
+            if (solo_graphs_[i].sess == sess) {
+                if (i + 1 < solo_graphs_.size())
+                    std::rotate(solo_graphs_.begin() + (ptrdiff_t) i, solo_graphs_.begin() + (ptrdiff_t) (i + 1),
+                                solo_graphs_.end());
+                sg = &solo_graphs_.back();
+                break;
+            }
+        }
+        if (sg == nullptr && !solo_vram_declined_) {
+            if (solo_graphs_.size() < kMaxSoloGraphs) {
+                if (vram_allows_graph()) {
+                    solo_graphs_.push_back(SoloGraph{sess, nullptr, false});
+                    sg = &solo_graphs_.back();
+                } else {
+                    solo_vram_declined_ = true;
+                }
+            } else {
+                // Retire the idle LRU solo graph so >16 solo sessions keep single-graph launches without growing VRAM.
+                if (!solo_draft_ok(cudaStreamSynchronize(s), err)) {
+                    batch_failed_ = true;
+                    return false;
+                }
+                if (solo_graphs_.front().exec != nullptr) cudaGraphExecDestroy(solo_graphs_.front().exec);
+                solo_graphs_.erase(solo_graphs_.begin());
+                solo_graphs_.push_back(SoloGraph{sess, nullptr, false});
+                sg = &solo_graphs_.back();
+            }
         }
         if (sg != nullptr && sg->exec == nullptr && !sg->tried) {
             sg->tried = true;

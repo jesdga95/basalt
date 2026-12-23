@@ -62,6 +62,7 @@ void Dflash2Drafter::destroy_batch_graphs() {
     solo_graphs_.clear();
     solo_graph_in_flight_ = false;
     solo_warmed_ = false;
+    solo_vram_declined_ = false;
     batch_warmed_ = false;
     for (cudaGraphExec_t g : parts_)
         if (g) cudaGraphExecDestroy(g);

@@ -23,7 +23,9 @@ namespace {
 
 constexpr size_t kMaxCommitWinGraphs = 16;
 
-bool vram_allows_graph() {
+}  // namespace
+
+bool Dflash2Drafter::vram_allows_graph() {
     size_t vfree = 0, vtot = 0;
     const int64_t min_mb = (int64_t) basalt::core::exp_flag("df_graph_min_mb", 450);
     if (basalt::core::gpu_mem_info(&vfree, &vtot) != cudaSuccess) {
@@ -32,8 +34,6 @@ bool vram_allows_graph() {
     }
     return min_mb <= 0 || vfree >= (size_t) min_mb * 1048576ull;
 }
-
-}  // namespace
 
 void Dflash2Drafter::sync_selector_ctx(const Dflash2CtxRows::Upload& u, cudaStream_t s) {
     if (u.spans == 0 || ctx_slot_dev_ == nullptr || pred_rw_ == nullptr || succ_rw_ == nullptr || col_of_rw_ == nullptr ||
