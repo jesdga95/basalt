@@ -309,11 +309,8 @@ class BackgroundChecks(unittest.TestCase):
             with self.assertRaisesRegex(server.ModelError, "pool-weights names 3 counts for 2 pool cards"):
                 server.check_model(self.a(gpu_mode="pool", pool_weights_cards=[6, 1, 2]), [], [], [], set(), plans)
         # outside pool mode the settings check itself refuses, on the mock/plan paths too
-        import contextlib
-        import io
-        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-            with self.assertRaises(SystemExit):
-                server.check_settings(self.a(gpu_mode="peer", pool_weights_cards=[6, 1]), [], [])
+        with self.assertRaisesRegex(ValueError, "pool-weights is a pool-mode option"):
+            server.check_settings(self.a(gpu="0,1", gpu_mode="peer", pool_weights_cards=[6, 1]), [], [])
 
     def test_an_unknown_engine_flag_fails_that_model(self):
         with self.assertRaisesRegex(server.ModelError, "--nope is not an engine flag"):

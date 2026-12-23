@@ -724,19 +724,12 @@ class Router(RouterStatus):
                 replicas = pool[cursor:] + pool[:cursor]
             # The least loaded replica: one with a free slot, then one reading no prompt (an engine reads one prompt
             # at a time, so a turn sent to a reading card waits for that read whatever slots are free), then by how
-            # full it is (requests over its slots, or over its pool weight when one is set: weights steer the share
-            # while the engine's own slots bound its running requests), so a card with fewer slots
-            # ("max-running": "16,8") gets its share and not half; a full replica never wins over one with a slot
-            # free, whatever its weight. Once every replica is full the queue follows slots, so a weight cannot
-            # strand requests on one card while a sibling's slot sits idle. Ties go to the larger denominator.
-            # With equal denominators this orders exactly as the raw request count did.
+            # full it is (requests over slots, or over the pool weight when set: weights steer the share while slots
+            # bound running requests, so a full replica never wins over a free one; ties go to the larger denominator.
             any_free = any(self.in_flight[x] < self._replica_slots(x) for x in replicas)
             def _denom(r):
-                if any_free:
-                    w = getattr(r, "pool_weight", None)
-                    return w if isinstance(w, int) and w > 0 else self._replica_slots(r)
-                return self._replica_slots(r)
-
+                w = getattr(r, "pool_weight", None) if any_free else None
+                return w if isinstance(w, int) and w > 0 else self._replica_slots(r)
             reading = {r: self._reading(r) for r in replicas}
             least = min(replicas, key=lambda r: (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
                                                  self.in_flight[r] / _denom(r), -_denom(r)))
@@ -754,13 +747,11 @@ class Router(RouterStatus):
                 best, candidate = max(((affinity(r), r) for r in replicas), key=lambda item: item[0])
                 if self.pool_spread and any(isinstance(getattr(r, "pool_weight", None), int) and r.pool_weight > 0
                                             for r in replicas):
-                    # spread by weighted fullness: the free-slot tier and the weight denominator apply as in
-                    # the load selector above, with the shared prefix breaking ratio ties
+                    # spread by weighted fullness, as in the load selector above, prefix breaking ratio ties
                     def spread_key(r):
                         length = max((prefix_length(turn.prefix, p) for p in self.pool_prefixes[r]), default=0)
                         return (self.in_flight[r] >= self._replica_slots(r), reading[r] > 0,
                                 self.in_flight[r] / _denom(r), -length, -_denom(r))
-
                     least = min(replicas, key=spread_key)
                 elif self.pool_spread:
                     least = candidate
