@@ -7,6 +7,7 @@
 #include "basalt/core/conversation_cache.hpp"
 
 #include <cstdio>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -38,7 +39,7 @@ struct TestRuntime final : Runtime {
     bool vram_command(const std::string&, std::string&, bool, std::string*) override { return false; }
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override { return Flow::quit; }
-    bool park_current(size_t, int64_t) override { return false; }
+    bool park_current(size_t, int64_t) override { return true; }
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
     int64_t slot_context(int) const override { return 4096; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
@@ -71,6 +72,13 @@ struct TestRequest final : Request {
     int shift_calls = 0;
     int64_t shift_delta = 0;
     void shift_media(int64_t delta) override { ++shift_calls; shift_delta = delta; }
+    std::function<Flow()> on_admit;
+    int32_t restored_first = -1;
+    Flow admit_room() override { return on_admit ? on_admit() : Flow::proceed; }
+    Flow restore_image() override {
+        if (incoming && !incoming->live.ids.empty()) restored_first = incoming->live.ids.front();
+        return Flow::proceed;
+    }
     Flow prepare_image() override { return Flow::proceed; }
     Flow decode() override { return Flow::proceed; }
     Flow set_sampling() override { return Flow::proceed; }
@@ -319,6 +327,90 @@ int main() {
         CHECK(h.req.resumed_chunk == 2);
         CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}}));
         CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
+    }
+    auto make_parked = [](std::vector<int32_t> toks) {
+        basalt::core::SavedConversation s;
+        s.live.ids = std::move(toks);
+        s.live.state_a.resize(64, 7);
+        s.cvec = false;
+        basalt::core::ConversationCheckpoint root;
+        root.source = basalt::core::ConversationCheckpoint::kRoot;
+        root.ids = {s.live.ids.front()};
+        root.state_a.resize(64, 7);
+        s.checkpoints = {root};
+        return s;
+    };
+    {   // Deferred admit_room() parks a third conversation and evicts the initially selected RAM entry:
+        // restore() must reselect after admission instead of taking the wrong shifted index.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({1, 2, 3}), 2);
+        h.rt.conversations->put_slot(make_parked({9, 8, 7}), 2);
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.conversations->put_slot(make_parked({5, 6, 7}), 2);   // evicts {1,2,3}, shifts {9,8,7} to index 0
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(admit_calls == 0);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(admit_calls == 1);
+        CHECK(h.req.resume == 0);
+        CHECK(h.rt.live.empty());
+        CHECK(h.req.restored_first == -1);
+    }
+    {   // Deferred admit_room() evicts an unrelated older entry, shifting the matching entry from index 1 to 0:
+        // reselecting after admission takes the matching conversation at its new index.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({9, 8, 7}), 2);
+        h.rt.conversations->put_slot(make_parked({1, 2, 3}), 2);
+        h.req.on_admit = [&] {
+            h.rt.conversations->put_slot(make_parked({5, 6, 7}), 2);   // evicts {9,8,7}, shifts {1,2,3} to index 0
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.resume == 3);
+        CHECK(h.rt.live == std::vector<int32_t>({1, 2, 3}));
+        CHECK(h.req.restored_first == 1);
+    }
+    {   // Deferred path clears admit_backed before respell_prompt(): a growing spelling must not be refused
+        // as PastCells, and deferred admit_room() must see and back the grown prompt length.
+        Harness h({10, 3, 4}, 0, 1000);   // "<sys> ab <end>" -> 3 tokens; held {10, 1, 2} grows it to 4 tokens
+        h.opts.prompt_cache = 4;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked({10, 1, 2}), 2);
+        int64_t saw_n = 0;
+        h.req.on_admit = [&] {
+            saw_n = h.req.n;
+            h.rt.admit_backed = h.req.n + 4;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(h.rt.admit_backed == 0);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.n == 4);
+        CHECK(saw_n == 4);
+        CHECK(h.rt.admit_backed == 8);
+        CHECK(h.req.ids32 == std::vector<int32_t>({10, 1, 2, 4}));
+        CHECK(h.req.resume == 3);
+        CHECK(h.rt.live == std::vector<int32_t>({10, 1, 2}));
+        CHECK(h.req.restored_first == 10);
     }
     if (g_fail) return 1;
     std::printf("respell_bound_test: ok\n");

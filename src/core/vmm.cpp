@@ -263,17 +263,31 @@ unsigned long long create(uint64_t bytes, bool* out_of_memory) {
     return r == CUDA_SUCCESS ? (unsigned long long) h : 0;
 }
 
-bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+bool map_only(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     const Fns& v = fns();
-    if (!v.ok || handle == 0) return false;
-    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
-    if (v.map(p, (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0) != CUDA_SUCCESS) return false;
+    if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;
+    return v.map(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0) ==
+           CUDA_SUCCESS;
+}
+
+bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool read_only) {
+    if (!map_only(va, bytes, handle)) return false;
+    if (set_access(va, bytes, read_only)) return true;
+    (void) unmap_only(va, bytes);
+    return false;
+}
+
+bool set_access(uint8_t* va, uint64_t bytes, bool read_only) {
+    const Fns& v = fns();
+    if (!v.ok || va == nullptr || bytes == 0) return false;
     CUmemAccessDesc access{};
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = current_device();
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (v.set_access(p, (size_t) bytes, &access, 1) == CUDA_SUCCESS) return true;
-    v.unmap(p, (size_t) bytes);
+    access.flags = read_only ? CU_MEM_ACCESS_FLAGS_PROT_READ : CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    const CUresult r = v.set_access(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, &access, 1);
+    if (r == CUDA_SUCCESS) return true;
+    basalt::log::warn("basalt memory", "cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
+                      (unsigned long long) bytes);
     return false;
 }
 
