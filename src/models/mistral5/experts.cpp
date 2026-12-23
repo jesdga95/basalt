@@ -1,5 +1,6 @@
 // src/models/mistral5/experts.cpp - see experts.hpp.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/experts_learn.hpp"
 
 #include "basalt/core/window_sync.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
@@ -29,18 +30,23 @@ namespace {
 constexpr std::chrono::milliseconds kSpin{20}, kNap{1};
 // A new window wakes the thread. Keep polling for device writes, but less often after a quiet second.
 constexpr std::chrono::milliseconds kIdleAfter{1000}, kIdleNap{20};
+// Step-0 RAM fallback pays off when the drafter has most experts off-card and the card's attention and shared MLP hide
+// most of the host round-trip. Larger cards finish the GPU side sooner and expose the CPU wait.
+constexpr int kDraftRamMaxSms = 96;
 }  // namespace
 
 struct TierExperts::Impl {
     core::ExpertTier* tier = nullptr;
     int n_layers = 0, n_expert = 0, k = 0, width = 0, learn_layers = 0;
+    int sm_count = 0, mtp_on_card = 0;
     int rows_cap = 0, pairs = 0;         // a window's rows and (row, slot) pairs at most: the model's batch rows
     bool off = false;
     ResidencyState residency;            // on-card count, all_on_card flag, and [layer * n_expert + e] mask
     // placement, written between windows: the device tables and their pinned staging; the host's view of each expert
     unsigned long long* d_tab = nullptr;   // [layer][n_expert] card addresses, then [layer][n_expert] the drafter's ring table
     unsigned long long* h_tab = nullptr;   // (0 for an expert the second card holds: the only ones its doorbell takes)
-    std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by the layer's second card
+    std::vector<uint8_t> on_peer;        // [layer * n_expert + e] held by a second card
+    std::vector<int8_t> peer_card;       // [layer * n_expert + e] that card's index in the tier's peers (-1: none)
     std::vector<const uint8_t*> blob;    // [layer * n_expert + e] the host blob of an expert off the card
     bool tables = false;
     // the tier's own tables as the last rebuild read them. The places an expert has change in them, except the card slots'
@@ -78,6 +84,7 @@ struct TierExperts::Impl {
     std::vector<int> job_of;
     std::vector<kernels::NativeExpertLayout> layout;   // [layer]: the card's experts' kernels, which a second card runs too (same bits)
     std::vector<int32_t> kind;              // [pairs] a visit's pairs the second card computes (2)
+    std::vector<uint8_t> peer_ran;          // [card] a launch of this visit is outstanding on it
     std::thread server;
     std::atomic<bool> stop{false}, napping{false};
     std::atomic<uint32_t> wakes{0};
@@ -122,19 +129,25 @@ struct TierExperts::Impl {
         const int n = rows * k;
         const size_t base = (size_t) layer * n_expert;
         // the second card's pairs first: it computes them from the same rows while the pool does the RAM ones
-        core::PeerExperts* peer = tier->peer_for(layer);
+        // (with split homes a layer's experts are on both cards: each launches the pairs of the experts it holds)
+        const auto& ps = tier->peers();
         bool peer_on = false;
-        if (peer) {
+        std::fill(peer_ran.begin(), peer_ran.end(), (uint8_t) 0);
+        for (size_t c = 0; c < ps.size(); ++c) {
+            bool any = false;
             for (int p = 0; p < n; ++p) {
                 const int e = ids_m[p];
-                kind[p] = e >= 0 && e < n_expert && on_peer[base + e] ? 2 : 0;
-                peer_on = peer_on || kind[p] == 2;
+                kind[p] = e >= 0 && e < n_expert && on_peer[base + e] && peer_card[base + e] == (int8_t) c ? 2 : 0;
+                any = any || kind[p] == 2;
             }
+            if (!any) continue;
             std::string err;
-            if (peer_on && !peer->launch_layout(layer, layout[(size_t) layer], x_m, ids_m, rows, k, kind.data(), err, out_m)) {
+            if (!ps[c]->launch_layout(layer, layout[(size_t) layer], x_m, ids_m, rows, k, kind.data(), err, out_m)) {
                 fail("the second card: " + err);
                 return;
             }
+            peer_ran[c] = 1;
+            peer_on = true;
         }
         std::fill(job_of.begin(), job_of.end(), -1);
         std::fill(quant.begin(), quant.end(), 0);
@@ -160,8 +173,10 @@ struct TierExperts::Impl {
             tier->pool()->start_split_multi_native(f, jobs.data(), nj);
             tier->pool()->finish_split_multi_native();
         }
-        std::string err;
-        if (peer_on && !peer->finish(out_m, err)) fail("the second card: " + err);
+        for (size_t c = 0; peer_on && c < ps.size(); ++c) {
+            std::string err;
+            if (peer_ran[c] && !ps[c]->finish(out_m, err)) fail("the second card: " + err);
+        }
     }
 
     void serve() {
@@ -236,7 +251,9 @@ struct TierExperts::Impl {
                     return false;
                 }
                 changed = changed || h_tab[base + e] != t;
-                if (pd) pd->set(l, e, s.dev ? nullptr : s.peer);
+                const int pc = !s.dev && s.peer ? tier->home_card(l, e) : -1;
+                if (pd) pd->set(l, e, pc, s.dev ? nullptr : s.peer);
+                peer_card[base + e] = (int8_t) pc;
                 h_tab[base + e] = t;
                 const uint8_t on = t != 0 ? 1 : 0;
                 residency.update_entry(base + e, on, incremental, next_on_card);
@@ -265,12 +282,21 @@ struct TierExperts::Impl {
         if (incremental) seen_res = res;
         else remember();
         residency.commit(tab_n(), next_on_card);
+        mtp_on_card = 0;
+        if (n_layers == learn_layers + 1) {
+            const size_t base = (size_t) learn_layers * n_expert;
+            for (int e = 0; e < n_expert; ++e) mtp_on_card += residency.on_card[base + e] != 0;
+        }
         tables = true;
         return true;
     }
 
     // The copies the window before carried land and the tables take them.
     bool ready(cudaStream_t stream, std::string& err, bool window = false) {
+        if (tier->reads_open() && !tier->await_reads(err)) {
+            fail(err);
+            return false;
+        }
         tier->settle();
         return place(stream, err, window);
     }
@@ -297,8 +323,10 @@ struct TierExperts::Impl {
     }
 
     // The pending window's choices through the tier's lookups and promotions (their copies wait for the next window's
-    // merges, issue_copies).
-    bool learn(std::string& err) {
+    // merges, issue_copies). With file-backed refills (`reads_open`), each layer fences on its merge group before
+    // lookup() can overwrite a victim RAM slot in place, and the final async read finishes before returning so
+    // promotions never copy from an unfinished or failed read.
+    bool learn(std::string& err, bool wait_merge) {
         if (log_rows <= 0) return true;
         // Consecutive prompt windows need not sync between launches. Wait only for the preceding read-back.
         if (const cudaError_t ce = core::window_sync::host_sync(log_done); ce != cudaSuccess) {
@@ -306,24 +334,42 @@ struct TierExperts::Impl {
             return false;
         }
         const int n = log_rows * k;
+        const bool refill = tier->reads_open();
         tier->begin_token(log_rows);
-        for (int l = 0; l < learn_layers; ++l) {   // the MTP block's experts move with the main layers' only
-            const int32_t* ids = h_log + (size_t) l * log_stride(log_rows);
-            int nu = 0;
-            for (int i = 0; i < n; ++i) {
-                const int32_t e = ids[i];
-                if (e < 0) continue;
-                bool seen = false;
-                for (int j = 0; j < nu && !seen; ++j) seen = uniq[j] == e;
-                if (!seen) uniq[nu++] = e;
-            }
-            if (nu == 0) continue;
-            tier->stamps_of(l, uniq.data(), nu, before.data());
-            core::ExpertTier::Lookup lk;
-            if (!tier->lookup(l, uniq.data(), nu, lk, err)) return false;
-            tier->promote(l, lk);
-            tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
-        }
+        int nu = 0;
+        const int32_t* ids = nullptr;
+        const size_t stride = log_stride(log_rows);
+        const bool ok = learn_layers_ordered(
+            learn_layers, layers_per_event, refill, wait_merge,
+            [&](int l) {
+                ids = h_log + (size_t) l * stride;
+                nu = 0;
+                for (int i = 0; i < n; ++i) {
+                    const int32_t e = ids[i];
+                    if (e < 0) continue;
+                    bool seen = false;
+                    for (int j = 0; j < nu && !seen; ++j) seen = uniq[(size_t) j] == e;
+                    if (!seen) uniq[(size_t) nu++] = e;
+                }
+                return nu > 0;
+            },
+            [&](int group, std::string& e) {
+                if (const cudaError_t ce = core::window_sync::host_sync(done_ev[(size_t) group]); ce != cudaSuccess) {
+                    e = std::string("merge fence: ") + cudaGetErrorString(ce);
+                    return false;
+                }
+                return true;
+            },
+            [&](int l, std::string& e) {
+                tier->stamps_of(l, uniq.data(), nu, before.data());
+                core::ExpertTier::Lookup lk;
+                if (!tier->lookup(l, uniq.data(), nu, lk, e)) return false;
+                tier->promote(l, lk);
+                tier->stamp_rows(l, ids, log_rows, k, row_kept.data(), uniq.data(), nu, before.data());
+                return true;
+            },
+            [&](std::string& e) { return tier->await_reads(e); }, err);
+        if (!ok) return false;
         log_rows = 0;
         return true;
     }
@@ -350,6 +396,9 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     p.rows_cap = rows_cap;
     p.pairs = rows_cap * g.n_used;
     p.learn_layers = g.n_moe;
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess)
+        (void) cudaDeviceGetAttribute(&p.sm_count, cudaDevAttrMultiProcessorCount, dev);
     p.quant.assign((size_t) rows_cap, 0);
     p.row_kept.assign((size_t) rows_cap, 0);
     p.before.assign((size_t) p.pairs, 0);
@@ -358,6 +407,8 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     const size_t tab_n = (size_t) p.n_layers * p.n_expert;
     p.residency.reset(tab_n);
     p.on_peer.assign(tab_n, 0);
+    p.peer_card.assign(tab_n, -1);
+    p.peer_ran.assign(tier.peers().size(), 0);
     p.layout.resize((size_t) n_layers);
     for (int l = 0; l < n_layers; ++l) {
         const ExpertLayer& el = m.pack().experts[(size_t) l];
@@ -372,7 +423,7 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
     if (!p.acts || cudaMalloc(&p.d_tab, 2 * tab_n * sizeof(unsigned long long)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_tab, 2 * tab_n * sizeof(unsigned long long), cudaHostAllocDefault) != cudaSuccess ||
         cudaEventCreateWithFlags(&p.log_done, cudaEventDisableTiming) != cudaSuccess ||
-        cudaMalloc(&p.d_log, p.log_bytes(rows_cap)) != cudaSuccess ||
+        cudaMalloc(&p.d_log, p.n_layers * p.log_stride(rows_cap) * sizeof(int32_t)) != cudaSuccess ||
         cudaHostAlloc((void**) &p.h_log, p.log_bytes(rows_cap), cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &p.bell, sizeof(MoeBell), cudaHostAllocMapped) != cudaSuccess ||
         cudaHostGetDevicePointer((void**) &p.bell_dev, p.bell, 0) != cudaSuccess ||
@@ -387,9 +438,10 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
         return nullptr;
     }
     // RAM promotions can wait for several merges, saving external event nodes in the graph.
-    // Keep the peer refill and doorbell order unchanged, with a release at every layer.
+    // Keep peer refills, file-backed refills and doorbell order unchanged, with a release at every layer so
+    // disk-backed reads start immediately after layer 0 and overlap all but the final layer.
     p.learn_layers = g.n_moe;
-    p.layers_per_event = tier.peers().empty() ? 4 : 1;
+    p.layers_per_event = tier.peers().empty() && !tier.reads_open() ? 4 : 1;
     p.done_ev.assign((size_t) ((p.learn_layers + p.layers_per_event - 1) / p.layers_per_event), nullptr);
     for (cudaEvent_t& e : p.done_ev)
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
@@ -420,9 +472,20 @@ std::unique_ptr<TierExperts> TierExperts::make(const Mistral5Model& m, core::Exp
 
 bool TierExperts::off_card() const { return impl_->off; }
 bool TierExperts::all_on_card() const { return impl_->residency.all_on_card; }
+bool TierExperts::draft_ram_step0() const {
+    const Impl& p = *impl_;
+    if (!p.off || p.residency.all_on_card || p.tier->peer() != nullptr) return false;
+    if (p.n_layers != p.learn_layers + 1 || p.n_expert <= 0) return false;
+    if (p.sm_count <= 0 || p.sm_count > kDraftRamMaxSms) return false;
+    return p.mtp_on_card * 4 < p.n_expert * 3;
+}
 const unsigned long long* TierExperts::tab(int l) const { return impl_->d_tab + (size_t) l * impl_->n_expert; }
 
-int32_t* TierExperts::choices(int l, int rows) const { return impl_->d_log + (size_t) l * impl_->log_stride(rows); }
+int32_t* TierExperts::choices(int l, int rows) const {
+    // Keep the drafter beyond the entire verification log, regardless of the preceding window's width.
+    const Impl& p = *impl_;
+    return p.d_log + (size_t) l * p.log_stride(l < p.learn_layers ? rows : p.rows_cap);
+}
 
 bool TierExperts::begin_window(cudaStream_t stream, std::string& err, bool draft) {
     Impl& p = *impl_;
@@ -478,6 +541,7 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
     Impl& p = *impl_;
     moe_merge(choices(l, rows), rows, p.k, tab(l), p.out_dev, out, p.width, p.bell_dev, p.seq, stream, warm, warm_bytes,
               p.direct_on && l < p.pd->layers() ? p.pd->link(l) : PeerLink{});
+    if (l >= p.learn_layers) return;   // draft experts do not participate in promotions
     if ((l + 1) % p.layers_per_event && l + 1 < p.learn_layers) return;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(stream, &cs);   // a captured window records the event as its own node
@@ -490,11 +554,13 @@ void TierExperts::merge(int l, int rows, float* out, cudaStream_t stream, const 
 
 void TierExperts::issue_copies() {
     Impl& p = *impl_;
-    if (!p.off) return;
+    if (std::string ignored; !p.off || failed(ignored)) return;
     // the window before's choices, read while this window runs (its own log lands after its kernels, end_window)
-    if (std::string err; !p.learn(err)) p.fail(err);
-    for (int l = 0; l < p.learn_layers; ++l)
-        p.tier->issue_after(l, p.done_ev[(size_t) (l / p.layers_per_event)]);
+    learn_and_issue_ordered(
+        p.learn_layers, p.layers_per_event,
+        [&](std::string& err) { return p.learn(err, /*wait_merge=*/true); },
+        [&](int l, int group) { p.tier->issue_after(l, p.done_ev[(size_t) group]); },
+        [&](const std::string& err) { p.fail(err); });
 }
 
 void TierExperts::end_window(int rows, cudaStream_t stream) {
@@ -524,7 +590,19 @@ bool TierExperts::prompt_begin(cudaStream_t stream, std::string& err) {
     Impl& p = *impl_;
     if (!p.off) return true;
     if (failed(err)) return false;
-    return p.ready(stream, err) && p.learn(err);
+    if (p.tier->reads_open()) {
+        if (!p.learn(err, /*wait_merge=*/false)) {
+            p.fail(err);
+            return false;
+        }
+        return p.ready(stream, err);
+    }
+    if (!p.ready(stream, err)) return false;
+    if (!p.learn(err, /*wait_merge=*/false)) {
+        p.fail(err);
+        return false;
+    }
+    return true;
 }
 
 bool TierExperts::failed(std::string& err) const {

@@ -84,6 +84,14 @@ void synthetic() {
     std::string err;
     t.set_pretokenize(kQwen35);
     CHECK(t.load(vocab, merges, types, err));
+    CHECK(t.whole_id("7") == '7');
+    CHECK(t.whole_id("") == -1 && t.whole_id("ab") == -1);
+    {
+        Tokenizer digits;
+        CHECK(digits.load(R"({"0":0,"1":1,"2":2})", "", "[1,3,4]", err));
+        CHECK(digits.whole_id("0") == 0 && digits.whole_id("3") == -1);
+        CHECK(digits.whole_id("1") == -1 && digits.whole_id("2") == -1);
+    }
     std::vector<int32_t> ids;
     CHECK(t.encode("abc", false, {}, {}, ids, err));
     // lowest rank first: b+c (0) beats a+b (1), so a, bc
@@ -164,6 +172,7 @@ void synthetic() {
     whole.set_pretokenize(kQwen35);
     whole.set_ignore_merges(true);
     CHECK(whole.load(vocab, merges, types, err));
+    CHECK(whole.whole_id("abc") == 257);
     CHECK(whole.encode("abc", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{257}));
     CHECK(whole.encode("abcx", false, {}, {}, ids, err));
