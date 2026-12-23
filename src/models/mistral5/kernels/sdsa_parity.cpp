@@ -964,6 +964,7 @@ void test_attend_stress(cudaStream_t st) {
 
 #include "sdsa_parity_panels.inc"
 #include "sdsa_parity_tiny.inc"
+#include "sdsa_parity_nvfp4.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -986,8 +987,8 @@ int main(int argc, char** argv) {
         test_idx_scores_parity(st); test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench);
         test_idx_panels_parity(st); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_h8_parity(st); test_attend_stress(st);
-        test_attend_tiny_weights(st);
-        if (do_bench) { run_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
+        test_attend_tiny_weights(st); test_nvfp4_parity(st);
+        if (do_bench) { run_microbenches(st); bench_nvfp4_microbenches(st); bench_idx_topk_depth(st); bench_idx_panels(st); }
     }
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     if (g_fail > 0) { std::printf("mistral5_sdsa_parity: %d FAILED\n", g_fail); return 1; }

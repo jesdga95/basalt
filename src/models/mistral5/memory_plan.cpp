@@ -109,7 +109,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     const Geometry& g = pk.geo;
     const bool mtp = g.mtp_layers > 0 && req.spec >= 2;
     const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
-    const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : ask.kv == "nvfp4" ? KvFmt::Nvfp4 : KvFmt::Fp8;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     const int64_t E = g.n_embd, V = g.n_vocab;
     p.kv = ask.kv;
@@ -308,8 +308,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         p.reason = "mistral5: " + read.err;
         return;
     }
-    if (ask.kv != "fp8" && ask.kv != "int8") {
-        p.reason = "mistral5: unsupported --kv '" + ask.kv + "' (use fp8 or int8)";
+    if (ask.kv != "fp8" && ask.kv != "int8" && ask.kv != "nvfp4") {
+        p.reason = "mistral5: unsupported --kv '" + ask.kv + "' (use fp8, int8 or nvfp4)";
         return;
     }
     if (tensor) {
@@ -322,7 +322,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const int drafts = mtp ? std::min({req.spec - 1, g.mtp_depth, kMaxDrafts}) : 0;
     std::vector<ExpertLayer> experts = read.pack.experts;
     if (!mtp) experts.resize((size_t) g.n_moe);
-    const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    const KvFmt kv = ask.kv == "int8" ? KvFmt::Int8 : ask.kv == "nvfp4" ? KvFmt::Nvfp4 : KvFmt::Fp8;
     const int64_t want = ask.context > 0 ? ask.context : kDefaultContext;
     p.kv = ask.kv;
     p.context = want;
@@ -410,7 +410,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
                 std::to_string(c.free >> 20) + " MiB are free";
     } else if (sz.need + c.reserve > free_b) {
         p.why = "--max-context " + std::to_string(want) + " needs " + std::to_string(sz.need >> 20) + " MiB, " + std::to_string(free_b >> 20) +
-                " MiB available; lower --max-context or use --kv int8";
+                " MiB available; lower --max-context or use --kv nvfp4";
     }
     // what the start backs on the card beside the tier: the shared scratch and the slots' state, which come out of `need`
     // (the tier keeps it free), and the pool's first pages

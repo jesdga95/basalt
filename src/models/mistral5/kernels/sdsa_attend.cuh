@@ -2,6 +2,8 @@
 // prompt) and parallel (head, row) merge stage (fp32 and bit-exact fused Q8_1) for Mistral 5 sparse MQA.
 #pragma once
 
+#include "basalt/kernels/fwht256.cuh"
+#include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"
@@ -82,7 +84,10 @@ __device__ __forceinline__ void unpack16_to_smem(uint4 raw, __nv_bfloat16* dst) 
 // (and shrinks for MAX_H == 8 so higher CTA residency fits).
 template <int MAX_H = kSdsaMaxHeads>
 struct AttnSmem {
-    __nv_bfloat16 kv[kAttnKeys][kKvLd];
+    union {
+        __nv_bfloat16 kv[kAttnKeys][kKvLd];
+        float rotated[MAX_H * kSdsaHeadDim];  // Q before the tile loop, O after it (<= kv bytes)
+    };
     union {
         float s[2][MAX_H][kAttnKeys];
         __nv_bfloat16 p[2][MAX_H][kPLd];
@@ -93,9 +98,57 @@ struct AttnSmem {
 static_assert(sizeof(AttnSmem<kSdsaMaxHeads>) <= 22528, "AttnSmem<16> must fit 2 blocks per SM in 48 KiB static smem");
 static_assert(sizeof(AttnSmem<8>) <= 20480, "AttnSmem<8> must fit 3+ blocks per SM on sm_120");
 
+// Each warp holds two contiguous 16-value groups per register index; pack adjacent lanes directly.
+__device__ __forceinline__ void store_nvfp4(const float* src, uint8_t* dst, int lane) {
+    namespace bk = ::basalt::kernels;
+    float x[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) x[j] = src[32 * j + lane];
+    bk::fwht256_regs(x, lane, 0.0625f);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t sc = bk::kv4_group_scale(bk::kv4_amax16(x[j]));
+        const uint32_t lo = bk::kv4_group_code(x[j], bk::kv4_e4m3_value(sc));
+        const uint32_t hi = __shfl_xor_sync(0xffffffffu, lo, 1);
+        if (!(lane & 1)) dst[16 * j + lane / 2] = (uint8_t) (lo | (hi << 4));
+        if (!(lane & 15)) dst[128 + 2 * j + lane / 16] = (uint8_t) sc;
+    }
+}
+
+__device__ __forceinline__ void unpack_nvfp4(uint2 a, uint8_t sc, __nv_bfloat16* dst) {
+    const float scale = ::basalt::kernels::kv4_e4m3_value(sc);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        uint32_t p[4];
+        ::basalt::kernels::e2m1x8_f16x2(i ? a.y : a.x, p);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 v = __half22float2(*reinterpret_cast<const __half2*>(&p[j]));
+            p[j] = pack_bf16(v.x * scale, v.y * scale);
+        }
+        reinterpret_cast<uint4*>(dst)[i] = make_uint4(p[0], p[1], p[2], p[3]);
+    }
+}
+
+__device__ __forceinline__ void rotate_heads(const float* src, float* dst, int heads, int warp, int lane) {
+    for (int h = warp; h < heads; h += kAttnThreads / 32) {
+        float x[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] = src[h * kSdsaHeadDim + j * 32 + lane];
+        ::basalt::kernels::fwht256_regs(x, lane, 0.0625f);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) dst[h * kSdsaHeadDim + j * 32 + lane] = x[j];
+    }
+}
+
 template <KvFmt F>
 struct RawTile {
     uint4 a0, a1;
+};
+template <>
+struct RawTile<KvFmt::Nvfp4> {
+    uint2 a0, a1;
+    uint8_t s0, s1;
 };
 template <>
 struct RawTile<KvFmt::Bf16> {
@@ -118,7 +171,17 @@ template <KvFmt F>
 __device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ cache, size_t rb, bool aligned16,
                                                     int32_t k_idx0, int32_t k_idx1, int part, int e_off) {
     RawTile<F> r{};
-    if constexpr (F == KvFmt::Bf16) {
+    if constexpr (F == KvFmt::Nvfp4) {
+        auto load = [&](int key, uint2& a, uint8_t& sc) {
+            if (key < 0) return;
+            const uint8_t* p = cache + (size_t) key * rb + part * 144;
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(p + e_off / 2);
+            a = aligned16 ? *reinterpret_cast<const uint2*>(w) : make_uint2(w[0], w[1]);
+            sc = p[128 + e_off / 16];
+        };
+        load(k_idx0, r.a0, r.s0);
+        load(k_idx1, r.a1, r.s1);
+    } else if constexpr (F == KvFmt::Bf16) {
         const size_t boff = (size_t) (part * kSdsaHeadDim + e_off) * 2;
         if (k_idx0 >= 0) {
             const uint8_t* p = cache + (size_t) k_idx0 * rb + boff;
@@ -140,7 +203,10 @@ __device__ __forceinline__ RawTile<F> load_raw_part(const uint8_t* __restrict__ 
 
 template <KvFmt F, int MAX_H>
 __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<MAX_H>& sm, int kk0, int kk1, int e_off) {
-    if constexpr (F == KvFmt::Bf16) {
+    if constexpr (F == KvFmt::Nvfp4) {
+        unpack_nvfp4(r.a0, r.s0, &sm.kv[kk0][e_off]);
+        unpack_nvfp4(r.a1, r.s1, &sm.kv[kk1][e_off]);
+    } else if constexpr (F == KvFmt::Bf16) {
         *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off]) = r.a0;
         *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off + 8]) = r.a0b;
         *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off]) = r.a1;
@@ -182,7 +248,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     };
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
-        if constexpr (F == KvFmt::Bf16) return make_float4(1.f, 1.f, 1.f, 1.f);
+        if constexpr (F == KvFmt::Bf16 || F == KvFmt::Nvfp4) return make_float4(1.f, 1.f, 1.f, 1.f);
         const int32_t key = key_at(t_base, tid);
         return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
     };
@@ -191,6 +257,11 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     uint32_t qa[8][kQRegs];
     {
         const float* qr = q + (size_t) r * ld_q;
+        if constexpr (F == KvFmt::Nvfp4) {
+            rotate_heads(qr, sm.rotated, heads, warp, lane);
+            __syncthreads();
+            qr = sm.rotated;
+        }
         auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
@@ -205,6 +276,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
             }
         }
     }
+    if constexpr (F == KvFmt::Nvfp4) __syncthreads();
     if (tid < MAX_H) {
         sm.m[tid] = -INFINITY;
         sm.l[tid] = 0.f;
@@ -339,19 +411,29 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     }
 
     if constexpr (WHOLE_ROW) {
+        float* row = out + (size_t) r * heads * kSdsaHeadDim;
+        float* dst = row;
+        if constexpr (F == KvFmt::Nvfp4) {
+            __syncthreads();  // all warps finished reading the last V tile
+            dst = sm.rotated;
+        }
         const float l0 = sm.l[g];
         const float l1 = (MAX_H > 8 && g + 8 < kSdsaMaxHeads) ? sm.l[g + 8] : 1.f;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
             if (g < heads)
-                *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) =
+                *reinterpret_cast<float2*>(dst + g * kSdsaHeadDim + d) =
                     make_float2(o[j][0] / l0, o[j][1] / l0);
             if constexpr (MAX_H > 8) {
                 if (g + 8 < heads)
-                    *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
+                    *reinterpret_cast<float2*>(dst + (g + 8) * kSdsaHeadDim + d) =
                         make_float2(o[j][2] / l1, o[j][3] / l1);
             }
+        }
+        if constexpr (F == KvFmt::Nvfp4) {
+            __syncthreads();
+            rotate_heads(sm.rotated, row, heads, warp, lane);
         }
     } else {
         const size_t pi = ((size_t) rs * chunks + c) * kSdsaMaxHeads;
@@ -380,7 +462,7 @@ __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, co
 
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,
 // and writes fp32 (Q8 == false) or bit-exact Q8_1 blocks (Q8 == true, 1 warp = 32 values = 1 block).
-template <bool Q8>
+template <bool Q8, bool NVFP4>
 __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_k, int chunks,
                             const Part* __restrict__ parts, const float* __restrict__ outs, float* __restrict__ out,
                             ::basalt::kernels::Q81Fm* __restrict__ out_q8, int r0) {
@@ -418,7 +500,11 @@ __device__ void merge_stage(const int32_t* __restrict__ pos, int heads, int top_
             O += outs[pi * kSdsaHeadDim + d] * expf(parts[pi].m - M);
         }
     }
-    const float val = O / L;
+    float val = O / L;
+    if constexpr (NVFP4) {
+        __shared__ float xs[kSdsaHeadDim];
+        val = ::basalt::kernels::kv4_hadamard256(val, xs, d);
+    }
     if constexpr (Q8) {
         const size_t blk_idx = ((size_t) r * heads + h) * (kSdsaHeadDim / 32) + (size_t) (d >> 5);
         ::basalt::kernels::q8_1_store_fm(val, out_q8, blk_idx, d & 31);

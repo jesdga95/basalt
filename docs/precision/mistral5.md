@@ -16,7 +16,7 @@ the release's own bits. The method is the [quality suite](quality-suite.md); the
 | Vision tower, merger, adapter | BF16 as stored |
 | Norms, convolutions, residual logits, router biases, decay terms | F32 |
 | DeltaProduct state | F32 |
-| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales |
+| Attention cache | one FP8 (E4M3) row of 528 bytes and one indexer row of 132 bytes a position (the release's own FP8 rows); `--kv int8` stores the attention rows as int8 with the same scales; `--kv nvfp4` stores the eight sparse attention layers as FWHT-256 rotated E2M1 codes with an E4M3 scale per 16 values (288 bytes a position and layer; the MTP block stays BF16) |
 
 Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in one step, and a pack holds one copy of each tensor.
 
@@ -83,6 +83,21 @@ scales) is the format the model was trained in.
 
 `--kv int8` and a second card (`--gpu-mode peer`) are not scored here; the peer's experts are the same bits and compute on the
 card in the same way as the main card's.
+
+### `--kv nvfp4`
+
+On the same 417 conversations (491,059 assistant rows, `--spec 0`, `--quality-max-context 34000`, top 256, 2,000 conversation
+bootstrap resamples, reference SHA-256 `d4d448ec63c1a6eb5415fc2d46d8449e8f35dcda899d12b7015999d71a532f76`), paired on one
+RTX 5090 at 600 W:
+
+| KV format | Pool cells / pos | Mean KLD | Top-1 agreement | PPL ratio |
+| --- | ---: | ---: | ---: | ---: |
+| `--kv fp8` (default) | 6,544 B | 0.006012 ± 0.000158 | 97.29% ± 0.06% | 1.005204 ± 0.000196 |
+| `--kv nvfp4` | 4,624 B | 0.011133 ± 0.000289 | 96.34% ± 0.08% | 1.010918 ± 0.000362 |
+
+`--kv nvfp4` rotates each 256-wide key and value vector with an orthonormal FWHT-256 transform before quantizing to E2M1 with
+one E4M3 scale per 16 channels, rotating queries before attention and rotating outputs back after the merge. The indexer keys
+stay FP8 and the MTP attention cache stays BF16. At 1,048,576 positions this saves 1,920 MiB of KV pool memory.
 
 ## Tensor mode
 

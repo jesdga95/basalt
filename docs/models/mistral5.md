@@ -113,7 +113,10 @@ If the startup log shows expert homes on the main card and long prompts fall bac
 - **Context:** the cache is small: the DeltaProduct state does not grow, and each attention layer (the MTP block's too) keeps
   one FP8 row of 528 bytes and one indexer row of 132 bytes a position. The pool's cells take about 6.4 KB a position:
   16,384 positions 106 MiB, 262,144 positions 1.6 GiB, 1,048,576 positions 6.4 GiB, besides 201 MiB of state a slot.
-  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. With one slot on one card
+  `--kv int8` stores the attention rows as int8 with the same scales and bytes instead of FP8. `--kv nvfp4` stores the
+  eight sparse attention layers as FWHT-256 rotated E2M1 codes with an E4M3 scale per 16 values (288 bytes per position
+  and layer; the MTP block stays BF16), cutting pool cells from 6,544 to 4,624 bytes per position (4.5 GiB at 1,048,576
+  positions, freeing 1.88 GiB for expert slots). With one slot on one card
   or in tensor mode, automatic expert copies can use the space for cells beyond the default context until the conversation
   needs it. The engine checks that the full context fits at startup. Fixed placements and expert homes still reserve the
   full amount.
@@ -206,7 +209,7 @@ lookups itself. That takes more RAM (the start line "RAM expert tier" gives it);
   already mapped. On one card it can propose up to 31 tokens from a matching suffix or a repeating sequence in
   the reply, including cycles and numbers that advance by a constant step. The model verifies every token and
   keeps only the matching prefix. Sampling and grammars keep the ordinary window.
-- `--kv fp8|int8`: the attention cache's rows (default fp8).
+- `--kv fp8|int8|nvfp4`: the attention cache's rows (default fp8).
 - `--diag-tensor-link host|p2p`: with `--gpu-mode tensor`, the link the two cards' sums use (default: P2P when both cards
   have peer access, else host memory).
 
