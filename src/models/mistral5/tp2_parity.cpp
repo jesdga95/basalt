@@ -39,17 +39,37 @@ namespace m5 = basalt::models::mistral5;
 
 constexpr int kSkipCode = 77;
 
-std::vector<int32_t> read_ids(const std::string& path) {
+// A fixture's lines, each a comma-separated token-id list (blank lines skipped).
+std::vector<std::vector<int32_t>> read_id_lines(const std::string& path) {
     std::ifstream f(path);
-    if (!f) return {};
+    std::vector<std::vector<int32_t>> lines;
     std::string line;
-    std::getline(f, line);
-    std::vector<int32_t> out;
-    std::stringstream ss(line);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) {
-        if (!tok.empty()) out.push_back(std::stoi(tok));
+    while (std::getline(f, line)) {
+        std::vector<int32_t> ids;
+        std::stringstream ss(line);
+        std::string tok;
+        while (std::getline(ss, tok, ',')) {
+            if (!tok.empty()) ids.push_back(std::stoi(tok));
+        }
+        if (!ids.empty()) lines.push_back(std::move(ids));
     }
+    return lines;
+}
+
+// A decode fixture: its lines one after the other, as basalt-bench reads them.
+std::vector<int32_t> read_ids(const std::string& path) {
+    std::vector<int32_t> out;
+    for (const auto& l : read_id_lines(path)) out.insert(out.end(), l.begin(), l.end());
+    return out;
+}
+
+// basalt-bench's pp16384 prompt from prefill.ids (before, body, after) without its nonce: at the base depth the body
+// goes in once, between the two short lines.
+std::vector<int32_t> bench_prompt(const std::vector<std::vector<int32_t>>& parts) {
+    if (parts.size() != 3 || parts[1].empty()) return {};
+    std::vector<int32_t> out(parts[0]);
+    out.insert(out.end(), parts[1].begin(), parts[1].end());
+    out.insert(out.end(), parts[2].begin(), parts[2].end());
     return out;
 }
 
@@ -511,16 +531,10 @@ int main(int argc, char** argv) {
     const std::vector<int32_t> conv_ids = read_ids(bench_dir + "/conv.ids");
     const std::vector<int32_t> struct_ids = read_ids(bench_dir + "/struct.ids");
     const std::vector<int32_t> prose_ids = read_ids(bench_dir + "/prose.ids");
-    std::vector<int32_t> pf_src = read_ids(bench_dir + "/prefill.ids");
-    if (conv_ids.empty() || struct_ids.empty() || prose_ids.empty() || pf_src.empty()) {
+    const std::vector<int32_t> pp16k = bench_prompt(read_id_lines(bench_dir + "/prefill.ids"));
+    if (conv_ids.empty() || struct_ids.empty() || prose_ids.empty() || pp16k.empty()) {
         std::printf("mistral5_tp2_parity: missing fixtures in %s\n", bench_dir.c_str());
         return 1;
-    }
-    std::vector<int32_t> pp16k;
-    pp16k.reserve(16384);
-    while (pp16k.size() < 16384) {
-        const size_t take = std::min(pf_src.size(), 16384 - pp16k.size());
-        pp16k.insert(pp16k.end(), pf_src.begin(), pf_src.begin() + (std::ptrdiff_t) take);
     }
 
     const int n_gen_short = quick ? 16 : 32;
