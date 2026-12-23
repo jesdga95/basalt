@@ -97,6 +97,8 @@ struct SpCtx {
     bk::TpSp deferred_op{};      // previous exchange closed at rendezvous 2; stream waits pipelined per peer slice
     uint32_t pending_mask = 0;   // bit s set for peer slice s not yet waited via tp_sp_wait_slice
     bool has_deferred = false;
+    bool failed = false;         // the indexer exchange failed or the pair aborted: the block stops before its attention
+    std::string err;
 };
 
 inline void sp_wait_slice(SpCtx& c, int s) {
@@ -129,17 +131,29 @@ inline bool sp_idx_meet(SpCtx& c) {
     return true;
 }
 
+// The indexer exchange stops: the pair's abort wakes a peer waiting at a rendezvous, the block returns before its attention.
+inline bool sp_idx_fail(SpCtx& c, const std::string& why) {
+    c.failed = true;
+    c.err = "tensor-mode prompt indexer exchange: " + why;
+    bk::tp_sync_abort(c.sync);
+    return false;
+}
+
 /// This rank's rows [lo, hi) of a group, selected into w.sel, into the same rows of the peer's w.sel once the peer's
-/// attention of the group before has read them; then the stream waits for the peer's half.
-inline void sp_idx_share(SpCtx& c, int lo, int hi, int top_k) {
-    if (!sp_idx_meet(c)) return;   // the peer has queued its last idx_read record, and this rank its half
-    cudaStreamWaitEvent(c.st, c.peer.idx_read, 0);
+/// attention of the group before has read them; then the stream waits for the peer's half. False (c.failed) when the pair
+/// aborted or a call failed: the group's attention must not run.
+inline bool sp_idx_share(SpCtx& c, int lo, int hi, int top_k) {
+    if (!sp_idx_meet(c)) return sp_idx_fail(c, "the pair aborted");   // the peer queued its last idx_read, this rank its half
     const size_t off = (size_t) lo * top_k;
-    cudaMemcpyAsync(c.peer.w.sel + off, c.p.w.sel + off, (size_t) (hi - lo) * top_k * sizeof(int32_t), cudaMemcpyDefault,
-                    c.st);
-    cudaEventRecord(c.p.idx_sent, c.st);
-    if (!sp_idx_meet(c)) return;
-    cudaStreamWaitEvent(c.st, c.peer.idx_sent, 0);
+    cudaError_t ce = cudaStreamWaitEvent(c.st, c.peer.idx_read, 0);
+    if (ce == cudaSuccess)
+        ce = cudaMemcpyAsync(c.peer.w.sel + off, c.p.w.sel + off, (size_t) (hi - lo) * top_k * sizeof(int32_t),
+                             cudaMemcpyDefault, c.st);
+    if (ce == cudaSuccess) ce = cudaEventRecord(c.p.idx_sent, c.st);
+    if (ce != cudaSuccess) return sp_idx_fail(c, cudaGetErrorString(ce));
+    if (!sp_idx_meet(c)) return sp_idx_fail(c, "the pair aborted");
+    if ((ce = cudaStreamWaitEvent(c.st, c.peer.idx_sent, 0)) != cudaSuccess) return sp_idx_fail(c, cudaGetErrorString(ce));
+    return true;
 }
 
 inline bool sp_own_row(const SpCtx& c, int r0) {
@@ -515,10 +529,13 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
                 select_idx_subrange(g, w, sc, q_panels, k_panels, pos, g0 + o, nn, H, c.pos_end, nr, c.kb,
                                     w.sel + (size_t) o * g.top_k, st);
             }
-            if (share) sp_idx_share(c, lo, hi, g.top_k);
+            if (share && !sp_idx_share(c, lo, hi, g.top_k)) return;   // sp_run_blocks reports c.err
             sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, sc,
                              w.att + (size_t) g0 * qd, st);
-            cudaEventRecord(p.idx_read, st);
+            if (const cudaError_t ce = cudaEventRecord(p.idx_read, st); ce != cudaSuccess) {
+                (void) sp_idx_fail(c, cudaGetErrorString(ce));   // the peer would wait on the record before
+                return;
+            }
         }
         auto sdsa_out = [&](int r0, int sn) { mx8_pf(p, sw.out, w.att + (size_t) r0 * qd, sn, w.upd + (size_t) r0 * E, st); };
         const bool deferred_sdsa_moe = has_moe && !qkv_in_routed;
@@ -591,6 +608,10 @@ inline bool sp_run_blocks(SpCtx& c, const std::vector<BlockWeights>& blocks, int
                 nx.skip = true;
             }
             sp_run_block(c, blocks, bi, nx);
+            if (c.failed) {
+                er = c.err;
+                return false;
+            }
             if (nx.skip && next_bi < nb) {
                 sp_use_chunk(c, next_s, plans, kbs, pos_ends);
                 sp_exchange(c, nullptr, nullptr, nullptr, sp_next_of(blocks, next_bi), noop, [] {});
