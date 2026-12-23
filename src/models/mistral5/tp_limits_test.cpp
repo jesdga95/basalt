@@ -207,5 +207,28 @@ int main() {
             CHECK(uses == 1);
         }
     }
+    // Cross-layer priority tie-break with shared per-row timestamps: in a 2-row window at equal looks, newer row 1
+    // experts in layers 0..13 must outrank older row 0 experts in layers 20..27 (top 8 all come from row 1, layers 0..7).
+    {
+        struct Cand { int l; int e; uint16_t looks; uint64_t stamp; };
+        constexpr uint64_t pass0 = 100;
+        std::vector<Cand> cands;
+        for (int l = 20; l <= 27; ++l) cands.push_back({l, 1, 5, pass0 + 0});
+        for (int l = 0; l <= 13; ++l) cands.push_back({l, 2, 5, pass0 + 1});
+        // Add a hotter expert from older row 0 to confirm looks still beats row timestamp.
+        cands.push_back({27, 9, 6, pass0 + 0});
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            return tp_promo_cand_before(a.looks, a.stamp, a.l, a.e, b.looks, b.stamp, b.l, b.e);
+        });
+        CHECK(cands[0].l == 27 && cands[0].e == 9 && cands[0].looks == 6);
+        for (int i = 0; i < 8; ++i) {
+            CHECK(cands[(size_t) (i + 1)].stamp == pass0 + 1);
+            CHECK(cands[(size_t) (i + 1)].l == i);
+        }
+        // Deterministic (layer, expert) tie-break when both looks and row timestamp match.
+        CHECK(tp_promo_cand_before(5, pass0 + 1, 2, 9, 5, pass0 + 1, 3, 1));
+        CHECK(tp_promo_cand_before(5, pass0 + 1, 2, 1, 5, pass0 + 1, 2, 9));
+        CHECK(!tp_promo_cand_before(5, pass0 + 1, 2, 9, 5, pass0 + 1, 2, 1));
+    }
     std::puts("tensor expert limits OK");
 }

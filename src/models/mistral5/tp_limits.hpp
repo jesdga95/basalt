@@ -258,4 +258,13 @@ inline void tp_finish_enqueue(uint16_t& uses, bool enqueued) {
     if (enqueued) uses = 0;
 }
 
+// Priority ordering for cross-layer promotion candidates: higher looks first, then newer kept-row timestamp (shared
+// across all layers of the same row), then lower (layer, expert) index for deterministic ties.
+inline bool tp_promo_cand_before(uint16_t looks_a, uint64_t stamp_a, int layer_a, int exp_a,
+                                 uint16_t looks_b, uint64_t stamp_b, int layer_b, int exp_b) {
+    if (looks_a != looks_b) return looks_a > looks_b;
+    if (stamp_a != stamp_b) return stamp_a > stamp_b;
+    return layer_a != layer_b ? layer_a < layer_b : exp_a < exp_b;
+}
+
 }  // namespace basalt::models::mistral5
