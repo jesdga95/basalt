@@ -11,6 +11,7 @@
 #include "basalt/log.hpp"
 #include "basalt/model/pack_json.hpp"
 #include "models/deepseek41/model.hpp"
+#include "models/deepseek41/layer_ops.hpp"
 
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/artifact/gguf_reader.hpp"
@@ -172,8 +173,15 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
             if (!engram_ram_.open(e.path, e.file_offset, e.rows * (uint64_t) e.row_bytes, core::RamTable::kNgramPart, plan, err) ||
                 !engram_->open_ram(engram_ram_.data(), e.rows, err, e.row_bytes))
                 return false;
-        } else if (!engram_->open(e.path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return false;
+        } else {
+            const auto cache_rows = (uint32_t) tiers_.ple_row_cache;
+            bool known = false;
+            const uint64_t budget = platform::ram_budget(&known, /*pinned=*/false);
+            if (known && ngram::PleReader::cache_index_bytes(cache_rows) > budget) {
+                err = "not enough RAM for --ple-row-cache";
+                return false;
+            }
+            if (!engram_->open(e.path, e.file_offset, e.rows, 256, cache_rows, err, e.row_bytes)) return false;
         }
     }
     return true;
@@ -292,6 +300,10 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (max_layer_blob > 0)
         s.fetch_scratch = (int) std::clamp<uint64_t>((80ull << 20) / max_layer_blob, 6ull, 12ull);
     s.ring_pieces = prefillp::kRingPieces;
+    // The single-card STQ reader stages individual blobs in banks, not whole layers of MMQ groups.
+    if (cards() == 1 && s.gpus.mode == program::GpuMode::One && s.share_stride &&
+        core::current_device_integrated() && std::all_of(pack_.experts.begin(), pack_.experts.end(), layer_is_exl3))
+        s.ring_pieces = prefillp::file_pieces(s.share_stride, platform::DirectFile::alignment());
     s.share_max_tokens = prefillp::kMaxChunk;
     // EXL3/STQ packs skip MMQ PeerShare and instead run parallel STQ peer prefill when a peer card has headroom.
     bool has_stq_layer = false;
@@ -692,6 +704,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (req.paths.empty()) return {model::Status::Error, "deepseek41: no model path"};
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
+    if (req.ple_row_cache < 0 || req.ple_row_cache > UINT32_MAX)
+        return {model::Status::Error, "deepseek41: --ple-row-cache must fit an unsigned 32-bit row count"};
     std::string err;
     if (!open_pack(req.paths.front(), pack_, err)) return {model::Status::Error, "deepseek41: " + err};
     path_ = req.paths.front();

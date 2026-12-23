@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/platform/compiler.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/exl3_kernels.hpp"
@@ -19,6 +20,7 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -227,7 +229,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             const int lz_blocks = std::max(1, v_.fin_blocks_ / 2);
             gdn_commit_lazy(lazy_args, v_.commit_ctl_,
                             lazy_layer(l + 1) ? (int) (gdn_idx[(size_t) (l + 1)] - gdn_first) : 0,
-                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf);
+                            v_.dm_->tags ? v_.dm_->cseen : nullptr, ring, v_.lz_s_, lz_blocks, &pf,
+                            std::max(v_.solo_max_t(), T));
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
@@ -246,6 +249,15 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+    } else if (v_.tp_sync_ != nullptr) {
+        try {
+            {
+                PdlScope pc(pdl);
+                native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
+            }
+            PdlScope ptp(pdl);
+            tp_allreduce_f32(v_.bo_, v_.bo_, n * (int) N, *v_.tp_sync_, cs);
+        } catch (const std::exception& e) { err = "verify combine (tp2): " + std::string(e.what()); return false; }
     } else if (n <= comb_columns(l + 1) && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
         // a narrow window: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token

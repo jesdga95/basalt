@@ -12,8 +12,9 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (model::Result t; tree_window(r, t)) return t;
     std::string err;
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    for (int t0 = 0; t0 < r.n_tokens; t0 += kRows) {
-        const int n = std::min(kRows, r.n_tokens - t0);
+    const int cap = m_.verify_rows();
+    for (int t0 = 0; t0 < r.n_tokens; t0 += cap) {
+        const int n = std::min(cap, r.n_tokens - t0);
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
@@ -139,7 +140,13 @@ bool Session::batch_reserve(const model::DecodeRequest& r, std::string& err) {
 }
 
 bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string&) {
-    key.push_back((uint64_t) stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data()));
+    stage(v.w.tokens.data(), v.w.rows, 0, v.w.positions.data());
+    if (m_.kv_host_vmm()) {
+        for (int i = 0; i < v.n; ++i) {
+            key.push_back((uint64_t) host_dma_prefix(v.reqs[i].pos));
+            key.push_back((uint64_t) host_stage_bucket(v.reqs[i].pos + v.reqs[i].n_tokens, m_.context()));
+        }
+    }
     if (ds_ && !no_context(v)) {   // the drafter context's positions (batch_commit, in the graph)
         int32_t* h = ds_->cpos_h;
         for (int r = 0; r < v.w.rows; ++r) h[r * 3] = h[r * 3 + 1] = h[r * 3 + 2] = v.w.positions[(size_t) r];
@@ -151,8 +158,8 @@ bool Session::batch_stage(const model::BatchView& v, model::GraphLru<core::Captu
 bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     view_ = &v;
     bool ok = true;
-    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog, 0, err);
-    else body(v.w.rows, v.w.rows, full_keys_of(v.w.max_pos), sh_->blog);
+    if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
+    else body(v.w.rows, v.w.rows, sh_->blog);
     if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
     view_ = nullptr;
     return ok;
@@ -172,6 +179,40 @@ void Session::batch_take(const model::BatchView& v, int i) {
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
 }
 
+// Plain greedy draws have no per-slot inputs. When every row needs a pick, read the contiguous batch head once.
+// batch_take still saves each slot's logits for grammar redraws, logprobs and copy_logits.
+bool Session::batch_draw_together(const model::BatchView& v) {
+    if (v.n < 2 || v.w.rows > kBatchRows) return false;
+    for (int i = 0; i < v.n; ++i) {
+        const auto& r = v.reqs[i];
+        const auto* sp = r.sampling;
+        if (v.head[i] != v.w.segs[(size_t) i].rows || (r.history && r.history_len > 0) ||
+            static_cast<Session*>(v.ss[i])->draws_.bias() ||
+            (sp && (!(sp->greedy || sp->temperature <= 0.f) || sp->allow_mask || sp->penalty_last_n > 0)))
+            return false;
+    }
+    return true;
+}
+
+bool Session::batch_draw_all(const model::BatchView& v, const int32_t** picks, std::string& err) {
+    bk::SamplerParams greedy;
+    greedy.greedy = true;
+    greedy.temperature = 0.f;
+    bk::sample_tokens(sh_->blog, v.w.rows, g_.n_vocab, nullptr, 0, greedy, pick_, v.stream);
+    if (cudaMemcpyAsync(pick_h_, pick_, (size_t) v.w.rows * 4, cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
+        err = "the batch pick failed";
+        return false;
+    }
+    for (int i = 0; i < v.n; ++i) {
+        auto& slot = *static_cast<Session*>(v.ss[i]);
+        slot.history_len_ = 0;
+        slot.sampling_ = v.reqs[i].sampling ? *v.reqs[i].sampling : greedy;
+        slot.sampling_.logit_bias = nullptr;
+        picks[i] = pick_h_ + v.w.segs[(size_t) i].row0;
+    }
+    return true;
+}
+
 model::Result Session::set_logit_bias(const float* bias) {
     std::string e;
     if (!draws_.set_bias(bias, stream_, e)) return {model::Status::Error, "museglimmer: " + e};
@@ -182,7 +223,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
     int32_t t = 0;
-    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_ + 24, &t, e))
+    if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
     token = t;
     return {};
@@ -191,7 +232,7 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_ + 16, out) != core::HeadDraws::Logprobs::ok)
+    if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
     return {};
 }

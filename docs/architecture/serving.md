@@ -63,12 +63,31 @@ existing prompt scheduling.
 
 ## Restored conversation buffers
 
+When a single slot switches to a different text conversation with the disk tier off, it can transfer its
+checkpoint buffers to the outgoing RAM image. The save finishes first. The image takes the buffers only
+after capture succeeds and returns them if the RAM cache refuses it. The cache charges the same bytes as
+for a copy. The free RAM check adds the new checkpoint entries to the capture cost and excludes the buffers
+already in RAM.
+A request resuming part of the live chain keeps that chain in the session.
+
 Qwen4's outgoing conversation capture can retain host K/V buffers physically restored into the same session.
 Capture reuses complete pages and index rows before the first rewritten token and copies the moving tail and draft.
 The retained buffers count against the conversation RAM budget, and capture admission includes their allocation peak.
 Retained captures reserve at most 256 KiB of spare payload per buffer when extending a loaded tail.
 Other capture paths save fresh buffers. Disk snapshots keep the same format. After a successful restore, the loaded
 image becomes reusable with the restored token extent as its initial unchanged prefix.
+
+### Pictures and videos a conversation has read
+
+Clients send a conversation's pictures and videos with every turn. A request's embeddings file (`GENI`) holds a head per
+picture or video, with its identity (from the digest of its rows), and behind it the encoder's records. The identity stands
+for the rows in the conversation's picture keys, so a picture the engine has read in an earlier request goes as its head
+alone: the server neither encodes, reads nor writes its rows, and the engine allocates none. A turn then costs its new
+pictures, however many the history holds.
+
+The engine looks for the longest start of the prompt it holds before anything moves. When a picture past it came without its
+rows (the conversation was dropped, or the history changed ahead of it), it answers `ERR media rows needed <place,...>`,
+and the server sends the request again with those rows, from its cache or encoded again.
 
 ### Image embedding handles
 
@@ -85,4 +104,5 @@ them, then drops the affected handles so later requests use those bytes directly
 Attaching another engine also drops handles. The verified Python bytes share the
 existing image cache budget and eviction lifetime. Engines without the capability,
 sidecar vision and videos retain the SVE protocol. Mixed image/video requests use
-SVE for every record. The existing KV checkpoint policy applies.
+SVE for every record. With the option on, no picture goes by its identity alone. The
+existing KV checkpoint policy applies.

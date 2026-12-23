@@ -15,6 +15,14 @@ size_t Session::running_bytes() const {
     return n;
 }
 
+// A checkpoint is each card's rings as they lie, its layers side by side in a cell: over another cut the same number of bytes is
+// another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
+bool Session::disk_identity_extra(std::string& out) const {
+    out = "rings cut";
+    for (int c = 1; c < m_.cut().cards(); ++c) out += " " + std::to_string(m_.cut().begin(c));
+    return true;
+}
+
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
     if (save && stale_) return stale();
     if (save && (int64_t) hist_.size() - pos > kChunk)
@@ -153,13 +161,17 @@ model::Result Session::kv_back(int64_t positions) {
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
+void Session::clear_graphs() {
+    graphs_.clear();
+    direct_.clear();
+    split_graphs_.clear();
+}
+
 void Session::kv_trim(int64_t positions) {
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
         split_sync();
-        graphs_.clear();
-        direct_.clear();
-        split_graphs_.clear();
+        clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {
@@ -170,21 +182,45 @@ void Session::kv_trim(int64_t positions) {
 
 std::string Session::kv_pool_line() const {
     if (pooled_.empty() || pooled_[0].empty()) return {};
-    uint64_t free = 0, budget = 0, backing = 0;
+    uint64_t free = 0, budget = 0, dev_backing = 0, all_backing = 0;
     for (int c = 0; c < m_.cut().cards(); ++c) {
         free += m_.kv_pool(c).pool.free();
         budget += m_.kv_pool(c).pool.budget();
-        backing += pooled_[(size_t) c].backing();
+        dev_backing += pooled_[(size_t) c].device_backing();
+        all_backing += pooled_[(size_t) c].backing();
     }
-    char line[200];
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / 1048576.0,
-                  (double) budget / 1048576.0, (long long) pooled_[0].backed(), (double) backing / 1048576.0);
+    const uint64_t host_backing = all_backing > dev_backing ? all_backing - dev_backing : 0;
+    char line[240];
+    if (host_backing > 0)
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB VRAM, %.0f MiB host VMM)",
+                      (double) free / 1048576.0, (double) budget / 1048576.0, (long long) pooled_[0].backed(),
+                      (double) dev_backing / 1048576.0, (double) host_backing / 1048576.0);
+    else
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                      (double) free / 1048576.0, (double) budget / 1048576.0, (long long) pooled_[0].backed(),
+                      (double) dev_backing / 1048576.0);
     return line;
+}
+
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pooled_.empty() || pooled_[0].empty()) return -1;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const int64_t want = std::min<int64_t>(positions, m_.context());
+    std::vector<core::KvCardNeed> cards;
+    cards.reserve((size_t) m_.cut().cards());
+    for (int c = 0; c < m_.cut().cards(); ++c) {
+        const core::SharedKvPool& shared = m_.kv_pool(c);
+        const core::PooledKv& pk = pooled_[(size_t) c];
+        const std::lock_guard<std::mutex> lk(shared.mu);
+        cards.push_back({want > pk.backed() ? pk.growth(want) : 0, shared.pool.free(), other->pooled_[(size_t) c].pool_held()});
+    }
+    return core::kv_pool_fits_after(cards.data(), cards.size());
 }
 
 std::vector<Session::CardKv> Session::kv_by_card() const {
     std::vector<CardKv> v;
-    for (int c = 0; c < m_.cut().cards(); ++c) v.push_back({m_.device_of(c), pooled_[(size_t) c].backing()});
+    for (int c = 0; c < m_.cut().cards(); ++c) v.push_back({m_.device_of(c), pooled_[(size_t) c].device_backing()});
     return v;
 }
 

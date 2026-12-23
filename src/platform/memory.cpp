@@ -45,6 +45,19 @@ WorkingSetQuota& working_set_quota() {
     return *q;
 }
 
+const char* working_set_hint(DWORD error) {
+    if (error != ERROR_PRIVILEGE_NOT_HELD) return "";
+    struct {
+        TOKEN_MANDATORY_LABEL label;
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+    } info{};
+    DWORD size = 0;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenIntegrityLevel, &info, sizeof info, &size) ||
+        !IsWellKnownSid(info.label.Label.Sid, WinLowLabelSid))
+        return "";
+    return ". Process runs at Low Integrity. Check the executable's integrity label";
+}
+
 /// Keep the minimum hard while a region is held. Restore the original flags on the last release.
 /// Both changes can trim the working set, so size a soft maximum from the live resident bytes
 /// on the way down as well as up. Never relax an existing hard maximum. The caller holds q.mu.
@@ -79,7 +92,7 @@ std::string apply_working_set(WorkingSetQuota& q, uint64_t previous) {
     const DWORD error = GetLastError();
     q.ledger.refused(previous);
     return "SetProcessWorkingSetSizeEx(" + std::to_string((unsigned long long) (min >> 20)) + " MiB) failed (error " +
-           std::to_string(error) + ")";
+           std::to_string(error) + ")" + working_set_hint(error);
 }
 
 /// Makes room in the minimum for `bytes` about to be locked. A quota that cannot be raised is reported and the lock
@@ -208,6 +221,7 @@ uint64_t total_physical_memory() {
 
 #if !defined(_WIN32)
 std::string commit_headroom_note() { return {}; }
+std::optional<uint64_t> available_commit() { return std::nullopt; }
 #endif
 
 #if defined(_WIN32)
@@ -230,6 +244,13 @@ std::string commit_headroom_note() {
     return "; " + gib_size((uint64_t) ms.ullAvailPageFile) + " of commit charge free out of " +
            gib_size((uint64_t) ms.ullTotalPageFile) + " (RAM plus page file), " +
            gib_size((uint64_t) ms.ullTotalPhys) + " of RAM";
+}
+
+std::optional<uint64_t> available_commit() {
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return std::nullopt;
+    return (uint64_t) ms.ullAvailPageFile;
 }
 
 
@@ -307,6 +328,10 @@ void free_region(void* p, uint64_t bytes) {
     VirtualFree(p, 0, MEM_RELEASE);
 }
 
+std::string arena_source_version(const std::string&) { return {}; }
+uint64_t shared_region_fill_id(const void*, uint64_t) { return 0; }
+void mark_shared_region_filled(void*, uint64_t, uint64_t) {}
+
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t node_mask, bool shared_mapping) {
     limit = 0;
     why.clear();
@@ -372,7 +397,8 @@ struct SharedArenaHeader {
     uint32_t header_bytes;
     uint64_t arena_bytes;
     uint64_t arena_hash;
-    uint64_t reserved[4];
+    uint64_t filled_hash;   // source version once every byte after the header is written, otherwise zero
+    uint64_t reserved[3];
 };
 static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
 
@@ -594,6 +620,34 @@ void free_region(void* p, uint64_t bytes) {
 }
 
 bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
+
+namespace {
+SharedArenaHeader* shared_header(const void* mapping_base, uint64_t shared_hash) {
+    if (mapping_base == nullptr || shared_hash == 0) return nullptr;
+    auto* hdr = (SharedArenaHeader*) mapping_base;
+    if (std::memcmp(hdr->magic, kSharedArenaMagic, sizeof hdr->magic) != 0 || hdr->arena_hash != shared_hash)
+        return nullptr;
+    return hdr;
+}
+}  // namespace
+
+std::string arena_source_version(const std::string& path) {
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return {};
+    return std::to_string(st.st_dev) + ":" + std::to_string(st.st_ino) + ":" + std::to_string(st.st_size) + ":" +
+           std::to_string(st.st_mtim.tv_sec) + ":" + std::to_string(st.st_mtim.tv_nsec) + ":" +
+           std::to_string(st.st_ctim.tv_sec) + ":" + std::to_string(st.st_ctim.tv_nsec);
+}
+
+uint64_t shared_region_fill_id(const void* mapping_base, uint64_t shared_hash) {
+    const SharedArenaHeader* hdr = shared_header(mapping_base, shared_hash);
+    return hdr ? __atomic_load_n(&hdr->filled_hash, __ATOMIC_ACQUIRE) : 0;
+}
+
+void mark_shared_region_filled(void* mapping_base, uint64_t shared_hash, uint64_t fill_id) {
+    if (SharedArenaHeader* hdr = shared_header(mapping_base, shared_hash))
+        __atomic_store_n(&hdr->filled_hash, fill_id, __ATOMIC_RELEASE);
+}
 #endif
 
 void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,

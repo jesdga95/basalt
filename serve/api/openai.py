@@ -56,7 +56,7 @@ def finish_reason(finish: str) -> str:
 
 
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None, live=None,
-                  include_usage: bool = False, pin_session: bool = False):
+                  include_usage: bool = False, pin_session: bool = False, on_taken=None):
     cid, created = live.id if live else "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model
 
@@ -67,9 +67,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     lps_reasoning: list[dict] = []
     lps_tools: dict[int, list[dict]] = {}
 
-    def chunk(delta, finish=None):
+    def chunk(delta, finish=None, *, heartbeat=False):
         choice = {"index": 0, "delta": delta, "finish_reason": finish}
-        if want_lp and (lps or lps_reasoning or lps_tools or delta.get("content") or finish):
+        if want_lp and not heartbeat and (lps or lps_reasoning or lps_tools or delta.get("content") or finish):
             choice["logprobs"] = logprobs_part(lps, lps_reasoning, lps_tools)
             lps.clear()
             lps_reasoning.clear()
@@ -102,7 +102,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     streamed = {}                                  # tool call id -> index, for calls sent piece by piece
     finished = set()                               # ... and the ones whose final tool_call came
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live,
-                           pin_session=pin_session,
+                           pin_session=pin_session, on_taken=on_taken,
                            stream_tools=bool(req.get("stream"))):
         if reading and kind != "ping":
             reading = False                        # the first answer: the read is over
@@ -111,9 +111,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                 yield c
         if kind == "ping":
             c = progress_chunk() if reading else None
-            if c is not None:
-                yield c
-            yield None
+            # An empty data event resets client idle timers. Keep buffered tokens with their eventual delta.
+            if c is None and req.get("stream"):
+                c = chunk({}, heartbeat=True)
+            yield c
         elif kind == "logprobs":
             channel, entry, index = x
             if channel == "content":
@@ -154,6 +155,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                      "prompt_tokens_details": {"cached_tokens": min(x.get("reused") or 0, len(ids))},
                      # the completion tokens spent thinking, as /v1/responses reports them
                      "completion_tokens_details": {"reasoning_tokens": x.get("reasoning_tokens", 0)}}
+            if x.get("reasoning_wrap_up"):              # the server closed the thinking: the budget or a loop
+                usage["completion_tokens_details"]["reasoning_wrap_up"] = x["reasoning_wrap_up"]
             last = chunk({}, finish)
             last["usage"] = None if include_usage else usage
             if x.get("timings"):

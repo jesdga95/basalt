@@ -62,7 +62,8 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
 endif()
 
-# Qwen4 or Flash-Next: a request's bias follows its own rows in solo and shared windows.
+# per-slot logit_bias in solo and shared windows (configure with -DBASALT_SLOT_BIAS_MODEL=/path/to/model.basalt
+# and optional -DBASALT_SLOT_BIAS_ARGS=...)
 if(BASALT_SLOT_BIAS_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME slot_logit_bias_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/slot_logit_bias_test.py
@@ -175,6 +176,10 @@ add_executable(moe_mxfp8_tile_parity tests/kernels/moe_mxfp8_tile_parity.cpp)
 target_link_libraries(moe_mxfp8_tile_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME moe_mxfp8_tile_parity COMMAND moe_mxfp8_tile_parity)
 set_tests_properties(moe_mxfp8_tile_parity PROPERTIES SKIP_RETURN_CODE 77)
+add_executable(expert_plan_cards_test tests/kernels/expert_plan_cards_test.cpp)
+target_link_libraries(expert_plan_cards_test PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME expert_plan_cards_test COMMAND expert_plan_cards_test)
+set_tests_properties(expert_plan_cards_test PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(peer_tile_parity tests/kernels/peer_tile_parity.cpp)
 target_link_libraries(peer_tile_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME peer_tile_parity COMMAND peer_tile_parity)
@@ -380,6 +385,12 @@ target_include_directories(q6k_vhead_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(q6k_vhead_parity PRIVATE kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME q6k_vhead_parity COMMAND q6k_vhead_parity 65536 5 2560)
 basalt_gpu_test(NAME q6k_vhead_5120_parity COMMAND q6k_vhead_parity 65536 5 5120)
+add_executable(mx_vhead_parity tests/kernels/mx_vhead_parity.cpp)
+target_include_directories(mx_vhead_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(mx_vhead_parity PRIVATE kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME mx_vhead_2048_parity COMMAND mx_vhead_parity 65536 5 2048)
+basalt_gpu_test(NAME mx_vhead_3072_parity COMMAND mx_vhead_parity 65536 5 3072)
+basalt_gpu_test(NAME mx_vhead_4096_parity COMMAND mx_vhead_parity 65536 5 4096)
 if(BASALT_MODEL_QWEN4EXP)
 # the decode GDN block against the per-stage verify kernels, bitwise (synthetic, GPU, no model; --bench)
 add_executable(dec_gdn_parity
@@ -502,6 +513,14 @@ target_include_directories(hc_fp8_mix_ref_parity PRIVATE ${_gpu_include_director
 target_link_libraries(hc_fp8_mix_ref_parity PRIVATE model_qwen4exp_hc_fp8_mix $<LINK_ONLY:kernels> ${_gpu_runtime_target})
 basalt_gpu_test(NAME hc_fp8_mix_ref_parity COMMAND hc_fp8_mix_ref_parity)
 set_tests_properties(hc_fp8_mix_ref_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# tensor mode's two-card all-reduces (decode FP32, prompt reduce-scatter + all-gather) against the CPU over every link
+# the pair has, plus a stress run (GPU, two cards, synthetic; --bench adds timings)
+add_executable(tp_allreduce_parity tests/models/qwen4exp/kernels/tp_allreduce_parity.cu)
+set_target_properties(tp_allreduce_parity PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(tp_allreduce_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(tp_allreduce_parity PRIVATE kernels model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME tp_allreduce_parity COMMAND tp_allreduce_parity)
+set_tests_properties(tp_allreduce_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 add_executable(mid_chain_parity tests/models/qwen4exp/kernels/mid_chain_parity.cpp
     tests/models/qwen4exp/kernels/mid_chain_parity_a3b_bench.cpp)
 target_include_directories(mid_chain_parity PRIVATE ${_gpu_include_directories})

@@ -28,6 +28,9 @@ from serve.service_turn import ServiceTurn
 from serve.service_finish import ServiceFinish
 
 
+# the parser's states while no block, or message, of the reply is open yet: thinking may still come first
+UNOPENED = ("between", "header")
+
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
 
@@ -45,18 +48,21 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         self.request_ctx = primary.request_ctx
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
-            live=None, stream_tools: bool = True, pin_session: bool = False) -> Iterator[tuple[str, object]]:
+            live=None, stream_tools: bool = True, pin_session: bool = False, on_taken=None) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
         `force`: the opening of the call the reply must make (see prepare). `live` (serve.live.LiveRequest): the state
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py)."""
+        (serve/api/logprobs.py). `on_taken` (a call, or None): run on the engine's first token, the moment it has
+        the prompt and answers it. A progress line or a heartbeat is no evidence of that — the engine's PT line
+        comes before it asks the KV pool for room — so a request that ends before a token never runs it."""
         if live is not None:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
         if not thinking and self.grammar_engine and (self.dialect.thinks_in_blocks or (
-                self.dialect.grammar_bans_thinking and isinstance(spec, dict))):
+                (self.dialect.grammar_bans_thinking or (force and self.dialect.closes_message_for_call))
+                and isinstance(spec, dict))):
             # the grammar guard lets a reply think only when the request does: it holds the reply from its first token
             # and never opens a thinking block. A reply of blocks without a grammar gets the one that only forbids
             # thinking
@@ -83,13 +89,16 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
         # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
         hold = ToolMarkupHold(armed=bool(declared) and isinstance(parser, OutputParser) and not force)
+        retry_call = bool(declared) and not force and not hold.armed and hasattr(parser, "call_retry_prompt")
         markup_retried = None                          # the retry's report for the done line
         parser_done = False                            # the retry finished the parser early
         deferred_evs = []                              # final parser events held until logprobs flush
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
+        wrap_up = None                                 # why the server closed the thinking itself: "budget" or "loop"
         answered = False                               # any content or tool event emitted (for block-structured dialects)
+        rejected = []                                  # earlier rejected calls and their logprobs, in wire order
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
@@ -134,8 +143,6 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         emb = getattr(self.embeddings, "path", None)
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
-        counted_last = engine_last0                     # the `last` whose windows are in st: a pass without a DONE adds none
-        timed_last = engine_last0                       # the `last` whose decode time is in st
         path = getattr(self.request_ctx, "path", None)   # the API path serving this request
         # parallel requests keep their own status and rate window; otherwise self.status / self.rate
         par = bool(getattr(self.engine, "batch", 0))
@@ -199,8 +206,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
                     soft_stops = "stop_soon" in inspect.signature(self.engine.generate).parameters
                     closed_early = False                # the thinking was already closed once
+                    thinking_closed, reopen_closes = False, 0
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
+                    notified = False                    # `on_taken` has run: the engine has a token
                     watch = ThinkWatch()
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     room_exhausted = False
@@ -224,7 +233,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                             budget_ready = True
                         cap = max_new - n
                         may_think = parser.state == "reasoning" or (
-                            thinking and parser.state == "between" and not thinking_n and not answered)
+                            thinking and parser.state in UNOPENED and not thinking_n and not answered)
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
@@ -264,6 +273,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
                         ended_thinking = False          # the turn ended inside the thinking
                         opens = False                   # the thinking is over: write the forced call's opening
+                        forced_answer_lead = None       # overrides answer_lead_for(tools) when reopened thinking is closed
                         try:
                             # a held-back tool argument can leave the stream silent for long: ping after a quiet spell
                             last_out = time.monotonic()
@@ -278,7 +288,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     # the pass the engine settled ends on the budget only if the budget is past its cap;
                                     # a block dialect is still "between" before its thinking block opens (same rule as may_think)
                                     capped = bool(budget) and may_think and budget - thought >= cap
-                                if t is None:               # heartbeat
+                                if t is None:               # a progress line or a heartbeat, neither an answer
                                     if isinstance(ids, PromptText) and ids.n is not None and st.get("prompt_tokens") != ids.n:
                                         with self.status_lock:  # the engine has counted the prompt
                                             st.update(prompt_tokens=ids.n, max_tokens=max_new)
@@ -286,6 +296,9 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     last_out = time.monotonic()
                                     yield "ping", None
                                     continue
+                                if on_taken is not None and not notified:
+                                    notified = True
+                                    on_taken()               # the engine has the prompt: it is answering it
                                 n += 1
                                 if t in self.stop_ids:
                                     if (parser.state == "reasoning" and not closed_early and not parser.buf
@@ -293,8 +306,12 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                         n -= 1              # the end token is not part of the reply
                                         ended_thinking = True
                                         break
-                                    if (force and self.dialect.thinks_in_blocks and not parser.buf
-                                            and not detok.pending() and parser.state in ("between", "content")):
+                                    if (force and not detok.pending()
+                                            and ((self.dialect.thinks_in_blocks and not parser.buf
+                                                  and parser.state in ("between", "content"))
+                                                 or (self.dialect.closes_message_for_call
+                                                     and ((parser.state == "content" and not parser.buf)
+                                                          or parser.state == "header")))):
                                         n -= 1              # the end token is not part of the reply
                                         opens = True
                                         break
@@ -318,12 +335,36 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
                                 evs = cut(parser.feed(piece))
-                                if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
-                                    answered = True
+                                # A buffered parser can reject a call at the next opener, before EOS. Hold
+                                # that fallback, not the progress text before the first call. A valid call
+                                # commits the whole turn: release earlier rejections before sending it.
+                                if rejected and hold.calls:
+                                    yield from rejected
+                                    rejected.clear()
+                                defer = (retry_call and bool(evs) and state0 == "call" and not hold.calls
+                                         and stops is None and markup_retried is None and not thinking_closed)
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=len(hold.text)):
-                                        yield "logprobs", item
+                                    # When a tool call finishes leaving buffered text (e.g., the next call's opener),
+                                    # keep those trailing chars in pending for the next channel instead of gluing them
+                                    # onto the completed call.
+                                    held = len(hold.text) + (
+                                        len(parser.buf) if state0 == "call" and parser.state == "content"
+                                        and any(ev.kind == "tool_call" for ev in evs) else 0)
+                                    # A buffered call ends on the next call's control token. Its logprob
+                                    # belongs to that next call even if this one fell back to text.
+                                    if retry_call and evs and state0 == parser.state == "call" and lp is not None:
+                                        held += len(lp["token"])
+                                    for item in lp_channels.token(lp, state0, parser.state, evs, held_chars=held):
+                                        if defer:
+                                            rejected.append(("logprobs", item))
+                                        else:
+                                            yield "logprobs", item
+                                if defer:
+                                    rejected.extend(("event", ev) for ev in evs)
+                                    evs = []
+                                if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
+                                    answered = True
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
                                     run_last = getattr(self.engine, "last", None)
@@ -362,11 +403,19 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                             wrap = reopened = True   # a second thinking block with nothing said: close it, write the call
                                             break
                                         was_thinking = True
+                                if (thinking_closed and reopen_closes < 2 and parser.state == "reasoning"
+                                        and not parser.buf and not detok.pending()
+                                        and self.dialect.answer_lead_for(None) != self.dialect.answer_lead_for(tools)):
+                                    wrap = looped = True
+                                    loop_reason = "reopened after closing"
+                                    forced_answer_lead = self.dialect.answer_lead_for(None)
+                                    reopen_closes += 1
+                                    break
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
                                 if (phase_thinking and not phase_stopped and parser.state != "reasoning"
-                                        and not (parser.state == "between" and not thinking_n and not answered)
+                                        and not (parser.state in UNOPENED and not thinking_n and not answered)
                                         and not parser.buf and not detok.pending()):
                                     if soft is not None:
                                         soft.set()      # the tag closed the thinking: the next pass answers
@@ -397,7 +446,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 if live is not None:
                                     live.state = "thinking" if (
                                         parser.state == "reasoning"
-                                        or (thinking and parser.state == "between" and not answered)) else "answering"
+                                        or (thinking and parser.state in UNOPENED and not answered)) else "answering"
                                     if live.answer_now.is_set() and parser.state == "reasoning":
                                         if soft is not None:
                                             soft.set()      # the close follows the engine's last token
@@ -431,18 +480,23 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         finally:
                             try:
                                 gen.close()             # STOP and drain to this request's DONE under the fifo
+                            except EngineError as e:
+                                if not leaving and not cancel.is_set():
+                                    finish = "error"
+                                    print(f"[server] error: engine reported {e}", flush=True)
+                                    raise
                             except EngineSilent as e:   # the STOP was never acknowledged
                                 finish = "error"
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
-                        run_last = getattr(self.engine, "last", None)
+                            run_last = getattr(self.engine, "last", None)
+                            self._count_pass(st, run_last, pass_last0, n - n_pass0)
                         rest_of_ctx = is_rest_of_ctx()
                         pass_cap, room_left, pass_hit_cap = pass_effective(
                             self.engine, pass_last0, cap, max_new, n, len(seg),
                             rest_of_ctx=rest_of_ctx, drained=drained,
                         )
-                        counted_last, timed_last = self._count_pass(st, run_last, counted_last, timed_last, n - n_pass0)
                         if isinstance(run_last, dict) and run_last is not engine_last0 and run_last.get("finish") in ("error", "room"):
                             finish = "error"          # the engine ended the request itself
                             if run_last.get("finish") == "room":
@@ -469,26 +523,35 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        if (hold.armed and not cancel.is_set() and not (wrap or opens or ended_thinking or resumed
-                                                                     or quoted) and parser.state == "content"
-                                and (stops is None or stops.hit is None) and not cancel.is_set()):
-                            # The reply may end in tool-call markup the parser read as no call (a name that is no tool,
-                            # a block cut off, a block inside a code fence the reply left open).  Read the rest of the
-                            # output here, as the end would: a whole call there goes out as one; a reply that ends in
-                            # markup that is no call is written again, once, in place of it.
+                        # Prose can precede a fresh call. A client may already be acting on a tool event.
+                        buffered = (retry_call and not hold.calls and not thinking_closed and parser.state == "call"
+                                    and finish == "stop" and stops is None and not pass_hit_cap and markup_retried is None)
+                        if ((buffered or (hold.armed and parser.state == "content")) and not cancel.is_set()
+                                and not (wrap or opens or ended_thinking or resumed or quoted)
+                                and (stops is None or stops.hit is None)):
                             deferred_evs = cut(parser.finish())
                             parser_done = True
+                            rewrite = parser.call_retry_prompt if buffered and not hold.calls else None
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
-                            if dead is not None:
-                                names = [x for x in markup_names(hold.text) if x not in declared]
-                                kind = "rejected" if names else dead[1]
-                                note = tool_retry_note(kind, names[:3], declared)
-                                extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                        + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                                                        parse_special=True)
+                            if rewrite or dead is not None:
+                                if rewrite:
+                                    names, kind = [], "embedded_call"
+                                    extra = self.tok.encode(rewrite, parse_special=True)
+                                else:
+                                    names = [x for x in markup_names(hold.text) if x not in declared]
+                                    kind = "rejected" if names else dead[1]
+                                    note = tool_retry_note(kind, names[:3], declared)
+                                    extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
+                                                            + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                                                            parse_special=True)
                                 if room_left - len(extra) >= TOOL_RETRY_MIN_ROOM:
-                                    retry_evs = deferred_evs + hold.split(dead[0])
-                                    dropped = hold.drop()
+                                    if rewrite:
+                                        discarded = [ev for channel, ev in rejected if channel == "event"]
+                                        rejected.clear()
+                                        retry_evs, dropped = [], "".join(ev.text or "" for ev in discarded + deferred_evs)
+                                    else:
+                                        retry_evs = deferred_evs + hold.split(dead[0])
+                                        dropped = hold.drop()
                                     if lp_channels is not None:
                                         if retry_evs:
                                             lp_channels.drop_tail(len(dropped))
@@ -509,9 +572,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     # the note replaces any uncounted EOS with its leading turn marker
                                     max_new -= len(extra) - (eos_dropped if rest_of_ctx else 0)
                                     prompt = prompt + seg + extra
-                                    parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
+                                    parser = self.dialect.parser(thinking if rewrite else False, tools, stream_tools=stream_tools)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
-                                    closed_early, force, budget = True, None, None
+                                    if not rewrite:    # the markup note already closed the thinking block
+                                        closed_early, force, budget = True, None, None
                                     parser_done, finish = False, "length"
                                     continue
                             break
@@ -522,19 +586,24 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         forced_here = bool(force) and (ended_thinking or wrap)
                         if ended_thinking:
                             closed_early = True
+                            thinking_closed = True
                         elif wrap:
                             budget = None
+                            thinking_closed = True
+                        lead = forced_answer_lead if forced_answer_lead is not None else self.dialect.answer_lead_for(tools)
                         extra, close_n, force, stop = self._continuation(
                             ended_thinking=ended_thinking, wrap=wrap, resumed=resumed, quoted=quoted, force=force,
                             room_left=room_left, parser=parser, tail=tail, n=n, thought=thought, thinking_n=thinking_n,
                             looped=looped, asked=asked, reopened=reopened, loop_reason=loop_reason, run_n=watch.run_n,
-                            marker=marker)
+                            marker=marker, answer_lead=lead)
                         if stop == "stop":
                             finish = "stop"
                             break
                         if stop == "room":
                             room_exhausted = True
                             break                       # no room to answer: "length"
+                        if wrap and not (ended_thinking or asked or reopened):
+                            wrap_up = wrap_up or ("loop" if looped else "budget")
                         for t in extra:
                             n += 1
                             raw_ids.append(t)
@@ -554,7 +623,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                         if live is not None:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"
-                                or (thinking and parser.state == "between" and not answered)) else "answering"
+                                or (thinking and parser.state in UNOPENED and not answered)) else "answering"
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
@@ -568,6 +637,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 gprompt0 = gprompt0 if gprompt0 is not None else base_len
                             elif opens or forced_here:
                                 gprompt0 = base_len + len(seg) + close_n
+                                if self.dialect.closes_message_for_call and isinstance((sampling or {}).get(GRAMMAR_KEY), dict):
+                                    sampling = {**(sampling or {}), GRAMMAR_KEY: dict(sampling[GRAMMAR_KEY], think=False)}
                             else:
                                 gprompt0 = None
                             if gprompt0 is not None and 0 < gprompt0 < len(prompt):
@@ -587,7 +658,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                     if live is not None:            # generation is over: answer now hears "finished" from here on
                         live.state = "finished"
                     timings = self._settle_request(
-                        st, par, path, ids=ids, n=n, finish=finish, cancel=cancel, engine_last0=engine_last0,
+                        st, par, path, ids=ids, n=n, finish=finish, cancel=cancel,
                         before=before, reused0=reused0, prompt_ms0=prompt_ms0, arrived=arrived,
                         admitted=stamps.get("admitted"), kv_refused=kv_refused,
                         cut_thinking=finish == "length" and parser.state == "reasoning",
@@ -595,9 +666,11 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
+        yield from rejected
+        in_call = not parser_done and parser.state == "call"
         if parser_done:
             last_evs = deferred_evs
-        elif finish == "length" and isinstance(parser, OutputParser):
+        elif finish == "length" and (isinstance(parser, OutputParser) or self.dialect.capped_finish):
             last_evs = cut(parser.finish(capped=True))  # a call the cap cut is dropped, not sent as text
         else:
             last_evs = cut(parser.finish())
@@ -607,7 +680,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         if lp_channels is not None:
             if stops is not None and stops.hit is not None:
                 lp_channels.pending.clear()             # the stop string's tokens: not in the answer
-            for item in lp_channels.finish(last_evs):
+            for item in lp_channels.finish(last_evs, dropped_call=in_call):
                 yield "logprobs", item
         for ev in last_evs:
             yield "event", ev
@@ -616,6 +689,8 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}
+        if wrap_up is not None:
+            done["reasoning_wrap_up"] = wrap_up
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         if markup_retried is not None:

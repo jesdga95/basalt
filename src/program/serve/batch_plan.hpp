@@ -9,8 +9,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <string>
 #include <functional>
+#include <limits>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -420,18 +421,20 @@ public:
 class DraftCost {
 public:
     void set_experts(int n_expert, int k) {
-        e_ = n_expert;
-        k_ = k;
+        e_ = (n_expert > 0 && k > 0) ? n_expert : 0;
+        k_ = (n_expert > 0 && k > 0) ? std::min(k, n_expert) : 0;
     }
     double uniq(int rows) const {
-        if (e_ <= 0 || k_ <= 0) return 0.0;
+        if (rows <= 0 || e_ <= 0 || k_ <= 0) return 0.0;
+        if (k_ >= e_) return (double) e_;
         return (double) e_ * (1.0 - std::pow(1.0 - (double) k_ / (double) e_, (double) rows));
     }
     /// A window of `rows` rows took `ms`.
     void observe(int rows, double ms) {
-        if (rows < 1 || !(ms > 0.0) || !std::isfinite(ms)) return;
+        if (rows < 1 || !(ms >= 1e-3) || !std::isfinite(ms)) return;
         // relative rows (features / ms against 1): every window weighs the same whatever its cost
         const double f[3] = {1.0 / ms, (double) rows / ms, uniq(rows) / ms};
+        if (!std::isfinite(f[0] * f[0]) || !std::isfinite(f[1] * f[1]) || !std::isfinite(f[2] * f[2])) return;
         for (int i = 0; i < 3; ++i) {
             for (int j = 0; j < 3; ++j) m_[i][j] = kKeep * m_[i][j] + f[i] * f[j];
             v_[i] = kKeep * v_[i] + f[i];
@@ -450,24 +453,43 @@ public:
     double predict(int rows) const { return std::max(1e-3, p_[0] + p_[1] * rows + p_[2] * uniq(rows)); }
     /// Every slot's rows (one at least, `most` at most) from each slot's chances that its drafts 1.. are all accepted
     /// (joint[i][j], falling in j): the drafts taken in order of their chance while the expected tokens a ms grow.
+    /// When `trim_rows` is given (window_rows_class), only executable widths that will not be silently trimmed are scored.
     /// rounds_: the calls so far, for the exploration rounds before the fit holds.
-    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap) {
+    std::vector<int> shares(const std::vector<std::vector<double>>& joint, int most, int cap,
+                            const std::function<int(int)>& trim_rows = {}) {
         const int n = (int) joint.size();
+        if (n == 0) return {};
         std::vector<int> out((size_t) n, 1);
         ++rounds_;
         std::vector<std::pair<double, int>> marg;
         for (int i = 0; i < n; ++i)
-            for (int j = 0; j < (int) joint[(size_t) i].size() && j + 1 < most; ++j) marg.push_back({joint[(size_t) i][(size_t) j], i});
+            for (int j = 0; j < (int) joint[(size_t) i].size() && j + 1 < most; ++j) {
+                const double v = joint[(size_t) i][(size_t) j];
+                if (std::isfinite(v) && v > 0.0) marg.push_back({v, i});
+            }
         std::stable_sort(marg.begin(), marg.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
         const int room = std::max(0, std::min((int) marg.size(), cap - n));
+        const auto exec_ok = [&](int total) {
+            return !trim_rows || std::max(n, std::min(total, trim_rows(total))) == total;
+        };
         int take = room;
         if (!ok_) {
             if (rounds_ % 4 == 0 && room > 0) take = (int) (rng() % (uint32_t) (room + 1));
+            if (trim_rows && !exec_ok(n + take)) {
+                int best_c = 0, best_d = (std::numeric_limits<int>::max)();
+                for (int cand = 0; cand <= room; ++cand) {
+                    if (!exec_ok(n + cand)) continue;
+                    const int d = std::abs(cand - take);
+                    if (d < best_d) { best_d = d; best_c = cand; }
+                }
+                take = best_c;
+            }
         } else {
             double tok = n, best = n / (predict(n) + draft_ms_);
             take = 0;
             for (int m = 1; m <= room; ++m) {
                 tok += marg[(size_t) m - 1].first;
+                if (!exec_ok(n + m)) continue;
                 const double v = tok / (predict(n + m) + draft_ms_);
                 if (v > best) {
                     best = v;

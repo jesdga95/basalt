@@ -57,7 +57,7 @@ They hold no CUDA libraries and no Python environment. Needs:
 ```sh
 cd basalt-vX.Y.Z-linux-x64                   # tar xzf the archive first; on Windows unzip it
 uv sync
-bin/basalt doctor                            # the driver, the GPU, cuBLAS and the Python packages, one line per problem
+bin/basalt doctor                            # the driver, the GPU, cuBLAS, FFmpeg and the Python packages, one line per problem
 ```
 
 Then follow the README's quick start from the model download on: `bin/basalt serve --config basalt_config.json`. `bin/basalt-bench` starts the `basalt` beside it and
@@ -113,6 +113,7 @@ Video input loads FFmpeg's shared libraries at run time (libavformat, libavcodec
 the release archives do not include them). Linux: the distribution's runtime packages (`libavformat62` and its siblings on Ubuntu 26.04, `libavformat60`
 on 24.04), found by the system loader. Windows: a shared FFmpeg build (`avformat-62.dll` for 8, `avformat-63.dll` for 9, and the rest, from gyan.dev or BtbN) beside
 `basalt.exe` or in a `PATH` directory; the current directory is never searched. Without them video is off and the server says why.
+`basalt doctor` prints `video input: <release> from <path>` when they load, or a warning with the reason when they do not.
 GPU decoding needs an FFmpeg build with NVDEC (the distribution packages and the gyan.dev and BtbN builds have it); without it
 frames decode on the CPU.
 
@@ -131,6 +132,11 @@ under `/usr/lib/wsl/drivers/`).
 export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_*/libnvidia-ptxjitcompiler.so.1 | head -1)"):$LD_LIBRARY_PATH"
 ```
 
+- If startup spends most of its time on `placed   ram`, check where the `.basalt` file lives. A pack under `/mnt/c`
+  is read through the Windows mount even when the executable is on Linux. Try the same pack on the
+  [distribution's Linux filesystem](https://learn.microsoft.com/en-us/windows/wsl/filesystems), for example under
+  `~/models`. Check free space both inside the distribution and on the Windows drive holding its virtual disk before
+  copying. Keep the build and flags fixed and compare cold starts. A warm file cache can hide the difference.
 - WSL2 reports every disk as rotational (`lsblk -d -o NAME,ROTA` shows 1 for SSDs too), so the start-up warning that the n-gram
   table is on a rotational disk appears there whatever the drive is.
 - WSL2 [limits page-locked host memory](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications)
@@ -146,10 +152,17 @@ export LD_LIBRARY_PATH="$(dirname "$(ls /usr/lib/wsl/drivers/nv_dispi.inf_amd64_
 - Portable host registrations stay within the visible adapters' DXGI non-local allowances, leaving driver headroom.
   Whole-expert slices retain their own device aliases; the unregistered tail is locked in the working set.
   Qwen and DeepSeek's resident RAM tiers share CUDA host VMM when supported, with ordinary registration as the fallback.
-  Allocation-backed pins stay in RAM across SLEEP/WAKE; the expert caches can still return their VRAM.
+  Host VMM mappings and their pin budget stay scoped to the model's cards, not an extra card visible for an offloaded
+  encoder or drafter. Allocation-backed pins stay in RAM across SLEEP/WAKE; the expert caches can still return their VRAM.
 - The driver charges every GPU allocation and all page-locked RAM to the commit charge (RAM plus page file), so a model
   with experts in RAM can need more commit than it uses RAM. A load that cannot pin its memory says how much commit was
-  free; when that is near zero, a larger page file lets it load.
+  free; when that is near zero, a larger page file lets it load. RAM and commit are judged apart: what the engine puts in
+  RAM is sized to fit both (the experts and the host buffers within the free commit charge; those, the reserve and the
+  OS file cache's share within the free RAM, since the cache takes no commit charge). The start log says `commit charge`
+  when that bounds the plan. A low commit charge alone stops neither a load nor a request, since the GPU's memory may be
+  what filled it. Below the RAM reserve the engine parks no conversations in RAM and says `commit charge low`. It stops with
+  `commit charge used up` only when under 64 MiB are left and Windows refuses to commit more (a system-managed page file
+  grows first).
 - A layer split's stage or a tier with peer cards whose RAM tier is sized automatically refills file experts around the
   file cache, so the cache does not grow into the RAM reserve between requests (NTFS runs those reads one at a time,
   since the pack is also mapped). A failed direct read falls back to the file cache. With `--resident-budget-gib` the
@@ -182,9 +195,16 @@ installed after it:
 cmake --workflow --preset release
 ```
 
-The preset uses the newest Visual Studio installed and the CUDA toolkit `CUDA_PATH` names (the toolset's `cuda=`), so it
-needs no Developer prompt; the configure stops with one line when the toolkit lacks its Visual Studio integration. A Ninja
-build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
+The preset uses the newest installed Visual Studio and needs no Developer prompt. Basalt checks the CUDA toolkit
+named by `CUDA_PATH` for Visual Studio integration. To select a specific toolkit, start with a fresh build directory
+and run the configure and build steps separately. Replace `<path>` with the toolkit directory.
+
+```bat
+cmake --preset release -T "cuda=<path>"
+cmake --build --preset release
+```
+
+A Ninja build runs from a Developer command prompt for the architecture being built (or after `vcvarsall.bat x64`,
 `vcvarsall.bat arm64` on an Arm64 machine):
 
 ```bat

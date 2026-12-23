@@ -1,0 +1,38 @@
+{
+  "submitter": "zdtangdev",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Qwen4-35B-A3B",
+  "gpus": [
+    {
+      "name": "RTX 5090",
+      "vram_gib": 32,
+      "power_w": 600,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.9,
+      "sm_mhz": 2932,
+      "mem_mhz": 13801
+    }
+  ],
+  "ram_gib": 79,
+  "cpu": "AMD Ryzen 7 9800X3D, 8 cores",
+  "ram_gbps": 66.3,
+  "os": "WSL2",
+  "quant": "NVFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 22205.1,
+  "prefill_64k_tps": 28132.2,
+  "decode_tps": 1012.7,
+  "decode_conv_tps": 587.7,
+  "decode_struct_tps": 1360.9,
+  "decode_prose_tps": 505.4,
+  "accept_conv_pct": 59.4,
+  "accept_struct_pct": 93.1,
+  "accept_prose_pct": 50.3,
+  "draft_len_conv": 2.8,
+  "draft_len_struct": 6.9,
+  "draft_len_prose": 2.2,
+  "engine_args": "--gpu 0 --max-context 66661 --kv int8"
+}

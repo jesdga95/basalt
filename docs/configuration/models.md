@@ -23,7 +23,7 @@ Several models share one server. A request's `model` field picks one, and one is
 - `engine`: applies to every model that takes it. An entry's own value wins. Here both models have a 32 GiB disk
   budget. Flash Next inherits the 16 GiB [write queue](../running.md#conversations-on-disk---conversation-cache-disk-mib)
   limit and DeepSeek overrides it with 4 GiB.
-- `server`: shared by the whole server: `host`, `port`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
+- `server`: shared by the whole server: `host`, `port`, `listen-fd`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
   `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `kv-pool`, `idle-sleep`,
@@ -123,16 +123,23 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 
 ## Queue limits
 
-Requests that wait for their model's turn (a swap, or a model that must finish first) queue without a limit by default.
+Requests that wait for their model's turn queue without a limit by default: for a swap, for a model that must finish first,
+or for a free slot of a model that already runs its `max-running` requests (one, by default). With either limit set, all three
+waits are in one queue, first come first served:
 
 - `max-queue` (server section or command line) is the most requests waiting. One more is answered at once with a `429` and
   `Retry-After`.
 - `queue-timeout` is the most seconds a request waits. Then it leaves the queue and is answered with a `503` and `Retry-After`. A
   streamed request that already got keep-alive comments ends with an error event instead.
+- A request that waits for a swap and then for a slot waits once: it holds one place in the queue, and its seconds count from
+  its arrival. A request that has started is never ended by either limit.
 - The error is OpenAI's shape (`"code": "rate_limit_exceeded"` or `"queue_timeout"`), and Anthropic's on `/v1/messages`
   (`rate_limit_error` or `overloaded_error`). The console prints `[server] queue    full: ...` or `[server] queue    timeout: ...`.
 - `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the
   Prometheus output `basalt_queue_refused_total{reason="full"|"timeout"}`.
+
+When a request forces a tool call, thinking and making the call count as one turn even with both limits off.
+Later requests can use other free slots, but cannot take that turn's place between the two passes.
 
 ## What a swap keeps
 

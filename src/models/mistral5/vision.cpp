@@ -186,6 +186,14 @@ uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes 
 
 uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
 
+uint64_t ImageEncoder::staged_bytes(const Geometry& g) {
+    const uint64_t W = (uint64_t) g.v_width, F = (uint64_t) g.v_ff, E = (uint64_t) g.n_embd, pp = 3ull * g.v_patch * g.v_patch;
+    // the globals as stage() lays them (the patch embedding widened to fp32), then every layer's slices
+    const uint64_t globals = align(W * pp * 2 * 2) + align(W * 4) + align(W * 4) + align(W * W * 4 * 2) + align(E * W * 2) + align(E * E * 2);
+    const uint64_t layer = align(3 * W * W * 2) + align(W * W * 2) + align(2 * F * W * 2) + align(W * F * 2) + align(W * 4) + align(W * 4);
+    return globals + (uint64_t) g.v_layers * layer;
+}
+
 bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     const Geometry& g = pack.geo;
     auto m = std::make_unique<Impl>();
@@ -240,6 +248,10 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     ls.ffn_norm = slice((uint64_t) W * 4);
     ls.bytes = o;
     m->host_bytes = m->g_bytes + (uint64_t) m->layers * ls.bytes;
+    if (m->host_bytes != staged_bytes(g)) {
+        err = "the encoder's staged size differs from its plan";
+        return false;
+    }
     if (!cuda_ok(cudaHostAlloc((void**) &m->host, m->host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err))
         return false;
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
@@ -283,7 +295,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
 }
 
 bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows,
-                          int& n_rows, std::string& err) {
+                          int& n_rows, int& w, int& h, std::string& err) {
     if (!impl_) {
         err = "no image encoder";
         return false;
@@ -305,6 +317,8 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     std::vector<float> cells;
     if (!run(planar, p, cells, err)) return false;
     const int E = impl_->E;
+    w = p.w();
+    h = p.h();
     n_rows = p.block_rows();
     rows.resize((size_t) n_rows * E);
     float* o = rows.data();
