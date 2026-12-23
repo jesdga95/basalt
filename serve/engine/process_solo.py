@@ -92,9 +92,7 @@ class EngineSolo:
             yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings, session, stop_soon,
                                              pin_session=pin_session, stamps=stamps)
             return
-        self.progress = None
-        self._reset_read()
-        self.prefill_tok_s_mean = None
+        self._start_read()
         if text is not None:
             body = text.text
             clip = " clip=1" if text.clip else ""
