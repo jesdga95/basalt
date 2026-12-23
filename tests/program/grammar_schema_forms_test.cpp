@@ -781,5 +781,25 @@ void test_mixed_union_and_param_close_exclusion() {
         for (const char* v : {"-25", "-100"}) CHECK(ok(max_neg25, v));
         for (const char* v : {"-000", "-025", "-24"}) CHECK(!ok(max_neg25, v));
     }
+
+    // A property that merges the object it sits in expands without end and is refused, with one error for all of them.
+    // The same allOf may be open twice while a $ref gets its name.
+    {
+        auto merging = [](const std::string& ref) {
+            const std::string all = R"({"allOf":[{"$ref":")" + ref + R"("},{"type":"object","properties":{"z":{"type":"integer"}}}]})";
+            return R"({"type":"object","properties":{"x":)" + all + R"(,"y":)" + all + "}}";
+        };
+        auto refused = [&](const std::string& schema) {
+            err.clear();
+            const std::string cyclic = "Cyclic $ref in allOf";
+            return json_schema_to_gbnf(schema, err).empty() && err.find(cyclic) != std::string::npos &&
+                   err.find(cyclic) == err.rfind(cyclic);
+        };
+        CHECK(refused(R"({"$ref":"#/$defs/n","$defs":{"n":)" + merging("#/$defs/n") + "}}"));
+        auto twice = build(R"({"allOf":[{"$ref":"#/$defs/d"},{"type":"object","properties":{"q":{"type":"integer"}}}],"$defs":{"d":{
+            "type":"object","properties":{"x":{"allOf":[{"type":"object","properties":{"k":{"$ref":"#/$defs/d"}}},
+                                                        {"type":"object","properties":{"z":{"type":"integer"}}}]}}}}})");
+        CHECK(twice && ok(twice, R"({"x":{"k":{"x":{"k":{},"z":1}},"z":2},"q":1})") && !pre(twice, R"({"x":{"k":{"x":{"k":1)"));
+    }
 }
 }  // namespace grammar_schema_test
