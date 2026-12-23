@@ -72,6 +72,16 @@ class BaselineTest(unittest.TestCase):
             cs.parse_baseline("# spill baseline: demangled\nnope\n")
 
 
+class UpdateTest(unittest.TestCase):
+    def test_uninspected_entries_preserved_and_inspected_zero_drops(self):
+        current = {"a kernel": 0, "b kernel": 16, "d kernel": 8}
+        old = {"a kernel": 8, "b kernel": 8, "c kernel": 24}
+        self.assertEqual(cs.updated_table(current, old), {"b kernel": 16, "c kernel": 24, "d kernel": 8})
+
+    def test_update_without_old_baseline_is_current_nonzero(self):
+        self.assertEqual(cs.updated_table({"a kernel": 0, "b kernel": 8}, {}), {"b kernel": 8})
+
+
 class RatchetTest(unittest.TestCase):
     def test_growth_fails(self):
         self.assertEqual(cs.offenders({"k": 32}, {"k": 24}), [("k", 32, 24)])

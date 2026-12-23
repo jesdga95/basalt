@@ -11,6 +11,9 @@ the baseline counts as 0, so a newly spilling kernel fails the gate
 until the baseline is regenerated in the same change (`--update`); a
 selective single-model build checks its subset against the full
 baseline, and baseline entries the build does not contain are ignored.
+`--update` preserves those uninspected entries: a selective or
+single-architecture regeneration updates only the kernels it inspected
+and cannot drop allowances it never saw.
 Objects from test targets (paths under a target's `tests/` tree) are
 not inspected: the gate covers the shipped engine's kernels.
 
@@ -166,6 +169,15 @@ def parse_baseline(text):
     return mode, table
 
 
+def updated_table(current, old):
+    """The baseline after `--update`: inspected kernels take their current
+    values (a kernel now at zero drops out), entries for kernels this build
+    did not inspect are preserved unchanged."""
+    merged = {name: stack for name, stack in old.items() if name not in current}
+    merged.update({name: stack for name, stack in current.items() if stack > 0})
+    return merged
+
+
 def offenders(current, baseline):
     bad = []
     for name in sorted(current):
@@ -217,10 +229,23 @@ def main(argv=None):
         sys.stdout.write(format_table(current, mode))
         return 0
     if update:
-        baseline_path.write_text(format_table(current, mode), encoding="utf-8")
-        nonzero = sum(1 for v in current.values() if v > 0)
+        old = {}
+        if baseline_path.exists():
+            try:
+                bmode, old = parse_baseline(baseline_path.read_text(encoding="utf-8"))
+            except (OSError, RuntimeError, ValueError) as e:
+                print(f"error: cannot read baseline {baseline_path}: {e}", file=sys.stderr)
+                return 1
+            if bmode != mode:
+                print(f"error: baseline mode is {bmode!r} but this host demangles as {mode!r}; "
+                      f"refusing to rewrite it from this host", file=sys.stderr)
+                return 1
+        merged = updated_table(current, old)
+        baseline_path.write_text(format_table(merged, mode), encoding="utf-8")
+        nonzero = sum(1 for v in merged.values() if v > 0)
+        preserved = sum(1 for name in old if name not in current)
         print(f"{baseline_path}: {nonzero} kernel(s) with a nonzero stack frame "
-              f"of {len(current)} inspected (mode: {mode})")
+              f"of {len(current)} inspected, {preserved} uninspected entries preserved (mode: {mode})")
         return 0
     try:
         bmode, baseline = parse_baseline(baseline_path.read_text(encoding="utf-8"))
