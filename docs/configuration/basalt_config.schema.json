@@ -104,6 +104,7 @@
     "seed": {"type": ["string", "number"], "description": "Default for a request that leaves the field out. See [sampling](sampling.md)."},
     "min-free-vram-mib": {"type": ["string", "number"], "description": "Load an unloaded model only when this much VRAM is free; else 503."},
     "reasoning-effort": {"type": ["string", "number"], "description": "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."},
+    "terse": {"type": "boolean", "description": "Append the Qwen Sharp terse block to the prompt of a request that sets no `chat_template_kwargs.terse`; a request's own value wins. Qwen4 only. See [sampling](sampling.md)."},
     "reasoning-budget-tokens": {"type": ["string", "number"], "description": "Thinking budget for requests that name none. A request's own value wins."},
     "reasoning-wrap-up": {"enum": ["model", "bare"], "description": "At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking)."},
     "thinking-loop-tokens": {"type": ["string", "number"], "description": "End thinking when one token repeats this many times in a row; `0` turns it off."},

@@ -52,7 +52,7 @@ always wins. It prints one `[server] auto` line, where `ram-experts` is the `res
 | `peer-exclusive` | Flash-Next only. On only with a peer card, when the full expert set does not fit in free RAM but the set without the peer's share does |
 | `resident` | Flash-Next only. Free RAM above the safety floor, capped at the experts the GPUs do not hold. On Windows and WSL2, when the copy is page-locked, its whole arena (the experts, the adaptive swaps' free places and the prompt path's lend region) is also capped at 45% of the machine's total RAM: the cap packs the hottest experts first, and keeps the lend region when the cap holds the whole set and the experts run on one card (a peer start pins the experts and places alone) |
 | `pool-affinity` | `auto` |
-| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores, and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
+| `pool-workers` | physical cores minus the host thread; on hybrid CPUs, P-cores minus one plus the E-cores (low-power E-cores take no worker where the Linux kernel lists them), and the first decode windows measure that count against the one with half the E-cores and keep the faster of the two (one info line names it; Inkling 2 Mini runs the half-E-core count unmeasured) |
 
 On a hybrid CPU with neither `pool-workers` nor `pool-affinity` given, the pool times two counts on the first decode
 windows: P-cores minus one plus half the E-cores, and P-cores minus one plus every E-core. It keeps the faster of the
@@ -106,6 +106,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `tfs`, `typical`, `top-a`, `xtc-threshold`, `xtc-probability`, `dynatemp-min`, `dynatemp-max`, `dynatemp-exponent`, `smoothing-factor`, `smoothing-curve` | server | number | the model file's `sampling`, else off | Default for a request that leaves the field out; needs `more-samplers` `on` when it switches the sampler on. Ranges: [sampling](sampling.md). |
 | `thinking-temperature` | server | number >= 0 | the model file's `sampling`, else off | Default `thinking_temperature` for a request that leaves it out: the thinking block's temperature; `temperature` applies after `</think>`. See [sampling](sampling.md). |
 | `reasoning-effort` | entry or engine | `none`, `low`, `medium`, `high`, `xhigh` or `max` | unset (the template's default) | Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md). |
+| `terse` | entry or engine | switch | off | Append the Qwen Sharp terse block to the prompt of a request that sets no `chat_template_kwargs.terse`; a request's own value wins. Qwen4 only. See [sampling](sampling.md). |
 | `reasoning-budget-tokens` | entry or engine | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
 | `reasoning-wrap-up` | entry or engine | `model` or `bare` | `model` | At the thinking budget, `bare` writes only the closing marker. `model` adds the model's wrap-up sentence if available and it fits. See [sampling](sampling.md#thinking). |
 | `thinking-loop-tokens` | entry or engine | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |
@@ -122,10 +123,30 @@ Command line `--name`; the Where column says which config block takes it.
 
 ### JSON Schema patterns
 
-The grammar converter supports a subset of regular expressions. For example, use `^[0-9]+$` for
-ASCII digits. If the converter encounters an unsupported pattern such as `^\d+$`, it accepts any
-string for that field and logs a warning once per grammar. The request can still succeed. Validate
-the result in your application if you rely on the pattern.
+The grammar converter supports a subset of regular expressions, anchored with `^` and `$`; a string
+field's `pattern` becomes a GBNF rule the model must satisfy. Supported: literal text, `.`,
+character classes with ranges and negation (`[a-z]`, `[^0-9]`), the shorthand classes `\d` (`[0-9]`),
+`\D`, `\w` (`[A-Za-z0-9_]`), `\W`, `\s` (the ASCII whitespace: space, tab, LF, VT, FF, CR) and `\S`,
+groups `(...)` and `(?:...)`, alternation `|`, and the quantifiers `*`, `+`, `?`, `{m,n}` (a trailing
+`?` is accepted and, the match being anchored, does not change which strings pass). The escapes
+`\n`, `\t`, `\r`, `\\`, `\"`, `\[`, `\]`, `\-`, `\xNN`, `\uNNNN` and `\UNNNNNNNN` name the character
+they spell. A shorthand also works inside a class (`[\d]` is `[0-9]`).
+
+The pattern matches the decoded string value; the grammar rule matches its JSON encoding. Printable
+characters appear raw; `"`, `\` and the control characters appear as their JSON escapes (`\"`, `\\`,
+`\t`, `\n`, `\r`, `\f`, `\b`, and `\u00xx` for the control characters without a short escape). A
+pattern string therefore always stays inside its quotes and always decodes to valid JSON: `.` and
+negated classes cannot swallow the closing quote or a separator, and a raw control byte can never
+appear inside the string.
+
+Not supported: the word-boundary assertions `\b` and `\B`, the lookaround forms `(?=`, `(?!`, `(?<=`
+and `(?<!`, an anchor inside the pattern, an unanchored pattern, and a negated shorthand (`\D`, `\W`,
+`\S`) inside a character class.
+
+If the converter meets a pattern outside this subset it accepts any string for that field and logs a
+warning once per grammar (`basalt grammar: warning: unsupported JSON Schema pattern ...`). The request
+can still succeed, so a 200 response is not evidence the pattern was enforced. Validate the result in
+your application if you rely on the pattern.
 
 ### Allowed tools in Responses requests
 

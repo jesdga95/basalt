@@ -24,12 +24,23 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 // before the first respelled reply - often just the root.
 // Pictures inside the respelled span cannot be matched; ones after its end stay in the prompt tail.
 void Request::respell_prompt() {
-    if (geni || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
+    if (ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
+    int64_t first_image = -1;
+    if (!runtime_.req_imgs.empty()) {
+        first_image = runtime_.req_imgs.front().start;
+        for (const ImgKey& img : runtime_.req_imgs) {
+            if (img.start < 0 || img.start >= n) return;
+            first_image = std::min(first_image, img.start);
+        }
+    }
+    if (geni && first_media_pad(ids32.data(), first_image >= 0 ? first_image : n,
+                                runtime_.o.image_pad_id, runtime_.o.video_pad_id) >= 0)
+        return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
     const std::vector<int32_t>* best = nullptr;
     HeldMeet meet;
+    const bool has_reply_boundary = req_reply > 0 && req_reply <= n;
     std::string from;
-    const int64_t first_image = runtime_.req_imgs.empty() ? -1 : runtime_.req_imgs.front().start;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
     int64_t best_cap = 0;
@@ -43,6 +54,11 @@ void Request::respell_prompt() {
         int64_t shared;
         const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes, &shared);
         longest_shared = std::max(longest_shared, shared);
+        // A continuation must keep the reply tokens already drawn, even when the prompt changes length.
+        if (has_reply_boundary && m.respelled() && m.resume > req_reply) return false;
+        if ((geni || first_image >= 0) &&
+            respell_introduces_pad(held.data(), shared, m, runtime_.o.image_pad_id, runtime_.o.video_pad_id))
+            return false;
         const RespellRefusal refusal = respell_refusal(m, meet, n, want, ctx, req_clip, first_image, backed);
         if (refusal == RespellRefusal::PastCells && m.held > left.held) {
             left = m;
@@ -96,13 +112,19 @@ void Request::respell_prompt() {
     }
     if (best == nullptr || !respell_before_media(meet, first_image)) return;
     const int64_t grown = respell_grown(meet, n);
+    const int64_t delta = grown - n;
     want = best_cap;
     const int64_t at = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
     splice_held(best->data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
+    if (delta != 0) {
+        if (has_reply_boundary) req_reply += delta;
+        for (ImgKey& img : runtime_.req_imgs) img.start += delta;
+        shift_media(delta);
+    }
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
-                      "(%+lld tokens)", from.c_str(), (long long) at, (long long) (grown - n));
+                      "(%+lld tokens)", from.c_str(), (long long) at, (long long) delta);
     n = grown;
 }
 
@@ -136,9 +158,18 @@ Flow Request::restore() {
     own_partial = false;
     own_partial_from0 = false;   // the slot holds a read that gave way (BYIELD)
     own_partial_chunk = 0;
-    const auto same_partial = [&](const BSlot& slot) {
-        return slot.partial && (slot.partial_prompt.empty() ||
-                                (slot.partial_prompt == ids32 && slot.partial_imgs == runtime_.req_imgs));
+    std::vector<int32_t> partial_prompt;
+    std::vector<ImgKey> partial_imgs;
+    const auto take_partial = [&](BSlot& slot) {
+        if (geni && slot.partial && !slot.partial_prompt.empty()) {
+            partial_prompt = std::move(slot.partial_prompt);
+            partial_imgs = std::move(slot.partial_imgs);
+        } else {
+            own_partial = slot.partial && (slot.partial_prompt.empty() ||
+                                           (slot.partial_prompt == ids32 && slot.partial_imgs == runtime_.req_imgs));
+        }
+        own_partial_from0 = slot.partial_from0;
+        own_partial_chunk = slot.partial_chunk;
     };
     if (in_slot) {
         slot_draft_out();
@@ -157,9 +188,7 @@ Flow Request::restore() {
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
             runtime_.checks = std::move(sb.checks);
             if (!slot_draft_in(slot_b)) runtime_.live_ok = false;
-            own_partial = same_partial(sb);
-            own_partial_from0 = sb.partial_from0;
-            own_partial_chunk = sb.partial_chunk;
+            take_partial(sb);
         }
         sb.cached = false;
         sb.end_partial();
@@ -172,9 +201,7 @@ Flow Request::restore() {
     // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
     if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
         BSlot& s0 = runtime_.bs[0];
-        own_partial = same_partial(s0);
-        own_partial_from0 = s0.partial_from0;
-        own_partial_chunk = s0.partial_chunk;
+        take_partial(s0);
         runtime_.live = std::move(s0.ids);
         runtime_.live_imgs = std::move(s0.imgs);
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
@@ -194,6 +221,8 @@ Flow Request::restore() {
     // every source checks its own control-vector state: a parked conversation may hold the wanted one when the live
     // conversation does not
     if (runtime_.o.prompt_cache > 0) respell_prompt();
+    // Compare against the post-respell prompt and media positions so a yielded read before the first image resumes.
+    if (!partial_prompt.empty()) own_partial = partial_prompt == ids32 && partial_imgs == runtime_.req_imgs;
     resumed_partial = false;
     resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
     resumed_chunk = 0;    // its chunk, if it was read beside decoding slots: its first part's plan

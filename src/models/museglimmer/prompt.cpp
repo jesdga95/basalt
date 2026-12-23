@@ -310,10 +310,21 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= kExpandRows && pos0 + rows >= kExpandCells) {
+        const bool first = stage_first_int8(m.pack(), m.cut(), l0, a.kv_type);
+        if (a.kv_type != KvType::F16 && (!m.cut().split() || first) && rows >= kExpandRows && pos0 + rows >= kExpandCells) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
+            if (first) {
+                // A split may need tmp_ for an earlier tap sum. The drafter unpacks each matrix on this stream
+                // just before use. The down product's packed input is free until this layer's feed-forward step.
+                if (wb_) {
+                    a.stage_k = wb_;
+                    a.stage_bytes = std::min(stage_bytes_, (size_t) E * E * sizeof(*wb_));
+                }
+                a.stage_state = a4d_;
+                a.stage_state_bytes = fp4d::act_bytes(kChunk, F);
+            }
         }
         attn_prompt(a, rows, st);
         if (mx8) {
