@@ -92,5 +92,33 @@ int check_q8_embd_hot(cudaStream_t s);
 int check_q8k_quant();
 int check_mxfp4(int gu, int seed);
 int check_gemma4(cudaStream_t s);
+int check_gateless(cudaStream_t s);
+int check_lead_peer(cudaStream_t s);
+int bench_gu(cudaStream_t s);
+int check_down_colmajor(cudaStream_t s);
+int bench_down_sparse(cudaStream_t s);
+
+// The column-major MXFP4 W_down [n_embd][n_ff] of cpu::mxfp4_permute_down_colmajor, written plainly (the test's own
+// reading of the layout): groups of 32 columns, each the n_embd scales then 32 columns of n_embd / 2 bytes, column j's
+// byte ch * 32 + k holding row ch * 64 + k's code low and row ch * 64 + 32 + k's high.
+inline std::vector<uint8_t> permute_down_colmajor_ref(const uint8_t* rm, int n_embd, int n_ff) {
+    const int ng = n_ff / 32;
+    const size_t row_bytes = (size_t) ng * 17, gbytes = (size_t) n_embd * 17, col_stride = (size_t) n_embd / 2;
+    std::vector<uint8_t> cm((size_t) n_embd * row_bytes);
+    for (int cg = 0; cg < ng; ++cg) {
+        uint8_t* g = cm.data() + (size_t) cg * gbytes;
+        for (int r = 0; r < n_embd; ++r) {
+            const uint8_t* b = rm + (size_t) r * row_bytes + (size_t) cg * 17;
+            g[r] = b[0];
+            const int ch = r / 64, k = r % 64, sh = k < 32 ? 0 : 4;
+            for (int c = 0; c < 32; ++c) {
+                const uint8_t code = c < 16 ? (b[1 + c] & 0x0F) : (b[1 + c - 16] >> 4);
+                uint8_t& dst = g[n_embd + (size_t) c * col_stride + (size_t) ch * 32 + (k & 31)];
+                dst = (uint8_t) ((dst & (0xF0 >> sh)) | (code << sh));
+            }
+        }
+    }
+    return cm;
+}
 
 }  // namespace native_expert_parity_test

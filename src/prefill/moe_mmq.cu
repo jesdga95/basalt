@@ -105,7 +105,8 @@ __global__ void q2_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict
 template <bool CAP>
 __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
                               bool interleaved, const float4* __restrict__ tail, const int32_t* __restrict__ bounds, int n,
-                              float cg, float cu, const int32_t* __restrict__ row_expert, size_t tail_stride) {
+                              float cg, float cu, const int32_t* __restrict__ row_expert, size_t tail_stride,
+                              bool scale_gu, bool scale_down) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n_ff) return;
     const int64_t r = i / n_ff, k = i % n_ff;
@@ -127,14 +128,17 @@ __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ 
     else
         while (q + 1 < n && bounds[q + 1] <= r) ++q;
     const float4 s = *(const float4*) ((const uint8_t*) tail + (size_t) q * tail_stride);   // {s_gate, s_up, s_down, -}
-    g *= s.x;
-    u *= s.y;
+    if (scale_gu) {
+        g *= s.x;
+        u *= s.y;
+    }
+    const float down = scale_down ? s.z : 1.0f;
     if constexpr (CAP) {
         const float gc = cg > 0.0f ? cg * tanhf(g / cg) : g;
         const float uc = cu > 0.0f ? cu * tanhf(u / cu) : u;
-        h[i] = __fmul_rn(__fmul_rn(gc, 1.0f / (1.0f + expf(-g))), uc) * s.z;
+        h[i] = __fmul_rn(__fmul_rn(gc, 1.0f / (1.0f + expf(-g))), uc) * down;
     } else {
-        h[i] = g / (1.0f + __expf(-g)) * u * s.z;
+        h[i] = g / (1.0f + __expf(-g)) * u * down;
     }
 }
 
@@ -143,19 +147,20 @@ __global__ void iota_kernel(int32_t* dst, int64_t n) {
     if (i < n) dst[i] = (int32_t) i;
 }
 
-// Word `w` (16 bytes) of row `r` of a gathered q8_1 buffer: the activation blocks lie block-column by block-column, each
-// column holding one block of every row, so row r of `dst` takes the blocks of row ids[r] of `src`.
+// Word `idx` (16 bytes) in block column `kb` of a gathered q8_1 buffer: the activation blocks lie block-column by
+// block-column, each column holding one block of every row, so row r of `dst` takes the blocks of row ids[r] of `src`.
 __device__ __forceinline__ void gather_q8_stage(const uint4* __restrict__ src, int64_t src_rows, const int32_t* __restrict__ ids,
-                                                uint4* __restrict__ dst, int64_t rows, int64_t r, int64_t w) {
+                                                uint4* __restrict__ dst, int64_t rows, int64_t kb, int64_t idx) {
     constexpr int64_t kWords = sizeof(block_q8_1_mmq) / sizeof(uint4);
-    const int64_t kb = w / kWords, j = w - kb * kWords;
+    const int64_t r = idx / kWords, j = idx - r * kWords;
     dst[(kb * rows + r) * kWords + j] = src[(kb * src_rows + ids[r]) * kWords + j];
 }
 
 __global__ void gather_q8_kernel(const uint4* __restrict__ src, int64_t src_rows, const int32_t* __restrict__ ids,
-                                 uint4* __restrict__ dst, int64_t rows, int64_t words) {
-    const int64_t w = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
-    if (w < words) gather_q8_stage(src, src_rows, ids, dst, rows, blockIdx.x, w);
+                                 uint4* __restrict__ dst, int64_t rows) {
+    constexpr int64_t kWords = sizeof(block_q8_1_mmq) / sizeof(uint4);
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < rows * kWords) gather_q8_stage(src, src_rows, ids, dst, rows, blockIdx.y, idx);
 }
 
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
@@ -276,8 +281,7 @@ int64_t q8_blocks(int64_t cols) { return pad512(cols) / (4 * QK8_1); }
 void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows, void* stream) {
     if (rows <= 0) return;
     if (t == kMxfp8) return mxfp8::quantize_rows(x, ids, rows, cols, ld, xq, stream);
-    quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
-                           (cudaStream_t) stream);
+    quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, pad512(cols), rows, (cudaStream_t) stream);
     ck(cudaGetLastError(), "quantize");
 }
 
@@ -354,9 +358,9 @@ void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d
     ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
-void load(int t, int64_t w_rows) {
+void load(int t, int64_t w_rows, bool pointer_weights) {
     if (t == kMxfp8) return;   // mxfp8::run raises its shared memory at its first launch on a card
-    with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows); });
+    with_type((ggml_type) t, [&](auto c) { mul_mat_q_load<decltype(c)::value>(w_rows, pointer_weights); });
 }
 
 void gather_native(const void* gate, const void* up, size_t gate_bytes, const void* down, size_t d_bytes,
@@ -443,19 +447,23 @@ void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interlea
     const size_t ts = form.tail_stride ? form.tail_stride : sizeof(float4);
     if (form.gate_softcap > 0.0f || form.up_softcap > 0.0f)
         swiglu_kernel<true><<<blocks(rows * n_ff), 256, 0, s>>>(gu, h, rows, n_ff, interleaved, (const float4*) tail, bounds, n,
-                                                                form.gate_softcap, form.up_softcap, form.row_expert, ts);
+                                                                form.gate_softcap, form.up_softcap, form.row_expert, ts,
+                                                                form.scale_gu, form.scale_down);
     else
         swiglu_kernel<false><<<blocks(rows * n_ff), 256, 0, s>>>(gu, h, rows, n_ff, interleaved, (const float4*) tail, bounds, n,
-                                                                 0.0f, 0.0f, form.row_expert, ts);
+                                                                 0.0f, 0.0f, form.row_expert, ts,
+                                                                 form.scale_gu, form.scale_down);
     ck(cudaGetLastError(), "swiglu");
 }
 
 void gather_q8(const void* xq, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream) {
     if (rows <= 0) return;
     static_assert(sizeof(block_q8_1_mmq) % sizeof(uint4) == 0, "q8_1 blocks are whole 16-byte words");
-    const int64_t words = pad512(cols) / (4 * QK8_1) * (int64_t) (sizeof(block_q8_1_mmq) / sizeof(uint4));
-    gather_q8_kernel<<<dim3((unsigned) rows, (unsigned) ((words + 127) / 128)), 128, 0, (cudaStream_t) stream>>>(
-        (const uint4*) xq, src_rows, ids, (uint4*) dst, rows, words);
+    constexpr int64_t kWords = sizeof(block_q8_1_mmq) / sizeof(uint4);
+    const int64_t kb = pad512(cols) / (4 * QK8_1);
+    const int64_t col_words = rows * kWords;
+    gather_q8_kernel<<<dim3((unsigned) ((col_words + 255) / 256), (unsigned) kb), 256, 0, (cudaStream_t) stream>>>(
+        (const uint4*) xq, src_rows, ids, (uint4*) dst, rows);
     ck(cudaGetLastError(), "gather_q8");
 }
 

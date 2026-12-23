@@ -6,7 +6,7 @@ import threading
 import time
 
 from serve.engine.mock import Engine
-from serve.frontend import LITERAL_TAGS, ChatTemplate
+from serve.frontend import ChatTemplate
 from serve.prompt import CTX_SLACK
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -160,12 +160,21 @@ def request_timings(prompt_tokens: int, generated: int, last: dict, *, windows: 
     cache_n = int(last.get("reused") or 0)
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
     decoded = int(last.get("generated") or generated)          # the engine's count gives the rate
+    read_ms = float(last["read_ms"]) if last.get("read_ms") is not None else None   # the engine's net read, or none
+    # the rate's numerator: the tokens read by exactly the runs whose times sum into read_ms — the merged request
+    # figure (`read_n`), or, in a line no merge touched, the last run's own `prompt_read`, which pairs with its
+    # own `read_ms`.  Zero tokens or zero ms report their figures but never a rate; nothing reported, no figures.
+    read_n = int(last["read_n"]) if last.get("read_n") is not None else int(last.get("prompt_read") or 0)
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
+            # the net read only when the engine reported it, over the tokens those same runs read (never the reused ones)
+            **({"read_ms": round(read_ms, 1),
+                "read_per_second": round(read_n / (read_ms / 1000), 1) if read_n and read_ms > 0 else None}
+               if read_ms is not None else {}),
             **({"decode_windows": windows, "decode_window_tokens": window_tokens} if windows else {}),
             # draft counts only when reported
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
@@ -187,6 +196,7 @@ class ServiceCore:
     kv_formats = None                                   # the engine's --kv list for this model: supported, default, experimental
     card = None                                         # the console's model-menu facts: cards, KV type, slots
     vision_card = None                                  # the card of a numbered vision sidecar, beside the engine's
+    _effort_probe = None                                # (template, dialect, effort) -> effort_tiers()'s answer
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
@@ -204,7 +214,7 @@ class ServiceCore:
                "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                 if self.vision is not None else ["text"],
                                 "output_modalities": ["text"]},
-               "reasoning": {"supported_efforts": self.dialect.supported_efforts()}}
+               "reasoning": self.reasoning_entry()}
         if self.kv_formats:
             row["kv"] = dict(self.kv_formats)
         if self.card:
@@ -213,17 +223,21 @@ class ServiceCore:
             row["context_length"] = n_ctx       # the top-level field OpenAI-shaped clients read; an unknown context is left out
         return row
 
+    def _think_close_tag(self) -> str:
+        return (self.dialect.reasoning_close or "").strip() or "</think>"
+
     def think_close_id(self) -> int:
-        """The token id that closes a thinking block (`</think>`): one token in this vocabulary."""
-        ids = self.tok.encode("</think>", parse_special=True)
+        """The token id that closes a thinking block (`dialect.reasoning_close`, default `</think>`)."""
+        tag = self._think_close_tag()
+        ids = self.tok.encode(tag, parse_special=True)
         if not ids:
-            raise ValueError("thinking_temperature: </think> does not encode to any token")
+            raise ValueError(f"thinking_temperature: {tag} does not encode to any token")
         return int(ids[-1])
 
     def think_close_seq(self) -> list[int]:
-        """The closing tag spelled as ordinary tokens (`</think>` with parse_special off), for a
+        """The closing tag spelled as ordinary tokens (`parse_special` off), for a
         model that writes the tag with its own pieces rather than one added special token."""
-        return list(self.tok.encode("</think>", parse_special=False))
+        return list(self.tok.encode(self._think_close_tag(), parse_special=False))
 
     @property
     def tok(self):
@@ -244,7 +258,7 @@ class ServiceCore:
                 ids = self.tok.encode(tag, parse_special=True)
                 if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
                     raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-                marks[ids[0]] = LITERAL_TAGS[tag]
+                marks[ids[0]] = self.dialect.control_mark(tag)
             self._marks = marks
         return self._marks
 
@@ -301,8 +315,8 @@ class ServiceCore:
                  dialect: Dialect | None = None, video_max_tokens: int = VIDEO_MAX_TOKENS,
                  more_samplers: bool = False, gbnf_grammar: bool = False):
         self.engine, self.model, self.vision = engine, model_name, vision
-        # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
-        # many models builds none), and so are the control texts read from the tokenizer
+        # A single engine starting in the background can prepare these early.
+        # Lazy and multi-model starts leave them for the first request.
         self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
@@ -372,6 +386,7 @@ class ServiceCore:
         self.before_load = None
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
+        self.reasoning_wrap_up_mode = "model"
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
@@ -383,7 +398,8 @@ class ServiceCore:
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
 
-    _totals_broken = False   # disk errors: print once then stop trying
+    _totals_broken = False
+    _totals_warned = False
 
     def load_totals(self, pricing_cli: set[str] | None = None) -> None:
         """Read saved lifetime counters and pricing on startup.  Called once from server.py after
@@ -429,9 +445,12 @@ class ServiceCore:
             snap["cost_cache_write_per_million"] = self.cost_cache_write_per_million
             snap["cost_cache_hit_per_million"] = self.cost_cache_hit_per_million
             totals_write_file(self.totals_path, snap)
+            self._totals_warned = False
         except OSError as e:
-            if not self._totals_broken:
-                self._totals_broken = True
+            # An open totals file can block replacement. Try again on the next request, never wait under status_lock.
+            self._totals_broken = not isinstance(e, PermissionError)
+            if self._totals_broken or not self._totals_warned:
+                self._totals_warned = True
                 print(f"[server] warning: could not write totals to {self.totals_path}: {e}", flush=True)
 
     def reasoning_budget(self, req, *, use_default: bool = True) -> int | None:
@@ -479,10 +498,13 @@ class ServiceCore:
             return min(self.answer_room, max_new - 1)          # thinking keeps at least one token
         return 0
 
+    def wrap_up_text(self) -> str:
+        return "" if self.reasoning_wrap_up_mode == "bare" else self.dialect.reasoning_wrap_up
+
     def wrap_up_cost(self) -> int:
         """The tokens of the wrap-up the server writes when thinking reaches its budget."""
-        return len(self.tok.encode(self.dialect.reasoning_wrap_up + self.dialect.answer_lead, parse_special=True)) \
-            if self.dialect.reasoning_wrap_up else 0
+        wrap_up = self.wrap_up_text()
+        return len(self.tok.encode(wrap_up + self.dialect.answer_lead_for(None), parse_special=True)) if wrap_up else 0
 
     def wrap_up_fits(self, max_new: int) -> bool:
         """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with

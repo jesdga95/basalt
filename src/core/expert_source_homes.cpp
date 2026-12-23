@@ -213,18 +213,21 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     count = 0;
     if (!complement_ready_ || top_arena_ != nullptr || !override_.empty() || !staged_.empty()) return 0;
     basalt::platform::HostMemory hm;
-    const uint64_t avail = basalt::platform::host_available_memory(hm) ? (pin ? hm.pinnable : hm.available) : 0;
-    if (avail == 0) return 0;
+    if (!basalt::platform::host_available_memory(hm)) return 0;
+    const uint64_t ram_res = basalt::platform::ram_reserve();
+    const uint64_t reserve = top_up_reserve(ram_res);
+    const uint64_t extra = reserve > ram_res ? reserve - ram_res : 0;
+    const uint64_t usable = basalt::platform::ram_usable(hm, ram_res, pin);
+    if (usable <= extra) return 0;
     // the experts no tier holds; what of them stays in the file keeps the file cache's floor free beside the reserve
     uint64_t want = 0;
     for (int32_t l = 0; l < (int32_t) n_layers_; ++l)
         for (int32_t e = 0; e < (int32_t) n_expert_; ++e)
             if (complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] == kNoComplement && !skip(l, e))
                 want += blob_bytes_at(l, e);
-    const uint64_t reserve = plan_reserve(basalt::platform::ram_reserve());
-    const uint64_t keep = file_cache_keep(avail, reserve, pin, want, file_cache_);
+    const uint64_t keep = file_cache_keep(usable, extra, pin, want, file_cache_);
     const uint64_t room =
-        ram_tier_room(avail, reserve + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
+        ram_tier_room(usable, extra + (pin ? pinned_cache_keep(keep, hm.available - hm.pinnable) : keep), pin);
     // hottest first, as many as fit
     std::vector<std::pair<int32_t, int32_t>> pick;
     std::vector<uint64_t> at;
@@ -394,6 +397,7 @@ bool FileExpertSource::spare_release(int64_t layer, int64_t in) {
     const size_t i = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     if (i >= complement_offsets_.size() || complement_offsets_[i] == kNoComplement) return false;
     const uint64_t off = complement_offsets_[i];
+    if (complement_shared_.valid() && off < complement_bytes_) return false;
     uint64_t cap = blob_bytes_at(layer, in);
     if (auto it = spare_cap_.find(off); it != spare_cap_.end()) {
         cap = it->second;
@@ -429,6 +433,7 @@ bool FileExpertSource::stage_exchange(int64_t layer, int64_t in, int64_t out, in
     if (!has_resident(layer, in) || has_resident(layer, out) || exchange_buffer(q) == nullptr) return false;
     const size_t i_in = (size_t) layer * (size_t) n_expert_ + (size_t) in;
     const size_t i_out = (size_t) layer * (size_t) n_expert_ + (size_t) out;
+    if (complement_shared_.valid() && complement_offsets_[i_in] < complement_bytes_) return false;
     const uint64_t out_bytes = blob_bytes_at(layer, out);
     uint64_t in_cap = blob_bytes_at(layer, in);
     if (auto it = spare_cap_.find(complement_offsets_[i_in]); it != spare_cap_.end()) in_cap = it->second;

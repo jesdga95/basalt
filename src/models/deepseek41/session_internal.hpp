@@ -18,6 +18,7 @@
 
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/q6k_vhead.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
@@ -31,6 +32,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "models/deepseek41/prefill.hpp"
 #include "models/deepseek41/prefill_plan.hpp"
+#include "models/deepseek41/vhead_policy.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/tier_reports.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -77,8 +79,12 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
-    // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
-    float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
+    // host, on the first card's: the drafter's feature rows on their way to it
+    float *h_feat = nullptr, *h_dfeat = nullptr;
+    // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
+    // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
+    float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
+    int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -112,6 +118,7 @@ public:
     ~Session() override;
     void free_card(int c);
     bool init(std::string& err);
+    void attach_vhead();
     bool init_card(int card, std::string& err);
     bool init_drafter(std::string& err);
 
@@ -189,11 +196,13 @@ public:
     // session_prompt.cpp
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override;
     void images_done() override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                     const model::PrefillCallbacks&) override;
     model::Result kv_back(int64_t positions) override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
@@ -264,17 +273,21 @@ private:
     bool flush_features(int64_t upto, std::string& err);
     // session_decode.cpp
     core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }   // on the head card
+    bool can_use_vhead(int ncols, bool want_logits) const;
+    bool ensure_exact_head(std::string& err);
     bool prepare_draw(const model::DecodeRequest& r, std::string& err);
     bool fail(const std::string& s);
     const float* wf(int layer, const char* suffix);
     void dump(const char* name, int layer, int64_t pos, const void* dev, size_t bytes);
     bool engram_at(int il) const;
-    // The Engram projection of layer `il` runs behind the previous layer's head (graphs only); not behind layer 0's,
-    // which starts right after the rows were asked for, and never across a split cut where layer il - 1 ran on card 0
-    // and its tail was already flushed before hand-off.
-    bool engram_ahead(int il) const { return fused_ && il > 1 && !(split_ && il == xcut_) && engram_at(il); }
+    // The Engram projection of layer `il` runs ahead of layer `il` on `eng_st_` (graphs only), never across a split
+    // cut where layer il - 1 ran on card 0 and its tail was already flushed before hand-off.
+    bool engram_ahead(int il) const { return fused_ && il > 0 && !(split_ && il == xcut_) && engram_at(il); }
+    bool need_x0() const { return engram_at(0) || (drafter_ && drafter_->feature_slot(0) >= 0) || !dump_dir_.empty(); }
+    bool engram_ready(size_t k) const;
     void engram_prev(int64_t pos, int32_t* prev) const;
     // session_step.cpp
+    void engram_issue_prev(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first, const int32_t* prev);
     void engram_issue(const int32_t* tokens, int n, int64_t pos, int from, int slot, bool first);
     void finish_read(ngram::PleReader::Ticket& t);
     bool engram_rows_of(size_t k, int T, std::string& err);
@@ -316,6 +329,7 @@ private:
     bool step(const int32_t* tokens, int T, int64_t pos, bool want_out, int32_t* next, float* logits_out, std::string& err);
     void sync_rewind(int64_t pos);
     // session_batch.cpp
+    bool run_batch_head(const model::BatchView& v, int R, void* st);
     bool batch_prologue(const int32_t* tokens, int T, int64_t pos, bool card0_only);
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage);
     bool batch_layers(const model::BatchView& v);
@@ -403,8 +417,8 @@ private:
     bool peer_ = false;               // the cards can copy to each other's memory directly
     bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
     CardState cs_[2];
-    float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
-    float* h_coef_ = nullptr;
+    float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
+    float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
@@ -446,8 +460,10 @@ private:
     int32_t row0_prev_[8] = {};
     int32_t* ids_ = nullptr;
     int32_t *am_dev_ = nullptr, *h_next_ = nullptr;
-    void* am_ws_ = nullptr;
-    float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
+    void *am_ws_ = nullptr, *head_q8_ = nullptr;
+    VheadLazyState head_vstate_{};
+    bool batch_head_approx_ = false;
+    float* h_emb_ = nullptr;    // a window's embeddings (one stream; broadcast to four on device), pinned
     bool fused_ = false;
     void* q8_ = nullptr;
     // the drafter and the main model's side of its feature hand-off

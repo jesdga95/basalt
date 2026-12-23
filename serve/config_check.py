@@ -18,27 +18,34 @@ import json
 import re
 import sys
 
-from serve.config import (build_parser, check_engine_flags, engine_flags_of, engine_groups, load_config_file,
-                          model_settings)
+from serve.config import (build_parser, check_engine_flags, check_engine_values, engine_flags_of, engine_groups,
+                          load_config_file, model_settings)
 
 # a message that starts with the setting it is about: server.port, engine.kv, models[1].gpu, models[0]
 # or an option the command-line parser refused: argument --port: invalid int value: 'abc'
 WHERE = re.compile(r"((?:server|engine|models\[\d+\])(?:\.[^\s:]+)?): |argument (--[\w-]+): ")
 
 
-def problems(path: str, engine_bin: str | None = None) -> list[dict]:
-    """The errors of the config file at `path`, each {"path", "message"}; empty when it is fine."""
-    messages: list[str] = []
+def raising_parser() -> argparse.ArgumentParser:
+    """The server's parser, whose own exit on a bad value is a ValueError with the message."""
     ap = build_parser()
 
-    def error(message: str) -> None:        # argparse's own exit becomes a message
+    def error(message: str) -> None:
         raise ValueError(message)
     ap.error = error                        # type: ignore[method-assign]
+    return ap
+
+
+def problems(path: str, engine_bin: str | None = None, text: str | None = None) -> list[dict]:
+    """The errors of the config file at `path`, each {"path", "message"}; empty when it is fine. `text` stands for what
+    the file holds."""
+    messages: list[str] = []
+    ap = raising_parser()
     try:
-        cfg = load_config_file(path, ap, messages)
+        cfg = load_config_file(path, ap, messages, text)
         if not messages:
             try:
-                model_settings(ap, ["--config", path])  # the values, as the command-line parser reads them
+                model_settings(ap, ["--config", path], text=text)  # the values, as the command-line parser reads them
             except ValueError as e:
                 messages.append(str(e))
         known = engine_flags_of(engine_bin) if engine_bin else None
@@ -48,6 +55,7 @@ def problems(path: str, engine_bin: str | None = None) -> list[dict]:
         for where, group in [("engine", list(g)) for g in shared] + own:
             try:
                 check_engine_flags(group, known, where)
+                check_engine_values(group, where)
             except ValueError as e:
                 messages.append(str(e))
     except ValueError as e:

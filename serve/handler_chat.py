@@ -14,10 +14,10 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_sampling
-from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
+from serve.frontend import anthropic_to_messages, forced_call
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
-from serve.prompt import primed
+from serve.prompt import ContextOverflow, primed
 from serve.service import _debug_req
 from serve.api.structured import anthropic_format, check_format
 from serve.util.text import stop_strings
@@ -31,9 +31,10 @@ class ChatRoutes:
     """The Handler methods behind /v1/chat/completions, /v1/responses and /v1/messages."""
 
     def _openai(self, req):
-        messages, tools, kw = openai_to_messages(req)
+        messages, tools, kw = self.svc.dialect.openai_to_messages(req)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
         check_format(req.get("response_format"))
+        kw.update(self.svc.dialect.format_kwargs(req.get("response_format")))
         self.svc.require_grammar(req.get("response_format"))
         checked_sampling(req)                             # a sampling value out of range is a 400 likewise
         checked_n(req)                                   # and an n other than 1: one choice per request
@@ -42,12 +43,13 @@ class ChatRoutes:
         checked_return_progress(req)                      # and a return_progress that is not a boolean
         max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format")))
+            tools, req.get("tool_choice"), req.get("tools"), req.get("response_format"),
+            req.get("parallel_tool_calls") is not False), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
         req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
-        self._take_turn(bool(req.get("stream")), messages=messages)
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
@@ -69,15 +71,18 @@ class ChatRoutes:
                     self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                 self.wfile.flush()
             self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
         except OSError:
             cancel.set()                                 # client left: stop the engine
             chunks.close()
         except EngineDied as e:                          # mid-stream
             err = {"error": {"type": "server_error", "message": self._died(e)}}
-            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.flush()
         except ValueError as e:                          # engine ERR after the stream started: no 400 now
             err = {"error": {"type": "server_error", "message": str(e)}}
-            self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.write(b"data: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\ndata: [DONE]\n\n")
+            self.wfile.flush()
 
     def _responses(self, req):
         """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -184,7 +189,7 @@ class ChatRoutes:
 
     def _responses_prepare(self, req):
         responses_api.check_request(req)
-        messages = responses_api.input_messages(req)
+        messages = responses_api.input_messages(req, self.svc.dialect.late_system)
         items = req.get("input")
         if (not getattr(self.svc, "foreign_compaction_noted", False) and isinstance(items, list)
                 and any(item.get("type") in responses_api.COMPACTION_ITEMS for item in items)):
@@ -201,13 +206,15 @@ class ChatRoutes:
             check_format(responses_api.text_format(req))
         except ValueError as e:
             raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
+        kw.update(self.svc.dialect.format_kwargs(responses_api.text_format(req)))
         try:
             self.svc.require_grammar(responses_api.text_format(req))
         except ValueError as e:
             raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
         try:
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-                tools, choice, req.get("tools"), responses_api.text_format(req)))
+                tools, choice, req.get("tools"), responses_api.text_format(req),
+                req.get("parallel_tool_calls") is not False), tools)
         except ValueError as e:
             raise ResponsesError(str(e), "grammar") from None
         noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool (bounded)
@@ -238,7 +245,7 @@ class ChatRoutes:
         except ValueError as e:
             raise ResponsesError(str(e), "stop") from None
         self._open_live(responses_api.new_id("resp"), req)
-        self._take_turn(bool(req.get("stream")), messages=messages)
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         try:
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
@@ -255,23 +262,24 @@ class ChatRoutes:
         return ids, thinking, tools, max_new, asm, req, force
 
     def _anthropic(self, req):
-        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked)
+        messages, tools, kw = anthropic_to_messages(req, self.svc.anthropic_think_unasked, self.svc.dialect.late_system)
         tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # "any" / {"type": "tool", "name": N}
         max_new = _checked_max_tokens(req, "max_tokens")           # 0/-1: the rest of the context
         response_format = anthropic_format(req)            # structured outputs
+        kw.update(self.svc.dialect.format_kwargs(response_format))
         try:
             self.svc.require_grammar(response_format)
         except ValueError as e:
             raise ValueError(str(e).replace("response_format json_schema and json_object", "output_config.format json_schema")) from None
         req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
-            tools, req.get("tool_choice"), req.get("tools"), response_format))
+            tools, req.get("tool_choice"), req.get("tools"), response_format), tools)
         self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
         checked_sampling(req)                             # likewise a sampling value out of range
         self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
         req[LOGPROBS_KEY] = checked_logprobs(req)         # Basalt's logprobs, as Chat Completions takes them
         stop_strings(req)                                 # likewise a bad stop
         self._open_live("msg_" + uuid.uuid4().hex[:24], req)
-        self._take_turn(bool(req.get("stream")), messages=messages)
+        self._take_turn(bool(req.get("stream")), messages=messages, forced=bool(force))
         self.svc.load()
         ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                              image_access=self._image_access())
@@ -298,7 +306,10 @@ class ChatRoutes:
             events.close()
         except EngineDied as e:                          # mid-stream: an Anthropic error event
             err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()
         except ValueError as e:                          # engine ERR after the stream started
-            err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
-            self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            message = e.anthropic_text() if isinstance(e, ContextOverflow) else str(e)
+            err = {"type": "error", "error": {"type": "api_error", "message": message}}
+            self.wfile.write(b"event: error\ndata: " + json.dumps(err, ensure_ascii=False).encode() + b"\n\n")
+            self.wfile.flush()

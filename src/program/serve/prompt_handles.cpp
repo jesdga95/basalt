@@ -1,5 +1,6 @@
 // src/program/serve/prompt_handles.cpp - prompts held by handle, and what the idle slots hold of them (the slots).
 #include "prefix_anchor.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -28,13 +29,17 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
         for (const ConvCheckpoint& c : cks) {
             const int64_t cl = (int64_t) c.ids.size();
+            // a prompt that parts from the conversation inside a message is another version of it: where its start can be
+            // copied into another slot, it names this one no more than a shared system prompt does, and both are kept
+            if (is_stride(c) && checkpoint_copies((int) b, cl)) continue;
             if (cl > match && cl <= shared && cl < n &&
                 basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
                 match = cl;
         }
         out[b].match = match;
         out[b].turn = !media && match > 0 && match < out[b].held &&
-                      basalt::core::conversation_keeps_latest_turn(cks, match);
+                      (basalt::core::conversation_keeps_latest_turn(cks, match) ||
+                       basalt::core::conversation_keeps_anchor(cks, match));
     }
     return out;
 }
@@ -73,7 +78,21 @@ void Runtime::prompt_command(const std::string& cmd) {
     const uint64_t handle = std::strtoull(cmd.c_str() + 6, nullptr, 10);
     if (cmd.rfind("PFREE ", 0) == 0) {
         std::lock_guard<std::mutex> lk(gent_mu);
-        prompts.erase(handle);
+        const auto it = prompts.find(handle);
+        // A read that gave way waits in its slot for the request holding `partial_owner`. Once that prompt is freed the
+        // request has gone, unless it holds the same prompt again under a new handle (after a wait for KV room) and
+        // the read waits for that one. Else the part read stays as the slot's idle conversation, for the pool to take.
+        for (BSlot& sl : bs) {
+            if (!sl.partial || sl.partial_owner == 0 || sl.partial_owner != handle) continue;
+            auto again = prompts.end();
+            if (it != prompts.end())
+                again = std::find_if(prompts.begin(), prompts.end(), [&](const auto& p) {
+                    return p.first != handle && p.second.media == it->second.media && p.second.ids == it->second.ids;
+                });
+            if (again != prompts.end()) sl.partial_owner = again->first;
+            else sl.end_partial();
+        }
+        if (it != prompts.end()) prompts.erase(it);
         return;
     }
     HeldPrompt p;

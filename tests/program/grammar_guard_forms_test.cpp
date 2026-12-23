@@ -300,5 +300,156 @@ void guard_forms_cases(const std::string& jo, std::string& err) {
         CHECK(scan_text(name, other) == (int) char_ids(other).size() - 1);
         set_tool_form(saved_tf);
     }
+    {   // Reply-opened thinking (<|channel>thought\n ... <channel|>): the prompt ends at <|turn>model\n without
+        // opening thinking, so the model itself emits <|channel> before the answer (Gemma 4).
+        const ReplyForm saved_rf = reply_form();
+        ReplyForm grf;
+        grf.think_open = "<|channel>";
+        grf.think_close = "<channel|>";
+        grf.reply_opens_think = true;
+        set_reply_form(grf);
+        // ids: 0 { 1 } 2 "a" 3 : 4 1 5 <|channel> 6 <channel|> 7 <turn|> 8 <|turn> 9 thought 10 "\n" 11 hello
+        const char* gv =
+            "{\"{\":0,\"}\":1,\"\\\"a\\\"\":2,\":\":3,\"1\":4,\"<|channel>\":5,\"<channel|>\":6,"
+            "\"<turn|>\":7,\"<|turn>\":8,\"thought\":9,\"\xC4\x8A\":10,\"hello\":11}";
+        const char* gt = "[1,1,1,1,1,3,3,3,3,1,1,1]";
+        PackVocab gpv;
+        CHECK(vocab_from_pack(gv, gt, 12, {7}, gpv, err));
+        set_reply_form(saved_rf);
+        CHECK(gpv.think_open == 5 && gpv.think_close == 6 && gpv.block_header == -1 && gpv.reply_opens_think);
+
+        const std::string schema =
+            R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false}})";
+        const int64_t prompt[] = {8, 11, 10};   // <|turn>model\n (no <|channel> in prompt)
+
+        // 1) Thinking then JSON answer passes with 0 misses; propose_drafts waits until thinking or answer starts.
+        {
+            Guard g(gpv);
+            CHECK(g.begin(schema, prompt, 3, err) && g.on());
+            int32_t prop[8] = {};
+            CHECK(g.propose_drafts(8, prop) == 0);   // <|channel> or '{' are both valid
+            const int32_t seq[] = {5, 9, 10, 11, 6, 0, 2, 3, 4, 1, 7};
+            CHECK(g.scan(seq, 11, 0) == -1 && g.misses() == 0);
+        }
+        // 2) Miss on token 0: redraw bitmask allows both <|channel> and '{', and forbids free text / <channel|> / <turn|>.
+        {
+            Guard g(gpv);
+            CHECK(g.begin(schema, prompt, 3, err));
+            const int32_t bad[] = {11};
+            CHECK(g.scan(bad, 1, 0) == 0);
+            Draws d{{5}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 5);
+            CHECK(d.allows(5) && d.allows(0) && !d.allows(11) && !d.allows(6) && !d.allows(7));
+            // Now inside thinking: free text passes until <channel|>; after <channel|>, '{' is forced and <|channel> is refused.
+            const int32_t thought_and_reopen[] = {9, 10, 11, 6, 5};
+            CHECK(g.scan(thought_and_reopen, 5, 0) == 4);
+            Draws d2{{0}, {}, {}};
+            CHECK(g.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 0);
+            CHECK(d2.allows(0) && !d2.allows(5) && !d2.allows(11));
+            const int32_t rest[] = {2, 3, 4, 1, 7};
+            CHECK(g.scan(rest, 5, 0) == -1);
+        }
+        // 3) Direct JSON without thinking also passes, and once '{' is accepted <|channel> cannot open.
+        {
+            Guard g(gpv);
+            CHECK(g.begin(schema, prompt, 3, err));
+            const int32_t direct[] = {0, 2, 3, 4, 1, 7};
+            CHECK(g.scan(direct, 6, 0) == -1 && g.misses() == 0);
+            Guard g2(gpv);
+            CHECK(g2.begin(schema, prompt, 3, err));
+            const int32_t mid_think[] = {0, 5};
+            CHECK(g2.scan(mid_think, 2, 0) == 1);
+        }
+        // 4) "think": false or prompt ending in empty channel (<channel|>) forbids <|channel> on token 0.
+        {
+            const std::string no_think =
+                R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"],"additionalProperties":false},"think":false})";
+            Guard g(gpv);
+            CHECK(g.begin(no_think, prompt, 3, err));
+            const int32_t try_open[] = {5};
+            CHECK(g.scan(try_open, 1, 0) == 0);
+            Draws d{{0}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 0);
+            CHECK(d.allows(0) && !d.allows(5));
+
+            const int64_t empty_ch[] = {8, 5, 9, 10, 6};   // ends in <channel|>
+            Guard g2(gpv);
+            CHECK(g2.begin(schema, empty_ch, 5, err));
+            CHECK(g2.scan(try_open, 1, 0) == 0);
+        }
+        // 5) Earlier <channel|> in multi-turn history does NOT block opening thinking on the new turn.
+        {
+            const int64_t multi[] = {8, 5, 9, 10, 6, 11, 7, 8, 11, 10};
+            Guard g(gpv);
+            CHECK(g.begin(schema, multi, 10, err));
+            const int32_t seq[] = {5, 9, 10, 11, 6, 0, 2, 3, 4, 1, 7};
+            CHECK(g.scan(seq, 11, 0) == -1 && g.misses() == 0);
+        }
+        // 6) refine_drafts crossing <|channel>...<channel|> prunes illegal post-think tokens and forces '{'.
+        {
+            Guard g(gpv);
+            CHECK(g.begin(schema, prompt, 3, err));
+            int32_t drafts[8] = {5, 9, 6, 11, 0};   // <|channel>, thought, <channel|>, hello(illegal!), {
+            const auto r = g.refine_drafts(drafts, 5, 8, true, true);
+            CHECK(r.pruned && r.added && r.kept == 3 && drafts[0] == 5 && drafts[1] == 9 && drafts[2] == 6 && drafts[3] == 0);
+        }
+    }
+    {   // Message-per-call forced tool choice (Muse Glimmer): call_head + think=false activates eagerly from gprompt0.
+        // ids: 0 " to="  1 "fact"  2 "ping"  3 "user"  4 "self"  5 "commentary"
+        //      6 "<|message|>"  7 "<|eom|>"  8 "<|start|>"  9 "assistant"  10 "<|eot|>"
+        //      11 "<atem:function_calls>\n"  12 "<atem:invoke name=\""  13 "\">\n"
+        //      14 "</atem:invoke>\n"  15 "</atem:function_calls>"  16 "plan"
+        std::string merr;
+        const char* mv =
+            "{\"\xC4\xA0to=\": 0, \"fact\": 1, \"ping\": 2, \"user\": 3, \"self\": 4, \"commentary\": 5, "
+            "\"<|message|>\": 6, \"<|eom|>\": 7, \"<|start|>\": 8, \"assistant\": 9, \"<|eot|>\": 10, "
+            "\"<atem:function_calls>\xC4\x8A\": 11, \"<atem:invoke\xC4\xA0name=\\\"\": 12, \"\\\">\xC4\x8A\": 13, "
+            "\"</atem:invoke>\xC4\x8A\": 14, \"</atem:function_calls>\": 15, \"plan\": 16}";
+        const char* mt = "[1, 1, 1, 1, 1, 1, 3, 3, 3, 1, 3, 1, 1, 1, 1, 1, 1]";
+        ToolForm saved_tf = tool_form();
+        ToolForm mtf;
+        mtf.call_open = "<atem:function_calls>\n";
+        mtf.call_close = "</atem:function_calls>";
+        mtf.fn_open = "<atem:invoke name=\"";
+        mtf.fn_mid = "\">\n";
+        mtf.fn_close = "</atem:invoke>\n";
+        mtf.param_open = "<atem:parameter name=\"";
+        mtf.param_mid_text = mtf.param_mid_value = "\">";
+        mtf.param_close = "</atem:parameter>\n";
+        mtf.text_end = "</atem:parameter>";
+        mtf.trigger = "<atem:function_calls>";
+        mtf.call_head = " to=";
+        mtf.call_join = "<|eom|><|start|>assistant to=";
+        mtf.call_join_end = "<|message|>";
+        set_tool_form(mtf);
+        PackVocab mpv;
+        const bool v_ok = vocab_from_pack(mv, mt, 17, {10}, mpv, merr);
+        CHECK(v_ok);
+        if (v_ok) {
+            const int64_t prompt[] = {8, 9, 0};   // <|start|>assistant to=
+            const std::string req_no_think =
+                R"({"kind":"tools","tools":[{"type":"function","function":{"name":"fact"}},{"type":"function","function":{"name":"ping"}}],"tool_choice":"required","think":false})";
+            Guard g(mpv);
+            CHECK(g.begin(req_no_think, prompt, 2, merr) && g.on());
+            const int32_t head[] = {0};
+            CHECK(g.scan(head, 1, 0) == -1);
+            Draws d{{1, 2}, {}, {}};
+            int32_t tok = -1;
+            CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 1);
+            CHECK(d.allows(1) && d.allows(2) && !d.allows(3) && !d.allows(4) && !d.allows(5) && !d.allows(10));
+            const int32_t call[] = {6, 11, 12, 1, 13, 14, 15, 10};   // after redraw committed token 1 ("fact")
+            CHECK(g.scan(call, 8, 0) == -1);
+
+            const std::string req_think =
+                R"({"kind":"tools","tools":[{"type":"function","function":{"name":"fact"}},{"type":"function","function":{"name":"ping"}}],"tool_choice":"required"})";
+            Guard gl(mpv);
+            CHECK(gl.begin(req_think, prompt, 2, merr) && gl.on());
+            const int32_t think_first[] = {0, 4, 6, 16};   // " to=self<|message|>plan" stays legal before trigger
+            CHECK(gl.scan(think_first, 4, 0) == -1);
+        }
+        set_tool_form(saved_tf);
+    }
 }
 }  // namespace grammar_guard_test

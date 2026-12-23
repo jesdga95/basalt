@@ -1,0 +1,39 @@
+{
+  "submitter": "morsun",
+  "date": "2026-12-20",
+  "commit": "a4cfc94f79",
+  "engine_version": "0.10.0",
+  "preset": "community-1",
+  "model": "Mistral-5-Nano",
+  "gpus": [
+    {
+      "name": "RTX 5080",
+      "vram_gib": 16,
+      "power_w": 360,
+      "pcie": "5.0 x16",
+      "h2d_gbps": 57.7,
+      "sm_mhz": 2925,
+      "mem_mhz": 15001
+    }
+  ],
+  "ram_gib": 126,
+  "cpu": "AMD Ryzen 7 9850X3D, 8 cores",
+  "ram_gbps": 57.4,
+  "os": "Windows",
+  "quant": "MXFP4",
+  "kv": "int8",
+  "prefill_16k_tps": 7402.1,
+  "prefill_64k_tps": 7836.6,
+  "decode_tps": 137.5,
+  "decode_conv_tps": 79.3,
+  "decode_struct_tps": 168.5,
+  "decode_prose_tps": 97.8,
+  "accept_conv_pct": 57.1,
+  "accept_struct_pct": 86.1,
+  "accept_prose_pct": 49.6,
+  "draft_len_conv": 1.0,
+  "draft_len_struct": 2.1,
+  "draft_len_prose": 0.8,
+  "engine_args": "--gpu 0 --max-context 59375 --kv int8",
+  "notes": "No clock overrides; 360 W power limit. Bench logged low-VRAM warnings after loading, but all runs completed."
+}

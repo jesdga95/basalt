@@ -73,26 +73,37 @@ TierFit plan_tier(const TierAsk& a) {
     const auto credit = [&](uint64_t beside) { return core::policy::kv_floor_credit(a.kv_floor, a.kv_floor_one_conv, a.caches, beside, a.modules); };
     const auto slots = [&](uint64_t room, uint64_t keep) { return (int) core::policy::slots_beside(room, keep, f.one_each, a.n_expert); };
     int copies = slots(a.free + credit(a.copies), a.copies + a.vram_floor);
-    int main_homes = slots(a.free + credit(a.homes), a.homes + a.vram_floor);
+    int main_homes = (int) core::policy::homes_beside(a.free + credit(a.homes), a.homes + a.vram_floor, f.one_each, a.per_off, a.n_expert);
     if (a.cap >= 0) {
         copies = (int) std::min<int64_t>(copies, a.cap);
         main_homes = (int) std::min<int64_t>(main_homes, a.cap);
     }
     // the RAM tier: its places above the reserve and the spare each layer keeps; the machine's room decides homes or copies
-    uint64_t tier_reserve = a.ram_reserve;
+    platform::HostMemory avail_hm;
+    avail_hm.host_available = avail_hm.host_pinnable = a.host_available;
+    avail_hm.cgroup_available = a.cgroup_available;
+    avail_hm.cgroup_limit = a.cgroup_limit;
+    avail_hm.available = avail_hm.pinnable = std::min(a.host_available, a.cgroup_available);
+    const uint64_t plan_extra = core::plan_reserve(a.ram_reserve) - a.ram_reserve;
+    const uint64_t usable = platform::ram_usable(avail_hm, a.ram_reserve, true);
+    uint64_t tier_extra = 0;
     const auto ram_slots = [&] {
-        const uint64_t places = core::ram_tier_room(a.host_available, tier_reserve, true) / f.one_each_ram;
+        const uint64_t places = core::ram_tier_room(usable, plan_extra + tier_extra, true) / f.one_each_ram;
         return (int) std::min<uint64_t>(places > 0 ? places - 1 : 0, (uint64_t) a.n_expert);
     };
-    const uint64_t whole = core::ram_tier_room(a.host_total > a.host_buffers ? a.host_total - a.host_buffers : 0, a.ram_reserve, true);
+    platform::HostMemory total_hm;
+    total_hm.host_available = total_hm.host_pinnable = a.host_total;
+    total_hm.cgroup_available = a.cgroup_limit;
+    total_hm.cgroup_limit = a.cgroup_limit;
+    total_hm.available = total_hm.pinnable = std::min(a.host_total, a.cgroup_limit);
+    const uint64_t whole = core::ram_tier_room(total_hm, a.ram_reserve, true, a.host_buffers + plan_extra);
     const uint64_t cap_places = whole / f.one_each_ram;
     const int ram_cap = (int) std::min<uint64_t>(cap_places > 0 ? cap_places - 1 : 0, 1u << 20);
     core::policy::Homes h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     if (h.file > 0) {   // experts read from the file: the OS file cache keeps its floor beside the reserve
         core::FileCache cache;
         for (uint64_t b : a.blob) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) a.n_expert * b);
-        tier_reserve = a.ram_reserve + core::file_cache_keep(a.host_available, a.ram_reserve, true,
-                                                             (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
+        tier_extra = core::file_cache_keep(usable, plan_extra, true, (uint64_t) (h.ram + h.file + 1) * f.one_each_ram, cache);
         h = core::policy::plan_homes(a.n_expert, main_homes, a.peer_slots, ram_slots(), ram_cap);
     }
     f.room = main_homes;
@@ -124,6 +135,7 @@ void plan_tier_card(CardMemory& c, TierAsk t, int n_layers, const std::string& r
         for (uint64_t b : t.blob) s.unit.push_back((b + 255) / 256 * 256);
         s.block_most = t.n_expert;
         s.reserve = peers->reserve;
+        s.reserves = peers->reserves;
         s.main_holds_all = plan_tier(t).room >= t.n_expert;
         const PeerPlacement d = plan_peers(*peers->cards, peers->rooms, s, std::vector<uint64_t>(peers->rooms.size(), peers->keep), p);
         t.peer_slots = d.homes;
@@ -199,7 +211,7 @@ std::string plan_json(const MemoryPlan& p) {
     return "\"kv\":" + quote(p.kv) + ",\"context\":" + inum(p.context) + ",\"verdict\":" + quote(p.verdict) + ",\"why\":" + quote(p.why) +
            ",\"experts\":{\"total\":" + inum(p.experts_total) + ",\"bytes\":" + num(p.experts_total_bytes) + "},\"cards\":[" + cards +
            "],\"host\":{\"experts\":" + inum(h.experts) + ",\"expert_bytes\":" + num(h.expert_bytes) + ",\"ple_mode\":" +
-           quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"total\":" + num(h.total()) +
+           quote(h.ple_mode) + ",\"ple\":" + num(h.ple) + ",\"pinned\":" + num(h.pinned) + ",\"pageable\":" + num(h.pageable) + ",\"total\":" + num(h.total()) +
            ",\"available\":" + num(h.available) + "}";
 }
 
@@ -254,7 +266,7 @@ PeerPlacement plan_peers(const GpuCards& c, const std::vector<CardRoom>& rooms, 
         m.role = "peer";
         m.free = rooms[i].free;
         m.total = rooms[i].total;
-        m.reserve = s.reserve;
+        m.reserve = s.reserve_for(i - 1);
         m.runtime = i < keep.size() ? keep[i] : 0;
         m.experts = i < d.held.size() ? d.held[i] : 0;
         m.expert_bytes = i < d.bytes.size() ? d.bytes[i] : 0;

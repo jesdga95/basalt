@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -17,7 +18,45 @@ using namespace detail;
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
     Run run(*this, tokens, n, pos0, err);
-    return run.execute();
+    bool ok = false;
+    // Early return or exception skips Run::finish(); Chunk has already unwound and joined the
+    // issuer thread while Run's OnDevice guard is still active. Abort any shared TP PLE wait before
+    // Run::~Run() blocks on ple_next, then drain all prefill streams so callers can safely refill
+    // borrowed cache slots, preserving the first error.
+    struct FailDrain {
+        Run& run;
+        bool& ok;
+        ~FailDrain() noexcept {
+            if (ok) return;
+            if (run.m.tp_ple != nullptr) {
+                try {
+                    run.m.tp_ple->abort();
+                } catch (...) {}
+            }
+            auto drain = [&](cudaStream_t stream) noexcept {
+                const cudaError_t st = cudaStreamSynchronize(stream);
+                if (st != cudaSuccess) {
+                    try {
+                        if (run.err.empty()) run.err = std::string("prefill: ") + cudaGetErrorString(st);
+                    } catch (...) {}
+                    (void) cudaGetLastError();
+                }
+            };
+            drain(run.m.cs);
+            if (run.m.copy != nullptr) drain(run.m.copy);
+            if (run.m.history_copy != nullptr) drain(run.m.history_copy);
+            run.m.history_busy = false;
+            if (run.m.cpu_s != nullptr) drain(run.m.cpu_s);
+            if (run.m.dq_s != nullptr) drain(run.m.dq_s);
+            if (const cudaError_t last = cudaGetLastError(); last != cudaSuccess) {
+                try {
+                    if (run.err.empty()) run.err = std::string("prefill: ") + cudaGetErrorString(last);
+                } catch (...) {}
+            }
+        }
+    } fail_drain{run, ok};
+    ok = run.execute();
+    return ok;
 }
 
 bool Prefill::Run::execute() {
@@ -27,6 +66,10 @@ bool Prefill::Run::execute() {
     s.idx_dim = g.idx_key_dim;
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
+    if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
+        err = "tensor mode: prefill link is aborted and must be recovered before reuse";
+        return false;
+    }
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
@@ -72,11 +115,16 @@ bool Prefill::Run::finish() {
         err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (m.tp_sync != nullptr && basalt::kernels::tp_sync_timed_out(*m.tp_sync)) {
+        err = "tensor mode: an all-reduce between the cards timed out in this prompt; the link resets before the next one";
+        return false;
+    }
     // an expert copy that failed on the copy stream surfaces here, not in the next request
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    if (!m.sync_history_copy(err)) return false;
     // The drains run at the top of a chunk or layer: after the last layer's work, nothing else would.
     if (!core::cuda_drain_error("an error was first seen after the prompt read's last layer")) {
         err = "prefill: a CUDA error was pending after the last layer";

@@ -52,6 +52,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         gc.given = choice.shares;
         gc.diag_cut = o.diag_gpu_cut;
         gc.diag_same = o.diag_gpu_same;
+        gc.main_first = adapter != nullptr && adapter->gpu_modes().split_main_first;
         for (size_t d = 0; d < choice.cards.size(); ++d) {
             const int i = choice.cards[d];
             basalt::model::GpuCards::Card c;
@@ -68,6 +69,16 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
         }
         return true;
     };
+    if (choice.error.empty() && !o.peer_reserves_mib.empty()) {
+        const size_t peers = choice.cards.size() > 1 ? choice.cards.size() - 1 : 0;
+        if (choice.mode != bp::GpuMode::Peer || peers == 0) {
+            choice.error = "peer-reserve-mib: a per-peer list needs gpu-mode peer with two or more cards";
+        } else if (o.peer_reserves_mib.size() != peers) {
+            choice.error = "peer-reserve-mib: expected one value for every peer or one per peer (" +
+                           std::to_string(peers) + (peers == 1 ? " peer" : " peers") + "), got " +
+                           std::to_string(o.peer_reserves_mib.size());
+        }
+    }
     if (o.gpu_plan) {
         // the dry run of the start on the chosen cards: a context on each and its free memory, nothing allocated past them
         std::string memory;
@@ -121,7 +132,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                           o.vram_reserve_given ? std::to_string(o.vram_reserve_mib).c_str() : "unset (the model's default)");
     }
     // a split hands a window's activations from one card to the next and a peer reads its experts device to device: both
-    // want peer access, which every pair opts into once per process
+    // want peer access, which every pair whose link returns the right data opts into once per process
     if (gc.cards.size() > 1) {
         int tried = 0;
         const int pairs = basalt::core::enable_peer_access((int) gc.cards.size(), tried);

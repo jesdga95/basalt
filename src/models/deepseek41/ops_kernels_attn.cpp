@@ -185,7 +185,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         a.sinks = (const float*) sk->ptr;
         a.pos = dp;
         a.rope = rope_[kind];
-        a.out = attn_;
+        a.xq_out = xq_;
         sparse_mqa(a, mws_, stream);
     } else {
         MqaBatchArgs ba;
@@ -201,7 +201,7 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
         ba.sinks = (const float*) sk->ptr;
         ba.qpos = qpos;
         ba.rope = rope_[kind];
-        ba.out = attn_;
+        ba.xq_out = xq_;
         const int kv_src = ratio ? kv_source(il) : -1;
         for (int i = 0; i < n_segs; ++i) {
             ba.seg[i].win = seg[i]->ring_[il];
@@ -216,13 +216,13 @@ bool KernelOps::attn_rows(int il, int n_segs, KernelOps* const* seg, const int* 
     }
 
     AttnOutWeights ow{oa->ptr, oa->type, ob->ptr, ob->type};
-    attn_out(attn_, ow, R, xq_, oa_, out, stream);
+    attn_out_q8(xq_, ow, R, xq_, oa_, out, stream);
     return true;
 }
 
-/// The expert staging and the card's tier, built on first use.
-bool KernelOps::ensure_tier(std::string& err) {
-    if (tier_) return true;
+/// Small pinned expert staging buffers for this card, separated so split loads can allocate every card's staging
+/// before any card's ExpertTier pins host RAM.
+bool KernelOps::ensure_staging(std::string& err) {
     core::OnDevice here(dev_);
     const int rows = m_.batch_rows();
     const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
@@ -264,23 +264,34 @@ bool KernelOps::ensure_tier(std::string& err) {
     h_join_ = sc_->h_join;
     d_join_ = sc_->d_join;
     DsModel::SharedTier& shared = m_.shared_tier(card_);
-    if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
-        tier_ = shared.tier;
-        h_x_ = shared.h_x;
-        h_rows_ = shared.h_rows;
-        if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
-            err = "deepseek41: cannot map the expert rows";
-            return false;
-        }
-        return true;
-    }
-    if (cudaHostAlloc((void**) &h_x_, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess ||
-        cudaHostAlloc((void**) &h_rows_, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
-        cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
+    if ((!shared.h_x && cudaHostAlloc((void**) &shared.h_x, (size_t) rows * g_.n_embd * 4, kMapped) != cudaSuccess) ||
+        (!shared.h_rows && cudaHostAlloc((void**) &shared.h_rows, (size_t) routed * g_.n_embd * 4, kMapped) != cudaSuccess)) {
+        (void) cudaGetLastError();
         err = "deepseek41: cannot allocate the pinned expert staging";
         return false;
+    }
+    h_x_ = shared.h_x;
+    h_rows_ = shared.h_rows;
+    if (cudaHostGetDevicePointer((void**) &d_rows_, h_rows_, 0) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &d_x_host_, h_x_, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = "deepseek41: cannot map the expert rows";
+        return false;
+    }
+    return true;
+}
+
+/// The expert staging and the card's tier, built on first use.
+bool KernelOps::ensure_tier(std::string& err) {
+    if (tier_) return true;
+    if (!ensure_staging(err)) return false;
+    core::OnDevice here(dev_);
+    const int rows = m_.batch_rows();
+    const int routed = rows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
+    DsModel::SharedTier& shared = m_.shared_tier(card_);
+    if (shared.tier) {   // another session opened this card's tier: the sessions run one at a time over the same rows
+        tier_ = shared.tier;
+        return true;
     }
     core::PeerExperts::set_capacity((int64_t) routed);   // a batch window's entries on a second card
     auto t = std::make_shared<core::ExpertTier>(m_.tier_spec(card_));
@@ -293,7 +304,7 @@ bool KernelOps::ensure_tier(std::string& err) {
     }
     if (!t->open(r, h_rows_, *reads, err)) return false;
     tier_ = t;
-    shared = {std::move(t), h_x_, h_rows_};
+    shared.tier = std::move(t);
     return true;
 }
 

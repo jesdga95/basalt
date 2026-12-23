@@ -12,6 +12,7 @@
 #include "basalt/program/glm_forms.hpp"
 #include "basalt/program/json_scan.hpp"
 #include "basalt/program/tokenizer.hpp"
+#include "pretok_cased.hpp"
 #include "unicode_flags.hpp"
 
 // The Qwen pre-tokenizer is shared (the tokenizer library); the others belong to the models this build contains.
@@ -83,6 +84,14 @@ void synthetic() {
     std::string err;
     t.set_pretokenize(kQwen35);
     CHECK(t.load(vocab, merges, types, err));
+    CHECK(t.whole_id("7") == '7');
+    CHECK(t.whole_id("") == -1 && t.whole_id("ab") == -1);
+    {
+        Tokenizer digits;
+        CHECK(digits.load(R"({"0":0,"1":1,"2":2})", "", "[1,3,4]", err));
+        CHECK(digits.whole_id("0") == 0 && digits.whole_id("3") == -1);
+        CHECK(digits.whole_id("1") == -1 && digits.whole_id("2") == -1);
+    }
     std::vector<int32_t> ids;
     CHECK(t.encode("abc", false, {}, {}, ids, err));
     // lowest rank first: b+c (0) beats a+b (1), so a, bc
@@ -112,6 +121,19 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
     CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, {}, ids, err));
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
+    // A literal can cross into a plain span. A skipped span is still part of the BPE run.
+    CHECK(t.encode("ab<usr><usr>", true, {{0, 1}, {3, 7}}, {}, ids, err));
+    CHECK((ids == std::vector<int32_t>{256, 262, 262}));
+    // An ignored control literal still consumes its overlapping user literal when controls are enabled.
+    {
+        Tokenizer overlap;
+        overlap.set_pretokenize(kQwen35);
+        CHECK(overlap.load(R"({"!":0,"<":1,"x":2,">":3,"!<x>":4,"<x>":5})", "", "[1,1,1,1,3,4]", err));
+        CHECK(overlap.encode("!<x><x>", true, {{0, 1}}, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{0, 1, 2, 3, 5}));
+        CHECK(overlap.encode("!<x><x>", false, {{0, 1}}, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{0, 5, 5}));
+    }
     // plain-span edge cases: unsorted, overlapping, adjacent, empty and reversed spans match brute-force skip
     {
         const std::string ptxt = "<|ctl|>a<|ctl|>b<usr>c<|ctl|>d<usr>";
@@ -150,6 +172,7 @@ void synthetic() {
     whole.set_pretokenize(kQwen35);
     whole.set_ignore_merges(true);
     CHECK(whole.load(vocab, merges, types, err));
+    CHECK(whole.whole_id("abc") == 257);
     CHECK(whole.encode("abc", false, {}, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{257}));
     CHECK(whole.encode("abcx", false, {}, {}, ids, err));
@@ -170,7 +193,7 @@ void synthetic() {
     // qwen35 pre-tokenizer edge cases: contractions, numbers, punctuation + CRLF, whitespace lookahead, Unicode, invalid UTF-8
     auto pieces = [](std::string_view s) {
         std::vector<size_t> ends;
-        kQwen35(s.data(), s.size(), ends);
+        basalt::program::tokenizer::pretok_qwen35(s.data(), s.size(), ends);
         std::vector<std::string> out;
         size_t start = 0;
         for (size_t e : ends) { out.emplace_back(s.substr(start, e - start)); start = e; }
@@ -191,6 +214,17 @@ void synthetic() {
         const uint16_t* tbl = basalt::program::tokenizer::cpt_flag_table();
         for (uint32_t c = 0; c < 128; ++c) CHECK(basalt::program::tokenizer::kAsciiFlags[c] == tbl[c]);
     }
+}
+
+void cased_digits() {
+    using basalt::program::tokenizer::pretok_cased;
+    // Count digits by code point, emit byte offsets and restart after punctuation.
+    const std::string text = "12\xD9\xA3" "4567.12345";
+    std::vector<size_t> ends;
+    pretok_cased(text.data(), text.size(), ends, {false, true});
+    CHECK((ends == std::vector<size_t>{1, 5, 8, 9, 11, 14}));
+    pretok_cased(text.data(), text.size(), ends, {true, false});
+    CHECK((ends == std::vector<size_t>{4, 7, 8, 9, 12, 14}));
 }
 
 void sentencepiece() {
@@ -554,7 +588,9 @@ int parity(const std::string& dir, const std::string& golden) {
         return 1;
     }
     t.set_pretokenize(pre);
-    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos);   // the qwen35 split, tiktoken-encoded
+    t.set_ignore_merges(cfg.find("\"pre\": \"qwen4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm4\"") != std::string::npos
+                        || cfg.find("\"pre\": \"glm5\"") != std::string::npos);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
@@ -808,6 +844,7 @@ void memo_and_map_edges() {
 
 int main(int argc, char** argv) {
     synthetic();
+    cased_digits();
     sentencepiece();
     glm4_pieces();
     json_scan_edges();

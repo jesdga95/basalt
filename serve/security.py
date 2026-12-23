@@ -36,7 +36,7 @@ def api_key_from_file(path: str) -> str:
     """The key in the first line of `path`. A file that cannot be read, or whose first line holds no key, raises
     ValueError: it never means "no key"."""
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8-sig") as f:
             line = f.readline()
     except (OSError, UnicodeDecodeError) as e:
         raise ValueError(f"--api-key-file {path}: {e}") from None
@@ -77,20 +77,37 @@ def lan_addresses() -> list[str]:
     return ([first] if ok(first) else []) + sorted(ip for ip in ips if ok(ip) and ip != first)
 
 
-def host_name(value) -> str:
-    """The lowercase name of a Host header or origin host[:port] ("[::1]:8095" -> "::1"); "" when malformed."""
+def _ascii_digits(text: str) -> bool:
+    return bool(text) and text.isascii() and text.isdigit()
+
+
+def _split_host_port(value) -> tuple[str, str | None]:
+    """Parse host[:port] into (lowercase host, explicit port or None); ("", None) when malformed."""
     v = (value or "").strip().lower()
     if v.startswith("["):
         name, sep, rest = v[1:].partition("]")
-        return name if sep and (not rest or (rest[:1] == ":" and rest[1:].isdigit())) else ""
+        if not sep or not name:
+            return "", None
+        if not rest:
+            return name, None
+        if rest[:1] == ":" and _ascii_digits(rest[1:]):
+            return name, rest[1:]
+        return "", None
+    port = None
     if v.count(":") == 1:
-        v, port = v.split(":")
-        if not port.isdigit():
-            return ""
+        v, port_s = v.split(":")
+        if not _ascii_digits(port_s):
+            return "", None
+        port = port_s
     elif ":" in v:                                       # a bare IPv6 address
-        return v
+        return v, None
     v = v.rstrip(".")
-    return v if v and all(c.isalnum() or c in "-._" for c in v) else ""
+    return (v, port) if v and all(c.isalnum() or c in "-._" for c in v) else ("", None)
+
+
+def host_name(value) -> str:
+    """The lowercase name of a Host header or origin host[:port] ("[::1]:8095" -> "::1"); "" when malformed."""
+    return _split_host_port(value)[0]
 
 
 def is_ip(name: str) -> bool:
@@ -183,12 +200,27 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
     return bool(name) and (name in LOOPBACK_NAMES or name.endswith(".localhost") or _name_in(name, names))
 
 
+def frame_ancestors(trusted_origins=()) -> str:
+    """The CSP that lets only this server's own origin, pages on this PC and the trusted origins frame a page of it;
+    any other site's page is refused, so its visitor cannot be made to click the page's controls (clickjacking)."""
+    local = [f"{scheme}://{name}:*" for scheme in ("http", "https") for name in ("localhost", "127.0.0.1")]
+    return "frame-ancestors " + " ".join(["'self'", *local, *(o.strip().rstrip("/") for o in trusted_origins)])
+
+
 def page_origin(origin, host, names, port) -> bool:
-    """Whether `origin` is this server's page on its own listener at `port` (split ports): http(s), that port, and the
-    name the request came to (`host`, its Host header), a loopback name or a name this server answers to."""
+    """Whether `origin` is this server's page on its own listener at `port` (split ports): http(s), that port
+    (80/443 may be omitted), and the name the request came to (`host`, its Host header), a loopback name or a name
+    this server answers to."""
     scheme, sep, rest = (origin or "").strip().rstrip("/").lower().partition("://")
-    name = host_name(rest)
-    if scheme not in ("http", "https") or not sep or not name or not rest.endswith(f":{port}"):
+    if scheme not in ("http", "https") or not sep:
+        return False
+    name, origin_port = _split_host_port(rest)
+    # An IPv6 literal in an Origin URL must be bracketed.
+    if not name or (":" in name and not rest.startswith("[")):
+        return False
+    if origin_port is None:
+        origin_port = "443" if scheme == "https" else "80"
+    if origin_port != str(port):
         return False
     return (name == host_name(host) or name in LOOPBACK_NAMES or name.endswith(".localhost")
             or _name_in(name, names))
@@ -217,27 +249,95 @@ def _loopback_host(host) -> bool:
     return name == "localhost" or loopback_peer(name) or name in ("0.0.0.0", "::")
 
 
-def remote_reason(client_address, headers) -> str:
-    """"" when a request is provably from this machine, else why not. Only the socket peer can make a request local;
-    headers can only make it remote: a proxy's forwarding headers, a Host that is not a loopback name, any Origin or a
-    Fetch Metadata value other than `none`, which a desktop app's main process sends. No web page counts as local, the
-    server's own neither. Unparsable headers count too: the parser drops whatever follows a malformed line, which can
-    hide a proxy's own."""
-    if not peer_of(client_address):
-        return "no-peer"
-    if not loopback_peer(peer_of(client_address)):
-        return "peer"
+# the addresses of a private network, by the socket's own peer. Not here: 100.64.0.0/10, which a provider or a VPN shares out
+PRIVATE_NETS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+                                                "fc00::/7", "fe80::/10")))
+
+
+def private_peer(address) -> bool:
+    """An address of a private network, IPv4-mapped too; loopback is not one."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return any(ip.version == net.version and ip in net for net in PRIVATE_NETS)
+
+
+def _passed_on(headers) -> str:
+    """"" when nothing in the headers says a proxy sent the request on, else why not. Unparsable headers count too: the
+    parser drops whatever follows a malformed line, which can hide a proxy's own."""
     if headers is None or headers.defects or headers.get_payload():
         return "headers"
     names = [k.lower().replace("_", "-") for k in headers.keys()]
     if any(n in FORWARDING_HEADERS or n.startswith(FORWARDING_PREFIXES) for n in names):
         return "forwarded"
+    return ""
+
+
+def _elsewhere(client_address, headers) -> str:
+    """"" when a request comes from this machine, page or program, else why not. Only the socket peer can make a request
+    local; headers can only make it remote: a proxy's (_passed_on) or a Host that is not a loopback name."""
+    if not peer_of(client_address):
+        return "no-peer"
+    if not loopback_peer(peer_of(client_address)):
+        return "peer"
+    why = _passed_on(headers)
+    if why:
+        return why
     hosts = headers.get_all("Host") or []
     if len(hosts) != 1 or not _loopback_host(hosts[0]):
         return "host"
+    return ""
+
+
+def remote_reason(client_address, headers) -> str:
+    """"" when a request is provably from a program of this machine, else why not: _elsewhere(), any Origin or a Fetch
+    Metadata value other than `none`, which a desktop app's main process sends. No web page counts as local, the
+    server's own neither."""
+    why = _elsewhere(client_address, headers)
+    if why:
+        return why
     if headers.get_all("Origin") or any(v.strip().lower() != "none" for v in headers.get_all("Sec-Fetch-Site") or []):
         return "origin"
     return ""
+
+
+def own_page(headers) -> bool:
+    """Whether a request is a script's of the page this server itself served: its one Origin is http(s) on exactly the
+    address in its one Host header, and a browser that says where the request comes from says the same origin. Neither
+    --cors-origin nor --allowed-host widens it, and a request without an Origin is not a page's."""
+    origins, hosts = headers.get_all("Origin") or [], headers.get_all("Host") or []
+    if len(origins) != 1 or len(hosts) != 1:
+        return False
+    scheme, sep, rest = origins[0].strip().lower().partition("://")
+    return (bool(sep) and scheme in ("http", "https") and bool(rest) and rest == hosts[0].strip().lower()
+            and all(v.strip().lower() == "same-origin" for v in headers.get_all("Sec-Fetch-Site") or []))
+
+
+def on_private_network(client_address, headers, names) -> bool:
+    """Whether a request comes straight from a private network, under an IP address or a name this server answers to
+    (`names`, host_names_for). The names count even where --allowed-host * turned the Host check off: a site's page that
+    points its own name here (DNS rebinding) is its own origin, and only the name gives it away."""
+    hosts = headers.get_all("Host") or [] if headers is not None else []
+    return (private_peer(peer_of(client_address)) and not _passed_on(headers)
+            and len(hosts) == 1 and bool(hosts[0].strip()) and host_allowed(hosts[0], names))
+
+
+def may_edit(client_address, headers, api_key: str, names=()) -> bool:
+    """Whether a client that passed the API key check may change the config file: whoever has the key and, where there is
+    none, only this machine and its private network."""
+    return bool(api_key) or not _elsewhere(client_address, headers) or on_private_network(client_address, headers, names)
+
+
+def may_save(client_address, headers, api_key: str, names=()) -> bool:
+    """may_edit(), for a request that changes something: only from the server's own page."""
+    return own_page(headers) and may_edit(client_address, headers, api_key, names)
+
+
+def on_this_machine(client_address, headers) -> bool:
+    """Whether a request is from the server's own page in a browser on this machine, key or not."""
+    return own_page(headers) and not _elsewhere(client_address, headers)
 
 
 def origins_of(value, key: str, wildcard: bool) -> list[str]:

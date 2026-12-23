@@ -224,7 +224,7 @@ __device__ __forceinline__ int produce_item(uint8_t* smem, uint64_t* full, uint6
 
 /// The producer warps: every item of this block (item = tile * nblk + row block), stage after stage, then the end mark. `pre`: the first
 /// item's first weights are issued before the wait for the previous kernel (constant data).
-template<bool GU, class C>
+template<bool GU, class C, bool PDL = true>
 __device__ __forceinline__ void produce(uint8_t* smem, uint64_t* full, uint64_t* empty, const Plan& P,
                                         const NativeExpertLayout& L, const void* __restrict__ X, int nblk, bool pre) {
     int s = 0;
@@ -235,12 +235,12 @@ __device__ __forceinline__ void produce(uint8_t* smem, uint64_t* full, uint64_t*
         if (produce_item<GU, C>(smem, full, empty, P, L, X, item / nblk, item % nblk, s, ph, t3[(int) (threadIdx.x >> 5) - C::CW],
                                 [&](int) {
                                     if (!waited) {   // the first activations come from the previous kernel
-                                        pdl_wait();
+                                        if constexpr (PDL) pdl_wait();
                                         waited = true;
                                     }
                                 }) < 0)
             break;
-    if (!waited) pdl_wait();
+    if (!waited) { if constexpr (PDL) pdl_wait(); }
 }
 
 /// The consumer warps' side of one item from stage s: its header, then the products and the stores. GU: h rows
@@ -302,7 +302,7 @@ __device__ __forceinline__ void init_bars(uint64_t* full, uint64_t* empty) {
 /// Gate/up with the SwiGLU on the pipeline: writes h [entry][n_ff] (f16, xh_pos) as gate_up_kernel. X: the token rows,
 /// f16 at xh_pos (expert_rows) or, C::F32, the FP32 rows. A grid of at most the
 /// call's work items (tiles x 2 n_ff / ROWS); each block walks the items blockIdx.x + i gridDim.x.
-template<int K, class C>
+template<int K, class C, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayout L, const void* __restrict__ X,
                                                         uint16_t* __restrict__ H) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -311,11 +311,10 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
     uint64_t* empty = full + C::NS;
     const int nblk = 2 * (int) L.n_ff / C::ROWS;
     tma::init_bars<C>(full, empty);
-    pdl_wait();   // the plan
-    pdl_launch_dependents();
+    if constexpr (PDL) { pdl_wait(); pdl_launch_dependents(); }   // the plan
     __syncthreads();
     if ((int) (threadIdx.x >> 5) >= C::CW) {
-        tma::produce<true, C>(smem, full, empty, P, L, X, nblk, false);
+        tma::produce<true, C, PDL>(smem, full, empty, P, L, X, nblk, false);
         return;
     }
     int s = 0;
@@ -330,7 +329,7 @@ __global__ void __launch_bounds__(C::NT, 1) gate_up_tma(Plan P, NativeExpertLayo
 
 /// Down on the pipeline: writes rows dst[e] [n_embd] (fp32) of the entries as down_kernel (no finish). A programmatic
 /// dependent of gate/up: the plan and the first item's weights before its wait.
-template<int K, class C>
+template<int K, class C, bool PDL = true>
 __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout L, const uint16_t* __restrict__ H,
                                                      float* __restrict__ out) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -341,12 +340,11 @@ __global__ void __launch_bounds__(C::NT, 1) down_tma(Plan P, NativeExpertLayout 
     tma::init_bars<C>(full, empty);   // the plan came before gate/up
     __syncthreads();
     if ((int) (threadIdx.x >> 5) >= C::CW) {
-        tma::produce<false, C>(smem, full, empty, P, L, H, nblk, true);
-        pdl_launch_dependents();
+        tma::produce<false, C, PDL>(smem, full, empty, P, L, H, nblk, true);
+        if constexpr (PDL) pdl_launch_dependents();
         return;
     }
-    pdl_wait();   // before any write
-    pdl_launch_dependents();
+    if constexpr (PDL) { pdl_wait(); pdl_launch_dependents(); }   // before any write
     int s = 0;
     uint32_t ph = 0;
     for (int item = blockIdx.x;; item += gridDim.x)

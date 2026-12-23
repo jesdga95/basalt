@@ -37,9 +37,11 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
                                                                 const Bf* down_scales, const Bf* inject_w, float* staged,
                                                                 Bf* normalized, float* values, float* inject_out) {
     constexpr int H = G::kWidth, R = G::kRank, K = G::kTotal, Parts = kDownParts, Rows = kDownRowsPerCta;
-    extern __shared__ __align__(16) unsigned char storage[];
-    std::uint8_t* weights = storage;                     // [part][k32 step][row][32], then the partials
-    std::uint8_t* codes = storage + kDownWeightBytes;    // [Columns][K]
+    // Not down_small's `storage`: EDG reads same-named extern __shared__ arrays across one TU's kernels as one
+    // entity, and 16 against its 128 is an error when nvcc's host compiler is clang.
+    extern __shared__ __align__(16) unsigned char stream_storage[];
+    std::uint8_t* weights = stream_storage;                    // [part][k32 step][row][32], then the partials
+    std::uint8_t* codes = stream_storage + kDownWeightBytes;   // [Columns][K]
     __shared__ float sums[Columns][4][8], inverse[Columns][4], maxima[Columns][32], dots[Columns][32], scales[Columns][Parts], inject_parts[Columns][Parts];
     const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, s = tid / 256, i = tid % 256;
     const int row0 = blockIdx.x * Rows;
@@ -54,6 +56,8 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
     const bool injects = Inject && blockIdx.x < 4;
     uint4 iw{};
     if (injects) iw = load_ldg<uint4>(inject_w + (blockIdx.x * 4 + s) * H + i * 8);
+    float gain[8];   // the norm gain, a weight: before the wait too
+    gain8(o.w_norm + s * H + i * 8, gain);
     if (tid == 0) trigger_dependents();
     wait_for_dependencies();
     const bool writer = lane == (int) blockIdx.x;
@@ -92,7 +96,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
 #pragma unroll
     for (int t = 0; t < Columns; ++t) {
         const int row = t * 4 + s;
-        xn[t] = normalize8(v[t], o.w_norm + s * H + i * 8, inverse[t][s]);
+        xn[t] = normalize8(v[t], gain, inverse[t][s]);
         if (writer) store_vec(normalized + (std::int64_t) row * H + i * 8, load_vec<uint4>(&xn[t]));
         float2 x[4];
         float maximum = 0;
@@ -160,7 +164,7 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
         }
     }
     __syncthreads();   // the weights are read: their space takes the partials [part][Columns][Rows]
-    float* partial = reinterpret_cast<float*>(storage);
+    float* partial = reinterpret_cast<float*>(stream_storage);
     if (warp < Parts && g < Columns) {
         partial[(warp * Columns + g) * Rows + 2 * q] = c[0];
         partial[(warp * Columns + g) * Rows + 2 * q + 1] = c[1];

@@ -15,6 +15,7 @@ namespace basalt::models::deepseek41 {
 
 class DsModel;
 class LayerOps;
+class StqPeerPrefill;
 
 /// NVFP4 experts carry their matrices' FP32 scales in a 16-byte tail {s_gate, s_up, s_down, 0}: expert q of a launch at
 /// blobs + q * stride + tail_off (device, 4-byte aligned), its rows [bounds[q], bounds[q + 1]) of the launch (device,
@@ -32,9 +33,9 @@ struct ExpertTails {
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,
                           const ExpertTails* tails = nullptr);
 
-/// out[t][i] = sum_k w[t][k] * rows[map[t][k]][i], summed in k order.
+/// out[t][i] = (extra ? extra[t][i] : 0) + sum_{k: map[t][k] >= 0} w[t][k] * rows[map[t][k]][i], summed in k order.
 void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, int n_tokens, int n_rows, int n, float* out,
-                         void* stream);
+                         void* stream, const float* extra = nullptr);
 
 /// dst[r][c] = fp16(x[tok[r]][c]) for r < rows, c < n (row-major FP16 bits for STQ/EXL3 prefill GEMM).
 void gather_f32_to_f16(const float* x, const int32_t* tok, uint16_t* dst, int64_t rows, int n, void* stream);
@@ -52,11 +53,14 @@ void swiglu_interleaved_clamped_f16(const float* gu, uint16_t* h, int64_t rows, 
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
+    /// Start a bounded set of file reads while the layer computes attention.
+    virtual bool prime_files(int layer, int rows, std::string& err) = 0;
     /// Starts async D2H of router `ids` on a side stream right after the router kernel on `stream`, and primes the
     /// ahead-prefetch stream on layer 0 of a long chunk so `shared()` executes while `ids` transfers.
-    virtual void prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream) = 0;
+    virtual bool prepare_routed(int layer, int n_tokens, const int32_t* ids, void* stream, const float* x,
+                                std::string& err) = 0;
     /// out[t] = sum_k weights[t][k] * expert(ids[t][k])(x[t]) for T tokens (x, out: [T][n_embd] device; ids, weights:
-    /// [T][k] device). Each expert the chunk routes to is staged once, from the ops' expert tier when it has one.
+    /// [T][k] device). The router selects the experts. An early weight copy is usable only for its matching expert.
     virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,
                         void* stream, std::string& err) = 0;
     /// The layers with routed experts in the chunk about to start, 0.. in order: the tokens each one takes. With a layer
@@ -68,6 +72,12 @@ public:
     /// prompts. Pass nullptr to detach; the share must outlive any routed() calls while attached.
     virtual void set_split_share(prefill::PeerShare* share, const prefill::ShareRates& rates) {
         (void) share;
+        (void) rates;
+    }
+    /// Attaches an optional temporary split-mode StqPeerPrefill borrowing the idle partner GPU during --gpu-mode split
+    /// STQ/EXL3 prompts. Pass nullptr to detach; the helper must outlive any routed() calls while attached.
+    virtual void set_split_stq(StqPeerPrefill* peer, const prefill::ShareRates& rates) {
+        (void) peer;
         (void) rates;
     }
     /// out[t] = W x[t] for T tokens (x: [T][cols], out: [T][rows] device) through the MMQ tiles, a GEMM per sub-chunk

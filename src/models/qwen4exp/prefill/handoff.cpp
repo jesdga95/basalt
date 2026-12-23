@@ -14,6 +14,7 @@ int Prefill::Run::Chunk::finish() {
     if (!ple_land()) return -1;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
     if (issuer.joinable()) {
         issuer.join();
+        if (!seq.empty() && !wait_issued(seq.size() - 1)) return -1;
         owner.stats_.ms_experts_host += iss_ms;
         owner.stats_.experts_streamed += iss_streamed;
         owner.stats_.experts_dma += iss_dma;
@@ -23,6 +24,7 @@ int Prefill::Run::Chunk::finish() {
     if (owner.next_ != nullptr || owner.on_chunk) r_widen(m.Rb, T * D, m.cs);
     core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
     if (owner.next_ != nullptr && owner.keep_last_ && c0 + T >= n) return 0;   // kept: its later layers run on this card next
+    // `keep_here` is a pure split-cutoff predicate evaluated before stream sync (it does not inspect published host KV).
     if (owner.next_ != nullptr && owner.keep_last_ && owner.keep_here && owner.keep_here(p0 + T)) return 1;   // kept, and the run ends with it
     if (owner.next_ != nullptr) {
         if (T > m.hand_rows || m.hand[owner.hand_buf_] == nullptr) {
@@ -36,6 +38,7 @@ int Prefill::Run::Chunk::finish() {
             err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
         }
+        if (owner.on_stage_chunk && m.history_busy && !m.sync_history_copy(err)) return -1;
         // Wait only for the DIRECT successor's previous chunk. That successor
         // may already have forwarded its older chunk to later GPUs.
         if (owner.on_stage_chunk && !owner.on_stage_chunk(p0 + T, err)) return -1;
@@ -43,6 +46,8 @@ int Prefill::Run::Chunk::finish() {
         owner.next_err_.clear();
         owner.next_->hand_in_ = h;
         owner.next_->single_chunk_ = single_chunk;
+        if (!owner.df_layers_.empty() && owner.df_taps_ != nullptr) owner.next_->df_taps_ = owner.df_taps_;
+        if (!owner.df_taps_ring_.empty()) owner.df_tap_slot_ = (owner.df_tap_slot_ + 1) % owner.df_taps_ring_.size();
         owner.next_run_ = std::async(std::launch::async, [&owner = owner, tokens = tokens, c0 = c0, T = T, p0 = p0] {
             return owner.next_->run_impl(tokens + c0, T, p0, owner.next_err_);
         });
@@ -54,6 +59,7 @@ int Prefill::Run::Chunk::finish() {
             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
         }
+        if (m.history_busy && !m.sync_history_copy(err)) return -1;
         if (owner.on_stage_chunk && !owner.on_stage_chunk(p0 + T, err)) return -1;
         if (owner.on_chunk && !owner.on_chunk(m.R, T, p0, err)) return -1;
     }

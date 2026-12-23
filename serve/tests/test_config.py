@@ -21,6 +21,7 @@ from serve.config import (  # noqa: E402
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
     SAMPLING_KEYS,
+    bench_args,
     budget_count,
     build_parser,
     cost_rate,
@@ -119,12 +120,64 @@ def built_flag_mismatch(listed: set[str]) -> tuple[set[str], set[str]] | None:
 
 
 class ConfigFile(unittest.TestCase):
+    def test_vision_cache_budget(self):
+        self.assertEqual(parse([])[0].vision_cache_mib, 1024)
+        self.assertEqual(parse(["--vision-cache-mib", "0"])[0].vision_cache_mib, 0)
+        with self.assertRaises(SystemExit):
+            parse(["--vision-cache-mib", "-1"])
+        settings = {"models": [{"model": "m.basalt", "vision-cache-mib": 4096}]}
+        self.assertEqual(model_settings(build_parser(), ["--config", conf(settings)])[0][0].vision_cache_mib, 4096)
+
+    def test_bench_takes_only_engine_settings_and_gpu_selection(self):
+        path = conf({"server": {"port": 9000, "open": True},
+                     "engine": {"gpu": [0, 1], "gpu-mode": "split", "gpu-share": [3, 1], "kv": "int8",
+                                "resident-experts": True, "control-vector-layer-range": [3, 9]},
+                     "models": [{"model": "my pack.basalt", "alias": "demo", "seed": 7, "vision": "cpu",
+                                 "max-running": 2, "kv-pool": "full", "resident-experts": False, "kv": "fp16"}]})
+        flags = {"--control-vector-layer-range", "--kv", "--max-running", "--kv-pool"}
+        with mock.patch("serve.config.engine_flags_of", return_value=flags):
+            self.assertEqual(bench_args(path, "basalt"),
+                             ["--model", str(Path(path).parent / "my pack.basalt"), "--gpu", "0,1", "--gpu-mode",
+                              "split", "--gpu-share", "3,1", "--control-vector-layer-range", "3", "9",
+                              "--kv", "fp16", "--max-running", "2", "--kv-pool", "full"])
+
+    def test_bench_requires_a_working_flag_check(self):
+        path = conf({"models": [{"model": "m.basalt", "typo": 42}]})
+        with mock.patch("serve.config.engine_flags_of", return_value=None):
+            with self.assertRaisesRegex(ValueError, "--list-flags"):
+                bench_args(path, "basalt")
+        with mock.patch("serve.config.engine_flags_of", return_value={"--spec"}):
+            with self.assertRaisesRegex(ValueError, "--typo is not an engine flag"):
+                bench_args(path, "basalt")
+
     def test_line_comments_in_the_config(self):
         alias = 'https://example.test/a"//b\\'
         entry = json.dumps({"model": "m.basalt", "alias": alias})
         path = write('// whole line\n{"models": [\n  ' + entry + ' // "unfinished\n]} // end')
         (a, _, _, _), = model_settings(build_parser(), ["--config", path])
         self.assertEqual(a.alias, alias)
+
+    def test_utf8_bom_in_the_config(self):
+        cases = (
+            ("bom-plain.json", b'\xef\xbb\xbf{"version": 2, "models": [{"model": "m.basalt", "alias": "a"}]}', "a"),
+            ("bom-comment.json", b'\xef\xbb\xbf// header\n{"version": 2, "models": [{"model": "m.basalt", "alias": "b"}]}', "b"),
+        )
+        for name, raw, expected in cases:
+            with self.subTest(name=name):
+                path = Path(TMP.name) / name
+                path.write_bytes(raw)
+                (a, _, _, _), = model_settings(build_parser(), ["--config", str(path)])
+                self.assertEqual(a.alias, expected)
+        bad = '{"models": [// models\n@]}'
+        plain_path = Path(TMP.name) / "plain-bad.json"
+        bom_path = Path(TMP.name) / "bom-bad.json"
+        plain_path.write_bytes(bad.encode("utf-8"))
+        bom_path.write_bytes(b"\xef\xbb\xbf" + bad.encode("utf-8"))
+        with self.assertRaises(ValueError) as plain_err:
+            load_config_file(str(plain_path), build_parser())
+        with self.assertRaises(ValueError) as bom_err:
+            load_config_file(str(bom_path), build_parser())
+        self.assertEqual(str(bom_err.exception), str(plain_err.exception))
 
     def test_error_positions_after_comments(self):
         prefix, comment = '{"models": [', '// models'
@@ -188,6 +241,15 @@ class ConfigFile(unittest.TestCase):
         self.assertEqual(flag_value(qfile, "--max-running"), "4")
         self.assertEqual(flag_value(qfile, "--max-context"), "262144")     # every slot reaches the whole context
         self.assertEqual(flag_value(dfile, "--max-context"), "1048576")
+
+    def test_disk_write_queue_is_independent_of_disk_budget(self):
+        p = conf({"engine": {"conversation-cache-disk-mib": 32768, "conversation-cache-disk-queue-mib": 16384},
+                  "models": [{"model": "a.basalt"}, {"model": "b.basalt", "conversation-cache-disk-queue-mib": 0}]})
+        (_, _, inherited, _), (_, _, overridden, _) = model_settings(build_parser(), ["--config", p])
+        for words in (inherited, overridden):
+            self.assertEqual(flag_value(words, "--conversation-cache-disk-mib"), "32768")
+        self.assertEqual(flag_value(inherited, "--conversation-cache-disk-queue-mib"), "16384")
+        self.assertEqual(flag_value(overridden, "--conversation-cache-disk-queue-mib"), "0")
 
     def test_pool_max_running_per_card(self):
         # "16,8": one slot count per pool card; the rest of the server sees the largest, the replicas each their own
@@ -348,6 +410,10 @@ class ConfigFile(unittest.TestCase):
         check_engine_flags(["--anything", "1"], None, "x")      # no readable binary: unchecked
         with self.assertRaisesRegex(ValueError, "command line: --kvv is not an engine flag"):
             check_engine_flags(["--kv", "int8", "--kvv", "1"], known, "command line")
+        # a flag of a model the binary was built without (BASALT_MODELS) is named as such, not as unknown
+        with self.assertRaisesRegex(ValueError, "x: --kv-resident is for qwen4exp, qwen35, qwen35moe, which this engine "
+                                                "build left out"):
+            check_engine_flags(["--kv-resident", "40960"], known, "x")
 
     def test_list_values_become_words(self):
         engine = load_config_file(conf({"models": [{"model": "m"}], "engine": {
@@ -467,6 +533,14 @@ class Precedence(unittest.TestCase):
 class SamplingOptions(unittest.TestCase):
     """The sampling keys are server options: consumed here, never passed to the engine."""
 
+    def test_unfiltered_penalty(self):
+        from serve.config import unfiltered_penalty
+        defaults = {"temperature": 1, "repetition_penalty": 1.1, "penalty_last_n": 128, "top_k": -1}
+        self.assertTrue(unfiltered_penalty(defaults))
+        for change in (dict(top_k=40), dict(top_p=.95), dict(min_p=.1), dict(temperature=0),
+                       dict(repetition_penalty=1), dict(penalty_last_n=0)):
+            self.assertFalse(unfiltered_penalty({**defaults, **change}))
+
     def test_command_line_values(self):
         a, _, _, cli_words = parse(["--temperature", "0.8", "--top-k", "20", "--top-p=0.95", "--min-p", "0.05",
                                     "--presence-penalty", "0.5", "--frequency-penalty", "0.1",
@@ -551,6 +625,18 @@ class ThinkingBudget(unittest.TestCase):
         for bad in ("-1", "-3072", "lots", "1.5", ""):
             with self.subTest(value=bad), self.assertRaises(SystemExit):
                 parse(["--reasoning-budget-tokens", bad])
+
+    def test_reasoning_wrap_up_defaults_to_model_and_command_line_wins(self):
+        self.assertEqual(parse([])[0].reasoning_wrap_up, "model")
+        path = conf({"version": CONFIG_VERSION, "engine": {"reasoning-wrap-up": "bare"}, "models": [
+            {"model": "a.basalt"}, {"model": "b.basalt", "reasoning-wrap-up": "model"},
+        ]})
+        cli = ["--config", path]
+        self.assertEqual([a.reasoning_wrap_up for a, *_ in model_settings(build_parser(), cli)], ["bare", "model"])
+        self.assertEqual([a.reasoning_wrap_up for a, *_ in model_settings(build_parser(), cli + ["--reasoning-wrap-up", "model"])],
+                         ["model", "model"])
+        with self.assertRaises(SystemExit):
+            parse(["--reasoning-wrap-up", "unknown"])
 
 
 class SlotContext(unittest.TestCase):
@@ -750,12 +836,14 @@ class EveryOption(unittest.TestCase):
 
 class ApiKey(unittest.TestCase):
     def test_the_config_cannot_hold_a_key(self):
+        hint = r"api-key can't be set in a config file; pass --api-key or --api-key-file on the command line"
         for obj in ({"server": {"api-key": "k"}}, {"server": {"--api_key": "k"}}, {"server": {"API-KEY": "k"}},
-                    {"engine": {"api-key": "k"}}):
-            with self.assertRaisesRegex(ValueError, "api-key can't be set in a config file"):
+                    {"server": {"api-key-file": "k.txt"}}, {"engine": {"api-key": "k"}}):
+            with self.assertRaisesRegex(ValueError, hint):
                 load_config_file(conf({**obj, "models": [{"model": "m"}]}), build_parser())
-        with self.assertRaisesRegex(ValueError, "api-key can't be set in a config file"):
-            load_config_file(conf({"models": [{"model": "m", "api-key": "k"}]}), build_parser())
+        for key in ("api-key", "api-key-file"):
+            with self.assertRaisesRegex(ValueError, hint):
+                load_config_file(conf({"models": [{"model": "m", key: "k"}]}), build_parser())
 
     def test_a_network_host_from_the_config_starts_without_a_key(self):
         cfg = {"server": {"host": "0.0.0.0"}}
@@ -795,12 +883,10 @@ class Startup(unittest.TestCase):
         code, err = self.run_server({"models": [entry]}, "--mock-engine", "--api-key", "")
         self.assertEqual(code, 2)
         self.assertIn("--api-key is empty", err)
-        code, err = self.run_server({"models": [entry], "server": {"api-key": "k"}})
-        self.assertEqual(code, 2)
-        self.assertIn("api-key can't be set in a config file", err)
-        code, err = self.run_server({"models": [entry], "server": {"api-key-file": "k.txt"}})
-        self.assertEqual(code, 2)
-        self.assertIn("api-key can't be set in a config file", err)
+        for key, value in (("api-key", "k"), ("api-key-file", "k.txt")):
+            code, err = self.run_server({"models": [entry], "server": {key: value}})
+            self.assertEqual(code, 2)
+            self.assertIn("api-key can't be set in a config file; pass --api-key or --api-key-file on the command line", err)
         key_file = Path(TMP.name) / "key.txt"
         key_file.write_text("s3cret\n", encoding="utf-8")
         code, err = self.run_server({"models": [entry]}, "--mock-engine", "--api-key", "k", "--api-key-file", str(key_file))
@@ -852,6 +938,17 @@ class Startup(unittest.TestCase):
         self.assertNotIn("script_filter=", ProcessEngine.sampling_keys({}))
         with self.assertRaisesRegex(ValueError, "script_filter"):
             checked_sampling({"script_filter": "invalid"})
+
+    def test_peer_reserve_mib_list_and_scalar(self):
+        from serve.config import engine_words
+        self.assertEqual(engine_words("peer-reserve-mib", 450), ["--peer-reserve-mib", "450"])
+        self.assertEqual(engine_words("peer-reserve-mib", [450]), ["--peer-reserve-mib", "450"])
+        self.assertEqual(engine_words("peer-reserve-mib", [0, 0]), ["--peer-reserve-mib", "0,0"])
+        self.assertEqual(engine_words("peer-reserve-mib", "450,2600"), ["--peer-reserve-mib", "450,2600"])
+        self.assertEqual(engine_words("peer-reserve-mib", [450, 2600]), ["--peer-reserve-mib", "450,2600"])
+        for bad in ([], [-1, 450], [True, 450], ["450", 2600], [450.5, 2600]):
+            with self.assertRaises(ValueError):
+                engine_words("peer-reserve-mib", bad)
 
 
 if __name__ == "__main__":

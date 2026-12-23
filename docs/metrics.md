@@ -111,8 +111,8 @@ rate(basalt_preemptions_total[5m]) * 60
 
 How to read them:
 
-- Peak running at the slots, queue p95 growing, no KV refusals: the slots are the limit. More slots (`--batch`) serve
-  more at once if the KV fill leaves room.
+- Peak running at the slots, queue p95 growing, no KV refusals: the slots are the limit. More slots
+  (`--max-running`) serve more at once if the KV fill leaves room.
 - KV refusals, preemptions or a KV fill near 1 at the peaks: the KV cache is the limit. A shorter context, fewer slots or
   more VRAM for the KV (fewer experts on the card) moves it.
 - Neither: the server has headroom; a longer context or more slots fit the same traffic.

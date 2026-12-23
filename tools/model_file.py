@@ -25,8 +25,8 @@ import os
 import struct
 
 MAGIC = b"BASALTMF"
-VERSION = 3                                    # what a writer writes, one file or parts
-LEGACY_VERSION = 2                             # read too: a pack of one file, never parts
+VERSION = 3                                    # what a writer writes for a pack in parts
+LEGACY_VERSION = 2                             # what a writer writes for a pack of one file
 MIGRATION = "tools/migrations/basalt_v1_to_v2.py"
 SECTION_ALIGN = 2 << 20
 HEADER_BYTES = 64 << 10
@@ -69,10 +69,11 @@ def pack_id_of(table: list[tuple[str, int, int, int, bytes]]) -> bytes:
 def build_header(part: int, extra_parts: int, pack_id: bytes, file_bytes: int,
                  table: list[tuple[str, int, int, int, bytes]], later: list[int] = (), version: int | None = None) -> bytes:
     """The 64 KiB header of one file: `table` is (name, part, offset, bytes, sha256) of the sections it lists (every one
-    in part 1, its own in a later part); `later` the sizes of parts 2.. (part 1 only)."""
+    in part 1, its own in a later part); `later` the sizes of parts 2.. (part 1 only). A pack of one file is version 2,
+    byte for byte as before parts existed, so older engines read it; a pack in parts is version 3 in every file."""
     if len(table) > MAX_SECTIONS or HEADER.size + len(table) * ENTRY.size + len(later) * PART.size > HEADER_BYTES:
         raise ValueError("too many sections")
-    head = HEADER.pack(MAGIC, VERSION if version is None else version, len(table), file_bytes, part, extra_parts, b"\0" * 6, pack_id)
+    head = HEADER.pack(MAGIC, (VERSION if extra_parts else LEGACY_VERSION) if version is None else version, len(table), file_bytes, part, extra_parts, b"\0" * 6, pack_id)
     head += b"".join(ENTRY.pack(n.encode(), o, b, d, pt, b"\0" * 15) for n, pt, o, b, d in table)
     head += b"".join(PART.pack(n, pack_id) for n in later)
     return head + b"\0" * (HEADER_BYTES - len(head))
@@ -360,13 +361,13 @@ def _undo_header(head: bytes, src: str, msg: str) -> tuple[int, dict[str, tuple[
     return file_bytes, sections
 
 
-def _verify_range(path: str, off: int, size: int, digest: bytes) -> bool:
+def _verify_range(path: str, off: int, size: int, digest: bytes, chunk_bytes: int = COPY_CHUNK) -> bool:
     h = hashlib.sha256()
     with open(path, "rb") as f:
         f.seek(off)
         left = size
         while left > 0:
-            b = f.read(min(COPY_CHUNK, left))
+            b = f.read(min(chunk_bytes, left))
             if not b:
                 return False
             h.update(b)
@@ -455,10 +456,10 @@ class ModelFile:
             f.seek(off)
             return f.read(size)
 
-    def verify(self, name: str) -> bool:
+    def verify(self, name: str, chunk_bytes: int = COPY_CHUNK) -> bool:
         digest = self.sections[name][2]
         path, off, size = self.at(name)
-        return _verify_range(path, off, size, digest)
+        return _verify_range(path, off, size, digest, chunk_bytes)
 
 
 # ---------------------------------------------------------------------------------------------------------------- parts
@@ -650,7 +651,7 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
     of the later parts move out of the file's tail into their new files, chunk by chunk, and each chunk is read back
     from the disk and compared before the file is shortened past it. The head of the file stays where it is as part 1.
     A crash loses nothing: the journal NAME.split keeps what resumes the work (run it again), and a chunk is in the old
-    file or in a verified new one. Returns the files. Part 1 must hold the sections at the head of the file."""
+    file or in a verified new one. Returns the files. Sections in part 1 must stay at their original offsets."""
     folder = os.path.dirname(os.path.abspath(path))
     stem = stem_of(path)
     first = os.path.join(folder, stem + FIRST_SUFFIX)
@@ -684,12 +685,17 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
         glue = glue_names(ModelFile(path).read("meta"), info) if "meta" in info else set()
     plan = PartPlan(info, plan_parts([(e[0], e[2]) for e in entries], limit, glue))
     if len(plan.plan) == 1:
+        if file_bytes > limit:
+            raise ValueError(f"{path}: pack is {file_bytes} bytes, above the {limit}-byte limit. Use tools/resplit.py --out")
         return [path]
     paths = plan.paths(folder, stem)
     head_end = max((src_off[n_] + info[n_][0] for n_ in plan.plan[0]), default=HEADER_BYTES)
     moved = [n_ for names in plan.plan[1:] for n_ in names]
     if any(src_off[n_] < head_end for n_ in moved):
         raise ValueError(f"{path}: part 1's sections are not all before the others in the file; use tools/resplit.py --out")
+    for name in plan.plan[0]:
+        if plan.where[name][1] != src_off[name]:
+            raise ValueError(f"{path}: part 1 would move section {name}. Use tools/resplit.py --out")
     if not os.path.exists(journal):
         for p in paths[1:] + ([first] if first != path else []):
             if os.path.exists(p):
@@ -732,6 +738,9 @@ def split_in_place(path: str, limit: int, chunk: int = 256 << 20) -> list[str]:
                 src.truncate(cut)
                 _sync(src)
                 end = a
+        for k in range(1, len(paths)):
+            dsts[k].truncate(plan.sizes[k])
+            _sync(dsts[k])
         src.truncate(plan.sizes[0])
         _sync(src)
         src.seek(0)

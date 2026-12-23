@@ -152,7 +152,7 @@ inline float f16_round(float x) {
     // fcvt to half and back, in the FPCR's rounding mode (nearest even, which nothing in the engine changes)
     return vgetq_lane_f32(vcvt_f32_f16(vcvt_f16_f32(vdupq_n_f32(x))), 0);
 #elif defined(_MSC_VER)
-    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC)));
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
 #else
     return (float) (_Float16) x;
 #endif

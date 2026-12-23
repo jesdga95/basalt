@@ -31,23 +31,25 @@ namespace wg = basalt::kernels::wgemm;
 
 namespace {
 
-// A lane's buffers: `rows` tap rows (a commit's rows), lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
+// A lane's buffers: tap and scratch rows, lane 0's also a draft of `draft_rows` rows.  act: bf16 values, the
 // widest of a commit's packed taps and a draft's rows (its normed input, attention output and SwiGLU rows); kv: the K (and
 // V) rows kv_layers' layers take at once, or a draft's.
 struct LaneSize {
-    int64_t rows = 0, act = 0, kv = 0;
+    Dflash2Drafter::TapLayout taps;
+    int64_t act = 0, kv = 0;
 };
-LaneSize lane_size(const Dflash2Config& c, int64_t n_embd, int64_t rows, int64_t draft_rows) {
+LaneSize lane_size(const Dflash2Config& c, int64_t n_embd, Dflash2Drafter::TapLayout taps, int64_t draft_rows) {
     const int64_t NT = (int64_t) c.targets.size(), AQ = (int64_t) c.n_head * c.head_dim;
-    LaneSize z;
-    z.rows = rows;
+    LaneSize z{taps};
+    const int64_t rows = taps.scratch_rows;
     z.act = std::max(rows * NT * n_embd, draft_rows * std::max({n_embd, AQ, (int64_t) c.ff}));
     z.kv = std::max(draft_rows, std::min((int64_t) c.layers * rows, (int64_t) Dflash2Drafter::kTapRows));
     return z;
 }
-uint64_t lane_bytes(const Dflash2Config& c, int64_t n_embd, const LaneSize& z) {
+uint64_t lane_bytes(const Dflash2Config& c, int64_t n_embd, const LaneSize& z, bool mapped = false) {
     const int64_t NT = (int64_t) c.targets.size(), KV = (int64_t) c.n_kv * c.head_dim;
-    return (uint64_t) (z.rows * NT * n_embd * 4 + z.act * 2 + z.rows * n_embd * 4 + 2 * z.kv * KV * 4 + z.rows * 3 * 4);
+    const uint64_t taps_b = z.taps.device_bytes(NT * n_embd, mapped);
+    return taps_b + z.act * 2 + z.taps.scratch_rows * (n_embd + 3) * 4 + 2 * z.kv * KV * 4;
 }
 
 // An integer setting in int's range (a value outside it is refused, not truncated).
@@ -118,8 +120,10 @@ uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry&
     const uint64_t rings = (uint64_t) c.layers * 2 * cap * c.n_kv * c.head_dim * 2;   // session 0's; the others' come on use
     // the draft scratch for a block per batch slot
     const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), kBatchSlots);
-    const uint64_t taps = lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, std::max(window_rows, 1), rows)) +
-                          lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, kTapRows, 0));
+    // Plan for device fallback. After a successful mapping the cache sizes itself from actual free VRAM.
+    const int w = std::max(window_rows, 1);
+    const uint64_t taps = lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, {w, w}, rows)) +
+                          lane_bytes(c, g.n_embd, lane_size(c, g.n_embd, prompt_taps(), 0));
     const int64_t N = g.n_embd, AQ = (int64_t) c.n_head * c.head_dim, groups = N / c.conv_group;
     const uint64_t per_row = (uint64_t) (4 * N + 4 * groups + 3 * AQ + 3 * (int64_t) c.ff + c.rank + kernels::kLogprobStride) * 4 + 2 * N;
     // the solo draft's mask-token rows and candidate_path's pair scores
@@ -182,7 +186,8 @@ bool Dflash2Drafter::shortlist_selector(const uint16_t* pred, const uint16_t* su
 }
 
 bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
-                          int window_rows, std::string& err) {
+                          int window_rows, std::string& err, bool mapped_shared) {
+    mapped_shared_ = mapped_shared;
     if (!Dflash2Config::from_meta(meta, g, section.bytes, c_, err)) return false;
     vocab_ = vocab;
     const Json* tens = meta.get("dflash2")->get("tensors");
@@ -361,8 +366,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "dflash2: load failed on the device"; return false; }
     host.clear();
     host.shrink_to_fit();
-    // the rings: a window and a block past it, so a block's own cells never cover a position the window still reads
-    cap_ = c_.window + 64;
+    cap_ = ring_cells(c_);
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
     from_.assign(rings_.size(), 0);
     if (!rings_for(0, err)) return false;
@@ -370,22 +374,41 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     // the draft scratch: a block per batch slot (draft takes the first block's rows)
     const int RB = B * std::min(std::max(sessions, 1), kBatchSlots);
     rows_max_ = RB;
-    // lane 0: a window's rows and the drafts' (it holds the draft's activations and K/V rows); lane 1: a prompt chunk's
-    const LaneSize zs[2] = {lane_size(c_, N, std::max(window_rows, 1), RB), lane_size(c_, N, kTapRows, 0)};
+    // lane 0: a window's rows and the drafts' (it holds the draft's activations and K/V rows); lane 1: a prompt chunk's.
+    const int w = std::max(window_rows, 1);
+    const LaneSize zs[2] = {lane_size(c_, N, {w, w}, RB), lane_size(c_, N, prompt_taps(), 0)};
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         const LaneSize& z = zs[k];
-        ln.rows = (int) z.rows;
+        ln.rows = z.taps.rows;
+        ln.scratch_rows = z.taps.scratch_rows;
         ln.kv_rows = (int) z.kv;
-        ln.taps = (float*) dev((size_t) z.rows * NT * N * 4, ok);
-        // zeroed: the start's warm commit reads row 0 before any window has written the taps (solo.cpp)
-        if (ok && cudaMemset(ln.taps, 0, (size_t) z.rows * NT * N * 4) != cudaSuccess) ok = false;
+        const size_t tap_bytes = z.taps.device_bytes(NT * N);
+        if (k == 1) {
+            void* h = nullptr;
+            void* d = nullptr;
+            if (cudaHostAlloc(&h, tap_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess && d != nullptr) {
+                std::memset(h, 0, tap_bytes);
+                lane1_taps_host_ = h;
+                ln.taps = (float*) d;
+            } else {
+                if (h != nullptr) cudaFreeHost(h);
+                (void) cudaGetLastError();
+                ln.taps = (float*) dev(tap_bytes, ok);
+                if (ok && cudaMemset(ln.taps, 0, tap_bytes) != cudaSuccess) ok = false;
+            }
+        } else {
+            ln.taps = (float*) dev(tap_bytes, ok);
+            // zeroed: the start's warm commit reads row 0 before any window has written the taps (solo.cpp)
+            if (ok && cudaMemset(ln.taps, 0, tap_bytes) != cudaSuccess) ok = false;
+        }
         ln.act = dev((size_t) z.act * 2, ok);
-        ln.ctx = (float*) dev((size_t) z.rows * N * 4, ok);
+        ln.ctx = (float*) dev((size_t) ln.scratch_rows * N * 4, ok);
         ln.kb = (float*) dev((size_t) z.kv * KV * 4, ok);
         ln.vb = (float*) dev((size_t) z.kv * KV * 4, ok);
-        ln.pos3 = (int32_t*) dev((size_t) z.rows * 3 * 4, ok);
-        if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * z.rows * 3 * 4, cudaHostAllocDefault) != cudaSuccess)
+        ln.pos3 = (int32_t*) dev((size_t) ln.scratch_rows * 3 * 4, ok);
+        if (ok && cudaHostAlloc((void**) &ln.h_pos, (size_t) kStages * ln.scratch_rows * 3 * 4, cudaHostAllocDefault) != cudaSuccess)
             ok = false;
     }
     act_ = lane_[0].act;
@@ -395,6 +418,7 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     if (ok && cudaStreamCreateWithFlags(&own_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     if (ok && cudaStreamCreateWithFlags(&early_, cudaStreamNonBlocking) != cudaSuccess) ok = false;
     if (ok && cudaEventCreateWithFlags(&early_done_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+    if (ok && mapped_shared_ && cudaEventCreateWithFlags(&lane0_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
     x_ = (float*) dev((size_t) RB * N * 4, ok);
     dyn_ = (float*) dev((size_t) RB * 4 * groups * 4, ok);
     q_ = (float*) dev((size_t) RB * AQ * 4, ok);
@@ -412,12 +436,41 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     lp_ = (float*) dev((size_t) RB * kernels::kLogprobStride * 4, ok);
     tok_ = (int32_t*) dev((size_t) (4 * RB + 64) * 4, ok);   // draft_batch: the tokens, then 3 positions a row
     picks_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
-    ids_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
     conf_ = (float*) dev((size_t) (RB + 64) * 4, ok);
-    solo_ids_ = (int32_t*) dev((size_t) (B - 1) * sizeof(int32_t), ok);
     const size_t q_cells = bank_offset(kBatchSlots + 1, B - 1, c_.top_k);
-    q_ids_ = (int32_t*) dev(q_cells * sizeof(int32_t), ok);
-    q_p_ = (float*) dev(q_cells * sizeof(float), ok);
+    if (!mapped_shared_) {
+        ids_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
+        solo_ids_ = (int32_t*) dev((size_t) (B - 1) * sizeof(int32_t), ok);
+        q_ids_ = (int32_t*) dev(q_cells * sizeof(int32_t), ok);
+        q_p_ = (float*) dev(q_cells * sizeof(float), ok);
+        ids_bank_[0] = ids_;
+        q_ids_bank_[0] = q_ids_;
+        q_p_bank_[0] = q_p_;
+    } else {
+        const size_t ids_bytes = (size_t) (RB + 64) * 4;
+        const size_t solo_bytes = (size_t) (B - 1) * sizeof(int32_t);
+        const size_t q_ids_bytes = q_cells * sizeof(int32_t);
+        const size_t q_p_bytes = q_cells * sizeof(float);
+        if (ok && (cudaHostAlloc(&solo_ids_host_, solo_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                   cudaHostGetDevicePointer((void**) &solo_ids_, solo_ids_host_, 0) != cudaSuccess)) {
+            ok = false;
+            (void) cudaGetLastError();
+        }
+        for (int b = 0; b < kOutBanks && ok; ++b) {
+            if (cudaHostAlloc(&ids_host_[b], ids_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(&q_ids_host_[b], q_ids_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostAlloc(&q_p_host_[b], q_p_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &ids_bank_[b], ids_host_[b], 0) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &q_ids_bank_[b], q_ids_host_[b], 0) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &q_p_bank_[b], q_p_host_[b], 0) != cudaSuccess) {
+                ok = false;
+                (void) cudaGetLastError();
+            }
+        }
+        ids_ = ids_bank_[0];
+        q_ids_ = q_ids_bank_[0];
+        q_p_ = q_p_bank_[0];
+    }
     d_draws_ = (kernels::CandidateDraw*) dev((size_t) kBatchSlots * sizeof(kernels::CandidateDraw), ok);
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
@@ -448,9 +501,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     for (int k = 0; k < 2; ++k) {
         Lane& ln = lane_[k];
         need_p = need_t = 0;
-        need(N * NT, {N}, ln.rows);
-        need(N, {KV, KV}, ln.rows);
-        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.rows);
+        need(N * NT, {N}, ln.scratch_rows);
+        need(N, {KV, KV}, ln.scratch_rows);
+        if (c_.layers > 1) need(N, {KV, KV, KV}, ln.scratch_rows);
         if (k == 0) {
             need(N, {4LL * groups}, RB);
             need(N, {AQ, KV, KV}, RB);
@@ -467,8 +520,10 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     }
     if (!ok) { err = "dflash2: out of device memory for its workspace"; return false; }
     for (int k = 0; k < 2; ++k) {
-        const uint64_t bytes = lane_bytes(c_, N, zs[k]) + (lane_[k].ws.partial_floats + lane_[k].ws.tickets_n) * 4;
-        basalt::log::info("basalt dflash2", "lane %d: %d tap rows, %.1f MiB on the device", k, lane_[k].rows,
+        const bool mapped = k == 1 && lane1_taps_host_ != nullptr;
+        const uint64_t bytes = lane_bytes(c_, N, zs[k], mapped) + (lane_[k].ws.partial_floats + lane_[k].ws.tickets_n) * 4;
+        basalt::log::info("basalt dflash2", "lane %d: %d tap rows (%d scratch, %s taps), %.1f MiB on the device",
+                          k, lane_[k].rows, lane_[k].scratch_rows, mapped ? "mapped host" : "device",
                           (double) bytes / 1048576.0);
     }
     // the block's input rows: the anchor (set per draft), then the mask token

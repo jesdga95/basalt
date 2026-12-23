@@ -130,20 +130,31 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
         disk_figures = &df;
     }
     basalt::protocol::emit_text(basalt::protocol::conversation_line(conversations->size(), conversations->bytes(),
-                                                                    conversations->evictions(), parking_refusals.total(),
-                                                                    restored, restored_ms, disk_figures));
+                                                                    conversations->retained_bytes(),
+                                                                    conversations->evictions(), conversations->dropped(),
+                                                                    parking_refusals.total(),
+                                                                    restored, restored_ms, disk_figures,
+                                                                    (long long) (conversations->locked_bytes() >> 20),
+                                                                    (long long) (conversations->lock_skipped_bytes() >> 20), &park_figures));
 }
 
-bool Runtime::capture_admit(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
-    uint64_t guard_floor = 0;
-    const bool guard_ok = basalt::platform::ram_guard_level(nullptr, &guard_floor) == basalt::platform::RamLevel::Ok;
-    const basalt::core::Admission a = basalt::core::conversation_admission(
-        guard_ok, guard_floor, basalt::core::conversation_available_memory(), need, floor);
+bool Runtime::capture_admit(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict) {
+    uint64_t guard_avail = 0, sample_guard_floor = 0;
+    const bool guard_ok =
+        basalt::platform::ram_guard_level(&guard_avail, &sample_guard_floor) == basalt::platform::RamLevel::Ok;
+    uint64_t eff_guard_floor = sample_guard_floor;
+    if (eff_guard_floor == 0) (void) basalt::platform::ram_guard_level(nullptr, &eff_guard_floor);
+    const auto reading = basalt::core::conversation_memory_reading(floor);
+    const std::optional<uint64_t> avail = reading ? std::optional<uint64_t>(reading->available) : std::nullopt;
+    const uint64_t eff_floor = reading ? reading->floor : floor.host;
+    basalt::core::Admission a =
+        basalt::core::conversation_admission(guard_ok, eff_guard_floor, avail, need, eff_floor);
+    a.commit = reading && reading->commit;
     if (verdict) *verdict = a;
     return (bool) a;
 }
 
-bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core::Admission* verdict) {
+bool Runtime::capture_admit_shedding(uint64_t need, basalt::core::ConversationFloor floor, basalt::core::Admission* verdict) {
     basalt::core::Admission why;
     if (capture_admit(need, floor, &why)) return true;
     if (!conversations || why.check == basalt::core::AdmitCheck::NoTelemetry) {
@@ -151,16 +162,18 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
         return false;
     }
     (void) shed_park_pool();
+    (void) conversations->take_freed();
     basalt::platform::release_free_heap();
     if (capture_admit(need, floor, &why)) return true;
     // Physical-pressure eviction can also drop idle slots, but never the retained reuse buffers.
-    if (!why.may_admit_after_reclaim(conversations->evictable_bytes() + conversations->slot_bytes())) {
+    if (!why.may_admit_after_reclaim(conversations->evictable_bytes())) {
         if (verdict) *verdict = why;
         return false;
     }
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
+            (void) conversations->take_freed();
             basalt::platform::release_free_heap();
             return capture_admit(need, floor);
         },
@@ -178,8 +191,15 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor, basalt::core
     return capture_admit(need, floor, verdict);
 }
 
-uint64_t Runtime::untiered_park_floor() const {
-    return std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, basalt::platform::ram_reserve());
+basalt::core::ConversationFloor Runtime::untiered_park_floor() const {
+    return basalt::core::ConversationFloor::combine(
+        basalt::core::ConversationFloor::exact((uint64_t) o.conversation_cache_min_free_mib << 20),
+        basalt::core::ConversationFloor::from_reserve(basalt::platform::ram_reserve()));
+}
+
+basalt::core::ConversationFloor Runtime::guard_park_floor() const {
+    return basalt::core::ConversationFloor::from_reserve(
+        std::max<uint64_t>(guard_floor, basalt::platform::ram_reserve()));
 }
 
 size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
@@ -191,6 +211,7 @@ size_t Runtime::park_recycle_limit(std::optional<size_t> full_segments) {
 }
 
 void Runtime::refuse_parking(const basalt::core::Admission& why, const char* what, size_t tokens, uint64_t snapshot_bytes) {
+    park_figures.note(why);
     if (parking_refusals.refused()) {
         const bool ram = conversations && conversations->enabled();
         basalt::log::warn("basalt serve", "conversation cache: %s refused for %zu tokens (snapshot %llu MiB): %s; %s closed "
@@ -208,8 +229,8 @@ void Runtime::parking_admitted() {
                           (unsigned long long) parking_refusals.total());
 }
 
-bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, size_t tokens, uint64_t snapshot_bytes,
-                            bool shed) {
+bool Runtime::admit_parking(uint64_t need, basalt::core::ConversationFloor floor, const char* what, size_t tokens,
+                            uint64_t snapshot_bytes, bool shed) {
     basalt::core::Admission a;
     if ((shed ? capture_admit_shedding(need, floor, &a) : capture_admit(need, floor, &a))) {
         parking_admitted();
@@ -246,7 +267,29 @@ int Runtime::next_line_within(std::string& out, int ms) {
 bool Runtime::halted() {
     if (stop_req.load() || stdin_lost.load()) return true;
     if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
-    ram_stop.store(true);
+    std::lock_guard<std::mutex> lock(ram_stop_mu);
+    if (!ram_stop_reason.empty()) return true;
+    uint64_t avail = 0, floor = 0;
+    bool cgroup = false, commit = false;
+    basalt::platform::MemoryStalls stalls;
+    if (basalt::platform::ram_guard_level(&avail, &floor, &stalls, &cgroup, &commit) != basalt::platform::RamLevel::Critical) return false;
+    if (commit) {
+        ram_stop_reason = basalt::platform::commit_exhausted_message(": request stopped");
+        return true;
+    }
+    const basalt::platform::ProcessMemory pm = basalt::platform::process_memory();
+    const uint64_t footprint = (uint64_t) pm.footprint_mib << 20;
+    const uint64_t cache = (uint64_t) pm.file_cache_mib << 20;
+    const uint64_t rss = (uint64_t) pm.rss_mib << 20;
+    // Pages of the pack's mapped view grow the working set and its buffered reads grow the system file cache; neither
+    // shows in the private commit, so the larger of the two process growths plus the cache growth counts as ours.
+    const uint64_t priv_grew = ready_footprint > 0 && footprint > ready_footprint ? footprint - ready_footprint : 0;
+    const uint64_t rss_grew = ready_rss > 0 && rss > ready_rss ? rss - ready_rss : 0;
+    const uint64_t own = std::max(priv_grew, rss_grew) + (cache > ready_file_cache ? cache - ready_file_cache : 0);
+    const uint64_t ready_base = cgroup ? ready_cgroup_avail : ready_avail;
+    const uint64_t drop = ready_base > avail ? ready_base - avail : 0;
+    ram_stop_reason = basalt::platform::ram_stop_message(avail, floor, basalt::platform::ram_hard_floor(floor),
+                                                         stalls, drop > own ? drop - own : 0, own);
     return true;
 }
 
@@ -474,9 +517,10 @@ int Runtime::init_protocol() {
         in_cv.notify_one();
     });
 
-    // a request also stops when the RAM guard judges the RAM critical; `ram_stop` keeps that it did, so the request
-    // ends on an error instead of a cancel
-    ram_stop.store(false);
+    {
+        std::lock_guard<std::mutex> lock(ram_stop_mu);
+        ram_stop_reason.clear();
+    }
 
     after_input_start();
     return 0;

@@ -519,6 +519,9 @@ void Tokenizer::build_literals(LiteralSet& set, const std::vector<Literal>& all)
         set.by_first[f].push_back(i);
     }
     if (set.distinct_first != 1) set.single_first = -1;
+    for (const auto& lit : set.lits)
+        for (size_t j = 1; j < lit.text.size(); ++j)
+            if (set.first[(uint8_t) lit.text[j]]) { set.may_overlap = true; return; }
 }
 
 int32_t Tokenizer::find_merge(int32_t left, int32_t right, uint32_t& rank) const {
@@ -870,14 +873,27 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         // the next position at which a literal starts
         size_t at = scan;
         const Literal* hit = nullptr;
-        while (at < n) {
+        // An ignored match starting in a plain span can mask a later start beyond the
+        // span only if literals can overlap. Keep the original scan for such vocabularies.
+        size_t limit = n;
+        if (!set.may_overlap) {
+            while (plain_idx < plain_count && plain_spans[plain_idx].end <= at) ++plain_idx;
+            if (plain_idx < plain_count) {
+                if (plain_spans[plain_idx].begin <= at) {
+                    scan = plain_spans[plain_idx++].end;
+                    continue;
+                }
+                limit = std::min(n, plain_spans[plain_idx].begin);
+            }
+        }
+        while (at < limit) {
             if (set.single_first >= 0) {
-                const void* f = std::memchr(text.data() + at, set.single_first, n - at);
-                if (f == nullptr) { at = n; break; }
+                const void* f = std::memchr(text.data() + at, set.single_first, limit - at);
+                if (f == nullptr) { at = limit; break; }
                 at = (size_t) ((const char*) f - text.data());
             } else {
-                while (at < n && !set.first[(uint8_t) text[at]]) ++at;
-                if (at >= n) break;
+                while (at < limit && !set.first[(uint8_t) text[at]]) ++at;
+                if (at >= limit) break;
             }
             for (uint32_t idx : set.by_first[(uint8_t) text[at]]) {
                 const Literal& lit = set.lits[idx];
@@ -889,7 +905,7 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
             if (hit != nullptr) break;
             ++at;
         }
-        if (hit == nullptr) break;
+        if (hit == nullptr) { scan = limit; continue; }
         const size_t end = at + hit->text.size();
         bool inside = false;
         while (plain_idx < plain_count && plain_spans[plain_idx].end <= at) ++plain_idx;

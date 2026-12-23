@@ -37,8 +37,9 @@ def serves_basalt(host: str, port: int) -> bool:
     """Whether what listens on host:port is a Basalt server: its /health says `"service": "basalt"` (also while it starts, 503)."""
     target = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
     url = f"http://[{target}]:{port}/health" if ":" in target else f"http://{target}:{port}/health"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(url, timeout=2) as r:
+        with opener.open(url, timeout=2) as r:
             body = r.read(1 << 16)
     except urllib.error.HTTPError as e:
         body = e.read(1 << 16)
@@ -66,15 +67,27 @@ def locked_versions(lock_text: str) -> dict[str, str]:
     return {d["name"]: versions.get(d["name"], "") for d in project.get("dependencies", [])}
 
 
-def package_problem(wanted: dict[str, str], installed) -> str | None:
+def externally_managed() -> bool:
+    """True for an interpreter whose packages the system's package manager installs: a Python with PEP 668's
+    EXTERNALLY-MANAGED marker, run outside a virtual environment. `uv sync` does not change its packages, and the
+    distribution picks their versions."""
+    import sysconfig
+    if sys.prefix != sys.base_prefix:
+        return False
+    stdlib = sysconfig.get_path("stdlib")
+    return bool(stdlib) and os.path.isfile(os.path.join(stdlib, "EXTERNALLY-MANAGED"))
+
+
+def package_problem(wanted: dict[str, str], installed, managed: bool = False) -> str | None:
     """One line for every locked package that is missing or at another version, or None. `installed(name)` is the
-    version installed, None when the package is not."""
+    version installed, None when the package is not. For an externally managed interpreter (`managed`) only a missing
+    package is a problem, and the fix is the system's package manager."""
     missing, other = [], []
     for name, version in sorted(wanted.items()):
         have = installed(name)
         if have is None:
             missing.append(name)
-        elif version and have != version:
+        elif version and have != version and not managed:
             other.append(f"{name} {have} (uv.lock: {version})")
     if not missing and not other:
         return None
@@ -83,7 +96,9 @@ def package_problem(wanted: dict[str, str], installed) -> str | None:
         parts.append("lacks " + ", ".join(missing))
     if other:
         parts.append("has " + ", ".join(other))
-    return f"the Python environment of {sys.executable} {' and '.join(parts)}: {sync_fix()}"
+    fix = ("install them with the system's package manager (the interpreter is externally managed), or name another "
+           "with --python" if managed else sync_fix())
+    return f"the Python environment of {sys.executable} {' and '.join(parts)}: {fix}"
 
 
 def installed_version(name: str) -> str | None:
@@ -104,7 +119,7 @@ def environment_problems() -> list[str]:
         wanted = locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return [f"{ROOT / 'uv.lock'} cannot be read ({e}): download Basalt again"]
-    line = package_problem(wanted, installed_version)
+    line = package_problem(wanted, installed_version, managed=externally_managed())
     return [line] if line else []
 
 
@@ -114,7 +129,8 @@ Check = tuple[str, bool, str]               # (id, ok, text)
 def settings_checks(argv: list[str]) -> list[Check]:
     """The model files and listeners, read the way the server reads them, one check per line."""
     from serve.config import build_parser, model_settings
-    from serve.server import check_listener, check_web_listener, model_file_problems
+    from serve.server import check_listener, check_web_listener
+    from serve.start_checks import model_file_problems
     ap = build_parser()
     config = ap.parse_known_args(argv)[0].config
     if config and not os.path.isfile(config):
@@ -128,18 +144,21 @@ def settings_checks(argv: list[str]) -> list[Check]:
     if not checks:
         checks = [("model", True, f"model: {m.model}") for m, *_rest in settings if m.model]
     a = settings[0][0]
-    try:
-        check_listener(a.host, a.port, "--port")
-    except ValueError as e:
-        checks.append(("port", False, str(e)))
-    except OSError as e:
-        if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
-            checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
-        else:
-            checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
-                                          "or give another with --port N"))
+    if a.listen_fd is not None:                         # the socket is passed in at start: no port to bind
+        checks.append(("port", True, f"--listen-fd {a.listen_fd}: the socket is passed in, no port is bound"))
     else:
-        checks.append(("port", True, f"port {a.port} on {a.host} is free"))
+        try:
+            check_listener(a.host, a.port, "--port")
+        except ValueError as e:
+            checks.append(("port", False, str(e)))
+        except OSError as e:
+            if serves_basalt(a.host, a.port):           # a Basalt server already runs there: the port is in the right hands
+                checks.append(("port", True, f"port {a.port} on {a.host}: this server"))
+            else:
+                checks.append(("port", False, f"port {a.port} on {a.host} is not free ({e.strerror or e}): stop what holds it, "
+                                              "or give another with --port N"))
+        else:
+            checks.append(("port", True, f"port {a.port} on {a.host} is free"))
     try:
         web_host = check_web_listener(a)
     except ValueError as e:
@@ -190,7 +209,8 @@ def python_checks(argv: list[str], models_dir: str | None) -> tuple[list[dict], 
         add("python", False, line)
     disk = None
     if not problems:
-        add("python", True, f"Python {sys.version.split()[0]} ({sys.executable}) with the packages uv.lock pins")
+        packages = "the packages uv.lock names" if externally_managed() else "the packages uv.lock pins"
+        add("python", True, f"Python {sys.version.split()[0]} ({sys.executable}) with {packages}")
         try:
             for id_, ok, text in settings_checks(argv):
                 add(id_, ok, text)

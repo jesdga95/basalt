@@ -10,7 +10,7 @@
    the browser's language when a dictionary exists for it, else English.
    The top bar's "..." menu (topbar.js) lists one language per dictionary,
    named by its name field; BTI18N.setLang stores the choice and switches in place, with no reload: every dictionary is already
-   loaded, so it swaps the active one, sets <html lang>, re-applies the data-i18n markup and then tells each subscriber.
+   loaded, so it swaps the active one, sets <html lang> and <html dir>, re-applies the data-i18n markup and then tells each subscriber.
 
    The one "language changed" signal is BTI18N.onChange(fn): fn(code) runs after every switch, and returns an unsubscribe function.
    A module that builds markup from its own state subscribes once and redraws from that state (and its strings, read through t() at
@@ -27,7 +27,9 @@
 'use strict';
 (function () {
   var locales = window.BASALT_LOCALES || {};
-  var tags = { en: 'en-US', es: 'es-ES', it: 'it-IT', ko: 'ko-KR', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
+  var tags = { en: 'en-US', ar: 'ar-u-nu-latn', es: 'es-ES', fr: 'fr-FR', hu: 'hu-HU', it: 'it-IT', ko: 'ko-KR', ru: 'ru-RU', tr: 'tr-TR', zh: 'zh-CN' };
+  // right-to-left languages: <html dir> follows the language, and the page's stylesheet mirrors its layout under [dir="rtl"]
+  var rtl = { ar: true };
   var stored = localStorage.getItem('basalt-lang');
   var browser = (navigator.language || '').toLowerCase().split('-')[0];
   var lang = locales[stored] ? stored : locales[browser] ? browser : 'en';
@@ -65,6 +67,7 @@
       lang = code; dict = locales[code];
       window.BTI18N.lang = code; window.BTI18N.tag = tags[code];
       document.documentElement.lang = code;
+      document.documentElement.dir = rtl[code] ? 'rtl' : 'ltr';
       apply(document);
       listeners.slice().forEach(function (fn) {
         try { fn(code); } catch (e) { console.error(e); }
@@ -87,6 +90,7 @@
   }
 
   document.documentElement.lang = lang;
+  document.documentElement.dir = rtl[lang] ? 'rtl' : 'ltr';
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { apply(document); });
   else apply(document);
 })();

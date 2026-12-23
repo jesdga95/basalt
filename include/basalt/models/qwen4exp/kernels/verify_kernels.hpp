@@ -27,7 +27,7 @@ inline constexpr int kVerifyMaxT = 256;
 inline constexpr int kResidentPlanEntries = 2048;
 /// Rows of one window of a single sequence (a solo window, a batch window's segment, a commit's kept rows): the
 /// kernels with per-row registers and the GDN window kernels take this many.
-inline constexpr int kVerifySegMaxT = 8;
+inline constexpr int kVerifySegMaxT = 32;
 /// The most sequences (slots) a verifier keeps state for: a batch window holds at most kVerifyMaxT of their rows, so a round of
 /// more slots runs several windows (the rows of each are bitwise what they are alone).
 inline constexpr int kMaxBatchSlots = 64;
@@ -47,11 +47,24 @@ inline constexpr int kVerifyDmMaxRows = 32;
 /// rows of a window route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;
 static_assert(kVerifySegMaxT <= kDecMaxT, "a segment fits the GDN window kernels");
-/// The rows a verifier's windows take for `slots` slots: the shared batch-window rows of a whole draft window a slot, up to
-/// kVerifyMaxT (no slots: a solo verifier, `spec` rows); never fewer than `spec` or 2.
+/// The rows a verifier's windows take for `slots` slots: the shared batch-window rows of a slot's window (`spec`,
+/// at most kSegMaxT for the segmented kernels), up to kVerifyMaxT (no slots: a solo verifier, `spec` rows); never
+/// fewer than `spec` or 2.  A batch's total may sit above kSegMaxT; one slot's window may not.
 inline int verify_window_rows(int slots, int spec) {
-    const int r = slots > 0 ? basalt::model::batch_window_rows(slots, kVerifySegMaxT, kVerifyMaxT) : 0;
+    // a batch window's total may sit above one segment (the segmented kernels hold kSegMaxT rows a segment); each
+    // slot's window is its own (spec) rows, capped at kSegMaxT for the segmented kernels, so the default spec 8
+    // batch arena is slots x 8 rows as on main
+    const int per_slot = spec < 1 ? 1 : (spec > kSegMaxT ? kSegMaxT : spec);
+    const int r = slots > 1 ? basalt::model::batch_window_rows(slots, per_slot, kVerifyMaxT) : 0;
     return r > spec ? (r > 2 ? r : 2) : (spec > 2 ? spec : 2);
+}
+/// Rows of the widest single-sequence window the verifier submits for `slots` slots and `spec`: a slot run's
+/// windows arrive as segments (at most kSegMaxT), a solo or single-slot run the whole width (at most
+/// kVerifySegMaxT). The splits sized on one sequence's window - the head by vocabulary, the GDN mixer by key
+/// head, the streamed KV's residency - size on this, never the batch window's total.
+inline int solo_window_rows(int slots, int spec) {
+    const int s = spec < 1 ? 1 : spec;
+    return slots > 1 ? (s > kSegMaxT ? kSegMaxT : s) : (s > kVerifySegMaxT ? kVerifySegMaxT : s);
 }
 static_assert(kVerifyMaxT <= kDecBatchRows, "a batch window fits the batched GDN calls");
 
@@ -70,11 +83,12 @@ struct CommitCtl {
 void gdn_commit_begin(CommitCtl* ctl, const int32_t* epoch, uint32_t* begun, void* stream);
 /// gdn_commit_layers with its items claimed from the epoch's counter, so another grid can take items too.  Block 0
 /// publishes `pre` on entry: the work stream-ordered before this launch (the indexer and PLE commits) is complete.
-void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks = 32);
+void gdn_commit_layers_dyn(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks = 32,
+                           int max_n = basalt::kernels::kVerifySegMaxT);
 /// The first node of a verify window.  With the newest epoch not yet finished (its begin kernel has run: the host
 /// checks `begun` before launching the window) the blocks claim the epoch's remaining items, then wait until all are
 /// done and `pre` is published, and the epoch is marked finished; otherwise every block returns.
-void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks);
+void gdn_commit_finish(const GdnCommitLayers& a, CommitCtl* ctl, void* stream, int blocks, int max_n = basalt::kernels::kVerifySegMaxT);
 /// The newest epoch's commit of the layers in `a` (as gdn_commit_layers), its items claimed in order from the epoch's
 /// lazy counter: every item of the first `must_layers` not claimed yet, then further ones while *stop != stop_value
 /// (device word; null: none).  A launch after the epoch's earlier ones finds their items done.
@@ -93,7 +107,8 @@ struct GdnLazyPf {
     const unsigned long long* ptab = nullptr;
 };
 void gdn_commit_lazy(const GdnCommitLayers& a, CommitCtl* ctl, int must_layers, const uint32_t* stop,
-                     uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf = nullptr);
+                     uint32_t stop_value, void* stream, int blocks, const GdnLazyPf* pf = nullptr,
+                     int max_n = basalt::kernels::kVerifySegMaxT);
 /// The lazy counter of a new CommitCtl: nothing owed until the first begin kernel.
 bool gdn_commit_lazy_none(CommitCtl* ctl);
 /// gdn_conv_l2_multi over a segmented window: every row's conv from its own segment's history (hist_off floats past
@@ -115,7 +130,7 @@ struct GdnCommitSeg {
     int C = 0, h_k = 0, h_v = 0, n_layers = 0, n_rows = 0;
     int single_in_place = 0;   // a one-row segment's window wrote its state: its commit is the conv history alone
 };
-void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32);
+void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32, int max_n = kVerifySegMaxT);
 /// The PLE history of each row's slot as data: `slots[slot]` is that slot's history (`n` floats).  Gather: work row t =
 /// the slot's history; scatter: the slot's history = row (row0 + n_keep - 1) of `work` for each segment's first row
 /// (n_keep <= 0 leaves it).
@@ -123,7 +138,8 @@ void ple_hist_gather(float* work, float* const* slots, const SegRow* rows, int64
 void ple_hist_scatter(float* const* slots, const float* work, const SegRow* rows, int64_t n, int n_rows, void* stream);
 /// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
-                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
+                  float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream,
+                  int tile_rows = basalt::kernels::kVerifySegMaxT);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
@@ -188,8 +204,6 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream);
 /// Every routed expert is resident (slot = expert id): slot[i] = ids[i], dst[i] = i, *count = n.
 void ident_hits(const int32_t* ids, int n, int32_t* slot, int32_t* dst, int32_t* count, void* stream);
-/// dst row i = src row ids[i] (row_bytes each, multiple of 16), for n rows.
-void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int64_t n, uint8_t* dst, void* stream);
 /// ids[t] = table[ids[t]] for n entries (a subset index back to a token id).
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream);
 /// probs[t] = softmax(logits[t])[ids[t]] for n_rows rows of n_vocab (the probability of each row's argmax).

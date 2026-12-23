@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -63,6 +64,19 @@ class SleepyEngine(ProcessEngine):
 
 
 class IdleSleep(unittest.TestCase):
+    def test_idle_ram_refusal_leaves_the_unload_deadline_intact(self):
+        self.svc.idle_unload_s = 600
+        self.svc.last_request_at = time.time() - 330
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            result = self.svc.sleep(idle_for=300, fits=lambda: "not enough RAM")
+        self.assertEqual(result, "no ram")
+        self.assertIn("600 s of inactivity", said.getvalue())
+        self.assertEqual(self.svc.unload(idle_for=600), "busy")
+        self.svc.last_request_at -= 300
+        self.assertEqual(self.svc.unload(idle_for=600), "unloaded")
+        self.assertTrue(self.engine.unloaded)
+
     def setUp(self):
         tok = ByteTokenizer()
         self.engine = SleepyEngine(tok)
@@ -222,6 +236,40 @@ class FailedWake(unittest.TestCase):
             with self.assertRaises(EngineDied):
                 engine.wake()
         self.assertEqual(engine.death_note(), f"waking the model failed ({why})")
+
+
+class RefusingEngine(SleepyEngine):
+    """SleepyEngine whose engine.sleep always refuses, counting every ask."""
+
+    def sleep(self, ram_check=None, timeout=120.0):
+        self.sleeps += 1
+        raise ValueError("driver said no")
+
+
+class IdleSleepRefusal(unittest.TestCase):
+    """An idle sleep the engine refused stays refused (87e35086c): the idle rounds after it answer without
+    asking again, and only a request in between re-arms the retry. Before it every idle round sent the engine
+    a SLEEP it would refuse and printed its warning again."""
+
+    def test_a_refused_idle_sleep_is_not_retried_until_the_next_request(self):
+        tok = ByteTokenizer()
+        engine = RefusingEngine(tok)
+        svc = Service(engine, tok, ChatTemplate.from_file(Path(__file__).resolve().parents[1] / "chat_template.jinja"))
+        svc.started_at -= 1.0                                                 # stay distinct from a same-tick time.time()
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")            # asked the engine, refused
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")            # answered without asking again
+        self.assertEqual(engine.sleeps, 1, "the second idle round asked the engine again")
+        warnings = [line for line in said.getvalue().splitlines() if "stays awake" in line]
+        self.assertEqual(len(warnings), 1, warnings)                          # warned once, not per round
+        svc.last_request_at = time.time()                                     # a request happened: retry once
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            self.assertEqual(svc.sleep(idle_for=0), "unsupported")
+        self.assertEqual(engine.sleeps, 2, "the sleep was never retried after the next request")
+        warnings = [line for line in said.getvalue().splitlines() if "stays awake" in line]
+        self.assertEqual(len(warnings), 1, warnings)
 
 
 class ProcessSleepRefusal(unittest.TestCase):

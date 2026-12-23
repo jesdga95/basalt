@@ -13,6 +13,11 @@ from __future__ import annotations
 OPENAPI = "3.1.0"
 
 
+# Why the server closed the thinking itself; absent when it ended on its own
+_WRAP_UP = {"type": "string", "enum": ["budget", "loop"],
+            "description": "why the server closed the thinking: the token budget, or a repeated token or code block"}
+
+
 def _ref(name: str) -> dict:
     return {"$ref": f"#/components/schemas/{name}"}
 
@@ -39,8 +44,11 @@ def _schemas() -> dict:
             "prompt_tokens": {"type": "integer"}, "completion_tokens": {"type": "integer"},
             "total_tokens": {"type": "integer"},
             "prompt_tokens_details": {"type": "object", "properties": {"cached_tokens": {"type": "integer"}}},
-            "completion_tokens_details": {"type": "object",
-                                          "properties": {"reasoning_tokens": {"type": "integer"}}}}},
+            "completion_tokens_details": {"type": "object", "properties": {"reasoning_tokens": {"type": "integer"},
+                                                                           "reasoning_wrap_up": _WRAP_UP}},
+            # /v1/responses reports the same counts under its own names
+            "output_tokens_details": {"type": "object", "properties": {"reasoning_tokens": {"type": "integer"},
+                                                                       "reasoning_wrap_up": _WRAP_UP}}}},
         "TextPart": text_part,
         "ImagePart": image_part,
         # anyOf, not oneOf: a text part matches the text variant and the permissive object alike, and oneOf would
@@ -118,6 +126,7 @@ def _schemas() -> dict:
                 "json_schema": {"type": "object"}},
                 "description": "`json_object` and `json_schema` are held to their schema by the engine's grammar"},
             "reasoning_effort": {"type": "string", "description": "the model's effort tiers, highest first in `/v1/models`' `reasoning.supported_efforts`; `none` or `minimal` leaves thinking off"},
+            "reasoning_budget_tokens": {"type": "integer", "description": "Thinking token limit. Omit to use the server settings. An explicit value of zero or less removes the thinking limit and opts out of the answer reserve."},
             "thinking": {"type": "boolean", "description": "Basalt's own: the thinking switch a request names"},
             "thinking_temperature": {"type": "number", "description": "Basalt's own: the thinking block's sampling"},
             "session_id": {"type": "string", "description": "Basalt's own: the conversation the request continues"},
@@ -157,13 +166,13 @@ def _schemas() -> dict:
             "model": {"type": "string"},
             "input": {"oneOf": [{"type": "string"}, {"type": "array", "items": _ref("ResponsesInputItem")}]},
             "instructions": {"type": "string"},
-            "stream": {"type": "boolean", "description": "the reply as server-sent events of typed `response.*` events; a reasoning item's thinking rides `reasoning_text` and, unless `reasoning.summary` is `none`, the `reasoning_summary` channel"},
+            "stream": {"type": "boolean", "description": "the reply as server-sent events of typed `response.*` events; a reasoning item's thinking rides one channel: `reasoning_summary_text` when `reasoning.summary` asks for a summary, else `reasoning_text`"},
             "stream_options": {"type": "object"},
             "tools": {"type": "array", "items": _ref("Tool")},
             "tool_choice": {"description": "as on Chat Completions"},
             "reasoning": {"type": "object", "properties": {
                 "effort": {"description": "the model's effort tiers; `none` leaves thinking off"},
-                "summary": {"type": "string", "description": "`auto`, `concise`, `detailed` or `none`; the summary channel carries the raw thinking whatever the level"}}},
+                "summary": {"type": ["string", "null"], "enum": ["auto", "concise", "detailed", "none", None], "description": "`auto`, `concise` or `detailed` sends the thinking only on the summary channel (the item's `summary`, the `response.reasoning_summary_*` events), the raw thinking whatever the level; omitted, `null` or `none` sends it only as `reasoning_text` (the item's `content`, the `response.reasoning_text.*` events)"}}},
             "text": {"type": "object", "properties": {"format": {"type": "object"}}},
             "max_output_tokens": {"type": "integer"},
             "include": {"type": "array", "items": {"type": "string"},
@@ -224,12 +233,14 @@ def _schemas() -> dict:
             "stop_reason": {"type": ["string", "null"]},
             "stop_sequence": {"type": ["string", "null"]},
             "usage": {"type": "object", "properties": {"input_tokens": {"type": "integer"},
-                                                       "output_tokens": {"type": "integer"}}}}},
+                                                       "output_tokens": {"type": "integer"},
+                                                       "reasoning_wrap_up": _WRAP_UP}}}},
         "Model": {"type": "object", "properties": {
             "id": {"type": "string"}, "object": {"const": "model"}, "created": {"type": "integer"},
             "owned_by": {"type": "string"}, "context_length": {"type": "integer"},
-            "reasoning": {"type": "object", "properties": {"supported_efforts": {"type": "array",
-                                                                                  "items": {"type": "string"}}}}}},
+            "reasoning": {"type": "object", "properties": {
+                "supported_efforts": {"type": "array", "items": {"type": "string"}},
+                "default_effort": {"type": ["string", "null"], "description": "the level a request naming no effort gets, one of supported_efforts; null for a model with no effort levels"}}}}},
         "ModelList": {"type": "object", "properties": {
             "object": {"const": "list"}, "data": {"type": "array", "items": _ref("Model")},
             "models": {"type": "array", "items": _ref("Model")}}},
@@ -247,6 +258,10 @@ def _schemas() -> dict:
         "ControlRequest": {"type": "object", "properties": {
             "model": {"type": "string", "description": "the model the control names; one loaded: any name"}},
             "additionalProperties": True},
+        "PauseRequest": {"type": "object", "properties": {
+            "unload": {"type": "boolean",
+                       "description": "unload loaded models too. Retry if busy while a request runs or waits"}},
+            "additionalProperties": False},
         "Health": {"type": "object", "properties": {
             "status": {"type": "string"}, "model": {"type": "string"}, "max_context": {"type": "integer"},
             "images": {"type": "boolean"}, "api_key": {"type": "boolean"}, "loaded": {"type": "boolean"},
@@ -327,6 +342,10 @@ def _paths() -> dict:
         "/v1/unload": {"post": post("Control", "unloadModel", "unload a model", "ControlRequest")},
         "/sleep": {"post": post("Control", "sleep", "put the server or a model to sleep", "ControlRequest")},
         "/wake": {"post": post("Control", "wake", "wake the server or a model", "ControlRequest")},
+        "/pause": {"post": post("Control", "pause", "pause the server: new requests are refused with 503 and "
+                                                    "Retry-After until POST /wake", "PauseRequest",
+                                {"requestBody": {"required": False,
+                                                 "content": {"application/json": {"schema": _ref("PauseRequest")}}}})},
         "/v1/vram": {"post": post("Control", "setVramReserve", "resize the VRAM reserve", "ControlRequest")},
         "/v1/trace": {"post": post("Control", "traceDump", "write the flight recorder's dump", "ControlRequest")},
         "/v1/cache/clear": {"post": post("Control", "clearCache", "empty the conversation cache", "ControlRequest")},
@@ -382,13 +401,19 @@ def docs_page(kind: str) -> str:
     if kind == "/docs":
         return _DOCS.format(
             title="Swagger UI",
-            head='<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css">',
+            head='<link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui.css" '
+                 'integrity="sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc" '
+                 'crossorigin="anonymous">',
             dom="swagger",
-            tail='<script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>\n'
+            tail='<script src="https://unpkg.com/swagger-ui-dist@5.36.0/swagger-ui-bundle.js" '
+                 'integrity="sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+" '
+                 'crossorigin="anonymous"></script>\n'
                  f'<script>SwaggerUIBundle({{url: {spec_url}, dom_id: "#swagger"}});</script>')
     return _DOCS.format(
         title="ReDoc",
         head="",
         dom="redoc",
-        tail='<script src="https://unpkg.com/redoc@2/bundles/redoc.standalone.js"></script>\n'
+        tail='<script src="https://unpkg.com/redoc@2.5.4/bundles/redoc.standalone.js" '
+             'integrity="sha384-w447zOpYfw/1Tv/5AK9NfHTlQIqE3RVR6KY62jCyy9zNDgO64cMwGGP1Fj0zJVf5" '
+             'crossorigin="anonymous"></script>\n'
              f'<script>Redoc.init({spec_url}, {{scrollingLimit: 600}}, document.getElementById("redoc"));</script>')

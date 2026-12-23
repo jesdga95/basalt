@@ -175,71 +175,6 @@ int main() {
         }
     }
 
-    // homes: a RAM shortfall puts homes on the main card, with or without a second card; RAM that takes the rest leaves
-    // the main card all copies
-    {
-        Homes h = plan_homes(384, 34, 0, 305, -1);
-        CHECK(h.main == 34 && h.peer == 0 && h.ram == 305 && h.file == 45);
-        h = plan_homes(384, 34, 0, 384, -1);
-        CHECK(h.main == 0 && h.peer == 0 && h.ram == 384 && h.file == 0);
-        h = plan_homes(384, 34, 46, 320, -1);
-        CHECK(h.main == 34 && h.peer == 46 && h.ram == 304 && h.file == 0);
-        h = plan_homes(384, 34, 46, 420, -1);
-        CHECK(h.main == 0 && h.peer == 46 && h.ram == 338 && h.file == 0);
-        h = plan_homes(384, 34, 46, 220, -1);
-        CHECK(h.main == 34 && h.peer == 46 && h.ram == 220 && h.file == 84);
-        h = plan_homes(384, 34, 500, 10, -1);
-        CHECK(h.main == 0 && h.peer == 384 && h.ram == 0 && h.file == 0);
-        // a shortfall of n places puts n experts in the file, never more
-        for (int n : {1, 2, 13}) {
-            h = plan_homes(384, 34, 46, 304 - n, -1);
-            CHECK(h.main == 34 && h.ram == 304 - n && h.file == n);
-            h = plan_homes(384, 34, 0, 350 - n, -1);
-            CHECK(h.main == 34 && h.file == n);
-        }
-        for (int mp : {0, 10, 80})
-            for (int pp : {0, 7, 46})
-                for (int rp : {0, 100, 384}) {
-                    h = plan_homes(384, mp, pp, rp, -1);
-                    CHECK(h.main + h.peer + h.ram + h.file == 384);
-                    CHECK(h.main >= 0 && h.peer >= 0 && h.ram >= 0 && h.file >= 0);
-                    // every rank has one place and the places hold what the plan says
-                    int n[4] = {0, 0, 0, 0};
-                    for (int r = 0; r < 384; ++r) ++n[(int) place_of_rank(h, 59, r)];
-                    CHECK(n[(int) Place::Main] == h.main && n[(int) Place::Peer] == h.peer &&
-                          n[(int) Place::Ram] == h.ram && n[(int) Place::File] == h.file);
-                }
-        // one card: the main card's homes head the order, then RAM and the file; RAM that takes all is the head when the
-        // main card holds copies; two cards: the copies' head stays in RAM ahead of the second card
-        h = plan_homes(384, 34, 0, 305, -1);
-        CHECK(place_of_rank(h, 59, 33) == Place::Main && place_of_rank(h, 59, 34) == Place::Ram && place_of_rank(h, 59, 338) == Place::Ram &&
-              place_of_rank(h, 59, 339) == Place::File);
-        h = plan_homes(384, 34, 0, 384, -1);
-        CHECK(place_of_rank(h, 59, 0) == Place::Ram && place_of_rank(h, 59, 383) == Place::Ram);
-        h = plan_homes(384, 34, 46, 420, -1);
-        CHECK(place_of_rank(h, 59, 58) == Place::Ram && place_of_rank(h, 59, 59) == Place::Peer && place_of_rank(h, 59, 105) == Place::Ram);
-        h = plan_homes(384, 34, 46, 320, -1);
-        CHECK(place_of_rank(h, 59, 33) == Place::Main && place_of_rank(h, 59, 34) == Place::Peer && place_of_rank(h, 59, 80) == Place::Ram);
-    }
-
-    // the machine's capacity decides homes against copies-only: the same live free RAM, different results
-    {
-        Homes h = plan_homes(384, 22, 46, 338, 345);   // fits, but not twice over: homes, the live room fills the rest
-        CHECK(h.main == 22 && h.ram == 316 && h.file == 0);
-        h = plan_homes(384, 22, 46, 330, 345);         // the live room moves RAM and the file, never the placement
-        CHECK(h.main == 22 && h.ram == 316 && h.file == 0);
-        h = plan_homes(384, 22, 46, 310, 345);
-        CHECK(h.main == 22 && h.ram == 310 && h.file == 6);
-        h = plan_homes(384, 22, 46, 338, 360);         // room for the second card's rest and the homes again: copies only
-        CHECK(h.main == 0 && h.ram == 338 && h.file == 0);
-        h = plan_homes(384, 22, 46, 330, 1000);        // other programs hold RAM now: a short tier, not homes
-        CHECK(h.main == 0 && h.ram == 330 && h.file == 8);
-        h = plan_homes(384, 34, 0, 384, 400);          // one card
-        CHECK(h.main == 34 && h.ram == 350 && h.file == 0);
-        h = plan_homes(384, 34, 0, 384, 418);
-        CHECK(h.main == 0 && h.ram == 384);
-    }
-
     // promotion budget: copies come in pieces of at most kPieceBytes
     CHECK(pieces(7'300'000) == 7);
     CHECK(pieces(kPieceBytes) == 1);
@@ -330,6 +265,43 @@ int main() {
         CHECK(!holds_exact(12, 4, grow_slots(1000, room, 0, one, 4, 384, 12)));   // room for none: 4 of the 12
         CHECK(holds_exact(12, 4, grow_slots(3000, room, 0, one, 4, 384, 12)));    // room for 8: all 12
         CHECK(holds_exact(5, 8, 0));                                              // base alone above the count
+    }
+
+    // homes beside a prompt's staging of each expert they leave off the card: one reading sizes both, the most homes
+    // that fit with it; with no staging it is slots_beside
+    {
+        constexpr uint64_t one = 3000, per_off = 200, keep = 5000;
+        constexpr int64_t n = 128;
+        CHECK(homes_beside(100000, keep, one, 0, n) == slots_beside(100000, keep, one, n));
+        CHECK(homes_beside(1000000, keep, one, one, n) == 0);
+        CHECK(homes_beside(1000000, keep, one, per_off, 0) == 0);
+        for (uint64_t free_b = 0; free_b < keep + (uint64_t) n * one + 10000; free_b += 37) {
+            const uint64_t h = (uint64_t) homes_beside(free_b, keep, one, per_off, n);
+            CHECK(h <= (uint64_t) n);
+            if (h > 0) CHECK(h * one + ((uint64_t) n - h) * per_off + keep <= free_b);
+            if (h < (uint64_t) n) CHECK((h + 1) * one + ((uint64_t) n - h - 1) * per_off + keep > free_b);
+        }
+        // #2120: the plan reads 64 more free than the tier. With the plan's staging as a fixed reserve the tier places a
+        // home fewer than that staging assumes; sized from the tier's reading, the staging holds what its homes leave off
+        const uint64_t plan_free = keep + (uint64_t) n * per_off + 50 * (one - per_off) + 10, tier_free = plan_free - 64;
+        const int64_t h_plan = homes_beside(plan_free, keep, one, per_off, n);
+        CHECK(h_plan == 50);
+        CHECK(slots_beside(tier_free, keep + (uint64_t) (n - h_plan) * per_off, one, n) == h_plan - 1);
+        const int64_t h = homes_beside(tier_free, keep, one, per_off, n);
+        CHECK(h == 49 && tier_free - (uint64_t) h * one - keep >= (uint64_t) (n - h) * per_off);
+        // On unified memory a carve moves homes to RAM and each adds its staging. Counted in the homes' bytes, the carve
+        // takes enough homes for the RAM slots; with the start's staging as a fixed reserve it takes one too few
+        const uint64_t ram_one = 1000, gpu_res = 5000, ram_res = 1000;
+        const int start = 50, want = 2, min_main = 6;
+        auto commit = [&](int k) { return (uint64_t) k * one + (uint64_t) (n - k) * per_off; };
+        const uint64_t need = unified_ram_need_avail(ram_res, ram_one, want);
+        const uint64_t host = commit(start) + gpu_res + need - 2950;   // short by less than a home, more than its net
+        const int old_carve = unified_carve_homes(host, start, one, ram_one, gpu_res + (uint64_t) (n - start) * per_off,
+                                                  ram_res, want, min_main);
+        CHECK(old_carve == 1 && unified_ram_available_bytes(host, commit(start - old_carve), gpu_res) < need);
+        const int c = unified_carve_homes_by_bytes(host, start, commit, ram_one, gpu_res, ram_res, want, min_main);
+        CHECK(c == 2 && unified_ram_available_bytes(host, commit(start - c), gpu_res) >= need);
+        CHECK(unified_ram_available_bytes(host, commit(start - c + 1), gpu_res) < need);
     }
 
     // the admission threshold is a parameter: k uses admit, and the count starts over
@@ -566,7 +538,20 @@ int main() {
             split_by_bytes(std::vector<uint64_t>(2, rnd(9000000)), {card, card, card}, reserve, 384, h);
             CHECK(h == 0);
         }
-        // (f) optimal against brute force on seeded small cases
+        // (f) asymmetric peer reserves
+        {
+            const std::vector<uint64_t> lb(6, 100);
+            const std::vector<uint64_t> room = {1000, 1000};
+            int h_uniform = -1, h_per_peer = -1;
+            split_by_bytes(lb, room, 500, 10, h_uniform);
+            const PeerBlocks bp = split_by_bytes(lb, room, std::vector<uint64_t>{100, 500}, 10, h_per_peer);
+            CHECK(h_uniform == 1 && h_per_peer == 2 && bp.lo[0] == 0 && bp.hi[0] == 4 && bp.lo[1] == 4 && bp.hi[1] == 6);
+            int h_zero = -1, h_extra = -1;
+            split_by_bytes(lb, room, std::vector<uint64_t>{0, 0}, 10, h_zero);
+            split_by_bytes(lb, room, std::vector<uint64_t>{100, 500, 9999}, 10, h_extra);
+            CHECK(h_zero == 3 && h_extra == h_per_peer);
+        }
+        // (g) optimal against brute force on seeded small cases
         {
             uint64_t seed = 12345;
             auto next = [&seed] { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 33; };
@@ -867,6 +852,82 @@ int main() {
     CHECK(file_lookup(false, false));
     CHECK(file_lookup(true, true));
     CHECK(!file_lookup(true, false));
+
+    // the slot state a start keeps free beside the tier: one slot's for a tier that learns, every slot's for a frozen one,
+    // and one slot's in both when there is one slot
+    CHECK(slot_state_room(200, 1, false) == 200);
+    CHECK(slot_state_room(200, 1, true) == 200);
+    CHECK(slot_state_room(200, 8, false) == 200);
+    CHECK(slot_state_room(200, 8, true) == 1600);
+    CHECK(slot_state_room(200, 64, true) == 12800);
+    CHECK(slot_state_room(200, 0, true) == 200);
+
+    // lead copies: how many of a layer's copy slots take an expert the second card homes, around the RAM head, the places and the homes:
+    CHECK(lead_dup_in_layer(100, 106, 406, 208) == 0);    // fewer copy slots than the RAM head: all of them are the head
+    CHECK(lead_dup_in_layer(106, 106, 406, 208) == 0);    // exactly the head
+    CHECK(lead_dup_in_layer(107, 106, 406, 208) == 1);
+    CHECK(lead_dup_in_layer(208, 106, 406, 208) == 102);  // slots and places agree
+    CHECK(lead_dup_in_layer(285, 106, 406, 208) == 102);  // places bind
+    CHECK(lead_dup_in_layer(285, 106, 406, 400) == 179);  // slots bind
+    CHECK(lead_dup_in_layer(285, 106, 406, 50) == 0);     // places below the head
+    CHECK(lead_dup_in_layer(285, 106, 406, 0) == 0 && lead_dup_in_layer(285, 106, 406, -1) == 0);   // -1: a size given
+    CHECK(lead_dup_in_layer(500, 106, 100, 1 << 20) == 100);   // never more than the second card homes
+    // against the rule the load applies: a peer-homed rank below min(copy slots, places)
+    for (int ram : {1, 40, 106}) {
+        const Homes h = plan_homes(512, 0, 406, ram, 1 << 20);
+        for (int base : {0, 1, 39, 40, 41, 105, 106, 107, 148, 208, 285, 383, 512})
+            for (int places : {-1, 0, 1, 40, 106, 107, 150, 208, 285, 512, 1 << 20}) {
+                int want = 0;
+                for (int r = 0; r < 512; ++r)
+                    if (place_of_rank(h, base, r) == Place::Peer && r < std::min(base, places)) ++want;
+                CHECK(lead_dup_in_layer(base, h.ram, h.peer, places) == want);
+            }
+    }
+    // the estimate is the load's count: both sums equal the experts the card's slots take past the RAM head
+    {
+        const int base[] = {285, 285, 285, 255, 273, 261, 202, 196, 219, 166, 178, 166, 184, 172, 202,
+                            148, 196, 160, 214, 202, 190, 148, 160, 160, 166, 166, 196, 214, 383};
+        const Homes h = plan_homes(512, 0, 406, 106, 208);
+        int total = 0, check = 0;
+        for (int b : base) {
+            total += lead_dup_in_layer(b, h.ram, h.peer, 208);
+            check += std::max(0, std::min(b, 208) - h.ram);
+        }
+        CHECK(total == check);
+        // layers differ, so a uniform count (every layer at the widest) is not the load's count
+        CHECK(total < (int) (sizeof(base) / sizeof(base[0])) * 102);
+        // a layer with fewer slots than the head adds nothing
+        CHECK(lead_dup_in_layer(100, h.ram, h.peer, 208) + lead_dup_in_layer(285, h.ram, h.peer, 208) == 102);
+    }
+    // the free RAM bounds the duplicate: the most places whose bytes fit, from the head up to what is wanted
+    {
+        const int base[] = {285, 255, 202, 166, 383};
+        const auto bytes_for = [&](int places) {
+            uint64_t sum = 0;
+            for (int b : base) sum += (uint64_t) lead_dup_in_layer(b, 106, 406, places) * 3342336ull;
+            return sum;
+        };
+        CHECK(lead_places_fit(106, 208, 0, bytes_for) == 106);                         // no room: none
+        CHECK(lead_places_fit(106, 208, ~0ull, bytes_for) == 208);                     // room to spare: all wanted
+        CHECK(lead_places_fit(106, 208, bytes_for(150), bytes_for) == 150);            // exactly 150 places
+        CHECK(lead_places_fit(106, 208, bytes_for(150) - 1, bytes_for) == 149);        // a byte short: one fewer
+        CHECK(lead_places_fit(106, 208, bytes_for(208) + 1, bytes_for) == 208);
+        CHECK(lead_places_fit(106, 106, ~0ull, bytes_for) == 106);                     // nothing wanted past the head
+        CHECK(lead_places_fit(106, 50, ~0ull, bytes_for) == 106);                      // never below the head
+    }
+    // the seed and the restore stamp with the hottest newest, so a lend keeps the hottest and a take-back returns them first
+    {
+        const uint64_t top = 1000;
+        std::vector<uint64_t> st;
+        for (int64_t put = 0; put < 208; ++put) st.push_back(seed_stamp(top, put));
+        CHECK(st.front() == top && st.back() == top - 207);
+        for (size_t i = 1; i < st.size(); ++i) CHECK(st[i] < st[i - 1]);
+        std::vector<int> order(st.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return st[(size_t) a] > st[(size_t) b]; });
+        for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == (int) i);   // newest first is rank order
+        CHECK(seed_stamp(3, 5) >= 1);   // never 0, which bulk_place reads as no stamp
+    }
 
     if (g_fail) return 1;
     std::printf("tier_policy_test: ok\n");

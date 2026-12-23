@@ -4,7 +4,7 @@
     check_benchmarks.py [--fix] [DIR]       DIR is docs/community by default
 
 DIR holds preset.json and runs/<model slug>/<id>.json, one row per file. Every file must be in the house format, named
-by its content (the id of row_id) and in the folder of its model's slug, and no two files may hold the same setup.
+by its content and in the folder of its model's slug, and no two files may hold the same setup.
 --fix rewrites the files that are valid JSON in the house format, then validates.
 """
 import hashlib
@@ -13,6 +13,7 @@ import math
 import os
 import re
 import sys
+from fractions import Fraction
 
 REQUIRED = {"submitter", "date", "commit", "preset", "model", "gpus", "ram_gib", "os",
             "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps"}
@@ -21,13 +22,15 @@ TEST_TPS = tuple(f"decode_{t}_tps" for t in TESTS)
 TEST_ACCEPT = tuple(f"accept_{t}_pct" for t in TESTS)
 TEST_DRAFT = tuple(f"draft_len_{t}" for t in TESTS)
 OPTIONAL = {"notes", "cpu", "ram_gbps", "engine_args", "engine_version", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT}
-GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps"}
+GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps", "sm_mhz", "mem_mhz"}
+MAX_ENGINE_ARGS = 300
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 SYSTEMS = ("Linux", "Windows", "WSL2")
 MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "Qwen3.6-35B-A3B", "Qwen4-35B-A3B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini", "ERNIE-5.5-Flash",
-          "Gemma-4-26B-A4B", "Gemma-4-31B", "Gemma-4-12B", "GLM-5.3-Flash")   # the model names of src/program/model_registry.cpp (tools/test_model_registry.py compares)
+          "Gemma-4-26B-A4B", "Gemma-4-31B", "Gemma-4-12B", "GLM-5.3-Flash", "Mistral-5-Nano",
+          "Muse-Glimmer-1.5-30B")   # the model names of src/program/model_registry.cpp (tools/test_model_registry.py compares)
 KV_FORMATS = ("fp16", "int8", "nvfp4", "q4_0", "k8v4", "k8v5", "fp8+fp4", "fp8")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
 
 
@@ -71,6 +74,9 @@ def check_gpu(g, k, err):
         err(f"gpus[{k}].pcie must look like '5.0 x16'")
     if "h2d_gbps" in g and not is_pos(g["h2d_gbps"]):
         err(f"gpus[{k}].h2d_gbps must be a number > 0")
+    for key in ("sm_mhz", "mem_mhz"):
+        if key in g and (isinstance(g[key], bool) or not isinstance(g[key], int) or g[key] <= 0):
+            err(f"gpus[{k}].{key} must be an integer > 0")
 
 
 def check_row(r, err):
@@ -124,8 +130,10 @@ def check_row(r, err):
     for key in TEST_ACCEPT:
         if key in r and not (is_num(r[key]) and 0 <= r[key] <= 100):
             err(f"{key} must be a number from 0 to 100")
-    if "engine_args" in r and not (is_text(r["engine_args"]) and len(r["engine_args"]) <= 300 and not CONTROL.search(r["engine_args"])):
-        err("engine_args must be a non-empty string of at most 300 characters, without control characters")
+    if "engine_args" in r and not (is_text(r["engine_args"]) and len(r["engine_args"]) <= MAX_ENGINE_ARGS and not CONTROL.search(r["engine_args"])):
+        err(f"engine_args must be a non-empty string of at most {MAX_ENGINE_ARGS} characters, without control characters")
+    elif "engine_args" in r and isinstance(r.get("gpus"), list):
+        check_gpu_args(r["engine_args"], len(r["gpus"]), err)
     if "ram_gbps" in r and not is_pos(r["ram_gbps"]):
         err("ram_gbps must be a number > 0")
     if "cpu" in r and not (is_text(r["cpu"]) and len(r["cpu"]) <= 80 and not CONTROL.search(r["cpu"])):
@@ -145,7 +153,7 @@ def check_row(r, err):
 ROW_ORDER = ("submitter", "date", "commit", "engine_version", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
              "quant", "kv", "prefill_16k_tps", "prefill_64k_tps", "decode_tps", *TEST_TPS, *TEST_ACCEPT, *TEST_DRAFT,
              "engine_args", "notes")
-GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps")
+GPU_ORDER = ("name", "vram_gib", "power_w", "pcie", "h2d_gbps", "sm_mhz", "mem_mhz")
 RUNS_DIR = "runs"
 PRESET_FILE = "preset.json"
 DEFAULT_DIR = "docs/community"
@@ -182,11 +190,80 @@ def model_slug(model):
     return lower_ascii(model)
 
 
-def row_id(row):
-    """The file name (without .json) of a run: the first ID_LEN hex digits of the sha256 of the setup the "same setup"
-    rule compares, taken as exact values: the submitter in ASCII lower case, model, quant, cpu, ram_gib, os and every
-    GPU's name, vram_gib and power_w. A field the row lacks is empty. The text hashed is a compact JSON array, numbers
-    as "%.0f" and strings quoted as json_quote in community_row.cpp does, so the bench computes the same id."""
+def engine_tokens(args):
+    """Keep a comma-separated card or share list together, including when the commas have spaces around them."""
+    tokens = []
+    for part in args.split():
+        # As in raw_gpu_layout in community_row.cpp, join only parts of a value, never a flag and its value.
+        if tokens and len(tokens) % 2 == 0 and (tokens[-1].endswith(",") or part.startswith(",")):
+            tokens[-1] += part
+        else:
+            tokens.append(part)
+    return tokens
+
+
+def share_ratio(csv):
+    """Return the exact integer ratio in card order, or None for an invalid list of positive decimal weights."""
+    if len(csv) > MAX_ENGINE_ARGS or "," not in csv:
+        return None
+    values = csv.split(",")
+    # Bound exponents before expanding them, using the same positive finite range as the engine.
+    if not all(re.fullmatch(r"\+?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", s)
+               and 0 < float(s) < math.inf for s in values):
+        return None
+    parts = [Fraction(s) for s in values]
+    unit = math.lcm(*(v.denominator for v in parts))
+    weights = [v.numerator * (unit // v.denominator) for v in parts]
+    if min(weights) / sum(weights) == 0:
+        return None
+    divisor = math.gcd(*weights)
+    return ",".join(str(w // divisor) for w in weights)
+
+
+GPU_FLAGS = {"--gpu": re.compile(r"[0-9]{1,4}(,[0-9]{1,4})*").fullmatch,
+             "--gpu-mode": re.compile("peer|split|tensor").fullmatch, "--gpu-share": share_ratio}
+
+
+def check_gpu_args(args, count, err):
+    """Older runs can omit GPU flags. Each flag present must describe the recorded list of cards."""
+    tokens = engine_tokens(args)
+    flags = {}
+    for i in range(0, len(tokens), 2):
+        key = tokens[i]
+        if key not in GPU_FLAGS:
+            continue
+        if key in flags:
+            return err(f"engine_args repeats {key}")
+        if i + 1 == len(tokens) or not GPU_FLAGS[key](tokens[i + 1]):
+            return err(f"engine_args has a missing or invalid value for {key}")
+        flags[key] = tokens[i + 1]
+    if "--gpu" in flags:
+        cards = flags["--gpu"].split(",")
+        if len(cards) != count or len(set(map(int, cards))) != count:
+            err("--gpu needs one distinct card number per entry in gpus")
+    if count < 2 and ("--gpu-mode" in flags or "--gpu-share" in flags):
+        err("--gpu-mode and --gpu-share need at least two cards in gpus")
+    if "--gpu-share" in flags and flags["--gpu-share"].count(",") + 1 != count:
+        err("--gpu-share needs one positive number per card in gpus")
+
+
+def raw_gpu_layout(row):
+    """The preset's mode and shares as recorded, without spaces around commas. Missing flags stay empty."""
+    args = row.get("engine_args")
+    tokens = engine_tokens(args) if isinstance(args, str) else []
+    flags = dict(zip(tokens[::2], tokens[1::2]))
+    return flags.get("--gpu-mode", ""), flags.get("--gpu-share", "")
+
+
+def gpu_layout(row):
+    mode, shares = raw_gpu_layout(row)
+    return mode, share_ratio(shares) or shares
+
+
+def row_id(row, *, layout=None):
+    """The first ID_LEN hex digits of the sha256 of the setup, including the GPU layout when specified.
+    The text hashed is a compact JSON array, numbers as "%.0f" and strings quoted as json_quote in community_row.cpp
+    does, so the bench computes the same id."""
     def q(v):
         return json.dumps(v if isinstance(v, str) else "", ensure_ascii=False)
 
@@ -198,19 +275,30 @@ def row_id(row):
     parts = [q(lower_ascii(sub) if isinstance(sub, str) else ""), q(row.get("model")), q(row.get("quant")), q(row.get("cpu")),
              n(row.get("ram_gib")), q(row.get("os")),
              "[" + ",".join(f"[{q(g.get('name'))},{n(g.get('vram_gib'))},{n(g.get('power_w'))}]" for g in gpus) + "]"]
+    if layout is None:
+        layout = gpu_layout(row)
+    if any(layout):
+        parts.extend(q(value) for value in layout)
     text = "[" + ",".join(parts) + "]"
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:ID_LEN]
 
 
-def run_path(row):
-    """<model slug>/<id>.json, relative to the runs folder."""
-    return f"{model_slug(row['model'])}/{row_id(row)}.json"
+def run_path(row, *, layout=None):
+    """<model slug>/<id>.json for a new file, relative to the runs folder."""
+    return f"{model_slug(row['model'])}/{row_id(row, layout=layout)}.json"
+
+
+def matches_run_path(row, path, *, allow_legacy=True):
+    """Existing runs can have an id made without a layout or with the original, unreduced weights."""
+    if path == run_path(row):
+        return True
+    return allow_legacy and (path == run_path(row, layout=("", "")) or path == run_path(row, layout=raw_gpu_layout(row)))
 
 
 def same_setup(a, b):
     """True when two rows are one setup: submitter (ASCII case-insensitive), model, quant, every GPU (name, vram_gib,
-    power_w, in order), cpu, ram_gib and os all match. A field missing from either row matches; kv is not compared (the
-    preset fixes it and only the engine version changes it)."""
+    power_w, in order), cpu, ram_gib, os and GPU layout all match. Missing hardware fields match. An unspecified
+    layout matches only another unspecified layout. The preset fixes kv, so it is not compared."""
     def eq(x, y):
         if x is None or y is None:
             return True
@@ -221,6 +309,8 @@ def same_setup(a, b):
     if isinstance(sa, str) and isinstance(sb, str):
         sa, sb = lower_ascii(sa), lower_ascii(sb)
     if not all(eq(x, y) for x, y in ((sa, sb), *((a.get(k), b.get(k)) for k in ("model", "quant", "cpu", "ram_gib", "os")))):
+        return False
+    if gpu_layout(a) != gpu_layout(b):
         return False
     ga, gb = a.get("gpus"), b.get("gpus")
     if isinstance(ga, list) and isinstance(gb, list):
@@ -278,9 +368,8 @@ def check_file(rel, text, err):
     for p in problems:
         err(p)
     if not problems:
-        want = run_path(row)
-        if rel.split("/", 1)[1] != want:
-            err(f"the file belongs at {RUNS_DIR}/{want} (the model's folder and the id of its setup)")
+        if not matches_run_path(row, rel.split("/", 1)[1]):
+            err(f"the file belongs at {RUNS_DIR}/{run_path(row)} (the model's folder and the id of its setup)")
     if text != canonical_row(row):
         err(f"not in the house format; run: {FIX_HINT}")
     return row
@@ -320,8 +409,7 @@ def check_dir(root, fix=False):
                 problems.append(f"{PRESET_FILE}: not in the house format; run: {FIX_HINT}")
     except (OSError, ValueError) as e:
         problems.append(f"{PRESET_FILE}: {e}")
-    # one run per setup: the same submitter, model, quant and hardware (a missing field matches, so a row from before
-    # a field existed still collides with the same setup that has it). Only rows of one submitter and model can match.
+    # Only rows of one submitter and model can match.
     buckets = {}
     for rel, row in rows:
         if isinstance(row.get("submitter"), str):

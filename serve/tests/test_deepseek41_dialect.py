@@ -175,6 +175,68 @@ class Parse(unittest.TestCase):
     def test_empty_reasoning(self):
         self.all_splits("</think>answer", True, ("", "answer", []))
 
+    def test_empty_close_before_reasoning(self):
+        self.all_splits("</think>draft</think>answer", True, ("draft", "answer", []))
+        self.all_splits("</think></think>answer", True, ("", "answer", []))
+        self.all_splits("</think>answer</thi", True, ("", "answer</thi", []))
+        p = DeepseekParser()
+        for ch in "</think>draft":
+            self.assertEqual(p.feed(ch), [])
+        self.assertEqual([(e.kind, e.text) for e in p.feed("</think>answer")],
+                         [("reasoning", "draft"), ("content", "answer")])
+
+    def test_whitespace_only_reasoning_is_no_reasoning(self):
+        """Whitespace before the first close is not reasoning: the text after it is held like an empty close's."""
+        for lead in ("\n", " ", "\n\n", " \t\n"):
+            self.all_splits(lead + "</think>draft</think>answer", True, (lead + "draft", "answer", []))
+            self.all_splits(lead + "</think>answer", True, (lead, "answer", []))
+            self.all_splits(lead + "</think></think>answer", True, (lead, "answer", []))
+        p = DeepseekParser()
+        events = [e for ch in "\n</think>draft" for e in p.feed(ch)]
+        self.assertEqual([(e.kind, e.text) for e in events], [("reasoning", "\n")])   # the draft is not published
+        # nonempty reasoning is not held: its close ends the thinking, and a later tag is text
+        self.all_splits("\nthought</think>draft</think>answer", True, ("\nthought", "draft</think>answer", []))
+
+    def test_literal_tag_next_to_punctuation_stays_in_the_answer(self):
+        for answer in ("Use </think>.", "Use </think>, then stop", "Is it </think>?", "Call (see </think>)",
+                       "Use </think> now", "The tag </think> closes thinking."):
+            self.all_splits("</think>" + answer, True, ("", answer, []))
+
+    def test_spaced_delimiter_resolution(self):
+        """A space on both sides of the second close reads as a literal tag in the answer, with the text before it.
+        A space on one side only, or none, is a boundary. Pinned here because the marker cannot settle it."""
+        self.all_splits("</think>draft </think> answer", True, ("", "draft </think> answer", []))
+        self.all_splits("</think>draft </think>answer", True, ("draft ", "answer", []))
+        self.all_splits("</think>draft</think> answer", True, ("draft", " answer", []))
+        self.all_splits("</think>draft\n</think>\nanswer", True, ("draft\n", "\nanswer", []))
+        self.all_splits("</think>draft </think>", True, ("", "draft </think>", []))
+
+    def test_empty_close_does_not_publish_a_long_ambiguous_prefix(self):
+        p = DeepseekParser()
+        self.assertEqual(p.feed("</think>"), [])
+        for _ in range(1024):
+            self.assertEqual(p.feed("word "), [])
+        self.assertEqual([(e.kind, e.text) for e in p.feed("end</think>answer")],
+                         [("reasoning", "word " * 1024 + "end"), ("content", "answer")])
+
+    def test_empty_close_with_calls(self):
+        call = CALLS + invoke("f", x="</think>") + CALLS_END
+        for prefix, reason in (("", ""), ("draft</think>", "draft")):
+            self.all_splits("</think>" + prefix + "answer\n\n" + call, True,
+                            (reason, "answer", [("f", {"x": "</think>"})]))
+
+    def test_empty_close_literals_and_normal_streaming(self):
+        for answer in ('Use `</think>` here', 'Print "</think>"', 'Example: <think>x</think>',
+                       'The tag </think> closes thinking.', 'Use "</think>." to close'):
+            self.all_splits("</think>" + answer, True, ("", answer, []))
+        self.all_splits("text</think>answer", False, ("", "text</think>answer", []))
+        for thinking in (True, False):
+            p = DeepseekParser(thinking=thinking)
+            if thinking:
+                self.assertEqual(p.feed("draft")[0].kind, "reasoning")
+                self.assertEqual(p.feed("</think>"), [])
+            self.assertEqual(p.feed("answer")[0].text, "answer")
+
     def test_single_call_after_reasoning(self):
         text = "Let me check</think>\n\n" + CALLS + invoke("get_time", city="Tokyo") + CALLS_END
         self.all_splits(text, True, ("Let me check", "", [("get_time", {"city": "Tokyo"})]))
@@ -282,6 +344,14 @@ class Parse(unittest.TestCase):
         self.assertEqual([(c.name, c.arguments) for c in calls],
                          [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in ref["tool_calls"]])
 
+    def test_parameter_without_invoke_is_neither_a_call_nor_answer_text(self):
+        broken = CALLS + '<｜DSML｜ parameter name="code">private</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n'
+        for text, expected in ((broken, ""), (broken + CALLS_END + "After.", "After.")):
+            for cuts in ([], list(range(1, len(text)))):
+                result = parse(text, False, cuts, tools=[{"name": "run"}])
+                self.assertEqual(result, ("", expected, [], []))
+        self.assertEqual(parse(broken, False)[1], broken)
+
     def test_malformed_invoke_does_not_stall_or_drop_tail(self):
         # malformed parameter tag inside invoke recovers cleanly and preserves trailing text
         bad_param = CALLS + '<｜DSML｜ invoke name="f">\n<｜DSML｜ parameter name="x">1</｜DSML｜ parameter>\nHello after.'
@@ -373,6 +443,42 @@ class Seam(unittest.TestCase):
         tok = ST.Tokenizer(["a", lit, "b"], [], token_types=[1, 4, 1])
         self.assertEqual(tok.token_bytes(1), lit.encode("utf-8"))
         self.assertEqual(tok.decode([0, 1, 2]), "a" + lit + "b")
+
+    def test_empty_close_on_messages_stream(self):
+        import threading
+        from serve.api.anthropic import anthropic_events
+        from serve.engine.mock import MockEngine
+        from serve.frontend import anthropic_to_messages
+        from serve.service import Service
+        from serve.util.text import ByteTokenizer
+
+        class DsTok(ByteTokenizer):
+            SPECIALS = ByteTokenizer.SPECIALS + [EOS]
+
+        for reply, want in (("</think>draft</think>answer", [("thinking", "draft"), ("text", "answer")]),
+                            ("</think>answer", [("text", "answer")])):
+            tok, d = DsTok(), DeepSeek41()
+            eng = MockEngine(tok, reply, max_context=4096)
+            eng.scripts = [tok.encode(reply + EOS, parse_special=True)]
+            eng.script = eng.scripts[0]
+            svc = Service(eng, tok, d.template(""), dialect=d)
+            svc.reasoning_effort = "none"
+            req = {"messages": [{"role": "user", "content": "hi"}], "output_config": {"effort": "high"},
+                   "stream": True, "max_tokens": 256}
+            messages, tools, kw = anthropic_to_messages(req)
+            ids, thinking, cap = svc.prepare(messages, tools, kw, req["max_tokens"])
+            self.assertTrue(thinking)
+            blocks = []
+            for item in anthropic_events(svc, req, ids, thinking, tools, cap, threading.Event()):
+                if not item:
+                    continue
+                event, data = item
+                if event == "content_block_start":
+                    blocks.append((data["content_block"]["type"], ""))
+                elif event == "content_block_delta":
+                    kind, text = blocks[data["index"]]
+                    blocks[data["index"]] = (kind, text + data["delta"][kind])
+            self.assertEqual(blocks, want)
 
     def test_text_prompt_forced_call_includes_nothink_lead(self):
         from serve.engine.mock import MockEngine

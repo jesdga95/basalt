@@ -1,6 +1,7 @@
 // tests/program/prefix_anchor_test.cpp - a held conversation met against a prompt: the model's own pieces stand for
 // the bytes the prompt spells (header-only, CPU).
 #include "program/serve/prefix_anchor.hpp"
+#include "basalt/core/conversation_cache.hpp"
 
 #include <climits>
 #include <cstdio>
@@ -41,6 +42,14 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
 }  // namespace
 
 int run_prefix_anchor_test() {
+    {
+        const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 6, 4, 5};
+        int64_t shared = -1;
+        const auto m = meet_held(prompt.data(), 5, held.data(), 4, true, bytes, &shared);
+        check(!m.held && shared == 2, "a refused continuation still reports its shared ID prefix");
+        meet_held(prompt.data(), 5, nullptr, 0, true, bytes, &shared);
+        check(shared == 0, "empty history clears the shared length");
+    }
     {   // the model wrote a, b; the prompt reads ab: the slot's ids stand for the prompt's
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 6};
         const HeldMeet m = meet(prompt, held);
@@ -117,7 +126,31 @@ int run_prefix_anchor_test() {
         for (int i = 0; i < (1 << 17) + 1; ++i) prompt.push_back(5);
         prompt[2] = 3;
         prompt.push_back(4);
-        check(meet(prompt, held).held == 0, "more than a reply's worth past the shared start: as it is");
+        check(meet(prompt, held).held == 0, "another conversation past any length: the bytes part, the prompt is as it is");
+    }
+    {   // the same bytes in other pieces at any length: a reply sent back, however long it is
+        const int64_t m = (1 << 17) + 1;
+        Ids held = {10, 11}, prompt = {10, 11};
+        for (int64_t i = 0; i < m; ++i) held.push_back(7);       // the model's newline pairs: 2m bytes
+        for (int64_t i = 0; i < 2 * m; ++i) prompt.push_back(5); // the tokenizer's single newlines
+        prompt.push_back(4);
+        const HeldMeet r = meet(prompt, held);
+        check(r.held == 2 + m && r.resume == 2 + 2 * m && r.respelled(), "a reply of any length past the shared start keeps the held ids");
+        prompt.pop_back();
+        check(meet(prompt, held).held == 0, "the held ids ending at the prompt's end leave no prompt token to start a window");
+    }
+    {   // A fork shares an earlier respelled turn checkpoint, even when the live conversation goes on differently.
+        const Ids live = {10, 11, 1, 2, 13, 6, 13, 1, 1};
+        basalt::core::ConversationCheckpoint turn;
+        turn.ids = {10, 11, 1, 2, 13, 6};
+        const Ids prompt = {10, 11, 3, 13, 6, 13, 2, 4};
+        check(meet(prompt, live).held == 0, "a fork: the live ids past the fork do not meet");
+        check(basalt::core::conversation_prefix(turn, prompt, {}) == 0, "unrespelled, the fork misses the turn checkpoint");
+        const HeldMeet m = meet(prompt, turn.ids);
+        check(m.held == 6 && m.resume == 5 && m.respelled(), "the turn checkpoint before the fork meets it");
+        Ids out;
+        splice_held(turn.ids.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(basalt::core::conversation_prefix(turn, out, {}) == 6, "respelled, the fork resumes at the turn checkpoint");
     }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};
@@ -136,6 +169,56 @@ int run_prefix_anchor_test() {
         check(cover({3, 4, 5}, {1, 2}) == 0, "another conversation covers nothing");
         check(cover({10, 11, 1, 6, 5, 4}, {10, 11, 1, 2}, false) == 0, "without a tokenizer table only a whole prefix continues");
     }
+    {   // a conversation parked in the RAM cache with a reply in the model's pieces: the cache matches by ids, so the
+        // canonical prompt reaches it only through the root; respelled against the parked live ids it reaches them all
+        using basalt::core::ConversationCache;
+        using basalt::core::ConversationCheckpoint;
+        using basalt::core::SavedConversation;
+        const auto parked = [](const Ids& live, bool cvec) {
+            SavedConversation s;
+            s.live.ids = live;
+            s.live.state_a.resize(64, 7);
+            s.cvec = cvec;
+            ConversationCheckpoint root;
+            root.source = ConversationCheckpoint::kRoot;
+            root.ids = {10, 11};
+            root.state_a.resize(64, 7);
+            ConversationCheckpoint turn;   // past the respelled reply, as a turn end is
+            turn.source = ConversationCheckpoint::kTurnEnd;
+            turn.ids = Ids(live.begin(), live.end() - 1);
+            turn.state_a.resize(64, 7);
+            s.checkpoints = {root, turn};
+            return s;
+        };
+        const Ids held = {10, 11, 1, 2, 4, 6, 6};          // the model wrote a, b; the client sends back ab
+        const Ids prompt = {10, 11, 3, 4, 6, 6, 5, 6};     // canonical: ab is one token
+        ConversationCache cache(1 << 20, 4);
+        cache.put(parked(held, true));
+        auto other = parked({10, 11, 1, 2, 4, 6, 6, 6}, false);   // another control-vector state: not a source
+        cache.put(std::move(other));
+        const auto before = cache.best(prompt, {}, true);
+        check(before.tokens == 2 && !before.live, "unrespelled, the parked conversation is reached only through its root");
+        int offered = 0;
+        HeldMeet m;
+        Ids from;
+        cache.each_live_ids(true, [&](const std::vector<int32_t>& ids) {
+            ++offered;
+            const HeldMeet k = meet(prompt, ids);
+            if (k.held > m.held) { m = k; from = ids; }
+        });
+        check(offered == 1, "each_live_ids offers only the entries of the wanted control-vector state");
+        check(m.held == 7 && m.resume == 6 && m.respelled(), "the parked live ids meet the canonical prompt");
+        Ids out;
+        splice_held(from.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        const auto after = cache.best(out, {}, true);
+        check(after.tokens == 7 && after.live, "respelled, the prompt reaches the parked conversation's live end");
+        SavedConversation pictured = parked({10, 11, 6, 6, 6}, true);   // another conversation, with a picture
+        pictured.live.imgs = {{2, 99}};
+        cache.put(std::move(pictured));
+        offered = 0;
+        cache.each_live_ids(true, [&](const std::vector<int32_t>&) { ++offered; });
+        check(offered == 1, "a parked conversation with pictures is not offered");
+    }
     constexpr int64_t ctx = 8 + 6 + 16;
     check(respell_cap(7, 6, 16, ctx + 1, false) == 16, "a longer prompt that leaves max_new room is taken");
     check(respell_cap(7, 6, 16, ctx, false) == 0, "a fixed answer that filled the context keeps the original prompt");
@@ -147,5 +230,18 @@ int run_prefix_anchor_test() {
     check(respell_cap(6, 6, 16, ctx, false) == 16, "the same length keeps the admitted cap");
     check(respell_cap(7, 6, LLONG_MAX, 1024, true) == 0, "a large cap does not overflow the fit check");
     check(respell_cap(7, 6, 1, 4, true) == 0, "the eight free context positions stay free");
+    {   // A longer parked spelling must not hide a shorter one that fits the admitted answer.
+        HeldMeet best;
+        int64_t cap = 0;
+        const HeldMeet live{101, 100, false}, parked{102, 100, false};
+        check(respell_offer(live, 262125, 10, 262144, false, -1, 262135, best, cap), "live spelling fits");
+        check(!respell_offer(parked, 262125, 10, 262144, false, -1, 262135, best, cap) && best.held == 101 && cap == 10,
+              "over-cap parked spelling leaves the qualified live spelling");
+        check(respell_offer(parked, 262125, 10, 262145, false, -1, 262135, best, cap) && best.held == 102 && cap == 10,
+              "the longer spelling wins when it fits");
+        const HeldMeet over{103, 100, false};   // grown 262128, one past the backed cells; the context leaves it room
+        check(!respell_offer(over, 262125, 10, 262200, false, -1, 262127, best, cap) && best.held == 102,
+              "a respell past the backed cells leaves the qualified one");
+    }
     return failures == 0 ? 0 : 1;
 }

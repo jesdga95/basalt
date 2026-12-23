@@ -102,7 +102,7 @@ class Parts(unittest.TestCase):
         files = self.cut()
         for f in files:
             self.assertEqual(M.HEADER.unpack_from(Path(f).read_bytes()[:M.HEADER_BYTES], 0)[1], 3)
-        self.assertEqual(M.HEADER.unpack_from(self.one.read_bytes()[:M.HEADER_BYTES], 0)[1], 3)   # one file too
+        self.assertEqual(M.HEADER.unpack_from(self.one.read_bytes()[:M.HEADER_BYTES], 0)[1], 2)   # one file: version 2 (#2872)
         raw2 = bytearray(self.one.read_bytes())
         raw2[8:12] = (2).to_bytes(4, "little")           # an existing version 2 pack still reads
         v2 = self.dir / "v2.basalt"
@@ -166,6 +166,32 @@ class Parts(unittest.TestCase):
             self.assertEqual(Path(a).read_bytes(), Path(b).read_bytes())
         self.check_sections(files[0])
 
+    def test_in_place_trailing_empty_section_matches_resplit(self):
+        limit = 7 * MIB
+        cases = (
+            ("only_empty", {"big": b"x" * (4 * MIB + 1), "empty": b""}),
+            ("tail_empty", {"big": b"x" * (4 * MIB + 1), "tail": b"hello", "empty": b""}),
+        )
+        for label, secs in cases:
+            with self.subTest(case=label):
+                case_dir = self.dir / label
+                src_dir, copy_dir, work_dir = case_dir / "src", case_dir / "copy", case_dir / "work"
+                src_dir.mkdir(parents=True)
+                copy_dir.mkdir()
+                work_dir.mkdir()
+                one = src_dir / "T.basalt"
+                write_pack(one, secs)
+                copy = M.resplit(str(one), str(copy_dir), limit)
+                mine = work_dir / "T.basalt"
+                mine.write_bytes(one.read_bytes())
+                files = M.split_in_place(str(mine), limit)
+                self.assertEqual([Path(f).name for f in files], ["T-01.basalt", "T-02.basalt"])
+                for a, b in zip(copy, files):
+                    self.assertEqual(Path(a).read_bytes(), Path(b).read_bytes())
+                m = M.ModelFile(files[0])
+                for name, data in secs.items():
+                    self.assertEqual(m.read(name), data)
+
     def test_in_place_small_chunks_and_resume_after_a_crash(self):
         copy = self.cut()
         mine = self.dir / "w" / "T.basalt"
@@ -187,6 +213,31 @@ class Parts(unittest.TestCase):
         files = M.split_in_place(str(mine), LIMIT, chunk=MIB)
         for a, b in zip(copy, files):
             self.assertEqual(Path(a).read_bytes(), Path(b).read_bytes())
+
+    def test_in_place_refuses_to_move_part_one_sections(self):
+        mine = self.dir / "appended.basalt"
+        meta = json.dumps({"padding": "x" * (6 * MIB)}).encode()
+        write_pack(mine, {"experts": b"e" * MIB, "meta": meta})
+        layer = self.dir / "mtp.raw"
+        layer.write_bytes(b"m" * (2 * MIB))
+        M.append_section(str(mine), "mtp", str(layer), meta, str(self.dir / "undo"))
+        original = mine.read_bytes()
+        original_files = set(self.dir.iterdir())
+        cases = ((9_500_000, r"part 1 would move section mtp.*--out", 2),
+                 (13 * MIB, r"above the .*byte limit.*--out", 1))
+        for limit, error, count in cases:
+            with self.subTest(limit=limit):
+                with self.assertRaisesRegex(ValueError, error):
+                    M.split_in_place(str(mine), limit)
+                self.assertEqual(set(self.dir.iterdir()), original_files)
+                self.assertEqual(mine.read_bytes(), original)
+                self.assertEqual(M.verify_all(str(mine)), [])
+
+                with tempfile.TemporaryDirectory() as copied:
+                    files = M.resplit(str(mine), copied, limit)
+                    self.assertEqual(len(files), count)
+                    self.assertTrue(all(Path(path).stat().st_size <= limit for path in files))
+                    self.assertEqual(M.verify_all(files[0]), [])
 
     def test_in_place_refuses_a_mismatched_readback(self):
         mine = self.dir / "w" / "T.basalt"

@@ -908,7 +908,8 @@ void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, in
     for (int t0 = 0; t0 < nt; t0 += 8) {
         const int k = nt - t0 < 8 ? nt - t0 : 8;
         const block_q8_0* y[8];
-        for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
+        // k is at most 8; the second bound lets an LTO build see that y holds the copy
+        for (int t = 0; t < k && t < 8; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
         switch (k) {
             case 1: iq4nl_rows<4, 1>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 2: iq4nl_rows<2, 2>(w, row_bytes, n, y, out + t0, r0, r1); break;
