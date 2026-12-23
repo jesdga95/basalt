@@ -54,5 +54,34 @@ int main() {
     CHECK(!tp_ram_fits(36 * mib, 0, staging - 1, staging, reserve, err));
     CHECK(!tp_ram_fits(36 * mib, 0, staging + 1, staging, reserve, err));
     CHECK(tp_ram_fits(36 * mib, 0, basalt::core::plan_reserve(reserve) + 37 * mib, 0, reserve, err));
+    CHECK(!tp_ram_fits(36 * mib, 0, exact - 1, staging, reserve, err, true));
+    CHECK(err.find("off-card") != std::string::npos);
+
+    // Homes mode: only off-card experts (+2 swap spares per dynamic shared layer, 0 for fully resident MTP) count.
+    struct FakeLayer { uint64_t blob_bytes; };
+    std::vector<FakeLayer> layers(29, FakeLayer{3 * mib});
+    TpSlotSplit hs;
+    hs.counts[0].assign(28, 100);
+    hs.counts[1].assign(28, 120);
+    hs.mtp_n[0] = 256;
+    hs.mtp_n[1] = 256;
+    std::vector<int64_t> ram_used, ram_cap;
+    std::vector<uint8_t> has_spare;
+    auto pad2m = [](uint64_t b) { return (b + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20); };
+    const uint64_t dyn_bytes = tp_homes_ram_bytes(layers, 512, hs, true, pad2m, &ram_used, &ram_cap, &has_spare);
+    CHECK(ram_used.size() == 29 && ram_used[0] == 292 && ram_cap[0] == 294 && has_spare[0] == 1);
+    CHECK(ram_used[28] == 0 && ram_cap[28] == 0 && has_spare[28] == 0);
+    const uint64_t expect_dyn = 28ull * pad2m(294ull * 3 * mib);
+    CHECK(dyn_bytes == expect_dyn);
+
+    const uint64_t frz_bytes = tp_homes_ram_bytes(layers, 512, hs, false, pad2m, &ram_used, &ram_cap, &has_spare);
+    CHECK(ram_cap[0] == 292 && has_spare[0] == 0);
+    CHECK(frz_bytes == 28ull * pad2m(292ull * 3 * mib));
+
+    // A layer with zero VRAM slots needs no swap spares even in dynamic mode.
+    hs.counts[0][0] = 0;
+    hs.counts[1][0] = 0;
+    (void) tp_homes_ram_bytes(layers, 512, hs, true, pad2m, &ram_used, &ram_cap, &has_spare);
+    CHECK(ram_used[0] == 512 && ram_cap[0] == 512 && has_spare[0] == 0);
     std::puts("tensor expert limits OK");
 }

@@ -42,7 +42,7 @@ inline bool tp_exact_slots(TpSlotSplit& sp, const int64_t avail[2], int main, in
 }
 
 inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uint64_t pending,
-                        uint64_t reserve, std::string& err) {
+                        uint64_t reserve, std::string& err, bool homes = false) {
     if (budget && bytes > budget) {
         err = "tensor mode needs " + std::to_string(bytes >> 20) + " MiB of expert RAM, above --resident-budget-gib";
         return false;
@@ -51,10 +51,56 @@ inline bool tp_ram_fits(uint64_t bytes, uint64_t budget, uint64_t available, uin
     const uint64_t remaining = available > pending ? available - pending : 0;
     const uint64_t tracking = core::pin_tracking_bytes(pending);
     if (remaining <= tracking || bytes > core::ram_tier_room(remaining - tracking, core::plan_reserve(reserve), true)) {
-        err = "tensor mode cannot pin the full expert store above the RAM reserve";
+        err = homes ? "tensor mode cannot pin the off-card expert store (" + std::to_string(bytes >> 20) +
+                          " MiB) above the RAM reserve"
+                    : "tensor mode cannot pin the full expert store above the RAM reserve";
         return false;
     }
     return true;
+}
+
+TpSlotSplit tp_split_slots(const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp, int fixed,
+                           const std::vector<float>& weights);
+
+// Shared slot planning helper used by both dry-run memory planning and TpExpertStore::open().
+inline bool tp_plan_split(TpSlotSplit& sp, const int64_t avail[2], int n_moe, int n_expert, int top_k, bool mtp,
+                          int expert_cache, int diag_tier_vram, const std::vector<float>& weights,
+                          uint64_t free_bytes, int vram_reserve_mib, std::string& err, int64_t short_out[2] = nullptr) {
+    if (short_out) short_out[0] = short_out[1] = -1;
+    if (expert_cache > 0)
+        return tp_exact_slots(sp, avail, n_moe, n_expert, mtp, expert_cache, diag_tier_vram, free_bytes,
+                              vram_reserve_mib, err);
+    sp = tp_split_slots(avail, n_moe, n_expert, top_k, mtp, diag_tier_vram, weights);
+    if (short_out) short_out[0] = sp.short_of[0], short_out[1] = sp.short_of[1];
+    return true;
+}
+
+// Per-layer pinned RAM slot counts and total padded bytes in homes mode: only off-card experts live in RAM, plus two
+// swap spares (one per card so promotions never race across cards) when a layer has experts both on-card and in RAM
+// and dynamic promotions are enabled.
+template <class LayerVec, class PadFn>
+inline uint64_t tp_homes_ram_bytes(const LayerVec& layers, int n_expert, const TpSlotSplit& sp, bool dynamic,
+                                   PadFn&& pad_fn,
+                                   std::vector<int64_t>* ram_used_out = nullptr,
+                                   std::vector<int64_t>* ram_cap_out = nullptr,
+                                   std::vector<uint8_t>* has_spare_out = nullptr) {
+    const size_t nl = layers.size();
+    const size_t n_moe = sp.counts[0].size();
+    if (ram_used_out) ram_used_out->assign(nl, 0);
+    if (ram_cap_out) ram_cap_out->assign(nl, 0);
+    if (has_spare_out) has_spare_out->assign(nl, 0);
+    uint64_t total = 0;
+    for (size_t l = 0; l < nl; ++l) {
+        const int64_t on_card = l < n_moe ? (sp.counts[0][l] + sp.counts[1][l]) : (sp.mtp_n[0] + sp.mtp_n[1]);
+        const int64_t off_card = std::max<int64_t>(0, (int64_t) n_expert - on_card);
+        const bool spare = dynamic && off_card > 0 && on_card > 0;
+        const int64_t cap = off_card + (spare ? 2 : 0);
+        if (ram_used_out) (*ram_used_out)[l] = off_card;
+        if (ram_cap_out) (*ram_cap_out)[l] = cap;
+        if (has_spare_out) (*has_spare_out)[l] = spare ? 1 : 0;
+        if (cap > 0) total += pad_fn(layers[l].blob_bytes * (uint64_t) cap);
+    }
+    return total;
 }
 
 }  // namespace basalt::models::mistral5
