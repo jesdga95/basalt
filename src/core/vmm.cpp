@@ -267,7 +267,7 @@ unsigned long long map_host(uint8_t* va, uint64_t bytes, bool* out_of_memory) {
         v.release(h);
         return 0;
     }
-    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, false);
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, false, nullptr);
     if (const CUresult r = v.set_access(p, (size_t) bytes, access.data(), access.size()); r != CUDA_SUCCESS) {
         if (out_of_memory) *out_of_memory = r == CUDA_ERROR_OUT_OF_MEMORY;
         basalt::log::warn("basalt memory", "host VMM cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,

@@ -306,7 +306,7 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     };
     // Async DMA prefetch of `[0 .. pos0)` raw host-VMM global KV behind intervening layers/GEMMs.
     const bool use_kv_prefetch = m.kv_host_vmm() && pos0 > 0 && !m.cut().split();
-    const uint64_t kv_keep = std::max<uint64_t>(256ull << 20, m.card_spare());
+    const uint64_t kv_keep = std::max<uint64_t>(256ull << 20, m.pool_spare(0));
     const auto ensure_kv_buf = [&](size_t need_bytes) -> bool {
         if (!use_kv_prefetch || need_bytes == 0) return false;
         if (need_bytes <= kv_cap_) return kv_k_ && kv_v_ && kv_copy_ && kv_ready_ && kv_done_;

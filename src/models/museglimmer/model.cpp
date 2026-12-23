@@ -562,7 +562,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (prompt_aliases_two(g, want, kv_)) {
                 kv_alias_prompt_ = true;
                 kv_stage_slots_ = 2;
-            } else if (one_conv_with(2) <= free_b) {
+            } else if (staging_fits(one_conv_with(2), free_b, floor_shape_.plan, kv_floor_)) {
                 kv_stage_slots_ = alloc_slots = 2;
             } else {
                 kv_alias_prompt_ = true;
@@ -793,7 +793,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     p.cards.push_back(c);
     p.host.available = ask.host_available;
-    if (kv_host_vmm) p.host.pinned += conv_host_bytes(g, want, kv);
+    if (kv_host_vmm) p.host.pinned += (uint64_t) n_sess * conv_host_bytes(g, want, kv);
 }
 
 uint64_t drafter_card_bytes(const Pack& pack) {

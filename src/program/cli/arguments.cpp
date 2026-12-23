@@ -290,13 +290,15 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
             o.kv_host_vmm = true;
             break;
         }
-        char* end = nullptr;
-        const long long n = std::strtoll(val.c_str(), &end, 10);
-        if (val.empty() || end == val.c_str() || *end != '\0' || n < 0) {
+        int64_t n = -1;
+        const char* const b = val.data();
+        const char* const e = b + val.size();
+        const auto [ptr, ec] = std::from_chars(b, e, n);
+        if (val.empty() || ec != std::errc{} || ptr != e || n < 0) {
             basalt::log::error("basalt", "--kv-resident needs a nonnegative integer or 'host' (got '%s')", val.c_str());
             return 2;
         }
-        o.kv_resident = (int64_t) n;
+        o.kv_resident = n;
         o.kv_host_vmm = false;
         break;
     }
