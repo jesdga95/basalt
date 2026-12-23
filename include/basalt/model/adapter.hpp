@@ -577,6 +577,10 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// True when encode_image/images_begin/images_done run on the encoder's own card and buffers (an offloaded encoder),
+    /// so the engine may run an ENC on a worker thread while decode windows continue. False: encode runs on the engine's
+    /// thread between windows (an encoder on the model's card or one sharing the prompt path's buffers).
+    virtual bool encode_on_worker() const { return false; }
     /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
     /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
     /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in

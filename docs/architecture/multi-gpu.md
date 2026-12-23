@@ -107,6 +107,13 @@ mode takes, is refused before the load and in `--gpu-plan`); the model states wh
 it (a split cut that fits is kept; without `gpu-share`, one that does not fit moves layers onto a card with room, and a
 part that still does not fit is refused with its numbers); the model's `*_open` places its part; both start lines print.
 
+Host VMM mappings for a RAM expert tier and its direct-staging ring are scoped to the model's cards (`ExpertTierSpec::gpus`):
+the access descriptors, cumulative pin budget (`host_vmm_pin_budget`) and mapped-VRAM limit
+(`min_mapped_vram`) cover only those cards, and each allocation is tracked per card when only one model card reads it.
+An extra host-mappable card visible to the process for an offloaded encoder or drafter is not a reader, so mapping the
+arena into it would consume that card's residency for nothing. With no card list, the helpers fall back to the previous
+behavior over the active host-mappable cards.
+
 ### What a model declares
 
 ```cpp
@@ -206,6 +213,11 @@ Model-specific peer behaviour worth knowing when extending:
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
   there after the main card's own taps, in their order, so the drafts are those of one card.
+- **Mistral 5** peer and `--vision-gpu N`: the in-engine encoder on card N keeps its weights, stream, cuBLAS handle and
+  picture region resident there and runs on a worker, so the main-card decode slots keep running during an encode (the
+  host-staged main-card path borrows tier slots and pins its weights in system memory). Its attention is a fused BF16 flash
+  pass over token-major Q/K/V, its rotary table is built once at stage, and `stage` warms the resident card's cuBLAS and
+  encoder kernels with one picture so the first request does not pay driver/kernel setup.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.
