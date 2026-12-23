@@ -205,7 +205,23 @@ Model-specific peer behaviour worth knowing when extending:
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs
-  there after the main card's own taps, in their order, so the drafts are those of one card.
+  there after the main card's own taps, in their order, so the drafts are those of one card. With `--drafter-gpu N` (one
+  card, no split) the DFlash 2 drafter instead runs on card N: its weights except the tap projection and selector, its
+  per-session rings, its context commits and block passes live there, while the target card keeps the tap projection, the
+  selector and the head. Cross-card rows, positions and drafts cross in pinned host staging ordered by events, with no
+  peer-access assumption, and the drafts stay bitwise the main-card run's. Batch windows keep their captured graph for the
+  body; the cross-device context commit runs outside the graph after each window. Window products plan by the main card's
+  SM count on both cards.
+- **Mistral 5** peer and `--vision-gpu N`: the in-engine encoder on card N keeps its weights, stream, cuBLAS handle and
+  picture region resident there and runs on a worker, so the main-card decode slots keep running during an encode (the
+  host-staged main-card path borrows tier slots and pins its weights in system memory). Its attention is a fused BF16 flash
+  pass over token-major Q/K/V, its rotary table is built once at stage, and `stage` warms the resident card's cuBLAS and
+  encoder kernels with one picture so the first request does not pay driver/kernel setup.
+- **Muse Glimmer** `--vision-gpu N` (one card, no split): the image encoder runs on card N: its streams, cuBLAS handle,
+  picture region, tower weights and first MLP's BF16 cache stay resident in that card's VRAM, releasing their pinned
+  host copy, while the main-card streaming path stays for vision on the main card. An encode runs on a worker beside the
+  decode slots and checks its own card's room; cuBLAS picks device-specific algorithms, so the encoded rows are
+  equivalent across cards, not bitwise.
 - **Inkling** peer: spilled experts live on the peer's VRAM only, with host copies only for the layers the peer
   prefill arena holds; `core::PeerExperts` computes those pairs beside the CPU pool in decode, and a prompt layer's
   rows with a pair on the peer go to a second lane whose partial sums come back.

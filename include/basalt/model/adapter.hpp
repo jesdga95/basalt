@@ -101,6 +101,7 @@ struct LoadRequest {
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    int vision_device = -1;           ///< --vision-gpu: the CUDA device of the in-engine image encoder (-1: the main card)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
     uint64_t resident_budget = 0;     ///< bytes the RAM tier may take (0: from the free memory)
@@ -116,6 +117,7 @@ struct LoadRequest {
     int spec = 0;                     ///< rows a decode window may hold (0 or 1: one)
     bool draft = false;               ///< run the drafter the pack carries, if any
     int drafter_device = -1;          ///< diagnostic: the CUDA device it runs on (-1: the main card)
+    int drafter_gpu = -1;             ///< --drafter-gpu: the CUDA device of the drafter on another card (-1: the main card)
     std::string profile_dir;          ///< the engine's data/profiles, where a model finds the files its name keys
     int draft_experts = 32;           ///< the drafter's routed experts each stage keeps (0: all)
     bool diag_tier_frozen = false;    ///< diagnostic: the VRAM tier keeps what it holds, no bus copy and no promotion
@@ -576,6 +578,10 @@ public:
         return {Status::NotImplemented, "this model reads no video"};
     }
     virtual bool reads_patches() const { return false; }
+    /// True when encode_image/images_begin/images_done run on the encoder's own card and buffers (an offloaded encoder),
+    /// so the engine may run an ENC on a worker thread while decode windows continue. False: encode runs on the engine's
+    /// thread between windows (an encoder on the model's card or one sharing the prompt path's buffers).
+    virtual bool encode_on_worker() const { return false; }
     /// For a model that reads video through its own processor instead (reads_video): the video file at `path` sampled
     /// at `fps` frames a second (0: the rate the model's processor names), at most `max_frames`, encoded a two-frame group at a time: `group(rows, n)` takes each
     /// group's `n` rows (false: stop, with the writer's error); `groups`, `grid` and `times` (each group's time in

@@ -35,15 +35,30 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     const std::vector<bp::GpuCard> visible = bp::visible_gpus(known);
     bp::GpuChoice choice = bp::choose_gpus(spec, mode, o.gpu_share, visible, known);
     if (choice.error.empty() && adapter != nullptr) choice.error = bp::check_gpu_modes(choice, o.model_name, adapter->gpu_modes(), visible);
+    // offload flags name nvidia-smi cards; keep each visible after the model's cards and turn it into the CUDA ordinal
+    // its consumer sees (the model's cards stay the load's only cards)
+    std::vector<int> applied = choice.cards;
+    if (choice.error.empty()) {
+        std::vector<std::pair<int, std::string>> requested;
+        if (o.vision && o.vision_device >= 0) requested.push_back({o.vision_device, "--vision-gpu"});
+        if (o.drafter_gpu >= 0) requested.push_back({o.drafter_gpu, "--drafter-gpu"});
+        std::vector<int> ordinals;
+        choice.error = bp::place_offload_cards(visible, choice.cards, requested, applied, ordinals);
+        if (choice.error.empty()) {
+            size_t k = 0;
+            if (o.vision && o.vision_device >= 0) o.vision_device = ordinals[k++];
+            if (o.drafter_gpu >= 0) o.drafter_gpu = ordinals[k];
+        }
+    }
     // the cards the load receives: with several (and for the dry run), each one's free memory before anything is loaded;
     // the shares as given
     auto take_cards = [&](bool read_free) -> bool {
-        bp::apply_gpus(visible, choice.cards);
+        bp::apply_gpus(visible, applied);
         int seen = 0;
-        if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) choice.cards.size()) {
+        if (cudaGetDeviceCount(&seen) != cudaSuccess || seen < (int) applied.size()) {
             (void) cudaGetLastError();
             choice.error = "gpu " + (o.gpu.empty() ? std::string("0") : o.gpu) + ": CUDA sees " + std::to_string(seen) + " of the " +
-                           std::to_string(choice.cards.size()) + " GPUs chosen";
+                           std::to_string(applied.size()) + " GPUs chosen";
             return false;
         }
         basalt::model::GpuCards& gc = o.gpus;
