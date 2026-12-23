@@ -138,7 +138,24 @@ uint64_t KvArena::need(const Array& a, int64_t cells) const {
     return array_bytes(a.page_bytes, a.tail_bytes, pages_, page_cells_, margin_, gran_, cells);
 }
 
+bool KvArena::usable() const {
+    for (const Array& a : arrays_)
+        if (a.range && !a.range->usable()) return false;
+    return true;
+}
+
+bool KvArena::has_shareable() const {
+    if (flat_ || ring_ || arrays_.empty() || page_cells_ <= 0) return false;
+    for (const Array& a : arrays_)
+        if (a.contents.empty() && a.range && a.page_bytes > 0) return true;
+    return false;
+}
+
 void KvArena::recount() {
+    if (!usable()) {
+        cells_ = 0;
+        return;
+    }
     int64_t pages = pages_;
     for (const Array& a : arrays_)
         pages = std::min<int64_t>(pages, (int64_t) ((a.mapped() > a.tail_bytes ? a.mapped() - a.tail_bytes : 0) / a.page_bytes));
@@ -165,6 +182,11 @@ uint64_t KvArena::grow_bytes(int64_t cells) const {
 }
 
 bool KvArena::map(int64_t cells, std::string& err) {
+    if (!usable()) {
+        recount();
+        err = "the KV arena's backing is uncertain";
+        return false;
+    }
     bool any = false;
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
@@ -211,6 +233,11 @@ bool KvArena::map(int64_t cells, std::string& err) {
 }
 
 bool KvArena::unmap(int64_t cells, std::string& err) {
+    if (!usable()) {
+        recount();
+        err = "the KV arena's backing is uncertain";
+        return false;
+    }
     for (Array& a : arrays_) {
         const uint64_t want = need(a, cells);
         // the cut: the start of the first mapping at or above `want`
@@ -260,6 +287,11 @@ uint64_t KvArena::reclaimable_bytes(int64_t cells) const {
 
 uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::string& err) {
     err.clear();
+    if (!usable() || !src.usable()) {
+        recount();
+        err = "the KV arena's backing is uncertain";
+        return 0;
+    }
     if (this == &src || flat_ || src.flat_ || ring_ || src.ring_ || arrays_.size() != src.arrays_.size() ||
         page_cells_ <= 0 || page_cells_ != src.page_cells_ || gran_ == 0 || gran_ != src.gran_ || prefix_cells <= 0)
         return 0;
@@ -312,6 +344,11 @@ uint64_t KvArena::share_prefix_from(KvArena& src, int64_t prefix_cells, std::str
 }
 
 bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free) {
+    if (!usable()) {
+        recount();
+        err = "the KV arena's backing is uncertain";
+        return false;
+    }
     if (flat_ || ring_ || page_cells_ <= 0) return true;
     const int64_t pages = cells > 0 ? std::min<int64_t>(pages_, cells / page_cells_) : 0;
     for (Array& a : arrays_) {
@@ -320,6 +357,7 @@ bool KvArena::privatize_from(int64_t cells, std::string& err, uint64_t keep_free
         if (byte_off >= a.range->read_only_end()) continue;
         std::string why;
         if (!a.range->privatize_from(byte_off, keep_free, why, nullptr, reservoir_)) {
+            recount();
             if (a.range->out_of_memory() || why.rfind("the VRAM reserve", 0) == 0) {
                 size_t fb = 0, tb = 0;
                 (void) basalt::core::gpu_mem_info(&fb, &tb);

@@ -40,8 +40,9 @@ struct TestRuntime final : Runtime {
     void sleep_command(bool, std::string&, std::string&) override {}
     Flow run_request() override { return Flow::quit; }
     bool park_current(size_t, int64_t) override { return true; }
+    int64_t slot_ctx = 4096;
     bool copy_from_slot(int, const ConvCheckpoint*, std::string&) override { return false; }
-    int64_t slot_context(int) const override { return 4096; }
+    int64_t slot_context(int) const override { return slot_ctx; }
     bool copy_to_slot(int, const std::vector<int32_t>&, std::string&) override { return false; }
     bool solo0 = false;
     bool slot0_solo() const override { return solo0; }
@@ -73,6 +74,7 @@ struct TestRequest final : Request {
     int64_t shift_delta = 0;
     void shift_media(int64_t delta) override { ++shift_calls; shift_delta = delta; }
     std::function<Flow()> on_admit;
+    std::function<bool(const ConvCheckpoint&)> on_mount;
     int32_t restored_first = -1;
     Flow admit_room() override { return on_admit ? on_admit() : Flow::proceed; }
     Flow restore_image() override {
@@ -84,7 +86,7 @@ struct TestRequest final : Request {
     Flow set_sampling() override { return Flow::proceed; }
     Flow read_to(int64_t) override { return Flow::proceed; }
     bool release_room() override { return true; }
-    bool checkpoint_mount(const ConvCheckpoint&) override { return true; }
+    bool checkpoint_mount(const ConvCheckpoint& c) override { return on_mount ? on_mount(c) : true; }
 };
 
 // The request as restore() leaves it before the respell: the prompt in both views, its own current ids.
@@ -411,6 +413,102 @@ int main() {
         CHECK(h.req.resume == 3);
         CHECK(h.rt.live == std::vector<int32_t>({10, 1, 2}));
         CHECK(h.req.restored_first == 10);
+    }
+    {   // Already-admitted non-empty slot whose copy_from_slot fails and falls back to resume=0 must re-run
+        // admit_room() (and fail closed if the slot's backing is unusable).
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(2);
+        h.rt.bs[0].cached = true;
+        h.rt.bs[0].cvec = false;
+        h.rt.bs[0].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[0].checks = {ck};
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].cvec = false;
+        h.rt.bs[1].ids = {9, 9};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_calls == 2 ? Flow::error : Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(admit_calls == 1);
+        CHECK(h.req.restore() == Flow::error);
+        CHECK(admit_calls == 2);
+        CHECK(h.req.resume == 0);
+    }
+    {   // Already-admitted slot whose checkpoint_mount fails and falls back to resume=0 must re-run admit_room()
+        // and fail closed if backing cannot be restored.
+        Harness h({1, 2, 3, 4}, 0, 1000);
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.bs.resize(2);
+        h.rt.bs[1].cached = true;
+        h.rt.bs[1].cvec = false;
+        h.rt.bs[1].ids = {1, 2, 3, 9};
+        ConvCheckpoint ck;
+        ck.ids = {1, 2, 3};
+        ck.state_a.resize(64, 1);
+        h.rt.bs[1].checks = {ck};
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 4;
+        int admit_calls = 0;
+        h.req.on_admit = [&] {
+            ++admit_calls;
+            h.rt.admit_backed = h.req.n + 4;
+            return admit_calls == 2 ? Flow::error : Flow::proceed;
+        };
+        h.req.on_mount = [&](const ConvCheckpoint&) {
+            h.rt.err = "injected mount failure";
+            return false;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(admit_calls == 1);
+        CHECK(h.req.restore() == Flow::error);
+        CHECK(admit_calls == 2);
+        CHECK(h.req.resume == 0);
+    }
+    {   // Deferred empty second slot at 131072 context with +749-token growing respell: admit_room() must see and
+        // back the full post-respell length.
+        std::vector<int32_t> prompt(751, 3);   // <sys> + 749 x "ab" + <end>
+        prompt.front() = 10;
+        prompt.back() = 4;
+        std::vector<int32_t> held;
+        held.reserve(1 + 2 * 749);
+        held.push_back(10);
+        for (int i = 0; i < 749; ++i) { held.push_back(1); held.push_back(2); }
+        Harness h(prompt, 0, 1000);
+        h.opts.max_context = 131072;
+        h.opts.prompt_cache = 4;
+        h.rt.solo_slot = -1;
+        h.rt.solo0 = true;
+        h.rt.slot_ctx = 131072;
+        h.rt.bs.resize(2);
+        h.rt.admit_slot = 1;
+        h.rt.admit_max_new = 64;
+        h.rt.conversations = basalt::core::ConversationCache(1 << 20, 2);
+        h.rt.conversations->put_slot(make_parked(held), 2);
+        int64_t saw_n = 0;
+        h.req.on_admit = [&] {
+            saw_n = h.req.n;
+            h.rt.admit_backed = h.req.n + 64;
+            return Flow::proceed;
+        };
+        CHECK(h.req.prepare_prompt() == Flow::proceed);
+        CHECK(saw_n == 0);
+        CHECK(h.req.restore() == Flow::proceed);
+        CHECK(h.req.n == (int64_t) prompt.size() + 749);
+        CHECK(saw_n == (int64_t) prompt.size() + 749);
+        CHECK(h.req.resume == (int64_t) held.size());
     }
     if (g_fail) return 1;
     std::printf("respell_bound_test: ok\n");

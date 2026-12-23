@@ -62,6 +62,10 @@ public:
     void set_ring(int64_t margin_cells) { ring_ = true; margin_ = std::max<int64_t>(margin_cells, 0); }
     void close();
     bool valid() const { return !arrays_.empty(); }
+    /// False once any underlying range has uncertain backing (failed map, remap, access change, or release).
+    bool usable() const;
+    /// True when this arena holds VMM-backed cache arrays eligible for copy-on-write prefix sharing.
+    bool has_shareable() const;
     /// The ranges are allocated whole (no virtual memory management): `unmap` gives nothing back.
     bool flat() const { return flat_; }
 

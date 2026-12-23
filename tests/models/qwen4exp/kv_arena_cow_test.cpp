@@ -147,6 +147,69 @@ int main() {
               "long_src stays backed with zero shared bytes after reused_dst unmaps");
     }
 
+    // Usable/shareable classification and 131072-cell multi-granule preservation across COW reset, rewind, and shorter share.
+    {
+        KvArena rope_only;
+        check(rope_only.open({4096}, 1024, kPageCells, err), "open contents-only arena");
+        rope_only.set_contents(0, std::vector<uint8_t>(4096, 1));
+        check(rope_only.usable() && !rope_only.has_shareable(), "contents-only arena is usable and non-shareable");
+        check(src.usable() && src.has_shareable(), "KV cache arena is usable and shareable");
+
+        constexpr int64_t kLongPages = 32768;   // 131072 cells (4 cells/page)
+        KvArena s0, s1, s_short;
+        check(s0.open(page_bytes, kLongPages, kPageCells, err, tail_bytes) &&
+                  s1.open(page_bytes, kLongPages, kPageCells, err, tail_bytes) &&
+                  s_short.open(page_bytes, kLongPages, kPageCells, err, tail_bytes),
+              "open 131072-cell arenas");
+        s0.set_extent_cells(4096);
+        s1.set_extent_cells(4096);
+        s_short.set_extent_cells(4096);
+        check(s0.map(20000, err) && s_short.map(4000, err), "map 131072-cell sources");
+
+        const uint64_t seed_bytes = 4000ull * page_bytes[0];   // 16000 cells of codes
+        std::vector<uint8_t> s0_seed((size_t) seed_bytes);
+        for (uint64_t p = 0; p < 4000; ++p)
+            for (uint64_t off = 0; off < page_bytes[0]; ++off)
+                s0_seed[(size_t) (p * page_bytes[0] + off)] = byte_for(p + 11, off);
+        check(cudaMemcpy(s0.array(0), s0_seed.data(), s0_seed.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "seed 131072-cell source");
+
+        // 1. Admitted 32768 cells with 16000 COW-shared prefix -> drop to 0 -> preserve floor back to 32768 (zero_slot / restore).
+        check(s1.share_prefix_from(s0, 16000, err) > 0 && err.empty(), "share 16000 prefix into s1");
+        check(s1.map(32768, err) && s1.cells() >= 32768, "back 32768 admitted cells on s1");
+        const int64_t prev_cells = s1.cells();
+        check(s1.unmap(0, err) && s1.cells() == 0, "drop shared prefix to 0");
+        check(s1.map(prev_cells, err) && s1.cells() >= prev_cells, "restore full prev_cells floor after drop");
+        std::vector<uint8_t> marker(page_bytes[0], 0x5a);
+        const uint64_t far_off = (uint64_t) (32764 / kPageCells) * page_bytes[0];
+        check(cudaMemcpy(s1.array(0) + far_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "write near end of preserved 32768-cell floor after zero/restore");
+        check(read_bytes(s0.array(0), seed_bytes) == s0_seed, "sibling s0 unchanged after drop+reback+write");
+
+        // 2. Admitted 32768 cells with 16000 shared prefix -> rewind at 4002 (trim stale RO past 4096) -> preserve 32768 floor.
+        check(s1.share_prefix_from(s0, 16000, err) > 0 && err.empty(), "re-share 16000 prefix into s1");
+        check(s1.map(32768, err) && s1.cells() >= 32768, "back 32768 cells before rewind");
+        const int64_t rewind_prev = s1.cells();
+        check(s1.unmap(4096, err) && s1.privatize_from(4002, err), "trim stale RO tail and privatize rewind point");
+        check(s1.map(rewind_prev, err) && s1.cells() >= rewind_prev, "restore full floor after rewind trim");
+        const uint64_t mid_off = (uint64_t) ((4002 + 749) / kPageCells) * page_bytes[0];
+        check(cudaMemcpy(s1.array(0) + mid_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(s1.array(0) + far_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "write +749 and tail cells after rewind without unmapped fault");
+        check(read_bytes(s0.array(0), seed_bytes) == s0_seed, "sibling s0 unchanged after rewind+tail writes");
+
+        // 3. Already-admitted 32768 cells with 16000 shared prefix -> shorter 4000-cell share trims stale RO -> restore 32768 floor.
+        check(s1.share_prefix_from(s0, 16000, err) > 0 && err.empty(), "re-share 16000 prefix before shorter share");
+        check(s1.map(32768, err) && s1.cells() >= 32768, "back 32768 cells before shorter share");
+        const int64_t copy_prev = s1.cells();
+        check(s1.share_prefix_from(s_short, 4000, err) > 0 && err.empty(), "shorter share trims stale RO tail");
+        check(s1.map(copy_prev, err) && s1.cells() >= copy_prev, "restore full floor after shorter share");
+        check(cudaMemcpy(s1.array(0) + mid_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(s1.array(0) + far_off, marker.data(), marker.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "write +749 and tail cells after shorter share without unmapped fault");
+        check(s0.usable() && s1.usable() && s_short.usable(), "all 131072-cell arenas remain usable");
+    }
+
     check(cudaGetLastError() == cudaSuccess, "no sticky CUDA error");
     std::printf(fails == 0 ? "kv_arena_cow_test: ok\n" : "kv_arena_cow_test: %d failures\n", fails);
     return fails == 0 ? 0 : 1;

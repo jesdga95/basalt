@@ -139,6 +139,8 @@ uint64_t session_kv_mapped_bytes(const SessionState& s);
 uint64_t session_kv_unique_mapped_bytes(const SessionState& s, std::unordered_set<unsigned long long>& seen);
 uint64_t session_kv_shared_bytes(const SessionState& s);
 int64_t session_kv_shared_cells(const SessionState& s);
+/// False once any elastic KV arena in `s` has uncertain backing.
+bool session_kv_usable(const SessionState& s);
 bool session_kv_has_read_only(const SessionState& s);
 bool session_kv_needs_privatize(const SessionState& s, int64_t cells);
 /// Shares immutable complete physical prefix granules of `src` strictly below `prefix_cells` read-only into `dst`.

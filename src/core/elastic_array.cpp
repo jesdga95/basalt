@@ -418,6 +418,7 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
         }
     } tmp_guard{tmp_va, gran_};
     uint64_t flip_off = 0, flip_bytes = 0;
+    std::vector<size_t> flip_idx;
     const auto flush_flips = [&] {
         if (flip_bytes == 0) return true;
         if (!vmm::set_access(base_ + flip_off, flip_bytes, false)) {
@@ -425,10 +426,13 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
             err = "cannot restore write access on unshared prefix page";
             return false;
         }
+        for (const size_t idx : flip_idx) extents_[idx].read_only = false;
+        flip_idx.clear();
         flip_bytes = 0;
         return true;
     };
-    for (Extent& e : extents_) {
+    for (size_t ei = 0; ei < extents_.size(); ++ei) {
+        Extent& e = extents_[ei];
         if (e.off + e.bytes <= offset || !e.read_only) {
             if (!flush_flips()) return false;
             continue;
@@ -440,7 +444,7 @@ bool ElasticArray::privatize_from(uint64_t offset, uint64_t keep_free, std::stri
                 flip_off = e.off;
             }
             flip_bytes += e.bytes;
-            e.read_only = false;
+            flip_idx.push_back(ei);
             continue;
         }
         if (!flush_flips()) return false;

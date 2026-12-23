@@ -322,13 +322,24 @@ uint64_t session_kv_shared_bytes(const SessionState& s) {
 
 int64_t session_kv_shared_cells(const SessionState& s) {
     int64_t c = -1;
+    if (s.kv_group != nullptr && s.kv_group->has_shareable()) c = s.kv_group->shared_cells();
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_arena == nullptr && st.kv_group == nullptr) return 0;
-        if (st.kv_arena != nullptr) c = c < 0 ? st.kv_arena->shared_cells() : std::min(c, st.kv_arena->shared_cells());
+        if (st.kv_arena != nullptr && st.kv_arena->has_shareable())
+            c = c < 0 ? st.kv_arena->shared_cells() : std::min(c, st.kv_arena->shared_cells());
     }
-    for (const KvArena* a : s.kv_extra) c = c < 0 ? a->shared_cells() : std::min(c, a->shared_cells());
     return c > 0 ? c : 0;
+}
+
+bool session_kv_usable(const SessionState& s) {
+    if (s.kv_group != nullptr && !s.kv_group->usable()) return false;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
+            if (!a->usable()) return false;
+    for (const KvArena* a : s.kv_extra)
+        if (a != nullptr && !a->usable()) return false;
+    return true;
 }
 
 bool session_kv_has_read_only(const SessionState& s) {

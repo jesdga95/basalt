@@ -446,6 +446,8 @@ Flow Request::restore() {
     }
     mark_first_phase(FirstTokenTiming::Park);
     if (slot_source >= 0) {
+        // Drain deferred checkpoint saves before resolving raw pointers into the source slot's chain.
+        runtime_.ckd_finish();
         const auto t0 = Clock::now();
         bool held = true;
         if (slot_ck != nullptr) {   // a window beside the park may have moved or dropped its chain's checkpoints
@@ -471,6 +473,8 @@ Flow Request::restore() {
             runtime_.checks.clear();
             resume = 0;
             from_live = false;
+            // Re-verify admitted KV backing (and fail closed if the failed copy left an arena unusable).
+            room_admitted_ = false;
         } else {
             runtime_.checks.clear();   // the main session's checkpoints were of the conversation it held before
             runtime_.conversations->limit_reuse(0);   // its cells now hold the slot's conversation, not the retained buffers'
@@ -611,6 +615,8 @@ Flow Request::restore() {
             runtime_.live_imgs.clear();
             resume = 0;
             from_live = false;   // the reset below clears the checkpoints with it
+            // Re-verify admitted KV backing (and fail closed if a failed mount trimmed or poisoned an arena).
+            if (const Flow flow = admit_room(); flow != Flow::proceed) return flow;
         }
     }
     if (resume == 0) {

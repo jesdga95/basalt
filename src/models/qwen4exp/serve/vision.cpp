@@ -227,8 +227,9 @@ Result Engine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos
     if (n_rows <= 0) return {};
     if (pos < 0 || pos + n_rows > o.max_context) return {Status::Error, "qwen4exp: the picture passes the context"};
     std::string e;
-    if (pos == 0 && !zero_slot(b, e, n_rows)) return {Status::Error, e};
-    if (pos > 0 && !privatize_slot(b, pos, e)) return {kv_short ? Status::Refused : Status::Error, e};
+    if (pos == 0) { if (const Result zr = zero_slot(b, n_rows); !zr.ok()) return zr; }
+    if (pos > 0) { if (const Result pr = privatize_slot(b, pos); !pr.ok()) return pr; }
+    if (const Result br = ensure_slot_backed(b, pos + n_rows); !br.ok()) return br;
     std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
     imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= pos; }), imgs.end());
     const std::vector<VisImg> previous_imgs = imgs;
