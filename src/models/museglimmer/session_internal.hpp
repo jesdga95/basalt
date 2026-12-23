@@ -185,6 +185,7 @@ public:
     // row at `pos` or later reads; the ring holds them while the session has not run more than kChunk rows past `pos`.
     // session_state.cpp
     size_t running_bytes() const override;
+    bool disk_identity_extra(std::string& out) const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override;
     model::Result running_restored(int64_t pos, const uint8_t*) override;
 
