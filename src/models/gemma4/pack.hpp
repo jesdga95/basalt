@@ -51,7 +51,8 @@ struct TensorRef {
     std::string name;
     int type = 0;
     std::vector<uint64_t> shape;     ///< GGUF order, innermost first
-    uint64_t offset = 0;             ///< absolute file offset
+    std::string path;               ///< the part that holds the tensor
+    uint64_t offset = 0;             ///< absolute offset in that part
     uint64_t bytes = 0;
 };
 
