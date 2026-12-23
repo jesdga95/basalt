@@ -176,8 +176,8 @@ static bool topology_core_classes() {
         std::printf("core classes: one class (%zu cores, capacity %ld..%ld)\n", caps.size(), lo, hi);
         return true;
     }
-    // Capacities that name one class leave the classes to the kernel's hybrid CPU lists, which platform_cpu_test checks.
-    if ((long long) hi * 10 <= (long long) lo * 11) {
+    // Where the kernel lists a hybrid processor's CPUs, those lists are the classes, and platform_cpu_test checks them.
+    if (access("/sys/devices/cpu_core/cpus", R_OK) == 0 && access("/sys/devices/cpu_atom/cpus", R_OK) == 0) {
         std::printf("core classes: %d fast / %d slow from the kernel's hybrid CPU lists (capacity %ld..%ld)\n",
                     topology.p_cores, topology.e_cores, lo, hi);
         return true;

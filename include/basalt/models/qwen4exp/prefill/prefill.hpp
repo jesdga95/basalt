@@ -200,9 +200,9 @@ public:
     /// them find the rows in memory.  Needs `from >= 2`; `to` is cut to what the cache holds.  Cleared by that run.
     void set_ple_warm(const int64_t* tokens, int64_t run_pos0, int64_t from, int64_t to);
 
-    /// Off: a run warms no new product size on a thread (that thread allocates and frees, which waits for the whole
-    /// device), for runs beside other work on the card.
-    void set_warm(bool on) { warm_ = on; }
+    /// On: the runs go beside other work on the card, so none waits for the whole device: no new product size is warmed
+    /// (that allocates and frees), and the first layer's checkpoint waits for the run's own stream.
+    void set_beside(bool on) { beside_ = on; }
     /// The stream the next runs and their products launch on, after the current one is synchronized; null: the stream
     /// `init` was given.  For runs on a share of the card's SMs (core::green).
     bool set_stream(void* stream, std::string& err);
@@ -312,7 +312,7 @@ private:
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
-    bool warm_ = true;                  ///< set_warm
+    bool beside_ = false;               ///< set_beside
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
 
