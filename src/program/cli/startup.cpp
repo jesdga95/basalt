@@ -158,6 +158,11 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
         if (const auto code = parse_options(argc, argv, *out, adapter)) return *code;
     }
     CommonOptions& o = *out;
+    // the kernel holds a sub-millisecond sleep until its timer-slack window closes; a sleep between the wait's
+    // checks (sync_yield.hpp) would then notice the GPU tens of microseconds late, so the slack is tightened for
+    // the wait's sleep phase.  Where it is refused the phase yields the core instead and the check stays prompt.
+    if (!basalt::platform::tighten_timer_slack())
+        basalt::log::warn("basalt", "timer slack refused: short sleeps wake late, so the wait's sleep phase yields the core instead");
     // the dry run (--gpu-plan) generates nothing: no token ids and no grammar forms
     if (adapter != nullptr && o.gpu_plan) {
         o.plan_spec = adapter->planned_spec(o);
