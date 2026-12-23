@@ -104,6 +104,19 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
   Verify per-pass KV layout for museglimmer (dense, no MoE) matches the qwen4exp hook contract.
 - Bit-parity invariant: `--loop-passes 1` (and no adapter) must equal the build without the change.
 
+## Workflow — PRs (Rob, 2026-12-23)
+
+Every change to this fork goes through a PR on `maplepaladin73/basalt`, one PR per kanban task. No direct pushes
+to `main` from tasks. `loop/glimmer` is retired (content is on `main` @ d335e2396).
+
+1. `git fetch origin && git checkout main && git pull --ff-only`; branch `loop/<task-id>-<slug>`.
+2. Commit on the branch, push to our fork (`origin`).
+3. Open the PR: `gh pr create --repo maplepaladin73/basalt --base main --head <branch> --title "<area>: <change>"
+   --body "task-<id>; what changed; tests run + results"`.
+4. Tick the roadmap in the same PR and add a Log line with the PR number/URL; put the PR URL in the kanban task note.
+5. Verification passes → `gh pr merge --repo maplepaladin73/basalt --squash --delete-branch`. Fails → leave the PR open
+   and say so.
+
 ## Roadmap
 
 ### Phase 0 — Setup (2026-12-23)
