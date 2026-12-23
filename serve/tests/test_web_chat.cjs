@@ -549,6 +549,25 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.ok(seenUrls.some(u => u === "http://127.0.0.1:9080/v1/chat/completions"), seenUrls.join(","));
   }
 
+  // an error sent inside the stream (its headers were already out) ends the reply with the failure line, after the text that came
+  for (const text of ["Paris is the", ""]) {
+    const frames = [...(text ? [{ choices: [{ delta: { content: text } }] }] : []), { error: { type: "server_error", message: "not enough <VRAM>" } }];
+    const chunks = [": keep-alive\n\n", ...frames.map(f => `data: ${JSON.stringify(f)}\n\n`), "data: [DONE]\n\n"].map(s => new TextEncoder().encode(s));
+    const h = bootChat({
+      onFetch: async url => url.startsWith("api/docs/search") ? { ok: true, status: 200, json: async () => ({ results: [] }) }
+        : { ok: true, status: 200, body: { getReader: () => ({ read: async () => chunks.length ? { value: chunks.shift(), done: false } : { value: undefined, done: true } }) } },
+    });
+    h.ctx.BTChat.toggle();
+    h.ta.value = "hello";
+    h.click(["data-send"]);
+    for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
+    h.flushRaf();
+    const html = h.html()[1];
+    assert.ok(html.includes('<p class="er">Request failed: not enough &lt;VRAM&gt;</p>'), html);
+    assert.ok(html.includes(text), "the text that came stays");
+    assert.equal(h.ctx.BTChat.state().msgs[1].content, text);
+  }
+
   // Bug 5b: minimal harness without BTLock falls back to sessionStorage.getItem("basalt.key")
   {
     const seenAuth = [];
