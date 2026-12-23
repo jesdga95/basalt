@@ -581,13 +581,16 @@ class TokenizerKvTest(unittest.TestCase):
         generic = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
                    r"|\s*[\r\n]+|\s+(?!\S)|\s+")
 
-        def kv(splits, config, model_type="qwen3_5_text"):
+        def kv(splits, config, model_type="qwen3_5_text", split={}, byte_level={}):
             with tempfile.TemporaryDirectory() as tmp:
                 d = Path(tmp)
                 (d / "tokenizer.json").write_text(json.dumps({
                     "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2}, "merges": [["a", "b"]]},
                     "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-                        *({"type": "Split", "pattern": {"Regex": s}} for s in splits), {"type": "ByteLevel"}]}}))
+                        *({"type": "Split", "pattern": {"Regex": s}, "behavior": "Isolated", "invert": False, **split}
+                          for s in splits),
+                        {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False,
+                         **byte_level}]}}))
                 (d / "tokenizer_config.json").write_text(json.dumps(config))
                 (d / "config.json").write_text(json.dumps({"text_config": {"model_type": model_type, "vocab_size": 3}}))
                 (d / "model-00001-of-00001.safetensors").write_bytes(struct.pack("<Q", 2) + b"{}")
@@ -602,6 +605,13 @@ class TokenizerKvTest(unittest.TestCase):
             with self.subTest(splits=splits, config=config):
                 with self.assertRaisesRegex(S.ConvertError, "the pre-tokenizer is not the qwen35 split"):
                     kv(splits, config)
+        # a step the engine does not run would change the ids without a word; trim_offsets moves offsets only
+        self.assertEqual(kv([generic], {"pretokenize_regex": own}, byte_level={"trim_offsets": False}), kv([own], {}))
+        for step in ({"byte_level": {"add_prefix_space": True}}, {"byte_level": {"use_regex": True}},
+                     {"split": {"behavior": "Removed"}}, {"split": {"invert": True}}):
+            with self.subTest(step=step):
+                with self.assertRaisesRegex(S.ConvertError, "the pre-tokenizer is not the qwen35 split"):
+                    kv([generic], {"pretokenize_regex": own}, **step)
 
 
 def csf_encode(scales: np.ndarray):
