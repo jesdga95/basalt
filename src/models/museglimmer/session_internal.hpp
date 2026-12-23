@@ -198,6 +198,11 @@ public:
     size_t cells_bytes(int64_t positions) const override;
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
+    bool copies_cells() const override { return m_.sessions() > 1; }
+    bool can_copy_cells_from(const ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(ModelSession& from, int64_t positions) override;
+    int64_t idle_copy_limit() const override { return m_.sessions() > 1 ? kChunk : 0; }
+    model::Result copy_idle_end(ModelSession& from, int64_t positions) override;
     model::Result kv_back(int64_t positions) override;
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
@@ -205,6 +210,16 @@ public:
     // a split reads its prompts between the windows (its prompt chunks cross the cards on their streams)
     int prefill_window_rows() const override { return m_.cut().split() ? 0 : kChunk; }
     int prefill_beside_rows() const override { return 1; }
+    // Fold short prompts staying inside a chunk's first kRows positions, matching prefill_chunk's decode-window cut.
+    int prompt_fold_window() const override { return kRows; }
+    int prompt_fold_rows() const override { return kRows; }
+    bool prompt_fold_with_company() const override { return true; }
+    int64_t prompt_fold_read_limit() const override { return kRows; }
+    bool prompt_fold_headless() const override { return true; }
+    bool prompt_fold_at(int64_t at, int64_t rows) const override {
+        return rows > 0 && rows <= kRows && at >= 0 && (at / kChunk == (at + rows - 1) / kChunk) &&
+               ((at + rows - 1) % kChunk < kRows);
+    }
     // the rings hold a checkpoint's cells while the session runs no more than kChunk rows past it (running_state)
     int64_t checkpoint_lag_rows() const override { return kChunk; }
     std::vector<CardKv> kv_by_card() const override;

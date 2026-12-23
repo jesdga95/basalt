@@ -234,6 +234,60 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
           "a short-context graph gives the same logits after the ring wraps as a fresh window" + at_kv);
 }
 
+void run_copy(const std::string& pack, const char* kv, bool drafter, bool split) {
+    const std::unique_ptr<model::ModelAdapter> a = models::museglimmer::make_adapter();
+    constexpr int kContext = 8192;
+    model::LoadRequest req;
+    req.paths = {pack};
+    req.max_context = kContext;
+    req.sessions = 2;
+    req.kv = kv;
+    req.draft = drafter;
+    req.spec = drafter ? 16 : 0;
+    if (split) {
+        req.gpus.mode = program::GpuMode::Split;
+        req.gpus.given = {0.5, 0.5};
+        for (int i = 0; i < 2; ++i) {
+            model::GpuCards::Card c;
+            c.device = c.index = i;
+            c.label = "GPU " + std::to_string(i);
+            size_t free = 0, total = 0;
+            if (cudaSetDevice(i) != cudaSuccess || cudaMemGetInfo(&free, &total) != cudaSuccess) std::exit(1);
+            c.free = free;
+            req.gpus.cards.push_back(c);
+        }
+        if (cudaSetDevice(0) != cudaSuccess) std::exit(1);
+    }
+    model::Started started;
+    need(a->start(req, started), "start copy");
+    if (started.sessions.size() < 2) {
+        check(false, std::string("expected 2 sessions for copy test (--kv ") + kv + ")");
+        return;
+    }
+    model::ModelSession& s0 = *started.sessions[0];
+    model::ModelSession& s1 = *started.sessions[1];
+    need(s0.prepare(), "prepare s0");
+    need(s1.prepare(), "prepare s1");
+    const std::string at_kv = std::string(" (--kv ") + kv + (split ? ", split)" : ")");
+    check(s1.copies_cells() && s1.idle_copy_limit() > 0, "copies_cells and idle_copy_limit active" + at_kv);
+    for (int kPrompt : {512, 6600}) {   // below and above the sliding-window ring wrap
+        need(s0.kv_back(kPrompt + 64), "kv_back s0");
+        std::vector<int32_t> prompt((size_t) kPrompt);
+        for (int i = 0; i < kPrompt; ++i) prompt[(size_t) i] = token_at(i + kPrompt);
+        model::PrefillRequest p;
+        p.tokens = prompt.data();
+        p.n_tokens = kPrompt - 1;
+        p.total_tokens = kPrompt - 1;
+        need(s0.prefill_chunk(p), "prefill s0");
+        const int64_t at = kPrompt - 1;
+        check(s1.can_copy_cells_from(s0, at), "can_copy_cells_from at " + std::to_string(at) + at_kv);
+        need(s1.copy_idle_end(s0, at), ("copy_idle_end at " + std::to_string(at) + at_kv).c_str());
+        const std::vector<int32_t> ref = greedy(s0, prompt.back(), at, 16);
+        const std::vector<int32_t> got = greedy(s1, prompt.back(), at, 16);
+        check(got == ref, "copy_idle_end matches fresh source greedy tokens at " + std::to_string(at) + at_kv);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -253,6 +307,7 @@ int main(int argc, char** argv) {
     for (const char* kv : {"int8", "fp16", "nvfp4"}) run(pack, kv, drafter, split);
     if (split) run(pack, "fp8", drafter, true);
     if (split && drafter) run(pack, "int8", false, true);
+    run_copy(pack, "int8", drafter, split);
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
     return g_failures ? 1 : 0;
 }
