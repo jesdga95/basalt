@@ -27,11 +27,8 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
-<<<<<<< HEAD
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
-=======
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
->>>>>>> loop/shared-core-pr2534
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -129,17 +126,11 @@ public:
     /// sizing and --gpu-plan use this estimate from the model geometry, head format and flags.
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
                                 int64_t max_cells, int max_t);
-<<<<<<< HEAD
-    /// Device bytes for the additional sessions in init_slots, with max_t rows and k experts per token.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
-    /// Load kernel modules and tables before measuring free memory for the expert cache.
-=======
     /// The bytes of the device arena `init_slots` allocates for `slots` sessions (0: none) under windows of up to `max_t`
     /// rows with `k` routed experts a token.
     static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, int64_t qsa_extra = 0);
     /// The current card's one-time kernel checks and tables (and the kernel modules they load), which `init` needs: a
     /// start runs it before the expert cache is sized, so the free memory the cache is sized from has them out.
->>>>>>> loop/shared-core-pr2534
     static void prepare_device();
     /// The planner must respect this verifier's capacity even when kVerifyMaxT is larger.
     int max_t() const { return max_t_; }

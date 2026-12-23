@@ -73,8 +73,8 @@ int main() {
         d.plan = &sink;
         const int32_t ids[1] = {5};
         d.usage.resize(kLayers * kNE);
-        if (d.usage_weight != 1.0f) return fail("ordinary routing weight");
-        d.usage_weight = 0.5f;
+        if (!d.usage_weight.empty()) return fail("ordinary routing weight");
+        d.usage_weight.assign(kLayers, 0.5f);
         basalt::core::expert_pool_dispatch_multi(d, x.data(), ids, 1, 1, out.data());
         if (d.usage[kNE + 5] != 0.5f) return fail("one weighted route at its layer and expert");
         if (!d.failed || d.fail_layer != 1 || d.fail_expert != 5) return fail("the missing blob under a plan");
