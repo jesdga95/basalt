@@ -34,6 +34,11 @@ class ParseTest(unittest.TestCase):
     def test_empty_output(self):
         self.assertEqual(cs.parse_resource_usage(""), {})
 
+    def test_architectures_from_fatbin_sections(self):
+        text = "arch = sm_120\narch = sm_89\narch = sm_120\n"
+        self.assertEqual(cs.parse_architectures(text), {"sm_120", "sm_89"})
+        self.assertEqual(cs.parse_architectures(""), set())
+
 
 class NormalizeTest(unittest.TestCase):
     def test_mangled_hash_churn_collapses(self):
@@ -58,10 +63,17 @@ class BaselineTest(unittest.TestCase):
     def test_round_trip(self):
         table = {"b kernel": 8, "a kernel": 0, "c kernel": 24}
         text = cs.format_table(table, "demangled")
-        mode, parsed = cs.parse_baseline(text)
+        mode, parsed, archs = cs.parse_baseline(text)
         self.assertEqual(mode, "demangled")
         self.assertEqual(parsed, {"b kernel": 8, "c kernel": 24})
+        self.assertIsNone(archs)
         self.assertEqual(text.splitlines(), ["# spill baseline: demangled", "8\tb kernel", "24\tc kernel"])
+
+    def test_architectures_round_trip(self):
+        text = cs.format_table({"a kernel": 8}, "demangled", {"sm_120a", "sm_89", "sm_120"})
+        mode, parsed, archs = cs.parse_baseline(text)
+        self.assertEqual(archs, {"sm_89", "sm_120", "sm_120a"})
+        self.assertEqual(text.splitlines()[1], "# spill architectures: sm_89,sm_120,sm_120a")
 
     def test_missing_header_fails(self):
         with self.assertRaises(RuntimeError):
@@ -72,11 +84,40 @@ class BaselineTest(unittest.TestCase):
             cs.parse_baseline("# spill baseline: demangled\nnope\n")
 
 
+class CoversTest(unittest.TestCase):
+    def test_baseline_without_architectures_never_covers(self):
+        self.assertFalse(cs.covers(None, {"sm_120"}))
+        self.assertFalse(cs.covers(set(), {"sm_120"}))
+
+    def test_superset_covers_subset_does_not(self):
+        self.assertTrue(cs.covers({"sm_120", "sm_89"}, {"sm_120", "sm_89", "sm_120a"}))
+        self.assertFalse(cs.covers({"sm_120", "sm_89"}, {"sm_120"}))
+        self.assertFalse(cs.covers({"sm_120", "sm_121"}, {"sm_120", "sm_120a"}))
+
+
 class UpdateTest(unittest.TestCase):
-    def test_uninspected_entries_preserved_and_inspected_zero_drops(self):
+    def test_complete_update_replaces_inspected_and_preserves_uninspected(self):
         current = {"a kernel": 0, "b kernel": 16, "d kernel": 8}
         old = {"a kernel": 8, "b kernel": 8, "c kernel": 24}
-        self.assertEqual(cs.updated_table(current, old), {"b kernel": 16, "c kernel": 24, "d kernel": 8})
+        self.assertEqual(cs.updated_table(current, old, complete=True), {"b kernel": 16, "c kernel": 24, "d kernel": 8})
+
+    def test_partial_update_preserves_shared_maxima(self):
+        current = {"a kernel": 0, "b kernel": 8}
+        old = {"a kernel": 24, "b kernel": 32}
+        self.assertEqual(cs.updated_table(current, old), {"a kernel": 24, "b kernel": 32})
+
+    def test_two_build_sequence_partial_then_unchanged_architecture(self):
+        # Regression: build A (one architecture) regenerates the baseline,
+        # then build B (the other architecture, unchanged) is checked
+        # against the regenerated baseline and must still pass.
+        old = {"a kernel": 24, "b kernel": 32}
+        after_a = cs.updated_table({"a kernel": 0, "b kernel": 8}, old)
+        self.assertEqual(cs.offenders({"a kernel": 24, "b kernel": 32}, after_a), [])
+
+    def test_partial_update_still_raises_new_growth(self):
+        current = {"a kernel": 0, "b kernel": 40, "c kernel": 8, "d kernel": 0}
+        old = {"a kernel": 24, "b kernel": 32}
+        self.assertEqual(cs.updated_table(current, old), {"a kernel": 24, "b kernel": 40, "c kernel": 8})
 
     def test_update_without_old_baseline_is_current_nonzero(self):
         self.assertEqual(cs.updated_table({"a kernel": 0, "b kernel": 8}, {}), {"b kernel": 8})

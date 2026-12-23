@@ -13,7 +13,11 @@ selective single-model build checks its subset against the full
 baseline, and baseline entries the build does not contain are ignored.
 `--update` preserves those uninspected entries: a selective or
 single-architecture regeneration updates only the kernels it inspected
-and cannot drop allowances it never saw.
+and cannot drop allowances it never saw. The baseline header records
+the architectures its allowances span; `--update` may lower or drop an
+inspected allowance only when the build covers every recorded
+architecture, otherwise it preserves the shared maxima and only
+raises allowances.
 Objects from test targets (paths under a target's `tests/` tree) are
 not inspected: the gate covers the shipped engine's kernels.
 
@@ -41,6 +45,7 @@ FUNCTION = re.compile(r"^\s*Function (.+):$")
 USAGE = re.compile(r"REG:(\d+) STACK:(\d+)")
 GLOBAL_NS = re.compile(r"_GLOBAL__N__[0-9a-f]+_")
 TU_HASH = re.compile(r"_[0-9a-f]{8,}(?=[A-Za-z])")
+ARCH = re.compile(r"^arch = (\S+)$", re.MULTILINE)
 
 
 def find_cuobjdump():
@@ -115,13 +120,18 @@ def parse_resource_usage(text):
     return found
 
 
+def parse_architectures(text):
+    """Architectures (`arch = sm_120` lines) in one object's output."""
+    return set(ARCH.findall(text))
+
+
 def scan_object(tool, obj):
     res = subprocess.run([tool, "--dump-resource-usage", str(obj)],
                          capture_output=True, text=True, errors="replace", check=False)
     if res.returncode != 0:
         msg = res.stderr.strip() or f"exit status {res.returncode}"
         raise RuntimeError(f"{tool} failed on {obj}: {msg}")
-    return parse_resource_usage(res.stdout)
+    return parse_resource_usage(res.stdout), parse_architectures(res.stdout)
 
 
 def collect(build, tool):
@@ -136,17 +146,25 @@ def collect(build, tool):
     with concurrent.futures.ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
         parts = list(pool.map(lambda o: scan_object(tool, o), objs))
     merged = {}
-    for part in parts:
+    archs = set()
+    for part, part_archs in parts:
+        archs |= part_archs
         for name, stack in part.items():
             if stack > merged.get(name, -1):
                 merged[name] = stack
     if not merged:
         raise RuntimeError(f"no kernels found under {build} (cuobjdump reported none)")
-    return merged
+    return merged, archs
 
 
-def format_table(table, mode):
+def _arch_key(arch):
+    return [int(x) if x.isdigit() else x for x in re.split(r"(\d+)", arch)], arch
+
+
+def format_table(table, mode, archs=None):
     lines = [f"# spill baseline: {mode}"]
+    if archs:
+        lines.append("# spill architectures: " + ",".join(sorted(archs, key=_arch_key)))
     for name in sorted(table):
         if table[name] > 0:
             lines.append(f"{table[name]}\t{name}")
@@ -155,10 +173,13 @@ def format_table(table, mode):
 
 def parse_baseline(text):
     mode = None
+    archs = None
     table = {}
     for line in text.splitlines():
         if line.startswith("# spill baseline:"):
             mode = line.split(":", 1)[1].strip()
+        elif line.startswith("# spill architectures:"):
+            archs = {a.strip() for a in line.split(":", 1)[1].split(",") if a.strip()}
         elif line and not line.startswith("#"):
             stack, sep, name = line.partition("\t")
             if not sep:
@@ -166,16 +187,34 @@ def parse_baseline(text):
             table[name] = int(stack)
     if mode is None:
         raise RuntimeError("baseline has no '# spill baseline: <mode>' header")
-    return mode, table
+    return mode, table, archs
 
 
-def updated_table(current, old):
-    """The baseline after `--update`: inspected kernels take their current
-    values (a kernel now at zero drops out), entries for kernels this build
-    did not inspect are preserved unchanged."""
-    merged = {name: stack for name, stack in old.items() if name not in current}
-    merged.update({name: stack for name, stack in current.items() if stack > 0})
-    return merged
+def covers(baseline_archs, current_archs):
+    """True when the current build inspected every architecture the
+    baseline allowances span. A baseline without an architectures
+    header proves nothing, so it never covers."""
+    return bool(baseline_archs) and baseline_archs <= current_archs
+
+
+def updated_table(current, old, complete=False):
+    """The baseline after `--update`.
+
+    Complete (the build covered every recorded architecture): inspected
+    kernels take their current values (a kernel now at zero drops out)
+    and uninspected entries are preserved. Partial (the default): the
+    baseline is a per-kernel maximum over architectures, so a build
+    that saw only some of them must not lower or drop an allowance
+    another architecture may still need; inspected kernels keep
+    max(old, current)."""
+    if complete:
+        merged = {name: stack for name, stack in old.items() if name not in current}
+        merged.update({name: stack for name, stack in current.items() if stack > 0})
+        return merged
+    merged = dict(old)
+    for name, stack in current.items():
+        merged[name] = max(merged.get(name, 0), stack)
+    return {name: stack for name, stack in merged.items() if stack > 0}
 
 
 def offenders(current, baseline):
@@ -209,7 +248,7 @@ def main(argv=None):
     try:
         tool = find_cuobjdump()
         dem_tool, mode = demangler()
-        raw = collect(build, tool)
+        raw, current_archs = collect(build, tool)
         names = demangle_all(sorted(raw), dem_tool)
         if dem_tool is not None and all(names[m] == m for m in names) and any(m.startswith("_Z") for m in names):
             # The demangler understood none of the names (e.g. MSVC
@@ -226,13 +265,15 @@ def main(argv=None):
         print(f"error: {e}", file=sys.stderr)
         return 1
     if listing:
-        sys.stdout.write(format_table(current, mode))
+        sys.stdout.write(format_table(current, mode, current_archs))
         return 0
     if update:
         old = {}
-        if baseline_path.exists():
+        old_archs = None
+        existed = baseline_path.exists()
+        if existed:
             try:
-                bmode, old = parse_baseline(baseline_path.read_text(encoding="utf-8"))
+                bmode, old, old_archs = parse_baseline(baseline_path.read_text(encoding="utf-8"))
             except (OSError, RuntimeError, ValueError) as e:
                 print(f"error: cannot read baseline {baseline_path}: {e}", file=sys.stderr)
                 return 1
@@ -240,15 +281,24 @@ def main(argv=None):
                 print(f"error: baseline mode is {bmode!r} but this host demangles as {mode!r}; "
                       f"refusing to rewrite it from this host", file=sys.stderr)
                 return 1
-        merged = updated_table(current, old)
-        baseline_path.write_text(format_table(merged, mode), encoding="utf-8")
+        complete = covers(old_archs, current_archs)
+        merged = updated_table(current, old, complete)
+        if not existed:
+            archs_out = current_archs
+        elif old_archs is None:
+            archs_out = None
+        else:
+            archs_out = old_archs | current_archs
+        baseline_path.write_text(format_table(merged, mode, archs_out), encoding="utf-8")
         nonzero = sum(1 for v in merged.values() if v > 0)
         preserved = sum(1 for name in old if name not in current)
         print(f"{baseline_path}: {nonzero} kernel(s) with a nonzero stack frame "
               f"of {len(current)} inspected, {preserved} uninspected entries preserved (mode: {mode})")
+        if old and not complete:
+            print("partial architecture coverage: existing allowances only raised, never lowered")
         return 0
     try:
-        bmode, baseline = parse_baseline(baseline_path.read_text(encoding="utf-8"))
+        bmode, baseline, _archs = parse_baseline(baseline_path.read_text(encoding="utf-8"))
     except (OSError, RuntimeError, ValueError) as e:
         print(f"error: cannot read baseline {baseline_path}: {e}", file=sys.stderr)
         return 1
