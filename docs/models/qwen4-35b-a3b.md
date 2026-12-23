@@ -82,8 +82,17 @@ For a separate reasoning channel, try `"low"` and validate the answer before par
 
 ## Images and video
 
-Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
-VRAM between images. If too few expert-cache slots are available, the encoder can first reclaim spare KV backing while preserving resident tokens and active decode windows. The encode still needs enough spare memory to fit. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
+Images need `--vision dynamic` (`basalt serve` starts with vision off). Each image takes 64 to 16,384 merged tokens
+(the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
+
+- In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
+  free VRAM on the second card for each image. If the largest image would not fit at startup, a warning estimates the
+  limit in merged tokens and square pixels. Free memory can change. Use a smaller image or lower `--max-running` or
+  `--max-context` to leave more room.
+- Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
+  resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
+  picture's rows go across both cards.
+
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.
@@ -115,6 +124,9 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
+  With `--kv int8`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead. Set `--kv-resident N` explicitly
+  (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation with
+  conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.
