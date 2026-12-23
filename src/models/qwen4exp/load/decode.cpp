@@ -48,7 +48,7 @@ int decode(Context& context) {
     auto& phase_tokens = *context.phase_tokens;
     auto& pool = *context.pool;
     auto& spec_pos = *context.spec_pos;
-    std::unique_ptr<std::FILE, decltype(&std::fclose)> routing(nullptr, std::fclose);
+    std::unique_ptr<std::FILE, int (*)(std::FILE*)> routing(nullptr, std::fclose);
     int64_t route_records = 0;
 
     // ================================ SPECULATIVE DECODING ================================
