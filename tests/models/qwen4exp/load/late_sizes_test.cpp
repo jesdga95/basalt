@@ -162,6 +162,16 @@ int main() {
     check(sized.checkpoint == core::conversation_checkpoint_bytes(g, 0, g.n_layers) + core::kRunningHeadBytes, "the spare running state");
     check(sized.pin_map == core::pin_mapping_bytes(la.pinned), "the locked memory's mapping");
     check(generate::batch_graph_budget(32, 1ll << 40, false) == 0, "no batch windows, no graph budget");
+    {
+        auto solo = la;
+        solo.window_slots = 1;
+        const auto base = generate::window_bytes(solo, 8);
+        const auto wide = generate::window_bytes(solo, 32);
+        solo.wide_lookup = true;
+        check(generate::window_bytes(solo, 8) == base, "the first tile is in the solo graph allowance");
+        check(generate::window_bytes(solo, 32) == wide + 2 * 24 * models::qwen4exp::serve::kBatchGraphBytes,
+              "both solo sets charge the extra lookup widths");
+    }
     la.peer_prompt = 5ull << 20;
     check(generate::late_bytes(la, 32, budget, false).held() == sized.held() + la.peer_prompt,
           "the peer prompt's main-card allocation is reserved before the cache");

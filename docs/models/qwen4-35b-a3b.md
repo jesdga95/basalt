@@ -218,6 +218,12 @@ listed tokens' rows on the card: the whole codebooks stay in pinned host memory,
 values, so the same drafts). It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
+With DFlash 2 on one GPU, one slot and the KV cache in VRAM, `--spec 32` lets the model verify up to 32 rows from
+suffix lookups during greedy, unconstrained decoding. The default is 8. Automatic cache sizing keeps all experts on the
+card when they fit. If some already spill to RAM, wider windows can use up to 1/16 of the VRAM available for
+the expert cache at eight rows. This can speed up repetitive output but slow down conversation as fewer experts
+stay on the card. The engine narrows the window when memory is tight.
+
 ## Speed
 
 Decode windows run the experts on the card with 16-bit activations on the tensor-core tiles, with or without experts spilled,

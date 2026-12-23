@@ -3,6 +3,7 @@
 #include "split_budget.hpp"
 
 #include "basalt/core/ram_load.hpp"
+#include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -19,7 +20,10 @@ constexpr int64_t kGraphBytesPerCount = 22ll << 20;
 
 uint64_t window_bytes(const LateAsk& a, int rows) {
     if (!a.serve) return 0;
-    return basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows) +
+    // kSoloGraphBytes covers one tile. Each extra width captures a graph per solo set.
+    const int extra = a.wide_lookup ? std::max(0, rows - kernels::kGlueMaxT) : 0;
+    const uint64_t graphs = extra * serve::kBatchGraphBytes * (a.slot0_is_solo ? 2 : 1);
+    return graphs + basalt::core::Verifier::arena_bytes(*a.g, a.head, a.n_vocab, a.k, a.max_cells, rows) +
            basalt::core::Verifier::slots_arena_bytes(*a.g, a.k, a.window_slots, rows);
 }
 

@@ -6,29 +6,32 @@
 
 namespace basalt::models::qwen4exp::generate {
 
-/// Batch window row count for an auto-sized expert cache: every slot's whole draft window when every expert fits beside
-/// it, else the widest step that keeps every expert resident. When experts already spill at the minimum floor, keeps up
-/// to the device-planned MoE tail's row cap (bounded by slots x spec and a small share of available VRAM) so partial-
-/// resident cards do not throttle 2-8 slot rounds down to one window of solo rows.
+/// Extra window bytes may displace at most 1/16 of a cache that already leaves experts out.
+inline int64_t partial_window_budget(int64_t cache_bytes) {
+    return std::max<int64_t>(0, cache_bytes) / 16;
+}
+
+/// Prefer the widest window that keeps every expert resident. With a partial cache, budget the
+/// extra rows for wide solo lookups or for a batch up to the device-planned MoE tail's row cap.
 template<class WindowBytes>
 inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_windows, bool multi_gpu,
                             int64_t avail_bytes, int64_t expert_total_bytes, WindowBytes&& window_b,
-                            int64_t peer_expert_bytes = 0) {
+                            int64_t peer_expert_bytes = 0, bool wide_lookup = false) {
     using namespace basalt::kernels;
     const int want = verify_window_rows(batch, spec);
-    // A single-sequence window above the fused ceilings (a wide --spec's lookup-filled rows) is opt-in: it is kept only
-    // while every expert stays resident beside it (a peer's expert tier counts as resident room); without that room the
-    // window keeps the ceilings' width (the default --spec cap), so a card whose experts already spill does not spend its
-    // cache on the wider arena.  A layer split budgets each stage's own card (its experts are that stage's layers).
     if (batch <= 1 && !multi_gpu) {
-        const int64_t resident = avail_bytes + peer_expert_bytes;
-        if (want > kGlueMaxT) {
-            if (resident - (int64_t) window_b(want) >= expert_total_bytes) return want;
-            // then the glue tile's whole multiples (24 before 16): a window above the fused ceiling need not be a segment
-            for (int r = (want - 1) / kGlueMaxT * kGlueMaxT; r > kGlueMaxT; r -= kGlueMaxT)
-                if (resident - (int64_t) window_b(r) >= expert_total_bytes) return r;
+        if (want <= kGlueMaxT) return want;
+        // A peer's tier counts towards full residency. Only a one-card lookup can trade cache for rows.
+        int64_t room = avail_bytes + peer_expert_bytes - expert_total_bytes;
+        if (wide_lookup) {
+            const int64_t base = (int64_t) window_b(kGlueMaxT);
+            if (room < base && avail_bytes > base) room = base + partial_window_budget(avail_bytes - base);
         }
-        return std::min(want, kGlueMaxT);
+        if ((int64_t) window_b(want) <= room) return want;
+        // Try whole glue tiles below the request, including 24 between 32 and 16.
+        for (int r = (want - 1) / kGlueMaxT * kGlueMaxT; r > kGlueMaxT; r -= kGlueMaxT)
+            if ((int64_t) window_b(r) <= room) return r;
+        return kGlueMaxT;
     }
     const int min_floor = std::min(want, std::max({spec, std::min(batch, kVerifyHostMaxT), 2}));
     // the step is one slot's window (kSegMaxT): the totals tried are whole segments side by side
@@ -40,8 +43,7 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
     const int dm_want = std::min(want, std::max(1, batch) * spec);
     const int target = std::min(dm_want, std::max(min_floor, dm_cap));
     const int64_t base_b = (int64_t) window_b(min_floor);
-    const int64_t cache_at_min = avail_bytes - base_b;
-    const int64_t budget = cache_at_min > 0 ? cache_at_min / 16 : 0;
+    const int64_t budget = partial_window_budget(avail_bytes - base_b);
     for (int r = target; r > min_floor; r -= kSegMaxT)
         if ((int64_t) window_b(r) - base_b <= budget) return r;
     return min_floor;

@@ -686,9 +686,7 @@ private:
     basalt::model::Result solo_window(const Session& slot, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
-    bool wide_lookup() const {
-        return df_on && o.suffix_draft > 0 && o.gpus.mode == basalt::program::GpuMode::One && o.kv_disk.empty() && !o.kv_resident;
-    }
+    bool wide_lookup() const { return o.wide_lookup(df_on); }
     bool solo_allowed() const {
         return !solo_off_ && !solo() && stages.empty() && (turns || (slots_running_ <= 1 && !read_others_));
     }

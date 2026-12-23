@@ -20,6 +20,7 @@ struct LateAsk {
     bool serve = false;
     bool one_card = true;        ///< the card holds the head and captures the solo windows' graphs
     bool slot0_is_solo = false;  ///< slot 0 is the solo session: its graphs beside the home session's
+    bool wide_lookup = false;    ///< charge the solo graphs above one DFlash block when sizing an automatic cache
     bool mtp = false;            ///< the MTP drafter runs (its graphs)
     bool prompt_reads = false;   ///< the prompt path reads in chunks (--prefill-chunk > 0)
     int window_slots = 0;        ///< the slots whose sessions run the batch windows (init_slots); 0: none
@@ -29,7 +30,7 @@ struct LateAsk {
     uint64_t peer_prompt = 0;    ///< the main card's peer prompt-share buffers and host mappings
 };
 
-/// The verify windows' device buffers at `rows` rows: the window arena and, beside it, the slots' (init_slots).
+/// The window arenas and the additional solo lookup graphs at `rows` rows.
 uint64_t window_bytes(const LateAsk& a, int rows);
 
 /// The late allocations at `rows` window rows and a batch-graph budget of `graph_budget` bytes, item by item.
