@@ -171,6 +171,7 @@ public:
                 sh.graphs.insert(std::move(key), std::move(fresh));
             }
         }
+        if (!batch_post_forward(v, err)) return {Status::Error, who + ": " + err};
         if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
         // each session its rows back, then its draws, all queued; one sync, then the picks
         std::vector<const int32_t*> picks((size_t) n, nullptr);
@@ -303,6 +304,9 @@ protected:
     virtual int64_t batch_context() const = 0;
     /// The model's shared batch state (the same object for every session of one model).
     virtual BatchShared& batch_shared() = 0;
+    /// On the leader, after the window's forward has been launched (direct, replayed graph or captured): work that
+    /// cannot be captured, such as a cross-device drafter commit, runs here on v.stream.
+    virtual bool batch_post_forward(const BatchView&, std::string&) { return true; }
     /// The stream this session's work runs on; a batch runs on its leader's.
     virtual cudaStream_t batch_stream() const = 0;
     /// Room for the request's positions in this session's caches, and whatever the session queues on its own stream before

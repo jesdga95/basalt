@@ -4,6 +4,7 @@
 #include "models/museglimmer/model.hpp"
 
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/drafter_device.hpp"
 #include "models/museglimmer/prompt.hpp"
 
 #include "basalt/models/vram_reserve.hpp"
@@ -11,6 +12,7 @@
 #include "basalt/core/alloc_granule.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
@@ -149,6 +151,7 @@ void window_workspace(const Geometry& g, size_t& partial, size_t& tickets, bool 
 MuseGlimmerModel::MuseGlimmerModel() = default;
 
 MuseGlimmerModel::~MuseGlimmerModel() {
+    draft_off_.reset();
     for (cudaStream_t s : clear_streams_)
         if (s) cudaStreamDestroy(s);
     release_dev_from(0);
@@ -328,15 +331,21 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     flags_ = req;
     cudaGetDevice(&device_);
     load_dev_ = device_;
+    vision_device_ = req.vision_device >= 0 ? req.vision_device : device_;
     kv_ = kv_type_of(req.kv);
     const Geometry& g = pack_.geo;
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
+    drafter_device_ = req.drafter_gpu >= 0 ? req.drafter_gpu : device_;
     // [split] the cut before the weights: each layer's weights and cells on its card
     cut_ = CardCut{};
     cut_.n_layers = g.n_layers;
     cut_.devices = {device_};
     model::GpuCards split_cards = req.gpus;
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
+        if (req.vision && vision_device_ != device_)
+            return {model::Status::Error, "museglimmer: --vision-gpu is not supported with gpu-mode split"};
+        if (req.draft && g.draft.layers > 0 && req.drafter_gpu >= 0)
+            return {model::Status::Error, "museglimmer: --drafter-gpu is not supported with gpu-mode split"};
         split_want_ = want;
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
@@ -360,7 +369,28 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     load_dev_ = device_of(card_of(g.n_layers - 1));
     if (!(output_norm_ = norm("output_norm.weight", false, err))) return fail(err);
     load_dev_ = device_;
+    if (req.draft && g.draft.layers > 0 && drafter_device_ != device_) {
+        // both cards plan the window-gemm products as the main card does: the same per-row bits everywhere
+        basalt::kernels::wgemm::plan_device(device_);
+        core::plan_sms_device(device_);
+        const int ns = std::max(req.sessions, 1);
+        const int rows = std::max({museglimmer::verify_rows(pack_, req, false), models::museglimmer::window_rows(ns), kRows});
+        const uint64_t need = drafter_offload_device_bytes(pack_, ns, rows);
+        size_t free_b = 0, total_b = 0;
+        {
+            const core::OnDevice on(drafter_device_);
+            basalt::core::gpu_mem_info(&free_b, &total_b);
+        }
+        if (need > free_b)
+            return fail("--drafter-gpu " + std::to_string(drafter_device_) + " needs " + std::to_string(need >> 20) +
+                        " MiB for the drafter (" + std::to_string(ns) + " slots), GPU " + std::to_string(drafter_device_) +
+                        " has " + std::to_string(free_b >> 20) + " MiB free; lower --max-running or use another card");
+    }
     if (req.draft && g.draft.layers > 0 && !load_drafter(reads, file, err)) return fail(err);
+    if (req.draft && g.draft.layers > 0 && drafter_device_ != device_) {
+        draft_off_ = std::make_unique<DrafterOffload>();
+        if (!draft_off_->init(*this, err)) return fail((err.empty() ? draft_off_->error : err));
+    }
     // the window layers' rotary tables for the longest context the model takes (a global layer rotates nothing), on
     // every card
     {
@@ -404,19 +434,46 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             type = t->type, off = t->offset, bytes = t->bytes;
             return true;
         };
+        const bool on_main = vision_device_ == device_;
+        const bool resident_weights = !on_main;
         size_t before = 0, after = 0, total = 0;
-        basalt::core::gpu_mem_info(&before, &total);
-        if (!vis_.stage(vg, fd_, find, err)) return fail("vision: " + err);
-        basalt::core::gpu_mem_info(&after, &total);
-        vision_modules = std::min<uint64_t>(before > after ? before - after : 0, asked / 2);
+        {
+            const core::OnDevice on(vision_device_);
+            basalt::core::gpu_mem_info(&before, &total);
+            if (!vis_.stage(vg, fd_, find, err, vision_device_, resident_weights)) return fail("vision: " + err);
+            basalt::core::gpu_mem_info(&after, &total);
+        }
+        if (!on_main) {   // the offloaded encoder's room lives on its own card; it needs no prompt-path lend
+            const int vdev = vision_device_;
+            vis_.set_lender({[vdev](uint64_t want, std::string& e) {
+                                 const core::OnDevice on(vdev);
+                                 size_t free_b = 0, total_b = 0;
+                                 cudaMemGetInfo(&free_b, &total_b);
+                                 const uint64_t reserve = 256ull << 20;
+                                 if (free_b >= want + reserve) return true;
+                                 e = "no device memory for the image encoder on GPU " + std::to_string(vdev) + " (" +
+                                     std::to_string((unsigned long long) (want >> 20)) + " MiB needed, " +
+                                     std::to_string((unsigned long long) (free_b >> 20)) + " MiB free)";
+                                 return false;
+                             },
+                             [] {}});
+        }
+        vision_modules = on_main ? std::min<uint64_t>(before > after ? before - after : 0, asked / 2) : 0;
         const int64_t stage_cells = !cut_.split() && kv_ != KvType::F16 ? want : 0;
-        vision_extra = vision_room(pack_, true, has_drafter(), stage_cells);
-        basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
-                          "card's spare), a request's pictures take %.2f GiB of the card while they are read, %.2f GiB of it lent by "
-                          "the prompt path's buffers",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
-                          (double) vis_.region_bytes() / (double) kGiB,
-                          (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8) / (double) kGiB);
+        vision_extra = on_main ? vision_room(pack_, true, has_drafter(), stage_cells) : 0;
+        if (resident_weights) {
+            basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB of weights resident in VRAM on GPU %d, a request's pictures "
+                              "take %.2f GiB of that card while they are read; its streams, cuBLAS handle and region are there too",
+                              (double) vis_.weights_bytes() / (double) kGiB, vision_device_,
+                              (double) vis_.region_bytes() / (double) kGiB);
+        } else {
+            basalt::log::info("basalt museglimmer", "image encoder: %.2f GiB staged in page-locked RAM on GPU %d (its kernels' %.0f MiB inside the "
+                              "card's spare), a request's pictures take %.2f GiB of that card while they are read, %.2f GiB of it lent by "
+                              "the prompt path's buffers",
+                              (double) vis_.weights_bytes() / (double) kGiB, vision_device_, (double) vision_modules / (double) kMiB,
+                              (double) vis_.region_bytes() / (double) kGiB,
+                              on_main ? (double) PromptPath::bytes(g, has_drafter(), pack_.has_stq, stage_cells, pack_.mx8) / (double) kGiB : 0.0);
+        }
     }
 
     // the context: what the weights leave, less the card's spare
@@ -511,13 +568,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
+    const bool draft_rings_on_main = has_drafter() && !drafter_offloaded();
     const uint64_t one_conv =
         shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, pack_.mx8, verify_rows()) + spare + vision_extra +
-        kSessionOwn + conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+        kSessionOwn + conv_bytes(g, want, kv_, draft_rings_on_main, verify_rows());
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, draft_rings_on_main, verify_rows(), gran);
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
@@ -652,6 +710,14 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     p.context = want;
     p.longest = g.context_length;
     if (split) {
+        if (req.vision && req.vision_device >= 0 && req.vision_device != ask.cards[0].device) {
+            p.why = "museglimmer: --vision-gpu is not supported with gpu-mode split";
+            return;
+        }
+        if (req.draft && g.draft.layers > 0 && req.drafter_gpu >= 0) {
+            p.why = "museglimmer: --drafter-gpu is not supported with gpu-mode split";
+            return;
+        }
         plan_split_memory(ask, pack, want, kv, p);
         return;
     }
@@ -669,23 +735,27 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
         if (name.ends_with(".ffn_up.input_scale")) continue;   // the prompt path reads gate's for both
         c.weights += core::cuda_malloc_bytes(t.bytes);
     }
-    if (req.draft) c.weights += drafter_card_bytes(pack);
+    const bool drafter = req.draft && g.draft.layers > 0;
+    const bool drafter_off = drafter && req.drafter_gpu >= 0 && req.drafter_gpu != ask.cards[0].device;
+    const bool draft_rings = drafter && !drafter_off;
+    if (req.draft) c.weights += drafter_off ? drafter_main_card_bytes(pack) : drafter_card_bytes(pack);
     c.weights += core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) + core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, want) * 4);
     const program::VramReserve reserve =
         program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0);
-    const bool drafter = req.draft && g.draft.layers > 0;
-    c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, kv != KvType::F16 ? want : 0);
+    const bool vision_on_main = req.vision_device < 0 || req.vision_device == ask.cards[0].device;
+    c.reserve = (uint64_t) reserve.mib * kMiB +
+                (vision_on_main ? vision_room(pack, req.vision, drafter, kv != KvType::F16 ? want : 0) : 0);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, pack.mx8, rows);
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
+    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, draft_rings, rows);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, core::vmm::supported() ? core::vmm::granularity() : 0);
+    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, draft_rings, rows, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {
@@ -719,6 +789,40 @@ uint64_t drafter_card_bytes(const Pack& pack) {
     uint64_t n = 0;
     for (const auto& [name, t] : pack.tensors)
         if (name.starts_with("dflash.")) n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    return n;
+}
+
+uint64_t drafter_main_card_bytes(const Pack& pack) {
+    uint64_t n = 0;
+    for (const auto& [name, t] : pack.tensors)
+        if (name.starts_with("dflash.fc.") || name.starts_with("dflash.selector.") || name.starts_with("dflash.hidden_norm."))
+            n += core::cuda_malloc_bytes(t.type == kTypeBF16 && t.shape.size() != 2 ? t.bytes * 2 : t.bytes);
+    return n;
+}
+
+uint64_t drafter_offload_device_bytes(const Pack& pack, int sessions, int rows) {
+    const Geometry& g = pack.geo;
+    if (g.draft.layers < 1) return 0;
+    const uint64_t total = drafter_card_bytes(pack), main = drafter_main_card_bytes(pack);
+    uint64_t n = total > main ? total - main : 0;
+    auto count = [&](size_t bytes) -> void* {
+        n += std::max<size_t>(bytes, 256);
+        return nullptr;
+    };
+    DraftScratch s;
+    lay_draft(s, g, rows, rows, count);
+    size_t partial = 0, tickets = 0;
+    window_workspace(g, partial, tickets, pack.mx8);
+    const int64_t groups = (rows + basalt::kernels::wgemm::kRows - 1) / basalt::kernels::wgemm::kRows;
+    n += (uint64_t) partial * (uint64_t) groups * 4 + (uint64_t) tickets * (uint64_t) groups * 4;
+    // the prompt path's commit workspace is one group; its rows and staging are counted below
+    const uint64_t C = (uint64_t) kChunk, E = (uint64_t) g.n_embd;
+    const uint64_t kd = (uint64_t) g.draft.n_kv * (uint64_t) g.draft.hd;
+    n += C * E * 4 + C * E * 2 + 2 * (uint64_t) basalt::kernels::wgemm::kRows * kd * 4 + C * 3 * 4 +
+         (uint64_t) partial * 4 + (uint64_t) tickets * 4;
+    const uint64_t ring = draft_ring_bytes(g.draft);
+    n += (uint64_t) std::max(sessions, 1) * (ring + 4 + (uint64_t) kRows * 4 + (uint64_t) kRows * 4 + sizeof(basalt::kernels::DraftTree) +
+                                             2 * kTreeNodes * 4);
     return n;
 }
 

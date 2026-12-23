@@ -4,6 +4,7 @@
 // the attention's split set by the rings' cells alone), so its drafts are its solo drafts; a pass of one block is
 // draft_begin, which walks the block's best-first tree for a solo window (tree_window).
 #include "models/museglimmer/drafter.hpp"
+#include "models/museglimmer/drafter_device.hpp"
 #include "models/museglimmer/session_internal.hpp"
 
 namespace basalt::models::museglimmer {
@@ -23,6 +24,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
 // context (the policy picks the window from their chances).
 model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
     if (!m_.has_drafter()) return {model::Status::NotImplemented, "museglimmer: the pack has no drafter"};
+    if (m_.drafter_offloaded()) return draft_blocks_offload(ss, anchors, pos, n, count);
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
     const int B = dg.block, E = g_.n_embd;
@@ -146,6 +148,123 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
     return {};
 }
 
+// The drafter's blocks when it runs on another card: the embeddings and the head stay with the model on the main card;
+// the block layers, the rings, the selector and every draft land on the drafter's card. Each crossing goes through the
+// pinned staging slots of DrafterOffload.
+model::Result Session::draft_blocks_offload(Session* const* ss, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
+    const DraftWeights& w = m_.drafter();
+    const DraftGeometry& dg = w.g;
+    const int B = dg.block, E = g_.n_embd;
+    const int64_t V = g_.n_vocab;
+    DrafterOffload& off = *m_.offload();
+    if (off.failed()) return {model::Status::Error, "museglimmer: " + off.error};
+    std::vector<int> act;
+    for (int i = 0; i < count; ++i) {
+        Session& x = *ss[i];
+        DraftState& ds = *x.ds_;
+        ds.pending = 0;
+        ds.tree_ready = false;
+        if (n[i] < 1 || pos[i] < 1 || pos[i] - 1 < ds.from || pos[i] > ds.end || m_.context() - pos[i] < B) continue;
+        if (model::Result b = x.kv_back(std::min<int64_t>(pos[i] + B, m_.context())); !b.ok()) {
+            if (b.status == model::Status::Refused) continue;
+            return b;
+        }
+        act.push_back(i);
+    }
+    if (act.empty()) return {};
+    Shared& shared = *sh_;
+    DraftScratch& md = shared.draft;
+    DraftScratch& dd = off.scratch;
+    const cudaStream_t s = ss[act[0]]->stream_;
+    for (size_t a = 1; a < act.size(); ++a)
+        if (cudaStreamSynchronize(ss[act[a]]->stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: a session's stream failed"};
+    cudaStreamWaitEvent(s, shared.draft_done, 0);
+    const bool tree = count == 1 && !m_.cut().split();
+    const int per = std::max(1, std::min(off.rows / B, kernels::kWindowSegsMax));
+    for (size_t a0 = 0; a0 < act.size(); a0 += (size_t) per) {
+        const int S = (int) std::min<size_t>((size_t) per, act.size() - a0), R = S * B;
+        spec::dflash2::Seg seg[kernels::kWindowSegsMax];
+        int r0[kernels::kWindowSegsMax + 1] = {};
+        for (int k = 0; k < S; ++k) {
+            const int i = act[a0 + (size_t) k];
+            DraftState& ds = *ss[i]->ds_;
+            r0[k + 1] = r0[k] + B;
+            ds.tok_h[0] = anchors[i];
+            for (int t = 1; t < B; ++t) ds.tok_h[t] = dg.mask_id;
+            cudaMemcpyAsync(md.tok + r0[k], ds.tok_h, (size_t) B * 4, cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(ds.anchor, md.tok + r0[k], 4, cudaMemcpyDeviceToDevice, s);
+            upload_positions(ds.pos_h, md.bpos + (size_t) r0[k] * 3, B, pos[i], s);
+            seg[k] = {ds.dk.data(), ds.dv.data(), pos[i], B, ds.cells, ds.from, nullptr};
+        }
+        embed_tokens(m_, md.tok, R, md.x, s, false);
+        if (!off.to_device(md.x, dd.x, (size_t) R * (size_t) E * 4, s) ||
+            !off.to_device(md.bpos, dd.bpos, (size_t) R * 3 * 4, s))
+            return {model::Status::Error, "museglimmer: " + off.error};
+        int kd[kernels::kWindowSegsMax], h0[kernels::kWindowSegsMax + 1] = {};
+        for (int k = 0; k < S; ++k) {
+            const int i = act[a0 + (size_t) k];
+            kd[k] = (int) std::min<int64_t>({(int64_t) B - 1, (int64_t) ss[i]->max_window() - 1, m_.context() - pos[i] - 1});
+            if (count > 1) kd[k] = std::min(kd[k], n[i]);
+            h0[k + 1] = h0[k] + (tree ? B - 1 : kd[k]);
+        }
+        const int Rh = h0[S];
+        {
+            const core::OnDevice on(off.device);
+            DraftOps ops{w, g_, dd.act, dd.xn, off.ws, off.stream, dd.act_h};
+            spec::dflash2::Scratch<float> sc;
+            sc.x = dd.x, sc.xn = dd.xn, sc.dyn = dd.dyn, sc.bq = dd.bq, sc.bk = dd.bk, sc.bv = dd.bv, sc.bqo = dd.bqo;
+            sc.battn = dd.battn, sc.tmp = dd.tmp, sc.bpos = dd.bpos;
+            spec::dflash2::block_layers(ops, dg.layers, draft_shape(g_), sc, seg, S, r0, R, dd.att_cells, off.stream);
+            const float* rows = dd.x + E;
+            if (S > 1) {
+                for (int k = 0; k < S; ++k)
+                    cudaMemcpyAsync(dd.tmp + (size_t) h0[k] * E, dd.x + (size_t) (r0[k] + 1) * E, (size_t) kd[k] * E * 4,
+                                    cudaMemcpyDeviceToDevice, off.stream);
+                rows = dd.tmp;
+            }
+            wg::norm_pack(rows, w.norm, dg.eps, E, Rh, dd.act, nullptr, off.stream);
+        }
+        if (!off.to_main(md.act, dd.act, (size_t) Rh * (size_t) E * 2, s))
+            return {model::Status::Error, "museglimmer: " + off.error};
+        {
+            const Mat& hm = m_.head();
+            product(shared, hm, shared.hraw, hm.rows, Rh, md.act, s);
+            wg::Call cs;
+            cs.fmt = wg::Format::Bf16;
+            cs.K = E;
+            cs.m[0] = {reinterpret_cast<const uint8_t*>(w.sel_h), dg.rank, nullptr, md.sel, dg.rank};
+            wg::gemm(cs, md.act, Rh, shared.ws, s);
+        }
+        for (int k = 0; k < S; ++k) {
+            const int i = act[a0 + (size_t) k];
+            DraftState& ds = *ss[i]->ds_;
+            const int64_t row = h0[k];
+            const int depth = h0[k + 1] - h0[k];
+            bk::row_logprobs(shared.hraw + (size_t) row * m_.head().rows, depth, (int) V, md.tok + r0[k] + 1, dg.top_k, md.lp,
+                             md.lp_scratch, s, m_.head().rows);
+            if (tree) {
+                bk::candidate_tree(md.lp, bk::kLogprobStride, dg.top_k, md.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
+                                   ds.anchor, depth, std::min(B, kTreeNodes), ds.tree, s, ds.tree_scale, ds.tree_scale + kTreeNodes,
+                                   md.pairs);
+                cudaMemcpyAsync(ds.tree_h, ds.tree, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s);
+            } else {
+                bk::candidate_path(md.lp, bk::kLogprobStride, dg.top_k, md.sel + (size_t) row * dg.rank, w.pred, w.succ, dg.rank,
+                                   ds.anchor, depth, ds.ids, ds.conf, bk::CandidateDraw{}, s, nullptr, nullptr, md.pairs);
+                cudaMemcpyAsync(ds.ids_h, ds.ids, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
+                cudaMemcpyAsync(ds.conf_h, ds.conf, (size_t) depth * 4, cudaMemcpyDeviceToHost, s);
+            }
+            ds.pending = kd[k];
+            ds.tree_ready = tree;
+        }
+    }
+    cudaEventRecord(shared.draft_done, s);
+    for (size_t a = 1; a < act.size(); ++a) cudaStreamWaitEvent(ss[act[a]]->stream_, shared.draft_done, 0);
+    std::string err;
+    if (off.failed()) return {model::Status::Error, "museglimmer: " + off.error};
+    if (!check(err)) return {model::Status::Error, "museglimmer: the drafter: " + err};
+    return {};
+}
+
 // The drafter's context of a batch window, inside its graph: every row's tap sum normed and through each drafter layer's k
 // and v products once, then the keys and values prepared into each segment's session's rings in one launch a layer, a
 // segment's cells from its first row's position on the card (the window's staged positions). A product's row does not
@@ -154,9 +273,40 @@ model::Result Session::draft_blocks(Session* const* ss, const int32_t* anchors, 
 void Session::batch_commit(const model::BatchView& v) {
     const DraftWeights& w = m_.drafter();
     const DraftGeometry& dg = w.g;
+    const int R = v.w.rows, E = g_.n_embd;
+    if (m_.drafter_offloaded()) {
+        DrafterOffload& off = *m_.offload();
+        DraftScratch& d = off.scratch;
+        const cudaStream_t s = v.stream;
+        wg::norm_pack(sh_->draft.dacc, w.hidden_norm, dg.eps, E, R, sh_->draft.dact, nullptr, s);
+        if (!off.to_device(sh_->draft.dact, d.dact, (size_t) R * (size_t) E * 2, s) ||
+            !off.to_device(sh_->draft.cpos, d.cpos, (size_t) R * 3 * 4, s) ||
+            !off.to_device(x_->io + x_->R, d.bpos, (size_t) R * 4, s))
+            return;
+        const core::OnDevice on(off.device);
+        DraftOps ops{w, g_, d.dact, nullptr, off.ws, off.stream};
+        const spec::dflash2::Shape shp = draft_shape(g_);
+        kernels::PrepSegs ps;
+        ps.n = v.n;
+        for (int i = 0; i < v.n; ++i) {
+            ps.row0[i] = v.w.segs[(size_t) i].row0;
+            ps.cell0[i] = d.bpos + ps.row0[i];
+        }
+        ps.row0[v.n] = R;
+        for (int l = 0; l < dg.layers; ++l) {
+            ops.kv(l, d.dact, d.dk, d.dv, R);
+            for (int i = 0; i < v.n; ++i) {
+                DraftState& ds = *static_cast<Session*>(v.ss[i])->ds_;
+                ps.kc[i] = ds.dk[(size_t) l];
+                ps.vc[i] = ds.dv[(size_t) l];
+            }
+            kernels::attn_qk_prepare_segs(nullptr, d.dk, d.dv, nullptr, ops.layer(l).k_norm, shp.eps, shp.rope, d.cpos, 0, shp.n_kv,
+                                          nullptr, ps, off.stream, shp.head_dim, false, ds_->cells);
+        }
+        return;
+    }
     DraftScratch& d = sh_->draft;
     const cudaStream_t s = v.stream;
-    const int R = v.w.rows, E = g_.n_embd;
     wg::norm_pack(d.dacc, w.hidden_norm, dg.eps, E, R, d.dact, nullptr, s);
     DraftOps ops{w, g_, d.dact, nullptr, sh_->ws, s};
     const spec::dflash2::Shape sh = draft_shape(g_);

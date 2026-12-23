@@ -83,6 +83,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
 model::Result Session::lend_encoder() {
     vision::ImageEncoder& enc = m_.encoder();
     if (!enc.staged()) return {model::Status::NotImplemented, "museglimmer: started without --vision"};
+    // the offloaded encoder owns its streams, region and room on its own card (the model sets its lender): no session
+    // stream to settle, so an ENC may run on the engine's encoder worker while the main card decodes
+    if (m_.vision_device() != m_.device()) return {};
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the session stream failed"};
     // ENC runs between calls, each of which syncs its stream: nothing reads the prompt path's buffers until they come back
     Shared* sh = sh_.get();

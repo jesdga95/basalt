@@ -154,9 +154,18 @@ bool Session::batch_forward(const model::BatchView& v, std::string& err) {
     bool ok = true;
     if (m_.cut().split()) ok = split_window(v.w.rows, v.w.rows, sh_->blog, 0, err);
     else body(v.w.rows, v.w.rows, sh_->blog);
-    if (ok && ds_ && !no_context(v)) batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp)
+    if (ok && ds_ && !no_context(v) && !m_.drafter_offloaded()) batch_commit(v);   // captured with the body on one card
     view_ = nullptr;
     return ok;
+}
+
+bool Session::batch_post_forward(const model::BatchView& v, std::string&) {
+    if (ds_ && !no_context(v) && m_.drafter_offloaded()) {
+        view_ = &v;
+        batch_commit(v);   // every segment's rows into its session's rings (batch_draft.cpp), outside the graph
+        view_ = nullptr;
+    }
+    return true;
 }
 
 void Session::batch_take(const model::BatchView& v, int i) {
