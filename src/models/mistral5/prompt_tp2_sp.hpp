@@ -181,7 +181,6 @@ inline int sp_post(SpCtx& c, const SpNext& nx, int s, bk::TpSpCopy (&cp)[8]) {
     } else {
         const SdsaWeights& sw = nb.sdsa;
         const int64_t kwr = sw.idx_kw.rows, iqr = sw.idx_q.rows;
-        if (g.idx_heads > 4) throw std::runtime_error("mistral5 tensor-mode SP: idx_heads > 4");
         if (iqr > (int64_t) g.idx_heads * g.idx_dim) throw std::runtime_error("mistral5 tensor-mode SP: idx_q rows");
         bf16_pf(p, sw.idx_kw.w, kwr, E, nullptr, sn, w.kw, kwr, st, 0, p.xb_slice);
         bk::layernorm_rows(w.xa, sw.q_norm, sw.q_norm_b, sn, E, g.idx_eps, w.xln, st);
@@ -236,7 +235,7 @@ inline void sp_pre_next(SpCtx& c, const SpNext& nx) {
             const int64_t cc = g.gdp.conv_cols(), oc = g.gdp.out_cols();
             gdp_in_pf_act(p, nx.nb->gdp.in, cc, oc, act, c.plan.nr[s], w.proj + r0 * cc, w.routed + r0 * oc, c.st);
         } else {
-            // SDSA qkv (2560 <= E = 3072) lands in w.routed so w.proj stays free for routed experts' xq_h at block start.
+            // SDSA qkv (no wider than E) lands in w.routed so w.proj stays free for routed experts' xq_h at block start.
             const Mx8& qkv = nx.nb->sdsa.qkv;
             float* qkv_dst = qkv.rows <= E ? w.routed : w.proj;
             mx8_pf_act(p, qkv, act, c.plan.nr[s], qkv_dst + r0 * qkv.rows, c.st);
