@@ -130,30 +130,16 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                 kv_post(ia, v_.qs_[2]);
             }
             cudaStreamWaitEvent(v_.qs_[2], v_.qev_[4], 0);
-            for (int r0 = 0; r0 < n; r0 += kVerifySegMaxT) {
-                const int chunk = std::min(kVerifySegMaxT, n - r0);
-                QsaSegTable sub_tab = seg_tab;
-                sub_tab.rows = seg_tab.rows + r0;
-                sub_tab.n_rows = chunk;
-                qsa_block_scores_seg(sub_tab, v_.qidx_ + (size_t) r0 * IQ * ID, v_.step_ + (size_t) r0 * kStepCount,
-                                     chunk, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
-                qsa_block_topk(v_.scores_, v_.step_ + (size_t) r0 * kStepCount, chunk, v_.max_blocks_, v_.cap_, s,
-                               v_.sel_ + (size_t) r0 * v_.cap_, v_.qs_[2]);
-            }
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, v_.qs_[2], true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         } else {
             PdlScope pz(pdl, true);   // the projections plain after the branch's wait, the rest programmatic
             bf16_gemv_fp32_mmvf_pair(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, ID,
                                      (const uint16_t*) wiq->data, v_.qidx_, IQ * ID, IQ * ID, N, n, v_.qs_[2]);
             qsa_dec_idx_post(kv_post_args(), q_post_args(), n, s, rope_scaling(), v_.qs_[2]);
-            for (int r0 = 0; r0 < n; r0 += kVerifySegMaxT) {
-                const int chunk = std::min(kVerifySegMaxT, n - r0);
-                const float* q_r = v_.qidx_ + (size_t) r0 * IQ * ID;
-                const int32_t* st_r = v_.step_ + (size_t) r0 * kStepCount;
-                int32_t* sel_r = v_.sel_ + (size_t) r0 * v_.cap_;
-                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, q_r, st_r, chunk, v_.max_blocks_,
-                                 s, v_.scores_, v_.qs_[2], -1, true);
-                qsa_block_topk(v_.scores_, st_r, chunk, v_.max_blocks_, v_.cap_, s, sel_r, v_.qs_[2]);
-            }
+            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n, v_.max_blocks_,
+                             s, v_.scores_, v_.qs_[2], -1, true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, v_.qs_[2]);
         }
         cudaEventRecord(v_.qev_[2], v_.qs_[2]);
         {
@@ -304,16 +290,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     bool attn_q8 = false;   // the merge wrote the q8_1 rows
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         if (!qsaf_wide) {   // else on the selection's branch
-            for (int r0 = 0; r0 < n; r0 += kVerifySegMaxT) {
-                const int chunk = std::min(kVerifySegMaxT, n - r0);
-                QsaSegTable sub_tab = seg_tab;
-                sub_tab.rows = seg_tab.rows + r0;
-                sub_tab.n_rows = chunk;
-                qsa_block_scores_seg(sub_tab, v_.qidx_ + (size_t) r0 * IQ * ID, v_.step_ + (size_t) r0 * kStepCount,
-                                     chunk, v_.max_blocks_, s, v_.scores_, cs, true);
-                qsa_block_topk(v_.scores_, v_.step_ + (size_t) r0 * kStepCount, chunk, v_.max_blocks_, v_.cap_, s,
-                               v_.sel_ + (size_t) r0 * v_.cap_, cs);
-            }
+            qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
+            qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
         }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
@@ -335,19 +313,14 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         }
     } else {
     if (!qsaf_wide) {   // else on the selection's branch
-        for (int r0 = 0; r0 < n; r0 += kVerifySegMaxT) {
-            const int chunk = std::min(kVerifySegMaxT, n - r0);
-            const float* q_r = v_.qidx_ + (size_t) r0 * IQ * ID;
-            const int32_t* st_r = v_.step_ + (size_t) r0 * kStepCount;
-            int32_t* sel_r = v_.sel_ + (size_t) r0 * v_.cap_;
-            {
-                PdlScope pb(pdl);   // after the query post kernel
-                qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, q_r, st_r, chunk,
-                                 v_.max_blocks_, s, v_.scores_, cs, -1, true);
-            }
-            PdlScope pt(pdl);   // after the scores kernel
-            qsa_block_topk(v_.scores_, st_r, chunk, v_.max_blocks_, v_.cap_, s, sel_r, cs);
+        {
+            PdlScope pb(pdl);   // after the query post kernel
+            qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
+                             v_.max_blocks_, s, v_.scores_, cs, -1, true);
         }
+        PdlScope pt(pdl);   // after the scores kernel
+        qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
+                       v_.sel_, cs);
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
