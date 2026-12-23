@@ -158,7 +158,7 @@ with tempfile.TemporaryDirectory() as d:
 
     # An id made with the literal weights still identifies exactly that ratio. No other file may claim it.
     c = fresh(d)
-    old = put(c, dict(ratios[2], notes="old split", decode_tps=1.0), "qwen3.8-flash-next/ca5ad92819bc.json")
+    old = put(c, dict(ratios[2], notes="old split", decode_tps=301.0), "qwen3.8-flash-next/ca5ad92819bc.json")
     before = read(old)
     report("a file named by unreduced shares still passes", check(c, "--fix")[0] == 0 and read(old) == before)
     other = apply_layout(c, distinct[0])
