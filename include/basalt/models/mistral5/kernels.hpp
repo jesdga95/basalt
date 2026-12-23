@@ -265,11 +265,14 @@ constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) 
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
 
-inline constexpr int kKvPage = 2048;      // positions per mapped page, per layer
-inline constexpr int kKvTailSlots = 8192; // direct-mapped VRAM cache slots per streamed layer (power of 2)
+inline constexpr int kKvPage = 2048;                             // positions per mapped page, per layer
+inline constexpr int kKvTailSets = 4096;                         // 4-way set-associative VRAM tail cache sets (power of 2)
+inline constexpr int kKvTailWays = 4;                            // ways per set (one 128-bit int4 tag load)
+inline constexpr int kKvTailSlots = kKvTailSets * kKvTailWays;   // 16,384 slots per streamed layer
+inline constexpr int kKvTailTagInts = kKvTailSlots + kKvTailSets; // tags [kKvTailSlots] + per-set lock/RR state [kKvTailSets]
 inline constexpr uint64_t kv_tail_cache_bytes(int sdsa_layers, KvFmt kv, bool mtp) {
     const auto align256 = [](uint64_t b) { return (b + 255u) & ~uint64_t(255u); };
-    const uint64_t tags = align256((uint64_t) kKvTailSlots * sizeof(int32_t));
+    const uint64_t tags = align256((uint64_t) kKvTailTagInts * sizeof(int32_t));
     return (uint64_t) sdsa_layers * (align256((uint64_t) kKvTailSlots * kv_row_bytes(kv)) + tags) +
            (mtp ? align256((uint64_t) kKvTailSlots * kv_row_bytes(KvFmt::Bf16)) + tags : 0);
 }
@@ -291,8 +294,8 @@ struct SdsaCache {
     int resident = 0;         ///< first mapped position
     uint8_t** pages = nullptr;
     uint8_t* staged = nullptr;   ///< optional packed prompt copy of rows from resident on
-    uint8_t* tail_data = nullptr; ///< optional direct-mapped VRAM cache for streamed decode tail rows
-    int32_t* tail_tags = nullptr; ///< slot -> cached position (-1 empty, -2 filling)
+    uint8_t* tail_data = nullptr; ///< optional 4-way set-associative VRAM cache for streamed decode tail rows
+    int32_t* tail_tags = nullptr; ///< [kKvTailSlots] tags (-1 empty, -2 filling) + [kKvTailSets] lock/RR state
     bool write_tail = true;      ///< false on a tensor pair's rank 1 (rank 0 writes the shared mapped tail)
     KvRows rows() const { return {kv, pages}; }
 };

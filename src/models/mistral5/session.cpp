@@ -448,8 +448,8 @@ bool Session::init_cells_rank(int rank, core::PooledKv& pk, int64_t& cs, uint8_t
         auto& c = draft ? mtp_cache : caches[i];
         const KvFmt fmt = draft ? KvFmt::Bf16 : m_.kv_fmt();
         auto* tail_data = (uint8_t*) core::device_take(bufs, (size_t) kKvTailSlots * kv_row_bytes(fmt), ok);
-        auto* tail_tags = (int32_t*) core::device_take(bufs, (size_t) kKvTailSlots * sizeof(int32_t), ok);
-        if (!ok || cudaMemset(tail_tags, 0xff, (size_t) kKvTailSlots * sizeof(int32_t)) != cudaSuccess) {
+        auto* tail_tags = (int32_t*) core::device_take(bufs, (size_t) kKvTailTagInts * sizeof(int32_t), ok);
+        if (!ok || cudaMemset(tail_tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t)) != cudaSuccess) {
             err = "cannot allocate the streamed KV tail cache";
             return false;
         }

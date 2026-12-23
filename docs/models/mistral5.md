@@ -155,7 +155,8 @@ If the startup log shows expert homes on the main card and long prompts fall bac
   entire tail even for short prompts. With MTP, a 1,048,576 context and N = 20,480, that buffer takes about 518 MiB.
   The aligned index keys grow to 1,296 MiB on the main card as the conversation fills the context.
   In `--gpu-mode tensor`, both cards share one portable mapped tail (rank 0 writes tail rows; rank 1 reads after a
-  system-scope barrier), and each card keeps a small direct-mapped VRAM tail cache (~41 MiB with MTP) so repeated decode
+  system-scope barrier), and each card keeps a small 4-way set-associative VRAM tail cache (16,384 slots, ~83 MiB with
+  MTP) so repeated decode
   reads avoid re-fetching shared rows over PCIe. Because `TpExpertStore` keeps every expert in RAM, the RAM check
   counts the full shared tail alongside the experts and `--ram-reserve-mib`.
 - **Reserve:** 512 MiB of the card stay free beside the copies (`--vram-reserve-mib`), for the kernels loaded at their

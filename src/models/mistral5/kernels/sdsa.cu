@@ -84,7 +84,7 @@ __device__ void kv_store_stage(const float* __restrict__ k, const float* __restr
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int32_t p = pos[r];
     if constexpr (Split) {
-        if (p >= cache.resident && tail_tags && g == 0 && lane == 0) tail_tags[kv_tail_slot(p)] = -1;
+        if (p >= cache.resident && tail_tags && g == 0 && lane == 0) kv_tail_invalidate(tail_tags, p);
         if (!write_tail && p >= cache.resident) return;
     }
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;

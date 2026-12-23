@@ -91,8 +91,8 @@ void Session::clear_tail_tags(int rank, cudaStream_t st, bool async) {
     const auto& mc = rank == 0 ? mtp_cache_ : r1_.mtp_cache;
     const auto clr = [&](int32_t* tags) {
         if (!tags) return;
-        if (async) cudaMemsetAsync(tags, 0xff, (size_t) kKvTailSlots * sizeof(int32_t), st);
-        else cudaMemset(tags, 0xff, (size_t) kKvTailSlots * sizeof(int32_t));
+        if (async) cudaMemsetAsync(tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t), st);
+        else cudaMemset(tags, 0xff, (size_t) kKvTailTagInts * sizeof(int32_t));
     };
     for (const auto& c : cs) clr(c.tail_tags);
     clr(mc.tail_tags);
