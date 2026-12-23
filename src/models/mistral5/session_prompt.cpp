@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 namespace basalt::models::mistral5 {
 
@@ -26,6 +27,20 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     if (!windows && !tail && !prompt_->begin(stream_, rows, windows, err)) return false;
     if (windows || tail) {
         rows = std::min(kRows, rows);
+        // in a read with pictures inside, a window takes rows of one kind: a picture's, or the text's up to the next picture
+        if (mixed_ && !embeds)
+            for (int i = 0; i < mixed_->n_images; ++i) {
+                const model::PrefillImageSpan& sp = mixed_->images[i];
+                if (sp.pos + sp.n_rows <= pos0) continue;
+                if (sp.pos <= pos0) {
+                    embeds = sp.rows + (size_t) (pos0 - sp.pos) * E;
+                    tokens = nullptr;
+                    rows = (int) std::min<int64_t>(rows, sp.pos + sp.n_rows - pos0);
+                } else {
+                    rows = (int) std::min<int64_t>(rows, sp.pos - pos0);
+                }
+                break;
+            }
         if (embeds && cudaMemcpyAsync(w_.hn, embeds, (size_t) rows * E * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
             err = "cannot copy the picture's rows";
             return false;
@@ -49,6 +64,17 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
                 replicate_streams(w.hn, n_of(s), E, w.streams, stream_);
             } else {
                 embed_streams(m_.embedding(), w.io, n_of(s), E, w.streams, stream_);
+                // the pictures' rows in this chunk take the place of their positions' token embeddings
+                for (int i = 0; mixed_ && i < mixed_->n_images; ++i) {
+                    const model::PrefillImageSpan& sp = mixed_->images[i];
+                    const int64_t lo = std::max<int64_t>(sp.pos, at(s));
+                    const int64_t hi = std::min<int64_t>(sp.pos + sp.n_rows, at(s) + n_of(s));
+                    if (lo >= hi) continue;
+                    const size_t off = (size_t) (lo - at(s));
+                    cudaMemcpyAsync(w.hn + off * E, sp.rows + (size_t) (lo - sp.pos) * E, (size_t) (hi - lo) * E * 4,
+                                    cudaMemcpyHostToDevice, stream_);
+                    replicate_streams(w.hn + off * E, (int) (hi - lo), E, w.streams + off * kStreams * E, stream_);
+                }
             }
         }
         prompt_->start(stream_);
@@ -150,9 +176,33 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         ~StopScope() { p = nullptr; }
     } stop_scope{stop_};
     stop_ = r.stop ? &r.stop : nullptr;
+    // pictures inside the read: their rows' ids staged as 0 and kept in the history as the image token, as their own read
+    // (prefill_embeddings) does
+    struct MixedScope {
+        const model::PrefillRequest*& p;
+        ~MixedScope() { p = nullptr; }
+    } mixed_scope{mixed_};
+    std::vector<int32_t> ids, kept;
+    const int32_t* tokens = r.tokens;
+    const int32_t* hist_ids = r.tokens;
+    if (r.n_images > 0 && r.images) {
+        mixed_ = &r;
+        ids.assign(r.tokens, r.tokens + r.n_tokens);
+        kept = ids;
+        for (int i = 0; i < r.n_images; ++i) {
+            const model::PrefillImageSpan& sp = r.images[i];
+            const int64_t end = std::min<int64_t>(sp.pos + sp.n_rows, r.pos + r.n_tokens);
+            for (int64_t p = std::max<int64_t>(sp.pos, r.pos); p < end; ++p) {
+                ids[(size_t) (p - r.pos)] = 0;
+                kept[(size_t) (p - r.pos)] = g_.img_token;
+            }
+        }
+        tokens = ids.data();
+        hist_ids = kept.data();
+    }
     if (!settle(r.pos, err)) return {model::Status::Error, "mistral5: " + err};
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
-    m_.draft_ctx(r.tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
+    m_.draft_ctx(tokens, r.n_tokens, -1, stream_);   // the prompt's tokens the draft vocabulary lacks
     int done = 0;
     bool windows = false;
     // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
@@ -174,9 +224,9 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int passes_left = (chunks + prompt_->pass_limit() - 1) / prompt_->pass_limit();
         int n = std::min(bulk, (chunks + passes_left - 1) / passes_left * PromptPath::kMaxChunk + (passes_left == 1 ? ride : 0));
         if (t0 > 0 && !settle(at, err)) return {model::Status::Error, "mistral5: " + err};
-        if (!prefill_step(r.tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
+        if (!prefill_step(tokens + t0, nullptr, n, at, windows, err)) return {model::Status::Error, "mistral5: " + err};
         if (n == 0) break;   // a stop inside the pass: its rows are not in
-        hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
+        hist_.insert(hist_.end(), hist_ids + t0, hist_ids + t0 + n);
         t0 += n;
         done = t0;
         if (r.progress && (n > kRows || t0 % (64 * kRows) == 0 || t0 == r.n_tokens)) {
