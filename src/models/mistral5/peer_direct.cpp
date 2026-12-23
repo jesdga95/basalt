@@ -1,5 +1,6 @@
 // src/models/mistral5/peer_direct.cpp - see peer_direct.hpp.
 #include "models/mistral5/peer_direct.hpp"
+#include "models/mistral5/peer_graph_cache.hpp"
 
 #include "basalt/core/card_link.hpp"
 #include "basalt/core/memcpy_batch.hpp"
@@ -278,16 +279,16 @@ struct PeerDirect::Impl {
                     cudaGraphDestroy(old->second.graph);
                     s.graphs.erase(old);
                 };
-                if (s.graphs.size() >= max_graphs) drop_oldest();
-                while (s.graphs.size() > kGraphsKept) {
-                    size_t free_b = 0, total = 0;
-                    {
-                        core::OnDevice on(s.dev);
-                        if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) (void) cudaGetLastError();
+                const auto query_free = [&](size_t& free_b) {
+                    size_t total = 0;
+                    core::OnDevice on(s.dev);
+                    if (cudaMemGetInfo(&free_b, &total) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        return false;
                     }
-                    if (free_b == 0 || free_b >= kGraphFloor) break;
-                    drop_oldest();
-                }
+                    return true;
+                };
+                evict_peer_graphs(s.graphs.size(), max_graphs, kGraphsKept, kGraphFloor, query_free, drop_oldest);
                 if (!build(s, rows, err)) return false;
                 it = s.graphs.find(rows);
             }
