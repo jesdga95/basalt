@@ -1,6 +1,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "sm_count_cache.hpp"
 
 #include <cuda_runtime.h>
 #include <limits>
@@ -530,16 +531,19 @@ __global__ void __launch_bounds__(BS, NT * PPT > 24 ? 1 : 2)
 }
 
 int sm_count() {
-    static int sms[64] = {};
+    static SmCountCache<> cache;
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return 1;
-    if (sms[dev] == 0) {
-        int v = 0;
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev] = v > 0 ? v : 1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 1;
     }
-    return sms[dev];
+    return cache.get(dev, [](int d, int& v) {
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return true;
+    });
 }
 
 // The weight rows a block of the activation-stationary tile takes (8, 16 or 32): the fewest waves of blocks, times the rows a

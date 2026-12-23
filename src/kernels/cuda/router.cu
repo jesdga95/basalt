@@ -23,10 +23,10 @@
 #include "basalt/kernels/router.hpp"
 
 #include "basalt/kernels/pdl.hpp"
+#include "sm_count_cache.hpp"
 
 #include <cuda_runtime.h>
 
-#include <atomic>
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
@@ -709,30 +709,19 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
 }
 
 int sm_count() {
-    static std::atomic<int> sms[64];
+    static SmCountCache<> cache;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) {
         (void) cudaGetLastError();
         return 1;
     }
-    if (dev < 0) return 1;
-    if (dev >= 64) {
-        int v = 0;
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) {
+    return cache.get(dev, [](int d, int& v) {
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, d) != cudaSuccess) {
             (void) cudaGetLastError();
-            return 1;
+            return false;
         }
-        return v;
-    }
-    int v = sms[dev].load(std::memory_order_relaxed);
-    if (v == 0) {
-        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) {
-            (void) cudaGetLastError();
-            return 1;
-        }
-        sms[dev].store(v, std::memory_order_relaxed);
-    }
-    return v;
+        return true;
+    });
 }
 
 // The gate rows' blocks of the register-cached path for `nt` tokens in groups of `group`: a prompt's table; a batch window's (at
