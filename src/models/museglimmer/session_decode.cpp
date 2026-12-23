@@ -41,13 +41,13 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
 // depth, as that window's row would; the kept path runs from the root through the nodes whose token is their parent's
 // pick. Its cells, tap sums and logits then move to rows 0 .. L - 1: the session is where a path window of the kept drafts
 // leaves it, and the output is the plain decode's. Rows after the tree's (a lookup's tokens the engine appended) are left
-// out: the kept path is shorter, never wrong. A split's windows run on several cards, which hold no tree: they verify
-// the path.
+// out: the kept path is shorter, never wrong. On a split, each card runs the tree's key tables over its own layers
+// and compacts its own KV cells for the kept path.
 bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     if (!ds_ || !ds_->tree_ready) return false;
     ds_->tree_ready = false;
     const bk::DraftTree& tr = *ds_->tree_h;
-    if (view_ || m_.cut().split() || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
+    if (view_ || !r.tree_accepted || !r.row_tokens || r.history_len > 0 || r.n_tokens < 2 || tr.n_nodes > kTreeNodes ||
         r.tokens[0] != tr.tokens[0])
         return false;
     const int most = std::min({r.n_tokens, tr.n_nodes, ds_->tree_offered + 1});
@@ -99,13 +99,20 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     hist_.resize((size_t) std::min<int64_t>(r.pos, (int64_t) hist_.size()));
     for (int k = 0; k < L; ++k) hist_.push_back(tok[tc.path[k]]);
     if (tc.path[L - 1] != L - 1) {   // the path's cells, tap sums and logits to rows 0 .. L - 1, in order
-        tc.n = g_.n_layers;
-        for (int l = 0; l < g_.n_layers; ++l) {
-            tc.c[l] = caches_[(size_t) l];
-            tc.cell_bytes[l] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+        for (int c = 0; c < m_.cut().cards(); ++c) {
+            const core::OnDevice on(m_.device_of(c));
+            TreeCompact tc_c;
+            tc_c.len = L;
+            std::copy(tc.path, tc.path + L, tc_c.path);
+            tc_c.w0 = r.pos;
+            tc_c.n = m_.cut().end(c) - m_.cut().begin(c);
+            for (int k = 0; k < tc_c.n; ++k) {
+                const int l = m_.cut().begin(c) + k;
+                tc_c.c[k] = caches_[(size_t) l];
+                tc_c.cell_bytes[k] = (int32_t) kv_cell_bytes(m_.layer_kv_type(l), g_.n_kv, g_.hd);
+            }
+            tree_compact(tc_c, c == 0 ? stream_ : sh_->split->cards[(size_t) c].stream);
         }
-        tc.w0 = r.pos;
-        tree_compact(tc, stream_);
         float* dacc = x_->draft.dacc;
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
@@ -122,7 +129,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         res = {model::Status::Error, "museglimmer: copying the logits failed"};
         return true;
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
+    if (!alone() && (core::window_sync::host_sync(stream_) != cudaSuccess || !split_sync())) res = {model::Status::Error, "museglimmer: the window failed"};
     else res = {};
     return true;
 }
