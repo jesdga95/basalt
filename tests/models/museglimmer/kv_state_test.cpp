@@ -179,6 +179,10 @@ void run(const std::string& pack, const char* kv, bool drafter, bool split) {
     }
     const std::vector<uint8_t> state = save(s, at);
     check(state.size() == s.running_bytes(), "the saved state of the wrapped rings is running_bytes() long" + at_kv);
+    // the same number of bytes in another order over another cut: the disk tier tells the files apart by these words
+    std::string layout;
+    check(s.disk_identity_extra(layout) && layout.starts_with("rings cut") && (layout == "rings cut") == !split,
+          "the disk tier's words name how the cards hold the rings: \"" + layout + "\"" + at_kv);
     const std::vector<int32_t> first = greedy(s, lead.back(), at, 24);
     check(restore(s, state, at), "the wrapped state goes back" + at_kv);
     check(save(s, at) == state, "saved again it has the same bytes" + at_kv);
