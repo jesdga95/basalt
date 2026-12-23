@@ -281,7 +281,8 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         float* coef_f = coef_f_[il & 1];
         DS_CUDA(cudaEventRecord(mix_ev_[0], stream_));
         if (pre_prev) {
-            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+            hc_pre_rms_norm(x_, pre_prev, kHcCoef, wf(il, "attn_norm.weight"), R, (int) n, g_.rms_eps,
+                            nullptr, normed_, st);
         } else {
             if (engram_at(0))
                 for (int t = 0; t < R; ++t) copy_rows(x_ + (size_t) t * kHcMult * n, cur_ + (size_t) t * n, (int) n, st);
@@ -315,13 +316,14 @@ bool Session::batch_layers_range(const model::BatchView& v, int il_lo, int il_hi
         hc_mixes(x2_, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"), wf(il, "hc_ffn_base.weight"), R, hca, hc_ws_, coef_f,
                  mix_st_);
         DS_CUDA(cudaEventRecord(mix_ev_[3], mix_st_));
-        hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps, cur_, normed_, st);
+        hc_pre_rms_norm(x2_, coef_a_, kHcCoef, wf(il, "ffn_norm.weight"), R, (int) n, g_.rms_eps,
+                            nullptr, normed_, st);
         DS_CUDA(cudaEventRecord(row_ev_[0], stream_));
         DS_CUDA(cudaStreamWaitEvent(row_st_, row_ev_[0], 0));
         ops_->stage_rows(R, normed_, row_st_);
         DS_CUDA(cudaEventRecord(row_ev_[1], row_st_));
         if (lossy_) {   // the lossy routing flags: the experts the GPUs hold, as a solo window routes
-            ra.held = lossy_->held_tabs(il);
+            ra.held = lossy_->held_tabs(il - m_.tier_lo(card_));   // its tier knows its layers from 0
             ra.prior = lossy_->route_prior();
         }
         router(normed_, wf(il, "ffn_gate_inp.weight"), wf(il, "exp_probs_b.bias"), R, ra, rlogits_, ids_, rw_, st);

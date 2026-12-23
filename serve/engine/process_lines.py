@@ -7,6 +7,7 @@ import time
 
 from serve.engine.console import LINES as CONSOLE_LINES
 from serve.engine.errors import EngineError, KvRoomRefused, split_err
+from serve.engine.flags import flag_value
 from serve.prompt import ContextOverflow, kv_room_error
 from serve.util.console import tagged
 from serve.util.loglevel import STAMP_FORMAT
@@ -14,10 +15,12 @@ from serve.engine.progress import server_line
 
 
 def conversation_facts(line: str) -> dict:
-    """The facts of a `CONV` line (`CONV parked=N bytes=N evictions=N refused=N[ locked_mib=N lock_skipped_mib=N][
-    refused_*][ not_stored=N yield_short=N][ restored=N restored_ms=X][ disk_*]`): the cache's figures after a park or,
-    with restored and restored_ms, after a restore; what the page-lock got and what it left skipped; the park path's
-    decisions under their own names; the disk tier's own figures, when it is on, as the `disk_*` keys."""
+    """The facts of a `CONV` line (`CONV parked=N bytes=N retained=N evictions=N dropped=N refused=N[ locked_mib=N
+    lock_skipped_mib=N][ refused_*][ not_stored=N yield_short=N][ restored=N restored_ms=X][ disk_*]`): the cache's
+    figures after a park or, with restored and restored_ms, after a restore; the retained K/V counted in `bytes`, and
+    the evictions lost rather than moved down a tier, beside their own names; what the page-lock got and what it left
+    skipped; the park path's decisions under their own names; the disk tier's own figures, when it is on, as the
+    `disk_*` keys."""
     facts = {}
     for kv in line.split()[1:]:
         k, _, v = kv.partition("=")
@@ -26,6 +29,15 @@ def conversation_facts(line: str) -> dict:
         except ValueError:
             pass
     return facts
+
+
+def conversation_config(args: list[str]) -> dict:
+    """The tiers the engine was started with, as the page reads them: `cache_mib`/`cache_slots` for the RAM tier and
+    `disk_mib` for the disk tier, 0 meaning that tier is off.  An absent flag takes the engine's own default
+    (options.hpp: 0 mib, 4 slots, 0 disk mib), so a config that never mentions the cache reports it off."""
+    return {"cache_mib": int(flag_value(args, "--conversation-cache-mib") or 0),
+            "cache_slots": int(flag_value(args, "--conversation-cache-slots") or 4),
+            "disk_mib": int(flag_value(args, "--conversation-cache-disk-mib") or 0)}
 
 
 def engine_line(line: str) -> str:
@@ -47,7 +59,7 @@ class PreemptClock:
     slots sit preempted (their cells in RAM, waiting for KV room) from then on, so the time to the next line counts that
     many times. The open stretch counts up to the moment it is read."""
 
-    def __init__(self, clock=time.monotonic):
+    def __init__(self, clock=time.perf_counter):
         self.clock, self.lock = clock, threading.Lock()
         self.n, self.since, self.total = 0, None, 0.0
 
@@ -74,6 +86,17 @@ def info_kv_rooms(line: str) -> list:
     return rooms
 
 
+def info_kv_floors(line: str) -> list:
+    """(target, bytes) of each `kv_floor=<target>:<bytes>` word of an `INFO` line."""
+    floors = []
+    for word in line.split()[1:]:
+        k, _, v = word.partition("=")
+        f = v.split(":")
+        if k == "kv_floor" and len(f) == 2 and f[0] and f[1].isdigit():
+            floors.append((f[0], int(f[1])))
+    return floors
+
+
 AUTO_FLAGS = "auto flags: "
 # the console's names: short ones, and `resident` is only the experts held in RAM, not the model
 AUTO_NAMES = {"peer-exclusive": "peer-excl", "pool-workers": "pool", "resident": "ram-experts"}
@@ -94,7 +117,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "WAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "CACHE ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:

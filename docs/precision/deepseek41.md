@@ -19,7 +19,7 @@ Test setup: RTX 5090 at 400 W with an RTX 5060 Ti at 180 W, 121 GiB of RAM. Geom
 |---|---|---|
 | Routed experts (UD-IQ1_M) | IQ1_S, IQ2_XXS or IQ2_XS gate/up; IQ1_S, IQ2_XXS, IQ2_S or IQ2_XS down | q8_1 activations (GPU), Q8_K (CPU); fp32 scales |
 | Routed experts (UD-Q2_K_XL) | IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS gate/up; IQ2_XXS, IQ3_XXS, IQ3_S or MXFP4 down | q8_1 activations (GPU), Q8_K (CPU; MXFP4: Q8_0); fp32 scales |
-| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw) | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212 and 213..216, 1.00 to 4.00 bpw) | fp32 activations with fp16x2 codebook decode and fp32 accumulation (GPU), signed 15-bit (`q15`) Hadamard-128 rotated activations with pure-integer pair decode (bit-exact across scalar, AVX2, AVX2-VNNI, and AVX-512), fp16 dequant and fp16 GEMM (prompt); clamped SwiGLU in fp32 |
 | Attention and shared-expert projections | Q6_K, Q5_K or Q8_0 | q8_1 (decode); fp16 block-scaled int8 mma (prompt) |
 | Engram table | IQ4_NL, Q5_K, Q6_K, MXFP4 or MXFP8, 256 values per row | dequantized to fp32 on the host |
 | Compressor and indexer projections | BF16 | fp32 activations and accumulation |
@@ -45,6 +45,11 @@ Logits equal a build that keeps those rounded values in fp16 caches, bit for bit
 
 - **Tiers round differently.** A GPU expert and the same expert on the CPU differ by about 1% of a layer's routed output (q8_1 and Q8_K
   round activations differently). So which experts are resident can change a token.
+  On GB10, a cold SSD read can run on the CPU from the staging ring until the expert qualifies for GPU admission.
+  With automatic placement on Flash 1017 UD-IQ1_M, this changed mean KLD against BF16 from 0.279737 to 0.280268
+  (paired difference +0.000531 ± 0.000772) and top-1 agreement by +0.0314 ± 0.0983 percentage points.
+  These are paired standard errors over 100 WikiText-2 chunks with FP8 KV and speculation off
+  ([measurement and revisions](https://github.com/jesdga95/basalt/pull/2293)).
 - **Repeatable.** Placement moves only at token boundaries and follows routing. A fixed prompt on a fixed memory budget repeats exactly.
   A different RAM tier size can change the text.
 - **Clamped SwiGLU** (routed and shared): gate capped, up clamped to ±limit, `silu(gate) * up` in fp32.
@@ -106,6 +111,20 @@ Where a promotion lands decides which experts the CPU computes later, so it move
 only when what it replaces there has gone unused 1,280 lookups longer than the main card's oldest (rather than any longer) scores
 within noise against BF16 (100 chunks, homes main card 35, second card 45, RAM 304): KLD 0.27971 with the any-longer rule and 0.27944
 with the margin, paired by chunk -0.00027 (95% CI -0.00199 to +0.00144), top-1 83.89% and 83.77% (-0.12 points, -0.32 to +0.07).
+
+Bandwidth-proportional rank striping, load-aware peer promotion and background main-to-peer rebalancing in `--gpu-mode peer` leave
+decode execution bitwise identical across the two cards (1-token decode-only prompts match 900/900 greedy tokens with frozen tiers),
+but moving experts between the main card and the second card changes which experts join the peer-side prompt reduction (`PeerShare`),
+which copies survive a prompt cache loan, and which misses are promoted in adaptive mode. Against `dsv41-bf16-base.kld`
+(SHA-256 `f3b1a7e2d6d9ab47b98f7c18de8558a2455f907aae2f26dd53144f484aa63608`, 100 WikiText-2 chunks, 25,500 rows at `T = 3` with
+256-token peer prefill and `--kv fp8`) on `DeepSeek-V4.1-Flash-1214` (two cards at 300 W each, 133 peer homes and 251 RAM homes per
+layer), both frozen zero-loan striping (`--expert-cache 4000 --diag-tier-frozen`, 100 main copies, 0 loans, 0 promotions) and default
+adaptive placement (116 main copies, loans and promotions active) stay within noise:
+
+| Mode | Placement | PPL | PPL ratio (B/A) | KLD mean | Paired KLD (B - A, 95% CI) | Top-1 | Paired Top-1 (95% CI) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Frozen, zero loans (`--expert-cache 4000`) | banded -> striped (`42.9%/34.2% -> 34.6%/42.6%`, CPU `22.8%`) | 2.8059 -> 2.8021 | 0.99867 (0.99553 to 1.00182) | 0.22673 -> 0.22663 | -0.00010 (-0.00166 to +0.00146) | 85.68% -> 85.75% | +0.06 pp (-0.12 to +0.25) |
+| Default adaptive | banded -> striped (`55.7%/42.3% -> 36.9%/61.2%`, CPU `1.7% -> 1.6%`) | 2.8072 -> 2.8093 | 1.00074 (0.99779 to 1.00371) | 0.22848 -> 0.22687 | -0.00160 (-0.00306 to -0.00015) | 85.62% -> 85.68% | +0.06 pp (-0.13 to +0.26) |
 
 ## Against llama.cpp
 

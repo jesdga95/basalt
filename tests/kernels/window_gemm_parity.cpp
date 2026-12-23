@@ -159,7 +159,7 @@ void parity_swiglu(int64_t rows, int64_t K) {
                 "FP4 gate+up", max_abs, max_rel, worst, ok ? "" : "  FAIL");
     if (!ok) ++fails;
     int diff = 0;
-    for (int T : {1, 3, 8, 9, 16, 17, 32, 33, 40, 48, 56, 63}) {
+    for (int T : {1, 3, 6, 7, 8, 9, 15, 16, 17, 32, 33, 40, 48, 56, 63}) {
         // Keep the last input at the end of each window, moving it to a different column each time.
         wg::pack(d_x + (R - T) * K, K, K, T, act, nullptr);
         const float* expected = h16.data() + (R - T) * rows;
@@ -170,6 +170,13 @@ void parity_swiglu(int64_t rows, int64_t K) {
         diff += std::memcmp(ht.data(), expected, (size_t) T * rows * 4) != 0;
         const auto packed = down((const uint16_t*) d_h16, (size_t) T * rows);
         for (size_t i = 0; i < packed.size(); ++i) diff += packed[i] != bf16_of(expected[i]);
+        if (T <= 17) {   // decode feeds the down projection directly, without a float output
+            c.m[0].y = nullptr;
+            cudaMemset(d_h16, 0xFF, (size_t) T * rows * 2);
+            wg::gemm(c, act, T, ws, nullptr);
+            diff += packed != down((const uint16_t*) d_h16, (size_t) T * rows);
+            c.m[0].y = d_h;
+        }
     }
     std::printf("%-24s SwiGLU rows bitwise across T: %s\n", "FP4 gate+up", diff ? "DIFFER  FAIL" : "yes");
     if (diff) ++fails;
@@ -314,6 +321,17 @@ void parity_packs() {
         const bool ok16 = c1 == c2 && std::memcmp(m1.data(), m2.data(), m1.size() * 4) == 0;
         std::printf("%-24s norm_pack (BF16 rows) == rms_norm_rows + pack: %s\n", "packs", ok16 ? "yes" : "NO  FAIL");
         if (!ok16) ++fails;
+        // The packed-only caller omits the FP32 copy. Poison the
+        // packed output so a missing store cannot reuse the previous row.
+        for (int t : {1, 3, 8, 16}) {
+            cudaMemset(a2, 0xff, (size_t) t * K * 2);
+            wg::norm_pack(d_x16, d_w, 1e-6f, K, t, a2, nullptr, nullptr);
+            const auto packed = down((const uint8_t*) a2, (size_t) t * K * 2);
+            if (std::memcmp(c1.data(), packed.data(), packed.size()) != 0) {
+                std::printf("BF16 norm_pack without FP32 output T=%d FAIL\n", t);
+                ++fails;
+            }
+        }
         cudaFree(d_x16);
     }
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_xn); cudaFree(d_xn2); cudaFree(a1); cudaFree(a2);

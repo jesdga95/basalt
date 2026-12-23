@@ -97,8 +97,13 @@ int cache_size(Context& context) {
     // the GDN mixer split is priced once, before either card sizes its experts: its peer reserve displaces experts
     // only when the cards cannot hold them all
     int64_t peer_room_bytes = 0;   // what the peer's expert tier may hold
+    // CUDA0's share of the split, and the re-pricing the auto-sized cache triggers when it keeps fewer rows than
+    // --spec: gs_init arms the split for the rows the verifier runs, so its price follows the same rows
+    int64_t gs_b = 0;
+    int64_t gs_budget = 0;
+    int d0 = 0;
     if (o.peer_device >= 1) {
-        int d0 = 0, count = 0;
+        int count = 0;
         size_t f0 = 0, t0 = 0, f1 = 0, t1 = 0;
         cudaGetDevice(&d0);
         basalt::core::gpu_mem_info(&f0, &t0);
@@ -107,7 +112,9 @@ int cache_size(Context& context) {
             (void) cudaSetDevice(d0);
         }
         (void) cudaGetLastError();
-        const int max_t = basalt::kernels::verify_window_rows(o.batch, o.spec);
+        // the peer's splits hold one window's rows, not the batch window's total: segments for a slot run, the
+        // whole width for a solo one - what hs_init and gs_init price against at the decode stage
+        const int max_t = basalt::kernels::solo_window_rows(o.batch, o.spec);
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
@@ -119,7 +126,8 @@ int cache_size(Context& context) {
         const int64_t outside = std::max<int64_t>(0, (int64_t) expert_total_bytes - cache0 - std::max<int64_t>(peer_room, 0));
         peer_room_bytes = std::max<int64_t>(peer_room, 0);
         const int64_t split = basalt::core::Verifier::gs_peer_bytes(wt, g, d0, o.peer_device);
-        basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, std::min(split, outside));
+        gs_budget = std::min(split, outside);
+        basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, max_t, gs_budget);
     }
     basalt::core::ExpertCache xcache;
     // the sessions' unbacked KV, what their cells beyond the floor would take: the KV's part of the cache's elastic tail
@@ -191,12 +199,7 @@ int cache_size(Context& context) {
         la.draft_bind = (uint64_t) draft_bind;
         la.peer_prompt = peer_prompt.main;
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
-        int64_t gs_b = 0;
-        if (o.peer_device >= 1) {
-            int d0 = 0;
-            cudaGetDevice(&d0);
-            gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
-        }
+        if (o.peer_device >= 1) gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
         // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         const auto window_b = [&](int rows) -> int64_t { return (int64_t) window_bytes(la, rows); };
@@ -204,8 +207,20 @@ int cache_size(Context& context) {
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b);
+                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
         o.window_rows = rows;
+        // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
+        // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
+        if (o.batch <= 1 && rows < want) {
+            o.spec = rows;
+            // the drafter loaded at the wider --spec: its draft row buffers follow the window, not the flag
+            if (context.mtp != nullptr) context.mtp->narrow_rows(rows);
+            // the peer split's price follows the narrowed window, so CUDA0 and the peer keep only what these rows use
+            if (o.peer_device >= 1) {
+                basalt::core::Verifier::gs_decide(wt, g, d0, o.peer_device, rows, gs_budget);
+                gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
+            }
+        }
         context.window_arena_planned =
             o.serve ? basalt::core::Verifier::arena_bytes(g, la.head, n_vocab, la.k, la.max_cells, rows) : 0;
         // the start's graphs of the batch windows' bucketed row counts: what is left beside every expert, never a slot of
@@ -265,8 +280,10 @@ int cache_size(Context& context) {
             pf.resident_budget = o.resident_budget;
             basalt::platform::HostMemory hm;
             pf.ram_known = basalt::platform::host_available_memory(hm);
-            pf.pinnable = hm.pinnable;
-            pf.ram_reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
+            const uint64_t ram_res = basalt::platform::ram_reserve();
+            const uint64_t plan_res = basalt::core::plan_reserve(ram_res);
+            pf.pinnable = pf.ram_known ? basalt::platform::ram_usable(hm, ram_res, true) : 0;
+            pf.ram_reserve = plan_res > ram_res ? plan_res - ram_res : 0;
             if (o.prompt_cache > 0) {
                 uint64_t bytes = 0;
                 std::vector<uint64_t> parts;
@@ -428,6 +445,19 @@ int cache_size(Context& context) {
             o.expert_cache = (int) fit;
         }
     }
+    // An explicit partial cache on one card: some expert is always out of VRAM, so no window packs more than
+    // kVerifyHostMaxT rows and the verifier takes no more (explicit_partial_window_rows, the memory plan's rows too).
+    // Decided here, as the automatic rows are: what is already sized was sized at the whole windows' rows, never fewer.
+    if (!auto_cache && !multi_gpu && !tp_on && o.peer_device < 1 && !o.gpus.diag_same) {
+        const int rows =
+            explicit_partial_window_rows(o.serve, true, o.batch, o.spec, o.expert_cache, g.n_layers * g.n_expert);
+        if (rows > 0) {
+            basalt::log::info("basalt generate", "verify windows: %d rows (of %d): --expert-cache %d of %lld experts",
+                              rows, basalt::kernels::verify_window_rows(o.batch, o.spec), o.expert_cache,
+                              (long long) (g.n_layers * g.n_expert));
+            o.window_rows = rows;
+        }
+    }
     // A native pack's blobs differ per layer, so with a profile its slots are sized per pair: the same VRAM holds more
     // IQ3_XXS experts than slots of the largest blob would.
     std::vector<int64_t> sized_slots;
@@ -574,19 +604,17 @@ int cache_size(Context& context) {
                              "the expert cache's last %lld slots until a request needs them",
                      (long long) kv_floor, (double) kv_unbacked / 1073741824.0, (long long) kv_tail_slots);
     if (o.expert_cache > 0) {
-        basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
-                     (long long) xcache.slots(), xcache.gib());
+        const char* policy = profile.empty()
+            ? "compulsory-miss (fills with whatever the run routes first)."
+            : "PROFILE, ranked by routing frequency, no eviction.";
+        basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is %s",
+                     (long long) xcache.slots(), xcache.gib(), policy);
         xcache.set_per_layer_admission(false);
         // A GPU expert and the CPU's compute the same quantized expert with different float order, so a near-tie can
         // flip against a cache-off run; neither output is more correct than the other.  (native_expert_parity,
         // expert_parity and the grouped kernels' tests check the kernels themselves.)
-        basalt::log::info("basalt generate", "the GPU computes the experts in the cache; it rounds differently from the CPU,\n"
-                     "                 so a reply can differ slightly from a run without the cache (same quality).");
-        if (profile.empty()) {
-            basalt::log::raw("                 compulsory-miss (fills with whatever the run routes first).\n");
-        } else {
-            basalt::log::raw("                 PROFILE, ranked by routing frequency, no eviction.\n");
-        }
+        basalt::log::info("basalt generate", "the GPU computes the experts in the cache; it rounds differently from the CPU, "
+                     "so a reply can differ slightly from a run without the cache (same quality).");
     }
 
     context.peer_prompt_bytes = peer_prompt_bytes;

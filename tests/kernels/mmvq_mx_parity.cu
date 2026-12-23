@@ -253,6 +253,9 @@ void native_case(const Matrix& m, int max_cols, bool bench, uint64_t frozen = 0)
     }
     std::snprintf(what, sizeof what, "%s [%d x %d]: T-column calls bitwise equal to single-column calls", tn, n_out, n_in);
     check(same, what);
+    if (m.type == 46) {
+#include "mmvq_mx_parity_packed.inc"
+    }
     if (m.type == 30) {
         // 8-byte-aligned (non-16-byte-aligned) pointer fallback must match 16-byte-aligned path bit for bit
         uint8_t* d_w8 = nullptr;
@@ -940,7 +943,13 @@ int main(int argc, char** argv) {
     native_case(make_matrix(46, 5120, 2304, 11), 17, bench);     // 16-warp single-wave path with non-multiple-of-16 nb tail
     native_case(make_matrix(46, 6144, 5120, 12), 17, false);     // 16-warp multi-wave long-K path (nb >= 160)
     native_case(make_matrix(46, 4096, 1280, 3), 17, bench);
+    native_case(make_matrix(46, 512, 1024, 3), 64, false);        // the packed path across partial column tiles up to 64
+    native_case(make_matrix(46, 3072, 4096, 5), 64, false);       // the widths and depths of the model's dense products, up to 64 columns
+    native_case(make_matrix(46, 3072, 1536, 6), 64, false);
+    native_case(make_matrix(46, 4608, 3072, 7), 64, false);
+    native_case(make_matrix(46, 18432, 3072, 8), 64, false);
     native_case(make_matrix(46, 256, 4224, 8), 17, false);       // 32-warp / 8-row path with non-multiple-of-32 block tail
+    native_case(make_matrix(46, 256, 512, 20), 33, false);       // single-chunk n_in = 512 (< 3-stage prologue) across ct=1,2,4
     native_case(make_matrix(30, 1024, 5120, 4), 33, bench);
     native_case(make_matrix(30, 128, 160, 9), 17, false);        // short-K BF16 (nb < 128)
     native_case(make_matrix(30, 256, 4192, 10), 17, false);      // 32-warp BF16 with non-multiple-of-32 block tail
