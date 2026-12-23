@@ -723,6 +723,86 @@ int main() {
                             ++fail;
                     }
                 }
+
+                // 5) Small chunk grows optional staging, then prepare() + run() at a larger chunk WITHOUT
+                // release_reduce() in between: optional staging must be reclaimed before regrowing launch/act/reduce
+                // buffers so parity holds and GPU 1 free VRAM stays >= peer_reserve_bytes.
+                {
+                    basalt::prefill::PeerShare::Dims dg = d;
+                    dg.launch_experts = 16;
+                    dg.stage_experts = 4;
+                    dg.launch_rows = 2048;
+                    dg.stage_bufs = 2;
+                    dg.bufs = 3;
+                    dg.group_bytes = g.stride * 4;
+                    dg.fused_act = true;
+                    dg.reduce_primary = true;
+                    const size_t open_b = (size_t) basalt::prefill::PeerShare::peer_bytes(dg);
+                    const size_t acc_hi_b = (size_t) T * (size_t) N * 4;
+                    const size_t acc_lo_b = (size_t) T_lo * (size_t) N * 4;
+                    size_t free1 = 0, total1 = 0;
+                    {
+                        const basalt::core::OnDevice op(1);
+                        ck(cudaMemGetInfo(&free1, &total1), "meminfo prepared regrow");
+                    }
+                    if (free1 > open_b + acc_hi_b + (128ull << 20)) {
+                        // Leave tight headroom above peer_reserve_bytes at open: enough for acc_hi (plus allocator
+                        // granule rounding) once optional stages are freed, while retaining them would dip below it.
+                        dg.peer_reserve_bytes = free1 - open_b - acc_hi_b - (48ull << 20);
+                        basalt::prefill::PeerShare dyn_rg;
+                        if (!dyn_rg.open(0, 1, dg, err)) throw std::runtime_error(err);
+                        // Small chunk shrinks d_act/launch_bufs/d_acc and grows optional staging strictly above reserve.
+                        dyn_rg.prepare(Lf, ex_lo);
+                        cudaMemsetAsync(dacc, 0, acc_lo_b, st);
+                        basalt::prefill::PeerShare::Reduce red_s{dw, (int64_t) T * K, dacc, false};
+                        if (!dyn_rg.run(Lf, dx, T_lo, ex_lo, ddst, st, err, &red_s)) throw std::runtime_error(err);
+                        if (!dyn_rg.join(st, err)) throw std::runtime_error(err);
+                        ck(cudaStreamSynchronize(st), "prepared regrow small");
+                        const int cap_lo_rg = dyn_rg.stage_capacity();
+                        size_t free_lo_rg = 0;
+                        {
+                            const basalt::core::OnDevice op(1);
+                            ck(cudaMemGetInfo(&free_lo_rg, &total1), "meminfo after small");
+                        }
+                        // Immediately prepare and run full T chunk with NO release_reduce() in between.
+                        dyn_rg.prepare(Lf, ex);
+                        cudaMemsetAsync(dacc, 0, acc_hi_b, st);
+                        basalt::prefill::PeerShare::Reduce red_b{dw, (int64_t) T * K, dacc, false};
+                        if (!dyn_rg.run(Lf, dx, T, ex, ddst, st, err, &red_b)) throw std::runtime_error(err);
+                        if (!dyn_rg.join(st, err)) throw std::runtime_error(err);
+                        ck(cudaStreamSynchronize(st), "prepared regrow large");
+                        const int cap_hi_rg = dyn_rg.stage_capacity();
+                        size_t free_hi_rg = 0;
+                        {
+                            const basalt::core::OnDevice op(1);
+                            ck(cudaMemGetInfo(&free_hi_rg, &total1), "meminfo after large");
+                        }
+                        dyn_rg.release_reduce();
+                        std::vector<float> got_rg((size_t) T * N);
+                        cudaMemcpy(got_rg.data(), dacc, got_rg.size() * 4, cudaMemcpyDeviceToHost);
+                        double rg_rel = 0;
+                        for (int t = 0; t < T; ++t) {
+                            double nrm = 0;
+                            for (int c = 0; c < N; ++c)
+                                nrm = std::max(nrm, (double) std::fabs(got_acc[(size_t) t * N + c]));
+                            for (int c = 0; c < N; ++c) {
+                                const double df = std::fabs((double) got_rg[(size_t) t * N + c] -
+                                                            (double) got_acc[(size_t) t * N + c]);
+                                rg_rel = std::max(rg_rel, df / std::max(nrm, 1e-30));
+                            }
+                        }
+                        const bool lo_ok = free_lo_rg >= dg.peer_reserve_bytes;
+                        const bool hi_ok = free_hi_rg >= dg.peer_reserve_bytes;
+                        std::printf("peer share prepared regrowth without release (cap %d->%d, free_lo=%.0f MiB [%d], "
+                                    "free_hi=%.0f MiB >= res=%.0f MiB [%d], active=%d/%d): max rel %.3g\n",
+                                    cap_lo_rg, cap_hi_rg, (double) free_lo_rg / 1048576.0, (int) lo_ok,
+                                    (double) free_hi_rg / 1048576.0, (double) dg.peer_reserve_bytes / 1048576.0,
+                                    (int) hi_ok, (int) red_s.active, (int) red_b.active, rg_rel);
+                        if (!red_s.active || !red_b.active || cap_lo_rg <= 8 || cap_hi_rg != 8 || !lo_ok || !hi_ok ||
+                            rg_rel > 2e-3)
+                            ++fail;
+                    }
+                }
             }
 
             // A peer pair rejected by card_link's integrity probe must not be re-enabled by PeerShare::open() and must
