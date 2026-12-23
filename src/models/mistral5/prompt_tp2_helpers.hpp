@@ -481,11 +481,28 @@ inline void score_idx_subrange(const Geometry& g, const SdsaCache& sc, const flo
     }
 }
 
+// The indexer's top_k of a pass's rows [row_off, row_off + nn) into `sel`. Eight heads (no panel scorer) screen the
+// pass's whole groups of 32 rows once its first row sees kIdxScreenMinKeys keys; the other rows score and pick in full.
+inline void select_idx_subrange(const Geometry& g, const Work& w, const SdsaCache& sc, const float* q_panels,
+                                const uint32_t* k_panels, const int32_t* pos, int row_off, int nn, int heads,
+                                int64_t pos_end, int nr, int64_t kb, int32_t* sel, cudaStream_t st) {
+    int screened = heads == 8 && pos_end - nr + row_off + 1 >= kIdxScreenMinKeys ? nn / 32 * 32 : 0;
+    if (screened > 0 &&
+        !idx_select_screened(w.qf + (size_t) row_off * heads * g.idx_dim, w.qw + (size_t) row_off * heads, pos + row_off,
+                             screened, heads, g.top_k, sc, kb, w.scores, kb, sel, w.top_scr, st))
+        screened = 0;
+    if (screened == nn) return;
+    score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, row_off + screened, nn - screened, heads, g.top_k, pos_end,
+                       nr, kb, w.scores, st);
+    idx_topk(w.scores, kb, pos + row_off + screened, nn - screened, g.top_k, kb, sel + (size_t) screened * g.top_k, w.top_scr,
+             st);
+}
+
 // The SDSA prefill kernels a long prompt picks by size, each launched once on zeroed caches in the first `cap` bytes of
 // warm_rank_pf's scratch (no extra VRAM): idx_scores_kernel<true> (over 32 MiB of scores), the decode scorer (<= 8
-// rows), the sampled top-k (>= 16 rows of >= 16K keys), the top-k with one cutoff for a row's chunks (few rows over >= 32K keys),
-// the chunked top-k with its one- and two-level merges (more rows than the cutoff's chunks have blocks for), and the attention
-// of 32 rows of top_k keys. Loading
+// rows), the eight-head screen, the sampled top-k (>= 16 rows of >= 16K keys), the top-k with one cutoff for a row's
+// chunks (few rows over >= 32K keys), the chunked top-k with its one- and two-level merges (more rows than the cutoff's
+// chunks have blocks for), and the attention of 32 rows of top_k keys. Loading
 // these modules during warming avoids stalling the context while cold-expert H2D copies are in flight.
 inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t* scratch, size_t cap, cudaStream_t st) {
     const Geometry& g = m.local_geo();
@@ -530,6 +547,7 @@ inline void warm_sdsa_pf(const Mistral5Model& m, const BlockWeights& b, uint8_t*
         idx_panel_scores(qpan, qw, pos, SR, TK, kpan, (int) KB, scores, KB, st);
         idx_panel_scores(qpan, qw, pos, 32, TK, kpan, (int) KB, scores, KB, st);
     }
+    if (H == 8) idx_select_screened(qf, qw, pos, 32, H, TK, sc, KB, scores, 4 * KB, sel, tscr, st);
     cudaMemsetAsync(scores, 0, (size_t) SR * KB * 4, st);
     idx_topk(scores, KB, pos, 16, TK, KB, sel, nullptr, st);
     idx_topk(scores, 4 * KB, pos + SR, 1, TK, 4 * KB, sel, tscr, st);
