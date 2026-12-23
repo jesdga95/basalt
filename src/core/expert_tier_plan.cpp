@@ -644,13 +644,16 @@ bool ExpertTier::lend(uint64_t bytes, bool scratch, uint64_t preserve, int stage
     if (!core::device_memory(-1, free_b, total_b, why)) return false;
     free_b += lent_bytes_;
     if (free_b >= bytes + free_floor_) return true;
-    const uint64_t miss = bytes + free_floor_ - free_b;
-    const uint64_t beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
+    const uint64_t miss = bytes + free_floor_ - free_b, beside = ext_per_layer_ ? (uint64_t) ext_.bytes() : 0;
     const int64_t mapped = cache_.mapped_bytes() - (int64_t) lent_bytes_;
     int64_t keep_b = mapped;
     if (miss > beside) {   // whole segments of the arena's tail
         const int64_t more = (int64_t) (miss - beside), seg = cache_.segment_bytes();
-        if (more >= mapped || seg <= 0) return false;
+        if (more >= mapped || seg <= 0) {
+            basalt::log::info(s_.area.c_str(), "VRAM expert tier: shortfall %lld MiB over %lld MiB kept, lending refused",
+                              (long long) (more >> 20), (long long) (mapped >> 20));
+            return false;
+        }
         keep_b = (mapped - more) / seg * seg;
     }
     std::vector<int64_t> keep((size_t) n_layers_);
