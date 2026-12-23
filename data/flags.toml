@@ -79,6 +79,12 @@ kv-resident.doc = {type = "cells (Flash-Next and Qwen4-35B-A3B: min 20,480; from
 kv-disk.flag = {value = "DIR", type = "string", models = ["qwen4exp"], by_hand = false}
 kv-disk.help = "disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\nholding the full K/V in RAM (requires --kv int8, explicit --kv-resident N\nabove the window's minimum, single active conversation)"
 kv-disk.doc = {type = "directory", default = "none (off)", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Back streamed INT8 K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, compact scales, and a small staging ring in RAM. Requires `--kv int8`, an explicit positive `--kv-resident N` (min 20,480; from 10 verify rows, 2,056 cells a row), and a single active conversation."}
+kv-sink.flag = {value = "M", type = "count", limit = "i32", default = 0, models = ["mistral5"]}
+kv-sink.help = "BF16 shadow KV cache: keep the first M token positions in BF16 alongside the quantized cache (default {default} = off)"
+kv-sink.doc = {type = "tokens", default = "0 (off)", text = "Mistral 5 Nano. Keep a BF16 shadow copy of the first `M` token positions alongside the quantized sparse-attention cache (`fp8` or `int8`) on one card or peer cards. Not supported with `--gpu-mode tensor`."}
+kv-tail.flag = {value = "N", type = "count", limit = "i32", default = 0, models = ["mistral5"]}
+kv-tail.help = "BF16 shadow KV cache: keep the most recent N token positions in a rolling BF16 ring alongside the quantized cache (default {default} = off)"
+kv-tail.doc = {type = "tokens", default = "0 (off)", text = "Mistral 5 Nano. Keep a rolling BF16 shadow copy of the most recent `N` token positions alongside the quantized sparse-attention cache (`fp8` or `int8`) on one card or peer cards. Not supported with `--gpu-mode tensor`."}
 serve.flag = {by_hand = true}
 serve.help = "stay resident and take requests on stdin (the server's mode)"
 exp.flag = {value = "NAME=VALUE[,...]", type = "custom", models = ["qwen4exp"], by_hand = true}

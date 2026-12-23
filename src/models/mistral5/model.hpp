@@ -96,6 +96,27 @@ class PromptPath;
 class TpPromptPath;
 struct BatchScratch;
 
+/// Power-of-two rolling tail ring capacity (>= tail_n + kSoloRows), or 0 when tail_n <= 0.
+inline int32_t shadow_tail_cap(int32_t tail_n) {
+    if (tail_n <= 0) return 0;
+    int32_t cap = 64;
+    const int64_t need = (int64_t) tail_n + kSoloRows;
+    while (cap < need) cap <<= 1;
+    return cap;
+}
+/// Number of SDSA layers carrying a BF16 shadow buffer (the target SDSA layers; MTP keeps BF16 caches).
+inline int shadow_layers(const Geometry& g, KvFmt kv, bool mtp) {
+    (void) kv;
+    (void) mtp;
+    return g.sdsa_layers();
+}
+/// Contiguous bytes of one slot's BF16 shadow buffers across all shadowed layers (0 when inactive).
+inline uint64_t shadow_slot_bytes(const Geometry& g, KvFmt kv, bool mtp, int32_t sink_n, int32_t tail_n) {
+    if (sink_n <= 0 && tail_n <= 0) return 0;
+    const uint64_t rows = (uint64_t) (sink_n > 0 ? sink_n : 0) + (uint64_t) shadow_tail_cap(tail_n);
+    return (uint64_t) shadow_layers(g, kv, mtp) * rows * kShadowRowBytes;
+}
+
 class Mistral5Model final : public model::LoadedModel {
 public:
     Mistral5Model();
@@ -137,6 +158,10 @@ public:
     const float* readout(int rank = 0) const { return readout_[rank]; }
     const float* output_norm(int rank = 0) const { return output_norm_[rank]; }
     KvFmt kv_fmt() const { return kv_; }
+    int32_t kv_sink() const { return kv_sink_; }
+    int32_t kv_tail() const { return kv_tail_; }
+    int32_t kv_tail_cap() const { return shadow_tail_cap(kv_tail_); }
+    bool kv_shadow() const { return kv_sink_ > 0 || kv_tail_ > 0; }
     int device(int rank = 0) const { return rank == 0 ? device_ : dev1_; }
     const model::LoadRequest& flags() const { return flags_; }
     int drafts() const { return drafts_; }   ///< the MTP's drafts after an anchor (0: no drafting)
@@ -287,6 +312,7 @@ private:
     const float* output_norm_[2] = {};
     uint64_t weight_bytes_ = 0;
     KvFmt kv_ = KvFmt::Fp8;
+    int32_t kv_sink_ = 0, kv_tail_ = 0;
     int device_ = 0, fd_ = -1;
     int64_t ctx_ = kDefaultContext;
     int reserve_mib_ = 0;
@@ -315,7 +341,7 @@ std::string& tensor_link_mode();
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& model, std::string& err);
 /// The device bytes of a position's cells (every cache's, side by side) and of a slot's own state and graphs.
 uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp);
-uint64_t slot_bytes(const Geometry& g, bool mtp, int rows);
+uint64_t slot_bytes(const Geometry& g, bool mtp, int rows, KvFmt kv = KvFmt::Fp8, int32_t sink_n = 0, int32_t tail_n = 0);
 /// The device bytes of the batch window's shared scratch for `rows` rows (0: none).
 /// Without `need_lp` no row_logprobs scratch, without `need_draft_screen` / `need_draft_logits` no drafter head screen or
 /// logits (a tensor-mode card that never reads them).
@@ -340,7 +366,8 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
 /// The bytes of the largest expert slot (256-byte aligned) of the layers the tier holds.
 uint64_t expert_slot(const std::vector<ExpertLayer>& layers);
 /// The main card bytes each tier arrangement leaves free (core::ExpertTier::Reserve) for `sizing` at `context`.
-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot);
+core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot,
+                                       bool shadow_tail = false);
 /// Card bytes of the verify head's 2-bit copy and scratch on one card, 0 when the start skips them: the head's shape has no
 /// such kernel, or beside them the `free` bytes the weights leave would not hold the reserve, the context and the fewest
 /// expert slots the tier opens with (or the `expert_cache` the user gave).

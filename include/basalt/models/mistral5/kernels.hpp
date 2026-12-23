@@ -263,6 +263,23 @@ __host__ __device__
 constexpr size_t kv_row_bytes(KvFmt f) { return f == KvFmt::Bf16 ? 4 * (size_t) kSdsaHeadDim : 2 * (size_t) kSdsaHeadDim + 16; }
 /// Bytes of one indexer key: 128 E4M3 codes and an fp32 power-of-two scale.
 constexpr size_t kIdxRowBytes = kIdxDim + 4;
+/// Bytes of one BF16 shadow KV row: 256 BF16 key values then 256 BF16 value values.
+constexpr size_t kShadowRowBytes = 4 * (size_t) kSdsaHeadDim;
+
+/// BF16 shadow KV cache for one SDSA layer: sink rows [0..sink_n) and rolling tail ring [sink_n..sink_n + tail_mask + 1).
+/// Stores raw BF16 alongside the quantized FP8/INT8 cache.
+struct SdsaShadow {
+    uint8_t* buf = nullptr;              ///< contiguous [sink_n + tail_cap][kShadowRowBytes] device buffer (null: off)
+    uint8_t* chunk = nullptr;            ///< transient prompt-chunk [rows][kShadowRowBytes] buffer (null outside prompt)
+    int32_t sink_n = 0;                  ///< --kv-sink M (0: no sink)
+    int32_t tail_n = 0;                  ///< --kv-tail N (0: no tail)
+    int32_t tail_mask = 0;               ///< tail_cap - 1 (tail_cap power of two >= tail_n + kSoloRows; 0 when tail_n == 0)
+    int32_t chunk_pos0 = 0;              ///< first absolute token position stored in `chunk`
+    const int32_t* tail_valid_dev = nullptr;  ///< device word: lower bound of valid suffix in tail ring (null: use `tail_valid`)
+    int32_t tail_valid = 0;              ///< scalar fallback for non-graphed prompt chunks when `tail_valid_dev` is null
+    bool enabled() const { return sink_n > 0 || tail_n > 0; }
+    bool active() const { return buf != nullptr && enabled(); }
+};
 
 /// One SDSA layer's caches: rows by position.
 struct SdsaCache {
@@ -272,12 +289,17 @@ struct SdsaCache {
     /// The cell stride: a position's cells of every cache side by side in one range (core::PooledKv::add_cells), each
     /// cache's rows `cs` bytes apart; 0: each cache's rows packed on their own.
     int64_t cs = 0;
+    SdsaShadow shadow = {};
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kIdxRowBytes; }
 
-/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
+/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows (and BF16 shadow
+/// when c.shadow.active()).
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
+/// Commit the last min(rows, tail_cap) rows of c.shadow.chunk (starting at absolute position pos0) into the tail ring of
+/// c.shadow.buf. No-op when tail_n == 0, chunk is null, or rows <= 0.
+void kv_shadow_commit(const SdsaCache& c, int32_t pos0, int rows, void* stream);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;
 /// q (rows of `heads` x kIdxDim, from the q product) rounded per (row, head) to E4M3 with a power-of-two scale into qf
@@ -321,15 +343,17 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys);
 /// row_kv[r] (c's format and stride), not at c.kv: the rows of several conversations in one launch, each as alone.
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                  float scale, const SdsaCache& c, int64_t max_keys, void* scratch, float* out, void* stream,
-                 const uint8_t* const* row_kv = nullptr);
+                 const uint8_t* const* row_kv = nullptr, const uint8_t* const* row_shadow = nullptr,
+                 const int32_t* row_tail_valid = nullptr);
 /// sdsa_attend writing its output directly as q8_1 blocks into out_q8 (bit-identical to native_quantize_q8_1 of out).
 void sdsa_attend_q8_1(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, int64_t max_keys, void* scratch, void* out_q8, void* stream,
-                      const uint8_t* const* row_kv = nullptr);
+                      const uint8_t* const* row_kv = nullptr, const uint8_t* const* row_shadow = nullptr,
+                      const int32_t* row_tail_valid = nullptr);
 /// Row count for a full prompt pass within `limit`, leaving the last pass its remaining rows. When `decouple_scores`
 /// is true (outer attend loop over pre-scored `w.sel`), snaps cleanly to a full GPU wave of `sdsa_attend_rows`.
 int sdsa_pass_rows(int limit, void* stream, int heads = kSdsaMaxHeads, KvFmt fmt = KvFmt::Bf16,
-                   bool decouple_scores = false);
+                   bool decouple_scores = false, bool shadow = false);
 /// The same attention for a prompt chunk's rows: a block per row over all its keys in one online softmax (the same tiles,
 /// no chunk split), no scratch.
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,

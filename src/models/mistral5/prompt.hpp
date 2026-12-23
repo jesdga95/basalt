@@ -70,9 +70,9 @@ public:
     /// The device bytes it keeps for good (the rest is borrowed while prompts are read).
     static uint64_t bytes(const Geometry&, int64_t) { return 0; }
     /// The device bytes of the prompt path's work buffers for a chunk of `rows` rows, beside its margin.
-    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows);
+    static uint64_t buffer_bytes(const Geometry& g, int64_t context, int rows, bool shadow_tail = false);
     /// The free device bytes held for at least kHomeChunk rows' buffers and margin (wider chunks use extra room).
-    static uint64_t reserve_bytes(const Geometry& g, int64_t context);
+    static uint64_t reserve_bytes(const Geometry& g, int64_t context, bool shadow_tail = false);
 
     /// Before a read of `rows` more rows: the tier lends the room, the buffers (for up to kMaxChunk of them) and the
     /// staging open and the experts' tables are written. Nothing when already begun with buffers that wide.
@@ -109,6 +109,8 @@ public:
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
     uint64_t held_bytes() const;
     Work& work() { return *w_; }
+    /// Transient [chunk_rows()][kShadowRowBytes] BF16 buffer for prompt chunks when --kv-tail > 0 (null otherwise).
+    uint8_t* chunk_bf16() const { return chunk_bf16_; }
 
     /// The chunk's tokens (null: picture rows) and positions pos0.. to the work's io.
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
@@ -165,6 +167,7 @@ private:
     int plan_rows_ = 0;
     // Conversion scratch before the routed output, before the mixer update and beside the scan output.
     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;
+    uint8_t* chunk_bf16_ = nullptr;                  // transient [rows_][kShadowRowBytes] when --kv-tail > 0
     void* blas_ = nullptr;                           // cublasHandle_t
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;

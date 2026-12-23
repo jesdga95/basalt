@@ -33,6 +33,10 @@ void Session::stage(Work& w, const int32_t* tokens, int rows, int64_t pos0) {
         io[w.R + i] = (int32_t) (pos0 + i);
     }
     cudaMemcpyAsync(w.io, io, (size_t) 2 * w.R * 4, cudaMemcpyHostToDevice, stream_);
+    if (d_tail_valid_) {
+        tail_valid_h_[slot] = (int32_t) tail_valid_from_;
+        cudaMemcpyAsync(d_tail_valid_, tail_valid_h_ + slot, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    }
     cudaEventRecord(stage_ev_[slot], stream_);
 }
 
@@ -50,6 +54,7 @@ bool Session::check(std::string& err) {
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, const float* embeds, std::string& err, int vhead) {
     TierExperts* ex = m_.experts();
     if (!ex->begin_window(stream_, err) || !ex->launch_peers(rows, err)) return false;
+    shadow_rewind(pos0);
     stage(w_, tokens, rows, pos0);
     const int64_t keys = keys_of(pos0 + rows - 1);
     lookups_ += (int64_t) rows * g_.n_used * g_.n_moe;
@@ -108,6 +113,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, c
     win_row0_ = 0;
     win_tok_.assign(tokens ? tokens : nullptr, tokens ? tokens + rows : nullptr);
     if (!tokens) win_tok_.assign((size_t) rows, g_.img_token);
+    if (ok) shadow_advance(pos0 + rows);
     return ok && check(err) && !ex->failed(err);
 }
 
@@ -221,11 +227,24 @@ void Session::sdsa_keys(Work& w, const SdsaWeights& s, const SdsaCache& c, const
 // segment's rows read its session's cache (layer `state`) up to its own keys' bound.
 void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows, const int32_t* pos,
                    int64_t keys, float* out, bool xq, int state) {
-    sdsa_keys(w, s, c, x, rows, pos, false, xq, state);
+    const bool use_q8 = !w.prompt_rows(rows);
+    const bool prompt_shadow = !use_q8 && segs_.empty() && c.fmt != KvFmt::Bf16 && c.shadow.active();
+    const bool use_chunk_shadow = prompt_shadow && c.shadow.tail_n > 0 && prompt_ && prompt_->chunk_bf16();
+    SdsaCache sc_local = c;
+    if (prompt_shadow) {
+        sc_local.shadow.tail_valid_dev = nullptr;
+        sc_local.shadow.tail_valid =
+            (int32_t) std::max<int64_t>(tail_valid_from_, prompt_chunk_pos0_ - m_.kv_tail_cap());
+        if (use_chunk_shadow) {
+            sc_local.shadow.chunk = prompt_->chunk_bf16();
+            sc_local.shadow.chunk_pos0 = (int32_t) prompt_chunk_pos0_;
+        }
+    }
+    const SdsaCache& c_use = prompt_shadow ? sc_local : c;
+    sdsa_keys(w, s, c_use, x, rows, pos, false, xq, state);
     const int64_t qd = (int64_t) g_.n_head * g_.head_dim, ld = s.qkv.rows;
     const int H = g_.idx_heads;
     const float scale = 1.0f / std::sqrt((float) g_.head_dim);
-    const bool use_q8 = !w.prompt_rows(rows);
     const size_t q8_row_bytes = (size_t) g_.n_head * (size_t) (g_.head_dim / 32) * 36;
     const auto attend = [&](const SdsaCache& sc, int row0, int nrows, int64_t kb) {
         uint32_t* k_panels = nullptr;
@@ -235,7 +254,10 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             prompt_->prepare_idx_panels(sc, pos_end, w.qf, nrows, H, k_panels, q_panels, stream_);
         const int nr_panel = (nrows / 32) * 32;
         const int limit = (int) std::max<int64_t>(1, std::min<int64_t>(w.pass, w.score_cap / std::max<int64_t>(kb, 1)));
-        const int pass = !use_q8 && nrows > limit ? sdsa_pass_rows(limit, stream_) : limit;
+        const int pass = !use_q8 && nrows > limit
+                             ? sdsa_pass_rows(limit, stream_, g_.n_head, sc.fmt, false,
+                                              sc.fmt != KvFmt::Bf16 && sc.shadow.active())
+                             : limit;
         // A prompt chunk's passes pick into w.sel side by side (it holds w.pass rows) and one attention takes the group: a
         // launch of one pass's rows (few of them deep into a long prompt) leaves most of the card idle.
         const int group = use_q8 ? pass : std::max(pass, w.pass / pass * pass);
@@ -275,7 +297,8 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
         }
     };
     if (segs_.empty() || state == -1) {
-        attend(c, 0, rows, keys);
+        attend(c_use, 0, rows, keys);
+        if (use_chunk_shadow) kv_shadow_commit(sc_local, (int32_t) prompt_chunk_pos0_, rows, stream_);
     } else {
         // each segment's indexer picks into its rows of w.sel, then one attention over every row, each on its own
         // session's cache (the batch's row table): a row's chunks and merge are what its own window's are
@@ -289,8 +312,11 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
             most = std::max(most, sg.keys);
         }
         const SdsaCache& c0 = seg_cache(segs_[0], state);
+        const size_t layer_off = (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap;
+        const bool sh = c0.fmt != KvFmt::Bf16 && c0.shadow.enabled();
         sdsa_attend_q8_1(w.proj, ld, pos, w.sel, rows, g_.n_head, g_.top_k, scale, c0, most, w.attn_scr, w.xq, stream_,
-                         m_.batch().row_kv + (size_t) (state == kMtpState ? g_.sdsa_layers() : state) * kBatchCap);
+                         m_.batch().row_kv + layer_off, sh ? m_.batch().row_shadow + layer_off : nullptr,
+                         sh ? m_.batch().row_tail_valid + (state == kMtpState ? kBatchCap : 0) : nullptr);
     }
     mx8(w, s.out, use_q8 ? nullptr : w.att, rows, out);
 }

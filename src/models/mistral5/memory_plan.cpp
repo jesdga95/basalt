@@ -123,6 +123,8 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.host.available = ask.host_available;
     if (req.sessions > 1) {
         p.why = "mistral5: --gpu-mode tensor supports --max-running 1 only";
+    } else if (req.kv_sink > 0 || req.kv_tail > 0) {
+        p.why = "mistral5: --kv-sink and --kv-tail are not supported with --gpu-mode tensor";
     } else if (req.vision) {
         p.why = "mistral5: --gpu-mode tensor does not support --vision";
     } else if (req.kv_floor != 0) {
@@ -416,7 +418,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     // (the tier keeps it free), and the pool's first pages
     c.kv_full = sz.pool;
     c.kv_per_token = cell_bytes(g, kv, mtp);
-    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot);
+    const core::ExpertTier::Reserve r = tier_reserve(g, sz, want, slot, req.kv_tail > 0);
 
     model::TierAsk t;
     for (const ExpertLayer& e : experts) t.blob.push_back(e.blob_bytes);

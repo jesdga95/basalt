@@ -1,6 +1,6 @@
 # src/models/mistral5/mistral5.cmake - the Mistral 5 model: its kernels, its library and its tests.
 add_library(mistral5_kernels STATIC src/models/mistral5/kernels/ops.cu src/models/mistral5/kernels/moe_ring.cu src/models/mistral5/kernels/peer.cu
-  src/models/mistral5/kernels/sdsa.cu
+  src/models/mistral5/kernels/sdsa.cu src/models/mistral5/kernels/sdsa_store.cu
   src/models/mistral5/kernels/streams.cu src/models/mistral5/kernels/vision.cu
   src/models/mistral5/kernels/tp_ops.cu src/models/mistral5/kernels/prefill_tp2_ops.cu
   src/models/mistral5/kernels/gdp_scan_tc.cu)
@@ -41,6 +41,10 @@ if(BUILD_TESTING)
   target_include_directories(mistral5_sdsa_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_sdsa_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
   basalt_gpu_test(NAME mistral5_sdsa_parity COMMAND mistral5_sdsa_parity)
+  add_executable(mistral5_sdsa_shadow_parity src/models/mistral5/kernels/sdsa_shadow_parity.cpp)
+  target_include_directories(mistral5_sdsa_shadow_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_sdsa_shadow_parity PRIVATE mistral5_kernels kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME mistral5_sdsa_shadow_parity COMMAND mistral5_sdsa_shadow_parity)
   add_executable(mistral5_peer_exchange_parity src/models/mistral5/kernels/peer_exchange_parity.cpp)
   target_include_directories(mistral5_peer_exchange_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_peer_exchange_parity PRIVATE mistral5_kernels ${_gpu_runtime_target})
@@ -58,6 +62,9 @@ if(BUILD_TESTING)
   add_executable(mistral5_kv_ensure_test src/models/mistral5/kv_ensure_test.cpp)
   target_include_directories(mistral5_kv_ensure_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_kv_ensure_test COMMAND mistral5_kv_ensure_test)
+  add_executable(mistral5_kv_shadow_test src/models/mistral5/kv_shadow_test.cpp)
+  target_link_libraries(mistral5_kv_shadow_test PRIVATE model_mistral5)
+  basalt_cpu_test(NAME mistral5_kv_shadow_test COMMAND mistral5_kv_shadow_test)
   add_executable(mistral5_residency_test src/models/mistral5/residency_test.cpp)
   target_include_directories(mistral5_residency_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
   basalt_cpu_test(NAME mistral5_residency_test COMMAND mistral5_residency_test)

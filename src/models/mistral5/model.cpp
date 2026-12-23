@@ -66,7 +66,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     if (context > kDefaultContext && z.slots == 1 && req.gpus.mode == program::GpuMode::One && req.expert_cache <= 0 &&
         !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
-    const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+    const uint64_t state = slot_bytes(g, mtp, z.verify_rows, kv, req.kv_sink, req.kv_tail);
     z.pool = z.cells + (uint64_t) z.slots * state;
     z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     return z;
@@ -78,11 +78,12 @@ uint64_t expert_slot(const std::vector<ExpertLayer>& layers) {
     return slot;
 }
 
-core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot) {
+core::ExpertTier::Reserve tier_reserve(const Geometry& g, const Sizing& sizing, int64_t context, uint64_t slot,
+                                       bool shadow_tail) {
     core::ExpertTier::Reserve res;
     res.copies = sizing.need - sizing.lendable;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    res.homes = sizing.need + PromptPath::reserve_bytes(g, context);
+    res.homes = sizing.need + PromptPath::reserve_bytes(g, context, shadow_tail);
     res.per_off = 2 * slot;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
@@ -393,10 +394,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (pack_.geo.mtp_layers == 0 || req.spec < 2) pack_.experts.resize((size_t) pack_.geo.n_moe);
     cudaGetDevice(&device_);
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    kv_sink_ = req.kv_sink;
+    kv_tail_ = req.kv_tail;
     const Geometry& g = pack_.geo;
     local_geo_ = g;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     const bool tensor = req.gpus.cards.size() > 1 && req.gpus.mode == program::GpuMode::Tensor;
+    if (tensor && kv_shadow()) return fail("--kv-sink and --kv-tail are not supported with --gpu-mode tensor");
     if (req.gpus.cards.size() > 1 && req.gpus.mode != program::GpuMode::Peer && !tensor)
         return fail("a second card runs in --gpu-mode peer or --gpu-mode tensor");
     desc_.arch = "mistral5";
@@ -530,7 +534,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     reserve_mib_ = reserve.mib;
     basalt::log::info("basalt mistral5", "%d slot%s: KV pool %.0f MiB (cells %.0f, a slot's state %.0f), shared scratch %.0f MiB",
                       slots_, slots_ > 1 ? "s" : "", (double) kv_pool_[0].pool.budget() / 1048576.0, (double) cells / 1048576.0,
-                      (double) slot_bytes(g, mtp_, verify_rows_) / 1048576.0, (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
+                      (double) slot_bytes(g, mtp_, verify_rows_, kv_, kv_sink_, kv_tail_) / 1048576.0,
+                      (double) batch_bytes(g, batch_rows_, verify_rows_, want) / 1048576.0);
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
@@ -548,12 +553,15 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     uint64_t on_card = 0;
     for (const core::ExpertTier::CardSlots& c : tier_->slots_by_card()) on_card += c.bytes;
     const int layers = (int) pack_.experts.size();
+    const std::string shadow_note =
+        kv_shadow() ? " (BF16 shadow sink=" + std::to_string(kv_sink_) + ", tail=" + std::to_string(kv_tail_) + ")" : "";
     basalt::log::info("basalt mistral5", "weights: %.2f GiB on the card, experts (MXFP4) %.2f GiB on the cards (%lld of %d a layer), "
-                      "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s",
+                      "%.2f GiB in RAM, embedding %.2f GiB in %s; context %lld, %s KV%s%s",
                       (double) weight_bytes_ / (double) kGiB, (double) on_card / (double) kGiB,
                       (long long) (tier_->gpu_slots() / layers), g.n_expert, (double) tier_->ram_bytes() / (double) kGiB,
                       (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM", (long long) ctx_,
-                      kv_ == KvFmt::Fp8 ? "fp8" : "int8", mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
+                      kv_ == KvFmt::Fp8 ? "fp8" : "int8", shadow_note.c_str(),
+                      mtp_ ? (", MTP drafts " + std::to_string(drafts_)).c_str() : "");
     return {};
 }
 
@@ -635,7 +643,7 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     }
     core::PeerExperts::set_capacity(window_rows() * g.n_used);   // a second card takes a whole window's pairs in one launch
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
-    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot);
+    const core::ExpertTier::Reserve res = tier_reserve(g, sizing, ctx_, slot, kv_tail_ > 0);
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
@@ -705,7 +713,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 off += tier_->locate(l, e).dev == nullptr;
             max_off = std::max(max_off, off);
         }
-        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + 2ull * (uint64_t) max_off * stage_slot_;
+        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_, kv_tail_ > 0) + 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }

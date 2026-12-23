@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 namespace basalt::models::mistral5 {
@@ -167,11 +168,13 @@ void Session::kv_trim(int64_t positions) {
         kv_trim_tp2(positions);
         return;
     }
+    positions = std::max<int64_t>(positions, 0);
+    shadow_rewind(positions);
+    mtp_shadow_rewind(positions > 0 ? positions - 1 : 0);
     if (m_.vram_loan()) {
         if (positions <= 0) stale_ = false;
         return;   // keep the backing promised to this slot for the duration of the loan
     }
-    positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);
     pk_.trim(positions, m_.kv_pool());
@@ -307,7 +310,8 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
 size_t Session::running_bytes() const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     const size_t one = gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
-    return m_.tp2() ? 4 + 2 * one : one;   // a tensor pair: its 4-byte head, then each card's half of the heads
+    if (m_.tp2()) return 4 + 2 * one;   // a tensor pair: its 4-byte head, then each card's half of the heads
+    return shadow_bytes_ > 0 ? one + 20 + shadow_bytes_ : one;
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -323,6 +327,17 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     st.regions.push_back({gs_, gs_floats_ * 4});
     st.regions.push_back({gconv_, conv});
     if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
+    if (!m_.tp2() && shadow_bytes_ > 0) {
+        st.regions.push_back({shadow_base_, shadow_bytes_});
+        st.head.resize(20);
+        st.head[0] = 'S';
+        st.head[1] = 'H';
+        st.head[2] = 'D';
+        st.head[3] = 1;
+        const uint32_t vals[4] = {(uint32_t) m_.kv_sink(), (uint32_t) m_.kv_tail(),
+                                  (uint32_t) tail_valid_from_, (uint32_t) mtp_tail_valid_from_};
+        std::memcpy(st.head.data() + 4, vals, sizeof(vals));
+    }
     st.stream = stream_;
     if (m_.tp2()) {
         st.head = {'T', 'P', '2', 1};
@@ -339,6 +354,19 @@ model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
     if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
         return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
+    if (!m_.tp2() && shadow_bytes_ > 0) {
+        if (!head || head[0] != 'S' || head[1] != 'H' || head[2] != 'D' || head[3] != 1)
+            return {model::Status::Error, "mistral5: the checkpoint is missing BF16 shadow KV state"};
+        uint32_t vals[4] = {};
+        std::memcpy(vals, head + 4, sizeof(vals));
+        if ((int32_t) vals[0] != m_.kv_sink() || (int32_t) vals[1] != m_.kv_tail())
+            return {model::Status::Error, "mistral5: the checkpoint's BF16 shadow KV geometry does not match"};
+        tail_hi_ = pos;
+        tail_valid_from_ = std::min<int64_t>((int64_t) vals[2], pos);
+        const int64_t mtp_pos = pos > 0 ? pos - 1 : 0;
+        mtp_tail_hi_ = mtp_pos;
+        mtp_tail_valid_from_ = std::min<int64_t>((int64_t) vals[3], mtp_pos);
+    }
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;

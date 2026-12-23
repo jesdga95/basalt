@@ -138,10 +138,11 @@ bool PromptPath::init(std::string& err) {
 }
 
 // Placement budget before sharing buffers (the staging apart).
-uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) {
+uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows, bool shadow_tail) {
     const int64_t R = rows, P = R * g.n_used;
     uint64_t sum = prompt_work_bytes(g, rows, context, false);
     sum += input_bytes(g, R, false);
+    if (shadow_tail) sum += (uint64_t) R * kShadowRowBytes;
     // Keep placement stable by budgeting the optional expert IDs even when the prompt omits them.
     sum += 16 + bk::moe_sort_scratch((int) P, g.n_expert) + 2 * (uint64_t) (g.n_expert + 1) * 4 + 3 * (uint64_t) P * 4 + 6 * 256;
     sum += 2 * (uint64_t) g.n_moe * g.n_expert * sizeof(void*);
@@ -149,11 +150,11 @@ uint64_t PromptPath::buffer_bytes(const Geometry& g, int64_t context, int rows) 
     return sum + 32 * kMiB;   // the allocations' granules
 }
 
-uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context) {
-    return buffer_bytes(g, context, kHomeChunk) + kMargin;
+uint64_t PromptPath::reserve_bytes(const Geometry& g, int64_t context, bool shadow_tail) {
+    return buffer_bytes(g, context, kHomeChunk, shadow_tail) + kMargin;
 }
 
-uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows); }
+uint64_t PromptPath::work_bytes(int rows) const { return buffer_bytes(m_.geo(), m_.context(), rows, m_.kv_tail() > 0); }
 
 void* PromptBuffers::take(size_t bytes, bool& ok) {
     if (!ok) return nullptr;
@@ -199,6 +200,7 @@ cudaError_t PromptPath::alloc_all() {
     eb_.blk = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     up_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
     dn_ptrs_ = (const void**) a((size_t) g.n_moe * g.n_expert * sizeof(void*));
+    chunk_bf16_ = m_.kv_tail() > 0 ? (uint8_t*) a((size_t) R * kShadowRowBytes) : nullptr;
     blas_ws_ = a(kBlasWorkspace);
     if (!ok) {
         const cudaError_t status = cudaGetLastError();
@@ -216,6 +218,7 @@ void PromptPath::free_all() {
     bufs_.base = nullptr;
     bufs_.left = 0;
     staging_ = nullptr;
+    chunk_bf16_ = nullptr;
     stage_n_ = 0;
     *w_ = Work{};
     eb_ = ExpertBufs{};

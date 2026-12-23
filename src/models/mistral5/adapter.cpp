@@ -2,6 +2,7 @@
 // loads the pack into a Mistral5Model.
 #include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/window_segs.hpp"
+#include "basalt/log.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
 #include "basalt/program/options.hpp"
@@ -89,6 +90,17 @@ public:
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt mistral5")) return code;
+        if (o.kv_sink > 0 || o.kv_tail > 0) {
+            if (o.gpus.mode == program::GpuMode::Tensor) {
+                basalt::log::error("basalt mistral5", "--kv-sink and --kv-tail are not supported with --gpu-mode tensor");
+                return 2;
+            }
+            constexpr int kMaxShadow = 1 << 20;
+            if (o.kv_sink > kMaxShadow || o.kv_tail > kMaxShadow) {
+                basalt::log::error("basalt mistral5", "--kv-sink and --kv-tail must be at most %d", kMaxShadow);
+                return 2;
+            }
+        }
         // the MTP block drafts its depth of tokens after the anchor unless --spec caps it
         if (!o.spec_given) o.spec = 4;
         return std::nullopt;

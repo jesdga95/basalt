@@ -32,6 +32,8 @@
 "  --kv-disk DIR        disk-backed INT8 KV streaming: store committed K/V blocks in DIR instead of\n"
 "                       holding the full K/V in RAM (requires --kv int8, explicit --kv-resident N\n"
 "                       above the window's minimum, single active conversation)\n"
+"  --kv-sink M          BF16 shadow KV cache: keep the first M token positions in BF16 alongside the quantized cache (default 0 = off)\n"
+"  --kv-tail N          BF16 shadow KV cache: keep the most recent N token positions in a rolling BF16 ring alongside the quantized cache (default 0 = off)\n"
 "  --serve              stay resident and take requests on stdin (the server's mode)\n"
 "  --exp NAME=VALUE[,...]  diagnostics; concur9_logit_hash=1 prints a hash of each accepted row's\n"
 "                       logits on stderr; beside_loan=1 makes a prompt read beside decoding slots\n"

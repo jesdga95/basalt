@@ -111,9 +111,13 @@ struct BatchScratch {
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
     cudaEvent_t stage_ev[kStage] = {};
-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
-    GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
+    const uint8_t** row_kv = nullptr;         // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
+    const uint8_t** row_kv_h = nullptr;       // pinned [kStage][...]: its staging
+    const uint8_t** row_shadow = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's shadow buf
+    const uint8_t** row_shadow_h = nullptr;   // pinned [kStage][...]: its staging
+    int32_t* row_tail_valid = nullptr;        // device [2][kBatchCap]: [0]=target, [1]=MTP per-row tail_valid_from
+    int32_t* row_tail_valid_h = nullptr;      // pinned [kStage][2][kBatchCap]
+    GdpSeg* gseg = nullptr;                   // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
@@ -281,6 +285,38 @@ private:
     // session_state.cpp
     bool evict_graphs(int64_t keep_keys = -1);
     // session.cpp
+    void shadow_rewind(int64_t pos0) {
+        if (m_.kv_tail() <= 0) return;
+        if (pos0 <= 0) {
+            tail_hi_ = 0;
+            tail_valid_from_ = 0;
+        } else if (pos0 < tail_hi_) {
+            if (pos0 < tail_valid_from_) tail_valid_from_ = pos0;
+            tail_hi_ = pos0;
+        }
+    }
+    void shadow_advance(int64_t end_pos) {
+        if (m_.kv_tail() <= 0) return;
+        tail_hi_ = end_pos;
+        const int64_t floor = end_pos - m_.kv_tail_cap();
+        if (floor > tail_valid_from_) tail_valid_from_ = floor;
+    }
+    void mtp_shadow_rewind(int64_t pos0) {
+        if (m_.kv_tail() <= 0 || !mtp_cache_.shadow.active()) return;
+        if (pos0 <= 0) {
+            mtp_tail_hi_ = 0;
+            mtp_tail_valid_from_ = 0;
+        } else if (pos0 < mtp_tail_hi_) {
+            if (pos0 < mtp_tail_valid_from_) mtp_tail_valid_from_ = pos0;
+            mtp_tail_hi_ = pos0;
+        }
+    }
+    void mtp_shadow_advance(int64_t end_pos) {
+        if (m_.kv_tail() <= 0 || !mtp_cache_.shadow.active()) return;
+        mtp_tail_hi_ = end_pos;
+        const int64_t floor = end_pos - m_.kv_tail_cap();
+        if (floor > mtp_tail_valid_from_) mtp_tail_valid_from_ = floor;
+    }
     void* alloc(size_t bytes, bool& ok);
     bool settle(int64_t pos, std::string& err);
     /// The cells of `positions` positions backed (and the state with the first): false with `err`, `refused` when the
@@ -429,6 +465,15 @@ private:
     int64_t backed_ = 0;                      // the positions backed
     int64_t cs_ = 0;                          // the cell stride
     uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
+    uint8_t* shadow_base_ = nullptr;          // contiguous BF16 shadow buffers across shadowed layers (null when off)
+    size_t shadow_bytes_ = 0;                 // bytes of shadow_base_ (0 when off)
+    int32_t* d_tail_valid_ = nullptr;         // device [2]: [0]=target tail_valid_from, [1]=MTP tail_valid_from
+    int32_t* tail_valid_h_ = nullptr;         // pinned [kStage]: staging for d_tail_valid_[0]
+    int64_t tail_hi_ = 0;                     // highest position written to target tail ring
+    int64_t tail_valid_from_ = 0;             // lower bound of contiguous valid suffix in target tail ring
+    int64_t mtp_tail_hi_ = 0;                 // highest position written to MTP tail ring
+    int64_t mtp_tail_valid_from_ = 0;         // lower bound of contiguous valid suffix in MTP tail ring
+    int64_t prompt_chunk_pos0_ = 0;           // active prompt chunk's starting absolute position
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories

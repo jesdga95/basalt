@@ -5,6 +5,7 @@
 #include "basalt/kernels/q8_1_fm.cuh"
 #include "basalt/models/mistral5/kernels.hpp"
 #include "kernels/cuda/fp4_cvt.cuh"
+#include "sdsa_shadow.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -151,19 +152,76 @@ __device__ __forceinline__ void store_raw_tile(const RawTile<F>& r, AttnSmem<MAX
     }
 }
 
+template <KvFmt F>
+__device__ __forceinline__ RawTileShadow load_raw_part_shadow(
+    const uint8_t* __restrict__ cache, size_t rb, bool aligned16, const SdsaShadow& sh,
+    const uint8_t* __restrict__ sh_buf, int32_t q_pos, int32_t tail_valid,
+    int32_t k_idx0, int32_t k_idx1, int part, int e_off) {
+    static_assert(F != KvFmt::Bf16, "BF16 cache does not use shadow");
+    RawTileShadow r{};
+    const size_t bf_boff = (size_t) (part * kSdsaHeadDim + e_off) * 2;
+    if (k_idx0 >= 0) {
+        const uint8_t* sp0 = shadow_row_ptr(sh, sh_buf, k_idx0, q_pos, tail_valid);
+        if (sp0) {
+            r.s0 = true;
+            r.a0 = *reinterpret_cast<const uint4*>(sp0 + bf_boff);
+            r.a0b = *reinterpret_cast<const uint4*>(sp0 + bf_boff + 16);
+        } else {
+            r.a0 = load_u4_checked(cache + (size_t) k_idx0 * rb + (size_t) (part * kSdsaHeadDim + e_off), aligned16);
+        }
+    }
+    if (k_idx1 >= 0) {
+        const uint8_t* sp1 = shadow_row_ptr(sh, sh_buf, k_idx1, q_pos, tail_valid);
+        if (sp1) {
+            r.s1 = true;
+            r.a1 = *reinterpret_cast<const uint4*>(sp1 + bf_boff);
+            r.a1b = *reinterpret_cast<const uint4*>(sp1 + bf_boff + 16);
+        } else {
+            r.a1 = load_u4_checked(cache + (size_t) k_idx1 * rb + (size_t) (part * kSdsaHeadDim + e_off), aligned16);
+        }
+    }
+    return r;
+}
+
+template <KvFmt F, int MAX_H>
+__device__ __forceinline__ void store_raw_tile_shadow(const RawTileShadow& r, AttnSmem<MAX_H>& sm, int kk0, int kk1,
+                                                      int e_off) {
+    static_assert(F != KvFmt::Bf16, "BF16 cache does not use shadow");
+    if (r.s0) {
+        *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off]) = r.a0;
+        *reinterpret_cast<uint4*>(&sm.kv[kk0][e_off + 8]) = r.a0b;
+    } else {
+        unpack16_to_smem<F>(r.a0, &sm.kv[kk0][e_off]);
+    }
+    if (r.s1) {
+        *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off]) = r.a1;
+        *reinterpret_cast<uint4*>(&sm.kv[kk1][e_off + 8]) = r.a1b;
+    } else {
+        unpack16_to_smem<F>(r.a1, &sm.kv[kk1][e_off]);
+    }
+}
+
 // Warps 0-3 take dims 0-127 (scale group 0), 4-7 dims 128-255; K and V global gathers overlap with PV and QK^T MMAs.
 // WHOLE_ROW == false: chunk c of row r0 + blockIdx.y into parts/outs; WHOLE_ROW == true: all keys of row r0 + blockIdx.x
 // normalised directly into out.
-template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
+template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads, bool SHADOW = false>
 __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                   const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                   const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
-                                  float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm) {
+                                  float* __restrict__ outs, float* __restrict__ out, int r0, AttnSmem<MAX_H>& sm,
+                                  SdsaShadow sh = {}, const uint8_t* __restrict__ sh_buf = nullptr,
+                                  int32_t tail_valid = 0) {
     static_assert(MAX_H == 8 || MAX_H == kSdsaMaxHeads, "MAX_H must be 8 or kSdsaMaxHeads");
+    if constexpr (!SHADOW) {
+        (void) sh;
+        (void) sh_buf;
+        (void) tail_valid;
+    }
     const int rs = WHOLE_ROW ? (int) blockIdx.x : (int) blockIdx.y;
     const int r = r0 + rs;
     const int c = WHOLE_ROW ? 0 : (int) blockIdx.x;
-    const int32_t n = pos[r] + 1;
+    const int32_t q_pos = pos[r];
+    const int32_t n = q_pos + 1;
     const int32_t nk = n > top_k ? top_k : n;
     const int32_t k0 = WHOLE_ROW ? 0 : c * kAttnChunk;
     if (k0 >= nk) return;
@@ -182,9 +240,26 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     };
     auto load_scales = [&](int32_t t_base, int nt_cur) -> float4 {
         if (tid >= kAttnKeys || tid >= nt_cur) return make_float4(0.f, 0.f, 0.f, 0.f);
-        if constexpr (F == KvFmt::Bf16) return make_float4(1.f, 1.f, 1.f, 1.f);
-        const int32_t key = key_at(t_base, tid);
-        return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
+        if constexpr (F == KvFmt::Bf16) {
+            return make_float4(1.f, 1.f, 1.f, 1.f);
+        } else {
+            const int32_t key = key_at(t_base, tid);
+            if constexpr (SHADOW) {
+                if (shadow_row_ptr(sh, sh_buf, key, q_pos, tail_valid) != nullptr)
+                    return make_float4(1.f, 1.f, 1.f, 1.f);
+            }
+            return load_f4_checked(cache + (size_t) key * rb + 2 * kSdsaHeadDim, aligned16);
+        }
+    };
+    auto load_tile = [&](int32_t i0, int32_t i1, int part) {
+        if constexpr (SHADOW)
+            return load_raw_part_shadow<F>(cache, rb, aligned16, sh, sh_buf, q_pos, tail_valid, i0, i1, part, e_off);
+        else
+            return load_raw_part<F>(cache, rb, aligned16, i0, i1, part, e_off);
+    };
+    auto store_tile = [&](const auto& tile) {
+        if constexpr (SHADOW) store_raw_tile_shadow<F, MAX_H>(tile, sm, kk0, kk1, e_off);
+        else store_raw_tile<F, MAX_H>(tile, sm, kk0, kk1, e_off);
     };
 
     constexpr int kQRegs = (MAX_H == 8) ? 2 : 4;
@@ -213,13 +288,13 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     int nt = min(kAttnKeys, k1 - k0);
     int32_t k_idx0 = kk0 < nt ? key_at(k0, kk0) : -1;
     int32_t k_idx1 = kk1 < nt ? key_at(k0, kk1) : -1;
-    RawTile<F> rk = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 0, e_off);
+    auto rk = load_tile(k_idx0, k_idx1, 0);
     float4 sc_reg = load_scales(k0, nt);
 
     constexpr int kORegs = (MAX_H == 8) ? 2 : 4;
     float o[4][kORegs] = {};
     for (int32_t t0 = k0; t0 < k1; t0 += kAttnKeys) {
-        store_raw_tile<F, MAX_H>(rk, sm, kk0, kk1, e_off);
+        store_tile(rk);
         if (tid < kAttnKeys) {
             sm.ks[0][tid] = sc_reg.x;
             sm.ks[1][tid] = sc_reg.y;
@@ -229,7 +304,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
         __syncthreads();
 
         // Issue V global loads into registers so memory latency overlaps with QK^T MMA.
-        const RawTile<F> rv = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 1, e_off);
+        const auto rv = load_tile(k_idx0, k_idx1, 1);
 
         {
             float acc[4] = {};
@@ -288,7 +363,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
                 }
             }
         }
-        store_raw_tile<F, MAX_H>(rv, sm, kk0, kk1, e_off);
+        store_tile(rv);
         __syncthreads();
 
         const int32_t t_next = t0 + kAttnKeys;
@@ -297,7 +372,7 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
             nt = min(kAttnKeys, k1 - t_next);
             k_idx0 = kk0 < nt ? key_at(t_next, kk0) : -1;
             k_idx1 = kk1 < nt ? key_at(t_next, kk1) : -1;
-            rk = load_raw_part<F>(cache, rb, aligned16, k_idx0, k_idx1, 0, e_off);
+            rk = load_tile(k_idx0, k_idx1, 0);
             sc_reg = load_scales(t_next, nt);
         }
 
@@ -368,14 +443,15 @@ __device__ void attend_tiles_body(const float* __restrict__ q, int64_t ld_q, con
     }
 }
 
-template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads>
+template <KvFmt F, bool WHOLE_ROW, int MAX_H = kSdsaMaxHeads, bool SHADOW = false>
 __device__ void attend_tiles_stage(const float* __restrict__ q, int64_t ld_q, const int32_t* __restrict__ pos,
                                    const int32_t* __restrict__ sel, int heads, int top_k, float scale,
                                    const uint8_t* __restrict__ cache, size_t rb, int chunks, Part* __restrict__ parts,
-                                   float* __restrict__ outs, float* __restrict__ out, int r0) {
+                                   float* __restrict__ outs, float* __restrict__ out, int r0, SdsaShadow sh = {},
+                                   const uint8_t* __restrict__ sh_buf = nullptr, int32_t tail_valid = 0) {
     __shared__ __align__(16) AttnSmem<MAX_H> sm;
-    attend_tiles_body<F, WHOLE_ROW, MAX_H>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts, outs, out,
-                                           r0, sm);
+    attend_tiles_body<F, WHOLE_ROW, MAX_H, SHADOW>(q, ld_q, pos, sel, heads, top_k, scale, cache, rb, chunks, parts,
+                                                   outs, out, r0, sm, sh, sh_buf, tail_valid);
 }
 
 // Block per (head, row), 256 threads (1 per head dim): computes per-head chunk weights once in smem, reduces coalesced,

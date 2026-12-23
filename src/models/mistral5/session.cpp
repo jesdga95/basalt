@@ -137,10 +137,13 @@ struct Own {
     float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr, *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
     float *logits = nullptr, *h_last = nullptr;
     int32_t* pick = nullptr;
+    uint8_t* shadow = nullptr;
+    int32_t* tail_valid = nullptr;   // device [2]: [0]=target, [1]=MTP
 };
 
 template <class A>
-void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
+void lay_own(Own& o, const Geometry& g, int rows, A&& a, KvFmt kv = KvFmt::Fp8, bool mtp = false, int32_t sink_n = 0,
+             int32_t tail_n = 0) {
     const int64_t E = g.n_embd, cc = g.gdp.conv_cols(), ab = (int64_t) g.gdp.heads * (1 + g.gdp.n);
     const int ng = g.gdp_layers();
     auto f = [&](int64_t n) { return (float*) a((size_t) n * 4); };
@@ -150,6 +153,10 @@ void lay_own(Own& o, const Geometry& g, int rows, A&& a) {
     o.logits = f((int64_t) rows * g.n_vocab);
     o.h_last = f((rows + 1) * E);   // the previous state followed by the window, contiguous for MTP history
     o.pick = (int32_t*) a(4 * 2 * rows);
+    if (const uint64_t sb = shadow_slot_bytes(g, kv, mtp, sink_n, tail_n); sb > 0) {
+        o.shadow = (uint8_t*) a((size_t) sb);
+        o.tail_valid = (int32_t*) a(2 * sizeof(int32_t));
+    }
 }
 
 // A bump allocator over a region (null: counting only), 256-byte aligned pieces.
@@ -183,10 +190,11 @@ void lay_draft_own(Drafts& d, A&& a) {
     d.io = (int32_t*) a((2 * kMaxDrafts + 1) * 4);   // positions [kMaxDrafts], the anchor, the drafts [kMaxDrafts]
 }
 // The bytes of a session's fixed region.
-uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows) {
+uint64_t fixed_bytes(const Geometry& g, bool mtp, int rows, KvFmt kv = KvFmt::Fp8, int32_t sink_n = 0,
+                     int32_t tail_n = 0) {
     Bump b;
     Own o;
-    lay_own(o, g, rows, b);
+    lay_own(o, g, rows, b, kv, mtp, sink_n, tail_n);
     if (mtp) {
         Drafts d;
         lay_draft_own(d, b);
@@ -223,8 +231,8 @@ uint64_t cell_bytes(const Geometry& g, KvFmt kv, bool mtp) {
     return sum;
 }
 
-uint64_t slot_bytes(const Geometry& g, bool mtp, int rows) {
-    return fixed_bytes(g, mtp, rows) + (64ull << 20);   // and its windows' graphs
+uint64_t slot_bytes(const Geometry& g, bool mtp, int rows, KvFmt kv, int32_t sink_n, int32_t tail_n) {
+    return fixed_bytes(g, mtp, rows, kv, sink_n, tail_n) + (64ull << 20);   // and its windows' graphs
 }
 
 // The batched drafter's rows (BatchScratch::dr), `rows` at most.
@@ -242,6 +250,8 @@ void lay_batch_drafts(BatchScratch& b, const Geometry& g, int rows, A&& a) {
 template <class A>
 void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.row_kv = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    b.row_shadow = (const uint8_t**) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*));
+    b.row_tail_valid = (int32_t*) a((size_t) 2 * kBatchCap * sizeof(int32_t));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
@@ -305,6 +315,8 @@ BatchScratch::~BatchScratch() {
     if (io_h) cudaFreeHost(io_h);
     if (dr.io_h) cudaFreeHost(dr.io_h);
     if (row_kv_h) cudaFreeHost(row_kv_h);
+    if (row_shadow_h) cudaFreeHost(row_shadow_h);
+    if (row_tail_valid_h) cudaFreeHost(row_tail_valid_h);
     if (gseg_h) cudaFreeHost(gseg_h);
     if (picks_h) cudaFreeHost(picks_h);
 }
@@ -348,6 +360,18 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
         cudaSuccess) {
         b.row_kv_h = nullptr;
         err = "cannot pin the batch's row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.row_shadow_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(void*),
+                      cudaHostAllocDefault) != cudaSuccess) {
+        b.row_shadow_h = nullptr;
+        err = "cannot pin the batch's shadow row tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.row_tail_valid_h, (size_t) kStage * 2 * kBatchCap * sizeof(int32_t),
+                      cudaHostAllocDefault) != cudaSuccess) {
+        b.row_tail_valid_h = nullptr;
+        err = "cannot pin the batch's shadow validity tables";
         return false;
     }
     if (cudaHostAlloc((void**) &b.picks_h, (size_t) kBatchCap * sizeof(int32_t), cudaHostAllocDefault) != cudaSuccess) {
@@ -425,11 +449,12 @@ bool Session::init(std::string& err) {
         caches_[i] = SdsaCache{(uint8_t*) at[2 * i], (uint8_t*) at[2 * i + 1], m_.kv_fmt(), cs_};
     if (mtp) mtp_cache_ = SdsaCache{(uint8_t*) at[2 * caches_.size()], (uint8_t*) at[2 * caches_.size() + 1], KvFmt::Bf16, cs_};
     // the state: one fixed region, backed with the first position (its pages zeroed; settle(0) clears the states)
-    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R), err);
+    const int32_t sink_n = m_.kv_sink(), tail_n = m_.kv_tail();
+    uint8_t* fixed = (uint8_t*) pk_.add_fixed(fixed_bytes(g_, mtp, w_.R, m_.kv_fmt(), sink_n, tail_n), err);
     if (!fixed) return false;
     Bump b{fixed, 0};
     Own o;
-    lay_own(o, g_, w_.R, b);
+    lay_own(o, g_, w_.R, b, m_.kv_fmt(), mtp, sink_n, tail_n);
     if (mtp) {
         const Drafts& d = m_.batch().draft;
         ds_.w = d.w, ds_.hin = d.hin, ds_.cat = d.cat, ds_.x = d.x, ds_.res = d.res, ds_.logits = d.logits, ds_.lp_scr = d.lp_scr, ds_.screen = d.screen;
@@ -438,14 +463,27 @@ bool Session::init(std::string& err) {
     gs_ = o.gs, gs_win_ = o.gs_win, gconv_ = o.gconv, rec_in_ = o.rec_in, rec_conv_ = o.rec_conv, rec_ab_ = o.rec_ab;
     gs_floats_ = (size_t) g_.gdp_layers() * g_.gdp.heads * kGdpV * kGdpK;
     logits_ = o.logits, lp_ = m_.batch().lp, h_last_ = o.h_last, tap_ = h_last_ + g_.n_embd, pick_ = o.pick;
+    shadow_base_ = o.shadow;
+    shadow_bytes_ = (size_t) shadow_slot_bytes(g_, m_.kv_fmt(), mtp, sink_n, tail_n);
+    d_tail_valid_ = o.tail_valid;
+    if (shadow_base_) {
+        const int32_t tail_cap = m_.kv_tail_cap();
+        const int32_t tail_mask = tail_cap > 0 ? tail_cap - 1 : 0;
+        const size_t layer_bytes = ((size_t) sink_n + (size_t) tail_cap) * kShadowRowBytes;
+        for (size_t i = 0; i < caches_.size(); ++i) {
+            caches_[i].shadow =
+                SdsaShadow{shadow_base_ + i * layer_bytes, nullptr, sink_n, tail_n, tail_mask, 0, d_tail_valid_, 0};
+        }
+    }
     void* h = nullptr;
-    if (cudaHostAlloc(&h, (size_t) kStage * 2 * w_.R * 4 + 32 * 4, cudaHostAllocDefault) != cudaSuccess) {
+    if (cudaHostAlloc(&h, (size_t) kStage * 2 * w_.R * 4 + (32 + kStage) * 4, cudaHostAllocDefault) != cudaSuccess) {
         err = "cannot pin the staging";
         return false;
     }
     pinned_.push_back(h);
     io_h_ = (int32_t*) h;
     pick_h_ = io_h_ + (size_t) kStage * 2 * w_.R;
+    tail_valid_h_ = pick_h_ + 32;
     if (m_.mtp()) {
         if (cudaHostAlloc(&h, 64 * 4 + (size_t) kMaxDrafts * bk::kLogprobStride * 4, cudaHostAllocDefault) != cudaSuccess) {
             err = "cannot pin the drafter's staging";
@@ -480,6 +518,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     if (pos == 0) {   // a new conversation
         win_rows_ = 0;
         mtp_next_ = 0;
+        shadow_rewind(0);
+        mtp_shadow_rewind(0);
         cudaMemsetAsync(gs_, 0, gs_floats_ * 4, stream_);
         cudaMemsetAsync(gconv_, 0, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4, stream_);
         return true;
@@ -536,6 +576,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     win_pos_ = pos;
     win_rows_ = 0;
     win_inplace_ = false;
+    shadow_rewind(pos);
     return true;
 }
 

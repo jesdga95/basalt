@@ -26,6 +26,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
     const MtpWeights& mt = *m_.mtp();
     const int E = g_.n_embd;
     const bool chunk = &w != &w_;
+    if (rows > 0) mtp_shadow_rewind(pos0);
     for (int r0 = 0; r0 < rows; r0 += w.R) {
         const int n = std::min(w.R, rows - r0);
         if (chunk) prompt_->stage(next + r0, n, pos0 + r0, stream_);
@@ -36,6 +37,7 @@ bool Session::mtp_history(Work& w, int64_t pos0, int rows, const int32_t* next, 
         bk::rms_norm_rows(w.xf, mt.attn_norm, n, E, g_.rms_eps, w.xa, stream_);
         sdsa_keys(w, mt.sdsa, mtp_cache_, w.xa, n, w.io + w.R, true);
     }
+    if (rows > 0) mtp_shadow_advance(pos0 + rows);
     return check(err);
 }
 
@@ -106,6 +108,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     int64_t most_keys = 1;
     for (size_t r = 0; r < on.size(); ++r) {
         const int i = at[r];
+        on[r]->mtp_shadow_rewind(pos[i] - 1);
         for (int j = 0; j < kMaxDrafts; ++j) b.dr.io_h[(size_t) j * S + r] = (int32_t) (pos[i] - 1 + j);
         b.dr.io_h[(size_t) kMaxDrafts * S + r] = anchors[i];
         cudaMemcpyAsync(b.dr.hin + r * (size_t) g_.n_embd, on[r]->h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
@@ -135,6 +138,7 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
     }
     segs_.clear();
     for (int r = 0; r < rows; ++r) {   // each slot's picks and their log probabilities, read by its draft_end
+        on[(size_t) r]->mtp_shadow_advance(pos[at[(size_t) r]] - 1 + most);
         Drafts& d = on[(size_t) r]->ds_;
         cudaMemcpy2DAsync(d.io_h + kMaxDrafts + 1, 4, b.dr.io + (size_t) (kMaxDrafts + 1) * S + r, (size_t) S * 4, 4,
                           (size_t) d.pending, cudaMemcpyDeviceToHost, stream_);
@@ -204,10 +208,15 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     if (m_.tp2()) return draft_begin_tp2(anchor, pos, n);
     if (model::Result r = draft_ready(pos, n); !r.ok() || n == 0) return r;
     std::string err;
+    mtp_shadow_rewind(pos - 1);
     for (int j = 0; j < kMaxDrafts; ++j) ds_.io_h[j] = (int32_t) (pos - 1 + j);
     ds_.io_h[kMaxDrafts] = anchor;
     m_.draft_ctx(nullptr, 0, anchor, stream_);
     cudaMemcpyAsync(ds_.io, ds_.io_h, (size_t) (kMaxDrafts + 1) * 4, cudaMemcpyHostToDevice, stream_);
+    if (d_tail_valid_ && mtp_cache_.shadow.active()) {
+        ds_.io_h[2 * kMaxDrafts + 2] = (int32_t) mtp_tail_valid_from_;
+        cudaMemcpyAsync(d_tail_valid_ + 1, ds_.io_h + 2 * kMaxDrafts + 2, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    }
     cudaMemcpyAsync(ds_.hin, h_last_, (size_t) g_.n_embd * 4, cudaMemcpyDeviceToDevice, stream_);
     if (!m_.experts()->begin_window(stream_, err, true)) return {model::Status::Error, "mistral5: the drafter: " + err};
     const int64_t keys = keys_of(pos + n - 2);
@@ -235,6 +244,7 @@ model::Result Session::draft_begin(int32_t anchor, int64_t pos, int n) {
     }
     cudaMemcpyAsync(ds_.io_h + kMaxDrafts + 1, ds_.io + kMaxDrafts + 1, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(ds_.lp_h, ds_.lp, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_);
+    mtp_shadow_advance(pos - 1 + n);
     ds_.pending = n;
     return {};
 }
