@@ -118,12 +118,12 @@ slots run, a slot's drafter reads its context from its first drafted round on.
 A pack converted with `--drafter` carries Meta's DFlash 2 drafter (`dflash.*`, 1.74 GiB):
 five layers that read the target's hidden rows at layers 1, 13, 25, 37 and 49 and draft a block of 16 tokens in one
 pass. `--spec 16` is the default with such a pack (`--spec 0` decodes plainly); a window checks the drafts against the target,
-so greedy output is the target's token for token. On one card with the NVFP4 pack, a lone active greedy request at
+so greedy output is the target's token for token. On one card with the NVFP4 pack, or on two in tensor mode, a lone active request at
 `--spec 16` can check up to 32 rows of repeated text or up to 64 rows of a series in one pass, including on
 `--max-running > 1` servers when no other slot is active (multi-slot rounds keep the 16-row per-slot window). These copies stay
 within the KV pages a regular 16-row block would need. When a whole series window matches and the series fills
-another window, the engine skips the intervening DFlash pass. The target checks every proposal. Sampling and
-grammars keep the regular window.
+another window, the engine skips the intervening DFlash pass. The target checks every proposal. A greedy copy is that wide from
+its start; a sampled one, or one under a grammar, keeps the regular window until a whole window came out as proposed.
 
 ## Images and video
 
@@ -165,10 +165,10 @@ is addressed: `<|start|>assistant to=self<|message|>` holds reasoning, `to=user`
 and `to=NAME` a call of tool NAME written as `<atem:function_calls>`, `<atem:invoke name="...">` and
 `<atem:parameter name="...">` blocks; the parser turns them into JSON arguments, a parameter the tool's schema types as
 other than a string read as JSON. The tool grammar holds a call from its message's start: from a header that names one of the
-request's tools, or from a message that opens with `<atem`, so a tag cannot break off into `<|message|>` or lose its colon, and
-a framing token cannot stand in a parameter's value. With tools offered every message names its recipient, as in training: the
+request's tools, or from a message that opens with `<atem`, so a tag cannot break off into `<|message|>` or lose its colon, a value's
+closing tag included, and a framing token cannot stand in a parameter's value. With tools offered every message names its recipient, as in training: the
 model may leave it out, and then tends to make up a tool's result in place of the call. The parser reads a call without an address, and with `--no-grammar` one
-with a lost colon or invoke line, as the call it is. The schema of a `json_schema` response format is stated in the system message, as the template
+with a lost colon, invoke line or end tag, as the call it is; what stands in a parameter's value stays as the model wrote it. The schema of a `json_schema` response format is stated in the system message, as the template
 writes it. Reasoning effort `low`, `medium`, `high` and `xhigh` (8, 32, 256 and 512 in the template); `max`
 is `xhigh`, `none` and `minimal` are `low`, and a number picks the nearest.
 
