@@ -5,7 +5,7 @@
     ci_plan.py explain PATH...                                                        (what each path would run)
 
 Everything outside a pull request builds everything: 4 full builds (ubuntu-24.04, ubuntu-24.04-arm, windows-2022,
-windows-11-arm) and every model alone on ubuntu-24.04. A pull request builds what its changed files
+windows-11-arm) and each non-deprecated model alone on ubuntu-24.04. A pull request builds what its changed files
 could break:
 
     Python server, UI, tools, docs only        no build
@@ -84,12 +84,16 @@ SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx", ".cu")
 
 # ---- reading CMake -------------------------------------------------------------------------------------------------
 
-def builtin_models(root):
+def model_list(root, name):
     text = (root / "cmake/models.cmake").read_text(encoding="utf-8")
-    m = re.search(r"^set\(BASALT_BUILTIN_MODELS ([^)]*)\)", text, re.M)
+    m = re.search(rf"^set\({name}\s*([^)]*)\)", text, re.M)
     if not m:
-        sys.exit("no BASALT_BUILTIN_MODELS in cmake/models.cmake")
+        sys.exit(f"no {name} in cmake/models.cmake")
     return m.group(1).split()
+
+
+def builtin_models(root):
+    return model_list(root, "BASALT_BUILTIN_MODELS")
 
 
 def commands(text):
@@ -422,26 +426,26 @@ def entry(os_name, model):
             "save": "true" if full else "false"}
 
 
-def matrix(plan, models, event_everything, draft):
+def matrix(plan, models, event_everything, draft, deprecated=()):
     """The builds to run, as a list of entries. A draft runs none: the plan's `held` says whether it would have run any."""
-    wanted = _matrix(plan, models, event_everything)
+    wanted = _matrix(plan, models, event_everything, deprecated)
     if draft:
         plan.held = bool(wanted)
         return []
     return wanted
 
 
-def _matrix(plan, models, event_everything):
-    if event_everything or plan.everything:
-        return [entry(r, "all") for r in FULL_RUNNERS] + [entry("ubuntu-24.04", m) for m in models]
-    if plan.shared:
-        runners = FULL_RUNNERS if plan.arm else X64_RUNNERS
-        return [entry(r, "all") for r in runners]
-    if plan.models:
-        if len(plan.models) >= FULL_BUILD_IN_MODEL_BUILDS:
-            return [entry(r, "all") for r in X64_RUNNERS]
-        return [entry(r, m) for m in models if m in plan.models for r in X64_RUNNERS]
-    return []
+def _matrix(plan, models, event_everything, deprecated):
+    # Full builds omit deprecated adapters. Keep their explicit jobs when a PR touches their sources,
+    # even if a shared change or the number of models would normally collapse those jobs into "all".
+    everything = event_everything or plan.everything
+    if everything or plan.shared or len(plan.models) >= FULL_BUILD_IN_MODEL_BUILDS:
+        runners = FULL_RUNNERS if everything or plan.arm else X64_RUNNERS
+        jobs = [entry(r, "all") for r in runners]
+        if everything:
+            jobs += [entry("ubuntu-24.04", m) for m in models if m not in deprecated]
+        return jobs + [entry(r, m) for m in models if m in deprecated and m in plan.models for r in X64_RUNNERS]
+    return [entry(r, m) for m in models if m in plan.models for r in X64_RUNNERS]
 
 
 # ---- the command line ----------------------------------------------------------------------------------------------
@@ -494,7 +498,7 @@ def cmd_plan(args):
         if FULL_CI_LABEL in labels:
             everything = True
         print(f"{len(files)} changed file(s); draft={draft}; {FULL_CI_LABEL} label={FULL_CI_LABEL in labels}")
-    build = matrix(plan, models, everything, draft)
+    build = matrix(plan, models, everything, draft, model_list(ROOT, "BASALT_DEPRECATED_MODELS"))
     if draft:
         tier = "draft: its builds run once it is marked ready" if plan.held else "draft: no build needed"
     elif everything:
