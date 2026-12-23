@@ -595,7 +595,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
     const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
-                                                (int64_t) experts_bytes, window_b);
+                                                     (int64_t) experts_bytes, window_b, 0,
+                                                     o.expert_cache <= 0 && o.serve && o.spec_given && o.wide_lookup(k.dflash2));
     const int explicit_rows =
         generate::explicit_partial_window_rows(o.serve, n_cards == 1, o.batch, spec, r.expert_cache, n_experts);
     const int rows = explicit_rows > 0 ? explicit_rows : auto_rows;

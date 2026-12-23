@@ -1,6 +1,7 @@
 // tests/models/qwen4exp/load/window_rows_test.cpp - auto-sized batch window row bounds (full-resident vs partial-resident)
 #include "models/qwen4exp/load/window_rows.hpp"
 #include "basalt/models/qwen4exp/decode/series.hpp"
+#include "basalt/models/qwen4exp/options.hpp"
 
 #include <cstdio>
 
@@ -39,11 +40,23 @@ int main() {
     // Solo: never expands past solo spec rows
     check(auto_window_rows(0, 8, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8, "solo (batch=0) stays at spec");
     check(auto_window_rows(1, 8, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8, "solo (batch=1) stays at spec");
-    // A wide solo --spec keeps its rows only while every expert stays resident beside the wider arena
-    check(auto_window_rows(0, 32, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8,
-          "solo wide spec falls back to the fused ceilings' width when experts spill");
-    check(auto_window_rows(1, 32, 8, false, false, 11 * GiB, 18 * GiB, wb) == 8,
-          "single-slot wide spec falls back to the fused ceilings' width when experts spill");
+    // Solo wide lookups can spend 1/16 of an already partial cache, after the base window.
+    basalt::models::qwen4exp::Options o;
+    const auto solo = [&](int batch, int spec, int64_t avail, int64_t experts) {
+        const auto bytes = [](int rows) { return (64 + 4 * rows) * MiB; };
+        return auto_window_rows(batch, spec, 8, false, false, avail, experts, bytes, 0, o.wide_lookup(true));
+    };
+    constexpr int64_t base = 96 * MiB;
+    check(solo(0, 32, 11 * GiB, 18 * GiB) == 32, "wide solo lookup with offloaded experts");
+    check(solo(1, 32, base + 16 * 96 * MiB, 18 * GiB) == 32, "wide lookup exactly fits the partial budget");
+    check(solo(1, 32, base + 16 * 96 * MiB - 1, 18 * GiB) == 24, "one byte short steps down a tile");
+    check(solo(1, 32, base + 16 * 32 * MiB - 1, 18 * GiB) == 8, "no extra tile fits a tight cache");
+    check(solo(1, 32, base + 18 * GiB, 18 * GiB) == 8, "never evict the first expert for a wider lookup");
+    check(solo(1, 18, 11 * GiB, 18 * GiB) == 18, "keep a requested width between tiles");
+    check(auto_window_rows(1, 32, 10, false, false, 20 * GiB, 74 * GiB, wb, 0, o.wide_lookup(false)) == 8,
+          "Flash-Next MTP keeps its partial-cache bound");
+    o.gpus.mode = basalt::program::GpuMode::Peer;
+    check(solo(1, 32, 11 * GiB, 18 * GiB) == 8, "a partial peer start keeps its bound even with no peer room");
     check(auto_window_rows(0, 32, 8, false, false, 25 * GiB, 19 * GiB, wb) == 32, "full-resident card keeps the wide spec");
     check(auto_window_rows(0, 32, 8, false, false, 19 * GiB + 20 * MiB, 19 * GiB, wb) == 16,
           "wide solo spec steps down to the widest rows that keep every expert resident");

@@ -200,17 +200,15 @@ int cache_size(Context& context) {
         la.peer_prompt = peer_prompt.main;
         // the GDN mixer split by key head loads CUDA0's share of the GDN layers after the cache is sized
         if (o.peer_device >= 1) gs_b = basalt::core::Verifier::gs_cuda0_bytes(wt, g, d0, o.peer_device);
-        // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
-        // most rows that leave them all resident, else up to the device-planned MoE tail's cap on partial-resident cards
         const auto window_b = [&](int rows) -> int64_t { return (int64_t) window_bytes(la, rows); };
         const LateBytes bare = late_bytes(la, 0, 0, false);   // all but the windows and their graphs
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b, (int64_t) peer_room_bytes);
+                                          (int64_t) expert_total_bytes, window_b, peer_room_bytes,
+                                          o.serve && o.spec_given && o.wide_lookup(*context.df_on));
         o.window_rows = rows;
-        // a solo/single-slot window narrowed for VRAM keeps the sessions and drafters in step with the verifier: the
-        // window width becomes the planned rows (the --spec cap main applied when the wide rows would displace experts)
+        // Keep the sessions and drafter in step with a verifier narrowed for VRAM.
         if (o.batch <= 1 && rows < want) {
             o.spec = rows;
             // the drafter loaded at the wider --spec: its draft row buffers follow the window, not the flag

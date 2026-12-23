@@ -11,9 +11,11 @@ struct Options : CommonOptions {
     /// The forms the pack's weights are in, from its sections (engine_run): the prompt path's readers and buffers follow them.
     bool native_dense = false;   ///< the dense projections are native GGUF blocks (no int8 copy)
     bool hc_bf16 = false;        ///< the hyper-connection matrices are BF16 (no int8 or FP8 copy)
-    /// The verifier's window rows, decided when the expert cache is sized (cache_size): the batch slots' whole draft
-    /// windows (kernels::verify_window_rows) when that leaves every expert resident, else the most rows that do; 0
-    /// before the decision.
+    /// A single GPU with local KV can verify lookups wider than the DFlash block.
+    bool wide_lookup(bool df_on) const {
+        return df_on && suffix_draft > 0 && gpus.mode == basalt::program::GpuMode::One && kv_disk.empty() && !kv_resident;
+    }
+    /// The verifier rows decided by cache_size, or 0 before sizing.
     int window_rows = 0;
     /// The VRAM the start's batch-window graphs may take (Engine::warm_batch_graphs), decided with window_rows from what
     /// is left once every expert and the slots' context are placed; 0: none captured at the start.
