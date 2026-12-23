@@ -111,6 +111,15 @@ int main() {
         CHECK(ok);
         if (ok) {
             CHECK(tier.ram_bytes() == 0);
+            // The shared RAM reserve can raise the opening floor without an external loan.
+            const uint64_t start = tier.free_floor();
+            CHECK(start > ((uint64_t) s.vram_reserve_mib << 20));
+            CHECK(!tier.above_start_floor());
+            tier.set_free_floor((int64_t) (start >> 20) + 1);
+            CHECK(tier.above_start_floor());
+            tier.set_free_floor(-1);
+            CHECK(tier.free_floor() == start);
+            CHECK(!tier.above_start_floor());
             const int64_t full_slots = tier.slots();
             CHECK(full_slots >= (int64_t) kLayers * kSlots && full_slots <= (int64_t) kLayers * 12);
             auto verify_vram = [&](int64_t expect_slots) {
@@ -213,7 +222,8 @@ int main() {
             CHECK(tier.lookup(0, ids, n, lk, err));
             CHECK(tier.fetch(0, lk) == n - 1);
             if (n == 2) CHECK(tier.await_fetch(st, err));
-            CHECK(tier.await_reads(err));
+            float input[kDim] = {};
+            CHECK(tier.run_reading_cpu(0, input, lk, nullptr, nullptr, nullptr, h_rows, err));
             CHECK(lk.reading[n - 1] && !lk.dev[n - 1] && !tier.locate(0, ids[n - 1]).dev);
             CHECK(lk.host[n - 1] && !std::memcmp(lk.host[n - 1], data.data() + ids[n - 1] * blob, blob));
         }

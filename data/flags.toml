@@ -55,9 +55,9 @@ tokens-file.doc_in = "tokens"
 ple-io.flag = {value = "direct|ram", type = "string", default = "direct", models = ["qwen4exp", "deepseek41", "hy4flash"]}
 ple-io.help = "n-gram table reads. direct (default): 4 KiB SSD\nreads, the table stays out of the engine's memory; ram: mmap with the whole table locked in RAM at start"
 ple-io.doc = {type = "`direct`, `ram`", default = "`direct`", text = "Qwen4-35B-A3B, DeepSeek and Hy4-flash (the models with an n-gram table). `direct`: rows are read from the SSD in 4 KiB reads, so the table takes no RAM of its own; `ram`: the whole table is locked in RAM at start (in transparent huge pages where the system gives them), which reads its rows faster and takes the RAM. A rotational disk needs `ram`. On Linux the GPU driver holds the lock, so the process's locked-memory limit (`ulimit -l`, systemd `LimitMEMLOCK`) does not cap it."}
-ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["qwen4exp"]}
-ple-row-cache.help = "bounded cache of fetched rows, 90 B each (default {default}; 0 = off)"
-ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B. Bounded cache of fetched n-gram rows, 90 bytes each."}
+ple-row-cache.flag = {value = "N", type = "i64", default = 1048576, models = ["qwen4exp", "deepseek41"]}
+ple-row-cache.help = "bounded cache of fetched n-gram rows (default {default}; 0 = off)"
+ple-row-cache.doc = {type = "rows", default = "1048576 (`0` = off)", text = "Qwen4-35B-A3B and DeepSeek V4.1. Bounded cache of fetched n-gram rows with `--ple-io direct`. Row size depends on the pack. The index uses 8 bytes per slot up front; row data is allocated as the cache fills. `--ple-io ram` loads the table instead."}
 ple-inflight.flag = {value = "N", type = "int", default = 256, models = ["qwen4exp"]}
 ple-inflight.help = "outstanding SSD reads (default {default})"
 ple-inflight.doc = {type = "integer, at least 1", default = "256", text = "Qwen4-35B-A3B. Outstanding SSD reads of the n-gram table with `ple-io direct`."}
@@ -410,7 +410,7 @@ resident-experts.flag = {models = ["qwen4exp"]}
 resident-experts.help = "(the default with an expert profile) the low-RAM resident mode: --mmap-experts --resident-cpu-experts\nwith the copy page-locked when possible, the RAM floor left free (see\ndocs/running.md, Memory floors), plain mmap if it does not fit.  Same answers as --mmap-experts for the same placement.\nThe copy leaves --ram-reserve-mib free beside what the engine takes after it,\nand the OS file cache's floor while some experts stay in the file."
 resident-experts.doc = {type = "switch", default = "on with a profile", text = "Qwen3.8-Flash-Next and Qwen4-35B-A3B. Keep experts the GPU does not hold in page-locked RAM. Falls back to a file mapping when RAM is short."}
 resident-budget-gib.flag = {value = "N", type = "custom"}
-resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\na budget that would leave less than the RAM floor free is refused, naming\nthe largest safe value."
+resident-budget-gib.help = "the resident mode with at most N GiB of experts in RAM (hottest first;\nauto when not set: what fits);\nthe page-locked copy can be smaller to leave the RAM floor free."
 resident-budget-gib.doc = {type = "GiB", default = "auto", text = "At most N GiB of experts in RAM, hottest first."}
 diag-batch-check.flag = {by_hand = true}
 diag-batch-check.doc = {binary = "CLI", text = "With N sessions (2 or more: `--max-running N`) and a prompt: every session's windows alone from a fresh start against the same windows in company from a fresh start, bitwise. A control pass then runs the company pass again and must match it ([batched decoding](../architecture/batching.md)). On Qwen4-35B-A3B with a two-card split and the pipeline on, two more passes run. The staged pass must match the company pass bitwise. The overlapped pass must match each session's window run alone (measured on Qwen4-35B-A3B only)."}
@@ -674,6 +674,9 @@ min-free-vram-mib.doc = {type = "integer", default = "off", text = "Load an unlo
 reasoning-effort.flag = {type = "lower", choices = ["none", "low", "medium", "high", "xhigh", "max"], scope = "entry"}
 reasoning-effort.help = "default reasoning effort for requests that name none (no effort, thinking switch or budget); unset, the model's template decides"
 reasoning-effort.doc = {type = "`none`, `low`, `medium`, `high`, `xhigh` or `max`", default = "unset (the template's default)", text = "Reasoning effort for requests that name no effort, thinking switch or budget. See [sampling](sampling.md)."}
+terse.flag = {action = "switch", scope = "entry"}
+terse.help = "append the Qwen Sharp terse block to the prompt of a request that sets no chat_template_kwargs.terse (Qwen4)"
+terse.doc = {type = "switch", default = "off", text = "Append the Qwen Sharp terse block to the prompt of a request that sets no `chat_template_kwargs.terse`; a request's own value wins. Qwen4 only. See [sampling](sampling.md)."}
 reasoning-budget-tokens.flag = {value = "N", type = "budget", scope = "entry"}
 reasoning-budget-tokens.help = "default thinking budget for requests that leave reasoning_budget_tokens out (0 = none): at the budget the thinking is closed and the answer starts, so set it below the request's max_tokens"
 reasoning-budget-tokens.doc = {type = "integer", default = "`0`", text = "Thinking budget for requests that name none. A request's own value wins."}
@@ -719,7 +722,7 @@ cost-cache-hit.doc_in = "cost-cache-write"
 
 [bench]
 "-t".flag = {value = "LIST", type = "custom", section = "run"}
-"-t".help = "decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs struct.ids\nunder a matching JSON-array schema and passes --grammar on unless overridden); they\nalways run in that order, because draft state carries across requests: one fixture\nalone does not match a full run"
+"-t".help = "decode fixtures, any of conv,struct,prose,grammar (grammar is opt-in: runs conv.ids\nwith a multi-field JSON-object schema and --grammar on unless overridden); they\nalways run in that order, because draft state carries across requests: one fixture\nalone does not match a full run"
 "-t".doc = {default = "`conv,struct,prose`", text = "Decode fixtures, run in that order. `grammar` is opt-in: runs `conv.ids` under a multi-field JSON-object schema and passes `--grammar on` unless overridden."}
 "-p".flag = {value = "LIST", type = "custom", section = "run"}
 "-p".help = "prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)"

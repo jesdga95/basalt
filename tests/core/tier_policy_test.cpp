@@ -36,11 +36,7 @@ int main() {
     }
 
     // CPU-first split: the CPU keeps half (rounded up), the file-backed misses stay with it
-    CHECK(bus_count(0, 0) == 0);
-    CHECK(bus_count(1, 0) == 0);
-    CHECK(bus_count(2, 0) == 1);
-    CHECK(bus_count(3, 0) == 1);
-    CHECK(bus_count(4, 0) == 2);
+    for (int p = 0; p <= 16; ++p) CHECK(bus_count(p, 0) == p / 2);
     CHECK(bus_count(2, 1) == 1);
     CHECK(bus_count(1, 2) == 1);
     CHECK(bus_count(3, 3) == 3);
@@ -52,15 +48,7 @@ int main() {
         }
 
     // the second card's link: half the bus's misses, rounded down, whenever the bus takes at least two misses
-    CHECK(peer_bus_count(1, 0) == 0);
-    CHECK(peer_bus_count(2, 0) == 0);
-    CHECK(peer_bus_count(3, 0) == 0);
-    CHECK(peer_bus_count(4, 0) == 1);
-    CHECK(peer_bus_count(5, 0) == 1);
-    CHECK(peer_bus_count(6, 0) == 1);
-    CHECK(peer_bus_count(7, 0) == 1);
-    CHECK(peer_bus_count(8, 0) == 2);
-    CHECK(peer_bus_count(15, 0) == 3);
+    for (int p = 0; p <= 16; ++p) CHECK(peer_bus_count(p, 0) == p / 4);
     CHECK(peer_bus_count(3, 1) == 1);   // the file-backed miss and a pinned one on the CPU, two pinned on the bus
     CHECK(peer_bus_count(1, 3) == 0);
     for (int b = 0; b <= 24; ++b) {
@@ -272,6 +260,15 @@ int main() {
     {
         constexpr uint64_t one = 3000, per_off = 200, keep = 5000;
         constexpr int64_t n = 128;
+        CHECK(!staging_possible(n * per_off - 1, one, per_off, n));
+        CHECK(staging_possible(n * per_off, one, per_off, n));
+        CHECK(staging_possible(n * per_off, per_off, one, n));
+        CHECK(staging_possible(0, one, 0, n));
+        // With no room even for staging, the decode budget still holds ten homes per layer.
+        const auto h_decode = homes_beside(2199, 1200, 92, 0, 512);
+        CHECK(!staging_possible(2199, 92, 6, 512) && h_decode == 10);
+        CHECK(plan_homes(512, (int) h_decode, 0, 66, -1).file == 436);
+        CHECK(plan_homes(512, (int) h_decode, 0, 512, -1).main == 0);
         CHECK(homes_beside(100000, keep, one, 0, n) == slots_beside(100000, keep, one, n));
         CHECK(homes_beside(1000000, keep, one, one, n) == 0);
         CHECK(homes_beside(1000000, keep, one, per_off, 0) == 0);

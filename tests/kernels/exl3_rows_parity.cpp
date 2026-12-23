@@ -1,6 +1,6 @@
 // tests/kernels/exl3_rows_parity.cpp - bit-exact parity for single-band PAIR1 rows kernels:
 // exl3_pair_rows_v8_kernel (small-grid multi-rate fallback), exl3_pair_rows_v8_dev_kernel (device-planned),
-// and exl3_rows_kernel<0, N, NWARP> (single-rate multi-chunk / strided groups). Covers all 21 PAIR1 rates,
+// and exl3_rows_kernel<0, N, NWARP> (single-rate multi-chunk / strided groups). Covers all 25 PAIR1 rates,
 // NWARP = 4/5/8, nb < NWARP (empty warps), NARROW (nc <= 4), WIDE (nc = 5..8), multi-chunk (nc > 8),
 // empty groups, negative expert ids, extreme activation scales, double-precision CPU reference, and
 // width/position invariance.
@@ -34,7 +34,7 @@ namespace cpu = basalt::kernels::cpu;
 
 namespace {
 
-int pair_type(int n) { return cpu::kStqPairTypeBase + (n - cpu::kStqPairMinN) / 2; }
+int pair_type(int n) { return cpu::stq_pair_type_from_n(n); }
 
 void put_f16(uint8_t* p, float x) {
     uint32_t u;
@@ -440,9 +440,9 @@ int main() {
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
 
-    std::vector<int> all_21, all_21_rot;
-    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) all_21.push_back(n);
-    for (size_t i = 0; i < all_21.size(); ++i) all_21_rot.push_back(all_21[(i + 9) % all_21.size()]);
+    std::vector<int> all_25, all_25_rot;
+    for (int n = cpu::kStqPairMinN; n <= cpu::kStqPairMaxN; n += 2) all_25.push_back(n);
+    for (size_t i = 0; i < all_25.size(); ++i) all_25_rot.push_back(all_25[(i + 9) % all_25.size()]);
 
     const std::vector<CaseSpec> cases = {
         // DS41 geometry small-grid rows (ng <= 3 -> < 512 band-pair blocks on both GU and Down, NWARP=4/8)
@@ -450,9 +450,9 @@ int main() {
         {"ds41 small-grid high g=3", 5120, 2304, {46, 56, 64}, {48, 54, 62}, {4, 5, 9}, 0, false, false},
         {"ds41 small-grid empty+extreme", 5120, 2304, {32, 36, 52}, {36, 48, 64}, {0, 7, 13}, 2, true, false},
         {"ds41 single-expert multi-chunk", 5120, 2304, {36}, {48}, {24}, 0, false, false},
-        // Qwen4 geometry: all 21 rates on v8_dev (NWARP=4/5), empty group, neg expert id, grid striding
-        {"qwen4 all-21 v8_dev", 2560, 640, all_21, all_21_rot,
-         {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 5, 6, 7, 8, 3, 4, 6, 8, 12}, 0, false, false},
+        // Qwen4 geometry: all 25 rates on v8_dev (NWARP=4/5), empty group, neg expert id, grid striding
+        {"qwen4 all-25 v8_dev", 2560, 640, all_25, all_25_rot,
+         {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 2, 5, 6, 7, 8, 3, 4, 6, 8, 12, 2, 5, 7, 9, 0}, 0, false, false},
         {"qwen4 strided+neg-eid+extreme", 2560, 640, {24, 34, 42, 44, 56, 64}, {64, 56, 44, 42, 34, 24},
          {2, 0, 5, 8, 1, 9}, 3, true, true},
         // Minimal geometry (nb = 1 < NWARP): exercises b0 == b1 empty-warp paths on both NARROW and WIDE
