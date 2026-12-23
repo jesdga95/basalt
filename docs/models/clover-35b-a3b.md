@@ -37,3 +37,12 @@ On by default (`--spec` default 8, the most it takes; `--spec 0` turns it off).
 | Decode, prose | 63.4 | 73.3 | 57.7% | 3.48 |
 
 The `--spec 0` column is one run.
+
+The gain depends on how the request samples. 14 mixed prompts through `--serve`, `--kv int8`, one run each:
+
+| Request | `--spec 0`, tok/s | Drafting, tok/s |
+| --- | ---: | ---: |
+| greedy | 64 | 111 |
+| presence penalty 0.9, repetition penalty 1.05 | 61 | 90 |
+| temperature 1, top-k 20 | 64 | 88 |
+| both, the checkpoint's own settings | 62 | 69 |
