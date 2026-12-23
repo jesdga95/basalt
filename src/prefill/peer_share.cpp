@@ -140,10 +140,7 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
     }
     auto m = std::make_unique<Impl>();
     m->d = d;
-    m->stage.assign((size_t) d.stage_bufs, nullptr);
-    m->w_ptrs.assign((size_t) d.stage_bufs, nullptr);
-    m->ev_staged.assign((size_t) d.stage_bufs, nullptr);
-    m->ev_free.assign((size_t) d.stage_bufs, nullptr);
+    m->stage_count = d.stage_bufs;
     bool ok = true;
     std::vector<void*> pv, hv;
     {
