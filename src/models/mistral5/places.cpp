@@ -28,6 +28,11 @@ adapter::Places adapter_places(const Geometry& g) {
         const std::string n = std::to_string(b.mixer), gguf = "blk." + n + ".", port = "layers." + n + ".";
         const std::string release = "layers." + std::to_string(b.layer) + ".";
         p.list.resize((size_t) place_of(b.mixer + 1, At::Q));
+        const auto after = [&](At at, const char* tensor) {
+            Place& q = p.list[(size_t) place_of(b.mixer, at)];
+            q.in = q.out = E;
+            q.gguf = {{gguf + tensor + ".output", 0, 0, 0, 0, {}, {}}};
+        };
         const auto put = [&](At at, int in, int out, const char* tensor, std::vector<std::string> modules) -> Place& {
             Place& q = p.list[(size_t) place_of(b.mixer, at)];
             q.in = in;
@@ -39,6 +44,7 @@ adapter::Places adapter_places(const Geometry& g) {
         if (b.kind == Kind::Mlp) {
             put(At::Up, E, g.n_ff, "ffn_up", {release + "ffn.ffn.w1", port + "ffn.w1", port + "mlp.up_proj"});
             put(At::Down, g.n_ff, E, "ffn_down", {release + "ffn.ffn.w2", port + "ffn.w2", port + "mlp.down_proj"});
+            after(At::DownAfter, "ffn_down");
             continue;
         }
         const bool gdp = b.kind == Kind::Gdp;
@@ -49,6 +55,7 @@ adapter::Places adapter_places(const Geometry& g) {
         Place& k = mixer(At::K, E, gdp ? s.k_cols() : g.head_dim, "attn_k", "wk", "k_proj");
         Place& v = mixer(At::V, E, gdp ? s.v_cols() : g.head_dim, "attn_v", "wv", "v_proj");
         Place& out = mixer(At::Out, gdp ? s.out_cols() : qd, E, "attn_output", "wo", "o_proj");
+        after(At::OutAfter, "attn_output");
         if (gdp) {
             k.gguf[0].out = by_step(s, kGdpK);
             v.gguf[0].out = by_step(s, kGdpV);
@@ -68,6 +75,8 @@ adapter::Places adapter_places(const Geometry& g) {
                 {release + "routed_expert_down_proj", port + "ffn.routed_expert_down_proj", port + "mlp.fc1_latent_proj"});
             put(At::LatUp, g.n_latent, E, "ffn_latent_up",
                 {release + "routed_expert_up_proj", port + "ffn.routed_expert_up_proj", port + "mlp.fc2_latent_proj"});
+            after(At::DownAfter, "ffn_down_shexp");
+            after(At::LatUpAfter, "ffn_latent_up");
         }
         Place& stream = p.list[(size_t) place_of(b.mixer, At::Stream)];
         stream.kind = Place::Kind::Residual;

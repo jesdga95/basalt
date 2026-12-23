@@ -99,16 +99,19 @@ std::vector<Step> vector_steps(const Header& h, const File& file, const Places& 
         const auto at = residual.find(layer);
         require(at != residual.end(), shown(t.name) + ": the model takes no vector after this layer");
         const int width = places.list[(size_t) at->second].out;
-        require(t.dims.size() == 1 && t.dims[0] == (uint64_t) width,
-                shown(t.name) + ": made for another model (" + std::to_string(t.dims[0]) + " wide" +
-                    (t.dims.size() > 1 ? ", several directions" : "") + "; this model's is " + std::to_string(width) + ")");
+        require(t.dims.size() <= 2 && t.dims[0] == (uint64_t) width, shown(t.name) + ": made for another model (" + std::to_string(t.dims[0]) +
+                                                                         " wide; this model's is " + std::to_string(width) + ")");
+        const uint64_t several = t.dims.size() == 2 ? t.dims[1] : 1;
+        require(several == 1 || (mode == "project" && several <= (uint64_t) kMaxRank),
+                shown(t.name) + ": " + std::to_string(several) + " directions, which take mode=project and are at most " + std::to_string(kMaxRank));
         Step s;
         s.place = at->second;
         s.kind = mode == "add" ? Step::Kind::Add : Step::Kind::Project;
         s.rank = mode == "add" ? 0 : 1;
         s.a = t.mat;
         s.a.sj = 1;
-        steps.push_back(s);
+        s.a.count = (uint64_t) width;
+        for (uint64_t i = 0; i < several; ++i, s.a.offset += s.a.bytes()) steps.push_back(s);
     }
     return steps;
 }

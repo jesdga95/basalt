@@ -208,6 +208,7 @@ void Session::gdp(Work& w, const BlockWeights& b, int rows, bool window, bool xq
                   chunk ? prompt_->input_planes() : w.xq, chunk ? GdpCodes::MXFP8 : GdpCodes::Q8_1, stream_);
     mx8(w, b.gdp.out, nullptr, rows, w.upd);
     adapt(w, {{At::Out, w.upd}}, E, w.go, rows, w.ad_z);
+    adapt(w, {{At::OutAfter, w.upd}}, E, w.upd, rows, w.ad_z);
 }
 
 const SdsaCache& Session::seg_cache(const Seg& sg, int state) const {
@@ -324,6 +325,7 @@ void Session::sdsa(Work& w, const SdsaWeights& s, const SdsaCache& c, const floa
     }
     mx8(w, s.out, rows_f32 ? w.att : nullptr, rows, out);
     adapt(w, {{At::Out, out}}, g_.n_embd, w.att, rows, w.ad_z);
+    adapt(w, {{At::OutAfter, out}}, g_.n_embd, out, rows, w.ad_z);
 }
 
 // The routed experts of the rows' inputs `x` (normed) into `out`: the router, the latent projection, the experts on the
@@ -360,6 +362,7 @@ void Session::moe_finish(Work& w, const MoeWeights& mw, int rows, bool ring, flo
     latent_combine(w.ex_rows, w.rw, rows, k, LT, mw.lat_norm, g_.rms_eps, w.latn, stream_);
     bf16(w, mw.lat_up.w, E, LT, w.latn, rows, out, E);
     adapt(w, {{At::LatUp, out}}, E, w.latn, rows, w.ad_zr);
+    adapt(w, {{At::LatUpAfter, out}}, E, out, rows, w.ad_zr);
 }
 
 // A window's routed experts: the router, the latent projection and what leaves the card (the doorbell), then the card's own
@@ -478,6 +481,7 @@ void Session::body(Work& w, int rows, int head, int64_t keys, bool window, int o
             step({b.ffn.read, b.ffn_norm, nullptr, nullptr, prompt_->input_planes()}, {}, 1);
             prompt_->mlp(up, down, rows, w.upd, stream_);
         }
+        adapt(w, {{At::DownAfter, w.upd}}, E, w.upd, rows, w.ad_z);
     };
     const auto& blocks = m_.blocks();
     // The residual after a layer whose adapters steer it: the pending write goes in first.

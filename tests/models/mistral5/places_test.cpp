@@ -42,6 +42,9 @@ int main() {
           "a dense MLP belongs to the mixer before it");
     check(at(2, At::Up).out == 0 && at(2, At::Up).gguf.empty() && at(2, At::Stream).kind == basalt::adapter::Place::Kind::Residual,
           "a mixer alone has no MLP, and a residual");
+    check(at(3, At::DownAfter).in == 3072 && at(3, At::DownAfter).gguf[0].name == "blk.3.ffn_down_shexp.output" &&
+              at(1, At::DownAfter).gguf[0].name == "blk.1.ffn_down.output" && at(0, At::OutAfter).gguf[0].name == "blk.0.attn_output.output" &&
+              at(2, At::DownAfter).gguf.empty(), "the steps on the outputs that write the residual");
     int fused = 0;
     for (const At a : {At::Q, At::K, At::V}) {
         const auto& s = at(4, a).peft.back();

@@ -195,8 +195,10 @@ void fill(Factors& out, const Sum& sum, const Place& p) {
     const bool one = sum.steps.size() == 1;
     out.scale = 1.0f;
     const auto put = [](std::vector<uint8_t>& d, uint64_t i, float v) { std::memcpy(d.data() + i * 4, &v, 4); };
-    uint64_t r0 = 0;
+    uint64_t r0 = 0, first = 0;   // the step's first rank, and its file's
+    const Open* last = nullptr;
     for (const auto& [file, step] : sum.steps) {
+        if (file != last) first = r0, last = file;
         const Raw a(*file->file, step->a);
         const double user = file->scale;
         if (step->kind == Step::Kind::Add) {
@@ -213,6 +215,11 @@ void fill(Factors& out, const Sum& sum, const Place& p) {
                 const double v = a.at(j) / len;
                 put(out.a, r0 * in + j, (float) v);
                 put(out.b, r0 * rows + j, (float) (one ? -v : -v * s));
+            }
+            for (uint64_t r = first; r < r0; ++r) {   // a sum of projections is one only onto directions at right angles
+                double dot = 0;
+                for (uint64_t j = 0; j < rows; ++j) dot += (double) value(out.a.data(), Num::F32, r * in + j) * a.at(j) / len;
+                require(std::fabs(dot) < 1e-3, "direction." + std::to_string(p.layer) + ": its directions are not at right angles");
             }
             if (one) out.scale = (float) s;
         } else {

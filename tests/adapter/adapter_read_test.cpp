@@ -426,8 +426,21 @@ int main() {
         refused("more memory than there is", files(g), "MiB there is room for", 100);
         write(dir() / "zero.gguf", gguf({{"direction.2", {H}, Mat(H, 0.0)}}, {{"general.architecture", "controlvector"}}));
         refused("a direction of zeros", files((dir() / "zero.gguf").string(), 1.0f, -1, -1, "project"), "direction.2 is zero");
-        write(dir() / "streams.gguf", gguf({{"direction.2", {H, 4}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
-        refused("several directions a layer", files((dir() / "streams.gguf").string(), 1.0f, -1, -1, "add"), "several directions");
+        Mat across = d;   // a second one across the first, half as long
+        across.resize(2 * H, 0.0);
+        across[H] = (float) (d[1] / 2), across[H + 1] = (float) (-d[0] / 2);
+        const double l2 = across[H] * across[H] + across[H + 1] * across[H + 1];
+        write(dir() / "two.gguf", gguf({{"direction.2", {H, 2}, across}}, {{"general.architecture", "controlvector"}}));
+        ok = ad::read(files((dir() / "two.gguf").string(), 1.0f, -1, -1, "project"), places, 1 << 20, p, err) && p.at.size() == 1 && p.at[0].rank == 2;
+        if (ok) {
+            const Mat got = product(p.at[0], places.list[kResidual]);
+            for (size_t j = 0; j < H; ++j)
+                for (size_t i = 0; i < H; ++i) ok &= std::fabs(got[j * H + i] + d[j] * d[i] / 2.0 + across[H + j] * across[H + i] / std::sqrt(l2)) < 1e-6;
+        }
+        check(ok, "project: two directions, each by its own length");
+        refused("two directions to add", files((dir() / "two.gguf").string(), 1.0f, -1, -1, "add"), "take mode=project");
+        write(dir() / "skew.gguf", gguf({{"direction.2", {H, 4}, random(4, H)}}, {{"general.architecture", "controlvector"}}));
+        refused("directions that lean on each other", files((dir() / "skew.gguf").string(), 0.1f, -1, -1, "project"), "not at right angles");
     }
 
     // ---- 3. refusals
