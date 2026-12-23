@@ -84,11 +84,7 @@ OWN_PAGE_ROUTES = {
     "/api/salty/propose": "a config change can be proposed",
     "/api/salty/save": "the config can be changed",
     **CONFIG_ROUTES,
-    "/api/model-catalog/download": "a pack can be downloaded",
-    "/api/model-catalog/download/pause": "a download can be paused",
-    "/api/model-catalog/download/resume": "a paused download can be resumed",
-    "/api/model-catalog/download/cancel": "a download can be cancelled",
-    "/api/model-catalog/dir": "the model folder can be changed",
+    **PRIVATE_PAGE_ROUTES,
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -471,8 +467,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                 if rid is not None and data is None:
                     return self._json(404, {"error": {"message": "request not found"}})
                 return self._json(200, data)
-            if path in ("/api/model-catalog", "/api/model-catalog/downloads"):
-                return self._private_get(path)
+            if path in ("/api/model-catalog", "/api/model-catalog/downloads"): return self._private_get(path)
             if path == "/metrics":
                 if self._authorized():
                     qs = parse_qs(urlsplit(self.path).query)
