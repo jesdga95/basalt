@@ -8,7 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -45,6 +47,19 @@ int main() {
     check(basalt::platform::file_size(path, sz) && sz == total, "file_size of a regular file");
     check(!basalt::platform::file_size(path + ".missing", sz), "file_size of a missing file fails");
     check(!basalt::platform::file_size(basalt::platform::temp_dir(), sz), "file_size of a directory fails");
+    {
+        const std::string link = path + ".link";
+        std::remove(link.c_str());
+        std::error_code ec;
+        std::filesystem::create_symlink(path, link, ec);
+        if (ec) {
+            std::printf("mapped_file: no symbolic link here (%s), file_size of a link skipped\n", ec.message().c_str());
+        } else {
+            sz = 0;
+            check(basalt::platform::file_size(link, sz) && sz == total, "file_size of a symbolic link is its target's");
+            std::remove(link.c_str());
+        }
+    }
 
     std::string err;
     {   // the pages of a view come back together: a hole between two ranges, an unaligned one, and an empty list

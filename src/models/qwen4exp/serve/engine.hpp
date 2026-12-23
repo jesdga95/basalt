@@ -745,7 +745,9 @@ private:
     basalt::core::SessionState& stage_state(size_t k, int b);   ///< slot b's state on stage k of a layer split (0: the main card)
     bool stage_regions(size_t k, int b, std::vector<basalt::core::DeviceRegion>& out, std::string& e);
     bool cards_idle(const char* what, std::string& e);
-    bool zero_slot(int b, std::string& e);
+    bool privatize_slot(int b, int64_t pos, std::string& e, bool trim_tail = false);
+    bool drop_shared_slot(int b, std::string& e);
+    bool zero_slot(int b, std::string& e, int64_t keep_cells = -1);
     basalt::model::Result slot_kv_back(int b, int64_t positions);
     void slot_kv_trim(int b, int64_t positions);
     bool trims_due() const;
@@ -777,6 +779,7 @@ private:
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self = nullptr);
     bool read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e);
+    bool read_back(int b, int64_t positions, std::string& e);   // the cells a prompt read writes; false with kv_short: no room
     bool read_pause(std::string& e);   // between two chunks: the loan back and the slot's view let go, the read still open
     bool read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;

@@ -253,6 +253,9 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
     const int E = g.n_embd;
     const int64_t qd = (int64_t) g.n_head * g.hd, kd = (int64_t) g.n_kv * g.hd, QG = 2 * qd + 2 * kd, F = g.n_ff;
     bk::PdlScope pdl(m.pack().has_stq, true);
+    // The attention output is spent before the MLP writes its rows. Share that space on the first card
+    // of a pipelined split so tmp_ can hold the previous chunk's tap sum throughout the next chunk.
+    float* const out = l0 == 0 && m.has_drafter() && split_ahead(m.pack(), m.cut(), true) ? mlp_ : tmp_;
     // a layer's attention input, its norm on the card of the layer before (model.cpp): the next layer's at a layer's end
     const auto attn_input = [&](int l) {
         if (mx8 || m.layer(l).stq_qgkv.blob) stq_rms_norm_f32(x_, m.layer(l).attn_norm, g.rms_eps, rows, E, tmp_, st);
@@ -298,24 +301,36 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+        const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);
+        if (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
+            if (stage == SplitStage::Slabs) {
+                // The first card may be holding a tap sum in tmp_. Only it can borrow wb_:
+                // on the second card that buffer holds taps awaiting projection.
+                if (l0 == 0 && wb_) {
+                    a.stage_k = wb_;
+                    a.stage_bytes = std::min(stage_bytes_, (size_t) E * E * sizeof(*wb_));
+                }
+                // Each card needs its packed down input only in the feed-forward step that follows.
+                a.stage_state = a4d_;
+                a.stage_state_bytes = fp4d::act_bytes(kChunk, F);
+            }
         }
         attn_prompt(a, rows, st);
         if (mx8) {
             mx::quantize_tokens(att_, rows, qd, qd, mxa_, st);
             mx::Product p = one(w.o, mxa_);
-            p.dst = tmp_, p.ld_dst = E;
+            p.dst = out, p.ld_dst = E;
             mx::run(p, st);
         } else if (w.stq_o.blob) {
-            stq_prompt_gemm(dense_of(w.stq_o), att_, false, tmp_, E, rows, stq_, st);
+            stq_prompt_gemm(dense_of(w.stq_o), att_, false, out, E, rows, stq_, st);
         } else {
             fp4d::quantize(att_, rows, qd, qd, a4_, gs_, st);
-            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, tmp_, E, false, st);
+            fp4d::product(w.o.w, w.o.scale, E, qd, a4_, gs_, rows, out, E, false, st);
         }
-        add_norm(x_, tmp_, w.post_attn, g.post_eps, rows, E, st);
+        add_norm(x_, out, w.post_attn, g.post_eps, rows, E, st);
         if (mx8) {   // the SwiGLU of gate and up fused into their product, its fp16 rows rounded again for down
             stq_rms_norm_f32(x_, w.ffn_norm, g.rms_eps, rows, E, tmp_, st);
             mx::quantize_tokens(tmp_, rows, E, E, mxa_, st);
