@@ -533,6 +533,9 @@ class MuseGlimmer(Dialect):
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
+    def session_date(self):
+        return ("current_date", datetime.now().strftime("%Y-%m-%d"))
+
     def effort_level(self, level):
         """The frontend's level as the template takes it: low, medium and high are its own, max is its xhigh; a number
         is the level of the nearest reasoning strength (8, 32, 256, 512)."""
