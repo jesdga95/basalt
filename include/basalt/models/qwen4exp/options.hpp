@@ -15,6 +15,9 @@ struct Options : CommonOptions {
     bool wide_lookup(bool df_on) const {
         return df_on && suffix_draft > 0 && gpus.mode == basalt::program::GpuMode::One && kv_disk.empty() && !kv_resident;
     }
+    bool budget_wide_lookup(bool df_on) const {
+        return serve && batch <= 1 && expert_cache <= 0 && spec_given && wide_lookup(df_on);
+    }
     /// The verifier rows decided by cache_size, or 0 before sizing.
     int window_rows = 0;
     /// The VRAM the start's batch-window graphs may take (Engine::warm_batch_graphs), decided with window_rows from what

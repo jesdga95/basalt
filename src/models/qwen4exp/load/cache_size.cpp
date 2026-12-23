@@ -190,6 +190,7 @@ int cache_size(Context& context) {
         la.serve = o.serve;
         la.one_card = stages.empty();
         la.slot0_is_solo = slot0_is_solo;
+        la.wide_lookup = o.budget_wide_lookup(*context.df_on);
         la.mtp = *context.mtp_on;
         la.prompt_reads = o.prefill_chunk > 0;
         la.window_slots = slot_windows ? (int) bslot_ss[0].size() : 0;
@@ -205,8 +206,7 @@ int cache_size(Context& context) {
         const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + (int64_t) (bare.held() + bare.first) + gs_b;
         const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
         const int rows = auto_window_rows(o.batch, o.spec, K, batch_windows, multi_gpu, (int64_t) free_b - fixed,
-                                          (int64_t) expert_total_bytes, window_b, peer_room_bytes,
-                                          o.serve && o.spec_given && o.wide_lookup(*context.df_on));
+                                          (int64_t) expert_total_bytes, window_b, peer_room_bytes, la.wide_lookup);
         o.window_rows = rows;
         // Keep the sessions and drafter in step with a verifier narrowed for VRAM.
         if (o.batch <= 1 && rows < want) {
