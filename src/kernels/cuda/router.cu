@@ -26,6 +26,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cmath>
 #include <stdexcept>
 #include <type_traits>
@@ -708,16 +709,30 @@ router_select_warp_kernel(const float* __restrict__ logits, const float* __restr
 }
 
 int sm_count() {
-    static int sms[64] = {};
+    static std::atomic<int> sms[64];
     int dev = 0;
-    cudaGetDevice(&dev);
-    dev &= 63;
-    if (sms[dev] == 0) {
-        int v = 0;
-        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
-        sms[dev] = v > 0 ? v : 1;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 1;
     }
-    return sms[dev];
+    if (dev < 0) return 1;
+    if (dev >= 64) {
+        int v = 0;
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) {
+            (void) cudaGetLastError();
+            return 1;
+        }
+        return v;
+    }
+    int v = sms[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        if (cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || v <= 0) {
+            (void) cudaGetLastError();
+            return 1;
+        }
+        sms[dev].store(v, std::memory_order_relaxed);
+    }
+    return v;
 }
 
 // The gate rows' blocks of the register-cached path for `nt` tokens in groups of `group`: a prompt's table; a batch window's (at
