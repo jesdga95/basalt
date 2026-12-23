@@ -57,7 +57,7 @@ class SessionDates:
 
 def session_date_kw(store: SessionDates, dialect, kw: dict, req: dict, session, *, pin: bool = True):
     """(`kw`, commit): the template kwargs with the date the template writes, and the call that pins it once the
-    prompt has rendered — None when nothing should be stored. The resolved date is passed on for every render, so
+    engine has the prompt — None when nothing should be stored. The resolved date is passed on for every render, so
     a render that crosses midnight keeps the date the request read. An explicit non-null `chat_template_kwargs`
     date wins and becomes the session's pin; without one, a session renders its pinned date and a request with no
     session renders today's. A preview (`pin=False`) resolves the same way and stores none. A dialect with no
