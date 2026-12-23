@@ -793,18 +793,19 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
 }
 
 namespace {
-// The decode stream step's launch: a block a row; BF16 wire over P2P, FP32 wire over host memory.
+// The decode stream step's launch: a block a row, `vecs` float4 a thread; BF16 wire over P2P, FP32 wire over host memory.
+template <int kVec>
 void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p, cudaStream_t cs) {
     const bool multi = rows > 1, u2 = a.update2 != nullptr;
-    const dim3 g((unsigned) rows), b((unsigned) (a.width >> 2));
+    const dim3 g((unsigned) rows), b((unsigned) (a.width >> 2) / (unsigned) kVec);
     auto go = [&](auto wc) {
         constexpr int w = decltype(wc)::value;
-        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, a, sa);
-        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, a, sa);
-        else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false>, g, b, 0, cs, a, sa);
-        else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true>, g, b, 0, cs, a, sa);
-        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
-        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
+        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false, kVec>, g, b, 0, cs, a, sa);
+        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true, kVec>, g, b, 0, cs, a, sa);
+        else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false, kVec>, g, b, 0, cs, a, sa);
+        else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true, kVec>, g, b, 0, cs, a, sa);
+        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false, kVec>, g, b, 0, cs, a, sa);
+        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true, kVec>, g, b, 0, cs, a, sa);
     };
     if (p2p) go(std::integral_constant<int, kWireBF16>{});
     else go(std::integral_constant<int, kWireF32>{});
@@ -826,7 +827,7 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         bf16 = bf16 || reads[j].out_bf16 != nullptr || reads[j].out_mx != nullptr || reads[j].out == nullptr;
     }
     if (!al) throw std::runtime_error("mistral5 tp_ar_stream_step: 16-byte alignment required");
-    const bool fast = !bf16 && (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
+    const bool fast = !bf16 && fused_row_vecs(width) > 0 && rows <= kBatchCap &&
                       (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
         if (update2) tp_add_allreduce_f32(update, update2, const_cast<float*>(update), rows * width, sync, stream);
@@ -836,7 +837,8 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
     }
     TpStepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
-    launch_ar_step(a, sync_args(sync), rows, sync.link == TpLink::P2P, cs);
+    if (fused_row_vecs(width) == 1) launch_ar_step<1>(a, sync_args(sync), rows, sync.link == TpLink::P2P, cs);
+    else launch_ar_step<2>(a, sync_args(sync), rows, sync.link == TpLink::P2P, cs);
     check("tp_ar_stream_step");
 }
 
@@ -927,8 +929,7 @@ void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const 
         throw std::runtime_error("mistral5 tp_mtp_ffn_ar_norm: width % 4 and 16-byte alignment required");
     need_sync(sync, "tp_mtp_ffn_ar_norm");
     cudaStream_t cs = (cudaStream_t) stream;
-    const bool fast = (width % 128) == 0 && width <= 4096 && rows <= kBatchCap &&
-                      (int64_t) rows * width <= sync.max_f32_elems;
+    const bool fast = fused_row_vecs(width) > 0 && rows <= kBatchCap && (int64_t) rows * width <= sync.max_f32_elems;
     if (!fast) {
         tp_add_allreduce_f32(a, b, out, rows * width, sync, stream);
         add(out, res, out, (int64_t) rows * width, stream);
@@ -936,16 +937,17 @@ void tp_mtp_ffn_ar_norm(const float* a, const float* b, const float* res, const 
         if (out_q) bk::native_quantize_q8_1(out, out_q, width, rows, stream);
         return;
     }
-    const dim3 grid((unsigned) rows), thr((unsigned) (width >> 2));
-    if (rows == 1)
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<false, true>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
-    else if (sync.link == TpLink::P2P)
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<true, true>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
-    else
-        bk::launch_pdl(tp_mtp_ffn_ar_norm_kernel<true, false>, grid, thr, 0, cs, a, b, res, norm, eps, width, out,
-                       out_q, sync_args(sync));
+    const int vecs = fused_row_vecs(width);
+    const dim3 grid((unsigned) rows), thr((unsigned) (width >> 2) / (unsigned) vecs);
+    auto go = [&](auto vc) {
+        constexpr int v = decltype(vc)::value;
+        const auto kern = rows == 1                    ? tp_mtp_ffn_ar_norm_kernel<false, true, v>
+                          : sync.link == TpLink::P2P ? tp_mtp_ffn_ar_norm_kernel<true, true, v>
+                                                     : tp_mtp_ffn_ar_norm_kernel<true, false, v>;
+        bk::launch_pdl(kern, grid, thr, 0, cs, a, b, res, norm, eps, width, out, out_q, sync_args(sync));
+    };
+    if (vecs == 1) go(std::integral_constant<int, 1>{});
+    else go(std::integral_constant<int, 2>{});
     check("tp_mtp_ffn_ar_norm");
 }
 
