@@ -2,6 +2,7 @@
 // per-card CUDA graphs for decode and batch windows, and concurrent sharded prompt chunks.
 #include "models/museglimmer/session_internal.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/kernels/tp_rows.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
@@ -134,9 +135,7 @@ bool TensorShared::init(const MuseGlimmerModel& m, int rows, std::string& err) {
     }
 
     const InboxLayout L = inbox_layout(tile, E);
-    int fwd = 0, back = 0;   // (tensor_open enabled the pair)
-    const bool p2p = cudaDeviceCanAccessPeer(&fwd, devs[0], devs[1]) == cudaSuccess &&
-                     cudaDeviceCanAccessPeer(&back, devs[1], devs[0]) == cudaSuccess && fwd && back;
+    const bool p2p = core::can_access_peer(devs[0], devs[1]) && core::can_access_peer(devs[1], devs[0]);
     constexpr size_t kErrBytes = 128;
     if (cudaHostAlloc(&host_slab, kErrBytes + (p2p ? 0 : 2 * L.total), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();

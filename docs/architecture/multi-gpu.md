@@ -185,8 +185,10 @@ boundaries: `n_embd`, the local query width (`(n_head / 2) * hd`) and the local 
 multiples of 256 for the prompt products; other shapes are refused. Decode windows capture one graph per card (a tree draft's
 verification over both halves) and exchange partial sums as BF16; prompt chunks run two at a time over sharded W4A4
 projections and exchange partial sums as int8 rows with a BF16 scale per 32 values. With CUDA peer access both ways each
-card writes into the other card's VRAM; otherwise both inboxes are in mapped page-locked memory. The embedding, head, final
-norm and drafter stay on the main card; the image encoder runs there. Its output is not bitwise against one card.
+card writes into the other card's VRAM; otherwise both inboxes are in mapped page-locked memory. At the start it copies test
+data over each pair's direct link first; a pair that returns wrong data is named in a warning and uses host memory. The
+embedding, head, final norm and drafter stay on the main card; the image encoder runs there. Its output is not bitwise against
+one card.
 
 ## Which model runs what
 
