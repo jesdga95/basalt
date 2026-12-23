@@ -330,6 +330,9 @@ public:
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
     /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
     virtual void set_control_vector(bool on) { (void) on; }
+    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors).
+    /// Returns false when a configured external input cannot be identified and disk caching must stay off.
+    virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
@@ -502,8 +505,8 @@ public:
     virtual int64_t disk_row_cells() const { return 1; }
     /// The routed experts of decode so far: `lookups` the main card or the CPU served, `hits` the main card's share of
     /// those, `offloaded` what a bus copy or another card served, `files` those of `lookups`
-    /// read from the file.
-    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0; };
+    /// read from the file, `peer` the part of `offloaded` a second card held (the rest crossed a bus).
+    struct ExpertCounts { int64_t hits = 0, lookups = 0, offloaded = 0, files = 0, peer = 0; };
     virtual ExpertCounts expert_counts() const { return {}; }
     /// The experts each GPU holds now (CUDA ordinal, slots, their VRAM bytes); empty without routed experts.
     struct CardExperts { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
