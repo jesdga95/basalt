@@ -23,7 +23,7 @@ Several models share one server. A request's `model` field picks one, and one is
 - `engine`: applies to every model that takes it. An entry's own value wins. Here both models have a 32 GiB disk
   budget. Flash Next inherits the 16 GiB [write queue](../running.md#conversations-on-disk---conversation-cache-disk-mib)
   limit and DeepSeek overrides it with 4 GiB.
-- `server`: shared by the whole server: `host`, `port`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
+- `server`: shared by the whole server: `host`, `port`, `listen-fd`, `web-host`, `web-port`, `allowed-host`, `cors-origin`,
   `image-url-host`, `image-dir`, `image-remote-only`, `max-payload-mib`, `model-cache-mib`, `max-loaded-models`, `max-queue`,
   `queue-timeout`, `lazy`, `open`, `debug`, `request-lines`.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `max-running`, `kv-pool`, `idle-sleep`,
@@ -137,6 +137,9 @@ waits are in one queue, first come first served:
   (`rate_limit_error` or `overloaded_error`). The console prints `[server] queue    full: ...` or `[server] queue    timeout: ...`.
 - `/v1/status` and `/metrics` show `queue_limits` (the limits, the requests waiting, and the requests each limit answered), and the
   Prometheus output `basalt_queue_refused_total{reason="full"|"timeout"}`.
+
+When a request forces a tool call, thinking and making the call count as one turn even with both limits off.
+Later requests can use other free slots, but cannot take that turn's place between the two passes.
 
 ## What a swap keeps
 

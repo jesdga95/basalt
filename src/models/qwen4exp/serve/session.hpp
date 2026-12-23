@@ -34,6 +34,7 @@ public:
         const int w = prefill_window_rows();
         return 2 * (int64_t) (w > 0 ? w : kBetweenRows);
     }
+    int64_t prompt_checkpoint_rows() const override;
     bool prefill_mixed_images() const override { return !e_.mrope_host.empty(); }
     int prefill_mixed_chunk_rows() const override { return (int) std::max<int64_t>(e_.o.prefill_chunk, 0); }
     basalt::model::Result prepare() override;
