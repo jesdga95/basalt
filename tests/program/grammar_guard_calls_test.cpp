@@ -1,5 +1,5 @@
 // tests/program/grammar_guard_calls_test.cpp - grammar_guard_test cases: a form with call_start (Muse Glimmer), whose calls are
-// held from their message's start whatever slip the opening tag would take. A framing token is never text there, while the
+// held from their message's start whatever slip the opening tag would take, and whose messages all name their recipient. A framing token is never text there, while the
 // same characters spelled out in ordinary tokens are (CPU only).
 #include "grammar_guard_fixture.hpp"
 
@@ -94,27 +94,41 @@ void guard_calls_cases() {
     const Text call = cat({kOpen, kName, {"fact"}, kParam, {"plan"}, kDone});
     const Text value = cat({kFact, kOpen, kName, {"fact"}, kParam, {"plan"}});   // in a parameter's value
 
-    // whole calls: with an address, without one, after text, and a second one in a message of its own
+    // a message names its recipient: the reply's first one and every later one
+    CHECK(refused(kMsg) == 0 && refused(cat({{"plan"}, kMsg})) == 1);
+    CHECK(refused(cat({kUser, {"plan"}, kNext, kMsg})) == 7);
+    CHECK(refused(cat({kUser, {"plan"}, kMsg, {"plan"}, kNext, kUser, {"plan"}, kEnd})) == -1);
+    {
+        Guard g = guard();
+        const auto v = ids(kMsg);
+        CHECK(g.scan(v.data(), 1, 0) == 0);
+        Draws d{{id(" to=")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id(" to="));
+        CHECK(!d.allows(id("<|message|>")) && d.allows(id(" to=")) && d.allows(id("plan")));
+    }
+
+    // whole calls: in the tool's message, in another one, after text, and a second one in a message of its own
     CHECK(refused(cat({kFact, call, kEnd})) == -1);
-    CHECK(refused(cat({kMsg, call, kEnd})) == -1);
-    CHECK(refused(cat({kMsg, {"\n"}, call, kEnd})) == -1);
-    CHECK(refused(cat({kMsg, {"plan"}, kMsg, call, kEnd})) == -1);
-    CHECK(refused(cat({kMsg, {"plan"}, call, kEnd})) == -1);
+    CHECK(refused(cat({kUser, call, kEnd})) == -1);
+    CHECK(refused(cat({kUser, {"\n"}, call, kEnd})) == -1);
+    CHECK(refused(cat({kUser, {"plan"}, kMsg, call, kEnd})) == -1);
+    CHECK(refused(cat({kUser, {"plan"}, call, kEnd})) == -1);
     CHECK(refused(cat({kFact, call, kNext, kFact, call, kEnd})) == -1);
     CHECK(refused(cat({kUser, {"plan"}, kFact, call, kEnd})) == -1);   // a header with no <|eom|><|start|> before it
 
     // a tag that breaks off: the framing token or the next word right after `<atem`
-    CHECK(refused(cat({kMsg, {"<", "atem"}, kMsg})) == 3);
-    CHECK(refused(cat({kMsg, {"<", "atem", "function"}})) == 3);
-    CHECK(refused(cat({kMsg, {"<", "atem", ":", "invoke"}})) == 4);     // the block's own tag comes first
-    CHECK(refused(cat({kMsg, {"plan", "<", "atem"}, kMsg})) == 4);      // in the middle of a text
-    CHECK(refused(cat({kMsg, {"<", "atempo"}})) == 2);
+    CHECK(refused(cat({kUser, {"<", "atem"}, kMsg})) == 5);
+    CHECK(refused(cat({kUser, {"<", "atem", "function"}})) == 5);
+    CHECK(refused(cat({kUser, {"<", "atem", ":", "invoke"}})) == 6);     // the block's own tag comes first
+    CHECK(refused(cat({kUser, {"plan", "<", "atem"}, kMsg})) == 6);      // in the middle of a text
+    CHECK(refused(cat({kUser, {"<", "atempo"}})) == 4);
 
     // a message to a tool is that tool's call
     CHECK(refused(cat({kFact, {"plan"}})) == 3);
     CHECK(refused(cat({kFact, {"<", "atem", ":", "parameter"}})) == 6);
     CHECK(refused(cat({kFact, kOpen, kName, {"ping"}})) == (int) (kFact.size() + kOpen.size() + kName.size()));
-    CHECK(refused(cat({kMsg, kOpen, kName, {"ping"}})) == -1);
+    CHECK(refused(cat({kUser, kOpen, kName, {"ping"}})) == -1);
 
     // no framing token inside a value; its characters spelled out are text there, and so are other tags
     for (const char* t : {"<|message|>", "<|eom|>", "<|start|>", "<|eot|>"}) CHECK(refused(cat({value, {t}})) == (int) value.size());
@@ -125,24 +139,24 @@ void guard_calls_cases() {
     CHECK(refused(cat({kUser, {"plan", "<", "atem"}, kQuoted, {"plan"}, kEnd})) == -1);
     CHECK(refused(cat({kUser, {"plan", " to=", "fact"}, kQuoted, {"plan"}, kEnd})) == -1);
     CHECK(refused(cat({{" to=", "self"}, kMsg, {"plan"}, kNext, kUser, {"plan"}, kEnd})) == -1);
-    CHECK(refused(cat({kMsg, {"plan"}, kEnd})) == -1);
+    CHECK(refused(cat({kUser, {"plan"}, kEnd})) == -1);
 
     // the draw after a refused framing token takes the tag's next characters; in a text only that token is ruled out
-    for (const Text& lead : {cat({kMsg, {"<", "atem"}}), cat({kMsg, {"plan", "<", "atem"}})}) {
+    for (const Text& lead : {cat({kUser, {"<", "atem"}}), cat({kUser, {"plan", "<", "atem"}})}) {
         Guard g = guard();
         const auto v = ids(cat({lead, kMsg}));
         CHECK(g.scan(v.data(), (int) v.size(), 0) == (int) v.size() - 1);
         Draws d{{id(":")}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id(":"));
-        CHECK(!d.allows(id("<|message|>")) && d.allows(id(":")) && d.allows(id("plan")) == (lead.size() == 4));
+        CHECK(!d.allows(id("<|message|>")) && d.allows(id(":")) && d.allows(id("plan")) == (lead.size() == 6));
         const auto rest = ids({"function", "_calls", ">", "\n"});
         CHECK(g.scan(rest.data(), (int) rest.size(), 0) == -1);
     }
     {   // a message's first characters: only the token that would leave the tag is ruled out
         Guard g = guard();
-        const auto v = ids({"<|message|>", "<", "atempo"});
-        CHECK(g.scan(v.data(), 3, 0) == 2);
+        const auto v = ids({" to=", "user", "<|message|>", "<", "atempo"});
+        CHECK(g.scan(v.data(), 5, 0) == 4);
         Draws d{{id("plan")}, {}, {}};
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("plan"));

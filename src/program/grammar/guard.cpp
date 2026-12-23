@@ -161,6 +161,14 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     state_.after_header = n_prompt > 0 && prompt[n_prompt - 1] == pv_.block_header;
     has_grammar_ = (bool) rg.grammar;
     hold_calls_ = has_grammar_ && !tool_form().call_start.empty() && pv_.header_end >= 0 && !call_names_.empty();
+    header_open_ = -1;
+    if (hold_calls_) {
+        size_t last = 0;
+        for (int32_t t : pv_.framing)
+            if (const size_t at = tool_form().call_join.rfind(pv_.vocab->bytes(t)); at != std::string::npos && at >= last) header_open_ = t, last = at;
+        // the reply starts in its first message's header, right after the prompt's <start>role
+        for (size_t i = n_prompt; i-- > 0 && !state_.header && prompt[i] != pv_.header_end;) state_.header = prompt[i] == header_open_;
+    }
     if (!rg.grammar) {
         if (!ban_think_) return true;
         state_.blocks = state_.thinking = false;
@@ -265,6 +273,7 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
     const bool framing = is_framing(token);
     if (s.st.active()) return framing && takes_text(s.st) ? Hold::refused : Hold::pass;
     if (token == pv_.header_end) {
+        if (s.header && s.said.find(skip_blank(form.call_head)) == std::string::npos) return Hold::refused;   // no recipient yet
         if (std::string_view(s.said).ends_with(form.call_start)) return Hold::refused;   // the tag broke off
         const std::string* name = addressed(s.said, call_names_);
         return name && s.st.start(form.call_head + *name + form.call_join_end) ? Hold::started : Hold::pass;
@@ -280,6 +289,7 @@ void Guard::note_said(State& s, int32_t token, const std::string& b) const {
     if (s.st.active() || is_framing(token)) {
         s.said.clear();
         s.opens = !s.st.active() && token == pv_.header_end;
+        s.header = !s.st.active() && token == header_open_;
         return;
     }
     constexpr size_t kKeep = 256;   // a header's recipient or call_start: a tool's name is at most 64 characters in the APIs
@@ -294,12 +304,13 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
     const bool text = state_.st.active() && takes_text(state_.st);
     const bool cut = !state_.st.active() && std::string_view(state_.said).ends_with(start);
     const bool opens = !state_.st.active() && state_.opens;
-    if (!text && !cut && !opens) return;
+    const bool unnamed = !state_.st.active() && state_.header && state_.said.find(skip_blank(tool_form().call_head)) == std::string::npos;
+    if (!text && !cut && !opens && !unnamed) return;
     if (bits != mask_bits_.data()) mask_bits_.assign(bits, bits + n_words);
     const auto forbid = [&](size_t t) { mask_bits_[t >> 5] &= ~(1u << (unsigned) (t & 31u)); };
     if (text)
         for (int32_t t : pv_.framing) forbid((size_t) t);
-    if (cut) forbid((size_t) pv_.header_end);
+    if (cut || unnamed) forbid((size_t) pv_.header_end);
     if (opens) {
         const std::string body(skip_blank(state_.said));
         for (size_t t = 0; t < pv_.vocab->size(); ++t) {
