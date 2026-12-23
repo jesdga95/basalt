@@ -464,11 +464,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     const bool exact_ram = any_per_expert && homes_.ram > 0 && homes_.file == 0;
     uint64_t est_ram_bytes = exact_ram ? cold_ram_bytes(homes_.main + homes_.peer)
                                        : (uint64_t) (homes_.ram + (ram_moves() ? 1 : 0)) * one_each_ram;
+    for (int l = 0; exact_ram && ram_moves() && l < n_layers_; ++l)
+        if (!has_per_expert(l)) est_ram_bytes += s_.layers[(size_t) l].blob_bytes;   // a uniform layer keeps its free place
     const bool may_swap_homes = exact_ram && homes_.main > 0 && peers_.empty() && !split_stage() && !s_.diag_tier_frozen;
     uint64_t swap_ram_bytes = est_ram_bytes, swap_ram_room = 0;
     if (may_swap_homes) {
         for (int l = 0; l < n_layers_; ++l)
-            for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
+            if (has_per_expert(l))
+                for (const uint64_t b : swap_sizes(l)) swap_ram_bytes += b;
         swap_ram_room = core::ram_tier_room(ram_avail_for(usable, main_homes), plan_extra + tier_extra, true);
         if (s_.resident_budget > 0) swap_ram_room = std::min(swap_ram_room, s_.resident_budget);
         home_swaps_ = swap_ram_bytes > est_ram_bytes && swap_ram_bytes <= swap_ram_room;
