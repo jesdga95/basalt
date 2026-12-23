@@ -42,7 +42,13 @@ template <class T> std::vector<T> host(const T* p, size_t n) {
     std::vector<T> h(n); if (n > 0) ck(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
     return h;
 }
-uint32_t host_order_key(float f) { uint32_t u = 0; std::memcpy(&u, &f, 4); return (u & 0x80000000u) ? ~u : (u | 0x80000000u); }
+// order_key's order (sdsa_topk.cuh): every NaN below -inf, then -inf .. -0 < +0 .. +inf.
+uint32_t host_order_key(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return 0u;
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
 float host_e4m3(uint8_t c) {
     const int s = c >> 7, e = (c >> 3) & 15, m = c & 7;
     const double v = e == 0 ? m / 8.0 * std::ldexp(1.0, -6) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
@@ -913,7 +919,7 @@ int main(int argc, char** argv) {
     else if (screen_keys > 0) bench_idx_select_screened(st, 8, screen_keys);
     else if (screen_only) {
         test_idx_select_screened(st, 4); test_idx_select_screened(st, 8);
-        test_idx_select_retry(st, 4); test_idx_select_retry(st, 8);
+        test_idx_select_retry(st, 4); test_idx_select_retry(st, 8); test_idx_topk_special(st);
         if (do_bench) { bench_idx_select_screened(st, 8); bench_idx_select_screened(st, 4); }
     }
     else if (wide_only) { test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, do_bench, 8); }
@@ -923,7 +929,7 @@ int main(int argc, char** argv) {
         test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, false, 8);
         test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st);
         test_idx_select_screened(st, 4); test_idx_select_screened(st, 8);
-        test_idx_select_retry(st, 4); test_idx_select_retry(st, 8); test_idx_topk_mixed_depth(st);
+        test_idx_select_retry(st, 4); test_idx_select_retry(st, 8); test_idx_topk_special(st); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_and_q8_parity(st, 2 * kSdsaHeadTile); test_attend_head_tiles(st);
         test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
