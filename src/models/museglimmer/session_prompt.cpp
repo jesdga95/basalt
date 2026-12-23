@@ -32,14 +32,18 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     int windows = 0;
     for (int t0 = 0; t0 < r.n_tokens;) {
         // Drain a chunk already started on the first card, but never start another after a stop.
-        const bool halt = r.stop && r.stop();
-        if (halt && !staged) break;
+        const bool stop = r.stop && r.stop();
+        if (stop && !staged) break;
         const int64_t at = r.pos + t0;
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         if ((at + n - 1) % kChunk >= kRows && m_.tensor()) {   // every prompt-path piece from here
             try {
                 t0 += tensor_read(r, t0);
             } catch (const std::exception& e) {
+                if (pipeline) {
+                    cudaStreamSynchronize(ps);
+                    split_sync();
+                }
                 return {model::Status::Error, std::string("museglimmer: the prompt: ") + e.what()};
             }
             if (!check(err)) return {model::Status::Error, "museglimmer: " + err};
@@ -50,7 +54,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             const bool drafted = ds_ && draft_reaches(*ds_, at, n, end);
             const bool kv_only = at + n < end;
             const int left = r.n_tokens - t0 - n;
-            const int next = pipeline && !halt && left > kRows ? std::min(kChunk, left) : 0;
+            const int next = pipeline && !stop && left > kRows ? std::min(kChunk, left) : 0;
             try {
                 if (m_.cut().split())
                     split_prompt(r.tokens + t0, nullptr, n, at, drafted, kv_only, staged, next,
@@ -90,7 +94,7 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             cudaStreamSynchronize(stream_);
             r.progress(t0);
         }
-        if (halt) break;
+        if (stop) break;
     }
     if (!settled()) return {model::Status::Error, "museglimmer: the prompt failed"};
     stale_ = false;

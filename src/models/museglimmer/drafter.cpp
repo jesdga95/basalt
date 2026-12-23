@@ -8,7 +8,6 @@
 #include "models/museglimmer/split_run.hpp"
 
 #include <cmath>
-#include <stdexcept>
 
 namespace basalt::models::museglimmer {
 namespace {
@@ -51,8 +50,7 @@ void PromptPath::finish_taps(const PromptPath& other, int dev, int rows, cudaStr
     const size_t bytes = (size_t) rows * m_->geo().n_embd * sizeof(uint16_t);
     for (int j = 0; j < kTaps; ++j) {
         if (kTapLayers[j] < m_->cut().begin(1)) continue;
-        if (cudaMemcpyPeerAsync(dact_, m_->device(), other.saved_tap(j), dev, bytes, st) != cudaSuccess)
-            throw std::runtime_error("cannot return the split prompt's taps");
+        split_check(cudaMemcpyPeerAsync(dact_, m_->device(), other.saved_tap(j), dev, bytes, st), "cudaMemcpyPeerAsync");
         project_tap(j, rows, tmp_, st);
     }
 }

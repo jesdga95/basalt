@@ -225,8 +225,9 @@ Model-specific peer behaviour worth knowing when extending:
   state on its card.
 - **Muse Glimmer** split: each card runs its layers after the preceding card's CUDA event. The fp32 residual and bf16
   attention input cross in mapped page-locked memory. A final graph on the main card handles the head and any returning
-  drafter taps. A prompt chunk or picture runs each card's prompt path in turn. For a two-card NVFP4 text prompt, the main card can start the next chunk as soon as the
-  second has taken its input. A stop drains that chunk and reports the completed rows. Its window products plan by the main card's SM count and a later card's prompt products run the
+  drafter taps. For a two-card NVFP4 text prompt, the main card can start the next chunk once the second has taken
+  the current input. A stop drains the started chunk and reports the completed rows. Other prompts and pictures run
+  each card's prompt path in turn. Window products plan by the main card's SM count and later prompt products run the
   main card's cuBLAS algorithm (the 5060 Ti's own choice differs for short chunks), so the split is bitwise against one card
   without a flag. Prompts are read between the windows, not beside them. The drafter stays on the main card: a tap on a
   later card's layer comes back with the window's rows (or, in a prompt chunk, to the main card's prompt path) and runs

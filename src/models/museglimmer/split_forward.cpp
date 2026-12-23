@@ -272,9 +272,9 @@ void Session::split_prompt(const int32_t* tokens, const float* pic, int n, int64
         }
         if (next) {
             // The main card can reuse its rows once the second has read them, before it runs its layers.
-            if (cudaEventRecord(cd.done, cd.stream) != cudaSuccess) throw std::runtime_error("split hand-off event failed");
+            split_check(cudaEventRecord(cd.done, cd.stream), "cudaEventRecord");
             const core::OnDevice primary(before.dev);
-            if (cudaStreamWaitEvent(stream_, cd.done, 0) != cudaSuccess) throw std::runtime_error("split hand-off wait failed");
+            split_check(cudaStreamWaitEvent(stream_, cd.done, 0), "cudaStreamWaitEvent");
         }
         p.forward(m_.cut().begin(c), m_.cut().end(c), n, pos0, pos, caches_, cd.stream, false, taps, kv_only);
         prev = &p;

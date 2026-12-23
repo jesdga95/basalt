@@ -278,6 +278,12 @@ int main() {
             const uint64_t taken = fixed_w + layers_w + (c_idx == 0 ? extra_drop : 0);
             free_out = g2.cards[(size_t) c_idx].free > taken ? g2.cards[(size_t) c_idx].free - taken : 0;
             const auto sh = kv_floor_shape(mp, KvType::I8, kCtx, 1, false, kRows, kGran, l0, l1, c_idx == 0);
+            const uint64_t floor_need = sh.plan.conv(kCtx);
+            const uint64_t floor_floor = c_idx == 0 ? pool_fixed_bytes(mp.geo, false) : 0;
+            if (floor_need <= floor_floor) {
+                check(false, c_idx == 0 ? "card 0 KV floor exceeds its fixed region" : "card 1 KV floor is positive");
+                return false;
+            }
             const uint64_t own = (c_idx == 0 ? attach_scr : later_scr) + kCardSlack;
             const uint64_t spare = c_idx == 0 ? reserve : kSplitMargin;
             need_out = own + spare + sh.plan.conv(kCtx);
@@ -385,8 +391,11 @@ int main() {
     cut.first[1] = 50;
     check(split_ahead(pack, cut, true), "no later taps");
     pack.has_stq = true;
-    check(!split_ahead(pack, cut, true), "the normed inputs retain their space");
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "STQ keeps its normed inputs");
     pack.has_stq = false;
+    pack.mx8 = true;
+    check(!split_ahead(pack, cut, true) && !split_ahead(pack, cut, false), "MXFP8 keeps its normed inputs");
+    pack.mx8 = false;
     check(!split_ahead(pack, one, false), "no overlap on one card");
     cut.devices[1] = 0;
     check(!split_ahead(pack, cut, false), "no overlap on a repeated device");
@@ -489,9 +498,10 @@ int main() {
             add("ffn_gate_up", 2 * 19968, 6656);
             add("ffn_down", 6656, 19968);
         }
-        using basalt::core::cuda_malloc_bytes;   // a matrix takes whole allocations, a cache starts at a 16-byte offset
-        const uint64_t expected_layer = cuda_malloc_bytes(mx8_bytes(8704, 6656)) + cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
-                                        cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) + cuda_malloc_bytes(mx8_bytes(6656, 19968));
+        const uint64_t expected_layer = basalt::core::cuda_malloc_bytes(mx8_bytes(8704, 6656)) +
+                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 4096)) +
+                                        basalt::core::cuda_malloc_bytes(mx8_bytes(2 * 19968, 6656)) +
+                                        basalt::core::cuda_malloc_bytes(mx8_bytes(6656, 19968));
         const basalt::model::SplitSpec s8 = split_spec_of(p8, 8192, KvType::I8, c, 0, 0, kSplitMargin);
         const uint64_t gcell = ((uint64_t) kv_cell_bytes(KvType::I8, 2, 128) + 15) & ~(uint64_t) 15;
         check(s8.layer[3] == expected_layer + 2 * gcell * 8192, "an 8-bit global layer: its four MXFP8 matrices and its cells");
