@@ -709,7 +709,6 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     la.serve = o.serve;
     la.one_card = !split;
     la.slot0_is_solo = o.batch > 0 && !split;
-    la.wide_lookup = o.budget_wide_lookup(k.dflash2);
     la.mtp = mtp_on;
     la.prompt_reads = r.prefill_chunk > 0;
     la.window_slots = slot_windows ? sessions : 0;
@@ -721,6 +720,7 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     const auto window_b = [&la](int rows) -> int64_t { return (int64_t) generate::window_bytes(la, rows); };
     const generate::LateBytes bare = generate::late_bytes(la, 0, 0, false);
     const int64_t fixed = (int64_t) c.reserve + (int64_t) (bare.held() + bare.first);
+    la.plan_lookup(o.budget_wide_lookup(k.dflash2), sizing_free - fixed - (int64_t) experts_bytes);
     const int auto_rows = generate::auto_window_rows(o.batch, spec, g.n_expert_used, batch_windows, split, sizing_free - fixed,
                                                      (int64_t) experts_bytes, window_b, 0, la.wide_lookup);
     const int explicit_rows =

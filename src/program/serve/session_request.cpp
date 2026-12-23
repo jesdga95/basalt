@@ -67,14 +67,19 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     };
     const int most = rows(copy_cap), series_rows = rows(series_cap);
     if (most < 2) return;
-    if (series_rows > neural) {
-        const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
-        const int series = runtime_.series_window(*rt_.sfx, (size_t) produced_n, series_rows, sbuf_.data(), drafts_.data(), n_draft_, fields);
-        if (series > 0) {
-            T = series + 1;
-            from_sfx = true;
-            return;
+    const int extra = req_sp.greedy && !constrained && runtime_.o.batch <= 1
+        ? rt_.session().solo_series_rows({windows, windows, draft_offered, draft_accepted}) : 0;
+    const bool fields = runtime_.req_imgs.empty() && req_logprobs < 0 && !script_guard.on && !req_bias_present;
+    const int series = runtime_.propose_series(*rt_.sfx, (size_t) produced_n, neural, most, series_rows, extra, available,
+                                               sbuf_, drafts_.data(), n_draft_, fields);
+    if (series > 0) {
+        T = series + 1;
+        if ((size_t) T > window.size()) {
+            window.resize(T);
+            outv.resize(T);
         }
+        from_sfx = true;
+        return;
     }
     const int k = rt_.sfx->propose(most - 1, sbuf_.data());
     sfx_match = rt_.sfx->last_match();

@@ -223,11 +223,12 @@ out of pinned memory during startup, Basalt tries to move the full tables to the
 NVFP4 pack) and retries the failed allocation once. The table values stay the same. It is
 much faster than the MTP on structured output (nearly every draft kept, over 7 tokens a window) and a little slower on prose.
 
-With DFlash 2 on one GPU, one slot and the KV cache in VRAM, `--spec 32` lets the model verify up to 32 rows from
-suffix lookups during greedy, unconstrained decoding. The default is 8. Automatic cache sizing keeps all experts on the
-card when they fit. If some already spill to RAM, wider windows can use up to 1/16 of the VRAM available for
-the expert cache at eight rows. This can speed up repetitive output but slow down conversation as fewer experts
-stay on the card. The engine narrows the window when memory is tight.
+With DFlash 2 on one GPU, one slot and the KV cache in VRAM, `--spec 32` allows wider greedy, unconstrained
+lookups. The default is 8. Automatic sizing keeps all experts on the card when they fit. If experts already spill
+to RAM, ordinary windows stay at eight rows. The engine reserves space for one additional width in multiples
+of eight, using at most 1/16 of the available expert cache. It captures that graph on first use, after sustained
+high draft acceptance and a complete series proposal. Repetitive output can benefit, but the wider buffers can
+still slow conversation by leaving fewer experts on the card.
 
 ## Speed
 

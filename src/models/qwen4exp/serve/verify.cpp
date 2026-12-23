@@ -209,6 +209,9 @@ int Engine::init_verify() {
     // still use the segmented kernels, whose per-slot bound is independent of the solo width.
     const int segment = std::min(o.spec, basalt::kernels::kSegMaxT);
     const int single = o.batch > 1 && !wide_lookup() ? segment : std::min(o.spec, basalt::kernels::kVerifySegMaxT);
+    // A partial automatic cache can provision a larger arena than its ordinary DFlash windows.
+    if (df_on && o.batch <= 1 && o.window_rows > single && single == basalt::kernels::kGlueMaxT)
+        ver.enable_series();
     // Borrow rows already provisioned for batch decode. Keep the MTP buffers and ordinary windows at --spec.
     using basalt::program::GpuMode;
     if (o.serve && o.batch > 1 && mtp_on && !dm_on && !df_on && o.suffix_draft > 0 &&

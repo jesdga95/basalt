@@ -54,7 +54,9 @@ int main() {
     check(solo(1, 32, base + 16 * 96 * MiB - 1, 18 * GiB) == 24, "one byte short steps down a tile");
     check(solo(1, 32, base + 16 * 32 * MiB - 1, 18 * GiB) == 8, "no extra tile fits a tight cache");
     check(solo(1, 32, base + 18 * GiB, 18 * GiB) == 8, "never evict the first expert for a wider lookup");
-    check(solo(1, 18, 11 * GiB, 18 * GiB) == 18, "keep a requested width between tiles");
+    check(solo(1, 15, 11 * GiB, 18 * GiB) == 8, "no additional tile below sixteen rows");
+    check(solo(1, 18, 25 * GiB, 18 * GiB) == 18, "a resident cache still honors intermediate widths");
+    check(solo(1, 18, 11 * GiB, 18 * GiB) == 16, "a borrowed series uses only whole tiles");
     check(auto_window_rows(1, 32, 10, false, false, 20 * GiB, 74 * GiB, wb, 0, o.budget_wide_lookup(false)) == 8,
           "Flash-Next MTP keeps its partial-cache bound");
     o.expert_cache = 6400;

@@ -170,7 +170,10 @@ int main() {
         solo.window_slots = 1;
         const auto base = generate::window_bytes(solo, 8);
         const auto wide = generate::window_bytes(solo, 32);
-        solo.wide_lookup = true;
+        solo.plan_lookup(true, base - 1);
+        check(generate::window_bytes(solo, 32) == wide + 2 * models::qwen4exp::serve::kBatchGraphBytes,
+              "a partial cache reserves one series graph per solo set");
+        solo.plan_lookup(true, base);
         check(generate::window_bytes(solo, 8) == base, "the first tile is in the solo graph allowance");
         check(generate::window_bytes(solo, 32) == wide + 2 * 24 * models::qwen4exp::serve::kBatchGraphBytes,
               "both solo sets charge the extra lookup widths");

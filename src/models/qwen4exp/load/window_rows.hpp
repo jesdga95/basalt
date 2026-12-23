@@ -19,13 +19,20 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
                             int64_t peer_expert_bytes = 0, bool wide_lookup = false) {
     using namespace basalt::kernels;
     const int want = verify_window_rows(batch, spec);
+    const int dm_cap = std::min(kVerifyDmMaxRows, (int) (kDmCap / std::max<int64_t>(1, k_routed)));
     if (batch <= 1 && !multi_gpu) {
         if (want <= kGlueMaxT) return want;
         // A peer's tier counts towards full residency. Only a one-card lookup can trade cache for rows.
-        int64_t room = avail_bytes + peer_expert_bytes - expert_total_bytes;
+        const int64_t room = avail_bytes + peer_expert_bytes - expert_total_bytes;
         if (wide_lookup) {
             const int64_t base = (int64_t) window_b(kGlueMaxT);
-            if (room < base && avail_bytes > base) room = base + partial_window_budget(avail_bytes - base);
+            if (room < base) {
+                const int64_t budget = partial_window_budget(avail_bytes - base);
+                const int cap = std::min(want, dm_cap);
+                for (int r = cap / kGlueMaxT * kGlueMaxT; r > kGlueMaxT; r -= kGlueMaxT)
+                    if ((int64_t) window_b(r) - base <= budget) return r;
+                return kGlueMaxT;
+            }
         }
         if ((int64_t) window_b(want) <= room) return want;
         // Try whole glue tiles below the request, including 24 between 32 and 16.
@@ -39,7 +46,6 @@ inline int auto_window_rows(int batch, int spec, int64_t k_routed, bool batch_wi
         if (avail_bytes - (int64_t) window_b(r) >= expert_total_bytes) return r;
     if (avail_bytes - (int64_t) window_b(min_floor) >= expert_total_bytes) return min_floor;
     if (!batch_windows || multi_gpu || spec <= 1) return min_floor;
-    const int dm_cap = std::min(kVerifyDmMaxRows, (int) (kDmCap / (std::max)((int64_t) 1, k_routed)));
     const int dm_want = std::min(want, std::max(1, batch) * spec);
     const int target = std::min(dm_want, std::max(min_floor, dm_cap));
     const int64_t base_b = (int64_t) window_b(min_floor);
