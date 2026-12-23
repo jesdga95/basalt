@@ -69,10 +69,9 @@ size_t Session::running_bytes() const {
 }
 
 // A checkpoint is each card's rings as they lie, its layers side by side in a cell: over other cards the same number of bytes
-// is another order. One card's has no words, as every file before there were any.
+// is another order. One card's is a cut nowhere: a file without words may be a split's from before there were any.
 std::string Session::state_layout() const {
     if (m_.tensor()) return "rings halves";
-    if (m_.cards() < 2) return {};
     std::string s = "rings cut";
     for (int c = 1; c < m_.cut().cards(); ++c) s += " " + std::to_string(m_.cut().begin(c));
     return s;
