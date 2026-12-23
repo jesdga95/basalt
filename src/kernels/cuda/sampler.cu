@@ -236,6 +236,9 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         } else if (split == 2 && k <= kSortSpan) {
             sampler_sort_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
                                                                   scratch, done, out, query, n_query, qprob);
+        } else if (split == 2 && k <= kSelMax) {
+            sampler_sort64_kernel<<<grid, kSortWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
+                                                                    scratch, done, out, query, n_query, qprob);
         } else if (split >= 1) {
             sampler_fused_kernel<8, 16><<<grid, 512, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
                                                               scratch, done, out, query, n_query, qprob);
@@ -262,7 +265,7 @@ bool sample_rows_supported(const SamplerParams* host, int n_rows, int n_vocab, v
     for (int t = 0; t < n_rows; ++t) {
         const SamplerParams& p = host[t];
         if (p.greedy || p.temperature <= 0.0f) continue;
-        if (sampled_k(p.top_k, n_vocab) > kSortSpan || p.n_drawn > 1) return false;
+        if (sampled_k(p.top_k, n_vocab) > kSelMax || p.n_drawn > 1) return false;
     }
     return true;
 }
@@ -305,9 +308,21 @@ void sample_rows_sorted(const float* logits, int n_rows, int n_vocab, const int*
         basalt::log::error("basalt", "sample_rows_sorted: no scratch");
         std::exit(1);
     }
+    int max_k = 0;
+    for (int t = 0; t < n_rows; ++t) {
+        const SamplerParams& p = host_params[t];
+        if (p.greedy || p.temperature <= 0.0f) continue;
+        const int rk = sampled_k(p.top_k, n_vocab);
+        if (rk > max_k) max_k = rk;
+    }
     SamplerParams unused;
-    sampler_sort_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSortWarps * 32, 0, cs>>>(
-        logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
+    if (max_k <= kSortSpan) {
+        sampler_sort_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSortWarps * 32, 0, cs>>>(
+            logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
+    } else {
+        sampler_sort64_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_rows), kSortWarps * 32, 0, cs>>>(
+            logits, n_vocab, history, history_len, unused, 0, n_blocks, scratch, done, out, nullptr, 0, nullptr, d_params);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "sample_rows_sorted launch: %s", cudaGetErrorString(e));

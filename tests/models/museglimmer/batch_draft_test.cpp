@@ -149,12 +149,15 @@ int main(int argc, char** argv) {
         check(marked && tids[0] == ids[i][0],
               "slot " + std::to_string(i) + " alone offers a tree of " + std::to_string(kDrafts) + " marked nodes led by its path's first draft");
     }
-    // Fill all 64 rows, then vary the offsets and mix in a sampled request. Even with one greedy draw over
-    // the whole head each slot must retain its own last row for a logprob query and a later redraw.
+    // Fill all 64 rows, then vary the offsets, mix in a sampled request, run an all-sampled mixed top_k (20/64)
+    // batch through sample_rows_sorted, and transition back to greedy. Every slot must match its lone twin bit-for-bit.
     kernels::SamplerParams sampled;
     sampled.temperature = 0.6f;
     sampled.seed = 37;
-    for (int pass = 0; pass < 3; ++pass) {
+    kernels::SamplerParams sampled_k[2];
+    sampled_k[0].temperature = 0.8f; sampled_k[0].top_k = 64; sampled_k[0].top_p = 0.95f; sampled_k[0].seed = 101;
+    sampled_k[1].temperature = 0.7f; sampled_k[1].top_k = 20; sampled_k[1].top_p = 0.95f; sampled_k[1].seed = 202;
+    for (int pass = 0; pass < 5; ++pass) {
         int32_t rows[2 * kSlots][16] = {};
         for (int i = 0; i < 2 * kSlots; ++i) {
             w[i] = {};
@@ -164,6 +167,7 @@ int main(int argc, char** argv) {
             w[i].pos = pos[i];
             w[i].row_tokens = rows[i];
             if (pass == 2 && i % kSlots == 1) w[i].sampling = &sampled;
+            if (pass == 3) w[i].sampling = &sampled_k[i % 2];
             pos[i] += w[i].n_tokens;
         }
         need(s[0]->decode_batch(s.data(), w, kSlots), "draw batch");
@@ -179,9 +183,11 @@ int main(int argc, char** argv) {
                 need(s[(size_t) t]->row_logprobs(last, 1, rows[t] + last, 0, lp[k]), "last logprob");
             }
             check(lp[0][0] == lp[1][0], "slot keeps the last pick's logprob");
-            int32_t redraw = -1;
-            need(s[(size_t) i]->resample_row(last, nullptr, nullptr, redraw), "redraw");
-            check(redraw == rows[i][last], "slot redraws the same last pick");
+            if (pass != 3 || last == 0) {   // resample_row uses counter 0; multi-row sampled slots used counter + last
+                int32_t redraw = -1;
+                need(s[(size_t) i]->resample_row(last, nullptr, nullptr, redraw), "redraw");
+                check(redraw == rows[i][last], "slot redraws the same last pick");
+            }
         }
     }
     std::printf("%s\n", g_failures ? "FAILED" : "all ok");
