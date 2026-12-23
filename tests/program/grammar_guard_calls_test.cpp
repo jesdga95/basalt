@@ -52,6 +52,7 @@ ToolForm atem_form() {
     f.param_mid_text = f.param_mid_value = "\">";
     f.param_close = "</atem:parameter>\n";
     f.text_end = "</atem:parameter>";
+    f.text_never = {"</atemp", "</atemi", "</atemf"};
     f.trigger = "<atem:function_calls>";
     f.call_head = " to=";
     f.call_join = "<|eom|><|start|>assistant to=";
@@ -133,6 +134,22 @@ void guard_calls_cases() {
     // no framing token inside a value; its characters spelled out are text there, and so are other tags
     for (const char* t : {"<|message|>", "<|eom|>", "<|start|>", "<|eot|>"}) CHECK(refused(cat({value, {t}})) == (int) value.size());
     CHECK(refused(cat({value, kQuoted, {"<", "atem", ":", "invoke", ">"}, kDone, kEnd})) == -1);
+
+    // a closing tag that would lose its colon in a value: only the tag as it should be goes on, or text that is no tag
+    const int in_value = (int) value.size();
+    CHECK(refused(cat({value, {"</", "atem", "parameter", ">"}})) == in_value + 2);
+    CHECK(refused(cat({value, {"</", "atem", "invoke", ">"}})) == in_value + 2);
+    CHECK(refused(cat({value, {"</", "atem", "function"}})) == in_value + 2);
+    CHECK(refused(cat({value, {"</", "atem", "</", "atem", "parameter"}})) == in_value + 4);
+    CHECK(refused(cat({value, {"</", "atem", " ", "q", "<", "atem", "parameter", ">", "</", "atem", ":", "invoke", ">"}, kDone, kEnd})) == -1);
+    {
+        Guard g = guard();
+        const auto v = ids(cat({value, {"</", "atem", "parameter"}}));
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == in_value + 2);
+        Draws d{{id("parameter"), id(":")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id(":"));
+    }
 
     // text is free: an answer, a thought, quoted tags and headers
     CHECK(refused(cat({kUser, {"plan", " ", "<", "atem", " ", "q"}, kEnd})) == -1);
