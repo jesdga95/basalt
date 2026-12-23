@@ -51,7 +51,9 @@ void SessionRequest::lookup_window(int& T, bool& from_sfx, int& sfx_match) {
     if (!rt_.sfx || first_window || (ppl != nullptr && req_ppl_force == 0)) return;
     const int64_t room = most_rows();
     const int neural = (int) std::min<int64_t>(max_window(), room);
-    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, max_lookup_window(),
+    // a replay's buffers hold a verify window (decode_loop), so its copies widen no further
+    const int widest = ppl != nullptr ? std::min(max_lookup_window(), max_verify_window()) : max_lookup_window();
+    const int most = basalt::spec::SuffixDrafter::lookup_rows(neural, widest,
         std::min<int64_t>(room, max_new - produced_n), req_sp.greedy, ppl != nullptr || (gguard && gguard->on()), copied_);
     if (most < 2) return;
     if (most > neural) {

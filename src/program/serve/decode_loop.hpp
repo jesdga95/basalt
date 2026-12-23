@@ -63,7 +63,8 @@ Flow Request::decode_loop(B& b) {
         bool from_sfx = false;
         int sfx_match = 0;
         if constexpr (kSpec) b.lookup_window(T, from_sfx, sfx_match);
-        if (ppl_forced) T = (int) std::min<int64_t>(T, ppl->end() - p);   // a lookup window ends at the base's last token too
+        // a lookup window ends at the base's last token too, and with the buffers a replay is judged in
+        if (ppl_forced) T = (int) std::min({(int64_t) T, (int64_t) window.size(), ppl->end() - p});
         const bool timed_round = !first_window;
         const bool first_win = first_window;   // the gap warning's exclusion: the first window of this request (it is cleared below)
         const Clock::time_point round0 = Clock::now();

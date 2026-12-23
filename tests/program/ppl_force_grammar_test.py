@@ -18,7 +18,7 @@ from ppl_gate import read_base
 
 
 def request(proc, prompt, count, keys):
-    """The request's picks, and the decode windows it took (DONE's last field)."""
+    """The request's picks, and the decode windows it took (DONE's last field but one)."""
     proc.stdin.write(f"GEN {count} {keys} {','.join(map(str, prompt))}\n")
     proc.stdin.flush()
     tokens = []
@@ -26,7 +26,7 @@ def request(proc, prompt, count, keys):
         if line.startswith("T "):
             tokens.append(int(line.split()[1]))
         elif line.startswith("DONE"):
-            return tokens, int(line.split()[-1])
+            return tokens, int(line.split()[-2])
         elif line.startswith("ERR"):
             raise RuntimeError(line.strip())
     raise RuntimeError("engine exited during request")
