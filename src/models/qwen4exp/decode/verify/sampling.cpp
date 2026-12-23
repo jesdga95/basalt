@@ -1,4 +1,6 @@
+#include "basalt/adapter/bank.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/adapters.hpp"
 #include "common.hpp"
 #include "expert_plan.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
@@ -23,8 +25,13 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+bool Verifier::head_adapted() const {
+    return last_batch_ && adapted_ && g_->adapters->touches(models::qwen4exp::head_place(*g_));
+}
+
 int Verifier::head_keep() const {
     using namespace basalt::kernels;
+    if (head_adapted()) return 0;
     if (!head_sampling_) return 1;   // the recorded greedy pick only
     if (sampling_.logit_bias != nullptr) return 0;
     if (hist_d_ != nullptr && sampling_.penalty_last_n > 0 &&
@@ -94,6 +101,7 @@ bool Verifier::head_exact_again() const {
 
 bool Verifier::exact_head_rows(int T, std::string& err) {
     using namespace basalt::kernels;
+    if (head_adapted()) return true;   // exact as recorded, and the head alone has not the adapter's step
     if (head_screened_) {
         if (head_exact_again()) return true;
         err = "verify head: the exact pass failed";

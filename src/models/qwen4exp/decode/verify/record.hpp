@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -38,6 +39,13 @@ struct Verifier::WindowRecorder {
     void adapt(int64_t l, std::initializer_list<AdStep> places, const float* x, int64_t in, int region, cudaStream_t on, int t0 = 0,
                int rows = 0);
     bool touched(int64_t l, basalt::models::qwen4exp::Proj at) const;
+    /// The residual streams change after layer l (a vector's layer), so its write is not left to the next read.
+    bool steered(int64_t l) const { return kernels::cvec().covers(l) || touched(l, basalt::models::qwen4exp::Proj::Stream); }
+    /// What changes them; `write`: the layer's own write first.
+    void steer(int64_t l, bool write);
+    bool touched_place(int place) const;
+    void adapt_embedding();   // emb_ [T][N]
+    void adapt_head();        // head_logits_ from head_mixed_
     /// The routed experts of one launch: the plan it ran and the scratch and rows it wrote. `tile`: the tile kernels' type, 0 the
     /// grouped ones, whose layout is `L`.
     void adapt_experts(int64_t l, int tile, const kernels::NativeExpertLayout& L, const int32_t* start, const int32_t* groups,

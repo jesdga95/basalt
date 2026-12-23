@@ -300,7 +300,7 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, int64_t k, int m
     ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
     if (g.adapter_rank > 0) {
         ad_ = b.take<int32_t>(T); ad_y_ = b.take<float>(T * ZV); ad_ab_ = b.take<float>(2 * T * HV);
-        for (float*& z : ad_z_) z = b.take<float>(basalt::kernels::adapter::scratch_floats(2, (int64_t) T, g.adapter_rank));
+        for (float*& z : ad_z_) z = b.take<float>(basalt::kernels::adapter::scratch_floats((int) HC, (int64_t) T, g.adapter_rank));
     }
     {
         const auto& lay = basalt::kernels::cpu::expert_layout();

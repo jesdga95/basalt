@@ -62,6 +62,7 @@ if(BUILD_TESTING)
   endforeach()
   # an adapter's places in a Qwen4-Exp model, and what a start without one takes
   add_executable(qwen4exp_adapters_test tests/models/qwen4exp/adapters_test.cpp)
+  target_include_directories(qwen4exp_adapters_test PRIVATE src)
   target_link_libraries(qwen4exp_adapters_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
   basalt_embed_manifest(qwen4exp_adapters_test)
   basalt_cpu_test(NAME qwen4exp_adapters_test COMMAND qwen4exp_adapters_test)

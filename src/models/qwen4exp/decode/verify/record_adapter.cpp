@@ -4,13 +4,42 @@
 #include "basalt/adapter/bank.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/cvec.hpp"
+#include "basalt/models/qwen4exp/kernels/gr.hpp"
 
 namespace basalt::core {
 using basalt::models::qwen4exp::Proj;
 using basalt::models::qwen4exp::adapter_place;
 
-bool Verifier::WindowRecorder::touched(int64_t l, Proj at) const {
-    return adapted && g.adapters->touches(adapter_place(l, at));
+bool Verifier::WindowRecorder::touched_place(int place) const { return adapted && g.adapters->touches(place); }
+bool Verifier::WindowRecorder::touched(int64_t l, Proj at) const { return touched_place(adapter_place(l, at)); }
+
+void Verifier::WindowRecorder::steer(int64_t l, bool write) {
+    if (kernels::cvec().covers(l)) {
+        kernels::cvec_apply(Rt(0), l, T, HC * N, write ? v_.bo_ : nullptr, write ? N : 0, write ? v_.inj2_ : nullptr, write ? HC : 0, write, cs);
+        return;
+    }
+    const int place = adapter_place(l, Proj::Stream);
+    if (!touched_place(place)) return;
+    if (write) kernels::gr_write_rows(Rt(0), v_.bo_, v_.inj2_, T, gs, cs);
+    const kernels::adapter::Dest streams{g.adapters->slots(place, v_.device_), Rt(0), N, (int) N};
+    kernels::adapter::window(Rt(0), basalt::adapter::Num::F32, N, (int) N, &streams, 1, basalt::adapter::Num::F32, (int) (T * HC),
+                             {v_.ad_, (int) HC, g.adapters->stride()}, {v_.ad_z_[kAdMain], g.adapters->rank(place)}, cs);
+}
+
+void Verifier::WindowRecorder::adapt_embedding() {
+    const int place = models::qwen4exp::embed_place(g);
+    if (!touched_place(place)) return;
+    kernels::adapter::embed_window(v_.tok_, models::qwen4exp::kVocabRows, {g.adapters->slots(place, v_.device_), v_.emb_, N, (int) N}, T,
+                                   {v_.ad_, 1, g.adapters->stride()}, cs);
+}
+
+void Verifier::WindowRecorder::adapt_head() {
+    const int place = models::qwen4exp::head_place(g);
+    if (!touched_place(place)) return;
+    const kernels::adapter::Dest logits{g.adapters->slots(place, v_.device_), v_.head_logits_, v_.n_vocab_, models::qwen4exp::kVocabRows};
+    kernels::adapter::window(v_.head_mixed_, basalt::adapter::Num::F32, N, (int) N, &logits, 1, basalt::adapter::Num::F32, T,
+                             {v_.ad_, 1, g.adapters->stride()}, {v_.ad_z_[kAdMain], g.adapters->rank(place)}, cs);
 }
 
 void Verifier::WindowRecorder::adapt(int64_t l, std::initializer_list<AdStep> places, const float* x, int64_t in, int region,

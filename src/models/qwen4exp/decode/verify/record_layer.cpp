@@ -65,7 +65,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     // the previous layer's FFN write, folded into this layer's first read (a control vector after it has
     // already applied it)
-    bool pending = l > 0 && !cvec().covers(l - 1);
+    bool pending = l > 0 && !steered(l - 1);
     if (comb_def && !(dec_hc && pending && !(l == 1 && ple_on))) flush_comb();
     if (l == 1 && ple_on) {
         if (!ple_side && v_.ple_dev_ != nullptr && !v_.batch_rec_) {   // --exp ple_dev: no host rows to wait for
@@ -202,7 +202,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
-        const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && v_.tile_layer(l - 1) && !cvec().covers(l - 1);
+        const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && v_.tile_layer(l - 1) && !steered(l - 1);
         const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {

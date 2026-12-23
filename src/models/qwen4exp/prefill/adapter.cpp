@@ -28,6 +28,24 @@ void Prefill::Run::Chunk::adapt(int64_t l, std::initializer_list<AdStep> places,
     if (n_dest > 0) ka::chunk(x, Num::F16, in, (int) in, dests, n_dest, y_f32 ? Num::F32 : Num::BF16, T, {m.ad_z, rank}, m.cs);
 }
 
+void Prefill::Run::Chunk::adapt_streams(int64_t l) {
+    if (!adapted(l, Proj::Stream)) return;
+    using basalt::adapter::Num;
+    const int place = adapter_place(l, Proj::Stream);
+    const basalt::kernels::adapter::Dest y{g.adapters->slots(place, m.device) + (size_t) owner.adapter_ * g.adapters->stride(), m.R, N, (int) N};
+    r_widen(m.Rb, T * D, m.cs);
+    basalt::kernels::adapter::chunk(m.R, Num::F32, N, (int) N, &y, 1, Num::F32, T * (D / N), {m.ad_z, g.adapters->rank(place)}, m.cs);
+    r_narrow(m.Rb, T * D, m.cs);
+}
+
+void Prefill::Run::Chunk::adapt_embedding(int64_t t, int64_t rows) {
+    const int place = basalt::models::qwen4exp::embed_place(g);
+    if (owner.adapter_ < 0 || g.adapters->host(place, owner.adapter_) == nullptr) return;
+    basalt::kernels::adapter::embed_chunk(m.tok_dev + t, basalt::models::qwen4exp::kVocabRows,
+                                          {g.adapters->slots(place, m.device) + (size_t) owner.adapter_ * g.adapters->stride(), m.emb + t * N, N, (int) N},
+                                          rows, m.cs);
+}
+
 bool Prefill::adapted_experts() const {
     if (adapter_ < 0) return false;
     const core::ModelGeometry& g = *impl_->g;

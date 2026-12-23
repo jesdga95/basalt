@@ -98,6 +98,7 @@ bool Verifier::WindowRecorder::inputs() {
         copy_from_mapped(v_.inj2_, hin + (size_t) T * (HC + 1) * N, (int64_t) T * HC, cs);
     } else if (const NativeEmbed* ne = native_embed()) {   // the GGUF-form table
         ne->gather_dev(v_.tok_, T, v_.emb_, cs);
+        adapt_embedding();
         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
     } else {
         const WeightRef* w = wt.find("token_embd.weight");
@@ -112,6 +113,7 @@ bool Verifier::WindowRecorder::inputs() {
         const uint64_t row_groups = (uint64_t) (w->ne0 / w->group_elems);
         embedding_gather_dev(codes, scales, offsets, v_.tok_, T, w->ne0, w->code_bits, w->code_bias, w->group_elems,
                              row_codes, row_groups, v_.emb_, cs);
+        adapt_embedding();
         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
     }
 

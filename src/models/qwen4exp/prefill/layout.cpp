@@ -107,7 +107,8 @@ size_t native_floats() { return (size_t) (kNativeTokens * std::max({C, 2 * ZV, N
 // the norm's FP16 rows: a native out projection's input, or an adapter's
 bool norm_rows(const core::ModelGeometry& g) { return g.native_dense || g.adapter_rank > 0; }
 size_t adapter_floats(const core::ModelGeometry& g, size_t T) {
-    return basalt::kernels::adapter::scratch_floats(3, (int64_t) T, g.adapter_rank);
+    using basalt::kernels::adapter::scratch_floats;   // three projections of one input, or every residual stream
+    return std::max(scratch_floats(3, (int64_t) T, g.adapter_rank), scratch_floats(1, (int64_t) T * g.hc, g.adapter_rank));
 }
 uint64_t gdn_set_bytes(size_t T, bool norm_rows) {
     Alloc a; a.count_only = true; bool ok = true;

@@ -11,7 +11,7 @@ using basalt::adapter::Source;
 Places adapter_places(const core::ModelGeometry& g) {
     Places p;
     p.archs = {"qwen4exp"};
-    p.list.resize((size_t) g.n_layers * (size_t) Proj::kCount);
+    p.list.resize((size_t) g.n_layers * (size_t) Proj::kCount + 2);
     const int N = (int) g.n_embd, AQ = (int) (g.n_head * g.head_dim), KV = (int) (g.n_head_kv * g.head_dim), F = (int) g.ffn_width();
     const int S = (int) g.ssm_state_size, HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels, ZV = S * HV;
     // a pack and a GGUF file hold the value heads of one key head apart: head v belongs to key head v % HK; the checkpoint
@@ -53,7 +53,22 @@ Places adapter_places(const core::ModelGeometry& g) {
             put(Proj::ExpertDown, (int) g.n_ff, N, {whole(b + "ffn_down_exps.weight")}, {whole(h + "mlp.experts.down_proj")});
             p.list[(size_t) adapter_place(l, Proj::ExpertDown)].experts = (int) g.n_expert;
         }
+        put(Proj::Stream, N, N, {}, {});
+        p.list[(size_t) adapter_place(l, Proj::Stream)].kind = Place::Kind::Residual;
     }
+    Place& head = p.list[(size_t) head_place(g)];
+    head.layer = -1;
+    head.in = N;
+    head.out = kVocabRows;
+    head.gguf = {whole("output.weight")};
+    head.peft = {whole("lm_head"), whole("unembed_tokens")};
+    Place& embed = p.list[(size_t) embed_place(g)];
+    embed.kind = Place::Kind::Embedding;
+    embed.layer = -1;
+    embed.in = kVocabRows;
+    embed.out = N;
+    embed.gguf = {whole("token_embd.weight")};
+    embed.peft = {whole("embed_tokens")};
     return p;
 }
 
