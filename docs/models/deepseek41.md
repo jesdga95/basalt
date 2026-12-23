@@ -120,10 +120,11 @@ bin/basalt serve DeepSeek-V4.1-Flash-1214-STQ-2.250bpw.basalt --gpu 0,1 --gpu-mo
   and given back when it is trimmed below them; the index keys stay on the card. A conversation past N then takes 200 bytes per
   position from the card's KV pool, so the pool holds more of them. Decode reads the indexer's selected rows over the bus (at
   most 512 per layer); a prompt chunk that reaches the rows in RAM reads them from a VRAM copy of one cache, which grows above
-  the VRAM reserve and is skipped (the rows are read in place) when the card has no room. Output is unchanged, and the expert
-  tier is sized as without the flag. After a 61,728-token prompt with `--kv-resident 1024`, a decode window takes 154.6 against
-  140.5 ms (6.47 against 7.12 passes/s, 38.9 against 42.7 tok/s; 16 GB card at 300 W, 12 copies per layer) and the prompt reads
-  at the same speed (1,472 against 1,482 tok/s). N is rounded up to 2 MiB of rows per cache. The RAM is pinned as conversations
+  the VRAM reserve and is skipped (the rows are read in place) when the card has no room. Output is unchanged. The expert
+  tier is sized as without the flag, except with `--kv-pool full|N`: the floor holds only the part on the card, and the tier takes
+  the room. Decode costs the same until a conversation passes N; past it each window is slower: 64.9 against 52.0 ms (15.4 against
+  19.2 passes/s, 93.5 against 115.8 tok/s; 600 W, 12 copies per layer) after a 61,732-token prompt with `--kv-resident 1024`, so set
+  N to cover the usual conversation. N is rounded up to 2 MiB of rows per cache. The RAM is pinned as conversations
   reach it, after the experts' RAM is sized, so it comes out of `--ram-reserve-mib`: leave room for every slot's part (the start
   line gives its size). Needs host virtual memory management; a session is refused without it.
 - **Refused flags:** `--rope-*`, `--yarn-*` (YaRN is part of the model).
