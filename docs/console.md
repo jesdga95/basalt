@@ -53,7 +53,7 @@ writes anything:
   cards, context, slots and own decode rate; the model the chat talks to; the shown model's context and slots, recent and best
   decode and prefill, the last prompt and its cache hit, and where the last request's expert lookups were served (VRAM, a
   peer card, CPU and RAM, the SSD); the last Benchmark run in this tab; and the `--config` file as written and the command line,
-  with the value of every secret hidden (`GET /api/salty/config`), and the model files beside yours that the config does not use.
+  with the value of every secret hidden (`GET /api/salty/config`), the machine's cards, in use or not, and the model files beside yours that the config does not use.
 - **`search_docs`:** the best-matching sections of `docs/` for a query, each with a short snippet (`GET /api/docs/search?q=`). A
   section needs one of the words; one that matches more of them, or matches in its heading or file name, ranks first.
 - **`read_doc`:** one page, or the section under one heading (`GET /api/docs/read?path=&section=`); a long one is cut.
@@ -92,7 +92,7 @@ is for, and Salty says it in his answer. Nothing is written until you press Appl
   between is what the next change keeps. If the server does not start with a change, put that file back.
 - **What can change:** every setting of a model or of `engine`, the models themselves (add one, from the model files beside
   yours or a path you give; rename, move to another file, remove) and the ordinary `server` settings. A value has to be of the
-  setting's kind, and a wrong name is answered with the closest real one.
+  setting's kind, a card has to be one the machine has, and a wrong name is answered with the closest real one.
 - **What Salty can't change:** who may use the server (API keys, hosts, CORS, image access), programs, files that get written
   over, and debug or diagnostic flags: the flags marked `by_hand` in `data/flags.toml`. He tells you where to set those
   yourself. An API key's value is hidden from him too.

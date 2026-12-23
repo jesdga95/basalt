@@ -205,6 +205,7 @@ const SALTY_PROMPT = [
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
   "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card and applies it there; you cannot apply it, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
+  "Access settings are set by hand. An API key: only on the command line, with --api-key or --api-key-file, never in the config file. host, allowed-host, cors-origin and the others: in the config file under \"server\", or on the command line.",
   "If the tools do not show it, say you do not know.",
   "For questions about yourself, the chat, the Benchmark or the Requests page, read console.md.",
   "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
@@ -296,6 +297,7 @@ async function chatRun({ msgs, on, stream, exec, max = SALTY_MAX_ROUNDS, capText
   }
 }
 // the tool results, as text for the model
+const chatCards = cards => cards.map(c => `${c.index} ${c.name}${c.gib ? ` (${c.gib} GiB)` : ""}`).join(", ");
 // `cfg`: /api/salty/config's answer (the config file as written and the command line, no secrets), or { error }
 function chatLiveState(snapshot, cfg) {
   cfg = cfg || {};
@@ -304,8 +306,9 @@ function chatLiveState(snapshot, cfg) {
   const c = cfg.config && typeof cfg.config === "object" ? `Config file${chatTxt(cfg.config_path) ? ` ${cfg.config_path}` : ""}, as written:\n${JSON.stringify(cfg.config)}`
     : cli ? "Started without a config file." : `Server settings: not available (${chatTxt(cfg.error) || "unknown"})`;
   const disk = cfg.config_on_disk ? `The config file on disk is newer than the settings the server runs with. After a restart it runs with:\n${JSON.stringify(cfg.config_on_disk)}` : "";
+  const cards = cfg.cards && cfg.cards.length ? `Cards a gpu setting can name, used or not: ${chatCards(cfg.cards)}` : "";
   const packs = Array.isArray(cfg.packs) && cfg.packs.length ? `Model files on disk that the config does not use:\n${cfg.packs.join("\n")}` : "";
-  return [snapshot, c, disk, cli, packs].filter(Boolean).join("\n\n");
+  return [snapshot, cards, c, disk, cli, packs].filter(Boolean).join("\n\n");
 }
 /* ---- a config change: `p` is /api/salty/propose's answer ---- */
 const chatChanges = p => (p.op === "add" ? `a new entry for ${p.name}: ` : `${p.op === "remove" ? "remove " : ""}${p.block === "entry" ? `the entry of ${p.name}` : p.block === "command-line" ? "the command line" : `the ${p.block} block`}${p.op === "remove" ? "" : ": "}`)
@@ -316,6 +319,7 @@ function chatProposalText(p) {
   return [`Not applied yet. The user now sees this change in a card: ${chatChanges(p)}.`,
     p.paste ? `It can't be applied from here (${why}), so the card shows what to add by hand.` : "They press Apply there if they want it.",
     ...p.notes.map(n => n.kind === "own" ? `${n.names.join(", ")} set ${n.key} in their own entry and keep that value.` : `--${n.key} on the server's command line wins over the file, so this has no effect until it is removed there.`),
+    ...(p.pack && p.pack.gib ? [`The model file is ${p.pack.gib} GiB${p.pack.cards.length ? `; the cards: ${chatCards(p.pack.cards)}. Warn the user if it is much larger than the card it would run on` : ""}.`] : []),
     "It takes a restart of the server to work. Say in a sentence or two what it does; do not repeat the settings."].join(" ");
 }
 // the card of the tool message at `i`, in the answer's bubble: the settings that change, and a bar with Apply.

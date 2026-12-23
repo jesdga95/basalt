@@ -38,6 +38,7 @@ from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
 from serve.engine import lifeline  # noqa: E402
+from serve.util.telemetry import machine_cards  # noqa: E402
 from serve.start_checks import check_model_cache, check_settings, check_start, model_file_problems, pack_model  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
@@ -677,7 +678,8 @@ def main() -> int:
                           Path(m.model).name if m.model else "basalt",
                           configured_max_context(cli_engine, file_engine))
                          for m, _, file_engine, cli_engine in settings])
-    shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots])
+    shared.config_editor = ConfigEditor(a.config, sys.argv[1:], engine_bin, lambda: [(s.name, s.file) for s in registry.slots],
+                                        cards=list if a.mock_engine else machine_cards)
     router = Router([], shared=shared, registry=registry, max_loaded=a.max_loaded_models, max_queue=a.max_queue,
                     queue_timeout=a.queue_timeout, pool_spread=a.pool_spread)
     httpd = serve(router, host=a.host, port=a.port, web_host=web_host, web_port=a.web_port, sock=listen)

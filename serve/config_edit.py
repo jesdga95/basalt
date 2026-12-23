@@ -25,7 +25,7 @@ from pathlib import Path
 from serve.config import (ENGINE_FLAGS, ENTRY_OPTIONS, MODEL_OPTIONS, SERVER_FLAGS, check_engine_values, config_dir,
                           config_name, engine_words, model_settings, option_words, read_config, server_options, without_secrets)
 from serve.config_check import problems, raising_parser
-from serve.engine.vision import flag_refused
+from serve.engine.vision import flag_refused, gpu_text
 from serve.flag_table import by_hand, facts
 from serve.start_checks import check_start, model_file_problems
 from serve.util.config_json import without_comments
@@ -38,6 +38,7 @@ ENGINE_KEYS = tuple(sorted(MODEL_OPTIONS)) + tuple(
     k for k, e in ENGINE_FLAGS.items() if k not in SERVER_FLAGS and k != "help" and not facts(e).get("command"))
 ENTRY_KEYS = (*sorted(ENTRY_OPTIONS), *ENGINE_KEYS)
 BY_HAND = frozenset(k for k, e in {**ENGINE_FLAGS, **SERVER_FLAGS}.items() if by_hand(k, e))
+API_KEYS = ("api-key", "api-key-file")
 MAX_CHANGES = 64
 MAX_TEXT = 4096
 MAX_PACKS = 100
@@ -231,9 +232,16 @@ def _checked_value(key: str, value) -> None:
         raise ValueError(f"{key}: {value!r} is not one of {', '.join(words)}")
 
 
-def by_hand_text(keys: list[str], block: str) -> str:
-    where = "on the command line when starting the server" if facts(SERVER_FLAGS.get(keys[0], {})).get("scope") == "command-line" \
-        else 'in the config file, under "server"' if block == "server" else "in the config file"
+def by_hand_text(keys: list[str]) -> str:
+    """The refusal of `by_hand` keys of one block, with where a person sets the first of them."""
+    key = keys[0]
+    if key in API_KEYS:
+        where = "only on the command line, with --api-key or --api-key-file; a config file can't hold an API key"
+    elif facts(SERVER_FLAGS.get(key, {})).get("scope") == "command-line":
+        where = "on the command line only"
+    else:
+        block = 'under "server"' if key in SERVER_KEYS else 'in the model\'s entry or under "engine"'
+        where = f"in the config file {block}, or on the command line with --{key}"
     return f"{', '.join(keys)} can't be changed from the chat. Tell the user to set it by hand {where}"
 
 
@@ -249,7 +257,7 @@ def checked_changes(block: str, changes) -> dict:
     for given, value in changes.items():
         key = config_name(given)
         if key in BY_HAND:
-            raise ValueError(by_hand_text([key], "server" if key in SERVER_KEYS else block))
+            raise ValueError(by_hand_text([key]))
         if key not in allowed:
             if key in SERVER_KEYS or key in ENTRY_KEYS:
                 raise ValueError(f"{key} is a setting of " + ("the whole server: use target server" if key in SERVER_KEYS else
@@ -326,11 +334,11 @@ def _entry_lines(entry: dict) -> str:
 
 class ConfigEditor:
     """The config file of a running server. `cli` is the command line it was started with; `served` gives the names of
-    its models. Without a file a proposal is words for the command line."""
+    its models and `cards` the machine's cards (telemetry.machine_cards; none: not known). Without a file a proposal is words for the command line."""
 
-    def __init__(self, path: str | None, cli: list[str], engine_bin: str | None = None, served=lambda: []):
+    def __init__(self, path: str | None, cli: list[str], engine_bin: str | None = None, served=lambda: [], cards=list):
         self.path = os.path.abspath(path) if path else None
-        self.cli, self.engine_bin, self.served = list(cli), engine_bin, served
+        self.cli, self.engine_bin, self.served, self.cards = list(cli), engine_bin, served, cards
         self.lock = threading.Lock()
         self.written: str | None = None                 # the revision this server saved last
 
@@ -351,6 +359,9 @@ class ConfigEditor:
         """`started` (settings_view) with the packs the config does not name yet, and the file on disk where it is no longer
         the one the server started with."""
         out = dict(started)
+        cards = self.cards()
+        if cards:
+            out["cards"] = cards
         if self.path:
             try:
                 raw = read_config(self.path)
@@ -396,6 +407,28 @@ class ConfigEditor:
         if missing:
             raise ValueError(missing[0])
 
+    def _check_cards(self, changes: dict) -> None:
+        """ValueError for a card this machine does not have, where the server knows its cards."""
+        cards = self.cards()
+        for key in ("gpu", "vision") if cards else ():
+            if key == "vision" and "CUDA_VISIBLE_DEVICES" in os.environ:
+                continue                                # nvidia-smi's own numbers, not places in that list
+            asked = [int(x) for x in gpu_text(changes.get(key)).split(",") if x.strip().isascii() and x.strip().isdigit()]
+            missing = [n for n in asked if n not in [c["index"] for c in cards]]
+            if missing:
+                have = ", ".join(f"{c['index']} ({c['name']}" + (f", {c['gib']} GiB)" if c["gib"] else ")") for c in cards)
+                raise ValueError(f"{key}: this machine has no card {', '.join(map(str, missing))}. Its cards: {have}")
+
+    def _pack_size(self, given: str) -> int | None:
+        """The bytes of a model's file, or of all its parts when it names the first of several."""
+        path = config_dir(self.path) / os.path.expanduser(given)
+        try:
+            parts = [path] if not path.name.endswith("-01.basalt") else [
+                p for p in path.parent.iterdir() if re.fullmatch(re.escape(path.name[:-len("01.basalt")]) + r"\d\d\.basalt", p.name)]
+            return sum(p.stat().st_size for p in parts) or None
+        except OSError:
+            return None
+
     def _model_path(self, given: str, models: list) -> str:
         """The path of a pack named by its file name alone, where only one of packs() has it; else what was given."""
         if os.path.exists(config_dir(self.path) / os.path.expanduser(given)):
@@ -426,7 +459,7 @@ class ConfigEditor:
                 raise ValueError("this is the only model, and the server does not start without one: add another first")
             kept = [k for k in have if k in BY_HAND]
             if kept and not isinstance(at, int):
-                raise ValueError(by_hand_text(kept, at))
+                raise ValueError(by_hand_text(kept))
             want, new = dict.fromkeys(have), remove_block(text, at)
         else:
             want = checked_changes(block, changes)
@@ -442,6 +475,8 @@ class ConfigEditor:
             if at == NEW:
                 want = {k: want[k] for k in sorted(want, key=lambda k: ("model", "alias").index(k) if k in ("model", "alias") else 2)}
             new = edit_text(text, at, want)
+        if files:
+            self._check_cards(want)
         try:
             self._check_start(new, files)
         except ValueError as e:
@@ -458,6 +493,9 @@ class ConfigEditor:
                     "name": entry_name(want if at == NEW else old) if block == "entry" else at, "revision": revision,
                     "changes": [{"key": k, "from": have.get(k), "to": v} for k, v in want.items()],
                     "notes": [] if remove else self._notes(at, want, models)}
+        size = self._pack_size(want["model"]) if files and want.get("model") else None
+        if size:
+            proposal["pack"] = {"gib": round(size / 2**30, 1), "cards": self.cards()}
         return new, proposal
 
     def _check_model(self, at: int, text: str, changes: dict) -> None:
@@ -514,6 +552,8 @@ class ConfigEditor:
             else:
                 words += (flag := engine_words(key, value))
                 check_engine_values(flag, "command line")
+        if files:
+            self._check_cards(want)
         self._checked(model_settings(ap, [*self.cli, *words]), files)
         return {"target": "server" if server else "engine", "block": "command-line", "op": "set", "name": "", "file": "", "notes": [],
                 "changes": [{"key": k, "from": None, "to": v} for k, v in want.items()], "paste": "no-file",

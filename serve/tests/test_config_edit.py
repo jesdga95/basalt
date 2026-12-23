@@ -141,13 +141,16 @@ class Allowed(unittest.TestCase):
             for key in keys:
                 with self.subTest(block=block, key=key):
                     if key in BY_HAND:
-                        self.refused(f"^{key} can't be changed from the chat. Tell the user to set it by hand in the config file", {key: "x"}, block)
+                        where = 'under "server"' if block == "server" else 'in the model\'s entry or under "engine"'
+                        self.refused(f"^{key} can't be changed from the chat. Tell the user to set it by hand in the config file {where}, "
+                                     f"or on the command line with --{key}$", {key: "x"}, block)
                         self.refused("can't be changed from the chat", {key: None}, block)
                     else:
                         self.assertEqual(checked_changes(block, {key: None}) if key != "model" else {key: None}, {key: None})
-        for key in ("api-key", "api-key-file", "engine-bin"):
-            for block in ("server", "engine", "entry"):
-                self.refused("by hand on the command line", {key: "x"}, block)
+        for block in ("server", "engine", "entry"):
+            for key in ("api-key", "api-key-file"):
+                self.refused("by hand only on the command line, with --api-key or --api-key-file; a config file can't hold an API key$", {key: "x"}, block)
+            self.refused("by hand on the command line only$", {"engine-bin": "x"}, block)
         # who gets in, programs and diagnostics, by name: a mark that goes missing shows here
         self.assertLessEqual({"api-key", "api-key-file", "host", "web-host", "listen-fd", "allowed-host", "cors-origin", "image-url-host", "image-dir",
                               "image-remote-only", "vision-exe", "engine-bin", "debug", "trace-dir", "draft-log", "exp", "totals-file",
@@ -322,6 +325,58 @@ class File(unittest.TestCase):
             self.assertEqual(e.propose("big", {"model": "/etc/gone", "kv": "int8"}, False)["paste"], "remote")
             self.assertFalse(ask.called, "nothing runs or is looked up for a caller who may not save")
             self.assertEqual(e.propose("big", {"spec": 6}, True)["changes"][0]["to"], 6)
+
+    CARDS = [{"index": 0, "name": "RTX 5090", "gib": 32}, {"index": 1, "name": "RTX 5060 Ti", "gib": 16}]
+
+    def test_a_card_this_machine_does_not_have(self):
+        e = self.editor(cards=lambda: self.CARDS)
+        for changes, n in (({"gpu": [0, 2], "gpu-mode": "peer"}, 2), ({"gpu": "3"}, 3), ({"gpu": 7}, 7)):
+            with self.assertRaisesRegex(ValueError, rf"^gpu: this machine has no card {n}\. Its cards: 0 \(RTX 5090, 32 GiB\), 1 \(RTX 5060 Ti, 16 GiB\)$"):
+                e.propose("big", changes, True)
+            self.assertEqual(e.propose("big", changes, False)["paste"], "remote")        # who may not save is told nothing
+            self.assertNotIn("paste", self.editor().propose("big", changes, True))       # cards not known: nothing to say
+        self.assertEqual(e.propose("big", {"gpu": "0,1", "gpu-mode": "peer"}, True)["op"], "set")
+        self.assertEqual(e.propose("big", {"gpu": "all", "gpu-mode": "peer"}, True)["op"], "set")
+        self.assertEqual(e.view({})["cards"], self.CARDS)
+        with mock.patch.dict(os.environ):
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            with self.assertRaisesRegex(ValueError, "vision: this machine has no card 4"):
+                e.propose("big", {"vision": 4}, True)
+
+    def test_the_size_of_a_new_pack(self):
+        (self.dir / "p").mkdir()
+        for n, gib in (("One.basalt", 3), ("Two-01.basalt", 2), ("Two-02.basalt", 1.5), ("Twofold-02.basalt", 9)):
+            with open(self.dir / "p" / n, "wb") as f:
+                f.truncate(int(gib * 2**30))                                             # sparse: no bytes on disk
+        e = self.editor(cards=lambda: self.CARDS)
+        for name, gib in (("One", 3.0), ("Two-01", 3.5)):
+            self.assertEqual(e.propose("new", {"model": f"p/{name}.basalt"}, True)["pack"], {"gib": gib, "cards": self.CARDS})
+        self.assertNotIn("pack", e.propose("new", {"model": "p/One.basalt"}, False))
+        self.assertNotIn("pack", e.propose("big", {"spec": 6}, True))
+
+    def test_the_cards_of_this_machine(self):
+        from serve.util import telemetry
+
+        class Card:
+            def __init__(self, i): self.i = i
+            def ok(self): return self.i != 2
+            def name(self): return f"NVIDIA GeForce RTX {self.i}"
+            def read(self): return {"mem_total": 32 * 2**30 - 5}
+        card = lambda place, n: {"index": place, "name": f"RTX {n}", "gib": 32}
+
+        class Lib:
+            @staticmethod
+            def nvmlDeviceGetCount_v2(out):
+                out._obj.value = 4
+                return 0
+        with mock.patch.dict(os.environ), mock.patch.object(telemetry, "_load_nvml", return_value=Lib):
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            self.assertEqual(telemetry.machine_cards(Card), [card(0, 0), card(1, 1), card(3, 3)])
+            os.environ["CUDA_VISIBLE_DEVICES"] = "3,0"                                   # numbers count within the list
+            self.assertEqual(telemetry.machine_cards(Card), [card(0, 3), card(1, 0)])
+            for unknown in ("", "GPU-1234"):
+                os.environ["CUDA_VISIBLE_DEVICES"] = unknown
+                self.assertEqual(telemetry.machine_cards(Card), [])
 
     def test_a_flag_the_model_lacks(self):
         with mock.patch.object(config_edit, "flag_refused", return_value=True) as ask, \
