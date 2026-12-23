@@ -45,9 +45,13 @@ public:
     ImageEncoder(const ImageEncoder&) = delete;
     ImageEncoder& operator=(const ImageEncoder&) = delete;
 
-    /// Stages the pack's v.* tensors (read from `fd`).
-    bool stage(const Pack& pack, int fd, std::string& err);
+    /// Stages the pack's v.* tensors (read from `fd`) into page-locked RAM, or with `resident` into VRAM on `device` and
+    /// releases the host copy; an offloaded (resident) encoder keeps its weights, streams, cuBLAS handle and region there.
+    bool stage(const Pack& pack, int fd, std::string& err, int device = -1, bool resident = false);
     bool staged() const { return impl_ != nullptr; }
+    /// True: the encoder runs on another card with its weights and persistent region in that card's VRAM.
+    bool offloaded() const;
+    int device() const;
     uint64_t weights_bytes() const;
     /// The page-locked bytes `stage` takes for this geometry.
     static uint64_t staged_bytes(const Geometry& g);

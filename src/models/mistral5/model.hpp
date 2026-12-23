@@ -150,6 +150,10 @@ public:
     bool experts_off() const;
     uint64_t weight_bytes() const { return weight_bytes_; }
     ImageEncoder& encoder() const { return vis_; }
+    /// The [IMG_BREAK] and [IMG_END] token rows (fp32, n_embd each), read once at load so an offloaded encoder's worker
+    /// does not read the embedding on the main card.
+    const float* image_break() const { return img_break_.data(); }
+    const float* image_end() const { return img_end_.data(); }
     /// The slots a start runs (--max-running): each a session; with more than one, their windows batch.
     int slots() const { return slots_; }
     /// The rows of a batch window (every running slot's draft window side by side, at least a session window's kRows, at
@@ -298,6 +302,7 @@ private:
     int stage_experts_ = 0;
     uint64_t stage_slot_ = 0;
     mutable ImageEncoder vis_;
+    std::vector<float> img_break_, img_end_;
     int slots_ = 1, batch_rows_ = 0, verify_rows_ = kRows;
     cudaStream_t stream_[2] = {}, side_[2] = {};
     cudaEvent_t fork_ev_[2] = {}, join_ev_[2] = {};

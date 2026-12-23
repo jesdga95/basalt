@@ -51,6 +51,7 @@
 40	basalt::models::mistral5::(anonymous namespace)::gdp_conv_prep_segs_kernel(float const*, long, float const*, int, int, float const*, long, float const*, float const*, int, int, basalt::models::mistral5::GdpSeg const*, int, basalt::models::mistral5::GdpOff)
 64	basalt::models::mistral5::(anonymous namespace)::gdp_scan_tc_stage_a_kernel(float const*, float const*, long, int, int, int, basalt::models::mistral5::(anonymous namespace)::PackedPre*)
 32	basalt::models::mistral5::(anonymous namespace)::qkv_rope_kernel(float const*, int, int, int, float, unsigned short*, unsigned short*, unsigned short*)
+32	basalt::models::mistral5::(anonymous namespace)::rope_table_kernel(float*, int, int, int, float)
 16	basalt::models::museglimmer::(anonymous namespace)::embed_kernel(unsigned char const*, float const*, long, int const*, int, float, bool, float*)
 128	basalt::prefill::mmq::point_group_kernel(basalt::prefill::mmq::PointArgs, int, int, unsigned long, unsigned long, void const**, unsigned long, unsigned char*)
 24	basalt::prefill::q8::(anonymous namespace)::gemm_persist_kernel(basalt::prefill::q8::(anonymous namespace)::Args)
