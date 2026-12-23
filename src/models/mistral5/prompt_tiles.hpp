@@ -10,6 +10,12 @@ namespace basalt::models::mistral5::tiles {
 
 constexpr int kMaxChunks = 10;
 
+// Tiling alternates two banks and borrows only replaceable copies.
+// An external VRAM loan leaves a single bank and its own restore boundary.
+inline bool eligible(int banks, bool has_peers, int card_homes) {
+    return banks == 2 && !has_peers && card_homes == 0;
+}
+
 // Extra chunks keep independent routing maps. The caller supplies the latent
 // storage size for its product format. Round each allocation separately.
 inline uint64_t extra_bytes(int chunks, int width, uint64_t stream_width, int used, int latent,

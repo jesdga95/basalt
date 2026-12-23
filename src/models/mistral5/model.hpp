@@ -175,6 +175,7 @@ public:
     /// --gpu-mode tensor each card of the pair has its own, of the same cells.
     core::SharedKvPool& kv_pool(int rank = 0) const { return kv_pool_[rank]; }
     int reserve_mib() const { return reserve_mib_; }
+    bool vram_loan() const { return tier_->free_floor() > ((uint64_t) reserve_mib_ << 20); }
     /// Soft device-byte reserve KV growth tries to leave free for a prompt chunk: a full-width chunk's buffers and the
     /// staging of the experts off the card, less what the open prompt path already holds; 0 when the card holds only
     /// copies, which a prompt borrows instead. KV growth drops this down to free_floor() before refusing a conversation.

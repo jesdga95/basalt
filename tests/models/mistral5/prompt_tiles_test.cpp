@@ -17,6 +17,10 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    check(tiles::eligible(2, false, 0), "two banks of replaceable copies");
+    check(!tiles::eligible(1, false, 0), "no tiled pass while VRAM is on loan");
+    check(!tiles::eligible(2, true, 0), "no peer staging through RAM tiles");
+    check(!tiles::eligible(2, false, 1), "do not displace a permanent expert home");
     constexpr uint64_t slot = 3ull << 20;
     constexpr int rows = 8192;
     const auto bytes = [](int chunks, uint64_t activation) {
