@@ -135,7 +135,7 @@ CharSet shorthand_set(char c, bool negated) {
 std::string json_encode_literal(uint32_t cp) {
     switch (cp) {
         case '"': return "\\\\\\\"";
-        case '\\': return "\\\\";
+        case '\\': return "\\\\\\\\";
         case 0x08: return "\\\\b";
         case 0x09: return "\\\\t";
         case 0x0A: return "\\\\n";
