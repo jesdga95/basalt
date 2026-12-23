@@ -141,7 +141,7 @@ void Session::mx8(Work& w, const Mx8& m, const float* x, int rows, float* y) {
         return;
     if (m.paired) {
         if (rows > 32) throw std::runtime_error("mistral5 decode: paired MXFP8 weight exceeds 32 rows");
-        bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, rows, stream_);
+        bk::native_mxfp8_paired_mmvq(m.w, w.xq, y, (int) m.K, (int) m.rows, rows, stream_);
         return;
     }
     if (rows > kRows && w.xp) {   // a batch window of more than one tile of columns: one pass over the activations, then the product reads them packed
@@ -471,7 +471,7 @@ void Session::window_mlp(Work& w, const Mx8& up, const Mx8& down, int rows, bool
     if (!apart && !up.paired && rows <= 16 && up.K % 128 == 0 && up.rows % 16 == 0) {
         if (!xq) bk::native_quantize_q8_1(w.xf, w.xq, (int) up.K, rows, stream_);
         bk::native_mxfp8_mmvq_relu2_q8_1(up.w, w.xq, w.ffh, (int) up.K, (int) up.rows, rows, g_.clamp, stream_);
-        if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, rows, stream_);
+        if (down.paired) bk::native_mxfp8_paired_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
         else bk::native_mxfp8_mmvq(down.w, w.ffh, w.upd, (int) down.K, (int) down.rows, rows, stream_);
         return;
     }

@@ -736,7 +736,7 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
-        if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+        if (!m.w || !kernels::native_mxfp8_pairs_fit((int) m.K, (int) m.rows)) return false;
         return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
     };
     size_t max_b = 0;
@@ -760,7 +760,7 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     auto pack_m = [&](Mx8& m) {
         if (!ok || !fits(m)) return;
         bool packed = false;
-        if (!kernels::native_mxfp8_pairs(const_cast<uint8_t*>(m.w), (int) m.K, scr, sb, packed)) {
+        if (!kernels::native_mxfp8_pairs(const_cast<uint8_t*>(m.w), (int) m.K, (int) m.rows, scr, sb, packed)) {
             err = "paired MXFP8 down pack failed";
             ok = false;
             return;

@@ -88,7 +88,7 @@ void mx8_tp2(const Mx8& m, const Work& w, const void* xq, int rows, float* y, cu
                                               (size_t) w.score_cap * sizeof(float), st))
         return;
     if (m.paired && rows > 32) throw std::runtime_error("mistral5: paired mx8_tp2 exceeds 32 rows");
-    if (m.paired) bk::native_mxfp8_paired_mmvq(m.w, xq, y, (int) m.K, rows, st);
+    if (m.paired) bk::native_mxfp8_paired_mmvq(m.w, xq, y, (int) m.K, (int) m.rows, rows, st);
     else bk::native_mxfp8_mmvq(m.w, xq, y, (int) m.K, (int) m.rows, rows, st);
 }
 

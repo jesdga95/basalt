@@ -646,13 +646,15 @@ int run_paired_tests(bool bench_full) {
         {"mlp.dn", 3072, 6144},
         {"sh_dn full", 3072, 4096},
         {"K768", 3072, 768},
+        {"flash sh_dn", 5632, 7168},
+        {"flash mlp.dn", 5632, 22528},
     };
     const std::vector<int64_t> parity_m = {1, 17, 192, 1857};
     const std::vector<int64_t> bench_m = bench_full ? std::vector<int64_t>{2048, 14856, 16384}
                                                     : std::vector<int64_t>{2048, 14856};
     const int64_t max_m = 16384;
-    std::printf("\n| paired shape |   N  |   K  |   M   | moe_n1 us    | TMA_pairs us | speedup |\n"
-                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+    std::printf("\n| paired shape |   N  |   K  |   M   | moe_n1 us    | TMA_pairs us | speedup | TMA_dense us |\n"
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n");
     for (const PShape& s : shapes) {
         const size_t wbytes = (size_t) s.N * (size_t) (s.K / 128) * 132;
         std::vector<uint8_t> hw(wbytes);
@@ -747,8 +749,10 @@ int run_paired_tests(bool bench_full) {
             const double us_old = time_us([&] { run_moe_ref(T); });
             const mx::DenseOut out{dwp, s.N, y_got, s.N};
             const double us_new = time_us([&] { mx::dense_paired(out, s.K, d_act, T, false, nullptr); });
-            std::printf("| %-12s | %4lld | %4lld | %5lld | %12.1f | %12.1f | %6.2fx |\n", s.name, (long long) s.N,
-                        (long long) s.K, (long long) T, us_old, us_new, us_old / us_new);
+            const mx::DenseOut uout{dw, s.N, y_ref, s.N};
+            const double us_dense = s.K % 512 == 0 ? time_us([&] { mx::dense(&uout, 1, s.K, d_act, T, false, nullptr); }) : 0.0;
+            std::printf("| %-12s | %4lld | %5lld | %5lld | %12.1f | %12.1f | %6.2fx | %12.1f |\n", s.name, (long long) s.N,
+                        (long long) s.K, (long long) T, us_old, us_new, us_old / us_new, us_dense);
         }
         cudaEventDestroy(e0);
         cudaEventDestroy(e1);
