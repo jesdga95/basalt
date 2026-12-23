@@ -145,6 +145,72 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     return true;
 }
 
+namespace {
+
+// The grammar takes any text here: a parameter's value or a JSON string, no part of a call's own spelling.
+bool takes_text(const GrammarState& st) { return st.allows("q") && st.allows("7") && st.allows(" "); }
+
+std::string_view skip_blank(std::string_view s) {
+    const size_t at = s.find_first_not_of(" \t\r\n");
+    return at == std::string_view::npos ? std::string_view() : s.substr(at);
+}
+
+// The text without the whitespace around it, Unicode's too, as the reply's parser takes it off a header.
+std::string_view trim(std::string_view s) {
+    static constexpr std::string_view kSpaces[] = {
+        " ", "\t", "\n", "\v", "\f", "\r", "\x1c", "\x1d", "\x1e", "\x1f", "\xc2\x85", "\xc2\xa0", "\xe1\x9a\x80",
+        "\xe2\x80\x80", "\xe2\x80\x81", "\xe2\x80\x82", "\xe2\x80\x83", "\xe2\x80\x84", "\xe2\x80\x85", "\xe2\x80\x86", "\xe2\x80\x87",
+        "\xe2\x80\x88", "\xe2\x80\x89", "\xe2\x80\x8a", "\xe2\x80\xa8", "\xe2\x80\xa9", "\xe2\x80\xaf", "\xe2\x81\x9f", "\xe3\x80\x80"};
+    for (bool more = true; more;) {
+        more = false;
+        for (const std::string_view w : kSpaces) {
+            if (s.starts_with(w)) s.remove_prefix(w.size()), more = true;
+            if (s.ends_with(w)) s.remove_suffix(w.size()), more = true;
+        }
+    }
+    return s;
+}
+
+bool is_letter(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'; }
+bool is_word(char c) { return is_letter(c) || (c >= '0' && c <= '9'); }
+
+// The text after the last call_head ("to=", its blank optional) that starts a word there; false without one.
+bool after_head(std::string_view text, std::string_view& rest) {
+    const std::string_view key = skip_blank(tool_form().call_head);
+    for (size_t at = text.rfind(key); at != std::string_view::npos; at = at > 0 ? text.rfind(key, at - 1) : std::string_view::npos)
+        if (at == 0 || !is_word(text[at - 1])) {
+            rest = text.substr(at + key.size());
+            return true;
+        }
+    return false;
+}
+
+// The recipient of a message's header (`header`: its whole text, `role`: what it may start with): up to the header's end or its
+// note, without the blanks around it.
+std::string_view recipient(std::string_view header, std::string_view role) {
+    header = trim(header);
+    if (header.starts_with(role)) header.remove_prefix(role.size());
+    std::string_view rest;
+    if (!after_head(header, rest)) return {};
+    const std::string& note = tool_form().call_note;
+    return trim(note.empty() ? rest : rest.substr(0, rest.find(note)));
+}
+
+// The recipient of a header in the middle of a text, with no control token before it: a name that starts with a letter and has no
+// blank after it, but for a note of one word.
+std::string_view bare_recipient(std::string_view text) {
+    std::string_view rest;
+    if (!after_head(text, rest) || rest.empty() || !is_letter(rest[0])) return {};
+    const std::string& note = tool_form().call_note;
+    const size_t at = note.empty() ? std::string_view::npos : rest.find(note);
+    if (at == std::string_view::npos) return rest;
+    const std::string_view word = rest.substr(at + note.size());
+    const bool one = !word.empty() && std::all_of(word.begin(), word.end(), [](char c) { return is_word(c) || c == '-'; });
+    return one ? rest.substr(0, at) : std::string_view();
+}
+
+}  // namespace
+
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
     err.clear();
     on_ = false;
@@ -162,12 +228,23 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     has_grammar_ = (bool) rg.grammar;
     hold_calls_ = has_grammar_ && !tool_form().call_start.empty() && pv_.header_end >= 0 && !call_names_.empty();
     header_open_ = -1;
+    role_.clear();
     if (hold_calls_) {
         size_t last = 0;
         for (int32_t t : pv_.framing)
             if (const size_t at = tool_form().call_join.rfind(pv_.vocab->bytes(t)); at != std::string::npos && at >= last) header_open_ = t, last = at;
-        // the reply starts in its first message's header, right after the prompt's <start>role
-        for (size_t i = n_prompt; i-- > 0 && !state_.header && prompt[i] != pv_.header_end;) state_.header = prompt[i] == header_open_;
+        if (header_open_ >= 0) {   // <start>role to=: the role
+            std::string_view join = tool_form().call_join;
+            join.remove_prefix(last + pv_.vocab->bytes(header_open_).size());
+            if (join.ends_with(tool_form().call_head)) join.remove_suffix(tool_form().call_head.size());
+            role_ = trim(join);
+        }
+        // the reply starts in its first message's header, which the prompt has begun: <start>role
+        size_t at = n_prompt;
+        while (at > 0 && prompt[at - 1] != header_open_ && prompt[at - 1] != pv_.header_end) --at;
+        state_.header = at > 0 && prompt[at - 1] == header_open_;
+        for (; state_.header && at < n_prompt; ++at)
+            if (prompt[at] >= 0 && (size_t) prompt[at] < pv_.vocab->size()) state_.said += pv_.vocab->bytes((int32_t) prompt[at]);
     }
     if (!rg.grammar) {
         if (!ban_think_) return true;
@@ -242,41 +319,16 @@ bool Guard::is_framing(int32_t token) const {
     return std::find(pv_.framing.begin(), pv_.framing.end(), token) != pv_.framing.end();
 }
 
-namespace {
-
-// The grammar takes any text here: a parameter's value or a JSON string, no part of a call's own spelling.
-bool takes_text(const GrammarState& st) { return st.allows("q") && st.allows("7") && st.allows(" "); }
-
-std::string_view skip_blank(std::string_view s) {
-    const size_t at = s.find_first_not_of(" \t\r\n");
-    return at == std::string_view::npos ? std::string_view() : s.substr(at);
-}
-
-// The tool of the request a header's text addresses: NAME after call_head ("to=", its blank optional after a mark).
-const std::string* addressed(std::string_view header, const std::vector<std::string>& names) {
-    const std::string_view key = skip_blank(tool_form().call_head);
-    for (const std::string& name : names) {
-        if (!header.ends_with(name)) continue;
-        std::string_view lead = header.substr(0, header.size() - name.size());
-        if (!lead.ends_with(key)) continue;
-        lead.remove_suffix(key.size());
-        const unsigned char c = lead.empty() ? ' ' : (unsigned char) lead.back();
-        if (!std::isalnum(c) && c != '_' && c < 0x80) return &name;
-    }
-    return nullptr;
-}
-
-}  // namespace
-
 Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) const {
     const ToolForm& form = tool_form();
     const bool framing = is_framing(token);
     if (s.st.active()) return framing && takes_text(s.st) ? Hold::refused : Hold::pass;
     if (token == pv_.header_end) {
-        if (s.header && s.said.find(skip_blank(form.call_head)) == std::string::npos) return Hold::refused;   // no recipient yet
+        if (unnamed(s)) return Hold::refused;
         if (std::string_view(s.said).ends_with(form.call_start)) return Hold::refused;   // the tag broke off
-        const std::string* name = addressed(s.said, call_names_);
-        return name && s.st.start(form.call_head + *name + form.call_join_end) ? Hold::started : Hold::pass;
+        const std::string_view to = s.header ? recipient(s.said, role_) : bare_recipient(s.said);
+        const auto tool = std::find(call_names_.begin(), call_names_.end(), to);
+        return tool != call_names_.end() && s.st.start(form.call_head + *tool + form.call_join_end) ? Hold::started : Hold::pass;
     }
     if (framing || !s.opens) return Hold::pass;
     const std::string body = s.said + b;
@@ -284,6 +336,8 @@ Guard::Hold Guard::hold_call(State& s, int32_t token, const std::string& b) cons
     if (!text.starts_with(form.call_start)) return Hold::pass;
     return s.st.start(text) ? Hold::started : Hold::refused;
 }
+
+bool Guard::unnamed(const State& s) const { return !s.st.active() && s.header && recipient(s.said, role_).empty(); }
 
 void Guard::note_said(State& s, int32_t token, const std::string& b) const {
     if (s.st.active() || is_framing(token)) {
@@ -304,13 +358,13 @@ void Guard::forbid_held(size_t n_words, const uint32_t*& bits) {
     const bool text = state_.st.active() && takes_text(state_.st);
     const bool cut = !state_.st.active() && std::string_view(state_.said).ends_with(start);
     const bool opens = !state_.st.active() && state_.opens;
-    const bool unnamed = !state_.st.active() && state_.header && state_.said.find(skip_blank(tool_form().call_head)) == std::string::npos;
-    if (!text && !cut && !opens && !unnamed) return;
+    const bool nobody = unnamed(state_);
+    if (!text && !cut && !opens && !nobody) return;
     if (bits != mask_bits_.data()) mask_bits_.assign(bits, bits + n_words);
     const auto forbid = [&](size_t t) { mask_bits_[t >> 5] &= ~(1u << (unsigned) (t & 31u)); };
     if (text)
         for (int32_t t : pv_.framing) forbid((size_t) t);
-    if (cut || unnamed) forbid((size_t) pv_.header_end);
+    if (cut || nobody) forbid((size_t) pv_.header_end);
     if (opens) {
         const std::string body(skip_blank(state_.said));
         for (size_t t = 0; t < pv_.vocab->size(); ++t) {

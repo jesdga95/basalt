@@ -12,7 +12,8 @@ using Text = std::vector<std::string>;   // a reply as its tokens' texts
 
 const Text kPieces = {" to=",     "fact",  "ping", "user", "self",   "<|message|>", "<|eom|>", "<|start|>", "<|eot|>", "assistant", "<",
                       "atem",     ":",     "function", "_calls", ">", "\n",         "invoke",  " name",     "=\"",     "\">",       "parameter",
-                      "text",     "</",    "|",    "message", "plan", "atempo",      " ",       "q",         "7"};
+                      "text",     "</",    "|",    "message", "plan", "atempo",      " ",       "q",         "7",         " constrain=",
+                      "json",     "\xC2\xA0", "\xC3\xA9", "to="};
 
 int32_t id(const std::string& p) { return (int32_t) (std::find(kPieces.begin(), kPieces.end(), p) - kPieces.begin()); }
 
@@ -58,6 +59,7 @@ ToolForm atem_form() {
     f.call_join = "<|eom|><|start|>assistant to=";
     f.call_join_end = "<|message|>";
     f.call_start = "<atem";
+    f.call_note = " constrain=";
     return f;
 }
 
@@ -109,6 +111,42 @@ void guard_calls_cases() {
         CHECK(!d.allows(id("<|message|>")) && d.allows(id(" to=")) && d.allows(id("plan")));
     }
 
+    // the recipient is what the server's parser reads: the header's text after to=, without the blanks around it and up to a note
+    const Text kNote = {" constrain=", "json"};
+    for (const Text& nobody : {Text{" to="}, Text{" to=", " "}, Text{" to=", "\xC2\xA0", "\n"}, cat({{" to="}, kNote}), cat({{" to=", " "}, kNote})}) {
+        CHECK(refused(cat({nobody, kMsg})) == (int) nobody.size());
+        CHECK(refused(cat({kUser, {"plan"}, kNext, nobody, kMsg})) == (int) (nobody.size() + 7));
+        CHECK(refused(cat({nobody, {" to=", "user"}, kMsg, {"plan"}, kEnd})) == -1);
+        Guard g = guard();
+        const auto v = ids(cat({nobody, kMsg}));
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == (int) nobody.size());
+        Draws d{{id("fact")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("fact"));
+        CHECK(!d.allows(id("<|message|>")) && d.allows(id("fact")) && d.allows(id("user")) && d.allows(id(" ")));
+    }
+    for (const Text& tool : {Text{" to=", "fact", " "}, Text{" to=", " ", "fact"}, Text{" ", " to=", "fact", "\n", " "}, Text{"to=", "fact"},
+                             Text{" to=", "fact", "\xC2\xA0"}, cat({{" to=", "fact"}, kNote}), cat({{" to=", "fact", " "}, kNote})}) {
+        CHECK(refused(cat({tool, kMsg, {"plan"}})) == (int) tool.size() + 1);
+        CHECK(refused(cat({kUser, {"plan"}, kNext, tool, kMsg, {"plan"}})) == (int) tool.size() + 8);
+        CHECK(refused(cat({tool, kMsg, call, kEnd})) == -1);
+        Guard g = guard();
+        const auto v = ids(cat({tool, kMsg, {"plan"}}));
+        CHECK(g.scan(v.data(), (int) v.size(), 0) == (int) tool.size() + 1);
+        Draws d{{id("plan"), id("<")}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == id("<"));
+        CHECK(!d.allows(id("plan")) && d.allows(id("<")));
+    }
+    CHECK(refused(cat({{" to=", "fact", "ping"}, kMsg, {"plan"}, kEnd})) == -1);   // no tool of the request: a text
+    CHECK(refused(cat({{" to=", "user", " "}, kMsg, {"plan"}, kEnd})) == -1);
+    // in the middle of a text a blank after the name makes it text there too, and so does a word before it
+    CHECK(refused(cat({kUser, {"plan", " to=", "fact"}, kNote, kMsg, {"plan"}})) == 9);
+    CHECK(refused(cat({kUser, {"plan", "\xC3\xA9", "to=", "fact"}, kMsg, {"plan"}})) == 8);
+    CHECK(refused(cat({kUser, {"plan", " to=", "fact", " "}, kMsg, {"plan"}, kEnd})) == -1);
+    CHECK(refused(cat({kUser, {"plan", " to=", "fact"}, kNote, {" "}, kMsg, {"plan"}, kEnd})) == -1);
+    CHECK(refused(cat({kUser, {"plan", "to=", "fact"}, kMsg, {"plan"}, kEnd})) == -1);
+
     // whole calls: in the tool's message, in another one, after text, and a second one in a message of its own
     CHECK(refused(cat({kFact, call, kEnd})) == -1);
     CHECK(refused(cat({kUser, call, kEnd})) == -1);
@@ -127,6 +165,7 @@ void guard_calls_cases() {
 
     // a message to a tool is that tool's call
     CHECK(refused(cat({kFact, {"plan"}})) == 3);
+    CHECK(refused(cat({{" to=", "ping"}, kMsg, kEnd})) == 3);   // an empty message to a tool without parameters: its call is written
     CHECK(refused(cat({kFact, {"<", "atem", ":", "parameter"}})) == 6);
     CHECK(refused(cat({kFact, kOpen, kName, {"ping"}})) == (int) (kFact.size() + kOpen.size() + kName.size()));
     CHECK(refused(cat({kUser, kOpen, kName, {"ping"}})) == -1);
