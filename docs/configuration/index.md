@@ -131,6 +131,13 @@ groups `(...)` and `(?:...)`, alternation `|`, and the quantifiers `*`, `+`, `?`
 `\n`, `\t`, `\r`, `\\`, `\"`, `\[`, `\]`, `\-`, `\xNN`, `\uNNNN` and `\UNNNNNNNN` name the character
 they spell. A shorthand also works inside a class (`[\d]` is `[0-9]`).
 
+The pattern matches the decoded string value; the grammar rule matches its JSON encoding. Printable
+characters appear raw; `"`, `\` and the control characters appear as their JSON escapes (`\"`, `\\`,
+`\t`, `\n`, `\r`, `\f`, `\b`, and `\u00xx` for the control characters without a short escape). A
+pattern string therefore always stays inside its quotes and always decodes to valid JSON: `.` and
+negated classes cannot swallow the closing quote or a separator, and a raw control byte can never
+appear inside the string.
+
 Not supported: the word-boundary assertions `\b` and `\B`, the lookaround forms `(?=`, `(?!`, `(?<=`
 and `(?<!`, an anchor inside the pattern, an unanchored pattern, and a negated shorthand (`\D`, `\W`,
 `\S`) inside a character class.
