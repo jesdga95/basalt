@@ -12,6 +12,7 @@
 // stores write it out, so no thread waits on a load or a store of its own; the tile's token scales are copied into
 // shared memory at the block's start for the same reason.  FP32 outputs go straight from the accumulators.
 #include "basalt/prefill/fp4_dense.hpp"
+#include "fp4_dense_quant.hpp"
 
 #include "basalt/kernels/silu.cuh"
 
@@ -781,10 +782,15 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
     }
     uint8_t* codes = (uint8_t*) act;
     uint8_t* scales = codes + (size_t) rows * (size_t) (cols / 2);
-    const RereadShape b = reread_shape(rows, cols);
-    quantize_kernel<false><<<b.grid, b.threads, b.smem, (cudaStream_t) stream>>>(
-        x, codes, scales, gs, (int) cols, ld, rows);
-    ck(cudaGetLastError(), "quantize");
+    const int threads_1p = (int) (cols / 16);
+    if (threads_1p >= 128 && threads_1p <= 768 && (threads_1p & 31) == 0) {
+        detail::launch_quantize_1pass(x, codes, scales, gs, rows, cols, ld, stream);
+    } else {
+        const RereadShape b = reread_shape(rows, cols);
+        quantize_kernel<false><<<b.grid, b.threads, b.smem, (cudaStream_t) stream>>>(
+            x, codes, scales, gs, (int) cols, ld, rows);
+        ck(cudaGetLastError(), "quantize");
+    }
 }
 
 void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,

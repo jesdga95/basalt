@@ -33,6 +33,17 @@ void quantize(const float* x, int64_t rows, int64_t cols, int64_t ld, void* act,
 /// saturating.
 void quantize_static(const float* x, int64_t rows, int64_t cols, int64_t ld, const float* input_scale, void* act, float* gs,
                      void* stream);
+/// Maximum row width supported by the fused add-norm + rms_norm_quantize kernels (one row held in shared memory).
+constexpr int64_t kAddNormMaxCols = 8192;
+/// Fused post-sublayer residual add-norm (x += rms_norm(y, w_post, eps_post), 256-thread FMA reduction order)
+/// followed by static-scale rms_norm_quantize_static(x, w_next, eps_next, input_scale) into `act` / `gs`.
+void add_norm_rms_quantize_static(float* x, const float* y, const float* w_post, float eps_post, const float* w_next,
+                                  float eps_next, int64_t rows, int64_t cols, const float* input_scale, void* act,
+                                  float* gs, void* stream);
+/// Fused post-sublayer residual add-norm (x += rms_norm(y, w_post, eps_post), 1024-thread reduction order)
+/// followed by optional dynamic-scale rms_norm_quantize(x, w_next, eps_next) into `act` / `gs` when `w_next` is non-null.
+void add_norm_rms_quantize(float* x, const float* y, const float* w_post, float eps_post, const float* w_next,
+                           float eps_next, int64_t rows, int64_t cols, void* act, float* gs, void* stream);
 /// rms_norm_quantize with the static scale of quantize_static (no normed rows out).
 void rms_norm_quantize_static(const float* x, const float* w, float eps, int64_t rows, int64_t cols, const float* input_scale,
                               void* act, float* gs, void* stream);
