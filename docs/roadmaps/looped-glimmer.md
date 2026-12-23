@@ -122,11 +122,12 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
       cccl, cudart, cublas, nvvm). Configure command:
       `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=<tk>/bin/nvcc -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON`
       (system nvcc 12.9 is too old; release workflow pins 13.0.2).
-- [~] Build `loop/glimmer` (== main @35eeea3db) on robert2: configure OK with the CUDA 13.4 toolkit
-      (`-DCMAKE_CUDA_COMPILER=<tk>/bin/nvcc -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON`, arch 120).
-      Built and passing 2026-12-23: `loop_schedule_test` (ok), `loop_checkpoint_test` (71 checks, 0 failed),
-      `loop_kernels_parity` (ok). Remaining: `qwen4exp_loop_session_test`, `dec_commit_parity_loop`
-      (task-f3dc38ea builds them) + `basalt-bench` smoke.
+- [x] Build `loop/glimmer` on robert2 and run `ctest -R "loop|dec_commit_parity"` — **6/6 pass** 2026-12-23
+      (`qwen4exp_loop_session_test`, `dec_commit_parity`, `dec_commit_parity_loop`, `loop_kernels_parity`,
+      `loop_schedule_test`, `loop_checkpoint_test`), 3.5 s total, ran beside the live :8011 serve (small tests).
+      Build fixes from the dsh worker merged: leftover merge-conflict markers resolved (`0490be54a`), qwen4exp
+      solo weight save/restore (`d911b4e96`). Need `-DBASALT_MODEL_QWEN4EXP=ON` for `qwen4exp_loop_session_test`.
+      Note: the dsh sandbox has no CUDA device; GPU tests were run here.
       **2026-12-23 build fix (`0490be54a` on `loop/glimmer`, pushed to fork):** the merge `3bf8d15b7` had
       committed unresolved conflict markers in 4 files (`include/basalt/models/qwen4exp/decode/verify.hpp`,
       `expert_dispatch.hpp`, `src/models/qwen4exp/decode/expert_dispatch.cpp`,
@@ -157,8 +158,10 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
 - [ ] Confirm the `disk_identity_extra` follow-up (loop identity in the disk cache key).
 
 ### Phase 2 — museglimmer loop hooks (design → implement)
-- [ ] Design doc `docs/roadmaps/looped-glimmer-design.md`: loop block, targets, gate/mixer, KV, prefill-once
-      semantics, memory budget on the 5090 (17.98 GiB pack, 4 × 262K lanes).
+- [x] Design doc `docs/roadmaps/looped-glimmer-design.md` (2026-12-23): core `[18,34)` 16 layers (T=2 default),
+      7+1 LoRA targets, gate/mixer, LoopCD, prefill-once with per-visit KV (rejects shared KV), 5090 budget
+      (T=2 ~28.8 GiB used / 3.4 GiB free), implementation checklist §8, test plan §9. Plus 'Design inputs — pending PRs'
+      section in this file (#1219/#2497/#1161/#1427 review).
 - [ ] Implement `src/models/museglimmer/loop/` hooks + layout staging; `--loop-adapter` / `--loop-passes`
       accepted (1 pass bit-identical; models without hooks still refuse).
 - [ ] Parity + unit tests for the new hooks; `ctest -R loop` still green.
@@ -243,3 +246,5 @@ Strata's schema.
   shared core does not adopt (and #2534 rejects `loop_cd_omega != 0`). Per-token omega here is only the
   fixed decay schedule (#1219/#1427) or per-row staging (#1219). Learned per-token omega or dual coda
   would be new local work, not an upstream lift.
+- 2026-12-23 evening: 6/6 loop tests pass on robert2; design doc committed; pending-PR review committed; built
+  with -DBASALT_MODEL_QWEN4EXP=ON.
