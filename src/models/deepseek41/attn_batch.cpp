@@ -133,6 +133,7 @@ public:
             return false;
         }
         if (il == 0 || chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, st);
+        if (kv_source(il) == il) stage_ks_ = -1;   // the chunk rewrites its rows: the copy is filled again
         for (int s0 = 0; s0 < T; s0 += kSub) {
             const int S = std::min(kSub, T - s0);
             const float* xs = x + (size_t) s0 * kAttnEmbd;
@@ -150,6 +151,7 @@ public:
             return false;
         }
         if (chunk_pos0_ != pos0 || chunk_n_ != T) upload_positions(pos0, T, (cudaStream_t) stream);
+        stage_ks_ = -1;   // as in run
         for (int s0 = 0; s0 < T; s0 += kSub)
             if (!compress_sub(il, x + (size_t) s0 * kAttnEmbd, d_pos_ + s0, std::min(kSub, T - s0), stream, err)) return false;
         return true;
@@ -188,7 +190,6 @@ private:
 
     // positions, window bounds and visible compressed rows of the whole chunk
     void upload_positions(int64_t pos0, int T, cudaStream_t st) {
-        stage_ks_ = -1;   // a chunk fills the copy again
         if (pos_live_) cudaEventSynchronize(pos_copied_);
         int32_t* pos = h_pos_;
         int32_t* start = pos + T;
