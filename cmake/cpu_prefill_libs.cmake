@@ -126,8 +126,10 @@ if(MSVC)
 else()
   set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "${_isa_avx512_flags};-mbmi2")
-  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp src/kernels/cpu/kq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
+  set_source_files_properties(src/kernels/cpu/iq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
                               "-march=x86-64;-mavx2;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mno-avx512vbmi;-mf16c;-mfma;-mbmi2")
+  set_source_files_properties(src/kernels/cpu/kq_novbmi_avx512.cpp PROPERTIES COMPILE_OPTIONS
+                              "-march=x86-64;-mavx2;-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mno-avx512vbmi;-mno-avx512vbmi2;-mf16c;-mfma;-mbmi2")
 endif()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                             "${_isa_avx512_flags}")
