@@ -635,6 +635,12 @@ bool PleReader::is_open() const { return impl_->ram_mode || impl_->file.is_open(
 uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 uint64_t PleReader::ram_bytes() const { return impl_->ram_mode ? impl_->n_rows * (uint64_t) impl_->row_bytes : 0; }
 
+uint64_t PleReader::cache_index_bytes(uint32_t cache_rows) {
+    const uint64_t capacity = uint64_t(cache_rows) / WAYS * WAYS;
+    return capacity * sizeof(RowCache::Entry) +
+           ((capacity + RowCache::block_rows - 1) / RowCache::block_rows) * sizeof(std::unique_ptr<uint8_t[]>);
+}
+
 void prefetch_mapped_rows(const uint8_t* base, uint64_t n_rows, uint32_t row_bytes, const uint32_t* rows, size_t count) {
     if (base == nullptr || rows == nullptr || row_bytes == 0 || count == 0) return;
     constexpr size_t kBatch = 256;
@@ -804,7 +810,7 @@ bool PleReader::ready(Ticket t) const {
     return it == m.tickets.end() || it->second.pending == 0 || !m.error.empty();
 }
 
-bool PleReader::collect(Ticket t, std::string& err) {
+bool PleReader::collect(Ticket t, std::string& err, bool spin) {
     Impl& m = *impl_;
     const double start = now_us();
     std::unique_lock<std::mutex> lk(m.mu);
@@ -817,12 +823,14 @@ bool PleReader::collect(Ticket t, std::string& err) {
     // Spin before sleeping: a decode ticket completes within a few page reads, and a thread woken from the
     // condition variable resumes late and often on another core. The lock is only taken when the worker signals.
     if (!done()) {
-        core::SpinWait spin;
-        while (!done() && now_us() - start < COLLECT_SPIN_US) {
-            const uint64_t gen = m.done_gen.load(std::memory_order_acquire);
-            lk.unlock();
-            while (m.done_gen.load(std::memory_order_acquire) == gen && now_us() - start < COLLECT_SPIN_US) spin();
-            lk.lock();
+        if (spin) {
+            core::SpinWait sw;
+            while (!done() && now_us() - start < COLLECT_SPIN_US) {
+                const uint64_t gen = m.done_gen.load(std::memory_order_acquire);
+                lk.unlock();
+                while (m.done_gen.load(std::memory_order_acquire) == gen && now_us() - start < COLLECT_SPIN_US) sw();
+                lk.lock();
+            }
         }
         m.cv_done.wait(lk, done);
     }

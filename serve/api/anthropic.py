@@ -118,7 +118,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 else:
                     yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": d}
         elif kind == "ping":
-            yield None
+            yield ("ping", {"type": "ping"}) if started and req.get("stream") else None
         elif kind == "logprobs":
             channel, entry, call = x
             (lps["tool"].setdefault(call, []) if channel == "tool" else lps[channel]).append(entry)
@@ -133,6 +133,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             last = {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": x.get("stop_sequence")},
                     "usage": {"input_tokens": len(ids) - reused, "cache_read_input_tokens": reused,
                               "output_tokens": x["completion_tokens"]}}
+            if x.get("reasoning_wrap_up"):              # the server closed the thinking: the budget or a loop
+                last["usage"]["reasoning_wrap_up"] = x["reasoning_wrap_up"]
             if x.get("timings"):
                 last["timings"] = x["timings"]         # llama.cpp's field: the speed its clients show
             if want_lp:                             # entries no delta took (a call's closing markup)

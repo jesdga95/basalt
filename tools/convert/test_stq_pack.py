@@ -458,6 +458,34 @@ class TestStqPack(unittest.TestCase):
             self.assertEqual(json.loads(omf.read("meta"))["name"], "overwritten-stq")
             self.assertTrue(omf.verify("experts"))
 
+    def test_sub24_type_ids_and_decode(self) -> None:
+        # Pinned legacy table digest must remain unchanged.
+        self.assertEqual(stq.digest_of("pair1", stq.PAIR_N_LO, stq.PAIR_ROWS), "c089b4eb")
+        # 192..212 unchanged; 213..216 appended for n = 16, 18, 20, 22.
+        self.assertEqual(sp.pair1_type_id(16), 213)
+        self.assertEqual(sp.pair1_type_id(18), 214)
+        self.assertEqual(sp.pair1_type_id(20), 215)
+        self.assertEqual(sp.pair1_type_id(22), 216)
+        self.assertEqual(sp.pair1_type_id(24), 192)
+        self.assertEqual(sp.pair1_type_id(64), 212)
+        # Hand-computed matrix byte literals at 5120 x 2304.
+        self.assertEqual(sp.pair1_matrix_bytes(5120, 2304, 16), 1474560)
+        self.assertEqual(sp.pair1_matrix_bytes(5120, 2304, 18), 1658880)
+        self.assertEqual(sp.pair1_matrix_bytes(5120, 2304, 22), 2027520)
+        for bad in (14, 15, 17, 23, 66):
+            with self.assertRaises(ValueError):
+                sp.pair1_type_id(bad)
+
+        rng = np.random.default_rng(99)
+        suh = rng.normal(0, 0.1, size=(128,)).astype(np.float16)
+        svh = rng.normal(0, 0.1, size=(128,)).astype(np.float16)
+        for n in (16, 18, 20, 22):
+            trellis = rng.integers(0, 65536, size=(8, 8, n), dtype=np.uint16)
+            w = stq.weight(trellis, suh, svh, n)
+            self.assertEqual(w.shape, (128, 128))
+            self.assertTrue(np.all(np.isfinite(w)))
+            self.assertLess(float(np.max(np.abs(w))), 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()
