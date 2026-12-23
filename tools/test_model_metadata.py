@@ -2,8 +2,8 @@
 derived from there and compared. What the source holds: the registry table (the names, `type`), each model's adapter
 (`gpu_modes` for `maxGpus`, `kv_formats` for `recommend.kv`), data/flags.toml (which architectures take --kv) and the
 single-card refusal of a model that has one. What the docs hold (README.md's model table, docs/models/index.md):
-`maxContext`, `input`, `pack` and one name of `packs`. No source holds `expertsInRam` beyond "a dense model has no experts",
-nor `recommend.context` beyond "at most `maxContext`"; those two are choices."""
+`maxContext`, `drafter`, `input`, `pack`, `precision` and one name of `packs`. No source holds `expertsInRam` beyond "a dense
+model has no experts", nor `recommend.context` beyond "at most `maxContext`"; those two are choices."""
 import json
 import re
 import tomllib
@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = json.loads((ROOT / "docs/models/models.json").read_text(encoding="utf-8"))["models"]
-KEYS = {"id", "name", "type", "maxContext", "input", "maxGpus", "expertsInRam", "pack", "guide"}
+KEYS = {"id", "name", "type", "maxContext", "drafter", "input", "maxGpus", "expertsInRam", "pack", "precision", "guide"}
 
 
 def read(path):
@@ -96,12 +96,12 @@ def flags():
 
 
 def readme_rows():
-    """guide file -> (context cell, pack cell) of README.md's model table."""
+    """guide file -> (context cell, drafter cell, pack cell, precision link) of README.md's model table."""
     rows = {}
     for line in read("README.md").splitlines():
-        hit = re.match(r"\| \[[^\]]+\]\(docs/models/([^)#]+)\) \| ([^|]*) \| [^|]*\| [^|]*\| ([^|]*)\|", line)
+        hit = re.match(r"\| \[[^\]]+\]\(docs/models/([^)#]+)\) \| ([^|]*) \| ([^|]*) \| [^|]* \| ([^|]*) \| \[precision\]\(([^)]+)\) \|", line)
         if hit:
-            rows[hit.group(1)] = (hit.group(2).strip(), hit.group(3))
+            rows[hit.group(1)] = (hit.group(2).strip(), hit.group(3).strip(), hit.group(4), hit.group(5))
     return rows
 
 
@@ -158,7 +158,7 @@ def test_kv_flag_is_declared_for_the_architectures_that_take_it():
 def test_context_and_pack_follow_the_docs():
     readme = readme_rows()
     for m in MODELS:
-        context, pack = readme[m["guide"]]
+        context, _, pack, _ = readme[m["guide"]]
         size = re.match(r"(\d+)([KM])\b", context)
         if size:  # README states the length as 262K or 1M; a model whose pack states its own length has no number
             per = 1000 if size.group(2) == "K" else 1024 * 1024  # 262K is 262,144
@@ -173,6 +173,16 @@ def test_context_and_pack_follow_the_docs():
         numbers = re.findall(r"\bto (\d{1,3}(?:,\d{3})+)", index_columns()[m["guide"]]["Context"])
         if numbers:
             assert m["maxContext"] == int(numbers[-1].replace(",", "")), m["id"]
+
+
+def test_drafter_and_precision_follow_the_docs():
+    """`drafter` is the README table's Drafter cell; `precision` is that table's Precision link, relative to docs/."""
+    readme = readme_rows()
+    for m in MODELS:
+        _, drafter, _, precision = readme[m["guide"]]
+        assert m["drafter"] == drafter, (m["id"], m["drafter"], drafter)
+        assert m["precision"] == precision.removeprefix("docs/"), (m["id"], m["precision"], precision)
+        assert (ROOT / "docs" / m["precision"].split("#")[0]).is_file(), (m["id"], m["precision"])
 
 
 def test_packs():

@@ -16,6 +16,7 @@ const POLL_MS = 15000;
 const DOWNLOAD_POLL_MS = 1000;
 const KIND = { moe: 'models.kindMoe', dense: 'models.kindDense' };
 const INPUT = { text: 'models.inputText', image: 'models.inputImage', video: 'models.inputVideo' };
+const DOCS_BLOB = "https://github.com/jesdga95/basalt/blob/main/docs/";
 let active = false, catalog = null, error = "", timer = null, loaded = new Set();
 let downloads = {}, pending = new Set(), progressTimer = null;
 let servePend = new Set(), serveErr = {};
@@ -88,8 +89,16 @@ function card(model) {
     ? `<span class="mstate done">${esc(BTI18N.t('models.badgeDownloaded'))}</span>`
     : `<span class="mstate">${esc(BTI18N.t('models.badgeNotDownloaded'))}</span>`;
   const live = packs.some(p => loaded.has(p.alias)) ? `<span class="mstate hot">${esc(BTI18N.t('ui.loaded'))}</span>` : "";
-  const facts = [KIND[model.type] ? BTI18N.t(KIND[model.type]) : model.type, ctx(model.maxContext),
-    (model.input || []).map(i => INPUT[i] ? BTI18N.t(INPUT[i]) : i).join(" · ")].filter(Boolean);
+  const inputs = (model.input || []).map(i => INPUT[i] ? BTI18N.t(INPUT[i]) : i).join(" · ");
+  const spec = [[BTI18N.t('models.fType'), esc(KIND[model.type] ? BTI18N.t(KIND[model.type]) : model.type)],
+    [BTI18N.t('models.fContext'), esc(ctx(model.maxContext))]];
+  if (model.drafter) spec.push([BTI18N.t('models.fDrafter'), esc(model.drafter)]);
+  if (inputs) spec.push([BTI18N.t('models.fInputs'), esc(inputs)]);
+  if (model.precision) spec.push([BTI18N.t('models.fPrecision'),
+    `<a href="${esc(DOCS_BLOB + model.precision)}" target="_blank" rel="noopener">${esc(BTI18N.t('models.docs'))}</a>`]);
+  if (model.pack) spec.push([BTI18N.t('models.fPack'),
+    `<a href="${esc(model.pack)}" target="_blank" rel="noopener">${esc(BTI18N.t('models.repo'))}</a>`]);
+  const specHtml = spec.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${v}</dd>`).join("");
   const rows = packs.map(p => `<div class="mpack">
       <span class="mfile">${esc(p.alias || p.file)}</span>
       <span class="mtag${p.registered ? "" : " dim"}">${esc(BTI18N.t(p.registered ? 'models.config' : 'models.onDisk'))}</span>
@@ -99,10 +108,9 @@ function card(model) {
   const why = packs.map(p => p.alias && serveErr[p.alias]).find(Boolean);
   return `<article class="mcard" role="listitem">
     <div class="mhead"><h2>${esc(model.name || model.id)}</h2><div class="mflags">${badge}${live}</div></div>
-    <p class="mfacts">${facts.map(esc).join(" · ")}</p>
+    <dl class="mspec">${specHtml}</dl>
     <div class="mbody">${rows || `<p class="mempty">${esc(BTI18N.t('models.noPack'))}</p>`}</div>
     ${why ? `<p class="mfail">${esc(BTI18N.t('models.serveFailed', { why }))}</p>` : ""}
-    ${model.pack ? `<div class="mlinks"><a href="${esc(model.pack)}" target="_blank" rel="noopener">${esc(BTI18N.t('models.repo'))}</a></div>` : ""}
     ${downloadBlock(model)}
   </article>`;
 }

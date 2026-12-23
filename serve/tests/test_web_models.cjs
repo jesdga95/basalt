@@ -15,9 +15,11 @@ const EN = {
   "models.repo": "Hugging Face", "models.resume": "Resume", "models.footHint": "The server loads the packs its config names",
   "models.noConfig": "This server was not started from a config file", "models.loading": "Loading the model list",
   "models.failed": "Could not read the model list", "models.needKey": "This server asks for a key",
-  "models.gib": "{n} GiB", "models.contextK": "{n}K context", "models.contextM": "{n}M context",
+  "models.gib": "{n} GiB", "models.contextK": "{n}K", "models.contextM": "{n}M",
   "models.kindMoe": "MoE", "models.kindDense": "Dense",
   "models.inputText": "Text", "models.inputImage": "Image", "models.inputVideo": "Video",
+  "models.fType": "Type", "models.fContext": "Context", "models.fDrafter": "Drafter",
+  "models.fInputs": "Inputs", "models.fPrecision": "Precision", "models.fPack": "Pack", "models.docs": "Docs",
   "models.summary": "{supported} supported \u00b7 {downloaded} downloaded \u00b7 {configured} configured",
   "models.title": "Models", "models.refresh": "Refresh",
   "models.dirLabel": "Model folder", "models.dirEdit": "Change", "models.dirSave": "Save",
@@ -33,12 +35,12 @@ function catalog() {
   return {
     configured: true, dir: "/root/basalt-src/model", custom: false, found: 2,
     models: [
-      { id: "Alpha-Model", name: "Alpha Model", type: "moe", maxContext: 262144, input: ["text", "image", "video"],
-        pack: "https://huggingface.co/x/Alpha-Model", downloaded: true, configured: true,
+      { id: "Alpha-Model", name: "Alpha Model", type: "moe", maxContext: 262144, drafter: "DFlash 2", input: ["text", "image", "video"],
+        pack: "https://huggingface.co/x/Alpha-Model", precision: "precision/alpha.md", downloaded: true, configured: true,
         packs: [{ alias: "Alpha-NVFP4", file: "Alpha-NVFP4.basalt", size: 34 * 1024 ** 3, registered: true,
                   serve: { loaded: true, loading: false, asleep: false } }] },
-      { id: "Beta-27B", name: "Beta 27B", type: "dense", maxContext: 524288, input: ["text"],
-        pack: "https://huggingface.co/x/Beta-27B", downloaded: false, configured: false, packs: [] },
+      { id: "Beta-27B", name: "Beta 27B", type: "dense", maxContext: 524288, drafter: "MTP", input: ["text"],
+        pack: "https://huggingface.co/x/Beta-27B", precision: "models/beta.md#against-the-bf16-reference", downloaded: false, configured: false, packs: [] },
       { id: "Gamma", name: "Gamma", type: "moe", maxContext: 131072, input: ["text"],
         pack: null, downloaded: false, configured: false,
         packs: [{ alias: null, file: "Gamma-OLD.basalt", size: 2 * 1024 ** 3, registered: false }] },
@@ -98,8 +100,12 @@ async function main() {
     assert.equal((html.match(/class="mcard"/g) || []).length, 4);
     for (const name of ["Alpha Model", "Beta 27B", "Gamma"]) assert.ok(html.includes(">" + name + "<"), name);
     assert.ok(html.includes(">Downloaded<") && html.includes(">Not downloaded<"));
-    assert.ok(html.includes("MoE \u00b7 256K context \u00b7 Text \u00b7 Image \u00b7 Video"));
-    assert.ok(html.includes("Dense \u00b7 512K context \u00b7 Text"));
+    assert.ok(html.includes(">MoE<") && html.includes(">256K<") && html.includes(">Text \u00b7 Image \u00b7 Video<"));
+    assert.ok(html.includes(">Drafter<") && html.includes(">DFlash 2<"));
+    assert.ok(html.includes(">Dense<") && html.includes(">512K<"));
+    assert.ok(html.includes(">MTP<"), "Beta names its drafter too");
+    assert.ok(html.includes('href="https://github.com/jesdga95/basalt/blob/main/docs/precision/alpha.md"'));
+    assert.ok(html.includes('href="https://github.com/jesdga95/basalt/blob/main/docs/models/beta.md#against-the-bf16-reference"'));
     assert.ok(html.includes("Alpha-NVFP4.basalt \u00b7 34.0 GiB"));
     assert.ok(html.includes(">Configured<") && html.includes(">On disk<"));
     assert.ok(html.includes("Gamma-OLD.basalt \u00b7 2.00 GiB"));
