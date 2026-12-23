@@ -55,7 +55,7 @@ void test_gdp_scan_tc_tp2() {
         const int64_t ld_ab = (int64_t) heads * (1 + 3 + s.rec_n());
         const size_t st_sz = (size_t) heads * m5::kGdpV * m5::kGdpK;
         for (int rows : {1, 15, 16, 17, 64, 100, 1024, 4096, 16384}) {
-            if ((heads != 12 && rows == 16384) || (heads == 20 && rows == 4096)) continue;
+            if (heads != 12 && rows == 16384) continue;
             std::vector<float> h_conv, h_ab, h_st;
             make_inputs(heads, rows, 0.85f, 0.999f, h_conv, h_ab, h_st, ld_ab);
             const size_t out_sz = (size_t) rows * s.out_cols();
@@ -82,11 +82,12 @@ void test_gdp_scan_tc_tp2() {
             double scos = 0, srel = 0, ocos = 0, orel = 0;
             check_rel(sr, stc, scos, srel);
             check_rel(oor, oot, ocos, orel);
+            // the scan keeps the state in BF16: its largest error is about 1.5 BF16 units (2^-8) of the largest value
             const bool ok = !any_nonfinite(stc) && !any_nonfinite(oot) && scos >= 0.9999 && ocos >= 0.9999 &&
-                            srel <= 5e-3 && orel <= 5e-3;
+                            srel <= 6e-3 && orel <= 6e-3;
             expect(ok, "gdp_scan_tc_tp2 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads, rows, ocos,
                    orel, scos, srel);
-            if ((heads == 12 && rows == 100) || (heads == 20 && rows == 1024)) {   // direct CPU FP64 reference check
+            if ((heads == 12 && rows == 100) || (heads == 20 && rows == 4096)) {   // direct CPU FP64 reference check
                 std::vector<double> cs(h_st.begin(), h_st.end()), co(out_sz, 0.0);
                 const int qc = s.q_cols(), kc = s.k_cols(), cols = s.conv_cols(), K = m5::kGdpK, V = m5::kGdpV;
                 const double qsc = 1.0 / std::sqrt((double) K);
@@ -115,7 +116,7 @@ void test_gdp_scan_tc_tp2() {
                 std::vector<float> fcs(cs.begin(), cs.end()), fco(co.begin(), co.end());
                 double c_sc = 0, c_sr = 0, c_oc = 0, c_or = 0;
                 check_rel(fcs, stc, c_sc, c_sr); check_rel(fco, oot, c_oc, c_or);
-                expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= 5e-3 && c_or <= 5e-3,
+                expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= 6e-3 && c_or <= 6e-3,
                        "gdp_scan_tc_tp2 vs CPU FP64 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads,
                        rows, c_oc, c_or, c_sc, c_sr);
             }
