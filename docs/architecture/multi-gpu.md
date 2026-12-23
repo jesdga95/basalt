@@ -15,15 +15,15 @@ server config (`serve/config.py` `MODEL_OPTIONS`), so each model in a config set
 | Setting | Values | Default | Meaning |
 | --- | --- | --- | --- |
 | `gpu` | `0`, `0,1`, `1,0,2`, ..., `all` | GPU 0 alone, with one warning that names the other visible cards | The cards, numbered as `nvidia-smi` numbers them. The first card listed is the main card. `all` is every visible card in order, so GPU 0 is the main card. |
-| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B and Muse Glimmer 1.5: exactly two cards) | none | Required when `gpu` names two or more cards; an error with one card. |
+| `gpu-mode` | `peer`, `split`, `tensor` (Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5: exactly two cards) | none | Required when `gpu` names two or more cards; an error with one card. |
 | `gpu-share` | positive numbers, one per card, such as `3,1` | see [shares](#shares) | Relative shares in the order of `gpu`; an error with one card; refused with `tensor`. |
 
 - **peer:** the main card runs every layer and the others help: experts and prompt stages in a mixture-of-experts model, prompt
   stages in a dense one.
 - **split:** the layers are divided between the cards in order; each layer's KV and state stay on its card; the cuts follow the
   shares.
-- **tensor:** every layer sharded across two cards in equal halves. Qwen4-35B-A3B and Muse Glimmer 1.5 run it on exactly two
-  cards; other models refuse it. An explicit `gpu-share` is refused.
+- **tensor:** every layer sharded across two cards in equal halves. Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5 run it
+  on exactly two cards; other models refuse it. An explicit `gpu-share` is refused.
 
 One mode per run: a split with a peer on a third card does not exist. Inside peer mode the models keep their per-operation splits
 (Flash-Next's head and GDN splits, which follow the cards' bandwidth) and overlapped split windows; those are mechanics of the
@@ -89,7 +89,7 @@ given `gpu-share` is used for every use except tensor, which refuses it; otherwi
 | peer, experts | the experts outside the main card, dealt hottest first to the peers by share; the main card always fills first | the peers' measured host links when the model gives one for every peer, otherwise their free VRAM |
 | peer, prompt stages | the layers of a long prompt's chunk: the main card reads the first part, each stage card the next part by share | memory bandwidth (a slow card must not take a large part of a chunk's layers); with two cards the cut then moves toward the main card by what long reads show (`model::StageTuner`) |
 | peer, the main card's hot share | only when `gpu-share` is given (Flash-Next): the hottest experts are interleaved between the main card and a peer by share | off: the main card keeps the hottest |
-| tensor | each card's equal half of each layer's sharded weights (Qwen4-35B-A3B and Muse Glimmer 1.5) | equal; an explicit `gpu-share` is refused |
+| tensor | each card's equal half of each layer's sharded weights (Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5) | equal; an explicit `gpu-share` is refused |
 
 ## The shared layer
 
@@ -122,8 +122,8 @@ virtual std::string gpu_report(int card) const;
 ```
 
 A model that runs split derives `SplitHooks` and calls `split_open` itself during its load; tensor has no hook class and is
-the model's own (Qwen4-35B-A3B and Muse Glimmer 1.5). `gpu_modes()` is what makes the shared layer refuse the modes the model
-lacks, so every model states it, including one that runs a single card only (all zeros).
+the model's own (Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5). `gpu_modes()` is what makes the shared layer refuse the
+modes the model lacks, so every model states it, including one that runs a single card only (all zeros).
 
 ### Peer
 
@@ -168,9 +168,9 @@ at the old sizes, so those bytes are swapped.
 
 ### Tensor
 
-Qwen4-35B-A3B and Muse Glimmer 1.5 run tensor on exactly two cards; each model owns the mode, so there is no shared hook class
-like `PeerHooks` or `SplitHooks`. The shared layer parses `tensor`, checks `GpuModes::tensor` (2 for both, 0 for every other
-model), and refuses an explicit `gpu-share`.
+Qwen4-35B-A3B, Mistral 5 Nano and Muse Glimmer 1.5 run tensor on exactly two cards; each model owns the mode, so there is no
+shared hook class like `PeerHooks` or `SplitHooks`. The shared layer parses `tensor`, checks `GpuModes::tensor` (2 for these
+three, 0 for every other model), and refuses an explicit `gpu-share`.
 
 **Qwen4-35B-A3B** splits every layer and every expert between the two cards: half the attention heads and half of every
 expert's rows on each, summed after each half layer. Both cards exchange FP32 partials and BF16 sums through peer access or
@@ -263,7 +263,7 @@ compares: bitwise steps, greedy identity, KLD (mean, worst), top-1; exit 0 only 
 | peer, experts, whole model | the same mode with the tier frozen; a single card is not bitwise, its spill runs on the CPU | greedy identical; decode-path KLD against the BF16 base and top-1 the same or better |
 | peer, Inkling | one card (CPU experts) | KLD and top-1 the same or better; a peer's rows equal the main card's for the same experts; every spilled expert copied back: bitwise |
 | split | one card where the model fits at the check's context; otherwise the same split with every part on one GPU (`--diag-gpu-same`) | bitwise: KLD 0, greedy identical |
-| tensor (Qwen4-35B-A3B, Muse Glimmer 1.5) | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
+| tensor (Qwen4-35B-A3B, Mistral 5 Nano, Muse Glimmer 1.5) | one card | KLD and top-1 the same or better; not bitwise if partial sums meet with a different rounding |
 
 KLD is [wikitext KLD](../precision/quality.md#wikitext-kld) through the decode path; the preferred quality check is the
 [quality suite](../precision/quality-suite.md). A peer's expert sum can reorder against one card's, which shows as rounding-level
