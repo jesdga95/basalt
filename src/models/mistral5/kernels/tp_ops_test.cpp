@@ -915,7 +915,8 @@ int main(int argc, char** argv) {
     CK(cudaSetDevice(0));
     CK(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
     test_mx_relu2_fused(s0);
-    test_moe_plan_q8(s0);
+    test_moe_plan_q8(s0, 768);
+    test_moe_plan_q8(s0, 1536);
     test_mx_pair_and_full32(s0);
     test_router_latent(s0);
     if (bench_ar) bench_d3(s0), bench_router_latent(s0);

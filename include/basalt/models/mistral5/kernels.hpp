@@ -166,9 +166,11 @@ void moe_ring(const int32_t* ids, int rows, int k, const unsigned long long* tab
 void moe_merge(const int32_t* ids, int rows, int k, const unsigned long long* tab, const float* host_rows, float* out,
                int width, MoeBell* bell, const uint32_t* seq, void* stream, const void* warm = nullptr,
                size_t warm_bytes = 0, const PeerLink& link = PeerLink{});
-/// Fused on-card expert plan (k=10, 512 experts, rows <= 32) and latent q8_1 quantization (width 768), bit-identical
-/// to native_quantize_q8_1 followed by moe_plan.
-void moe_plan_q8(const int32_t* ids, int rows, const unsigned long long* tab, const float* lat, void* q8,
+/// Whether moe_plan_q8 takes a window: k=10 of 512 experts, 1..32 rows, a latent of 768 or 1536.
+bool moe_plan_q8_fits(int rows, int k, int n_expert, int latent);
+/// Fused on-card expert plan and latent q8_1 quantization (a shape moe_plan_q8_fits takes), bit-identical to
+/// native_quantize_q8_1 followed by moe_plan.
+void moe_plan_q8(const int32_t* ids, int rows, int latent, const unsigned long long* tab, const float* lat, void* q8,
                  unsigned long long* ptr, int32_t* start, int32_t* ng, int32_t* dst, int32_t* tok, void* stream);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
