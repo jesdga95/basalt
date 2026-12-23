@@ -37,6 +37,15 @@ void test_pattern_shorthand_classes() {
     auto win = build(R"({"type":"string","pattern":"^[a\\w]+$"})");
     CHECK(win && ok(win, "\"ab1_\"") && !ok(win, "\"a-\""));
 
+    // a hyphen beside a shorthand is a literal hyphen, not a range endpoint
+    auto dash_word = build(R"({"type":"string","pattern":"^[\\w-.]+$"})");
+    CHECK(dash_word && ok(dash_word, "\"foo-bar.txt\"") && ok(dash_word, "\"a_b\"") && !ok(dash_word, "\"a b\""));
+    auto sign_digit = build(R"({"type":"string","pattern":"^[+-\\d]+$"})");
+    CHECK(sign_digit && ok(sign_digit, "\"+\"") && ok(sign_digit, "\"-\"") && ok(sign_digit, "\"5\"") &&
+          !ok(sign_digit, "\",\"") && !ok(sign_digit, "\"a\""));
+    auto ws_dash = build(R"({"type":"string","pattern":"^[\\s-z]+$"})");
+    CHECK(ws_dash && ok(ws_dash, "\" \"") && ok(ws_dash, "\"-\"") && !ok(ws_dash, "\"!\"") && !ok(ws_dash, "\"a\""));
+
     // a negated class with a shorthand inside
     auto nd = build(R"({"type":"string","pattern":"^[^\\d]+$"})");
     CHECK(nd && ok(nd, "\"abc\"") && !ok(nd, "\"1\"") && !ok(nd, "\"a1\""));

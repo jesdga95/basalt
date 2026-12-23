@@ -127,12 +127,17 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
             } else if (c == '[') {
                 std::string square_brackets = std::string(1, c);
                 i++;
+                // A shorthand expands to several members, so a hyphen beside it is a literal, not a range
+                // endpoint (Perl/ECMA-262): emit it escaped so the class parser cannot pair it with a
+                // neighbouring member into an unintended range.
+                bool prev_was_shorthand = false;
                 while (i < length && sub_pattern[i] != ']') {
                     if (sub_pattern[i] == '\\') {
                         const char next = i + 1 < length ? sub_pattern[i + 1] : '\0';
                         if (is_shorthand(next)) {
                             square_brackets += shorthand_members(next);
                             i += 2;
+                            prev_was_shorthand = true;
                             continue;
                         }
                         auto escape_length = gbnf_escape_length(sub_pattern, i);
@@ -141,9 +146,17 @@ std::string SchemaConverter::Impl::pattern_to_rule(const std::string& pattern, c
                         }
                         square_brackets += sub_pattern.substr(i, escape_length);
                         i += escape_length;
+                        prev_was_shorthand = false;
                     } else {
-                        square_brackets += gbnf_escape_ctl(std::string(1, sub_pattern[i]));
+                        const bool next_is_shorthand =
+                            i + 2 < length && sub_pattern[i + 1] == '\\' && is_shorthand(sub_pattern[i + 2]);
+                        if (sub_pattern[i] == '-' && (prev_was_shorthand || next_is_shorthand)) {
+                            square_brackets += "\\-";
+                        } else {
+                            square_brackets += gbnf_escape_ctl(std::string(1, sub_pattern[i]));
+                        }
                         i++;
+                        prev_was_shorthand = false;
                     }
                 }
                 if (i >= length) throw invalid_pattern("unterminated character class");
