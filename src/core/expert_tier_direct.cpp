@@ -17,7 +17,9 @@ namespace basalt::core {
 bool ExpertTier::open_direct_staging(uint64_t max_blob) {
     close_direct_staging();
     const uint64_t align = platform::DirectFile::alignment();
-    stage_stride_ = (max_blob + align - 1) / align * align;
+    // Keep the blob's offset within its first page so whole pieces land in the ring.
+    if (max_blob > UINT64_MAX / kStageSlots - 2 * align) return false;
+    stage_stride_ = ((max_blob + align - 1) / align + 1) * align;
     stage_bytes_ = stage_stride_ * (uint64_t) kStageSlots;
     stage_mapped_ = 0;
     stage_buf_ = core::vmm::alloc_host(stage_bytes_, stage_mapped_);
@@ -246,13 +248,19 @@ int ExpertTier::fetch_direct_ssd(int layer, Lookup& lk, const Use* use, const in
         }
         const int32_t old_e = owner_[(size_t) vslot];
         uint8_t* stage = stage_buf_ + (size_t) ss * stage_stride_;
-        blobs_.push_back({blob_off_at(layer, e), bytes, stage});
+        const uint64_t align = platform::DirectFile::alignment();
+        const uint64_t off = blob_off_at(layer, e), skip = off % align;
+        const uint64_t span = skip + bytes, padded = (span + align - 1) / align * align;
+        // A final blob can end at EOF in the middle of a page. Only request known padding.
+        const uint64_t rel = off - s_.range.offset;
+        const bool fits = rel <= s_.range.bytes && padded - skip <= s_.range.bytes - rel;
+        blobs_.push_back({off - skip, fits ? padded : span, stage});
         // Apply the same admission margin as promote(). The CPU can consume a cold miss from the
         // ring after await_reads(), without evicting a hotter expert or faulting the mapped pack.
         if ((s_.admit_uses > 0 && !lk.again[i]) ||
             (old_e >= 0 && s_.admit_margin > 0 && !looks_.empty() &&
              looks_[base + e] < looks_[base + old_e] + s_.admit_margin)) {
-            lk.host[i] = stage;
+            lk.host[i] = stage + skip;
             lk.reading[i] = true;
             // CPU dispatch waits on this blob, including when a GPU read precedes it.
             read_index_[i] = (int) blobs_.size() - 1;
@@ -289,7 +297,8 @@ bool ExpertTier::await_direct_ssd(cudaStream_t main, std::string& err) {
     const int n = (int) direct_pending_.size();
     for (int i = 0; i < n; ++i) {
         const DirectPending& p = direct_pending_[(size_t) i];
-        spans[i] = {const_cast<uint8_t*>(slot_ptr(p.vram_slot)), stage_dev_ + (size_t) p.stage_slot * stage_stride_,
+        const size_t skip = blob_off_at(p.layer, p.expert) % platform::DirectFile::alignment();
+        spans[i] = {const_cast<uint8_t*>(slot_ptr(p.vram_slot)), stage_dev_ + (size_t) p.stage_slot * stage_stride_ + skip,
                     p.bytes};
     }
     if (const cudaError_t ce = core::copy_spans_sm(spans, n, main); ce != cudaSuccess) {
