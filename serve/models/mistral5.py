@@ -221,6 +221,8 @@ class Mistral5Parser:
         self.state = "content"
         self.buf = ""
         self._opener, self._separator = (_CALL, _ARGS) if marked else (CALL, ARGS)
+        # A marked opener is one control character. A literal '[' already belongs to the arguments.
+        self._call_hold = () if marked else _CALL_HOLD
         self.tools_offered = bool(tools)  # none offered: a call is text as written
         self.stream_tools = stream_tools
         self.call: ToolCall | None = None
@@ -351,7 +353,7 @@ class Mistral5Parser:
             self.buf = buf[at + len(self._separator):]
             return True
         nxt = self._next_call(buf)
-        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
+        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, self._call_hold)]
         if piece:
             self._args.append(piece)
         self.buf = buf[len(piece):]
