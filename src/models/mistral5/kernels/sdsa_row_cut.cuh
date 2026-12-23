@@ -7,13 +7,16 @@
 // count their keys in the kCutBins bins of cut_bin, a chunk then adds up the row's counts, finds the bin the row's top_k-th key is
 // in and passes on only its keys from that bin up. A chunk with more than top_k of those passes on its own top_k. Either way
 // every selected key is among the candidates, in position order, so the exact select over them is the select over the row.
-constexpr int kCutBins = 1024, kCutMantissaBits = 5;
-constexpr uint32_t kCutLow = (0x80000000u | ((127u - 20u) << 23)) >> (23 - kCutMantissaBits);   // the order key of 2^-20, shifted
+// The indexer's scores have both signs, and on many rows fewer than top_k of them are positive, so each sign has its half of the bins.
+constexpr int kCutBins = 1024, kCutSide = kCutBins / 2, kCutMantissaBits = 5;
+constexpr uint32_t kCutLow = ((127u - 10u) << 23) >> (23 - kCutMantissaBits);   // the magnitude bits of 2^-10, shifted
 
-// A monotone bin of an order key: 32 bins an octave from 2^-20 to 2^12, bin 0 all below, the last bin all above.
+// A monotone bin of an order key: for each sign 32 bins an octave of the magnitude, from 2^-10 to 2^6, the ends open.
 __device__ __forceinline__ uint32_t cut_bin(uint32_t key) {
-    const uint32_t b = key >> (23 - kCutMantissaBits);
-    return b <= kCutLow ? 0u : min(b - kCutLow, (uint32_t) kCutBins - 1u);
+    const bool positive = (key & 0x80000000u) != 0u;
+    const uint32_t b = ((positive ? key : ~key) & 0x7FFFFFFFu) >> (23 - kCutMantissaBits);
+    const uint32_t side = b <= kCutLow ? 0u : min(b - kCutLow, (uint32_t) kCutSide - 1u);
+    return positive ? kCutSide + side : kCutSide - 1u - side;
 }
 
 __device__ __forceinline__ void cut_count_stage(TopRadixShared& sm, const float* __restrict__ s, int n, uint16_t* __restrict__ hist) {
