@@ -67,7 +67,7 @@ public:
     int propose_after(const int32_t* extra, size_t extra_n, int max_k, int32_t* out, int* match_out = nullptr) const;
 
     /// A periodic continuation from the last generated tokens. Only a proposal, every row needs verification.
-    /// With prompt_numbers, a single irregular counter may follow an unambiguous enumeration in this prompt.
+    /// With prompt_numbers, one irregular numeric field may follow an unambiguous list in the prompt.
     int propose_series(size_t generated, int cap, int32_t* out, const std::function<std::string_view(int32_t)>& bytes,
                        const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers = false) const;
 

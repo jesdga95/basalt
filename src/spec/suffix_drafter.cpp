@@ -272,8 +272,8 @@ int SuffixDrafter::propose_after(const int32_t* extra, size_t extra_n, int max_k
 }
 
 // Look for a repeated layout in committed output. At least half the positions must be identical in
-// three successive blocks. Others can repeat over a longer cycle or advance in equal
-// integer steps. Stop at the first unknown piece, including a tokenizer boundary.
+// three successive blocks. Others can repeat over a longer cycle, advance in equal
+// steps or follow a list in the prompt. Stop at the first unknown piece.
 int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
                                   const std::function<std::string_view(int32_t)>& bytes,
                                   const std::function<int32_t(std::string_view)>& piece, bool prompt_numbers) const {
@@ -283,21 +283,21 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
     if (n < 3 * LONG_ORDER || cap < LONG_ORDER) return 0;
     const int32_t* end = hist_.data() + hist_.size();
     if (bytes(end[-1]).empty()) return 0;
-    auto number = [&](int32_t token, uint32_t& value) {
-        const std::string_view s = bytes(token);
-        if (s.empty() || (s.size() > 1 && s.front() == '0')) return false;
+    auto number = [](std::string_view s, uint32_t& value) {
+        if (s.empty() || s.front() < '0' || s.front() > '9' || (s.size() > 1 && s.front() == '0')) return false;
         const auto r = std::from_chars(s.data(), s.data() + s.size(), value);
         return r.ec == std::errc{} && r.ptr == s.data() + s.size();
     };
-    // At most one bounded prompt scan per window. Never match across a control token.
+    // Scan the prompt tail at most once per window. Control tokens separate lists.
     auto following = [&](const int32_t* col, int stride) -> int32_t {
         const size_t stop = hist_.size() - generated;
         int32_t x = -1, y = -1, z = -1, next = -1;
         for (size_t i = stop - std::min<size_t>(stop, 2048); i < stop; ++i) {
             const int32_t id = hist_[i];
+            const auto s = bytes(id);
+            if (s.empty()) { x = y = z = -1; continue; }
             uint32_t value;
-            if (bytes(id).empty()) { x = y = z = -1; continue; }
-            if (!number(id, value)) continue;
+            if (!number(s, value)) continue;
             if (x == col[-2 * stride] && y == col[-stride] && z == col[0]) {
                 if (next >= 0 && next != id) return -1;
                 next = id;
@@ -379,10 +379,11 @@ int SuffixDrafter::propose_series(size_t generated, int cap, int32_t* out,
             }
             if (id < 0) {
                 uint32_t a, b, c;
-                if (!number(col[0], a) || !number(col[-stride], b) || !number(col[-2 * stride], c)) break;
+                if (!number(bytes(col[0]), a) || !number(bytes(col[-stride]), b) || !number(bytes(col[-2 * stride]), c)) break;
                 const int64_t step = (int64_t) a - b;
                 if (step != (int64_t) b - c) {
-                    if (!prompt_numbers || generated >= hist_.size() || k >= stride || stride < 8 || stride - changes < 6) break;
+                    if (!prompt_numbers || generated >= hist_.size() || k >= stride ||
+                        stride < LONG_ORDER || stride - changes < 6) break;
                     prompt_numbers = false;
                     id = following(col, stride);
                 } else {

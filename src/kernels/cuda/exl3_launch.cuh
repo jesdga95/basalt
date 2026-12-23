@@ -19,7 +19,7 @@ namespace basalt::kernels {
 namespace {
 
 #define EXL3_RATES(X) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(10) X(12) X(14) X(16)
-#define STQ_PAIR_RATES(X) X(24) X(26) X(28) X(30) X(32) X(34) X(36) X(38) X(40) X(42) \
+#define STQ_PAIR_RATES(X) X(16) X(18) X(20) X(22) X(24) X(26) X(28) X(30) X(32) X(34) X(36) X(38) X(40) X(42) \
                           X(44) X(46) X(48) X(50) X(52) X(54) X(56) X(58) X(60) X(62) X(64)
 
 // a band's warps: five where the input's 128-value blocks split evenly over them, else eight
@@ -120,7 +120,7 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
             const Exl3RateBucket& b = buckets[bi];
             if (b.count <= 0) continue;
             const int n = cpu::stq_pair_n(b.type);
-            const int ki = (n - 24) / 2;
+            const int ki = (n - cpu::kStqPairMinN) / 2;
             if (ki < 0 || ki >= kMaxPairV8Buckets) return false;
             const PairRow pr = kPairRows[ki];
             if (n <= 42) {
@@ -147,7 +147,7 @@ bool try_launch_pair_v8(const unsigned long long* grp_ptr, const int32_t* grp_st
         const Exl3RateBucket& b = buckets[bi];
         if (b.count <= 0) continue;
         const int n = cpu::stq_pair_n(b.type);
-        const int ki = (n - 24) / 2;
+        const int ki = (n - cpu::kStqPairMinN) / 2;
         if (ki < 0 || ki >= kMaxPairV8Buckets) return false;
         const PairRow pr = kPairRows[ki];
         a.buckets[out_bi++] = {pos, pos + b.count, b.off, n, b.up_off, pr.mult, pr.mask0, pair_mask1_rot3(pr)};

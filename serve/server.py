@@ -481,6 +481,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.reasoning_wrap_up_mode = a.reasoning_wrap_up
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
+    svc.terse = a.terse
     svc.thinking_loop_tokens = a.thinking_loop_tokens
     svc.thinking_max_codeblocks = a.thinking_max_codeblocks
     svc.force_call_on_reopen = a.force_call_on_reopen
@@ -590,9 +591,12 @@ def main() -> int:
     a = settings[0][0]                                  # the options every model shares read the same in each
     multi = len(settings) > 1
     service.DEBUG, engine_process.REQUEST_LINES = a.debug, a.request_lines
+    color_mode = a.log_colors or os.environ.get("BASALT_LOG_COLORS") or "auto"
+    if color_mode not in ("auto", "on", "off"):
+        fail(f"BASALT_LOG_COLORS: expected auto, on, or off, got {color_mode!r}")
     logs = LogBuffer()                                  # this process's and the engine's output
-    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout), logs, "srv"),
-                              TeeStream(ColorStream.wrap(sys.stderr), logs, "srv"))
+    sys.stdout, sys.stderr = (TeeStream(ColorStream.wrap(sys.stdout, mode=color_mode), logs, "srv"),
+                              TeeStream(ColorStream.wrap(sys.stderr, mode=color_mode), logs, "srv"))
     print(tagged("legend", LEGEND), flush=True)          # first line, so the key precedes every value
     problems = model_file_problems(settings)
     for line in problems:
@@ -775,7 +779,10 @@ def main() -> int:
                     replica.share_model_state(s)
                 tp = totals_path_of(a.totals_file, a.config)
                 if tp and multi:
-                    tp = totals_path_for_model(tp, s.model)
+                    try:
+                        tp = totals_path_for_model(tp, s.model)
+                    except ValueError as e:
+                        raise ModelError(str(e)) from None
                     if tp in totals_owner:
                         raise ModelError(f"models {totals_owner[tp]!r} and {s.model!r} would share the totals file {tp}; "
                                          "rename one of them")

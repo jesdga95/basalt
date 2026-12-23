@@ -3,7 +3,7 @@
 // over chunk-wide buffers (the DeltaProduct states kept as the rows go). The MXFP8 products run on the FP8 block-scaled
 // tensor cores (prefill/moe_mxfp8.hpp), the BF16 ones on cuBLAS with the rows rounded to BF16, the routed experts' MXFP4
 // codes widened to E4M3 against MXFP8 rows on the same tensor cores (W4A8), grouped by expert and read in place: the
-// card's from the tier, the others copied from the RAM tier into a staging two layers ahead. The squared ReLU of the MLPs
+// card's from the tier, the others copied from the RAM tier into one or two staging buffers. The squared ReLU of the MLPs
 // and the routed experts runs in the up product's epilogue, which writes the down product's MXFP8 rows. The path's
 // buffers and the staging are borrowed from the tier's copies while prompts are read (ExpertTier::lend) and given back
 // when the conversation decodes again (end).
@@ -103,7 +103,8 @@ public:
     /// The room back to the tier (its copies refilled); before a window decodes.
     bool end(cudaStream_t st, std::string& err);
     /// Restore borrowed expert storage and publish the tables after a prompt, image or KV allocation.
-    bool restore_tier(cudaStream_t st, std::string& err);
+    /// A nested loan restores only the arena mapped when that specific operation began.
+    bool restore_tier(cudaStream_t st, std::string& err, int64_t boundary = -1);
     bool began() const { return began_; }
     const PromptLayers* retained_layers() const { return retained_.get(); }
     /// The device bytes the open buffers and staging hold (0 when not begun): room the prompt already took.
@@ -172,6 +173,8 @@ private:
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
     std::vector<void*> bufs_;
+    int banks_ = 2;
+    int64_t boundary_ = -1;   // mapped expert arena before a prompt inside an external loan
     bool began_ = false;
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
@@ -184,7 +187,7 @@ private:
     void* blas_ws_ = nullptr;
     ExpertBufs eb_;
     void* xq_lat_ = nullptr;
-    // the experts: [n_moe][n_expert] up and down matrix addresses; the staging of two layers' experts off the card
+    // the experts: [n_moe][n_expert] up and down matrix addresses and the staging banks for experts off the card
     const void** up_ptrs_ = nullptr;
     const void** dn_ptrs_ = nullptr;
     uint8_t* staging_ = nullptr;
@@ -197,7 +200,7 @@ private:
     }
     void refill_draft();
     bool first_pending_ = false;
-    int selective_rows_ = 0;   // zero for the ordinary two-layer pipeline
+    int selective_rows_ = 0;   // zero for full-layer staging
     int pending_ = -1, late_blocks_ = 0;
     struct Staged {
         int k, expert;

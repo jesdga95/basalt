@@ -3,13 +3,14 @@
 
 #include "basalt/core/conversation_cache.hpp"
 
-#include <iterator>
+#include <algorithm>
 #include <utility>
+#include <vector>
 
 namespace basalt::program::serve {
 
-// A move of tightly sized parts charges the same bytes as a fresh copy.
-// A partial resume, a split state or an overallocated buffer keeps the copy.
+// Only a full switch abandons the outgoing chain. A tightly sized text
+// checkpoint has the same cache charge after a move as after a fresh copy.
 inline bool can_handoff_checkpoints(const std::vector<core::ConversationCheckpoint>& checks, int64_t kept) {
     if (kept != 0 || checks.empty()) return false;
     for (const auto& c : checks) {
@@ -34,21 +35,23 @@ inline ParkCheckpointBytes park_checkpoint_bytes(const std::vector<core::Convers
     return {entries + payload, entries};
 }
 
-// The outgoing saves are settled before parking. Keep the original order,
-// stamps and anchors. Budget the used count, not the live vector's capacity.
+// Move the settled buffers in order. The live vector may have spare capacity
+// that would push an otherwise identical park over its byte budget.
+inline void handoff_checkpoints(std::vector<core::ConversationCheckpoint>& from,
+                                std::vector<core::ConversationCheckpoint>& to) {
+    to.resize(from.size());
+    std::move(from.begin(), from.end(), to.begin());
+    from.clear();
+}
+
 // ConversationCache::put consumes its image only on success.
-inline bool put_ram_image(core::ConversationCache& cache, core::SavedConversation&& image,
-                          core::ConversationCharge held,
+inline bool put_ram_image(core::ConversationCache& cache, core::SavedConversation&& image, core::ConversationCharge held,
                           std::vector<core::ConversationCheckpoint>* give, size_t& bytes) {
-    if (give)
-        image.checkpoints.assign(std::make_move_iterator(give->begin()), std::make_move_iterator(give->end()));
+    if (give) handoff_checkpoints(*give, image.checkpoints);
     bytes = image.bytes();
-    const bool stored = cache.put(std::move(image), held);
-    if (give) {
-        if (stored) give->clear();
-        else give->swap(image.checkpoints);
-    }
-    return stored;
+    if (cache.put(std::move(image), held)) return true;
+    if (give) handoff_checkpoints(image.checkpoints, *give);
+    return false;
 }
 
 }  // namespace basalt::program::serve

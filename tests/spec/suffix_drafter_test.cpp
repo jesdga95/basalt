@@ -34,40 +34,57 @@ void unit_tests() {
         d.append(0);
         check(!d.propose_series(d.size(), 16, out, bytes, piece), "a break in the pattern leaves no pending proposal");
     }
-    {   // A single irregular field varies according to an enumeration in the prompt.
-        const std::string_view pieces[] = {"", "13", "51", "17", "99", "11", "a", "b", "c", "d", "e", "f", "g"};
+    {   // Only the first field varies. The sequence 13, 51, 17 has no constant step.
+        const std::string_view pieces[] = {"", "13", "51", "17", "99", "11", "a", "b", "c", "d", "e", "f", "g", ","};
         auto bytes = [&](int32_t id) { return pieces[id]; };
         auto piece = [](std::string_view) { return -1; };
-        auto next = [&](const std::vector<int32_t>& prompt, bool enabled) {
+        auto next = [&](const std::vector<int32_t>& prompt, bool enabled = true, size_t generated = 24) {
             SuffixDrafter d;
             d.append(prompt.data(), prompt.size());
             for (int i = 1; i <= 3; ++i) {
-                const int32_t line[] = {i, 6, 7, 8, 9, 10, 11, 12};
-                d.append(line, 8);
+                const int32_t row[] = {i, 6, 7, 8, 9, 10, 11, 12};
+                d.append(row, 8);
             }
-            int32_t out[8] = {};
-            return d.propose_series(24, 8, out, bytes, piece, enabled) == 8 ? out[0] : -1;
+            int32_t out[16] = {};
+            const int n = d.propose_series(generated, 15, out, bytes, piece, enabled);
+            check(out[15] == 0 && d.size() == prompt.size() + 24, "a prompt lookup respects the budget and leaves history intact");
+            return std::vector<int32_t>(out, out + n);
         };
-        check(next({1, 2, 3, 4}, true) == 4 && next({1, 2, 3, 4}, false) < 0,
-              "only an enabled series can follow a prompt enumeration");
-        check(next({1, 2, 3, 4, 1, 2, 3, 5}, true) < 0 && next({1, 2, 0, 3, 4}, true) < 0,
-              "series declines ambiguous enumerations and ones interrupted by a control token");
+        const std::vector<int32_t> want{4, 6, 7, 8, 9, 10, 11, 12};
+        check(next({1, 13, 2, 13, 3, 13, 4, 13, 5}) == want && next({1, 2, 3, 4}, false).empty(),
+              "an enabled lookup follows one irregular number, then stops before the next");
+        check(next({1, 2, 3, 4, 1, 2, 3, 4}) == want && next({1, 2, 3, 4, 1, 2, 3, 5}).empty(),
+              "all occurrences must agree on the next number");
+        check(next({1, 2, 0, 3, 4}).empty() && next({1, 2, 3}).empty() && next({1, 2, 3, 4}, true, 29).empty(),
+              "a match cannot cross a control token or use generated tokens as prompt evidence");
+        std::vector<int32_t> prompt{1, 2, 3, 4};
+        prompt.resize(2048, 6);
+        check(next(prompt) == want, "the first token of the prompt tail is eligible");
+        prompt.push_back(6);
+        check(next(prompt).empty(), "older prompt tokens are outside the scan");
+
+        SuffixDrafter middle;
+        const int32_t list[] = {1, 2, 3, 4};
+        middle.append(list, 4);
+        for (int i = 1; i <= 3; ++i) {
+            const int32_t row[] = {6, 7, 8, i, 9, 10, 11, 12};
+            middle.append(row, 8);
+        }
+        int32_t out[15] = {};
+        check(middle.propose_series(24, 15, out, bytes, piece, true) == 11 && out[3] == 4 && out[10] == 8,
+              "a field inside the row uses its matching column and stops before the next irregular token");
     }
     {
         SuffixDrafter d;
         const int32_t cycle[] = {1, 2, 3, 4};
         for (int i = 0; i < 10; ++i) d.append(cycle, 4);
+        int32_t out[64] = {};
         const auto bytes = [](int32_t) { return std::string_view("x"); };
         const auto piece = [](std::string_view) { return -1; };
-        for (int rows : {32, 64}) {
-            int32_t out[64] = {};
-            const int neural = rows == 32 ? 4 : 16;
-            const int budget = SuffixDrafter::lookup_rows(neural, rows, 64, true, false) - 1;
-            const int k = d.propose_series(d.size(), budget, out, bytes, piece);
-            bool exact = k == rows - 1 && out[rows - 1] == 0;
-            for (int i = 0; i < rows - 1; ++i) exact &= out[i] == cycle[i % 4];
-            check(exact, "a repeating series fills a wide target window within its proposal budget");
-        }
+        const int k = d.propose_series(d.size(), 63, out, bytes, piece);
+        bool exact = k == 63 && out[63] == 0;
+        for (int i = 0; i < 63; ++i) exact &= out[i] == cycle[i % 4];
+        check(exact, "a repeating series fills a wide target window within its proposal budget");
     }
     {   // Single-digit tokens, a carry, a borrow, and a window that ends inside the next counter.
         const std::string_view tokens[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "x", "y", "z"};

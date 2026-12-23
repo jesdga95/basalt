@@ -139,7 +139,7 @@ public:
                         const char* what, std::string& e,
                         bool say = true, bool* failed = nullptr, bool* refused_before = nullptr);
     bool park_current(basalt::core::ConversationCharge held, int64_t kept) override;
-    bool park_untiered(int64_t kept, bool exchanging);
+    bool park_untiered(int64_t kept, bool exchanging, bool handoff);
     bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) override;
     bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override;
     bool slots_share_cells() const override { return false; }
@@ -366,6 +366,9 @@ public:
 
 private:
     Flow prepare_image() override;
+    void shift_media(int64_t delta) override {
+        for (Block& b : blocks_) b.at += delta;
+    }
     int64_t held_tokens();
     std::string rows_needed(int64_t from) const;
     Flow admit_room() override;

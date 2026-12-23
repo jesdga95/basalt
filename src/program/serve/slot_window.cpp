@@ -220,7 +220,7 @@ static int row_forecast(const Runtime& rt, const Slot& sl, int cap, int32_t* out
     if (!checked_series) {
         const bool guard = sl.guard && sl.guard->on();
         const int rows = guard ? std::min(16, cap) : cap;
-        int k = rt.series_window(*sl.sfx, (size_t) sl.produced, rows, out, nullptr, 0, true);
+        int k = rt.series_window(*sl.sfx, (size_t) sl.produced, rows, out, nullptr, 0);
         if (k && guard) k = sl.guard->refine_drafts(out, k, k, false, false, false).kept;
         if (k >= 7) return k;
     }
@@ -321,7 +321,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
             ? s.solo_series_rows({sl.windows, sl.solo_windows, sl.drafts_offered, sl.drafts_accepted}) : 0;
         const int rows = extra > lookup && extra <= remaining ? extra : lookup;
         if ((size_t) rows > sl.sbuf.size()) sl.sbuf.resize((size_t) rows);
-        int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr, forecast) : 0;
+        int series = rows > most ? series_window(*sl.sfx, (size_t) sl.produced, rows, sl.sbuf.data(), sl.dr, sl.n_dr) : 0;
         // Only the full borrowed shape is worth capturing. A partial match leaves the ordinary lookup policy intact.
         if (rows > lookup && series + 1 != rows) series = 0;
         if (series > 0) {
