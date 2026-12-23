@@ -309,6 +309,8 @@ window.BASALT_LOCALES.ru = {
   "cfg.discard": "Не сохранять",
   "cfg.edit": "Изменить",
   "cfg.leave": "Закрыть без сохранения правок?",
+  "chat.statIn": "{n} вх.",
+  "chat.statOut": "{n} вых.",
   "chat.statTokens": "{n} ток.",
   "chat.statRate": "{n} ток/с",
   "chat.statTtft": "TTFT {n} мс",

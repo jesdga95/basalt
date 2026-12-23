@@ -309,6 +309,8 @@ window.BASALT_LOCALES.en = {
   "cfg.discard": "Discard",
   "cfg.edit": "Edit",
   "cfg.leave": "Close without saving your edit?",
+  "chat.statIn": "{n} in",
+  "chat.statOut": "{n} out",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",

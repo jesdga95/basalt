@@ -309,6 +309,8 @@ window.BASALT_LOCALES.tr = {
   "cfg.discard": "Kaydetme",
   "cfg.edit": "Düzenle",
   "cfg.leave": "Düzenlemeni kaydetmeden kapatılsın mı?",
+  "chat.statIn": "{n} girdi",
+  "chat.statOut": "{n} çıktı",
   "chat.statTokens": "{n} tok",
   "chat.statRate": "{n} tok/s",
   "chat.statTtft": "TTFT {n} ms",
