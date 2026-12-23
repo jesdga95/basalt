@@ -1,4 +1,4 @@
-// Shared by the Q6_K matrix-vector dots and the prompt tile loader.
+// Center four independent Q6_K codes in one word.
 #pragma once
 
 #include <cstdint>

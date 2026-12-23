@@ -208,7 +208,7 @@ struct Q6Fmt {
     static __device__ __forceinline__ int kbx0(int tid) { return tid / 32; }
     template <int NT>
     static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) {
-        // Only the one- and two-row dots and the six- and eight-row verify kernels improved on both tested parts.
+        // Select the byte operation at compile time so other widths keep the saturating subtract.
         return q6_q8_dot<NT == 1 || NT == 2 || NT == 6 || NT == 8>(w, x, iqs);
     }
 };
