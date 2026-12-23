@@ -1,4 +1,5 @@
 // src/models/ernie55/session.cpp - ERNIE-5.5-Flash session: setup of the cards, card switching, the hand-off between them, release and the history buffer.
+#include "basalt/core/card_link.hpp"
 #include "models/ernie55/session_internal.hpp"
 
 namespace basalt::models::ernie55 {
@@ -12,19 +13,9 @@ bool ErnieSession::init(std::string& err) {
     if (split_) {
         cs_[(size_t) 1].dev = m_.card_device(1);
         same_dev_ = cs_[(size_t) 0].dev == cs_[(size_t) 1].dev;
-        int can = 0;
-        if (cudaDeviceCanAccessPeer(&can, cs_[(size_t) 0].dev, cs_[(size_t) 1].dev) != cudaSuccess) can = 0;
-        (void) cudaGetLastError();
-        peer_ = can != 0 && !same_dev_;
-        if (peer_) {   // the cut's copy crosses the link in both directions: enable it once per direction
-            cudaSetDevice(cs_[(size_t) 0].dev);
-            const cudaError_t e0 = cudaDeviceEnablePeerAccess(cs_[(size_t) 1].dev, 0);
-            cudaSetDevice(cs_[(size_t) 1].dev);
-            const cudaError_t e1 = cudaDeviceEnablePeerAccess(cs_[(size_t) 0].dev, 0);
-            peer_ = (e0 == cudaSuccess || e0 == cudaErrorPeerAccessAlreadyEnabled) &&
-                    (e1 == cudaSuccess || e1 == cudaErrorPeerAccessAlreadyEnabled);
-            (void) cudaGetLastError();
-        }
+        peer_ = !same_dev_ &&
+                core::enable_peer_access_pair(cs_[(size_t) 0].dev, cs_[(size_t) 1].dev) &&
+                core::enable_peer_access_pair(cs_[(size_t) 1].dev, cs_[(size_t) 0].dev);
     }
     // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second
     // builds card 1's, and the session is back on card 0 when they are done.
@@ -397,6 +388,7 @@ model::Result ErnieSession::prepare() {
     EndCall end_call{*this};
     std::string err;
     bool opened_tier = false;
+    // Allocate small pinned staging (h_x, h_rows) for every card before any card's ExpertTier pins host RAM.
     for (int c = 0; c < nc_; ++c) {
         set_card(c);
         auto& st = m_.shared_tier(c);
@@ -413,6 +405,10 @@ model::Result ErnieSession::prepare() {
         if (!ck(cudaHostGetDevicePointer((void**) &d_x_, st.h_x, 0), "h_x on the card", err) ||
             !ck(cudaHostGetDevicePointer((void**) &d_rows_, st.h_rows, 0), "h_rows on the card", err))
             return {model::Status::Error, err};
+    }
+    for (int c = 0; c < nc_; ++c) {
+        set_card(c);
+        auto& st = m_.shared_tier(c);
         if (st.tier) continue;   // a second session runs on the card's tier that the first one opened
 
         auto tier = std::make_shared<core::ExpertTier>(m_.tier_spec(c));

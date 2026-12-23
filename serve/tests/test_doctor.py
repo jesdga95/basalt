@@ -46,6 +46,32 @@ class Lock(unittest.TestCase):
         with self.assertRaises(ValueError):
             doctor.locked_versions('version = 1\n[[package]]\nname = "numpy"\nversion = "2.0"\n')
 
+    def test_every_locked_package_has_wheels_for_requires_python(self):
+        import re
+        import tomllib
+        project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        req = project["requires-python"]
+        self.assertEqual(req, lock["requires-python"])
+        m = re.fullmatch(r">=3\.(\d+),\s*<3\.(\d+)", req)
+        self.assertIsNotNone(m, f"expected bounded requires-python, got {req!r}")
+        low, high = int(m.group(1)), int(m.group(2))
+        self.assertEqual(low, 12)
+        minors = [f"cp3{n}" for n in range(low, high)]
+        platforms = ("win_amd64", "win_arm64", r"manylinux.*x86_64", r"manylinux.*aarch64")
+        for pkg in lock["package"]:
+            wheels = pkg.get("wheels")
+            if not wheels:
+                continue
+            urls = [w["url"] for w in wheels]
+            if any(u.endswith("-none-any.whl") for u in urls):
+                continue
+            for plat in platforms:
+                for minor in minors:
+                    pat = re.compile(rf"-(?:{minor}-{minor}[^-]*|cp3\d+-abi3)-.*{plat}\.whl$")
+                    self.assertTrue(any(pat.search(u) for u in urls),
+                                    f"{pkg['name']} {pkg['version']} lacks a {minor} wheel for {plat}")
+
 
 class Packages(unittest.TestCase):
     WANTED = {"numpy": "2.5.3", "pillow": "12.3.0", "regex": "2026.9.10"}
@@ -62,6 +88,30 @@ class Packages(unittest.TestCase):
         self.assertNotIn("regex", line)
         self.assertNotIn("\n", line)
 
+    def test_an_externally_managed_python_takes_other_versions(self):
+        have = {"numpy": "2.4.0", "pillow": "12.0.0", "regex": "2026.9.10"}
+        self.assertIsNone(doctor.package_problem(self.WANTED, have.get, managed=True))
+
+    def test_an_externally_managed_python_names_the_package_manager(self):
+        have = {"numpy": "2.4.0", "regex": "2026.9.10"}
+        line = doctor.package_problem(self.WANTED, have.get, managed=True)
+        self.assertIn("lacks pillow", line)
+        self.assertNotIn("numpy", line)
+        self.assertIn("system's package manager", line)
+        self.assertNotIn("uv sync", line)
+
+    def test_a_virtual_environment_is_not_externally_managed(self):
+        with mock.patch.object(doctor.sys, "prefix", "/somewhere/.venv"), \
+             mock.patch.object(doctor.sys, "base_prefix", "/usr"):
+            self.assertFalse(doctor.externally_managed())
+
+    def test_the_marker_makes_a_system_python_externally_managed(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(doctor.sys, "base_prefix", doctor.sys.prefix), \
+             mock.patch("sysconfig.get_path", return_value=d):
+            self.assertFalse(doctor.externally_managed())
+            Path(d, "EXTERNALLY-MANAGED").write_text("[externally-managed]\n")
+            self.assertTrue(doctor.externally_managed())
+
 
 class Settings(unittest.TestCase):
     def setUp(self):
@@ -72,6 +122,12 @@ class Settings(unittest.TestCase):
         self.model.write_bytes(b"x")
         self.engine = self.here / "basalt"
         self.engine.write_bytes(b"")
+        # the interpreter running the tests is not the one the server runs with: answer the lock's own versions so the
+        # environment line does not depend on the machine the suite runs on
+        wanted = doctor.locked_versions((ROOT / "uv.lock").read_text(encoding="utf-8"))
+        patch = mock.patch.object(doctor, "installed_version", lambda name: wanted.get(name))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def args(self, *more: str) -> list[str]:
         return ["--tag", "basalt doctor", "--engine-bin", str(self.engine), *more]
@@ -98,6 +154,16 @@ class Settings(unittest.TestCase):
         self.assertRegex(lines[0], rf"^basalt doctor: error: port {port} on 127\.0\.0\.1 is not free .*--port N$")
 
     def test_port_held_by_this_server_is_ok(self):
+        self.check_basalt_port()
+
+    def test_port_held_by_this_server_ignores_http_proxy(self):
+        # urlopen caches its first opener. Exercise the proxy even after other HTTP tests and with NO_PROXY set.
+        proxy = "http://127.0.0.1:1"
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": proxy, "http_proxy": proxy, "NO_PROXY": "", "no_proxy": ""}), \
+                mock.patch("urllib.request._opener", None):
+            self.check_basalt_port()
+
+    def check_basalt_port(self):
         from http.server import BaseHTTPRequestHandler, HTTPServer
         import threading
 
@@ -115,8 +181,11 @@ class Settings(unittest.TestCase):
         with HTTPServer(("127.0.0.1", 0), Health) as srv:
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             port = srv.server_address[1]
-            code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
-            srv.shutdown()
+            try:
+                self.assertTrue(doctor.serves_basalt("127.0.0.1", port))
+                code, lines = run(self.args("--model", str(self.model), "--port", str(port)))
+            finally:
+                srv.shutdown()
         self.assertEqual(code, 0, lines)
         self.assertIn(f"basalt doctor: port {port} on 127.0.0.1: this server", lines)
 

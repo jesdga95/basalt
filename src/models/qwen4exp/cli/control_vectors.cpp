@@ -17,7 +17,9 @@ namespace basalt::models::qwen4exp::cli {
 // --control-vector-scaled: llama.cpp's `common_control_vector_load` (every file's `direction.<l>` times its scale,
 // summed; layer 0 has none) and `llama_adapter_cvec::apply` with the projection-mode patch (project: the unit
 // direction and its norm as the scale), into the tables `cvec_upload` takes.  `summary` is what INFO reports.
-bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, std::string& summary, std::string& err) {
+bool prepare_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, PreparedControlVectors& out,
+                             std::string& err) {
+    out = PreparedControlVectors{};
     const int64_t L = g.n_layers, N = g.n_embd;
     std::vector<float> data((size_t) (L * N), 0.0f);
     std::vector<bool> have((size_t) L, false);
@@ -79,12 +81,27 @@ bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g
         ++steered;
     }
     if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
-    if (!basalt::kernels::cvec_upload(dir, s, o.cvec_mode, first, last, N, g.hc, err)) return false;
-    summary = std::string(o.cvec_mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) +
-              (single >= 0 ? ":single" + std::to_string(single) : "");
+    out.dir = std::move(dir);
+    out.s = std::move(s);
+    out.mode = o.cvec_mode;
+    out.first = first;
+    out.last = last;
+    out.single = single;
+    out.steered = steered;
+    out.identity = basalt::kernels::cvec_identity(out.dir, out.s, out.mode, out.first, out.last, N, g.hc);
+    return !out.identity.empty();
+}
+
+bool load_control_vectors(const Options& o, const basalt::core::ModelGeometry& g, std::string& summary, std::string& err) {
+    PreparedControlVectors prep;
+    if (!prepare_control_vectors(o, g, prep, err)) return false;
+    if (!basalt::kernels::cvec_upload(prep.dir, prep.s, prep.mode, prep.first, prep.last, g.n_embd, g.hc, err)) return false;
+    summary = std::string(prep.mode == 0 ? "project" : "add") + ":" + std::to_string(prep.first) + "-" +
+              std::to_string(prep.last) + (prep.single >= 0 ? ":single" + std::to_string(prep.single) : "");
     // the line llama.cpp's patched build prints, so a log shows the same thing
     basalt::log::info("basalt generate", "control vector mode = %s, dir = %s, layers %d..%d (%d steered)",
-                 o.cvec_mode == 0 ? "project" : "add", single >= 0 ? "single" : "per-layer", first, last, steered);
+                 prep.mode == 0 ? "project" : "add", prep.single >= 0 ? "single" : "per-layer", prep.first, prep.last,
+                 prep.steered);
     return true;
 }
 

@@ -42,6 +42,14 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
 }  // namespace
 
 int run_prefix_anchor_test() {
+    {
+        const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 6, 4, 5};
+        int64_t shared = -1;
+        const auto m = meet_held(prompt.data(), 5, held.data(), 4, true, bytes, &shared);
+        check(!m.held && shared == 2, "a refused continuation still reports its shared ID prefix");
+        meet_held(prompt.data(), 5, nullptr, 0, true, bytes, &shared);
+        check(shared == 0, "empty history clears the shared length");
+    }
     {   // the model wrote a, b; the prompt reads ab: the slot's ids stand for the prompt's
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 6};
         const HeldMeet m = meet(prompt, held);
@@ -131,6 +139,19 @@ int run_prefix_anchor_test() {
         prompt.pop_back();
         check(meet(prompt, held).held == 0, "the held ids ending at the prompt's end leave no prompt token to start a window");
     }
+    {   // A fork shares an earlier respelled turn checkpoint, even when the live conversation goes on differently.
+        const Ids live = {10, 11, 1, 2, 13, 6, 13, 1, 1};
+        basalt::core::ConversationCheckpoint turn;
+        turn.ids = {10, 11, 1, 2, 13, 6};
+        const Ids prompt = {10, 11, 3, 13, 6, 13, 2, 4};
+        check(meet(prompt, live).held == 0, "a fork: the live ids past the fork do not meet");
+        check(basalt::core::conversation_prefix(turn, prompt, {}) == 0, "unrespelled, the fork misses the turn checkpoint");
+        const HeldMeet m = meet(prompt, turn.ids);
+        check(m.held == 6 && m.resume == 5 && m.respelled(), "the turn checkpoint before the fork meets it");
+        Ids out;
+        splice_held(turn.ids.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(basalt::core::conversation_prefix(turn, out, {}) == 6, "respelled, the fork resumes at the turn checkpoint");
+    }
     {   // the slot that holds the conversation is told from one that does not
         const Ids prompt = {10, 11, 3, 4, 5, 6};
         const Ids slot_a = {10, 11, 1, 2}, slot_b = {10, 99, 1, 2};
@@ -213,11 +234,14 @@ int run_prefix_anchor_test() {
         HeldMeet best;
         int64_t cap = 0;
         const HeldMeet live{101, 100, false}, parked{102, 100, false};
-        check(respell_offer(live, 262125, 10, 262144, false, -1, best, cap), "live spelling fits");
-        check(!respell_offer(parked, 262125, 10, 262144, false, -1, best, cap) && best.held == 101 && cap == 10,
+        check(respell_offer(live, 262125, 10, 262144, false, -1, 262135, best, cap), "live spelling fits");
+        check(!respell_offer(parked, 262125, 10, 262144, false, -1, 262135, best, cap) && best.held == 101 && cap == 10,
               "over-cap parked spelling leaves the qualified live spelling");
-        check(respell_offer(parked, 262125, 10, 262145, false, -1, best, cap) && best.held == 102 && cap == 10,
+        check(respell_offer(parked, 262125, 10, 262145, false, -1, 262135, best, cap) && best.held == 102 && cap == 10,
               "the longer spelling wins when it fits");
+        const HeldMeet over{103, 100, false};   // grown 262128, one past the backed cells; the context leaves it room
+        check(!respell_offer(over, 262125, 10, 262200, false, -1, 262127, best, cap) && best.held == 102,
+              "a respell past the backed cells leaves the qualified one");
     }
     return failures == 0 ? 0 : 1;
 }

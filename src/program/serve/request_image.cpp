@@ -29,6 +29,7 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
 }
 
 Flow Request::prepare_prompt() {
+    runtime_.admit_backed = 0;   // zero first: a missed record refuses every respell instead of trusting the last request's
     if (const Flow flow = prepare_image(); flow != Flow::proceed) return flow;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     long long& want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;   // a slot's request: its own max_new
@@ -51,6 +52,17 @@ Flow Request::prepare_prompt() {
     bad = false;
     for (int64_t t : ids) bad = bad || t < 0 || t >= runtime_.n_vocab;
     if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); return Flow::next; }
+    // An empty idle batch slot on a model that copies slot checkpoints defers KV backing until restore() checks for a
+    // live slot prefix, so COW prefix sharing maps shared granules first without allocating and unmapping private VRAM.
+    const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
+    const bool defer_admit = runtime_.admit_slot > 0 && runtime_.slots_copy_checkpoints() &&
+                             (size_t) b < runtime_.bs.size() && !runtime_.bs[(size_t) b].cached &&
+                             !runtime_.bs[(size_t) b].active;
+    if (defer_admit) {
+        room_admitted_ = false;
+        return Flow::proceed;
+    }
+    room_admitted_ = true;
     return admit_room();
 }
 

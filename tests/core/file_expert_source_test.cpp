@@ -9,6 +9,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
@@ -140,6 +141,8 @@ void test_native_variable_layout() {
             "native bounds check accepted an invalid layer or expert");
     require(source.reads() == 4, "invalid native lookups changed the read count");
 
+    const int32_t advised[] = {0, 1, 2};
+    source.advise_cpu(0, advised, 3);
     check_file_size_rejection(source, dir.path, layers, experts, total);
     create_experts(dir.path, total, {{layer0_bytes, 'c'}});
     err.clear();
@@ -147,6 +150,7 @@ void test_native_variable_layout() {
     require(opened, "source failed to reopen after size errors: " + err);
     const uint8_t* reopened = source.blob(1, 0);
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
+    source.advise_cpu(1, advised, 3);
     source.close();
 }
 
@@ -347,6 +351,47 @@ void test_file_cache_keep() {
     // short by more than the floor: the whole floor, as before
     require(file_cache_keep(30 * kGiB, tight_reserve, true, tight_want, flash) >= kMinFileCacheBytes,
             "a tier far short keeps the whole floor");
+}
+
+// Windows reading: the commit charge bounds what the tier allocates, the OS file cache takes RAM but no commit charge, so
+// the keep bites only as far as the physical RAM is short (#4249: 19.6 GiB of RAM, 12.7 GiB of commit, 13.6 GiB of experts).
+void test_file_cache_keep_commit() {
+    using basalt::core::FileCache;
+    using basalt::core::file_cache_keep;
+    using basalt::core::kMinFileCacheBytes;
+    using basalt::core::plan_reserve;
+    using basalt::core::ram_tier_room;
+    using basalt::platform::commit_limited_memory;
+    constexpr uint64_t kGiB = 1ull << 30;
+    const FileCache flash{(uint64_t) (1.6 * kGiB), 3584ull << 20};
+    const uint64_t ram_res = 2 * kGiB, extra = plan_reserve(ram_res) - ram_res;
+    const uint64_t want = (uint64_t) (13.6 * kGiB);
+    const auto keep_of = [&](double phys, double commit) {
+        return file_cache_keep(commit_limited_memory((uint64_t) (phys * kGiB), (uint64_t) (commit * kGiB)), ram_res, true, extra,
+                               want, flash);
+    };
+    // commit-short with RAM to spare: the cache sits in RAM the commit bound does not count, so nothing is pushed out
+    require(keep_of(19.6, 12.7) == 0, "a commit-short tier with RAM above it keeps no cache out of the commit room");
+    // both short: the cache only gives up what the physical RAM lacks beyond the commit-bounded room
+    const uint64_t both = keep_of(14.0, 12.7);
+    require(both > 0 && both < keep_of(12.8, 12.7), "both short: only the RAM beyond the commit room is kept");
+    require(keep_of(12.8, 12.7) >= kMinFileCacheBytes, "RAM barely above the commit room keeps nearly the whole floor");
+    // RAM the tighter: the reading is the physical one, the keep as without a commit limit
+    const uint64_t ram_only = file_cache_keep(commit_limited_memory(8 * kGiB, 40 * kGiB), ram_res, true, extra, want, flash);
+    require(ram_only == file_cache_keep(8 * kGiB - ram_res, extra, true, want, flash),
+            "RAM short only: the keep is the one without a commit limit");
+    require(ram_only >= kMinFileCacheBytes, "RAM short only keeps the whole floor");
+    // no commit limit: the same number as the scalar keep
+    basalt::platform::HostMemory plain;
+    plain.available = plain.pinnable = plain.host_available = plain.host_pinnable = 12 * kGiB;
+    require(file_cache_keep(plain, ram_res, true, extra, want, flash) ==
+                file_cache_keep(12 * kGiB - ram_res, extra, true, want, flash),
+            "no commit limit: unchanged");
+    // the reporter's room: 4 GiB of experts no longer go to the SSD for the cache
+    const uint64_t usable_c = basalt::platform::ram_usable(commit_limited_memory((uint64_t) (19.6 * kGiB), (uint64_t) (12.7 * kGiB)),
+                                                           ram_res, true);
+    const uint64_t old_keep = file_cache_keep(usable_c, extra, true, want, flash);
+    require(old_keep >= kMinFileCacheBytes && ram_tier_room(usable_c, extra, true) < want, "before: the cache cost the tier");
 }
 
 void test_plan_reserve() {
@@ -563,13 +608,17 @@ void test_host_memory() {
         return host_available_memory(m, mi, cg, root);
     };
     // no cgroup line at all: MemAvailable alone
-    require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "no cgroup: MemAvailable alone");
+    require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull &&
+                m.host_available == 100 * GiB && m.host_pinnable == 100 * GiB && m.cgroup_available == ~0ull,
+            "no cgroup: MemAvailable alone");
     // v2, a 48 GiB limit with 16 GiB charged, 4 GiB of it clean cache
     put("fs/cgroup.controllers", "memory\n");
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");
     put("fs/box/memory.current", std::to_string(16 * GiB) + "\n");
     put("fs/box/memory.stat", "inactive_file " + std::to_string(4 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
-    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB, "v2 limit");
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB &&
+                m.host_available == 100 * GiB && m.host_pinnable == 100 * GiB && m.cgroup_available == m.available,
+            "v2 limit");
     put("fs/box/memory.max", "max\n");
     require(probe("0::/box\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v2 max");
     put("fs/box/memory.max", "48G\n");
@@ -610,11 +659,23 @@ void test_host_memory() {
     require(!probe("0::/box\n") && m.free == 90 * GiB && m.cma_free == 13 * GiB,
             "a malformed cgroup file keeps the meminfo figures");
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");   // the v2 group above, its limit back
-    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available,
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available &&
+                m.host_available == 100 * GiB && m.host_pinnable == 87 * GiB && m.cgroup_available == m.available,
             "a cgroup room below the pinnable RAM caps it");
     put("fs/box/memory.max", std::to_string(112 * GiB) + "\n");   // a room between the pinnable and available RAM
-    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB,
+    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB &&
+                m.host_pinnable == 87 * GiB && m.cgroup_available == m.available,
             "a cgroup room above the pinnable RAM keeps CmaFree out");
+    // cgroup v2 ceiling with a large host reserve: MemAvailable 115 GiB, memory.max 72 GiB, memory.current 0.5 GiB
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 120586240 kB\n");
+    put("fs/box/memory.max", std::to_string(72 * GiB) + "\n");
+    put("fs/box/memory.current", std::to_string(GiB / 2) + "\n");
+    put("fs/box/memory.stat", "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+    require(probe("0::/box\n") && m.available == 72 * GiB - GiB / 2 && m.host_available == 115 * GiB &&
+                m.host_pinnable == 115 * GiB && m.cgroup_available == 72 * GiB - GiB / 2 &&
+                ram_usable(m, 32 * GiB, true) == 70 * GiB - GiB / 2 &&
+                effective_ram_reserve(m, 32 * GiB, true) == 2 * GiB,
+            "v2 cgroup reserve applies against host RAM rather than cgroup ceiling");
     put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaTotal: 20971520 kB\nCmaFree: 2097152 kB\n");
     require(probe("") && m.available == 100 * GiB && m.pinnable == 80 * GiB,
             "the cache in CMA pageblocks counted as pinnable");
@@ -794,6 +855,21 @@ void test_arena_v8_mixed_layout() {
         }
     }
     arena.close();
+    if (!basalt::platform::arena_source_version(files.experts.path).empty()) {
+        const auto backing = (dir.path / "reuse.arena").string();
+        require(arena.open(files, layers, experts, 2, err, backing), "first fill: " + err);
+        require(arena.blob(0, 0)[131072] == 0, "expected unmarked byte");
+        arena.close();
+        require(arena.open(files, layers, experts, 2, err, backing), "reuse: " + err);
+        require(arena.load_gib_per_second() == 0, "a matching arena should skip loading");
+        arena.close();
+        fs::rename(dir.path / "experts.bin", dir.path / "previous.bin");
+        markers.emplace_back(131072, 'Z');   // outside all three sampled regions
+        create_experts(dir.path, total, markers);
+        require(!arena.open(files, layers, experts, 2, err, backing) &&
+                    err.find("shared arena source changed") != std::string::npos,
+                "refuse stale expert bytes after a same-size pack replacement");
+    }
 }
 
 void test_v8_spare_best_fit() {
@@ -891,6 +967,9 @@ void test_v8_spare_best_fit() {
     cache.close();
 }
 
+
+#include "file_expert_source_shared_test.inc"
+
 }  // namespace
 
 int main() {
@@ -902,6 +981,7 @@ int main() {
         test_plan_reserve();
         test_ram_tier_room();
         test_file_cache_keep();
+        test_file_cache_keep_commit();
         test_cgroup_memory_budget();
         test_cgroup_memory_stat_text();
         test_host_memory();
@@ -910,6 +990,7 @@ int main() {
         test_v8_mixed_layout();
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
+        test_shared_complement_pool();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

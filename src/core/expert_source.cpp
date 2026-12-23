@@ -215,7 +215,7 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
 // ================================ THE FILE-BACKED SOURCE ================================
 
 FileExpertSource::FileExpertSource() = default;
-FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); }
+FileExpertSource::~FileExpertSource() { close(); }
 
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
@@ -353,6 +353,9 @@ bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t 
 }
 
 void FileExpertSource::close() {
+    // Keep a concurrent advice request from starting another worker until the source is closed.
+    std::lock_guard<std::mutex> g(advise_mu_);
+    advise_worker_.reset();   // stop and join before clearing the source buffers
     repin_join();
     if (complement_arena_ != nullptr) {
         if (complement_allocation_.allocation_pinned()) complement_allocation_.reset();
@@ -361,7 +364,8 @@ void FileExpertSource::close() {
             if (complement_partial_) unregister_complement();
             if (complement_locked_ > 0)
                 basalt::platform::unlock_resident((uint8_t*) complement_arena_ + complement_lock_off_, complement_locked_);
-            if (complement_allocation_.data()) complement_allocation_.reset();
+            if (complement_shared_.valid()) complement_shared_.close();
+            else if (complement_allocation_.data()) complement_allocation_.reset();
             else basalt::platform::free_aligned(complement_arena_);
         }
     }
@@ -492,14 +496,36 @@ bool plan_cache_slots(LoadPlan& plan, ExpertSource& src, ExpertCache& cache, int
 
 bool FileExpertSource::advise_pairs(const std::pair<int32_t, int32_t>* pairs, int64_t n) const {
     if (base_ == nullptr || !basalt::platform::read_ahead_enabled()) return false;
-    for (int64_t i = 0; pairs != nullptr && i < n; ++i) {
+    if (pairs == nullptr || n <= 0) return true;
+    struct Range {
+        const uint8_t* addr;
+        uint64_t bytes;
+    };
+    std::vector<Range> ranges;
+    ranges.reserve((size_t) n);
+    for (int64_t i = 0; i < n; ++i) {
         const int64_t l = pairs[i].first, e = pairs[i].second;
         if (l < 0 || e < 0 || l >= n_layers_ || e >= n_expert_) continue;
         // an expert held in RAM is not read from the file
         if (complement_ready_ && complement_offsets_[(size_t) l * (size_t) n_expert_ + (size_t) e] != kNoComplement)
             continue;
-        if (const uint8_t* b = mapped_blob(l, e)) basalt::platform::advise_willneed(b, blob_bytes_at(l, e));
+        if (const uint8_t* b = mapped_blob(l, e)) ranges.push_back({b, blob_bytes_at(l, e)});
     }
+    if (ranges.empty()) return true;
+    std::sort(ranges.begin(), ranges.end(), [](const Range& a, const Range& b) { return a.addr < b.addr; });
+    std::vector<const void*> addrs;
+    std::vector<uint64_t> sizes;
+    addrs.reserve(ranges.size());
+    sizes.reserve(ranges.size());
+    for (const Range& r : ranges) {
+        if (!addrs.empty() && addrs.back() == r.addr) {
+            if (r.bytes > sizes.back()) sizes.back() = r.bytes;
+            continue;
+        }
+        addrs.push_back(r.addr);
+        sizes.push_back(r.bytes);
+    }
+    basalt::platform::advise_willneed(addrs.data(), sizes.data(), addrs.size());
     return true;
 }
 
@@ -634,7 +660,7 @@ struct FileExpertSource::AdviseWorker {
             {
                 std::unique_lock<std::mutex> g(mu);
                 cv.wait(g, [this] { return stop || !q.empty(); });
-                if (q.empty()) return;
+                if (q.empty() && stop) return;
                 batch.swap(q);
             }
             (void) src->advise_pairs(batch.data(), (int64_t) batch.size());
@@ -651,8 +677,10 @@ struct FileExpertSource::AdviseWorker {
 };
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
-    if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
-    std::call_once(advise_once_, [this] { advise_worker_.reset(new AdviseWorker(this)); });
+    if (ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;
+    std::lock_guard<std::mutex> wg(advise_mu_);
+    if (base_ == nullptr) return;
+    if (!advise_worker_) advise_worker_.reset(new AdviseWorker(this));
     AdviseWorker& w = *advise_worker_;
     {
         std::lock_guard<std::mutex> g(w.mu);
@@ -672,7 +700,7 @@ bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
         return r >= 0 && homes_[(size_t) r].pinned;
     }
     if (complement_offsets_[index] >= complement_bytes_) return top_pinned_;
-    if (!complement_pinned_ || complement_host_ == nullptr) return false;
+    if (unpinned_ || !complement_pinned_ || complement_host_ == nullptr) return false;
     // a partial pin (CS-T): only the registered prefix
     return !complement_partial_ ||
            complement_offsets_[index] + bytes <= complement_pin_limit_;
@@ -693,7 +721,7 @@ const uint8_t* FileExpertSource::device_alias(int64_t layer, int64_t expert) con
 }
 
 bool FileExpertSource::pcie_layer(int64_t layer) const {
-    if (complement_ready_ && complement_pinned_ && complement_device_ != nullptr)
+    if (complement_ready_ && complement_pinned_ && !unpinned_ && complement_device_ != nullptr)
         return layer >= 0 && layer < n_layers_;
     return device_alias(layer, 0) != nullptr;
 }

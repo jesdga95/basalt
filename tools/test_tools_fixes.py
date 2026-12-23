@@ -329,6 +329,45 @@ class TestGreedyIdentity(unittest.TestCase):
             self.assertNotIn("--adapt-swaps", other)
             self.assertEqual(other[other.index("--max-context") + 1], "4096")
 
+    def test_slots_flags_follow_the_flag_table(self):
+        """--short-read is Flash-Next's; a model the table does not list it for is never started with it."""
+        slots = gi.PINNED + gi.BASE_SLOTS
+        self.assertIn("--short-read", gi.for_arch(slots, "qwen4exp"))
+        for arch in ("mistral5", "deepseek41", None):
+            got = gi.for_arch(slots, arch)
+            self.assertNotIn("--short-read", got, arch)
+            self.assertNotIn("--adapt-swaps", got, arch)
+            self.assertEqual(got[got.index("--max-running") + 1], str(gi.SLOTS), arch)
+
+
+class TestChunkWindowAgreement(unittest.TestCase):
+    def test_chunk_relative_to_window(self):
+        import numpy as np
+        import chunk_window_agreement as cw
+
+        win = np.log([[0.9, 0.1]])
+        chunk = np.log([[0.5, 0.5]])
+        self.assertAlmostEqual(cw.kl(win, chunk)[0], 0.5108256238)
+        self.assertEqual(cw.kl(win, win)[0], 0.0)
+
+    def test_full_rows(self):
+        import chunk_window_agreement as cw
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", CW_KEEP_DIR=td), \
+                mock.patch.object(cw, "session") as session:
+            def score(*args):
+                Path(td, "chunk-window-win.bin").write_bytes(
+                    b"".join(struct.pack("=qiff", pos, 1, -1.0, -0.5) for pos in range(1, 66)))
+
+            session.side_effect = score
+            args = ("binary", "model", [1] * 67, 1, Path(td), "win", [])
+            rows = cw.score_stream(*args)
+            self.assertEqual(rows.shape, (64, 2))
+            self.assertEqual(rows[0, 1], -0.5)
+            session.side_effect = lambda *a: Path(td, "chunk-window-win.bin").touch()
+            with self.assertRaises(ValueError):
+                cw.score_stream(*args)
+
 
 class TestPplGate(unittest.TestCase):
     @staticmethod

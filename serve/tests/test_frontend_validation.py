@@ -21,7 +21,7 @@ TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
 
 
 class EnumDecodingParity(unittest.TestCase):
-    """_text_kinds and _decode_param match C++ schema.cpp for string and mixed/nullable enums."""
+    """_text_kinds and _decode_param match C++ schema_tools.cpp for string and mixed/nullable enums."""
 
     def test_all_string_enum_without_type_stays_string(self):
         schema = {"enum": ["true", "false", "123", "null"]}
@@ -134,6 +134,22 @@ class MalformedInputValidation(unittest.TestCase):
             with self.subTest(req=req), self.assertRaises(ValueError):
                 anthropic_to_messages(req)
 
+    def test_non_dict_tool_properties_raise_validation_error(self):
+        from serve.api.responses import ResponsesError, request_tools
+        for bad in (["a"], "foo", True):
+            with self.subTest(properties=bad):
+                with self.assertRaises(ValueError):
+                    openai_to_messages({"messages": [{"role": "user", "content": "hi"}],
+                                        "tools": [{"type": "function", "function": {
+                                            "name": "f", "parameters": {"type": "object", "properties": bad}}}]})
+                with self.assertRaises(ValueError):
+                    anthropic_to_messages({"messages": [{"role": "user", "content": "hi"}],
+                                           "tools": [{"name": "f", "input_schema": {
+                                               "type": "object", "properties": bad}}]})
+                with self.assertRaises(ResponsesError):
+                    request_tools({"input": "hi", "tools": [{"type": "function", "name": "f",
+                                                             "parameters": {"type": "object", "properties": bad}}]})
+
     def test_anthropic_null_thinking_and_non_dict_tool_args_normalize_and_render(self):
         # thinking: null must not crash with TypeError in "".join(reasoning)
         msgs, _, _ = anthropic_to_messages({"messages": [
@@ -203,6 +219,15 @@ class MalformedInputValidation(unittest.TestCase):
                                           "chat_template_kwargs": "bad"}),
                 ("/v1/messages", {"model": "basalt", "messages": [{"content": "no role"}]}),
                 ("/v1/messages", {"model": "basalt", "messages": [{"role": "user", "content": ["bad"]}]}),
+                ("/v1/chat/completions", {"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
+                                          "tools": [{"type": "function", "function": {
+                                              "name": "f", "parameters": {"type": "object", "properties": ["a"]}}}]}),
+                ("/v1/messages", {"model": "basalt", "messages": [{"role": "user", "content": "hi"}],
+                                  "tools": [{"name": "f", "input_schema": {
+                                      "type": "object", "properties": "foo"}}]}),
+                ("/v1/responses", {"model": "basalt", "input": "hi",
+                                   "tools": [{"type": "function", "name": "f",
+                                              "parameters": {"type": "object", "properties": True}}]}),
             ]
             for path, body in cases:
                 with self.subTest(path=path, body=body):

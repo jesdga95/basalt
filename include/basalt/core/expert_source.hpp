@@ -19,6 +19,7 @@
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
+#include "basalt/core/shared_ram.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/platform/mapped_file.hpp"
 
@@ -315,7 +316,7 @@ public:
 
     bool mapped() const { return base_ != nullptr; }
     int64_t blobs() const { return blobs_; }
-    uint64_t pinned_bytes() const { return complement_pinned_ ? complement_pin_limit_ : 0; }
+    uint64_t pinned_bytes() const { return complement_pinned_ && !unpinned_ ? complement_pin_limit_ : 0; }
     uint64_t resident_bytes() const { return complement_bytes_; }
     bool complement_pinned() const { return complement_pinned_; }
     bool complement_allocation_pinned() const { return complement_allocation_.allocation_pinned(); }
@@ -377,6 +378,8 @@ public:
     // Call between verify windows (the pool reads the offsets during one).
     void set_spares(int64_t n) { spares_want_ = n; }
     int64_t spares_free() const { return (int64_t) spare_free_.size(); }
+    bool complement_shared() const { return complement_shared_.valid(); }
+    bool complement_shared_attached() const { return complement_shared_.valid() && !complement_shared_.is_owner(); }
     /// A free place for `layer`'s blob (or `expert`'s exact v8 size when `expert >= 0`), or nullptr.
     uint8_t* spare_take(int64_t layer, uint64_t& off, int64_t expert = -1);
     /// `out` (held by no place) is read from the place at `off` from now on.
@@ -412,6 +415,9 @@ public:
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
+    /// Whether host VMM allocations for the cache complement map into every host-mappable GPU (true for cross-card
+    /// readers such as layer split; false when only the allocating main card reads it).
+    void set_complement_all_devices(bool all_devices) { complement_all_devices_ = all_devices; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
     bool equals_file(int64_t layer, int64_t expert, const uint8_t* bytes) const;
     /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
@@ -442,7 +448,7 @@ public:
 private:
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
-    mutable std::once_flag advise_once_;
+    mutable std::mutex advise_mu_;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's exact bytes, and its offset in the mapped section: per expert for a v8 layer, else the slot stride.
     uint64_t blob_bytes_at(int64_t layer, int64_t expert) const {
@@ -473,10 +479,12 @@ private:
     void* complement_arena_ = nullptr;
     const uint8_t* complement_host_ = nullptr;
     RamAllocation complement_allocation_;
+    SharedRamRegion complement_shared_;
     const uint8_t* complement_device_ = nullptr;
     std::vector<uint64_t> complement_slice_at_;
     std::vector<const uint8_t*> complement_slice_dev_;
     uint64_t complement_bytes_ = 0;
+    bool complement_all_devices_ = true;      ///< host VMM scope for complement_allocation_
     // the top-up region: offsets from complement_bytes_ on lie in it
     void* top_arena_ = nullptr;
     const uint8_t* top_device_ = nullptr;

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace basalt::core {
@@ -43,6 +44,11 @@ public:
     /// allocated whole instead (flat): `map` then only zeroes, `unmap` gives nothing back, and `grow_bytes` is 0.
     bool open(const std::vector<uint64_t>& page_bytes, int64_t pages, int64_t page_cells, std::string& err,
               const std::vector<uint64_t>& tail_bytes = {});
+    /// The same arrays on ranges another (not flat) arena reserved (`bases`, each `page_bytes[i] * pages` bytes rounded up
+    /// to the granularity, starting on a granule): this arena backs and gives back pages there, and never releases the
+    /// ranges.  The owner outlives it; no two arenas back the same bytes.
+    bool open_at(const std::vector<uint8_t*>& bases, const std::vector<uint64_t>& page_bytes, int64_t pages,
+                 int64_t page_cells, std::string& err);
     /// Array `i` is a table, not a cache: every byte `map` backs is filled from `bytes` (from the same offset)
     /// instead of zeroed, as far as `bytes` reaches.
     void set_contents(size_t i, std::vector<uint8_t> bytes);
@@ -72,6 +78,10 @@ public:
     static uint64_t map_granularity();
     /// VRAM backing the arrays now, and what backing the first `cells` cells takes.
     uint64_t mapped_bytes() const;
+    /// The bytes array `i` has backed now.
+    uint64_t mapped_bytes(size_t i) const { return i < arrays_.size() ? arrays_[i].mapped() : 0; }
+    /// The address granularity ranges are reserved and backed in.
+    uint64_t granularity() const { return gran_; }
     uint64_t bytes_for(int64_t cells) const;
     /// The VRAM `map(cells)` would add (0 when `cells` is covered already).
     uint64_t grow_bytes(int64_t cells) const;
@@ -85,6 +95,29 @@ public:
     bool unmap(int64_t cells, std::string& err);
     /// The bytes `unmap(cells)` would release: whole mappings only, the same cut as `unmap`. 0: it changes nothing.
     uint64_t unmap_bytes(int64_t cells) const;
+    /// Physical device bytes `unmap(cells)` would actually free (excludes COW-shared granules still held by another arena).
+    uint64_t reclaimable_bytes(int64_t cells) const;
+    /// Maps complete immutable physical prefix granules of `src` strictly within `[0, prefix_cells)` read-only at the
+    /// same offsets in this arena (zero copy, zero new physical VRAM). Returns total bytes shared across arrays.
+    uint64_t share_prefix_from(KvArena& src, int64_t prefix_cells, std::string& err);
+    /// Ensures all backed granules overlapping `[cells, max_cells)` are privately writable (copy-on-write).
+    bool privatize_from(int64_t cells, std::string& err, uint64_t keep_free = 0);
+    /// Physical bytes `privatize_from(cells)` would allocate for still-shared granules (`use_count > 1`).
+    uint64_t privatize_bytes(int64_t cells) const;
+    /// No-sync check whether any array currently holds read-only shared prefix granules.
+    bool has_read_only() const;
+    /// No-sync check whether any read-only shared prefix granule overlaps `[cells, max_cells)`.
+    bool needs_privatize(int64_t cells) const;
+    /// Total bytes backed by physical granules currently shared with at least one other arena.
+    uint64_t shared_bytes() const;
+    /// Complete cells covered by read-only shared prefix granules across all cache arrays (same min-page basis as cells()).
+    int64_t shared_cells() const;
+    /// Physical bytes mapped by this arena not yet counted in `seen` (inserts their handles into `seen`).
+    uint64_t unique_mapped_bytes(std::unordered_set<unsigned long long>& seen) const;
+    /// If `ptr` lies within one of this arena's arrays and `other_ptr` lies at the same offset in `other`'s matching
+    /// array, returns the shared physical byte prefix `[0, returned)` and sets `ptr_offset`; otherwise 0.
+    uint64_t shared_prefix_for_ptr(const KvArena& other, const void* ptr, const void* other_ptr,
+                                   uint64_t& ptr_offset) const;
 
 private:
     struct Extent { uint64_t off, bytes; };   // one mapping: what a `map` backed up to a grid line, the unit `unmap` gives back

@@ -17,9 +17,10 @@ if __name__ == "__main__":  # basalt-bench runs this file from the caller's work
 from serve import ROOT, flag_table
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
-from serve.util.config_json import load_config_json
+from serve.util.config_json import load_config_json, without_comments
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
+from serve.util.text import THINK_CLOSE_MAX, valid_think_close, valid_think_close_seq
 
 
 CONFIG_VERSION = 2                          # the config file's "version"; a file without one is this format's first
@@ -47,6 +48,18 @@ def engine_flags_of(engine_bin: str) -> set[str] | None:
     if run.returncode != 0 or not flags:
         raise ValueError(f"{engine_bin} does not list its flags (--list-flags): rebuild the engine")
     return flags
+
+
+def engine_build_of(engine_bin: str) -> dict | None:
+    """{"version": "0.10.0", "commit": "2b6848c5cb" or None} of the engine binary, as `--version` prints it
+    (v0.10.0 (2b6848c5cb); the version alone outside a git checkout); None when it cannot be run or says neither."""
+    try:
+        run = subprocess.run([engine_bin, "--version"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    said = re.fullmatch(r"v(\S+)(?: \(([^()\s]+)\))?", run.stdout.strip()) if run.returncode == 0 else None
+    return {"version": said[1], "commit": said[2]} if said else None
 
 
 def server_options(ap: argparse.ArgumentParser) -> dict:
@@ -190,10 +203,11 @@ def config_dir(path: str) -> Path:
     return Path(os.path.abspath(path)).parent
 
 
-def read_config(path: str) -> dict:
-    """The file's object, of this format and version; ValueError for anything else."""
+def read_config(path: str, text: str | None = None) -> dict:
+    """The file's object, of this format and version; ValueError for anything else. `text` stands for what the file holds:
+    a change is checked before it is written."""
     try:
-        raw = load_config_json(path)
+        raw = load_config_json(path) if text is None else json.loads(without_comments(text))
     except OSError as e:
         raise ValueError(f"cannot read: {e.strerror or e}") from None
     except json.JSONDecodeError as e:
@@ -219,37 +233,44 @@ def read_config(path: str) -> dict:
 SECRET_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd"})
 
 
+HIDDEN = "(hidden)"                         # stands for a secret's value wherever a person or a model reads the settings
+
+
 def secret_name(name) -> bool:
-    """A setting whose name may hold a secret (api-key, key, token, password, in any spelling): never shown."""
+    """A setting whose name may hold a secret (api-key, key, token, password, in any spelling): its value is never shown.
+    The engine's own flags hold none (`turn-token` is a token's number)."""
     words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", str(name)).lower())
-    return not SECRET_WORDS.isdisjoint(words)
+    return not SECRET_WORDS.isdisjoint(words) and config_name(name) not in ENGINE_FLAGS
 
 
 def without_secrets(value):
-    """`value` with every field whose name may hold a secret dropped, at any depth."""
+    """`value` with the value of every field whose name may hold a secret hidden, at any depth."""
     if isinstance(value, dict):
-        return {k: without_secrets(v) for k, v in value.items() if not secret_name(k)}
+        return {k: HIDDEN if secret_name(k) else without_secrets(v) for k, v in value.items()}
     if isinstance(value, list):
         return [without_secrets(v) for v in value]
     return value
 
 
 def words_without_secrets(words: list[str]) -> list[str]:
-    """Command-line words with every flag whose name may hold a secret dropped, and its value with it."""
+    """Command-line words with the value of every flag whose name may hold a secret hidden."""
     out, i = [], 0
     while i < len(words):
         flag, eq, _ = words[i].partition("=")
-        if flag.startswith("-") and secret_name(flag.lstrip("-")):
-            i += 1 if eq or i + 1 == len(words) or words[i + 1].startswith("--") else 2
-            continue
         out.append(words[i])
+        if flag.startswith("-") and secret_name(flag.lstrip("-")):
+            if eq:
+                out[-1] = f"{flag}={HIDDEN}"
+            elif i + 1 < len(words) and not words[i + 1].startswith("--"):
+                out.append(HIDDEN)
+                i += 1
         i += 1
     return out
 
 
 def settings_view(config: str | None, cli: list[str]) -> dict:
     """What the server was started with, for the console chat (/api/salty/config): the --config file as written and
-    the command line as typed, with no secret in either."""
+    the command line as typed, with every secret's value hidden."""
     view = {"command_line": words_without_secrets(cli)}
     if config:
         view["config_path"] = os.path.abspath(config)
@@ -257,18 +278,20 @@ def settings_view(config: str | None, cli: list[str]) -> dict:
     return view
 
 
-def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] | None = None) -> ConfigFile:
+def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] | None = None,
+                     text: str | None = None) -> ConfigFile:
     """A --config JSON file {"version": 2, "server": {...}, "engine": {...}, "models": [{...}]}. `server` holds what the
     whole server shares; `engine` what applies to every model that takes it; each entry of `models` names one model, and
     its settings win over `engine`'s. Engine flags map to values (true: switch, false: off, a list: several values). Paths
     are relative to the file; ValueError for anything else. Given `errors`, a setting that is wrong adds its message there
-    and the rest is still read (the file's structure must be right to get that far); without it the first one is raised."""
+    and the rest is still read (the file's structure must be right to get that far); without it the first one is raised.
+    `text`: as in read_config."""
     def refuse(e: ValueError) -> None:
         if errors is None:
             raise e
         errors.append(str(e))
 
-    raw = read_config(path)
+    raw = read_config(path, text)
     server, shared, entries = raw.get("server", {}), raw.get("engine", {}), raw["models"]
     for k, v in (("server", server), ("engine", shared)):
         if not isinstance(v, dict):
@@ -278,7 +301,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     for section in (server, shared, *entries):
         for key in section:
             if re.sub(r"[^a-z]", "", str(key).lower()).startswith("apikey"):
-                refuse(ValueError("api-key can't be set in a config file; pass --api-key on the command line"))
+                refuse(ValueError("api-key can't be set in a config file; pass --api-key or --api-key-file on the command line"))
     here = config_dir(path)
     known = server_options(ap)
     server_argv: list[str] = []
@@ -339,10 +362,11 @@ def load_config_file(path: str, ap: argparse.ArgumentParser, errors: list[str] |
     return ConfigFile(server_argv, models)
 
 
-def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) -> list[tuple]:
+def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None, text: str | None = None) -> list[tuple]:
     """parse_settings() for each model the server runs: the --config file's entries, else the command line's one.
     `refused(path, group)` says a model has no such engine flag; a top-level setting it refuses is left out of that model's
-    words and named in `a.skipped`. With --config the command line's settings apply to every entry."""
+    words and named in `a.skipped`. With --config the command line's settings apply to every entry.
+    `text`: as in read_config."""
     a_cli = ap.parse_known_args(cli)[0]
     if not a_cli.config:
         return [parse_settings(ap, cli)]
@@ -350,7 +374,7 @@ def model_settings(ap: argparse.ArgumentParser, cli: list[str], refused=None) ->
     if given:
         verb = "is" if len(given) == 1 else "are"
         raise ValueError(f"{' and '.join(given)} {verb} not supported when using a config file")
-    cfg = load_config_file(a_cli.config, ap)
+    cfg = load_config_file(a_cli.config, ap, text=text)
     # the engine probes of every entry run at once; one probe per distinct (model file, flag group)
     probes = list(dict.fromkeys((entry.path, tuple(group)) for entry in cfg.models for group in engine_groups(entry.shared_words)))
     answers = dict(zip(probes, parallel_map(lambda p: refused(p[0], list(p[1])), probes))) if refused is not None else {}
@@ -384,6 +408,8 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
                        ("--cost-cache-write", "cost_cache_write"), ("--cost-cache-hit", "cost_cache_hit")):
         if any(w == flag or w.startswith(flag + "=") for w in cli):
             a.pricing_cli.add(attr)
+    if a.vision_cache_mib < 0:
+        ap.error("--vision-cache-mib must be nonnegative")
     if a.vision == "":                                     # a bare --vision
         ap.error(VISION_USAGE)
     for act in ap._actions:                                # a repeatable command-line option replaces the file's
@@ -410,6 +436,9 @@ def check_engine_flags(words: list[str], known: set[str] | None, where: str) -> 
         if word in ("--gpu", "--gpu-mode", "--gpu-share"):
             raise ValueError(f"{where}: {word[2:]} is a server setting ({word}, or \"{word[2:]}\" in a model entry)")
         if known is not None and word.startswith("--") and word not in known:
+            models = flag_table.facts(ENGINE_FLAGS[word[2:]]).get("models") if word[2:] in ENGINE_FLAGS else None
+            if models:      # a flag of the table whose models this build left out (BASALT_MODELS)
+                raise ValueError(f"{where}: {word} is for {', '.join(models)}, which this engine build left out")
             raise ValueError(f"{where}: {word} is not an engine flag")
 
 
@@ -483,9 +512,12 @@ def start_items(file_words: list[str], cli_words: list[str], grammar: tuple[bool
     return items
 
 
-def slots_text(slots: int, per_slot: int, kv_pool: str) -> str:
+def slots_text(slots: int, per_slot: int, kv_pool: str, requested: int | None = None) -> str:
     """The startup slot line: the slots and the context each one can reach (the KV pool) or holds (--kv-pool full)."""
-    return f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
+    line = f"slots {slots} \u00d7 {'' if kv_pool == 'full' else 'up to '}{per_slot} ctx"
+    if requested and requested > slots:
+        line += f" (requested --max-running {requested}, check KV capacity with --kv-pool {kv_pool})"
+    return line
 
 
 def with_spec(items: list[str], spec) -> list[str]:
@@ -592,6 +624,12 @@ def checked_sampling(req: dict) -> None:
         value = req.get(key)
         if value is not None and not ok(value):
             raise ValueError(f"{key}: expected {expected}, not {value!r}")
+    tc = req.get("think_close")
+    if tc is not None and not valid_think_close(tc):
+        raise ValueError(f"think_close: expected an integer -1..{THINK_CLOSE_MAX}, not {tc!r}")
+    tcs = req.get("think_close_seq")
+    if tcs is not None and not valid_think_close_seq(tcs):
+        raise ValueError(f"think_close_seq: expected 1 to 4 comma-separated token ids 0..{THINK_CLOSE_MAX}, not {tcs!r}")
     rd = req.get("relaxed_drafting")
     if rd is not None and rd is not False and not (_num(rd) and 0 <= rd <= 1):
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
@@ -662,6 +700,12 @@ def sampling_option(key: str):
 SAMPLING_NAMES = {"temperature": "temp", "presence_penalty": "pres", "frequency_penalty": "freq",
                   "repetition_penalty": "rep", "thinking_temperature": "think_temp"}   # the console's short names
 SAMPLING_OFF = {"min_p": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1, "top_k": -1}
+
+
+def unfiltered_penalty(defaults: dict) -> bool:
+    return (defaults.get("repetition_penalty", 1) > 1 and defaults.get("penalty_last_n", 64) > 0
+            and defaults.get("temperature", 1) > 0 and defaults.get("top_k", 0) <= 0
+            and defaults.get("top_p", 1) == 1 and defaults.get("min_p", 0) == 0)
 
 
 def sampling_items(effective: dict) -> list[str]:

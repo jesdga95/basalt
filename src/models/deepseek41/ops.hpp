@@ -18,8 +18,9 @@ void add(const float* a, const float* b, float* out, int n, void* stream);
 /// dst[0..n_words) = src[0..n_words) as a kernel, so mapped host memory reaches the device without a copy-engine job.
 void copy_words(const void* src, void* dst, int n_words, void* stream);
 
-/// Words one put_words launch carries; a longer put takes the wide launch (kPutWordsWide words a launch).
+/// Words one put_words launch carries; longer puts step through kPutWordsMid or kPutWordsWide.
 constexpr int kPutWords = 256;
+constexpr int kPutWordsMid = 1024;
 constexpr int kPutWordsWide = 3072;
 
 /// dst[0..n_words) = src[0..n_words) for `src` in host memory: the words travel in the kernel's parameters, so the device
@@ -29,6 +30,9 @@ void put_words(const void* src, void* dst, int n_words, void* stream);
 /// dst[0..n) = src[0..n) (n a multiple of 4, device rows to mapped host memory or back), as a kernel of one vector move
 /// per thread.
 void copy_rows(const float* src, float* dst, int n, void* stream);
+
+/// Replicates each token row src[t][0..n_embd) into all kHcMult streams dst[t][s][0..n_embd) (n_embd a multiple of 4).
+void broadcast_streams(const float* src, float* dst, int n_tokens, int n_embd, void* stream);
 
 /// One row pointer per routed expert; a pointer may be device memory or mapped host memory.
 struct RowPtrs {
@@ -51,7 +55,7 @@ struct WindowRowPtrs {
 void weighted_sum_window(const WindowRowPtrs& rows, const float* w, int n_tokens, int n_rows, int n, float* out,
                          void* stream, const float* add = nullptr);
 
-/// out[r] = index of the first largest of x[r][0..n) for r < n_rows (one launch per row, sharing `ws`).
+/// out[r] = index of the first largest of x[r][0..n) for r < n_rows; `ws` is device scratch of argmax_workspace_bytes().
 void argmax_rows(const float* x, int n_rows, int n, int32_t* out, void* ws, void* stream);
 
 /// *out = index of the first largest of x[0..n); `ws` is device scratch of argmax_workspace_bytes().

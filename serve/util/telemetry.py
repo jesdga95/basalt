@@ -208,6 +208,32 @@ def gpu_reader(index=0):
     return _Nvml(index)
 
 
+def machine_cards(factory=gpu_reader) -> list[dict]:
+    """Every card a `gpu` setting can name, in use or not, as {"index", "name", "gib"}: nvidia-smi's numbers, or the places in
+    CUDA_VISIBLE_DEVICES when the server was started with it. [] when they are not known."""
+    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        lib, count = _load_nvml(), ctypes.c_uint()
+        try:
+            if lib is None or (getattr(lib, "nvmlDeviceGetCount_v2", None) or lib.nvmlDeviceGetCount)(ctypes.byref(count)) != 0:
+                return []
+        except (AttributeError, OSError):
+            return []
+        numbers = list(range(count.value))
+    elif all(x.strip().isascii() and x.strip().isdigit() for x in visible.split(",")):
+        numbers = [int(x) for x in visible.split(",")]
+    else:                                               # none, or named by UUID
+        return []
+    out = []
+    for place, number in enumerate(numbers):
+        card = factory(number)
+        if card.ok():
+            total = card.read().get("mem_total")
+            out.append({"index": place, "name": (card.name() or "GPU").removeprefix("NVIDIA ").removeprefix("GeForce "),
+                        "gib": round(total / 2**30) if total else None})
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ CPU / RAM
 def _cpu_name():
     if os.path.exists("/proc/cpuinfo"):
@@ -380,6 +406,11 @@ class Telemetry:
                 except Exception:  # noqa: BLE001 - telemetry must never take the server down
                     pass
             self._stopped.wait(1.0)
+
+    def current(self):
+        """The latest readings and machine details, without the chart history."""
+        with self.lock:
+            return self.now.copy(), self.static.copy()
 
     def snapshot(self):
         with self.lock:

@@ -118,9 +118,10 @@ namespace {
 // memory.  The device aliases of a host VMM range are read by more than the card that made it: a layer split's later
 // stage with experts out of VRAM stages its PCIe groups out of the experts' RAM copy with a copy kernel on its own
 // card, and a card left out of the access list faults on that read (an illegal memory access that ends the engine).
-std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
+std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev, bool all_devices) {
     std::vector<CUmemAccessDesc> a = {{host, CU_MEM_ACCESS_FLAGS_PROT_READWRITE},
                                       {{CU_MEM_LOCATION_TYPE_DEVICE, dev}, CU_MEM_ACCESS_FLAGS_PROT_READWRITE}};
+    if (!all_devices) return a;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess) { (void) cudaGetLastError(); return a; }
     for (int d = 0; d < count; ++d)
@@ -130,7 +131,7 @@ std::vector<CUmemAccessDesc> host_access(const CUmemLocation& host, int dev) {
 }
 }  // namespace
 
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     mapped = 0;
     const Fns& v = fns();
     CUmemAllocationProp prop{};
@@ -146,7 +147,7 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped) {
     };
     CUresult error = v.reserve(&p, n, 0, 0, 0);
     if (error != CUDA_SUCCESS) { refused("reserve", error, 0); return nullptr; }
-    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev);
+    std::vector<CUmemAccessDesc> access = host_access(prop.location, dev, all_devices);
     uint64_t off = 0;
     for (; off < n;) {
         const uint64_t piece = std::min<uint64_t>(kHostPieceBytes, n - off);
@@ -182,10 +183,10 @@ void free_host(uint8_t* ptr, uint64_t mapped) {
     fns().address_free(p, mapped);
 }
 
-uint8_t* reserve(uint64_t bytes) {
+uint8_t* reserve(uint64_t bytes, uint64_t align) {
     const Fns& v = fns();
     CUdeviceptr va = 0;
-    if (!v.ok || v.reserve(&va, (size_t) bytes, 0, 0, 0) != CUDA_SUCCESS) return nullptr;
+    if (!v.ok || v.reserve(&va, (size_t) bytes, (size_t) align, 0, 0) != CUDA_SUCCESS) return nullptr;
     return reinterpret_cast<uint8_t*>(va);
 }
 
@@ -262,17 +263,31 @@ unsigned long long create(uint64_t bytes, bool* out_of_memory) {
     return r == CUDA_SUCCESS ? (unsigned long long) h : 0;
 }
 
-bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle) {
+bool map_only(uint8_t* va, uint64_t bytes, unsigned long long handle) {
     const Fns& v = fns();
-    if (!v.ok || handle == 0) return false;
-    const CUdeviceptr p = reinterpret_cast<CUdeviceptr>(va);
-    if (v.map(p, (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0) != CUDA_SUCCESS) return false;
+    if (!v.ok || va == nullptr || bytes == 0 || handle == 0) return false;
+    return v.map(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, 0, (CUmemGenericAllocationHandle) handle, 0) ==
+           CUDA_SUCCESS;
+}
+
+bool map_handle(uint8_t* va, uint64_t bytes, unsigned long long handle, bool read_only) {
+    if (!map_only(va, bytes, handle)) return false;
+    if (set_access(va, bytes, read_only)) return true;
+    (void) unmap_only(va, bytes);
+    return false;
+}
+
+bool set_access(uint8_t* va, uint64_t bytes, bool read_only) {
+    const Fns& v = fns();
+    if (!v.ok || va == nullptr || bytes == 0) return false;
     CUmemAccessDesc access{};
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = current_device();
-    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-    if (v.set_access(p, (size_t) bytes, &access, 1) == CUDA_SUCCESS) return true;
-    v.unmap(p, (size_t) bytes);
+    access.flags = read_only ? CU_MEM_ACCESS_FLAGS_PROT_READ : CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    const CUresult r = v.set_access(reinterpret_cast<CUdeviceptr>(va), (size_t) bytes, &access, 1);
+    if (r == CUDA_SUCCESS) return true;
+    basalt::log::warn("basalt memory", "cuMemSetAccess failed: %s (%d) for %llu B", error_name(r), (int) r,
+                      (unsigned long long) bytes);
     return false;
 }
 

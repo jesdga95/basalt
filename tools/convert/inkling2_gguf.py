@@ -49,7 +49,7 @@ EXPERTS_PER_JOB = 16
 FLOAT_TYPES = ("F32", "BF16", "F16")
 # Expert encodings copied as stored: the engine's native expert kernels (CUDA kernels::native_expert_layout and the CPU
 # cpu::native_fmt) read them in place, gate/up and down each in its own type. Not Q2_0 gate/up: the CPU's Q2_0 gate/up
-# rows (kernels/cpu/pool.cpp native_gu_range) have no softcapped SwiGLU. Down rows are 1152 wide: 32- or 64-value blocks.
+# rows (kernels/cpu/pool_native.cpp native_gu_range) have no softcapped SwiGLU. Down rows are 1152 wide: 32- or 64-value blocks.
 STORED_GATE_UP_TYPES = frozenset({"Q8_0", "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S"})
 STORED_DOWN_TYPES = frozenset({"Q8_0", "Q2_0", "IQ4_NL"})
 # Quantized types tools/ggufq.py dequantizes (dense tensors are rounded from their values to the engine's types).
@@ -256,10 +256,14 @@ def _map_kv(src_kv: dict, name: str, expert_type: int) -> dict:
         A + "image_token_id": int(src_kv.get(P + "image_token_id", 200054)),
     })
 
-    # Copy tokenizer.* keys from source GGUF
+    # Copy tokenizer.* keys from source GGUF; normalize llama.cpp's GPT4O pre-tokenizer to Basalt's `inkling2`.
     for k, v in src_kv.items():
         if k.startswith("tokenizer."):
             kv[k] = v
+    pre = kv.get("tokenizer.ggml.pre")
+    if pre not in (None, "", ARCH, "gpt-4o"):
+        raise S.ConvertError(f"unsupported tokenizer.ggml.pre {pre!r} for inkling2 (expected 'inkling2' or 'gpt-4o')")
+    kv["tokenizer.ggml.pre"] = ARCH
     return kv
 
 
@@ -414,7 +418,10 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
     # meta wants one number; the layout below is what the engine reads per layer
     expert_type = NVFP4 if any(out_gt == NVFP4 for _, _, out_gt, _, _, _, _ in layer_types) else experts_gu[0][1].type_id
 
-    kv = _map_kv(src_kv, name, expert_type)
+    try:
+        kv = _map_kv(src_kv, name, expert_type)
+    except S.ConvertError as e:
+        die(str(e))
     base = ModelFile(a.sections_from, one_file=True) if a.sections_from else None
     mmproj = pathlib.Path(a.mmproj) if a.mmproj else None
     if mmproj and not mmproj.is_file():
@@ -425,7 +432,9 @@ def build(a, Job, source_paths, export_tokenizer, fingerprint, die) -> None:
 
     with tempfile.TemporaryDirectory(prefix="basalt_ink_gguf_") as tmp:
         tmp_dir = pathlib.Path(tmp)
-        tok_files = export_tokenizer(paths[0], tmp_dir)
+        import tokenizer
+        tokenizer.extract_metadata(kv, tmp_dir)
+        tok_files = sorted(p for p in (tmp_dir / "tokenizer").iterdir() if p.is_file())
 
         partial, mw = S.stage_pack(out)
         try:

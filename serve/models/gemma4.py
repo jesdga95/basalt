@@ -18,10 +18,12 @@ import re
 from serve import frontend
 from serve.frontend import Event, ToolCall
 from serve.models import Dialect
+from serve.prompt import PromptText
 
 BOS = "<bos>"                           # the template's bos_token: the prompt opens with it
 CHANNEL = "<|channel>"
-HEAD = CHANNEL + "thought\n"            # what opens the model's thinking
+THOUGHT = CHANNEL + "thought"
+HEAD = THOUGHT + "\n"            # what opens the model's thinking
 CLOSE = "<channel|>"
 CALL = "<|tool_call>"
 CALL_END = "<tool_call|>"
@@ -36,6 +38,7 @@ OWN_TOKENS = (BOS, EOS, "<pad>", "<|turn>", END_TURN, "<|think|>", CHANNEL, CLOS
               RESPONSE, "<tool_response|>", QUOTE, IMAGE, IMAGE_PAD, IMAGE_END, "<|audio>", "<|audio|>", "<audio|>", "<|video|>")
 MARK0 = 0xF2500                         # the marks of the dialect's own tokens while a message is rendered
 _NUMBER = re.compile(r"-?\d+(\.\d+)?([eE][+-]?\d+)?")
+_UNICODE_ESCAPE = re.compile(r"u[0-9a-fA-F]{0,4}")
 _WORDS = {"true": True, "false": False, "null": None}
 
 
@@ -63,7 +66,38 @@ def _json_str(s: str, i: int):
     except json.JSONDecodeError as e:
         if e.pos >= len(s) or "Unterminated string" in e.msg:
             return None
+        # At a chunk boundary the decoder can require one more character even after the fourth hex digit.
+        if e.msg == r"Invalid \uXXXX escape" and _UNICODE_ESCAPE.fullmatch(s, e.pos):
+            return None
         raise ValueError(f"invalid JSON string: {e.msg}") from e
+
+
+def _key(s: str, i: int):
+    """(key, colon) of the object key at `s[i:]` (with `s[colon] == ':'`), or None while it may still arrive;
+    ValueError when malformed or not followed by `:`."""
+    if s.startswith(QUOTE, i):
+        j = s.find(QUOTE, i + len(QUOTE))
+        if j < 0:
+            return None
+        key, pos = s[i + len(QUOTE):j], j + len(QUOTE)
+    elif len(s) - i < len(QUOTE) and QUOTE.startswith(s[i:]):
+        return None
+    elif s[i] == '"':
+        r = _json_str(s, i)
+        if r is None:
+            return None
+        key, pos = r
+    else:
+        j = _colon(s, i)
+        if j is None:
+            return None
+        key, pos = s[i:j].strip(), j
+    pos = _skip_ws(s, pos)
+    if pos >= len(s):
+        return None
+    if s[pos] != ":":
+        raise ValueError("an object key is not followed by :")
+    return key, pos
 
 
 def _value(s: str, i: int):
@@ -104,26 +138,10 @@ def _value(s: str, i: int):
                 return None
             if s[pos] == "}":
                 return obj, pos + 1
-            if s.startswith(QUOTE, pos):
-                j = s.find(QUOTE, pos + len(QUOTE))
-                if j < 0:
-                    return None
-                key, pos = s[pos + len(QUOTE):j], j + len(QUOTE)
-            elif s[pos] == '"':
-                r = _json_str(s, pos)
-                if r is None:
-                    return None
-                key, pos = r
-            else:
-                j = _colon(s, pos)
-                if j is None:
-                    return None
-                key, pos = s[pos:j].strip(), j
-            pos = _skip_ws(s, pos)
-            if pos >= len(s):
+            r = _key(s, pos)
+            if r is None:
                 return None
-            if s[pos] != ":":
-                raise ValueError("an object key is not followed by :")
+            key, pos = r
             r = _value(s, pos + 1)
             if r is None:
                 return None
@@ -147,17 +165,21 @@ def _value(s: str, i: int):
 
 
 class Gemma4Parser:
-    """Incremental parser of the model's text. `state` is "reasoning", "content" or "call"; text is held back while it
+    """Incremental parser of the model's text. `state` is "between" before an optional thought channel, "reasoning",
+    "content" or "call"; text is held back while it
     may still be the start of a marker. A call's arguments are streamed as JSON, a string value as it arrives and any
     other value once it is whole; a call that stops making sense is closed without a "tool_call" and its text is
     dropped up to its end."""
 
-    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True,
+                 reply_opens_think: bool = False):
         self.state = "reasoning" if thinking else "content"
+        if thinking and reply_opens_think:
+            self.state = "between"
         self.buf = ""
         self.stream_tools = stream_tools
         self.calls = bool(tools)        # no tools offered (none in the request, or tool_choice "none"): no calls
-        self.fresh = thinking           # the thinking's own opening may still arrive (a prompt may have written it)
+        self.fresh = self.state == "reasoning"   # the thinking's own opening may still arrive
         self.sub = "name"               # inside a call: name | key | value | string | after | tail | skip
         self.call: ToolCall | None = None
         self.args: dict = {}
@@ -188,13 +210,41 @@ class Gemma4Parser:
         self.sub = "skip"
 
     # ------------------------------------------------------------------ text outside a call
+    @staticmethod
+    def _thought_opening(text: str) -> tuple[int, str] | None:
+        """Return the consumed length and next state, or wait for an incomplete marker."""
+        if text.startswith(HEAD):
+            return len(HEAD), "reasoning"
+        if HEAD.startswith(text):
+            return None
+        if text.startswith(THOUGHT):
+            following = text[len(THOUGHT):]
+            for marker in (CLOSE, CALL, CALL_END):
+                if following.startswith(marker):
+                    # Keep an opening call for the usual content parser to handle.
+                    return len(THOUGHT) + (0 if marker == CALL else len(marker)), "content"
+                if marker.startswith(following):
+                    return None
+        return 0, ""
+
+    def _between(self) -> bool:
+        opening = self._thought_opening(self.buf)
+        if opening is None:
+            return False
+        length, state = opening
+        self.buf, self.state = self.buf[length:], state or "content"
+        return True
+
     def _reasoning(self, out: list) -> bool:
         if self.fresh:
-            if self.buf.startswith(HEAD):
-                self.buf = self.buf[len(HEAD):]
-            elif HEAD.startswith(self.buf):
+            opening = self._thought_opening(self.buf)
+            if opening is None:
                 return False
-            self.fresh = False
+            length, state = opening
+            self.buf, self.fresh = self.buf[length:], False
+            if state == "content":
+                self.state = state
+                return True
         end = self.buf.find(CLOSE)
         if end >= 0:
             if end:
@@ -223,12 +273,14 @@ class Gemma4Parser:
         if tag == CALL:
             self.buf, self.state, self.sub = rest[len(CALL):], "call", "name"
             return True
-        if rest.startswith(HEAD):       # a thought channel the model opens in its answer
-            self.buf, self.state, self.fresh = rest[len(HEAD):], "reasoning", False
-            return True
-        if HEAD.startswith(rest):
+        opening = self._thought_opening(rest)
+        if opening is None:
             self.buf = rest
             return False
+        length, state = opening
+        if length:
+            self.buf, self.state, self.fresh = rest[length:], state, False
+            return True
         out.append(Event("content", CHANNEL))     # a channel of another name is text
         self.buf = rest[len(CHANNEL):]
         return True
@@ -273,33 +325,27 @@ class Gemma4Parser:
                 self._end(out)
             return True
         if sub == "key":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith("}"):
                 self.buf = self.buf[1:]
                 self._end(out)
                 return True
-            if self.buf.startswith(QUOTE):
-                j = self.buf.find(QUOTE, len(QUOTE))
-                colon = j + len(QUOTE)
-                if j < 0 or colon >= len(self.buf):
-                    return False
-                key = self.buf[len(QUOTE):j]
-            elif QUOTE.startswith(self.buf):
-                return False
-            else:
-                try:
-                    colon = _colon(self.buf, 0)
-                except ValueError:
-                    self._close(out)
-                    return True
-                if colon is None:
-                    return False
-                key = self.buf[:colon]
-            if self.buf[colon] != ":":
+            try:
+                r = _key(self.buf, 0)
+            except ValueError:
                 self._close(out)
                 return True
+            if r is None:
+                return False
+            key, colon = r
             self.key, self.buf, self.sub = key, self.buf[colon + 1:], "value"
             return True
         if sub == "value":
+            self.buf = self.buf.lstrip()
+            if not self.buf:
+                return False
             if self.buf.startswith(QUOTE):
                 self._args(out, ("" if self.first else ",") + _encode_json_str(self.key) + ':"')
                 self.first = False
@@ -338,6 +384,7 @@ class Gemma4Parser:
             self.buf, self.sub = self.buf[end + len(QUOTE):], "after"
             return True
         if sub == "after":
+            self.buf = self.buf.lstrip()
             if not self.buf:
                 return False
             if self.buf[0] == ",":
@@ -367,7 +414,9 @@ class Gemma4Parser:
         self.buf += delta
         out: list[Event] = []
         while True:
-            if self.state == "reasoning":
+            if self.state == "between":
+                more = self._between()
+            elif self.state == "reasoning":
                 more = self._reasoning(out)
             elif self.state == "content":
                 more = self._content(out)
@@ -435,6 +484,8 @@ class Gemma4(Dialect):
     name = "gemma4"
     stop_texts = (END_TURN, EOS, RESPONSE)  # the turn's end, the end of text, and the wait for the calls' results
     reasoning_close = CLOSE
+    reasoning_ban = CHANNEL             # ban <|channel> for the rest of the turn so thinking cannot reopen
+    grammar_bans_thinking = True        # with thinking off the prompt holds the empty channel; forbid reopening it
     call_newlines = 0                   # a call follows the thinking's close or the answer directly
     image_pad = IMAGE_PAD
     image_start = IMAGE
@@ -464,6 +515,19 @@ class Gemma4(Dialect):
 
     def parser(self, thinking, tools, stream_tools=True):
         return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def parser_for_prompt(self, prompt, tokenizer, thinking, tools, stream_tools=True, grammar=None):
+        if thinking and isinstance(grammar, dict) and grammar.get("kind") in ("json_schema", "json_object"):
+            # In a fresh turn the model may open a thought channel or answer directly. After a tool result the
+            # template has already written HEAD, so even a JSON-looking first token is reasoning until CLOSE.
+            if isinstance(prompt, PromptText):
+                prefilled = prompt.text.endswith(HEAD)
+            else:
+                opening = tokenizer.encode(HEAD, parse_special=True)
+                prefilled = list(prompt[-len(opening):]) == opening
+            return Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools,
+                                reply_opens_think=not prefilled)
+        return self.parser(thinking, tools, stream_tools=stream_tools)
 
     def literal_tags(self, controls):
         own = {tok: chr(MARK0 + k) for k, tok in enumerate(OWN_TOKENS)}

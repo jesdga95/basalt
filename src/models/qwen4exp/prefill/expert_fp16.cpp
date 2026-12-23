@@ -59,7 +59,7 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                     dn[i] = m.dq_d[qi];
                     cudaStreamWaitEvent(m.dq_s, m.dq_free[qi], 0);   // an unrecorded event is no wait
                 }
-                if (slot >= 0) cudaStreamWaitEvent(m.dq_s, m.copied[slot], 0);   // wait for the staged blob's H2D copy
+                if (slot >= 0 && !experts.chunk.wait_copy(slot, m.dq_s)) return false;
                 basalt::kernels::exl3_dequant_gu_f16_multi(L, bd, gu, run, m.dq_s);
                 basalt::kernels::exl3_dequant_down_f16_multi(L, bd, dn, run, m.dq_s);
                 for (int i = 0; i < run; ++i) {
@@ -67,7 +67,10 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
                     cudaEventRecord(m.dq_done[qi], m.dq_s);
                     m.dq_of[qi] = (int) (j + (size_t) i);
                 }
-                if (slot >= 0) { cudaEventRecord(m.used[slot], m.dq_s); m.used_of[slot] = slot; }
+                if (slot >= 0) {
+                    if (!experts.chunk.record_used(slot, m.dq_s)) return false;
+                    m.used_of[slot] = slot;
+                }
                 slot = -1;   // the blob is released by the dequantizer's stream, above
             } else {
                 // NVFP4: the tail's FP32 scales {s_gate, s_up, s_down} go into the fp16 weights
@@ -82,7 +85,10 @@ bool Prefill::Run::Chunk::Experts::Group::compute_fp16(size_t j, const uint8_t* 
         }
         m.dq_of[q] = (int) j;
     }
-    if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
+    if (slot >= 0) {
+        if (!experts.chunk.record_used(slot, m.cs)) return false;
+        m.used_of[slot] = slot;
+    }
     if (m.dq_live) cudaStreamWaitEvent(m.cs, m.dq_done[q], 0);   // this slot's fp16 weights are made
     const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
     m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 2 * FF, ne, 2 * FF, N);

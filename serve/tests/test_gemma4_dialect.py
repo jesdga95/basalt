@@ -12,6 +12,7 @@ from serve.frontend import openai_to_messages
 from serve.models import dialect_for
 from serve.models.gemma4 import (BOS, CALL, CALL_END, CHANNEL, CLOSE, END_TURN, EOS, HEAD, IMAGE, IMAGE_END, IMAGE_PAD,
                                  OWN_TOKENS, QUOTE, RESPONSE, Gemma4, Gemma4Parser)
+from serve.prompt import PromptText
 from serve.service import Service
 from serve.tests.support import merged
 from serve.util.text import ByteTokenizer
@@ -48,9 +49,10 @@ def render(messages, tools=None, **kwargs):
     return service().render_prompt(messages, tools, kwargs)
 
 
-def parse(text, chunk=None, tools=TOOLS, thinking=False, stream_tools=True):
+def parse(text, chunk=None, tools=TOOLS, thinking=False, stream_tools=True, reply_opens_think=False):
     """The events of `text`: fed whole, in pieces of `chunk` characters, or (a random.Random) in pieces of random size."""
-    p = Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+    p = Gemma4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools,
+                     reply_opens_think=reply_opens_think)
     events = []
     if chunk is None:
         events += p.feed(text)
@@ -221,6 +223,23 @@ class Parse(unittest.TestCase):
         self.agree("1 < 2 " + CHANNEL + "tho", [("content", "1 < 2 " + CHANNEL + "tho")])
         self.agree("why <|tool_call>x", [("content", "why <|tool_call>x")], tools=None)
 
+    def test_an_empty_thought_without_a_newline(self):
+        header = HEAD.rstrip("\n")
+        weather = call("get_weather", 'city:<|"|>Paris<|"|>')
+        want = [("args", '{"city":"Paris"}'), ("call", "get_weather", {"city": "Paris"})]
+        for options in ({}, {"thinking": True}, {"thinking": True, "reply_opens_think": True}):
+            self.agree(header + weather, want, **options)
+            self.agree(header + CLOSE + weather, want, **options)
+            self.agree(header + CALL_END, [], **options)
+        self.agree("On it." + header + weather, [("content", "On it.")] + want)
+
+    def test_an_empty_thought_keeps_unoffered_calls_as_text(self):
+        header = HEAD.rstrip("\n")
+        self.agree(header + CALL + "x", [("content", CALL + "x")], tools=None)
+        self.agree(header + "s\nx", [("content", header + "s\nx")])
+        self.agree(header + " " + CLOSE, [("content", header + " " + CLOSE)])
+        self.agree(header + "<|too", [("content", header + "<|too")])
+
     def test_one_call(self):
         reply = HEAD + "Search." + CLOSE + call("get_weather", 'city:<|"|>Paris<|"|>,n:3')
         want = [("reasoning", "Search."), ("args", '{"city":"Paris","n":3}'), ("call", "get_weather", {"city": "Paris", "n": 3})]
@@ -252,6 +271,8 @@ class Parse(unittest.TestCase):
             ('tool_names:["m365read__check_new_unread"]', {"tool_names": ["m365read__check_new_unread"]}),
             ('tool_names: ["a", "b"]', {"tool_names": ["a", "b"]}),
             ('o:{"k": ["v1", "v2"]}', {"o": {"k": ["v1", "v2"]}}),
+            (r'o:{"caf\u00e9": ["r\u00E9sum\u00e9"]}', {"o": {"café": ["résumé"]}}),
+            (r'tool_names:["\uD83D\ude00"]', {"tool_names": ["\U0001f600"]}),
         ):
             for chunk in splits(body):
                 events = parse(call("enable_tools", body), chunk)
@@ -262,6 +283,51 @@ class Parse(unittest.TestCase):
                     [("enable_tools", args)],
                     (body, chunk),
                 )
+
+    def test_top_level_whitespace_and_json_quoted_keys(self):
+        for body, args in (
+            ('city:<|"|>Paris<|"|>, n:3', {"city": "Paris", "n": 3}),
+            (' tool_names : ["alert"] , opts : {} ', {"tool_names": ["alert"], "opts": {}}),
+            ("   ", {}),
+            (' <|"|>a b<|"|> : <|"|>x<|"|> , <|"|>c<|"|> : 2 ', {"a b": "x", "c": 2}),
+            ('"tool_names": ["alert"], "count": 2', {"tool_names": ["alert"], "count": 2}),
+            (r'"caf\u00e9" : "r\u00e9sum\u00e9" , "a:b,c" : 1', {"café": "résumé", "a:b,c": 1}),
+            (r'"\uD83D\ude00": true', {"\U0001f600": True}),
+            ('a: 1, ', {"a": 1}),
+        ):
+            for chunk in splits(body):
+                events = parse(call("enable_tools", body), chunk)
+                streamed = "".join(e.text for e in events if e.kind == "tool_args")
+                self.assertEqual(json.loads(streamed), args, (body, chunk))
+                self.assertEqual(
+                    [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                    [("enable_tools", args)],
+                    (body, chunk),
+                )
+        # Whitespace before a canonical string value still streams incrementally.
+        events = parse(call("f", 'a: <|"|>one two<|"|>'), 1)
+        pieces = [e.text for e in events if e.kind == "tool_args"]
+        self.assertGreater(len(pieces), 5)
+        self.assertEqual(json.loads("".join(pieces)), {"a": "one two"})
+        # Non-streaming tool collection produces the same arguments.
+        non_stream = parse(call("enable_tools", ' "tool_names" : ["alert"] , opts : {} '), 3, stream_tools=False)
+        self.assertEqual([(e.kind, e.call.name, e.call.arguments) for e in non_stream],
+                         [("tool_call", "enable_tools", {"tool_names": ["alert"], "opts": {}})])
+
+    def test_malformed_and_truncated_top_level_quoted_keys(self):
+        for body, args in ((r'"\u12zz":1', {}), ('"a" 1', {}), ('<|"|>a<|"|> 1', {}), ('a:1, "b" 2', {"a": 1})):
+            reply = "Before." + call("f", body) + "After."
+            for chunk in splits(reply):
+                events = parse(reply, chunk)
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), args, (body, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], body)
+                self.assertEqual("".join(e.text for e in events if e.kind == "content"), "Before.After.", (body, chunk))
+        head = CALL + "call:f{"
+        for cut, want in (('a:1, "b', {"a": 1}), ('a:1, "b" ', {"a": 1}), ('a:1, <|"|>b<|"|> ', {"a": 1}), ('a: ', {})):
+            for chunk in splits(cut):
+                events = parse(head + cut, chunk)
+                self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), want, (cut, chunk))
+                self.assertFalse([e for e in events if e.kind == "tool_call"], cut)
 
     def test_a_string_is_streamed_as_it_arrives(self):
         reply = call("f", 'a:<|"|>one two<|"|>')
@@ -313,7 +379,7 @@ class Parse(unittest.TestCase):
 
     def test_a_call_that_makes_no_sense_is_dropped_and_the_answer_goes_on(self):
         for body, args in (("a:1,b:what", {"a": 1}), ("a:[1;2]", {}), ('a:1 b:2', {}), ("a:{x 1}", {}),
-                           ('a:<|"|>x<|"|> junk', {"a": "x"})):
+                           ('a:<|"|>x<|"|> junk', {"a": "x"}), (r'a:"\u12zz"', {}), (r'a:"\u12"', {})):
             reply = "Before." + call("f", body) + "After."
             for chunk in splits(reply):
                 events = parse(reply, chunk)
@@ -382,6 +448,7 @@ class Tokens(unittest.TestCase):
         d = Gemma4()
         self.assertEqual(d.stop_texts, (END_TURN, EOS, RESPONSE))
         self.assertEqual(d.reasoning_close, CLOSE)
+        self.assertEqual(d.reasoning_ban, CHANNEL)
         self.assertEqual((d.image_start, d.image_pad), (IMAGE, IMAGE_PAD))
         self.assertTrue(d.in_engine_vision)
         self.assertEqual(d.call_newlines, 0)
@@ -418,6 +485,99 @@ class Run(unittest.TestCase):
         events = [item for kind, item in out if kind == "event"]
         self.assertEqual(merged(events), [("reasoning", "Look."), ("content", "On it."), ("args", '{"city":"Paris"}'),
                                           ("call", "get_weather", {"city": "Paris"})])
+
+    def test_json_schema_grammar_think_flag(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        for thinking, want in ((True, {"kind": "json_schema", "schema": schema}),
+                               (False, {"kind": "json_schema", "schema": schema, "think": False})):
+            svc = service('{"a":1}')
+            svc.grammar_engine = True
+            list(svc.run(svc.tok.encode("x"), thinking, None, 64,
+                         {"_grammar": {"kind": "json_schema", "schema": schema}}, threading.Event()))
+            self.assertEqual(svc.engine.requests[-1][1]["_grammar"], want, thinking)
+
+    def test_structured_reply_with_optional_thought_channel(self):
+        schema = {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]}
+        answer = '{"a":1}'
+        thought = '{"considered":true}'
+        for grammar in ({"kind": "json_schema", "schema": schema}, {"kind": "json_object"}):
+            for prefix, script, want in (
+                ("<|turn>model\n", answer, [("content", answer)]),
+                ("<|turn>model\n", HEAD + thought + CLOSE + answer, [("reasoning", thought), ("content", answer)]),
+                ("<|turn>model\n" + HEAD, thought + CLOSE + answer, [("reasoning", thought), ("content", answer)]),
+            ):
+                for text_prompt in (False, True):
+                    with self.subTest(grammar=grammar["kind"], prefix=prefix, script=script, text_prompt=text_prompt):
+                        svc = service(script)
+                        svc.grammar_engine = True
+                        prompt = (PromptText(svc.tok, prefix) if text_prompt else
+                                  svc.tok.encode(prefix, parse_special=True))
+                        out = list(svc.run(prompt, True, None, 128, {"_grammar": grammar}, threading.Event()))
+                        self.assertEqual(merged([item for kind, item in out if kind == "event"]), want)
+                        self.assertEqual(len(svc.engine.requests), 1)
+                        done = out[-1][1]
+                        self.assertEqual(done["finish"], "stop")
+                        self.assertEqual(done["reasoning_tokens"] > 0, want[0][0] == "reasoning")
+
+    def test_thinking_budget_wrap_bans_reopening_channel(self):
+        for batch, capabilities, expect_ban in (
+            (0, None, True),
+            (0, {"context": 4096}, False),
+            (1, {"context": 4096, "logit_bias": 262144, "slot_bias": 1}, True),
+            (4, {"context": 4096, "logit_bias": 262144, "slot_bias": 1}, True),
+            (4, {"context": 4096, "logit_bias": 262144}, False),
+            (4, {"context": 4096, "slot_bias": 1}, False),
+        ):
+            with self.subTest(batch=batch, capabilities=capabilities):
+                self.check_thinking_budget_wrap(batch, capabilities, expect_ban)
+
+    def check_thinking_budget_wrap(self, batch, capabilities, expect_ban):
+        from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
+        svc = service()
+        svc.engine.batch = batch
+        svc.engine.info = capabilities
+        tok = svc.tok
+        close_ids = tok.encode(CLOSE, parse_special=True)
+        channel_id = tok.encode(CHANNEL, parse_special=True)[0]
+        samplings = []
+
+        def scripted(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            closed = list(ids[-len(close_ids):]) == close_ids
+            bias = ((sampling or {}).get(BIAS_KEY) or {}).get(channel_id)
+            samplings.append((closed, bias))
+            if len(samplings) == 1:
+                text = HEAD + "pondering " * 30
+            elif not closed:
+                text = "still pondering " * 30
+            elif bias == -100.0:
+                text = "the answer" + END_TURN
+            else:
+                text = HEAD + "again " * 30
+            yield from tok.encode(text, parse_special=True)[:int(max_new)]
+
+        svc.engine.generate = scripted
+        ids = svc.encode_prompt([USER], None, {})
+        evs = [x for k, x in svc.run(ids, True, None, 200, {"reasoning_budget_tokens": 20}, threading.Event())
+               if k == "event"]
+        self.assertTrue(any(closed for closed, _ in samplings))
+        for closed, bias in samplings:
+            self.assertEqual(bias, -100.0 if closed and expect_ban else None)
+        self.assertEqual(("content", "the answer") in merged(evs), expect_ban)
+
+    def test_ban_reasoning_handles_none_sampling_and_unregistered_opener(self):
+        from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
+        svc = service()
+        channel_id = svc.tok.encode(CHANNEL, parse_special=True)[0]
+        banned = svc._ban_reasoning(None)
+        self.assertEqual(banned, {BIAS_KEY: {channel_id: -100.0}})
+        existing_bias = {42: 1.5}
+        sampling = {"temperature": 0.7, BIAS_KEY: existing_bias}
+        merged_sampling = svc._ban_reasoning(sampling)
+        self.assertEqual(merged_sampling[BIAS_KEY], {42: 1.5, channel_id: -100.0})
+        self.assertEqual(existing_bias, {42: 1.5})
+        self.assertEqual(sampling, {"temperature": 0.7, BIAS_KEY: {42: 1.5}})
+        svc.tok = ByteTokenizer()   # lacks <|channel> as a single special token
+        self.assertEqual(svc._ban_reasoning({"temperature": 0.7}), {"temperature": 0.7})
 
 
 if __name__ == "__main__":

@@ -88,13 +88,20 @@ class TeeStream:
 
 class ColorStream:
     """Wraps a terminal stream: colors severity lines (warnings yellow, errors red, including indented lines of an
-    engine error report) and styles `[server]` lines by their shape via `serve/util/console.py`. Off a terminal, or
-    with NO_COLOR / TERM=dumb set, the stream is returned unwrapped. Text that moves the cursor (escape codes, carriage
-    returns) is passed through at once so in-place redraws keep working."""
+    engine error report) and styles `[server]` lines by their shape via `serve/util/console.py`. With mode="auto",
+    off a terminal or with NO_COLOR / TERM=dumb set, the stream is returned unwrapped; "on" always wraps and "off"
+    never wraps. Text that moves the cursor (escape codes, carriage returns) is passed through at once so in-place
+    redraws keep working."""
 
     @classmethod
-    def wrap(cls, stream):
-        return cls(stream) if console.color_on(stream) else stream
+    def wrap(cls, stream, mode="auto"):
+        if mode == "on":
+            return cls(stream)
+        if mode == "off":
+            return stream
+        if mode == "auto":
+            return cls(stream) if console.color_on(stream) else stream
+        raise ValueError(f"invalid color mode: {mode!r}")
 
     def __init__(self, stream):
         self._stream = stream

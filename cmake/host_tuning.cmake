@@ -1,0 +1,57 @@
+# Optional host tuning, before the first library so the engine and its dependencies agree.
+set(BASALT_HOST_TUNE "" CACHE STRING "Host CPU for -mtune (empty uses the compiler default)")
+set(BASALT_PGO OFF CACHE STRING "GCC profile-guided optimization of C and C++ (OFF, GENERATE, USE)")
+set_property(CACHE BASALT_PGO PROPERTY STRINGS OFF GENERATE USE)
+option(BASALT_BOLT "Keep engine relocations and enable the LLVM BOLT targets" OFF)
+
+if(NOT BASALT_PGO MATCHES "^(OFF|GENERATE|USE)$")
+  message(FATAL_ERROR "BASALT_PGO must be OFF, GENERATE or USE")
+endif()
+if(BASALT_HOST_TUNE STREQUAL "" AND NOT BASALT_PGO AND NOT BASALT_BOLT)
+  return()
+endif()
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_C_COMPILER_ID STREQUAL "GNU"
+   OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR (CMAKE_CUDA_HOST_COMPILER_ID AND NOT CMAKE_CUDA_HOST_COMPILER_ID STREQUAL "GNU"))
+  message(FATAL_ERROR "The optional host tuning settings require Linux and GCC for C, C++ and the nvcc host compiler")
+endif()
+
+if(NOT BASALT_HOST_TUNE STREQUAL "")
+  if(NOT BASALT_HOST_TUNE MATCHES "^[A-Za-z0-9][A-Za-z0-9_.+-]*$")
+    message(FATAL_ERROR "BASALT_HOST_TUNE must be a single CPU name for -mtune")
+  endif()
+  # Only the runtime-dispatched source files get ISA flags, including in a tuned build.
+  include(CheckCompilerFlag)
+  # Compiler checks are cached by result name, including across changes of CPU.
+  string(SHA256 _tune_id "${BASALT_HOST_TUNE}")
+  foreach(_lang C CXX CUDA)
+    set(_flag "-mtune=${BASALT_HOST_TUNE}")
+    if(_lang STREQUAL "CUDA")
+      set(_flag "-Xcompiler=${_flag}")
+    endif()
+    set(_check "_host_tune_${_lang}_${_tune_id}")
+    check_compiler_flag(${_lang} "${_flag}" ${_check})
+    if(NOT ${_check})
+      message(FATAL_ERROR "BASALT_HOST_TUNE: ${_lang} compiler does not support ${_flag}")
+    endif()
+    add_compile_options("$<$<COMPILE_LANGUAGE:${_lang}>:${_flag}>")
+  endforeach()
+endif()
+
+set(_pgo_dir "${CMAKE_BINARY_DIR}/pgo")
+if(BASALT_PGO STREQUAL "GENERATE")
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-generate=${_pgo_dir};-fprofile-update=atomic>")
+  # Programs linked by the CUDA host driver can also pull instrumented objects from a static library.
+  add_link_options($<HOST_LINK:-fprofile-generate>)
+elseif(BASALT_PGO STREQUAL "USE")
+  file(GLOB _profiles "${_pgo_dir}/*.gcda")
+  if(NOT _profiles)
+    message(FATAL_ERROR "No GCC profiles in ${_pgo_dir}. Build with BASALT_PGO=GENERATE and run a workload first.")
+  endif()
+  add_compile_options("$<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-use=${_pgo_dir};-fprofile-partial-training;-Werror=coverage-mismatch>")
+endif()
+
+if(BASALT_BOLT)
+  find_program(BASALT_LLVM_BOLT llvm-bolt REQUIRED)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fno-reorder-blocks-and-partition>
+                      $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-fno-reorder-blocks-and-partition>)
+endif()

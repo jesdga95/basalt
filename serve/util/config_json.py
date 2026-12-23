@@ -3,12 +3,14 @@ import json
 
 
 def load_config_json(path: str):
-    with open(path, encoding="utf-8") as f:
-        text = f.read()
-    if "//" not in text:
-        return json.loads(text)
+    with open(path, encoding="utf-8-sig") as f:
+        return json.loads(without_comments(f.read()))
 
-    # Blank each comment so the JSON decoder still reports positions in the original file.
+
+def without_comments(text: str) -> str:
+    """`text` with each `//` comment blanked, so every position in it is still the original file's."""
+    if "//" not in text:
+        return text
     parts = []
     start = i = 0
     quoted = False
@@ -27,4 +29,4 @@ def load_config_json(path: str):
             continue
         i += 1
     parts.append(text[start:])
-    return json.loads("".join(parts))
+    return "".join(parts)

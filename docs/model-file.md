@@ -37,6 +37,11 @@ python3 tools/resplit.py PACK.basalt --in-place --max-part-gb 480       # cut on
 - **Tools.** `verify_pack.py`, `tools/model_file.py` and the server read a pack of parts through part 1 and count it once, with its
   size the parts together. Tools that add a section to a pack (`--into`) or take a pack as input (`--sections-from`, `--splice`)
   read one file: join the parts first with `resplit.py`.
+- **Verification memory.** The standard verifier checks tensor bytes in bounded reads. It takes an optional memory
+  budget with `python3 tools/convert/verify_pack.py PACK.basalt --gguf SOURCE.gguf --max-ram 4G`. The budget limits
+  worker buffers (at least `64M`), with interpreter and metadata overhead additional. On Windows the option also
+  caps the process working set. Packs converted from the special BF16 source format use a separate verifier and
+  require omitting `--max-ram`.
 
 ## Build a pack from a GGUF
 
@@ -93,3 +98,11 @@ The NVFP4 pack: [Hy4-flash packs](model-file/hy4-flash.md#hy4-flash-nvfp4-pack).
 ## ERNIE-5.5-Flash pack
 
 [ERNIE-5.5-Flash pack](model-file/ernie55.md).
+
+## Mistral 5 Nano pack
+
+[Mistral 5 Nano pack](model-file/mistral5.md).
+
+## Muse Glimmer 1.5 pack
+
+[Muse Glimmer 1.5 pack](model-file/museglimmer.md).

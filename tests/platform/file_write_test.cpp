@@ -1,9 +1,11 @@
 // tests/platform/file_write_test.cpp - the file seam's writes and directory calls: create, write at offsets, flush,
 // read back, list with sizes and write times, replace by rename, touch, remove, nested directories and free space, on a
 // directory with a non-ASCII name (the bytes must reach the OS as UTF-8 on both platforms); where files have modes, the
-// new directories and files are owner-only and an existing directory keeps its mode. CPU only.
+// new directories and files are owner-only and an existing directory keeps its mode; on Linux the scratch directory
+// follows $TMPDIR. CPU only.
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
 #if !defined(_WIN32)
@@ -11,8 +13,10 @@
 #endif
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -142,8 +146,46 @@ int main() {
 #endif
         remove_file(dir + "/c.bin");
     }
+    {   // one holder at a time, a second open in the same process included
+        const std::string path = dir + "/held.lock";
+        FileLock first;
+        check(lock_file(path, first), "a lock file is created and locked");
+        std::atomic<bool> taken{false};
+        bool second_ok = false;
+        std::thread other([&] {
+            FileLock second;
+            second_ok = lock_file(path, second);
+            taken = true;
+            unlock_file(second);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        check(!taken, "a second taker waits for the holder");
+        unlock_file(first);
+        other.join();
+        check(second_ok && taken, "it has the lock once the holder lets go");
+        unlock_file(first);
+        check(first.handle == -1, "a lock let go twice is left alone");
+        FileLock none;
+        check(!lock_file(dir + "/missing/held.lock", none) && none.handle == -1, "a lock in a missing directory fails");
+        remove_file(path);
+    }
     remove_file(dir);
     remove_file(dir.substr(0, dir.rfind('/')));
+#if !defined(_WIN32)
+    {   // $TMPDIR when it names an absolute path, without trailing slashes; else /tmp
+        const char* had = std::getenv("TMPDIR");
+        const std::string saved = had != nullptr ? had : "";
+        set_env("TMPDIR", "/scratch/basalt//");
+        check(temp_dir() == "/scratch/basalt", "the scratch directory follows TMPDIR");
+        set_env("TMPDIR", "/");
+        check(temp_dir() == "/", "TMPDIR=/ stays /");
+        set_env("TMPDIR", "relative/dir");
+        check(temp_dir() == "/tmp", "a relative TMPDIR gives /tmp");
+        set_env("TMPDIR", "");
+        check(temp_dir() == "/tmp", "an empty TMPDIR gives /tmp");
+        set_env("TMPDIR", saved);
+    }
+#endif
     std::printf("file_write: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }

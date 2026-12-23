@@ -198,6 +198,18 @@ class OpenAI(Base):
                     self.assertNotIn("<tool_call>", self.tok.decode(later[len(first):]))
                 self.assertEqual(self.offered(), extra.get("tool_choice") != "none")
 
+    def test_a_call_written_under_none_is_the_answers_text(self):
+        self.engine.ANSWER = call = self.opening("search") + ARGS
+        for extra in ({}, self.NO_THINKING):
+            for choice, finish, content in (("none", "stop", call), ("auto", "tool_calls", None)):
+                with self.subTest(extra=extra, choice=choice):
+                    code, b = self.chat(tool_choice=choice, **extra)
+                    self.assertEqual(code, 200, b)
+                    reply = b["choices"][0]
+                    self.assertEqual((reply["finish_reason"], reply["message"]["content"]), (finish, content))
+                    streamed = self.call_of(*self.chat(tool_choice=choice, stream=True, **extra), True)
+                    self.assertEqual(streamed[:2], (finish, [("search", {"q": "2+2"})] if choice == "auto" else []))
+
     def test_flat_shape_names_a_function(self):
         finish, calls, _ = self.call_of(*self.chat(tool_choice={"type": "function", "name": "search"}), False)
         self.assertEqual((finish, calls), ("tool_calls", [("search", {"q": "2+2"})]))
@@ -261,6 +273,26 @@ class Anthropic(Base):
                                 CallingEngine.THOUGHT + "</think>\n\n" + self.opening(name)))
                         else:
                             self.assertTrue(self.tok.decode(self.engine.prompts[0]).endswith(self.opening(name)))
+
+    def test_deferred_tool_can_be_called_after_a_search(self):
+        tools = [{"name": "ToolSearch"}, dict(AN[0], defer_loading=True)]
+        messages = [{"role": "user", "content": "2+2?"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "s", "name": "ToolSearch",
+                                                        "input": {"query": "web"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "s", "content": [
+                        {"type": "tool_reference", "tool_name": "search"}]}]}]
+        body = dict(tools=tools, messages=messages, tool_choice={"type": "tool", "name": "search"}, **self.NO_THINKING)
+        code, count = self.post("/v1/messages/count_tokens", {"model": "basalt", **body})
+        self.assertEqual(code, 200, count)
+        for stream in (False, True):
+            stop, content = self.blocks(*self.msg(stream=stream, **body), stream)
+            self.assertEqual(stop, "tool_use")
+            self.assertEqual([(c["name"], c["input"]) for c in content if c["type"] == "tool_use"],
+                             [("search", {"q": "2+2"})])
+            prompt = self.tok.decode(self.engine.prompts[-1])
+            self.assertEqual(count["input_tokens"], len(self.engine.prompts[-1]))
+            self.assertEqual(prompt.count("search the web"), 1)
+            self.assertLess(prompt.index("2+2?"), prompt.index("search the web"))
 
     def test_auto_and_none(self):
         for choice in (None, {"type": "auto"}, {"type": "none"}):
@@ -344,7 +376,7 @@ class Inkling2Forcing(unittest.TestCase):
         self.dialect = Inkling2()
         self.template = self.dialect.template(tpl_src)
 
-    def ask(self, pass1_text, tool_choice, grammar=False, effort=None):
+    def ask(self, pass1_text, tool_choice, grammar=False, effort=None, extra=None):
         tok, dialect = self.tok, self.dialect
         H, TJ, E, ET = self.HEADER, self.TOOL_JSON, self.END, self.END_TURN
         prompts, samplings = [], []
@@ -372,6 +404,7 @@ class Inkling2Forcing(unittest.TestCase):
                     "max_tokens": 600, "tools": FN, "tool_choice": tool_choice}
             if effort is not None:
                 body["reasoning_effort"] = effort
+            body.update(extra or {})
             req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
                                          data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -389,6 +422,30 @@ class Inkling2Forcing(unittest.TestCase):
         self.assertIn("choices", res, res)
         spec = samplings[0].get(GRAMMAR_KEY) or {}
         self.assertIsNot(spec.get("think"), False, spec)
+
+    def test_forced_tool_choice_with_effort_none_uses_one_pass_and_no_leaked_content(self):
+        named = {"type": "function", "function": {"name": "search"}}
+        for grammar in (False, True):
+            with self.subTest(grammar=grammar):
+                res, prompts, samplings = self.ask("", named, grammar=grammar, effort="none")
+                ch = res["choices"][0]
+                self.assertEqual(len(prompts), 1)
+                self.assertEqual(ch["finish_reason"], "tool_calls")
+                self.assertFalse(ch["message"].get("content"))
+                self.assertEqual([(c["function"]["name"], json.loads(c["function"]["arguments"]))
+                                  for c in ch["message"]["tool_calls"]], [("search", {"q": "2+2"})])
+                if grammar:
+                    gp = samplings[0].get("_gprompt")
+                    self.assertIsNotNone(gp)
+                    self.assertEqual(self.tok.decode(prompts[0][gp:]), self.dialect.forced_opening("search"))
+
+    def test_parallel_tool_calls_false_reaches_the_engine_grammar(self):
+        H, TX, E, ET = self.HEADER, self.TEXT, self.END, self.END_TURN
+        for extra, want in (({}, None), ({"parallel_tool_calls": True}, None), ({"parallel_tool_calls": False}, False)):
+            with self.subTest(extra=extra):
+                res, prompts, samplings = self.ask(H + TX + "4" + E + ET, "auto", grammar=True, extra=extra)
+                self.assertIn("choices", res, res)
+                self.assertIs((samplings[0].get(GRAMMAR_KEY) or {}).get("parallel"), want)
 
     def test_end_turn_after_thinking_does_not_bypass_forcing(self):
         H, TH, E, ET = self.HEADER, self.THINK, self.END, self.END_TURN

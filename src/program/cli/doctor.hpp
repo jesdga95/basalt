@@ -46,6 +46,14 @@ struct MachineReport {
 constexpr unsigned long long kRamWarnMib = 8192;
 Finding check_ram(unsigned long long total_mib, unsigned long long available_mib);
 
+/// The WSL2 advisory: its guest kernel limits CUDA page-locked host memory far below the guest's RAM. An empty
+/// `Finding` (no line) on any other host.
+Finding check_wsl(const std::string& os_name);
+
+/// Video input's FFmpeg libraries: `version` ("FFmpeg 8 (libavformat 62.3.100)") and `path`, empty when they did
+/// not load (`why` then says why). Missing FFmpeg is a warning, not a problem: images and text work without it.
+Finding check_video(const std::string& version, const std::string& path, const std::string& why);
+
 /// The report as one JSON object: {"driver", "gpus", "cuda", "ram", "checks"}; see docs/configuration/doctor-json.md.
 std::string machine_json(const MachineReport& r);
 

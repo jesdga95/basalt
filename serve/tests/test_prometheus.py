@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 
 from serve.engine.mock import MockEngine  # noqa: E402
+from serve.engine.process_lines import conversation_facts  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.prometheus import CONTENT_TYPE, Histogram, PromStats, render_prometheus, wants_prometheus  # noqa: E402
@@ -108,6 +109,30 @@ class UnitPrometheus(unittest.TestCase):
         self.assertIn('basalt_conversation_parking_refused_total{model_name="M"} 942', text)
         del m["conversation"]
         self.assertNotIn("parking_refused", render_prometheus([(m, p)]))
+
+    def test_the_lock_figures_and_park_decisions(self):
+        # the keys are the engine's own: parse the CONV line protocol.cpp emits and export what it carries
+        conv = conversation_facts("CONV parked=1 bytes=2 evictions=3 refused=3 locked_mib=4 lock_skipped_mib=3"
+                                  " refused_no_telemetry=0 refused_guard=0 refused_short=2 not_stored=1 yield_short=0")
+        p = PromStats().snapshot()
+        m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {},
+             "conversation": dict(conv)}
+        text = render_prometheus([(m, p)])
+        assert_valid_prometheus(self, text)
+        self.assertIn('basalt_conversation_cache_locked_bytes{model_name="M"} 4194304', text)
+        self.assertIn('basalt_conversation_cache_lock_skipped_bytes_total{model_name="M"} 3145728', text)
+        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="refused_short"} 2', text)
+        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="not_stored"} 1', text)
+        self.assertIn('basalt_conversation_parking_decisions_total{model_name="M",decision="yield_short"} 0', text)
+        self.assertEqual(len(re.findall(r"^basalt_conversation_parking_decisions_total\{", text, re.M)), 5)
+        # an engine that says nothing about the lock or the gates: none of these lines
+        quiet = {k: v for k, v in conv.items() if not k.endswith("_mib")
+                 and not k.startswith(("refused_no", "refused_guard", "refused_short", "not_stored", "yield_short"))}
+        m["conversation"] = quiet
+        text = render_prometheus([(m, p)])
+        self.assertNotIn("conversation_cache_locked", text)
+        self.assertNotIn("lock_skipped", text)
+        self.assertNotIn("parking_decisions", text)
 
     def test_the_disk_tier_figures(self):
         p = PromStats().snapshot()
@@ -456,13 +481,14 @@ class SpillAndTelemetry(unittest.TestCase):
 
     def test_expert_lookups_and_draft_position_counters(self):
         p = PromStats().snapshot()
-        p["expert_lookups"] = {"vram": 800, "peer": 100, "ram": 80, "ssd": 20}
+        p["expert_lookups"] = {"vram": 800, "peer": 60, "bus": 40, "ram": 80, "ssd": 20}
         p["accept_pos"] = [(90, 100), (60, 100), (20, 80)]
         m = {"engine": {"model": "M", "max_context": 4096}, "live": {"state": "idle"}, "totals": {}}
         text = render_prometheus([(m, p)])
         assert_valid_prometheus(self, text)
         self.assertIn('basalt_expert_lookups_total{model_name="M",tier="vram"} 800', text)
-        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="peer"} 100', text)
+        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="peer"} 60', text)
+        self.assertIn('basalt_expert_lookups_total{model_name="M",tier="bus"} 40', text)
         self.assertIn('basalt_expert_lookups_total{model_name="M",tier="ram"} 80', text)
         self.assertIn('basalt_expert_lookups_total{model_name="M",tier="ssd"} 20', text)
         self.assertIn('basalt_draft_position_offered_total{model_name="M",position="1"} 100', text)
@@ -526,16 +552,16 @@ class SpillAndTelemetry(unittest.TestCase):
         cl.feed("XSLOT 0 1 1 0 0 0 0 -")
         self.assertEqual(cl.prom_totals(), {"expert_lookups": None, "accept_pos": None})
         # MoE run 1 on slot 0: two XSLOT updates (cumulative within run)
-        cl.feed("XSLOT 0 2 6 80 100 10 5 2/2,1/2")
-        cl.feed("XSLOT 0 5 14 200 250 30 15 4/5,2/5")
+        cl.feed("XSLOT 0 2 6 80 100 10 5 2/2,1/2 4")
+        cl.feed("XSLOT 0 5 14 200 250 30 15 4/5,2/5 10")
         # Run 2 on slot 0 (windows drops 5 -> 1)
-        cl.feed("XSLOT 0 1 3 40 50 5 2 1/1,0/1")
+        cl.feed("XSLOT 0 1 3 40 50 5 2 1/1,0/1 5")
         # Run on slot 1
-        cl.feed("XSLOT 1 2 5 60 80 15 3 2/2,1/2,1/2")
+        cl.feed("XSLOT 1 2 5 60 80 15 3 2/2,1/2,1/2 0")
         got = cl.prom_totals()
         # Total across runs: hits=200+40+60=300, lookups=250+50+80=380, offloaded=30+5+15=50, files=15+2+3=20
-        # ram = (380 - 300) - 20 = 60
-        self.assertEqual(got["expert_lookups"], {"vram": 300, "peer": 50, "ram": 60, "ssd": 20})
+        # peer = 10+5+0 of those, bus = 50 - 15 = 35; ram = (380 - 300) - 20 = 60
+        self.assertEqual(got["expert_lookups"], {"vram": 300, "peer": 15, "bus": 35, "ram": 60, "ssd": 20})
         self.assertEqual(got["accept_pos"], [(7, 8), (3, 8), (1, 2)])
 
     def test_telemetry_disk_handles_none_counters(self):

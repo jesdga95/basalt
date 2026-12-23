@@ -1,8 +1,7 @@
 // tests/program/community_row_test.cpp - a community run's file: the exact row text, the id and folder, the write and its overwrite,
 // and string escaping. CPU only.
 //   community_row_test                    the built-in cases
-//   community_row_test --apply DIR CASE   writes the case row's run file under DIR and prints its path (community_row_fix_test.py
-//                                         compares the file and its path with what tools/check_benchmarks.py spells)
+//   community_row_test --apply DIR CASE [ARGS]  writes the case row, optionally overriding engine_args, and prints its path
 //   community_row_test --ids FILE...      prints the id of each row file (the checker's row_id must agree); "-" reads paths from stdin
 //   community_row_test --dup FILE...      prints "I J" for each row file I that has the setup of an earlier one J (the first such J),
 //                                         for community_row_fix_test.py to compare with the checker; "-" reads paths from stdin
@@ -31,7 +30,7 @@ CommunityRow plain_row() {
     CommunityRow r;
     r.submitter = "tester"; r.date = "2026-10-24"; r.commit = "abc1234"; r.engine_version = BASALT_VERSION; r.preset = "community-1";
     r.model = "Qwen3.8-Flash-Next"; r.kv = "int8";
-    r.gpus = {{"RTX 5090", 32, 400, "5.0 x16", 55.3}, {"RTX 5060 Ti", 16, 180, "5.0 x8", 27.9}};
+    r.gpus = {{"RTX 5090", 32, 400, "5.0 x16", 55.3, 2910, 14001}, {"RTX 5060 Ti", 16, 180, "5.0 x8", 27.9, 2572, 14001}};
     r.cpu = "Test CPU 9, 16 cores";
     r.ram_gib = 64; r.ram_gbps = 78.2; r.os = "Linux"; r.quant = "NVFP4";
     r.prefill_16k_tps = 1234.5; r.prefill_64k_tps = 2345.6; r.decode_tps = 345.7;
@@ -98,9 +97,10 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (argc == 4 && std::strcmp(argv[1], "--apply") == 0) {
+    if ((argc == 4 || argc == 5) && std::strcmp(argv[1], "--apply") == 0) {
         std::string err;
-        const CommunityRow r = std::strcmp(argv[3], "odd") == 0 ? odd_row() : plain_row();
+        CommunityRow r = std::strcmp(argv[3], "odd") == 0 ? odd_row() : plain_row();
+        if (argc == 5) r.engine_args = argv[4];
         CommunityEdit edit;
         if (!community_write_run(argv[2], r, err, &edit)) {
             std::printf("community_row: %s\n", err.c_str());
@@ -126,8 +126,8 @@ int main(int argc, char** argv) {
     const std::string one =
         "{\n  \"submitter\": \"tester\",\n  \"date\": \"2026-10-24\",\n  \"commit\": \"abc1234\",\n  \"engine_version\": \"" BASALT_VERSION "\",\n"
         "  \"preset\": \"community-1\",\n  \"model\": \"Qwen3.8-Flash-Next\",\n  \"gpus\": [\n    {\n      \"name\": \"RTX 5090\",\n"
-        "      \"vram_gib\": 32,\n      \"power_w\": 400,\n      \"pcie\": \"5.0 x16\",\n      \"h2d_gbps\": 55.3\n    },\n    {\n      \"name\": \"RTX 5060 Ti\",\n"
-        "      \"vram_gib\": 16,\n      \"power_w\": 180,\n      \"pcie\": \"5.0 x8\",\n      \"h2d_gbps\": 27.9\n    }\n  ],\n  \"ram_gib\": 64,\n"
+        "      \"vram_gib\": 32,\n      \"power_w\": 400,\n      \"pcie\": \"5.0 x16\",\n      \"h2d_gbps\": 55.3,\n      \"sm_mhz\": 2910,\n      \"mem_mhz\": 14001\n    },\n    {\n      \"name\": \"RTX 5060 Ti\",\n"
+        "      \"vram_gib\": 16,\n      \"power_w\": 180,\n      \"pcie\": \"5.0 x8\",\n      \"h2d_gbps\": 27.9,\n      \"sm_mhz\": 2572,\n      \"mem_mhz\": 14001\n    }\n  ],\n  \"ram_gib\": 64,\n"
         "  \"cpu\": \"Test CPU 9, 16 cores\",\n  \"ram_gbps\": 78.2,\n"
         "  \"os\": \"Linux\",\n  \"quant\": \"NVFP4\",\n  \"kv\": \"int8\",\n  \"prefill_16k_tps\": 1234.5,\n"
         "  \"prefill_64k_tps\": 2345.6,\n  \"decode_tps\": 345.7,\n"
@@ -136,6 +136,16 @@ int main(int argc, char** argv) {
         "  \"engine_args\": \"--gpu 0,1 --max-context 8192 --kv int8\"\n}";
     std::string out, err;
     check(community_row_text(plain_row()) == one, "the row text", community_row_text(plain_row()));
+    {
+        CommunityRow r = plain_row();
+        r.gpus[0].sm_mhz = 0;
+        r.gpus[1].mem_mhz = -1;
+        const std::string row = community_row_text(r);
+        check(row.find("\"sm_mhz\"") == row.rfind("\"sm_mhz\"") && row.find("\"mem_mhz\"") == row.rfind("\"mem_mhz\"") &&
+                  row.find("\"mem_mhz\": 14001") != std::string::npos && row.find("\"sm_mhz\": 2572") != std::string::npos,
+              "unobserved GPU clocks omitted independently", row);
+        check(community_run_id(r) == community_run_id(plain_row()), "the id ignores clock figures");
+    }
 
     check(sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855" &&
               sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" &&
@@ -176,6 +186,7 @@ int main(int argc, char** argv) {
         check(community_write_run(dir, r, err, &e2) && e2.replaced && e2.notes.empty(), "overwriting a run reports it", err);
         CommunityRow again = plain_row();
         again.submitter = "TESTER"; again.decode_tps = 99.9;
+        again.ram_gib = 63.8; again.gpus[0].vram_gib = 31.9;   // the file and id use whole GiB
         CommunityEdit e3;
         text.clear();
         check(community_write_run(dir, again, err, &e3) && e3.replaced && e3.notes == r.notes && e3.path == e2.path && read_all(e3.path.c_str(), text) &&
