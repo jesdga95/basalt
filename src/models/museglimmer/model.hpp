@@ -67,6 +67,7 @@ struct LayerWeights {
     const float *attn_norm = nullptr, *post_attn = nullptr, *ffn_norm = nullptr, *post_ffw = nullptr;
     Mat qgkv, o, gate, up, down;          ///< qgkv: rows q [n_head hd], gate [n_head hd], k [n_kv hd], v [n_kv hd]
     Mat gate_up;                          ///< an 8-bit pack's MLP input matrices as one: gate's n_ff rows, then up's
+    Mat o_half[2];                        ///< [tensor] o for card 0's heads and for card 1's, both on this card (o is its own)
     StqMat stq_qgkv, stq_o, stq_gate, stq_up, stq_down;   ///< non-null blob when that projection is STQ_PAIR1
     /// the release's static activation scales of the MLP (device fp32 scalars), for the prompt path's W4A4 MLP: gate's
     /// (the release gives up the same one) and down's
@@ -163,8 +164,9 @@ private:
     bool mat_row_slices(const std::string& name, int64_t full_rows, int64_t K,
                         const std::vector<std::pair<int64_t, int64_t>>& slices, core::LoadPlan& reads, int file, Mat& m,
                         std::string& err);
+    /// A matrix's halves by K: to[card][half] takes a half onto a card (null: that card goes without it).
     bool mat_k_shard(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
-                     std::vector<uint8_t>& host_tmp, std::vector<uint8_t>& host_shard, Mat& m0, Mat& m1, std::string& err);
+                     std::vector<uint8_t>& host_tmp, std::vector<uint8_t>& host_shard, Mat* const (&to)[2][2], std::string& err);
     bool tensor_load_layer(int l, core::LoadPlan& reads, int file, std::vector<uint8_t>& host_tmp,
                            std::vector<uint8_t>& host_shard, std::string& err);
     model::Result tensor_fit(int64_t want, uint64_t vision_extra, uint64_t vision_modules);

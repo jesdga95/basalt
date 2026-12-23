@@ -82,16 +82,20 @@ public:
     const int32_t* tensor_embed(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
     const int32_t* tensor_picture(const float* rows, int n, int64_t pos0, cudaStream_t st);
     void tensor_attn_input(int l, int rank, int rows, cudaStream_t st);
-    /// Layer l's attention up to this card's partial sum, packed into outbox(true). The keys and values go to their cells after
-    /// `before` (the chunk before has read the layer's cells); `read` is recorded once this chunk has.
+    /// Layer l's attention up to its heads' rows as the output product takes them (NVFP4 codes, then the token scales), in
+    /// outbox(true). The keys and values go to their cells after `before` (the chunk before has read the layer's cells);
+    /// `read` is recorded once this chunk has.
     void tensor_attn(int l, int rank, int rows, int64_t pos0, const int32_t* pos, const SegKv& cache, cudaEvent_t before,
                      cudaEvent_t read, cudaStream_t st);
     /// Its MLP up to this card's partial sum, packed into outbox(false).
     void tensor_mlp(int l, int rank, int rows, cudaStream_t st);
-    /// The two cards' partials (this card's outbox, the other's rows in inbox) into the residual.
+    /// The sublayer's output into the residual, from this card's outbox and the other's rows in inbox: the attention's product
+    /// over both cards' heads (each card runs all of it), the MLP's two partial sums.
     void tensor_sum(int l, int rank, bool attn, int rows, cudaStream_t st);
-    /// The partial sums' packed rows (tp_pack_rows): in the projection output the sublayer leaves unused.
+    /// What a card sends the other: the attention's rounded heads or the MLP's packed partial sums (tp_pack_rows), in the
+    /// projection output the sublayer leaves unused, and its bytes.
     uint8_t* outbox(bool attn) const { return reinterpret_cast<uint8_t*>(attn ? mlp_ : tmp_); }
+    size_t outbox_bytes(bool attn, int rows) const;
     uint8_t* inbox(bool attn) const;
 
 private:

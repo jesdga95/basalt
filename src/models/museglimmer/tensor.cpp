@@ -150,7 +150,7 @@ bool MuseGlimmerModel::mat_row_slices(const std::string& name, int64_t full_rows
 }
 
 bool MuseGlimmerModel::mat_k_shard(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
-                                   std::vector<uint8_t>& host_tmp, std::vector<uint8_t>& host_shard, Mat& m0, Mat& m1,
+                                   std::vector<uint8_t>& host_tmp, std::vector<uint8_t>& host_shard, Mat* const (&to)[2][2],
                                    std::string& err) {
     namespace nvfp4p = basalt::kernels::nvfp4p;
     const TensorRef* t = pack_.find(name + ".weight");
@@ -180,36 +180,39 @@ bool MuseGlimmerModel::mat_k_shard(const std::string& name, int64_t rows, int64_
     const uint8_t* src_s = host_tmp.data() + nvfp4p::scale_offset(rows, K);
     const int64_t n_rb = rows / 128;
 
-    Mat* out[2] = {&m0, &m1};
-    for (int rank = 0; rank < kTensorCards; ++rank) {
+    for (int half = 0; half < 2; ++half) {
         uint8_t* dst_c = host_shard.data();
         uint8_t* dst_s = host_shard.data() + nvfp4p::scale_offset(rows, kh);
-        const size_t col_off = (size_t) rank * dst_row_b;
-        const size_t rb_off = (size_t) rank * dst_rb_b;
+        const size_t col_off = (size_t) half * dst_row_b;
+        const size_t rb_off = (size_t) half * dst_rb_b;
         for (int64_t i = 0; i < rows; ++i)
             std::memcpy(dst_c + (size_t) i * dst_row_b, src_c + (size_t) i * src_row_b + col_off, dst_row_b);
         for (int64_t rb = 0; rb < n_rb; ++rb)
             std::memcpy(dst_s + (size_t) rb * dst_rb_b, src_s + (size_t) rb * src_rb_b + rb_off, dst_rb_b);
 
-        load_dev_ = device_of(rank);
-        void* p = device_buf(shard_bytes);
-        if (!p) {
-            err = "out of device memory loading " + name;
-            return false;
-        }
-        {
-            const core::OnDevice on(load_dev_);
-            if (core::device_copy(p, host_shard.data(), shard_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
-                err = "device copy failed loading " + name;
+        for (int card = 0; card < kTensorCards; ++card) {
+            Mat* const m = to[card][half];
+            if (!m) continue;
+            load_dev_ = device_of(card);
+            void* p = device_buf(shard_bytes);
+            if (!p) {
+                err = "out of device memory loading " + name;
                 return false;
             }
+            {
+                const core::OnDevice on(load_dev_);
+                if (core::device_copy(p, host_shard.data(), shard_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "device copy failed loading " + name;
+                    return false;
+                }
+            }
+            m->w = static_cast<uint8_t*>(p);
+            m->rows = rows;
+            m->K = kh;
+            weight_bytes_ += shard_bytes;
+            m->scale = small_f32(name + ".scale", reads, file, err);
+            if (!m->scale) return false;
         }
-        out[rank]->w = static_cast<uint8_t*>(p);
-        out[rank]->rows = rows;
-        out[rank]->K = kh;
-        weight_bytes_ += shard_bytes;
-        out[rank]->scale = small_f32(name + ".scale", reads, file, err);
-        if (!out[rank]->scale) return false;
     }
     return true;
 }
@@ -243,9 +246,11 @@ bool MuseGlimmerModel::tensor_load_layer(int l, core::LoadPlan& reads, int file,
             !mat_row_slices(b + "ffn_up", g.n_ff, E, ffn_slice, reads, file, w[rank]->up, err))
             return false;
     }
-    if (!mat_k_shard(b + "attn_output", E, qd, reads, file, host_tmp, host_shard, w[0]->o, w[1]->o, err) ||
-        !mat_k_shard(b + "ffn_down", E, g.n_ff, reads, file, host_tmp, host_shard, w[0]->down, w[1]->down, err))
+    if (!mat_k_shard(b + "attn_output", E, qd, reads, file, host_tmp, host_shard,
+                     {{&w[0]->o_half[0], &w[0]->o_half[1]}, {&w[1]->o_half[0], &w[1]->o_half[1]}}, err) ||
+        !mat_k_shard(b + "ffn_down", E, g.n_ff, reads, file, host_tmp, host_shard, {{&w[0]->down, nullptr}, {nullptr, &w[1]->down}}, err))
         return false;
+    for (int rank = 0; rank < kTensorCards; ++rank) w[rank]->o = w[rank]->o_half[rank];
     layer_bytes_.push_back(weight_bytes_ - before);
 
     for (int rank = 0; rank < kTensorCards; ++rank) {
@@ -360,7 +365,8 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         if (name.ends_with(".ffn_up.input_scale")) continue;
         if (name.rfind("blk.", 0) == 0) {
             if (t.type == kTypeBF16) replicated_norm_w += core::cuda_malloc_bytes(t.bytes * 2);
-            else if (t.type == kTypeNvfp4Planes) sharded_layer_w += core::cuda_malloc_bytes(t.bytes / 2);
+            else if (t.type == kTypeNvfp4Planes)   // the attention's output: both halves on each card
+                sharded_layer_w += core::cuda_malloc_bytes(t.bytes / 2) * (name.ends_with(".attn_output.weight") ? 2 : 1);
             else replicated_norm_w += core::cuda_malloc_bytes(t.bytes);
         } else {
             main_only_w += core::cuda_malloc_bytes(t.type == kTypeBF16 ? t.bytes * 2 : t.bytes);
