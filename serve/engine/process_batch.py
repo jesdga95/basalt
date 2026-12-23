@@ -78,6 +78,10 @@ class EngineBatch:
         def size() -> int:
             return n + len(extra)
 
+        def unread() -> int:        # the prompt tokens this request's read has still to go, as _to_read counts a waiting one's
+            pp = self.prompt_progress()
+            return max(1, size() - max(pp.get("read") or 0, pp.get("cache") or 0))
+
         def ref() -> str:           # where a GEN line has its ids
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
 
@@ -183,7 +187,7 @@ class EngineBatch:
                             yield t
                         if x is None:                       # heartbeat
                             if (not yield_sent and not out and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size(), 2 if solo_slot is None else 1)):
+                                    self._shorter_waiting(unread(), 2 if solo_slot is None else 1)):
                                 if solo_slot is None:
                                     with self.slot_cv:      # slot the partial read will wait in
                                         yield_meets = meets()
@@ -300,7 +304,7 @@ class EngineBatch:
                             holding = False
                             with self.slot_cv:
                                 ctl_epoch = self.ctl_epoch
-                            ok = yield from self._take_control(cancel, size(), after_epoch=ctl_epoch)
+                            ok = yield from self._take_control(cancel, max(1, size() - self.slot_held[slot]), after_epoch=ctl_epoch)
                             if not ok:
                                 return
                             holding, born = True, self.gen
@@ -345,7 +349,7 @@ class EngineBatch:
                         def ask_yield():    # a shorter request waits: the read gives way at its next chunk boundary
                             nonlocal asked
                             if (not asked and can_yield() and yields < self.YIELDS_MAX and
-                                    self._shorter_waiting(size())):
+                                    self._shorter_waiting(unread())):
                                 self._send(f"BYIELD {slot}")
                                 asked = True
                         for x in self._control(cancel, pending.append, idle=ask_yield, prompt_len=size()):
