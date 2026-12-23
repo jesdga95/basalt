@@ -1,4 +1,4 @@
-// Shared by the Q6_K matrix-vector dots and the prompt tile loader.
+// Q6_K byte arithmetic for the prompt tile loader.
 #pragma once
 
 #include <cstdint>
