@@ -890,10 +890,12 @@ void test_attend_stress(cudaStream_t st) {
 #include "sdsa_parity_panels.inc"
 #include "sdsa_parity_heads.inc"
 #include "sdsa_parity_tiny.inc"
+#include "sdsa_parity_screen.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false, topk_only = false, wide_only = false, bench_rows = false, panels_only = false, panels_bench = false;
+    bool do_bench = false, topk_only = false, wide_only = false, bench_rows = false, panels_only = false, panels_bench = false, screen_only = false;
+    int64_t screen_keys = 0;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
         if (std::strcmp(argv[i], "--bench-rows") == 0) bench_rows = true;
@@ -901,17 +903,27 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--wide") == 0) wide_only = true;
         if (std::strcmp(argv[i], "--panels") == 0) panels_only = true;
         if (std::strcmp(argv[i], "--panels-bench") == 0) panels_bench = true;
+        if (std::strcmp(argv[i], "--screen") == 0) screen_only = true;
+        if (std::strcmp(argv[i], "--screen-bench") == 0 && i + 1 < argc) screen_keys = std::atoll(argv[++i]);
     }
     cudaStream_t st = nullptr; ck(cudaStreamCreate(&st), "cudaStreamCreate");
     if (bench_rows) bench_rows_tc(st);
     else if (panels_only) { test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); bench_idx_panels(st); }
     else if (panels_bench) bench_idx_panels(st);
+    else if (screen_keys > 0) bench_idx_select_screened(st, 8, screen_keys);
+    else if (screen_only) {
+        test_idx_select_screened(st, 4); test_idx_select_screened(st, 8);
+        test_idx_select_retry(st, 4); test_idx_select_retry(st, 8);
+        if (do_bench) { bench_idx_select_screened(st, 8); bench_idx_select_screened(st, 4); }
+    }
     else if (wide_only) { test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, do_bench, 8); }
     else if (topk_only) { test_idx_topk_parity(st); test_idx_topk_mixed_depth(st); if (do_bench) bench_idx_topk_depth(st); }
     else {
         test_idx_scores_parity(st); test_idx_scores_parity(st, 8);
         test_idx_scores_depth(st, do_bench); test_idx_scores_wide(st, do_bench); test_idx_scores_wide(st, false, 8);
-        test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st); test_idx_topk_mixed_depth(st);
+        test_idx_panels_parity(st); test_idx_panel_select(st, do_bench); test_idx_topk_parity(st);
+        test_idx_select_screened(st, 4); test_idx_select_screened(st, 8);
+        test_idx_select_retry(st, 4); test_idx_select_retry(st, 8); test_idx_topk_mixed_depth(st);
         test_attend_and_q8_parity(st); test_attend_and_q8_parity(st, 2 * kSdsaHeadTile); test_attend_head_tiles(st);
         test_attend_h8_parity(st); test_attend_stress(st);
         test_attend_tiny_weights(st);
