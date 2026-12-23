@@ -146,6 +146,7 @@ __device__ __forceinline__ float q5_q8_dot(const Q5KBlock* __restrict__ bq5,
 
 // Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
 // signed-byte subtraction, DP4A order, and the float accumulation sequence.
+template <bool Packed>
 __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const int8_t* __restrict__ scales,
                                               float d, const float* __restrict__ d8) {
@@ -155,12 +156,13 @@ __device__ __forceinline__ float q6_q8_dot_impl(int vl, int vh, const int* __res
         const int sc = scales[4 * i];
         const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-        const int vi = (int) q6k_center_bytes(vil | vih);
+        const int vi = Packed ? (int) q6k_center_bytes(vil | vih) : __vsubss4(vil | vih, 0x20202020);
         sumf += d8[i] * (DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;
 }
 
+template <bool Packed>
 __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
                                           const Q81Block* __restrict__ x, int iqs) {
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
@@ -175,7 +177,7 @@ __device__ __forceinline__ float q6_q8_dot(const Q6KBlock* __restrict__ w,
         u[i] = reinterpret_cast<const int*>(x[bq8_offset + 2 * i].qs)[iqs % 8];
         d8[i] = __low2float(x[bq8_offset + 2 * i].ds);
     }
-    return q6_q8_dot_impl(vl, vh, u, w->scales + scale_offset, w->d, d8);
+    return q6_q8_dot_impl<Packed>(vl, vh, u, w->scales + scale_offset, w->d, d8);
 }
 
 
@@ -195,6 +197,7 @@ struct Q5Fmt {
     static constexpr int kBlocksPerIter = Q5_VDR * WARPS * WARP / Q5_QI;
     static __device__ __forceinline__ int kqs(int tid) { return Q5_VDR * (tid % (Q5_QI / Q5_VDR)); }
     static __device__ __forceinline__ int kbx0(int tid) { return tid / (Q5_QI / Q5_VDR); }
+    template <int NT>
     static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) { return q5_q8_dot(w, x, iqs); }
 };
 struct Q6Fmt {
@@ -203,7 +206,11 @@ struct Q6Fmt {
     static constexpr int kBlocksPerIter = WARPS * WARP / 32;
     static __device__ __forceinline__ int kqs(int tid) { return tid % 32; }
     static __device__ __forceinline__ int kbx0(int tid) { return tid / 32; }
-    static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) { return q6_q8_dot(w, x, iqs); }
+    template <int NT>
+    static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) {
+        // Only the one- and two-row dots and the six- and eight-row verify kernels improved on both tested parts.
+        return q6_q8_dot<NT == 1 || NT == 2 || NT == 6 || NT == 8>(w, x, iqs);
+    }
 };
 // native_small_q80_kernel's mapping (QI 8, two words per thread): its blocks are not 4-byte aligned.
 struct Q8Fmt {
@@ -212,6 +219,7 @@ struct Q8Fmt {
     static constexpr int kBlocksPerIter = 2 * WARPS * WARP / 8;
     static __device__ __forceinline__ int kqs(int tid) { return 2 * (tid % 4); }
     static __device__ __forceinline__ int kbx0(int tid) { return tid / 4; }
+    template <int NT>
     static __device__ __forceinline__ float dot(const Block* w, const Q81Block* x, int iqs) { return q8_q8_dot(w, x, iqs); }
 };
 
@@ -229,7 +237,7 @@ wo_a_grouped_kernel(const typename F::Block* __restrict__ w, const Q81Block* __r
     const Q81Block* xc = x + (size_t) tg * (kGroupIn / 32);
     float tmp = 0.0f;
     for (int kbx = F::kbx0(tid); kbx < blocks_per_row; kbx += F::kBlocksPerIter)
-        tmp += F::dot(wg + (size_t) row * blocks_per_row + kbx, xc + kbx * (F::kElems / 32), F::kqs(tid));
+        tmp += F::template dot<1>(wg + (size_t) row * blocks_per_row + kbx, xc + kbx * (F::kElems / 32), F::kqs(tid));
     __shared__ float partial[WARPS - 1][WARP];
     if (threadIdx.y > 0) partial[threadIdx.y - 1][threadIdx.x] = tmp;
     __syncthreads();
@@ -258,7 +266,7 @@ wo_a_grouped_tokens_kernel(const typename F::Block* __restrict__ w, const Q81Blo
         const typename F::Block* wb = wg + (size_t) row * blocks_per_row + kbx;
 #pragma unroll
         for (int t = 0; t < NT; ++t)
-            tmp[t] += F::dot(wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
+            tmp[t] += F::template dot<NT>(wb, x + (size_t) (t * kAttnGroups + g) * (kGroupIn / 32) + kbx * (F::kElems / 32), F::kqs(tid));
     }
     __shared__ float partial[WARPS - 1][NT][WARP];
     if (threadIdx.y > 0) {
