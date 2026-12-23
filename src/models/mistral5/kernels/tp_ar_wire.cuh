@@ -12,8 +12,10 @@
 //              no signal, and a row waits for its own words only;
 //   host link  W floats in the peer's FP32 slot, then the exchange's signal.
 //
-// A failed wait: every thread leaves its wait by itself, the row's threads agree at the first barrier after it, and a row
-// with a value missing stores nothing at all. The host drops the window and resets the pair (tp_sync_recover).
+// A failed wait: every thread leaves its wait by itself, the row's threads agree before the row's first store, and a row
+// with a value missing stores nothing at all. The host drops the window and resets the pair (tp_sync_recover). On the host
+// link one signal covers the whole row, so the row agrees at the barrier after the wait and its stores overlap the norm;
+// a row of words agrees at the norm's barrier.
 #pragma once
 
 #include "basalt/kernels/pdl.hpp"
@@ -159,7 +161,7 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
     } else {
         failed = tid == 0 &&
                  !exchange_wait<kMulti, false>(ep, arrived, sa.my_sig, sa.local_ready, sa.abort_flag, sa.timeout_flag);
-        __syncthreads();
+        if (__syncthreads_or(failed)) return;
         peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + vec) + tid);
     }
 
@@ -170,6 +172,7 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         xv[s].y = xv[s].y * ret[s] + u.y * wr[s];
         xv[s].z = xv[s].z * ret[s] + u.z * wr[s];
         xv[s].w = xv[s].w * ret[s] + u.w * wr[s];
+        if constexpr (!kWords) xr[(size_t) s * nv + tid] = xv[s];
     }
 
     float4 ov[2];
@@ -199,10 +202,13 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         }
         if ((tid & 31) == 0) part[tid >> 5] = make_float2(ss[0], ss[1]);
     }
-    // The norm's barrier also settles the wait: the first store to global memory is below it.
-    if (__syncthreads_or(failed)) return;
+    if constexpr (kWords) {   // the norm's barrier also settles the wait: the first store to global memory is below it
+        if (__syncthreads_or(failed)) return;
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) xr[(size_t) s * nv + tid] = xv[s];
+        for (int s = 0; s < kStreams; ++s) xr[(size_t) s * nv + tid] = xv[s];
+    } else if (a.reads > 0) {
+        __syncthreads();
+    }
     if (a.reads == 0) return;
     if (tid == 0) {
         float2 t = make_float2(0.f, 0.f);
