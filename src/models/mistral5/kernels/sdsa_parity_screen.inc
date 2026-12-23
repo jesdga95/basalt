@@ -244,6 +244,38 @@ void test_idx_select_retry(cudaStream_t st, int heads) {
     }
 }
 
+// idx_topk against the host order on rows with NaNs of both signs, +-inf and +-0: the CPU reference takes the
+// GPU's order, every NaN below -inf.
+void test_idx_topk_special(cudaStream_t st) {
+    constexpr int k = 2048, n = 4096;
+    std::mt19937 g(1601);
+    std::vector<float> row((size_t) n);
+    for (float& x : row) x = std::ldexp((float) (g() % 2000) - 1000.f, -6);
+    const uint32_t qnan_n = 0xffc00000u, qnan_p = 0x7fc00000u;
+    float nn, np;
+    std::memcpy(&nn, &qnan_n, 4);
+    std::memcpy(&np, &qnan_p, 4);
+    row[5] = np, row[6] = nn, row[7] = INFINITY, row[8] = -INFINITY, row[9] = 0.f, row[10] = -0.f;
+    for (int i = 2048; i < n; i += 97) row[(size_t) i] = np;   // NaNs beyond the top 2,048 rows' cut
+    std::vector<float> two(row);
+    two[0] = np;   // a second row: a NaN where the first has a finite score
+    std::vector<float> all(row);
+    all.insert(all.end(), two.begin(), two.end());
+    float* d = dev(all);
+    std::vector<int32_t> pos = {n - 1, n - 1};
+    int32_t* d_pos = dev(pos);
+    int32_t* sel = zeros<int32_t>((size_t) 2 * k);
+    void* scratch = zeros<uint8_t>(std::max<size_t>(idx_topk_scratch_bytes(2, k, n), 16));
+    idx_topk(d, n, d_pos, 2, k, n, sel, scratch, st);
+    ck(cudaStreamSynchronize(st), "topk special");
+    const auto got = host(sel, (size_t) 2 * k);
+    const auto want0 = cpu_topk_ref(row.data(), n, k), want1 = cpu_topk_ref(two.data(), n, k);
+    expect(std::equal(want0.begin(), want0.end(), got.begin()) && std::equal(want1.begin(), want1.end(), got.begin() + k),
+           "idx_topk = host order with NaN, +-inf, +-0");
+    expect(std::find(want0.begin(), want0.end(), 5) == want0.end(), "the host order puts a positive NaN below -inf");
+    for (void* p : {(void*) d, (void*) d_pos, (void*) sel, scratch}) cudaFree(p);
+}
+
 // Microseconds per 32-row group: idx_scores + idx_topk in the prompt path's passes (rows = 2^26 / bound, at most 1,024)
 // against idx_select_screened over the same passes, at `heads` heads. The crossover sets kIdxScreenMinKeys.
 void bench_idx_select_screened(cudaStream_t st, int heads, int64_t only = 0) {
