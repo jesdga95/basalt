@@ -290,6 +290,43 @@ struct Task {
     uint64_t off, len;   // the piece of the item's file bytes
 };
 
+// A host range may be a run of whole device reads. Share their staging buffers
+// only when they cover it exactly. Partial hits keep the original host read.
+struct Mirror {
+    uint8_t* dst = nullptr;
+    size_t item = 0;
+};
+
+std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
+    std::map<std::pair<int, uint64_t>, size_t> gpu;
+    std::vector<Mirror> result(items.size());
+    if (std::none_of(items.begin(), items.end(), [](const LoadItem& it) { return it.host && !it.from; })) return result;
+    std::vector<size_t> run;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
+        if (it.from || it.from_device >= 0 || it.conv != Conv::Copy || it.bytes == 0 || it.off > UINT64_MAX - it.bytes) continue;
+        if (it.dev) {
+            gpu.emplace(std::make_pair(it.file, it.off), i);
+            continue;
+        }
+        if (it.count != it.bytes) continue;
+        run.clear();
+        uint64_t offset = 0;
+        while (offset < it.bytes) {
+            const auto found = gpu.find({it.file, it.off + offset});
+            if (found == gpu.end() || result[found->second].dst) break;
+            const auto n = items[found->second].bytes;
+            if (n > it.bytes - offset) break;
+            run.push_back(found->second);
+            offset += n;
+        }
+        if (offset != it.bytes) continue;
+        result[i] = {it.host, i};
+        for (size_t j : run) result[j] = {it.host + (items[j].off - it.off), i};
+    }
+    return result;
+}
+
 // A worker's copy stream on one device, and the events that guard its two staging slots.
 struct DevState {
     cudaStream_t stream = nullptr;
@@ -508,8 +545,10 @@ bool should_keep_page_cache(uint64_t file_bytes, uint64_t extra_host_bytes,
     if (file_bytes < kPageCacheMinBytes) return false;
     platform::HostMemory hm;
     if (!platform::host_available_memory(hm)) return false;
-    if (available_bytes_out != nullptr) *available_bytes_out = hm.available;
-    return page_cache_fits(file_bytes, extra_host_bytes, hm.available, hm.cgroup_limit);
+    // cached file pages take RAM and no commit charge; the host buffers beside them take both
+    const uint64_t ram = hm.physical().available;
+    if (available_bytes_out != nullptr) *available_bytes_out = ram;
+    return extra_host_bytes <= hm.available && page_cache_fits(file_bytes, extra_host_bytes, ram, hm.cgroup_limit);
 }
 
 namespace {
@@ -578,10 +617,13 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     }
     // Keep the OS page cache active on large loads when free host memory comfortably holds both the file and
     // the host allocations with margin; otherwise use O_DIRECT so large reads never evict active memory.
+    const auto mirror = mirrors(items);
     uint64_t plan_file_bytes = 0, plan_host_bytes = 0;
-    for (const LoadItem& it : items) {
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto& it = items[i];
         if (it.from == nullptr) {
-            plan_file_bytes += it.bytes;
+            // A mirrored host destination still needs RAM, but its device reads already count the file bytes.
+            if (!it.host || !mirror[i].dst) plan_file_bytes += it.bytes;
             if (it.host != nullptr) plan_host_bytes += conv_out_bytes(it.conv, it.bytes);
         }
     }
@@ -599,7 +641,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
 
     // two rounds: the file reads, then the copies from memory, whose sources those reads fill.  The file reads that land
     // on a card come first, each sweep in plan order: the cards get their share before RAM fills, whatever order the
-    // model queued its items in, and a RAM tier's pages are taken only after the cards' bytes are read.
+    // model queued its items in. A host mirror of a card read lands with that read, before the staging slot is reused.
     std::vector<Task> rounds[2], host_reads;
     uint64_t piece = 0, out_piece = 0, device_bytes = 0;
     size_t last_card_item = 0;   // the plan's last card read: RAM reads queued before it may run beside the card reads
@@ -607,6 +649,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         if (items[i].from == nullptr && items[i].dev != nullptr) last_card_item = i;
     size_t early_ram = 0;        // the tasks of those RAM reads, the first of host_reads
     for (size_t i = 0; i < items.size(); ++i) {
+        if (items[i].host && mirror[i].dst) continue;   // its device tasks place and count this range
         // a converted range is read in smaller pieces: its staging holds the raw bytes and what they become
         const uint64_t step = items[i].conv == Conv::Copy ? kChunk : kChunk / 4;
         const bool from_file = items[i].from == nullptr;
@@ -820,6 +863,11 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                 (void) cudaEventRecord(ds->ev[s], ds->stream);
                 pending[s] = true;
                 pending_dev[s] = it.device;
+                if (const auto& copy = mirror[t.item]; copy.dst) {
+                    // The staged bytes stay immutable until the device copy completes.
+                    std::memcpy(copy.dst + t.off, src, (size_t) t.len);
+                    LoadProgress::placed(t.len, share_of[copy.item]);
+                }
             }
             LoadProgress::placed(scaled(it.count, t.off + t.len, it.bytes) - scaled(it.count, t.off, it.bytes),
                                  share_of[t.item]);

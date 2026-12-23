@@ -4,6 +4,7 @@
 // Engram step taken over T tokens at once. Attention and the experts go through the LayerOps batch entries, which
 // keep the causal order inside the chunk. With gpu-mode split the layers divide over two cards: a layer and its
 // buffers stand on the card that runs it, and the chunk crosses the cut through staging the hand-off orders around.
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/device_copy.hpp"
@@ -84,6 +85,7 @@ public:
             core::OnDevice here(dev_[c]);
             if (cd_[c].batch_open) op_[c]->close_batch();
             if (cd_[c].stage_st) cudaStreamSynchronize(cd_[c].stage_st);   // a copy still landing reads rows_all
+            cd_[c].ffn.reset();   // drain the ID stream before freeing its source, even if recording completion failed
             for (void* p : cd_[c].allocs) cudaFree(p);
             for (cudaEvent_t e : cd_[c].wait_ev)
                 if (e) cudaEventDestroy(e);
@@ -93,7 +95,6 @@ public:
             if (cd_[c].stage_ready) cudaEventDestroy(cd_[c].stage_ready);
             if (cd_[c].stage_raw) cudaFree(cd_[c].stage_raw);
             if (cd_[c].stage_st) cudaStreamDestroy(cd_[c].stage_st);
-            cd_[c].ffn.reset();
         }
         if (ev_link_) {
             core::OnDevice here(dev_[0]);
@@ -112,9 +113,7 @@ public:
         const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
         dump_dir_ = m_.diag_dump();
         if (nc_ > 1) {   // the chunk crosses the cut over the link where the cards reach each other's memory
-            int can = 0;
-            cudaDeviceCanAccessPeer(&can, dev_[0], dev_[1]);
-            peer_ = can != 0;
+            peer_ = core::can_access_peer(dev_[0], dev_[1]) && core::can_access_peer(dev_[1], dev_[0]);
             if (!peer_ && dev_[0] != dev_[1]) {
                 if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
                     cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
@@ -143,7 +142,7 @@ public:
             // Alias buffers with strictly disjoint single-stream layer lifetimes (19*C*n -> 11*C*n):
             // - kv_dev [5*C*n] is live only in Engram (before attention); x2 [4*C*n] and attn/moe [C*n] live strictly after it.
             // - attn dies at attention hc_post before moe is written by routed FFN.
-            // - cur dies at ffn hc_pre_rms_norm before sh is written by shared FFN.
+            // - cur holds only the first attention input, consumed before the shared FFN writes sh.
             // - normed dies after shared+routed FFN read it, before sum = moe + sh is written (add keeps 3 disjoint pointers).
             bool ok = buf(cd.x, C * 4 * n) && buf(cd.kv_dev, C * 5 * n) && buf(cd.cur, C * n) && buf(cd.normed, C * n) &&
                       buf(cd.coef_a, C * kHcCoef) && buf(cd.coef_f[0], C * kHcCoef) && buf(cd.coef_f[1], C * kHcCoef) &&
@@ -820,13 +819,14 @@ private:
             const int r0 = yl > 0 && il > yl ? cut : 0;
             const int r1 = yl > 0 && il >= yl ? cut : 0;
             const int Ta = T - r0, Tf = T - r1;
+            if (cd.ffn && !cd.ffn->prime_files(il, Tf, err)) return fail(err);
             if (layer_tap) layer_tap(il, cd.x + (size_t) r0 * 4 * n, Ta, st);
             // attention sublayer
             hc_mixes_prompt(cd.x + (size_t) r0 * 4 * n, wf(il, "hc_attn_fn.weight"), wf(il, "hc_attn_scale.weight"),
                             wf(il, "hc_attn_base.weight"), Ta, hca, cd.hc_ws, cd.coef_a + (size_t) r0 * kHcCoef, st);
             if (pre_prev) {
                 hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps,
-                                cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
+                                nullptr, cd.normed + (size_t) r0 * n, st);
             } else {
                 hc_pre_first(cd, T, n, st);
                 rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
@@ -845,7 +845,7 @@ private:
                 hc_mixes_prompt(cd.x2 + (size_t) r1 * 4 * n, wf(il, "hc_ffn_fn.weight"), wf(il, "hc_ffn_scale.weight"),
                                 wf(il, "hc_ffn_base.weight"), Tf, hca, cd.hc_ws, coef_f + (size_t) r1 * kHcCoef, st);
                 hc_pre_rms_norm(cd.x2 + (size_t) r1 * 4 * n, cd.coef_a + (size_t) r1 * kHcCoef, kHcCoef, wf(il, "ffn_norm.weight"), Tf, (int) n, g_.rms_eps,
-                                cd.cur + (size_t) r1 * n, cd.normed + (size_t) r1 * n, st);
+                                nullptr, cd.normed + (size_t) r1 * n, st);
                 // picture rows select experts with the image bias
                 const float* bias = embd ? wf(il, "exp_probs_b_vl.bias") : nullptr;
                 if (!bias) bias = wf(il, "exp_probs_b.bias");
@@ -857,7 +857,7 @@ private:
                     router(nx, wf(il, "ffn_gate_inp.weight"), bias, Tf, ra, cd.rlogits, cd.ids, cd.rw, st);
                 }
                 if (cd.ffn) {
-                    cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx);
+                    if (!cd.ffn->prepare_routed(il, Tf, cd.ids, st, nx, err)) return fail(err);
                     if (!cd.ffn->shared(il, Tf, nx, cd.sh, st, err)) return fail(err);
                     if (!cd.ffn->routed(il, Tf, nx, cd.ids, cd.rw, cd.moe, st, err)) return fail(err);
                 } else {

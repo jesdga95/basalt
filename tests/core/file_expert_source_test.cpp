@@ -9,6 +9,7 @@
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <cuda_runtime.h>
@@ -566,13 +567,17 @@ void test_host_memory() {
         return host_available_memory(m, mi, cg, root);
     };
     // no cgroup line at all: MemAvailable alone
-    require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "no cgroup: MemAvailable alone");
+    require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull &&
+                m.host_available == 100 * GiB && m.host_pinnable == 100 * GiB && m.cgroup_available == ~0ull,
+            "no cgroup: MemAvailable alone");
     // v2, a 48 GiB limit with 16 GiB charged, 4 GiB of it clean cache
     put("fs/cgroup.controllers", "memory\n");
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");
     put("fs/box/memory.current", std::to_string(16 * GiB) + "\n");
     put("fs/box/memory.stat", "inactive_file " + std::to_string(4 * GiB) + "\nfile_dirty 0\nfile_writeback 0\n");
-    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB, "v2 limit");
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.cgroup_limit == 48 * GiB &&
+                m.host_available == 100 * GiB && m.host_pinnable == 100 * GiB && m.cgroup_available == m.available,
+            "v2 limit");
     put("fs/box/memory.max", "max\n");
     require(probe("0::/box\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v2 max");
     put("fs/box/memory.max", "48G\n");
@@ -613,11 +618,23 @@ void test_host_memory() {
     require(!probe("0::/box\n") && m.free == 90 * GiB && m.cma_free == 13 * GiB,
             "a malformed cgroup file keeps the meminfo figures");
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");   // the v2 group above, its limit back
-    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available,
+    require(probe("0::/box\n") && m.available == 36 * GiB - 48 * GiB / 64 && m.pinnable == m.available &&
+                m.host_available == 100 * GiB && m.host_pinnable == 87 * GiB && m.cgroup_available == m.available,
             "a cgroup room below the pinnable RAM caps it");
     put("fs/box/memory.max", std::to_string(112 * GiB) + "\n");   // a room between the pinnable and available RAM
-    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB,
+    require(probe("0::/box\n") && m.available == 100 * GiB - 112 * GiB / 64 && m.pinnable == 87 * GiB &&
+                m.host_pinnable == 87 * GiB && m.cgroup_available == m.available,
             "a cgroup room above the pinnable RAM keeps CmaFree out");
+    // cgroup v2 ceiling with a large host reserve: MemAvailable 115 GiB, memory.max 72 GiB, memory.current 0.5 GiB
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 120586240 kB\n");
+    put("fs/box/memory.max", std::to_string(72 * GiB) + "\n");
+    put("fs/box/memory.current", std::to_string(GiB / 2) + "\n");
+    put("fs/box/memory.stat", "inactive_file 0\nfile_dirty 0\nfile_writeback 0\n");
+    require(probe("0::/box\n") && m.available == 72 * GiB - GiB / 2 && m.host_available == 115 * GiB &&
+                m.host_pinnable == 115 * GiB && m.cgroup_available == 72 * GiB - GiB / 2 &&
+                ram_usable(m, 32 * GiB, true) == 70 * GiB - GiB / 2 &&
+                effective_ram_reserve(m, 32 * GiB, true) == 2 * GiB,
+            "v2 cgroup reserve applies against host RAM rather than cgroup ceiling");
     put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\nCmaTotal: 20971520 kB\nCmaFree: 2097152 kB\n");
     require(probe("") && m.available == 100 * GiB && m.pinnable == 80 * GiB,
             "the cache in CMA pageblocks counted as pinnable");
@@ -797,6 +814,21 @@ void test_arena_v8_mixed_layout() {
         }
     }
     arena.close();
+    if (!basalt::platform::arena_source_version(files.experts.path).empty()) {
+        const auto backing = (dir.path / "reuse.arena").string();
+        require(arena.open(files, layers, experts, 2, err, backing), "first fill: " + err);
+        require(arena.blob(0, 0)[131072] == 0, "expected unmarked byte");
+        arena.close();
+        require(arena.open(files, layers, experts, 2, err, backing), "reuse: " + err);
+        require(arena.load_gib_per_second() == 0, "a matching arena should skip loading");
+        arena.close();
+        fs::rename(dir.path / "experts.bin", dir.path / "previous.bin");
+        markers.emplace_back(131072, 'Z');   // outside all three sampled regions
+        create_experts(dir.path, total, markers);
+        require(!arena.open(files, layers, experts, 2, err, backing) &&
+                    err.find("shared arena source changed") != std::string::npos,
+                "refuse stale expert bytes after a same-size pack replacement");
+    }
 }
 
 void test_v8_spare_best_fit() {
@@ -894,6 +926,9 @@ void test_v8_spare_best_fit() {
     cache.close();
 }
 
+
+#include "file_expert_source_shared_test.inc"
+
 }  // namespace
 
 int main() {
@@ -913,6 +948,7 @@ int main() {
         test_v8_mixed_layout();
         test_arena_v8_mixed_layout();
         test_v8_spare_best_fit();
+        test_shared_complement_pool();
         std::cout << "file_expert_source_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

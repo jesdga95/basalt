@@ -5,6 +5,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/vram_reserve.hpp"
 #include "models/qwen4exp/cli/kv_batch.hpp"
+#include "models/qwen4exp/cli/options.hpp"
 #include "context.hpp"
 #include "split_budget.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -263,7 +264,7 @@ int sessions(Context& context) {
     // experts' RAM copy and the conversation cache are sized beside it.
     const uint64_t kv_ram_budget = (uint64_t) o.kv_ram_pool_mib << 20;
     if (kv_ram_budget > 0) {
-        if (multi_gpu || o.peer_device >= 1) {
+        if (multi_gpu || o.peer_device >= 1 || (context.tp != nullptr && context.tp->active)) {
             basalt::log::error("basalt generate", "--kv-ram-pool-mib runs on one GPU");
             return 2;
         }
@@ -464,6 +465,7 @@ int sessions(Context& context) {
         if (off != nullptr) {
             basalt::log::warn("basalt generate", "%d slots are off: %s", o.batch, off);
             o.batch = 0;
+            cli::narrow_kv_window_to_sessions(o);   // solo windows must fit the KV sized for the slot run
         }
     }
     if (o.batch > 0) {
@@ -652,8 +654,10 @@ int sessions(Context& context) {
             o.batch = 0;
             slot0_is_solo = false;
             slot0_shared = false;
+            cli::narrow_kv_window_to_sessions(o);   // as above: the one window left fits the KV that was sized
         } else {
             o.batch = fit;
+            cli::narrow_kv_window_to_sessions(o);   // one slot left is the solo window again: it must fit too
             for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session's state, the solo one's included
                 for (int b = 0; b < o.batch; ++b)
                 {
@@ -739,6 +743,8 @@ int sessions(Context& context) {
                          (long long) (mtp_load_u >> 20), (long long) (free_b >> 20));
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
+        // the drafter's rows follow the verify window: a draft carries the window's rows, so the row buffers hold the
+        // window's width (spec, bounded by kVerifySegMaxT); the chain past them stays within kMtpChainMax
         if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, o.spec, *context.reads, err, o.mtp_window)) {
             basalt::log::error("basalt generate", "%s%s (the draft layer's load needs %lld MiB; a smaller "
                                                  "--expert-cache or a larger --vram-reserve-mib leaves it room)",

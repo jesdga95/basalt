@@ -36,10 +36,8 @@ CapturedGraph& CapturedGraph::operator=(CapturedGraph&& o) noexcept {
 }
 
 void CapturedGraph::reset() {
-    // ORDER MATTERS: destroying a graph exec BLOCKS until the launch it is destroying has completed, so
-    // destroying it before the event is harmless but destroying it after a spin that was supposed to observe
-    // completion would silently become the thing that caused it.  A test that destroys the exec first can
-    // wrongly conclude that captured graphs make a doorbell visible and direct launches do not.
+    // Destroying the executable can defer cleanup until outstanding launches complete.
+    // Callers must order reuse of captured buffers independently of graph destruction.
     if (exec_) { cudaGraphExecDestroy(exec_); exec_ = nullptr; }
     if (graph_) { cudaGraphDestroy(graph_); graph_ = nullptr; }
     if (done_) { cudaEventDestroy(done_); done_ = nullptr; }
