@@ -50,6 +50,31 @@ conversion GPU, then rounds blocks of 32 to MXFP4. Dense projections use compute
 the entire source before writing. Budget space for both files; the output can be substantially larger. The
 safetensors-specific `--verify` command does not verify this source format.
 
+The shipped Nano profile includes the MTP layer. Passing it unchanged to a pack without that layer fails
+with `29x512 ... 28x512`. For this geometry, extract the main model's ranked pairs to a **new** profile
+from the repository root, preserving their relative order. Leave the installed profile alone.
+
+```python
+from pathlib import Path
+import struct
+
+source = Path('data/profiles/mistral5-72x512.prof').read_bytes()
+if struct.unpack_from('<5I', source) != (1, 29, 512, 14848, 14848):
+    raise ValueError('unexpected Nano profile header')
+rank = [(i, e) for i, e in struct.iter_unpack('<HH', source[20:20 + 14848 * 4]) if i < 28]
+if len(rank) != 14336 or len(set(rank)) != len(rank) or any(e >= 512 for _, e in rank):
+    raise ValueError('invalid Nano ranking')
+with open('nano-main.prof', 'xb') as out:
+    out.write(struct.pack('<5I', 1, 28, 512, len(rank), len(rank)))
+    out.writelines(struct.pack('<HH', i, e) for i, e in rank)
+```
+
+```sh
+basalt serve nano-import.basalt --spec 0 --expert-profile "$PWD/nano-main.prof"
+```
+
+### Original release pack layout
+
 - Routed experts: MXFP4 as released (the release's E2M1 values and power-of-two scales, packed bit-exact), each expert
   one blob of its up rows and its down rows (no gate).
 - Projections the release stores with power-of-two scales per 32 values (attention, shared experts, dense MLPs, the
