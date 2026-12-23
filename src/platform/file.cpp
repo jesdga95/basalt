@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <string>
 #include <system_error>
+#include <thread>
 
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
@@ -29,6 +30,12 @@
 #endif
 
 namespace basalt::platform {
+
+namespace {
+thread_local int g_lock_err = 0;  // the reason of this thread's last failed lock attempt
+}  // namespace
+
+int lock_errno() { return g_lock_err; }
 
 #if defined(_WIN32)
 // --------------------------------------------------------------------------------------------- Windows
@@ -307,9 +314,10 @@ bool lock_file_with(const std::string& path, FileLock& out, DWORD flags) {
     const HANDLE h = CreateFileW(to_wide_path(path).c_str(), GENERIC_READ | GENERIC_WRITE,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
                                  FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    if (h == INVALID_HANDLE_VALUE) { g_lock_err = (int) GetLastError(); return false; }
     OVERLAPPED ov{};
     if (!LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | flags, 0, MAXDWORD, MAXDWORD, &ov)) {
+        g_lock_err = (int) GetLastError();
         CloseHandle(h);
         return false;
     }
@@ -324,6 +332,16 @@ bool lock_file(const std::string& path, FileLock& out) {
 
 bool try_lock_file(const std::string& path, FileLock& out) {
     return lock_file_with(path, out, LOCKFILE_FAIL_IMMEDIATELY);
+}
+
+bool lock_file_within(const std::string& path, int64_t wait_ms, FileLock& out) {
+    if (try_lock_file(path, out)) return true;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    while (std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (try_lock_file(path, out)) return true;
+    }
+    return false;
 }
 
 void unlock_file(FileLock& lock) {
@@ -470,12 +488,13 @@ std::string fs_name(const std::filesystem::path& p) { return p.filename().string
 namespace {
 bool lock_file_with(const std::string& path, FileLock& out, int flags) {
     const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd < 0) return false;
+    if (fd < 0) { g_lock_err = errno; return false; }
     // flock locks the open file description: a second open in the same process waits like another process does
     int r;
     do r = ::flock(fd, LOCK_EX | flags);
     while (r != 0 && errno == EINTR);
     if (r != 0) {
+        g_lock_err = errno;
         ::close(fd);
         return false;
     }
@@ -490,6 +509,16 @@ bool lock_file(const std::string& path, FileLock& out) {
 
 bool try_lock_file(const std::string& path, FileLock& out) {
     return lock_file_with(path, out, LOCK_NB);
+}
+
+bool lock_file_within(const std::string& path, int64_t wait_ms, FileLock& out) {
+    if (try_lock_file(path, out)) return true;
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    while (std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        if (try_lock_file(path, out)) return true;
+    }
+    return false;
 }
 
 void unlock_file(FileLock& lock) {

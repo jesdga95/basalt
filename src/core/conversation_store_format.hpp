@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <string>
@@ -33,6 +34,10 @@ constexpr int64_t kRefreshEvery = 1;       // seconds between looks at what othe
 const char* const kShared = ".shared";
 const char* const kLockName = ".shared/lock";      // held by what removes or places files in the directory
 const char* const kWriterName = ".shared/writer";  // held by the process that writes a conversation
+// The serving threads take these locks with a bound: a holder that does not let go costs a dropped write or an
+// unlocked pass (the fallbacks below already are), never the request loop that waited for it.
+constexpr int64_t kDirLockWaitMs = 10000;     // the directory lock: a pass over the listing waits this long
+constexpr int64_t kWriterLockWaitMs = 30000;  // the writer lock: one conversation write at a time
 constexpr int64_t kLiveSlack = 4096;       // a live end at most this far past the last checkpoint is stored as of it
 constexpr uint32_t kLive = 0xFFFFFFFFu;
 const char* const kExt = ".bcs";
@@ -275,8 +280,9 @@ class ConversationStore::DirLock {
 public:
     explicit DirLock(ConversationStore& st) : st_(st) {
         if (st_.dir_lock_depth_++ == 0 &&
-            !basalt::platform::lock_file(st_.dir_ + "/" + kLockName, st_.dir_lock_))
-            basalt::log::warn("basalt serve", "conversation cache: cannot lock %s/%s", st_.dir_.c_str(), kLockName);
+            !basalt::platform::lock_file_within(st_.dir_ + "/" + kLockName, kDirLockWaitMs, st_.dir_lock_))
+            basalt::log::warn("basalt serve", "conversation cache: cannot lock %s/%s: %s", st_.dir_.c_str(),
+                              kLockName, std::strerror(basalt::platform::lock_errno()));
     }
     ~DirLock() {
         if (--st_.dir_lock_depth_ == 0) basalt::platform::unlock_file(st_.dir_lock_);

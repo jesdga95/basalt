@@ -167,6 +167,13 @@ bool lock_file(const std::string& path, FileLock& out);
 /// Takes the lock on `path` if nobody holds it. False when another holder has it (or the file cannot be opened):
 /// how a process tells whether the one that took a lock file is still there.
 bool try_lock_file(const std::string& path, FileLock& out);
+/// Takes the lock on `path`, waiting up to `wait_ms` for another holder to let go and giving up after that:
+/// what a serving thread waits a lock with, so one holder that does not let go costs a dropped write,
+/// never the thread that waited.
+bool lock_file_within(const std::string& path, int64_t wait_ms, FileLock& out);
+/// The errno (Windows: the last error code) of this thread's last failed lock_file, try_lock_file or
+/// lock_file_within; 0 when none failed.
+int lock_errno();
 /// Lets go of a lock `lock_file` took; a lock not held is left alone.
 void unlock_file(FileLock& lock);
 

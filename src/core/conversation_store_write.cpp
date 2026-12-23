@@ -497,8 +497,11 @@ bool ConversationStore::write_job(Job& job, const ConversationSource& img, uint6
     // removes a file this one finds there.
     {
         basalt::platform::FileLock taken;
-        if (!basalt::platform::lock_file(dir_ + "/" + kWriterName, taken)) {
-            error = "cannot lock the conversation store for writing";
+        if (!basalt::platform::lock_file_within(dir_ + "/" + kWriterName, kWriterLockWaitMs, taken)) {
+            char text[256];
+            std::snprintf(text, sizeof text, "cannot lock the conversation store for writing: %s (%lld s waited)",
+                          std::strerror(basalt::platform::lock_errno()), (long long) (kWriterLockWaitMs / 1000));
+            error = text;
             return false;
         }
         std::lock_guard<std::mutex> lk(mu_);
