@@ -54,8 +54,9 @@ WinStats window_stats(const LogBlock& b) {
     for (const auto& v : by) n_all += v.size();
     for (size_t t = 0; t < by.size(); ++t) {
         if (by[t].empty()) continue;
-        std::sort(by[t].begin(), by[t].end());
-        s.verify_ms[t] = by[t][by[t].size() / 2];
+        const auto mid = by[t].begin() + by[t].size() / 2;
+        std::nth_element(by[t].begin(), mid, by[t].end());
+        s.verify_ms[t] = *mid;
         s.share[t] = (double) by[t].size() / (double) std::max<size_t>(n_all, 1);
         s.mix += s.share[t] * s.verify_ms[t];
     }
@@ -316,13 +317,13 @@ std::optional<int> bench_performance(const Options& o, const std::string& work, 
                 results.push_back(std::move(r));
             }
         }
-        std::vector<Nvml::Snap> gpus_end;
-        for (size_t i = 0; i < nvml.count(); ++i) gpus_end.push_back(nvml.snap(i));
+        for (size_t i = 0; i < gpus_start.size(); ++i) {
+            const double before = gpus_start[i].effective_power_limit_w();
+            const double after = nvml.snap(i).effective_power_limit_w();
+            if (before > 0 && after > 0 && before != after)
+                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.10g W -> %.10g W)", i, before, after);
+        }
         eng.stop();
-        for (size_t i = 0; i < gpus_end.size() && i < gpus_start.size(); ++i)
-            if (gpus_end[i].power_limit_w != gpus_start[i].power_limit_w)
-                basalt::log::warn("basalt-bench", "the power limit of GPU %zu changed during the run (%.0f W -> %.0f W)", i,
-                             gpus_start[i].power_limit_w, gpus_end[i].power_limit_w);
         }
         if (failed) return 1;
 

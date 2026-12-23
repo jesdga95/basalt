@@ -2,8 +2,12 @@
 // (every cache's of a position side by side in one range) backed as the conversation grows, its state (one fixed region)
 // with its first position; and the conversation's running state and cells for checkpoints and swap preemption.
 #include "models/mistral5/experts.hpp"
+#include "models/mistral5/kv_ensure.hpp"
 #include "models/mistral5/prompt.hpp"
+#include "models/mistral5/residency.hpp"
 #include "models/mistral5/session_internal.hpp"
+#include "models/mistral5/tp_experts.hpp"
+#include "models/mistral5/tp_worker.hpp"
 
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/device_copy.hpp"
@@ -22,6 +26,7 @@ constexpr int kCellFormat = 0x4d35;   // a conversation image of this model's ce
 }
 
 bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
+    if (m_.tp2()) return ensure_tp2(positions, refused, err);
     refused = false;
     if (positions <= backed_) return true;
     if (positions > m_.context()) {
@@ -39,29 +44,36 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
     }
-    // the card short of room: the tier's grown slots close, then it lends part of its copies, then all of them; what the
-    // cells leave it takes back (a prompt's lend stays until the prompt ends)
+    // the card short of room: the tier's grown slots close, then copies-only tiers lend part or all of their copies;
+    // when expert homes keep nothing lendable, KV growth eats into the soft prompt reserve down to free_floor() rather
+    // than refusing the conversation (what the cells leave, the tier takes back via restore_tier).
     core::ExpertTier* const tier = m_.tier();
-    bool lent = false, shrunk = false;
-    for (int attempt = 0;; ++attempt) {
+    const bool has_homes = tier->main_card_homes() > 0;
+    KvEnsureState st;
+    for (;;) {
         bool short_pool = false;
         std::string e;
         const uint64_t prompt_room = m_.prompt_room();   // read again each attempt: ending the prompt frees its buffers
-        if (pk_.back(positions, pool, stream_, short_pool, e, tier->free_floor() + prompt_room)) break;
+        const uint64_t keep_free = kv_ensure_keep_free(tier->free_floor(), prompt_room, st);
+        if (pk_.back(positions, pool, stream_, short_pool, e, keep_free)) break;
         bool pool_short = false;
         {
             const std::lock_guard<std::mutex> lk(pool.mu);
             pool_short = pk_.growth(positions) > pool.pool.free();
         }
         if (pool_short || !pk_.usable()) {   // the pool is short (refused), or a map failed for another reason than room
-            if ((lent || shrunk) && !prompt_->restore_tier(stream_, err)) return false;
+            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = pool_short;
             err = "the caches cannot grow to " + std::to_string(positions) + " positions: " + e;
             return false;
         }
-        const bool homes_exhausted = shrunk && tier->main_card_homes() > 0;
-        if (tier->frozen() || attempt == 3 || homes_exhausted) {
-            if ((lent || shrunk) && !prompt_->restore_tier(stream_, err)) return false;
+        const KvEnsureStep step = kv_ensure_next_step(st, tier->frozen(), has_homes, tier->partial_lend(), prompt_room);
+        if (step == KvEnsureStep::DropPromptRoom) {
+            st.keep_prompt = false;
+            continue;
+        }
+        if (step == KvEnsureStep::Refuse) {
+            if (st.needs_restore() && !prompt_->restore_tier(stream_, err)) return false;
             refused = true;
             size_t fr = 0, tot = 0;
             if (core::gpu_mem_info(&fr, &tot) != cudaSuccess) (void) cudaGetLastError();
@@ -71,23 +83,25 @@ bool Session::ensure(int64_t positions, bool& refused, std::string& err) {
             return false;
         }
         if (!prompt_end(err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
-        if (attempt == 0) {
+        if (step == KvEnsureStep::Shrink) {
             tier->shrink();
-            shrunk = true;
-        } else if (attempt == 1 && tier->partial_lend() && tier->lend(pk_.growth(positions) + prompt_room)) {
-            lent = true;
+            st.shrunk = true;
+            st.attempt = 1;
+        } else if (step == KvEnsureStep::PartialLend && tier->lend(pk_.growth(positions) + (st.keep_prompt ? prompt_room : 0))) {
+            st.lent = true;
+            st.attempt = 2;
         } else {
             std::string r;
-            if (lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
+            if (st.lent && !tier->reclaim(r)) basalt::log::warn("basalt mistral5", "the expert tier: %s", r.c_str());
             tier->lend_all();
-            lent = true;
-            attempt = 2;
+            st.lent = true;
+            st.attempt = 3;
         }
         tier->settle();   // the slots given up are unmapped once their experts' copies landed
         if (!m_.experts()->prompt_begin(stream_, err) || cudaStreamSynchronize(stream_) != cudaSuccess) return false;
     }
     backed_ = positions;
-    return (!lent && !shrunk) || prompt_->restore_tier(stream_, err);
+    return !st.needs_restore() || prompt_->restore_tier(stream_, err);
 }
 
 model::Result Session::ensured(int64_t positions) {
@@ -100,7 +114,39 @@ model::Result Session::ensured(int64_t positions) {
 model::Result Session::kv_back(int64_t positions) { return ensured(positions); }
 
 uint64_t Session::kv_room_wanted(int64_t positions) {
-    if (prompt_->began()) return 0;
+    if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return 0;
+    if (m_.tp2()) {
+        TpExpertStore* const ex = m_.tp_experts();
+        if (!ex) return 0;
+        const auto net_grow = [](uint64_t g, uint64_t held) { return g > held ? g - held : 0; };
+        size_t fr[2] = {}, tot[2] = {};
+        bool ok[2] = {};
+        m_.tp_worker().run_pair(
+            [&] {
+                const core::OnDevice on(m_.device(0));
+                ok[0] = core::gpu_mem_info(&fr[0], &tot[0]) == cudaSuccess;
+                if (!ok[0]) cudaGetLastError();
+            },
+            [&] {
+                ok[1] = core::gpu_mem_info(&fr[1], &tot[1]) == cudaSuccess;
+                if (!ok[1]) cudaGetLastError();
+            });
+        if (!ok[0] || !ok[1]) return 0;
+        // Held reservoir floor pages serve growth without allocating new device VRAM.
+        const uint64_t grow0 = positions > backed_ ? net_grow(pk_.growth(positions), m_.kv_pool(0).reservoir.free_bytes()) : 0;
+        const uint64_t grow1 = positions > backed_ ? net_grow(r1_.pk.growth(positions), m_.kv_pool(1).reservoir.free_bytes()) : 0;
+        const uint64_t after0 = fr[0] > grow0 ? fr[0] - grow0 : 0;
+        const uint64_t after1 = fr[1] > grow1 ? fr[1] - grow1 : 0;
+        if (const uint64_t closed = ex->closed_wanted(after0, after1); closed > 0) return closed;
+        if (!ex->frozen()) {
+            const uint64_t fl = ex->free_floor();
+            uint64_t need = 0;
+            if (grow0 > 0 && fr[0] < fl + grow0) need = std::max(need, fl + grow0 - fr[0]);
+            if (grow1 > 0 && fr[1] < fl + grow1) need = std::max(need, fl + grow1 - fr[1]);
+            if (need > 0) return need;
+        }
+        return 0;
+    }
     core::ExpertTier* const t = m_.tier();
     if (!t) return 0;
     const core::OnDevice on(m_.device());
@@ -117,6 +163,14 @@ uint64_t Session::kv_room_wanted(int64_t positions) {
 }
 
 void Session::kv_trim(int64_t positions) {
+    if (m_.tp2()) {
+        kv_trim_tp2(positions);
+        return;
+    }
+    if (m_.vram_loan()) {
+        if (positions <= 0) stale_ = false;
+        return;   // keep the backing promised to this slot for the duration of the loan
+    }
     positions = std::max<int64_t>(positions, 0);
     if (positions >= backed_) return;
     cudaStreamSynchronize(stream_);
@@ -125,8 +179,72 @@ void Session::kv_trim(int64_t positions) {
     if (positions == 0) stale_ = false;   // the conversation left the card: the next starts at 0 or is restored
 }
 
+bool Session::evict_graphs(int64_t keep_keys) {
+    const core::OnDevice on(m_.device());
+    bool removed = false;
+    if (keep_keys < 0) {
+        removed = !graphs_.empty() || !ds_.graphs.empty();
+        graphs_.clear();
+        ds_.graphs.clear();
+        nocapture_.clear();
+    } else {
+        for (auto it = graphs_.begin(); it != graphs_.end();) {
+            if (single_window_graph_keys(it->first) != keep_keys) {
+                it = graphs_.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = ds_.graphs.begin(); it != ds_.graphs.end();) {
+            if (draft_graph_keys(it->first) != keep_keys) {
+                it = ds_.graphs.erase(it);
+                removed = true;
+            } else {
+                ++it;
+            }
+        }
+        if (removed) nocapture_.clear();
+    }
+    if (removed) (void) cudaDeviceGraphMemTrim(m_.device());
+    return removed;
+}
+
 void Session::kv_room_take() {
-    if (prompt_->began()) return;
+    if (m_.tp2() ? tp_prompt_->began() : prompt_->began()) return;
+    if (m_.tp2()) {
+        TpExpertStore* const ex = m_.tp_experts();
+        if (!ex || ex->closed_wanted(0, 0) == 0) return;
+        size_t fr[2] = {}, tot[2] = {};
+        bool ok[2] = {};
+        m_.tp_worker().run_pair(
+            [&] {
+                const core::OnDevice on(m_.device(0));
+                ok[0] = core::gpu_mem_info(&fr[0], &tot[0]) == cudaSuccess;
+                if (!ok[0]) cudaGetLastError();
+            },
+            [&] {
+                ok[1] = core::gpu_mem_info(&fr[1], &tot[1]) == cudaSuccess;
+                if (!ok[1]) cudaGetLastError();
+            });
+        if (!ok[0] || !ok[1] || (fr[0] <= ex->free_floor() && fr[1] <= ex->free_floor())) return;
+        m_.tp_worker().run_pair(
+            [&] { const core::OnDevice on(m_.device(0)); cudaDeviceSynchronize(); },
+            [&] { cudaDeviceSynchronize(); });
+        const uint64_t before = ex->gpu_bytes(-1);
+        std::string r, e;
+        if (!ex->reclaim(m_.tp_worker(), r, true)) {
+            basalt::log::warn("basalt mistral5", "the tensor pair's expert copies stay closed: %s", r.c_str());
+        } else if (ex->gpu_bytes(-1) != before) {
+            if (!ex->prompt_begin(stream_, r1_.stream, m_.tp_worker(), e))
+                basalt::log::warn("basalt mistral5", "the tensor pair's expert tables after a reclaim: %s", e.c_str());
+            else
+                m_.tp_worker().run_pair(
+                    [&] { const core::OnDevice on(m_.device(0)); cudaStreamSynchronize(stream_); },
+                    [&] { cudaStreamSynchronize(r1_.stream); });
+        }
+        return;
+    }
     core::ExpertTier* const t = m_.tier();
     if (!t || !m_.experts() || t->closed_wanted(0) == 0) return;
     const core::OnDevice on(m_.device());
@@ -137,18 +255,47 @@ void Session::kv_room_take() {
 
 std::string Session::kv_pool_line() const {
     char line[200];
+    if (m_.tp2()) {
+        const core::KvPool& p0 = m_.kv_pool(0).pool;
+        const core::KvPool& p1 = m_.kv_pool(1).pool;
+        std::snprintf(line, sizeof line, "KV pool %.0f/%.0f of %.0f/%.0f MiB free, this slot backs %.0f/%.0f MiB",
+                      (double) p0.free() / 1048576.0, (double) p1.free() / 1048576.0,
+                      (double) p0.budget() / 1048576.0, (double) p1.budget() / 1048576.0,
+                      (double) pk_.backing() / 1048576.0, (double) r1_.pk.backing() / 1048576.0);
+        return line;
+    }
     const core::KvPool& p = m_.kv_pool().pool;
     std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %.0f MiB", (double) p.free() / 1048576.0,
                   (double) p.budget() / 1048576.0, (double) pk_.backing() / 1048576.0);
     return line;
 }
 
-// The cells and the state are all on the main card (a second card holds experts only), so the INFO cards= line and
-// basalt_gpu_memory_part_bytes{part="kv"} carry what the slot maps: an idle slot's cached conversation too, which
-// basalt_kv_cache_used_tokens leaves out.
-std::vector<Session::CardKv> Session::kv_by_card() const { return {{m_.device(), pk_.backing()}}; }
+int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
+    if (pk_.empty()) return -1;
+    if (positions > m_.context()) return 0;
+    const auto* other = dynamic_cast<const Session*>(&freed);
+    if (!other || &other->m_ != &m_) return -1;
+    const int first = pk_.fits_after(positions, m_.kv_pool(), other->pk_);
+    if (!m_.tp2() || first == 0) return first;
+    if (r1_.pk.empty()) return -1;
+    return kv_pair_fits_after(first, r1_.pk.fits_after(positions, m_.kv_pool(1), other->r1_.pk));
+}
+
+// The cells and the state are all on the main card (a peer card holds experts only; a tensor pair holds the same cells on
+// each card), so the INFO cards= line and basalt_gpu_memory_part_bytes{part="kv"} carry what the slot maps: an idle slot's
+// cached conversation too, which basalt_kv_cache_used_tokens leaves out.
+std::vector<Session::CardKv> Session::kv_by_card() const {
+    if (m_.tp2()) return {{m_.device(0), pk_.backing()}, {m_.device(1), r1_.pk.backing()}};
+    return {{m_.device(), pk_.backing()}};
+}
 
 std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
+    if (m_.tp2()) {
+        std::vector<CardKv> out;
+        if (const uint64_t h0 = m_.kv_pool(0).reservoir.free_bytes(); h0 > 0) out.push_back({m_.device(0), h0});
+        if (const uint64_t h1 = m_.kv_pool(1).reservoir.free_bytes(); h1 > 0) out.push_back({m_.device(1), h1});
+        return out;
+    }
     const uint64_t held = m_.kv_pool().reservoir.free_bytes();
     if (held == 0) return {};
     return {{m_.device(), held}};
@@ -159,7 +306,8 @@ std::vector<Session::CardKv> Session::kv_unmapped_by_card() const {
 // kept rows.
 size_t Session::running_bytes() const {
     const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
-    return gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
+    const size_t one = gs_floats_ * 4 + conv + (m_.mtp() ? (size_t) g_.n_embd * 4 : 0);
+    return m_.tp2() ? 4 + 2 * one : one;   // a tensor pair: its 4-byte head, then each card's half of the heads
 }
 
 model::Result Session::running_state(int64_t pos, bool save, core::RunningState& st) {
@@ -171,20 +319,32 @@ model::Result Session::running_state(int64_t pos, bool save, core::RunningState&
     } else if (model::Result r = ensured(std::max<int64_t>(backed_, std::max<int64_t>(pos, 1))); !r.ok()) {
         return r;
     }
+    const size_t conv = (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4;
     st.regions.push_back({gs_, gs_floats_ * 4});
-    st.regions.push_back({gconv_, (size_t) g_.gdp_layers() * (g_.gdp.conv - 1) * g_.gdp.conv_cols() * 4});
+    st.regions.push_back({gconv_, conv});
     if (m_.mtp()) st.regions.push_back({h_last_, (size_t) g_.n_embd * 4});
     st.stream = stream_;
+    if (m_.tp2()) {
+        st.head = {'T', 'P', '2', 1};
+        st.peer_regions.push_back({r1_.gs, gs_floats_ * 4});
+        st.peer_regions.push_back({r1_.gconv, conv});
+        if (m_.mtp()) st.peer_regions.push_back({r1_.h_last, (size_t) g_.n_embd * 4});
+        st.peer_stream = r1_.stream;
+        st.peer_device = m_.device(1);
+    }
     return {};
 }
 
-model::Result Session::running_restored(int64_t pos, const uint8_t*) {
+model::Result Session::running_restored(int64_t pos, const uint8_t* head) {
     if (pos < 0) return {model::Status::Error, "mistral5: a negative restored position"};
+    if (m_.tp2() && (!head || head[0] != 'T' || head[1] != 'P' || head[2] != '2' || head[3] != 1))
+        return {model::Status::Error, "mistral5: the checkpoint is not a tensor pair's running state"};
     hist_.resize((size_t) std::min<int64_t>(pos, (int64_t) hist_.size()));
     win_pos_ = pos;
     win_rows_ = 0;
     mtp_next_ = m_.mtp() && pos > 0 ? pos - 1 : 0;
     head_rows_ = 0;
+    head_full_ = true;
     stale_ = false;
     return {};
 }
@@ -214,8 +374,18 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         return {model::Status::Error, "mistral5: a parked conversation has other cells"};
     if (model::Result r = ensured(std::max<int64_t>(positions, 1)); !r.ok()) return r;
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return {model::Status::Error, "mistral5: the session stream failed"};
+    if (m_.tp2()) {
+        bool ok1 = false;
+        m_.tp_worker().run([&] { ok1 = cudaStreamSynchronize(r1_.stream) == cudaSuccess; });
+        if (!ok1) return {model::Status::Error, "mistral5: the second card's stream failed"};
+    }
+    // a tensor pair keeps the same cells on both cards
     if (!kv[0].k.visit(0, (size_t) positions * (size_t) cs_, [&](const uint8_t* p, size_t n, size_t at) {
-            return core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
+            if (core::device_copy(cells_ + at, p, n, cudaMemcpyHostToDevice) != cudaSuccess) return false;
+            if (!m_.tp2()) return true;
+            bool ok1 = false;
+            m_.tp_worker().run([&] { ok1 = core::device_copy(r1_.cells + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess; });
+            return ok1;
         }))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
     return {};
