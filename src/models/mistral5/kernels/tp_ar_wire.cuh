@@ -12,10 +12,15 @@
 //              no signal, and a row waits for its own words only;
 //   host link  W floats in the peer's FP32 slot, then the exchange's signal.
 //
-// A failed wait: every thread leaves its wait by itself, the row's threads agree before the row's first store, and a row
-// with a value missing stores nothing at all. The host drops the window and resets the pair (tp_sync_recover). On the host
-// link one signal covers the whole row, so the row agrees at the barrier after the wait and its stores overlap the norm;
-// a row of words agrees at the norm's barrier.
+// A failed wait: every thread leaves its wait by itself, the row's threads agree on it, and a row with a value missing
+// leaves every output as it was. The host drops the window and resets the pair (tp_sync_recover).
+//   host link  one signal covers the row, so it agrees at the barrier after the wait, before any store;
+//   P2P        the streams are stored early, while other words are on the way. A thread whose own word came stores its new
+//              stream values at once; a thread whose word did not come stores nothing, so no value made of an empty word
+//              reaches memory. The row agrees at the norm's barrier. If it failed, the threads that stored put the old
+//              bits back before the kernel ends. The reads and their Q8_1 copies are stored only after the row agreed.
+//              Until then a failing row's streams are part new: nothing may read them before this kernel ends (a
+//              dependent kernel waits for that in pdl_wait).
 #pragma once
 
 #include "basalt/kernels/pdl.hpp"
@@ -165,36 +170,28 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         peer = ld_cg_v4_f32(reinterpret_cast<const float4*>(sa.my_recv + vec) + tid);
     }
 
+    // xv keeps the old values: over P2P they are what a failing row gets back.
     u = pair_sum(sa.rank, u, peer);
+    float4 ov[2] = {make_float4(0.f, 0.f, 0.f, 0.f), make_float4(0.f, 0.f, 0.f, 0.f)};
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) {
-        xv[s].x = xv[s].x * ret[s] + u.x * wr[s];
-        xv[s].y = xv[s].y * ret[s] + u.y * wr[s];
-        xv[s].z = xv[s].z * ret[s] + u.z * wr[s];
-        xv[s].w = xv[s].w * ret[s] + u.w * wr[s];
-        if constexpr (!kWords) xr[(size_t) s * nv + tid] = xv[s];
-    }
-
-    float4 ov[2];
-    float ss[2] = {0.f, 0.f};
+        float4 x;
+        x.x = xv[s].x * ret[s] + u.x * wr[s];
+        x.y = xv[s].y * ret[s] + u.y * wr[s];
+        x.z = xv[s].z * ret[s] + u.z * wr[s];
+        x.w = xv[s].w * ret[s] + u.w * wr[s];
+        if (!kWords || !failed) xr[(size_t) s * nv + tid] = x;   // never a value made of a word that did not come
 #pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        if (j < a.reads) {
-            float4 t = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-            for (int s = 0; s < kStreams; ++s) {
-                t.x += f[j][s] * xv[s].x;
-                t.y += f[j][s] * xv[s].y;
-                t.z += f[j][s] * xv[s].z;
-                t.w += f[j][s] * xv[s].w;
-            }
-            ov[j] = t;
-            ss[j] = sq4(t);
-        } else {
-            ov[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int j = 0; j < 2; ++j) {
+            if (j >= a.reads) break;
+            ov[j].x += f[j][s] * x.x;
+            ov[j].y += f[j][s] * x.y;
+            ov[j].z += f[j][s] * x.z;
+            ov[j].w += f[j][s] * x.w;
         }
     }
     if (a.reads > 0) {
+        float ss[2] = {sq4(ov[0]), sq4(ov[1])};
 #pragma unroll
         for (int o = 16; o; o >>= 1) {
             ss[0] += __shfl_xor_sync(0xffffffffu, ss[0], o);
@@ -202,14 +199,19 @@ __global__ void __launch_bounds__(1024) tp_ar_stream_step_kernel(const TpStepArg
         }
         if ((tid & 31) == 0) part[tid >> 5] = make_float2(ss[0], ss[1]);
     }
-    if constexpr (kWords) {   // the norm's barrier also settles the wait: the first store to global memory is below it
-        if (__syncthreads_or(failed)) return;
+    if constexpr (kWords) {
+        if (__syncthreads_or(failed)) {   // some word of the row is missing: undo the stores above, then leave
+            if (!failed) {
 #pragma unroll
-        for (int s = 0; s < kStreams; ++s) xr[(size_t) s * nv + tid] = xv[s];
-    } else if (a.reads > 0) {
+                for (int s = 0; s < kStreams; ++s) xr[(size_t) s * nv + tid] = xv[s];
+            }
+            return;
+        }
+        if (a.reads == 0) return;
+    } else {
+        if (a.reads == 0) return;
         __syncthreads();
     }
-    if (a.reads == 0) return;
     if (tid == 0) {
         float2 t = make_float2(0.f, 0.f);
         const int nw = blockDim.x >> 5;
