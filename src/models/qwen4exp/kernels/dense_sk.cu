@@ -208,11 +208,11 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
     uint8_t* const sb = smem + ST * BM * 128;       // [ST][BN][SPAN], the q8_1 blocks as they are
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, q4 = lane & 3;
     const int wr = warp / WN, wc = warp % WN;
-    const int r0 = blockIdx.x * BM;   // over both matrices (each a multiple of BM rows)
+    const int r0 = (int) blockIdx.y * BM;   // blockIdx.x = token tile, blockIdx.y = row block: tiles sharing weight rows hit L2
     const bool second = r0 >= n0;
     const int row0 = second ? r0 - n0 : r0, n_out = second ? n1 : n0;
     const uint8_t* wm = second ? w1 : w0;
-    const int tok0 = blockIdx.y * BN;
+    const int tok0 = (int) blockIdx.x * BN;
     const uint8_t* wrow = wm + (size_t) row0 * K;
     const int nvalid = min(BN, ncols - tok0);
 
@@ -337,6 +337,21 @@ __global__ void __launch_bounds__(32 * WM * WN) dense_sk_mma_kernel(const uint8_
     }
 }
 
+int dense_sk_sm_count() {
+    static std::atomic<int> sms[64];
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return 1;
+    int n = sms[dev].load(std::memory_order_relaxed);
+    if (n == 0) {
+        int v = 0;
+        (void) cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        n = v > 0 ? v : 1;
+        sms[dev].store(n, std::memory_order_relaxed);
+    }
+    return n;
+}
+
 template <int CH, int BM, int BN, int WM, int WN, int ST>
 void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int bytes = ST * (BM * 128 + BN * 4 * kQ81B);
@@ -349,7 +364,7 @@ void launch_mma(int ncols, const void* w0, float* y0, int n0, const void* w1, fl
         (void) cudaFuncSetAttribute(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
         if (dev >= 0 && dev < kMaxDevices) done[dev].store(true, std::memory_order_release);
     }
-    launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, dim3((unsigned) ((n0 + n1) / BM), (unsigned) ((ncols + BN - 1) / BN)),
+    launch_pdl(dense_sk_mma_kernel<CH, BM, BN, WM, WN, ST>, dim3((unsigned) ((ncols + BN - 1) / BN), (unsigned) ((n0 + n1) / BM)),
                dim3(32 * WM * WN), (size_t) bytes, s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x, ncols);
 }
 
@@ -363,21 +378,31 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int NB = Chain<CH>::NB;
-    // the tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to 32
-    // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
+    // The tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to
+    // 32 columns (its weights read in more CTAs).  Keep BM=128 (1 CTA/SM) when the grid fits in a single wave on the
+    // device's SMs, and switch to higher-occupancy BM=64 schedules when BM=128 would spill into partial tail waves.
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
-    // The MMA path copies q8_1 blocks with cp16z. The smaller tiles need only four-byte alignment.
-    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
+    const int sms = dense_sk_sm_count();
+    // The MMA path copies q8_1 blocks with cp16z (requires 16-byte aligned x) and places row blocks on blockIdx.y
+    // (<= 65535).  Admit medium row counts (>= 32*sms) at ncols 9..32 so devices with enough SMs covered by 32-row
+    // tiles read the weights once instead of repeating 8-column launches.
+    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && rows / 32 <= 65535 &&
+        (rows > 2048 || ncols > 32 || rows >= 32 * sms)) {
         if (rows >= 4096 && by128) {
-            if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-            else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-        } else if (ncols <= 128) {
+            if (ncols <= 32) {
+                if (rows / 128 <= sms) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+                else launch_mma<CH, 64, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            } else {
+                const int tiles64 = (ncols + 63) / 64;
+                if ((rows / 128) * tiles64 <= sms) launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+                else if (ncols <= 64) launch_mma<CH, 64, 64, 4, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+                else launch_mma<CH, 64, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            }
+        } else if (ncols <= 64 || (rows < 2048 && ncols <= 128)) {
             launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-        } else if (rows >= 2048 && by128) {
-            launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         } else {
-            launch_mma<CH, 64, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            launch_mma<CH, 64, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         }
         return;
     }
