@@ -99,7 +99,7 @@ class ServiceThink:
         close_n = 0
         lead = self.dialect.answer_lead if answer_lead is None else answer_lead
         if ended_thinking:
-            if self.dialect.thinks_in_blocks and force:
+            if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
@@ -114,7 +114,7 @@ class ServiceThink:
                 (self.wrap_up_text() or self.dialect.reasoning_close)
 
             def closing(text):
-                if self.dialect.thinks_in_blocks and force:
+                if (self.dialect.thinks_in_blocks or self.dialect.closes_message_for_call) and force:
                     ids = self.tok.encode(text, parse_special=True)
                     return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
                 return [], 0, self.tok.encode(text + (force or lead), parse_special=True)
@@ -149,6 +149,11 @@ class ServiceThink:
                 close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
                 close_n = len(close_ids)
                 extra = close_ids + self.tok.encode(force, parse_special=True)
+            elif self.dialect.closes_message_for_call and parser.state == "header":
+                prefix = parser.message_prefix()
+                close_ids = self.tok.encode(prefix, parse_special=True) if prefix else []
+                close_n = len(close_ids)
+                extra = close_ids + self.tok.encode(force, parse_special=True)
             else:
                 text = "\n" * max(0, self.dialect.call_newlines - (len(tail) - len(tail.rstrip("\n")))) + force
                 extra = self.tok.encode(text, parse_special=True)
@@ -167,9 +172,8 @@ class ServiceThink:
                 allowed = not (isinstance(info, dict) and "context" in info and not info.get("logit_bias"))
             if allowed:
                 ban_ids = self.tok.encode(self.dialect.reasoning_ban, parse_special=True)
-                if ban_ids:
-                    bias = dict(sampling.get(BIAS_KEY) or {})
-                    for token_id in ban_ids:
-                        bias[token_id] = -100.0
-                    sampling = {**sampling, BIAS_KEY: bias}
+                if len(ban_ids) == 1:
+                    bias = dict((sampling or {}).get(BIAS_KEY) or {})
+                    bias[ban_ids[0]] = -100.0
+                    sampling = {**(sampling or {}), BIAS_KEY: bias}
         return sampling

@@ -47,9 +47,12 @@ inline int64_t first_media_pad(const Token* ids, int64_t n, int64_t image_pad, i
 /// at any length: a prompt token may span held ids and the other way, but an id without bytes meets only its
 /// equal at a token boundary on both sides.
 template <class Bytes>
-HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
+HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes,
+                   int64_t* shared = nullptr) {
+    if (shared) *shared = 0;
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
+    if (shared) *shared = k;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
     if (!respell || k == 0) return {};
     int64_t i = k, j = k;
@@ -134,11 +137,10 @@ inline int64_t shared_start(const int32_t* a, int64_t an, const int32_t* b, int6
 }
 
 /// Whether a respelled held prefix introduces a configured media pad token past the shared prefix.
-inline bool respell_introduces_pad(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h,
-                                   const HeldMeet& meet, int64_t image_pad, int64_t video_pad) {
+inline bool respell_introduces_pad(const int32_t* held, int64_t shared, const HeldMeet& meet,
+                                   int64_t image_pad, int64_t video_pad) {
     if (!meet.respelled() || (image_pad < 0 && video_pad < 0)) return false;
-    const int64_t k = shared_start(prompt, n, held, h);
-    for (int64_t i = k; i < meet.held; ++i)
+    for (int64_t i = shared; i < meet.held; ++i)
         if (is_media_pad((int64_t) held[i], image_pad, video_pad)) return true;
     return false;
 }

@@ -155,16 +155,16 @@ int main() {
         h.req.respell_prompt();
         CHECK(h.req.n == 6);
     }
-    {   // GENI growth before first image: respell applies, shifts req_imgs preserving hashes, and notifies shift_media.
-        Harness h({10, 11, 3, 4, 5, 6}, 7);
+    {   // A longer spelling before the first image shifts both image positions and preserves their hashes.
+        Harness h({10, 11, 3, 4, 5, 4, 6}, 8);
         h.opts.image_pad_id = 4;
         h.req.geni = true;
-        h.rt.req_imgs = {{3, 42}};
+        h.rt.req_imgs = {{3, 42}, {5, 43}};
         h.rt.live = {10, 11, 1, 2};
         h.req.respell_prompt();
-        CHECK(h.req.n == 7);
-        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5, 6}));
-        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}}));
+        CHECK(h.req.n == 8);
+        CHECK(h.rt.cur == std::vector<int64_t>({10, 11, 1, 2, 4, 5, 4, 6}));
+        CHECK(h.rt.req_imgs == std::vector<ImgKey>({{4, 42}, {6, 43}}));
         CHECK(h.req.shift_calls == 1 && h.req.shift_delta == 1);
     }
     {   // GENI shrink before first image: req_imgs shifts back by -1, hash preserved.

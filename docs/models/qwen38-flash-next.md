@@ -71,6 +71,14 @@ On when the pack has the MTP drafter. `--spec N` sets the window (default 8: the
 plain decoding's ([precision](../precision/qwen38-flash-next.md#drafting-does-not-change-output)). Structured output drafts best
 and prose least.
 
+With the default eight-row MTP window and multiple server slots, a single active request can use idle verification
+rows for a complete repeating series during greedy, unconstrained decoding. On one GPU, the request needs
+sustained high acceptance and time for the adaptive cache to learn its experts. In peer mode, the adaptive
+tiers need earlier traffic to warm up. A request that starts with cold tiers keeps the ordinary window.
+Once warm, they can serve the first complete proposal from a request that has run alone. After a shared
+round, the remaining request has to sustain high acceptance on its own.
+The engine captures the wider graph on demand, and the neural draft window stays at eight rows.
+
 ## Parallel slots
 
 Slots come from the elastic KV: one request runs at a time unless `--max-running N` asks for up to 64

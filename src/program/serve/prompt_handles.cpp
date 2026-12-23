@@ -1,5 +1,6 @@
 // src/program/serve/prompt_handles.cpp - prompts held by handle, and what the idle slots hold of them (the slots).
 #include "prefix_anchor.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -28,8 +29,7 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         if (media && first_media >= 0 && himgs.empty() && text_tokenizer_note.empty() && match < n - 1) {
             const HeldMeet m = meet_held(prompt.data(), n, h->data(), (int64_t) h->size(), true, bytes);
             if (respell_before_media(m, first_media) &&
-                !respell_introduces_pad(prompt.data(), n, h->data(), (int64_t) h->size(), m,
-                                        o.image_pad_id, o.video_pad_id))
+                !respell_introduces_pad(h->data(), shared, m, o.image_pad_id, o.video_pad_id))
                 match = std::max(match, std::min(m.held, n - 1));
         }
         // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
@@ -38,6 +38,9 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         const auto& cks = solo0 ? checks : bs[b].checks;
         for (const ConvCheckpoint& c : cks) {
             const int64_t cl = (int64_t) c.ids.size();
+            // a prompt that parts from the conversation inside a message is another version of it: where its start can be
+            // copied into another slot, it names this one no more than a shared system prompt does, and both are kept
+            if (is_stride(c) && checkpoint_copies((int) b, cl)) continue;
             if (cl > match && cl <= shared && cl < n &&
                 basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
                 match = cl;

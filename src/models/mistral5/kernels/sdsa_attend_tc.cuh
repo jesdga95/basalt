@@ -39,6 +39,10 @@ __device__ __forceinline__ float tc_exp2(float x) {
     asm volatile("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
     return r;
 }
+// A tile far below the running softmax maximum can still have a tiny nonzero weight. Bound the
+// reciprocal so even 448 / amax is finite and multiplying a zero lane cannot produce a NaN.
+constexpr float kTcMinAmax = 0x1p-119f;
+
 __device__ __forceinline__ float tc_rcp(float x) {
     float r;
     asm volatile("rcp.approx.ftz.f32 %0, %1;\n" : "=f"(r) : "f"(x));
@@ -229,14 +233,14 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                 const float a0 = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
                 const float amax0 = tc_red_max<32>(a0);
                 const float qs0 = amax0 / kQMax;
-                const float inv0 = amax0 > 0.f ? (kQMax / amax0) : 0.f;
+                const float inv0 = kQMax / fmaxf(amax0, kTcMinAmax);
                 float4 dq0, dq1;
                 tc_quant_q4<F>(v, inv0, p_hi, dq0, qs0);
                 const float4 rem = make_float4(v.x - dq0.x, v.y - dq0.y, v.z - dq0.z, v.w - dq0.w);
                 const float a1 = fmaxf(fmaxf(fabsf(rem.x), fabsf(rem.y)), fmaxf(fabsf(rem.z), fabsf(rem.w)));
                 const float amax1 = tc_red_max<32>(a1);
                 const float qs1 = amax1 / kQMax;
-                const float inv1 = amax1 > 0.f ? (kQMax / amax1) : 0.f;
+                const float inv1 = kQMax / fmaxf(amax1, kTcMinAmax);
                 tc_quant_q4<F>(rem, inv1, p_lo, dq1, qs1);
                 if (lane == 0) {
                     sm.qs_hi[gp][h] = qs0 * scale_log2;
@@ -369,8 +373,8 @@ __device__ void attend_rows_tc_impl(const float* __restrict__ qr, int heads, flo
                 const float w11 = pv1 * sm.sc[sm_kp + 1][3];
                 const float pm0 = tc_red_max<16>(fmaxf(fabsf(w00), fabsf(w01)));
                 const float pm1 = tc_red_max<16>(fmaxf(fabsf(w10), fabsf(w11)));
-                const float inv0 = pm0 > 0.f ? (kPMax * tc_rcp(pm0)) : 0.f;
-                const float inv1 = pm1 > 0.f ? (kPMax * tc_rcp(pm1)) : 0.f;
+                const float inv0 = kPMax * tc_rcp(fmaxf(pm0, kTcMinAmax));
+                const float inv1 = kPMax * tc_rcp(fmaxf(pm1, kTcMinAmax));
                 uint8_t h00, l00, h01, l01, h10, l10, h11, l11;
                 tc_quant_p1<F>(w00, inv0, h00, l00);
                 tc_quant_p1<F>(w01, inv0, h01, l01);
@@ -512,14 +516,14 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
         for (int gp = 0; gp < 2; ++gp) {
             const float4 v = *reinterpret_cast<const float4*>(qr + (size_t) warp * kTcD + gp * 128 + lane * 4);
             const float amax0 = tc_red_max<32>(fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
-            const float qs0 = amax0 / kQMax, inv0 = amax0 > 0.f ? (kQMax / amax0) : 0.f;
+            const float qs0 = amax0 / kQMax, inv0 = kQMax / fmaxf(amax0, kTcMinAmax);
             uint32_t p_hi, p_lo;
             float4 dq0, dq1;
             tc_quant_q4<F>(v, inv0, p_hi, dq0, qs0);
             const float4 rem = make_float4(v.x - dq0.x, v.y - dq0.y, v.z - dq0.z, v.w - dq0.w);
             const float amax1 =
                 tc_red_max<32>(fmaxf(fmaxf(fabsf(rem.x), fabsf(rem.y)), fmaxf(fabsf(rem.z), fabsf(rem.w))));
-            const float qs1 = amax1 / kQMax, inv1 = amax1 > 0.f ? (kQMax / amax1) : 0.f;
+            const float qs1 = amax1 / kQMax, inv1 = kQMax / fmaxf(amax1, kTcMinAmax);
             tc_quant_q4<F>(rem, inv1, p_lo, dq1, qs1);
             if (lane == 0) {
                 sm.qs_hi[gp][warp] = qs0 * scale_log2;
@@ -604,8 +608,8 @@ __device__ void attend_rows_tc_h8_sel_stage(const float* __restrict__ q, int64_t
                 const float w10 = pv0 * sm.sc[sm_kp][3], w11 = pv1 * sm.sc[sm_kp + 1][3];
                 const float pm0 = tc_red_max<16>(fmaxf(fabsf(w00), fabsf(w01)));
                 const float pm1 = tc_red_max<16>(fmaxf(fabsf(w10), fabsf(w11)));
-                const float inv0 = pm0 > 0.f ? (kPMax * tc_rcp(pm0)) : 0.f;
-                const float inv1 = pm1 > 0.f ? (kPMax * tc_rcp(pm1)) : 0.f;
+                const float inv0 = kPMax * tc_rcp(fmaxf(pm0, kTcMinAmax));
+                const float inv1 = kPMax * tc_rcp(fmaxf(pm1, kTcMinAmax));
                 uint8_t h00, l00, h01, l01, h10, l10, h11, l11;
                 tc_quant_p1<F>(w00, inv0, h00, l00);
                 tc_quant_p1<F>(w01, inv0, h01, l01);
