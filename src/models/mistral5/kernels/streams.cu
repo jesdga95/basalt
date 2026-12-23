@@ -28,7 +28,8 @@ namespace cg = cooperative_groups;
 constexpr int kSplit = 8;      // blocks a row: a cluster, their norms' sums through each other's shared memory
 constexpr int kThreads = 128;
 constexpr int kStepRowsFrom = 256;   // rows from which stream_step runs a block a row
-constexpr int kPer = 6;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 6,144 (Flash 5,632)
+constexpr int kPer = 6;        // values a thread at most: rows of up to kSplit * kThreads * kPer = 6,144
+constexpr int kPerNarrow = 4;  // the block-a-row kernel's for rows of up to 4,096 (its registers)
 
 __device__ __forceinline__ float sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }
 
@@ -147,8 +148,9 @@ __global__ void __cluster_dims__(kSplit, 1, 1) __launch_bounds__(kThreads) step_
 }
 
 // step_kernel for many rows: a row a block of kSplit * kThreads threads (no cluster), slice b of it threads b * kThreads ..
-// and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits.
-template <bool MX>
+// and the sums in the same order (a slice's warps in order, then the slices in order), so the same bits. PER values a
+// thread at most.
+template <bool MX, int PER>
 __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const StepArgs a) {
     __shared__ float2 part[kSplit][kThreads / 32];
     __shared__ float2 slice_sum[kSplit];
@@ -156,7 +158,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     const int r = blockIdx.x, W = a.width, n = W / kSplit, sl = threadIdx.x / kThreads, tt = threadIdx.x % kThreads;
     const int base = sl * n;
     float* x = a.streams + (size_t) r * kStreams * W;
-    float v[kStreams][kPer];
+    float v[kStreams][PER];
     float wr[kStreams], ret[kStreams];
     if (a.write) {
 #pragma unroll
@@ -166,7 +168,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
         }
     }
 #pragma unroll
-    for (int k = 0; k < kPer; ++k) {
+    for (int k = 0; k < PER; ++k) {
         const int i = base + tt + k * kThreads;
         if (tt + k * kThreads >= n) break;
         float u = 0.f;
@@ -191,9 +193,9 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     for (int j = 0; j < (MX ? 1 : 2); ++j)
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) f[j][s] = j < a.reads ? sigmoidf(a.read[j].logit[s]) : 0.f;
-    float o[2][kPer], ss[2] = {0.f, 0.f};
+    float o[2][PER], ss[2] = {0.f, 0.f};
 #pragma unroll
-    for (int k = 0; k < kPer; ++k) {
+    for (int k = 0; k < PER; ++k) {
         const bool in = tt + k * kThreads < n;
 #pragma unroll
         for (int j = 0; j < (MX ? 1 : 2); ++j) {
@@ -226,7 +228,7 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
 #pragma unroll
-        for (int k = 0; k < kPer; ++k) {
+        for (int k = 0; k < PER; ++k) {
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
@@ -504,6 +506,11 @@ void stream_step(float* streams, const float* update, const float* update2, cons
                      (!reads[j].out_mx || (reinterpret_cast<uintptr_t>(reads[j].out_mx) & 3u) == 0u);
     }
     const bool use_rows = special_out || rows >= kStepRowsFrom;
+    const bool narrow = width <= kSplit * kThreads * kPerNarrow;
+    const auto rows_kernel = [narrow](bool mx) {
+        return mx ? (narrow ? step_rows_kernel<true, kPerNarrow> : step_rows_kernel<true, kPer>)
+                  : (narrow ? step_rows_kernel<false, kPerNarrow> : step_rows_kernel<false, kPer>);
+    };
     const bool mx_only = n_reads == 1 && reads[0].out_mx && !reads[0].out_bf16 && !reads[0].out_bf16_lo && !reads[0].out &&
                          !reads[0].out_q;
     if (use_rows && aligned_v4 && !any_q) {
@@ -519,9 +526,9 @@ void stream_step(float* streams, const float* update, const float* update2, cons
                 bk::launch_pdl(step_rows_v4_kernel<4, false>, dim3((unsigned) rows), dim3(kSplit * 32), 0, (cudaStream_t) stream, a);
         }
     } else if (mx_only)
-        bk::launch_pdl(step_rows_kernel<true>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+        bk::launch_pdl(rows_kernel(true), dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else if (use_rows)   // a block a row, the same sums in the same order
-        bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+        bk::launch_pdl(rows_kernel(false), dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     else {
         // A cluster a row has the lower latency until its blocks outnumber the card's SMs about twice over, then they queue and
         // a block a row (the same sums in the same order, so the same bits) is the faster.
@@ -533,7 +540,7 @@ void stream_step(float* streams, const float* update, const float* update2, cons
         }) : 0;
         const bool rows_sat = sms > 1 ? (int64_t) rows * kSplit > 2 * (int64_t) sms : rows >= 256;
         if (rows_sat)
-            bk::launch_pdl(step_rows_kernel<false>, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
+            bk::launch_pdl(rows_kernel(false), dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
         else {
             auto kernel = width == 3072 ? step_kernel<3072> : step_kernel<0>;
             bk::launch_pdl(kernel, dim3(kSplit, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, a);
