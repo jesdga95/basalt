@@ -879,15 +879,16 @@ static void by_rows(int max_t, L launch) {
 }
 template<template<int, int> class K, class L>
 static void by_width(int n_embd, int max_t, L launch) { by_nj(n_embd, [&](auto nj) { by_rows<K, decltype(nj)::value>(max_t, launch); }); }
+static void check_gdn(cudaError_t status, const char* op) {
+    if (status != cudaSuccess) { basalt::log::error("basalt", "%s: %s", op, cudaGetErrorString(status)); std::exit(1); }
+}
 template<int MAXT, int NJ> struct RecK { static constexpr auto f = rec_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct PairK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, false>; };
 template<int MAXT, int NJ> struct PairTreeK { static constexpr auto f = rec_pair_kernel<MAXT, NJ, true>; };
 template<int MAXT, int NJ> struct SplitK { static constexpr auto f = rec_split_kernel<MAXT, NJ>; };
 template<int MAXT, int NJ> struct SegK { static constexpr auto f = rec_seg_kernel<MAXT, NJ>; };
 
-// At two resident blocks per SM, pairing fits the 48 heads in one wave on
-// 48..95 SMs. Above that the ordinary grid already fits. Preserve the
-// one-head block numbering for callers collecting per-block timestamps.
+// Pair 48 heads into one wave on 48..95 SMs, except when collecting per-block timestamps.
 static bool pair_heads() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
@@ -902,8 +903,13 @@ static bool pair_heads() {
 template<int NJ>
 static void launch_tree32(const DecRecArgs& a, int n_tok, dim3 grid, dim3 block, cudaStream_t s) {
     constexpr size_t smem = sizeof(RecSmem<NJ, 32>);
-    static const auto status = cudaFuncSetAttribute(rec_tree32_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
-    if (status != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(status)); std::exit(1); }
+    static thread_local int previous = -1;   // the opt-in is per device and kernel
+    int dev;
+    check_gdn(cudaGetDevice(&dev), "dec_gdn_rec");
+    if (dev != previous) {
+        check_gdn(cudaFuncSetAttribute(rec_tree32_kernel<NJ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem), "dec_gdn_rec");
+        previous = dev;
+    }
     launch_pdl(rec_tree32_kernel<NJ>, grid, block, smem, s, a, n_tok);
 }
 
@@ -923,8 +929,7 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
     } else {
         by_width<RecK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
     }
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+    check_gdn(cudaGetLastError(), "dec_gdn_rec");
 }
 
 void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, void* stream,
@@ -937,8 +942,7 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
     const dim3 grid((unsigned) (a.h_v * 4), (unsigned) n_rows), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     by_width<SegK>(a.n_embd, max_n, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, rows, state_off, dst, off_c, off_hv); });
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg: %s", cudaGetErrorString(e)); std::exit(1); }
+    check_gdn(cudaGetLastError(), "dec_gdn_rec_seg");
 }
 
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
@@ -949,8 +953,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     const dim3 grid((unsigned) a.h_v, (unsigned) ((n_tok + 3) / 4));
     const cudaStream_t s = (cudaStream_t) stream;
     by_nj(a.n_embd, [&](auto nj) { launch_pdl(gates_kernel<decltype(nj)::value>, grid, dim3(128), 0, s, a, n_tok, gates); });
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_gates: %s", cudaGetErrorString(e)); std::exit(1); }
+    check_gdn(cudaGetLastError(), "dec_gdn_gates");
 }
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
@@ -971,8 +974,7 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
     else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4>);
     else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8>);
     else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16>);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s", cudaGetErrorString(e)); std::exit(1); }
+    check_gdn(cudaGetLastError(), "dec_gdn_rec_seg_split");
     dec_gdn_rec_norm(a, n_tok, stream);
 }
 
@@ -985,15 +987,13 @@ void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
     const dim3 grid((unsigned) (mapped_heads(a) * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
     by_width<SplitK>(a.n_embd, n_tok, [&](auto k) { launch_pdl(k, grid, block, 0, s, a, n_tok); });
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
+    check_gdn(cudaGetLastError(), "dec_gdn_rec_split");
 }
 
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
     const unsigned blocks = (unsigned) ((n_tok * mapped_heads(a) + 3) / 4);
     launch_pdl(rec_norm_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
+    check_gdn(cudaGetLastError(), "dec_gdn_rec_norm");
 }
 
 #endif

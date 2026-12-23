@@ -67,7 +67,7 @@ compact_peaks(const float* __restrict__ logits, const SamplerParams p, CompactRo
     if (i == 0) rows[t].peak[b] = min(min(peak[0], peak[1]), min(peak[2], peak[3]));
 }
 
-template <bool bounded>
+template <bool bounded, bool nucleus = false>
 __global__ void __launch_bounds__(kCompactGroups)
 compact_limit(CompactRow* rows, const SamplerParams p) {
     CompactRow& r = rows[blockIdx.x];
@@ -88,11 +88,24 @@ compact_limit(CompactRow* rows, const SamplerParams p) {
         v = compact_min(i < kCompactGroups / 32 ? tmp[i] : 0xffffffffu);
         if (i == 0) {
             const float peak = wide_value(v);
-            const float thresh = peak + logf(p.min_p);
+            const float thresh = nucleus ? peak : peak + logf(p.min_p);
             r.cut = wide_key(thresh);
             r.n = isfinite(peak) && isfinite(thresh) && isfinite(peak * (1.f / p.temperature)) ? 0 : -kCompactVocab - 1;
         }
     }
+}
+
+__device__ __forceinline__ void compact_append(CompactRow& r, unsigned k, unsigned cut, int id) {
+    const unsigned mask = __ballot_sync(kFullMask, k <= cut && k != 0xff800000u);
+    if (!mask) return;
+    const int lane = threadIdx.x & 31;
+    int base = 0;
+    if (!lane) base = atomicAdd(&r.n, __popc(mask));
+    base = __shfl_sync(kFullMask, base, 0);
+    const unsigned bit = 1u << lane;
+    const int at = base + __popc(mask & (bit - 1));
+    if ((mask & bit) && (unsigned) at < kCompactCap)
+        r.item[at] = ((unsigned long long) k << 32) | (unsigned) id;
 }
 
 __global__ void __launch_bounds__(kCompactThreads)
@@ -106,24 +119,105 @@ compact_collect(const float* __restrict__ logits, const SamplerParams p, Compact
     for (int j = 0; j < 4; ++j) {
         const int id = (b + j * kCompactGroups) * kCompactThreads + i;
         const unsigned k = wide_key(masked_logit(l, id, p));
-        const unsigned mask = __ballot_sync(kFullMask, k <= cut && k != 0xff800000u);
-        if (!mask) continue;
-        int base = 0;
-        if ((i & 31) == 0) base = atomicAdd(&r.n, __popc(mask));
-        base = __shfl_sync(kFullMask, base, 0);
-        const unsigned lane_bit = 1u << (i & 31);
-        const int at = base + __popc(mask & (lane_bit - 1));
-        if ((mask & lane_bit) && (unsigned) at < kCompactCap)
-            r.item[at] = ((unsigned long long) k << 32) | (unsigned) id;
+        compact_append(r, k, cut, id);
     }
 }
 
-template <bool bounded>
+// A nucleus cut uses mass from every token, including the tail removed by
+// min_p. Compute it in the peak buffer after the peak reduction. Only the
+// candidates need sorting. A row with no floor must prove that its prefix
+// reached the requested mass or decline to the original wide sampler.
+constexpr int kMassGroups = kCompactGroups / 2;
+constexpr int kMassThreads = 256;
+static_assert(kMassGroups * kMassThreads * 4 == kCompactVocab);
+static_assert(kMassGroups * 2 == kCompactGroups);
+
+__global__ void __launch_bounds__(kMassThreads)
+compact_mass(const float* __restrict__ logits, const SamplerParams p, CompactRow* rows) {
+    const int b = blockIdx.x, t = blockIdx.y, i = threadIdx.x, lane = i & 31;
+    CompactRow& r = rows[t];
+    const float mx = wide_value(r.cut);
+    if (!isfinite(mx)) return;
+    // Without a floor, -8 only bounds the trial prefix. The mass check decides whether it suffices.
+    const unsigned cut = wide_key(mx + (p.min_p > 0.f ? logf(p.min_p) : -8.f));
+    const float* l = logits + (size_t) t * kCompactVocab;
+    double sum = 0.;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int id = (b + j * kMassGroups) * kMassThreads + i;
+        const unsigned k = wide_key(masked_logit(l, id, p));
+        sum += exp((double) wide_value(k) - (double) mx);
+        compact_append(r, k, cut, id);
+    }
+#pragma unroll
+    for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(kFullMask, sum, off);
+    __shared__ double parts[kMassThreads / 32];
+    if (!lane) parts[i >> 5] = sum;
+    __syncthreads();
+    if (i < 32) {
+        sum = lane < kMassThreads / 32 ? parts[lane] : 0.;
+#pragma unroll
+        for (int off = 16; off; off >>= 1) sum += __shfl_xor_sync(kFullMask, sum, off);
+        if (!lane) {
+            r.peak[2 * b] = __double2loint(sum);
+            r.peak[2 * b + 1] = __double2hiint(sum);
+        }
+    }
+}
+
+// Use the same double terms as the wide pass. Conservative ambiguity
+// detection covers both summation orders. With N <= 262144 nonnegative
+// terms, even a serial sum has gamma_N < 3e-11. A comparison near the
+// boundary is resolved by retrying the original sampler with the same seed.
+__device__ __forceinline__ int compact_nucleus(const CompactRow& r, const SamplerParams& p,
+                                               int n, unsigned long long item) {
+    const int i = threadIdx.x, lane = i & 31, w = i >> 5;
+    __shared__ int keep;
+    __shared__ double parts[32], ends[32], total;
+    if (!i) keep = kCompactCap + 1;
+    double a = i < kMassGroups ? __hiloint2double(r.peak[2 * i + 1], r.peak[2 * i]) : 0.;
+    const float mx = wide_value(r.cut);
+    double cum = i < n ? exp((double) wide_value((unsigned) (item >> 32)) - (double) mx) : 0.;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const double v = __shfl_up_sync(kFullMask, cum, off);
+        if (lane >= off) cum += v;
+        a += __shfl_xor_sync(kFullMask, a, off);
+    }
+    if (lane == 31) {
+        parts[w] = a;
+        ends[w] = cum;
+    }
+    __syncthreads();
+    if (w == 0) {
+        double sum = parts[lane], c = ends[lane];
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const double v = __shfl_up_sync(kFullMask, c, off);
+            if (lane >= off) c += v;
+            sum += __shfl_xor_sync(kFullMask, sum, off);
+        }
+        if (!lane) total = sum;
+        ends[lane] = c;
+    }
+    __syncthreads();
+    if (w) cum += ends[w - 1];
+    const double margin = cum - (double) p.top_p * total;
+    if (i < n) {
+        if (fabs(margin) <= 1.e-9 * total) atomicMin(&keep, -1);
+        else if (margin > 0.) atomicMin(&keep, i + 1);
+    }
+    __syncthreads();
+    if (keep < 0 || !isfinite(total) || total < 1. || (!p.min_p && keep > n)) return -1;
+    return min(n, max(p.min_keep, keep));
+}
+
+template <bool bounded, bool nucleus = false>
 __global__ void __launch_bounds__(kCompactCap)
 compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __restrict__ out) {
     const int i = threadIdx.x, t = blockIdx.x;
     const CompactRow& r = rows[t];
-    const int n = r.n;
+    int n = r.n;
     if (n > kCompactCap || n < (bounded ? p.top_k : 1)) {
         if (i == 0) out[t] = -1;
         return;
@@ -131,6 +225,13 @@ compact_draw(const CompactRow* __restrict__ rows, const SamplerParams p, int* __
     __shared__ unsigned long long buf[kCompactCap];
     unsigned long long item = i < n ? r.item[i] : ~0ull;
     item = compact_sort(item, buf, n);
+    if constexpr (nucleus) {
+        n = compact_nucleus(r, p, n, item);
+        if (n < 1) {
+            if (i == 0) out[t] = -1;
+            return;
+        }
+    }
     if constexpr (bounded) {
         // The finite top-k list is in descending order. Both transforms
         // preserve it. Compute each term once, with one writer per location.
@@ -243,7 +344,9 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     const bool bounded = p.top_k > 32 && p.top_k <= kSamplerNarrowMax &&
                          p.top_p > 0.f && p.top_p <= 1.f && p.min_p >= 0.f && p.min_p <= 1.f;
     const bool floor = p.top_k <= 0 && p.top_p == 1.f && p.min_p > 0.f && p.min_p <= 1.f;
-    if ((!bounded && !floor) || vocab != kCompactVocab || rows < 1 || rows > 32 ||
+    const bool nucleus = p.top_k <= 0 && p.top_p > 0.f && p.top_p < 1.f && p.min_p >= 0.f &&
+                         p.min_p <= 1.f && p.min_keep == 1 && !p.logit_bias;
+    if ((!bounded && !floor && !nucleus) || vocab != kCompactVocab || rows < 1 || rows > 32 ||
         !logits || !out || !scratch || (uintptr_t) scratch % alignof(CompactRow) ||
         bytes < (size_t) rows * sizeof(CompactRow) || p.greedy ||
         !(p.temperature >= .25f && p.temperature <= 2.f) || p.think_temperature >= 0.f ||
@@ -255,6 +358,12 @@ bool try_sample_compact(const float* logits, int rows, int vocab, const SamplerP
     CompactRow* r = (CompactRow*) scratch;
     const dim3 grid(kCompactGroups, rows);
     compact_peaks<<<grid, kCompactThreads, 0, s>>>(logits, p, r);
+    if (nucleus) {
+        compact_limit<false, true><<<rows, kCompactGroups, 0, s>>>(r, p);
+        compact_mass<<<dim3(kMassGroups, rows), kMassThreads, 0, s>>>(logits, p, r);
+        compact_draw<false, true><<<rows, kCompactCap, 0, s>>>(r, p, out);
+        return true;
+    }
     if (bounded) compact_limit<true><<<rows, kCompactGroups, 0, s>>>(r, p);
     else compact_limit<false><<<rows, kCompactGroups, 0, s>>>(r, p);
     compact_collect<<<grid, kCompactThreads, 0, s>>>(logits, p, r);

@@ -36,7 +36,7 @@ What the `qwen4exp` pack of Qwen4-35B-A3B costs against the BF16 model. Where ea
 | --- | --- |
 | Routed experts | NVFP4 (E2M1 codes, UE4M3 scales per 16 values, an FP32 scale per matrix): from BF16, rounded against statistics of each expert's inputs (`--expert-stats`: weighted scales and GPTQ error feedback, the published pack), else per 16 values the scale of least squared error; or the checkpoint's own codes and scales for an NVFP4 checkpoint |
 | Routed experts, MXFP8 pack (`--experts-mxfp8`) | MXFP8 (E4M3 codes, a UE8M0 scale per 32 values), rounded once from BF16, the scale bringing each block's largest magnitude within 448: 2.66% relative RMS against BF16 per matrix (Q8_0 0.56%, the published NVFP4 9.2%); a least-squared-error scale search gives the same codes. Decode reads them with bf16 activations, the prompt path with MXFP8 activations |
-| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212, 1.50 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
+| Routed experts (STQ PAIR1, layout v8) | 16x16 Hadamard-128 rotated PAIR1 trellis tiles (types 192..212 and 213..216, 1.00 to 4.00 bpw): fp32 activations with fp16x2 codebook decode and fp32 accumulation on GPU (`exl3_expert_grouped_v8_dev`), Hadamard-128 rotated integer activations on CPU, fp16 dequant and fp16 GEMM on prompt |
 | Routed experts (GGUF packs) | GGUF blocks kept as stored (e.g. `IQ4_XS` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0`): `q8_1` activations on the GPU grouped and device-planned decode tail kernels (`Q4_K` down covered on the tail at `2048 x 512`), fused int8 v2 prompt kernels (`IQ2`..`IQ4_XS`, `Q4_K`, `Q8_0` gate/up and `Q2_0`, `IQ4_NL`, `Q4_K`, `Q8_0` down) or MMQ, and `ggml` dot products on the CPU tier |
 | Dense projections (attention, GDN, QSA, shared expert), indexer q and k | int8 rows, one FP32 scale per row (amax / 127), the only copy of the layers' attention, GDN and shared-expert projections (`--dense-i8 only`); a pack built without it holds Q6_K or Q8_0. The prompt path runs Q8_0 on the int8 tensor cores, its 16-bit activations rounded per 32 values (amax / 127), and Q6_K as FP16 products |
 | Router, GDN alpha/beta, indexer, PLE key/value | BF16 as stored |
@@ -110,6 +110,29 @@ The published pack over the whole quality suite (417 conversations, 205,459 assi
 | tools | 5,211 | 0.0525 ± 0.0039 | 96.60 ± 0.27% | 1.0235 |
 | long | 4,011 | 0.0590 ± 0.0027 | 94.54 ± 0.19% | 1.0404 |
 | all | 205,459 | 0.0721 ± 0.0037 | 93.71 ± 0.25% | 1.0473 |
+
+### Checkpoints inside a message (`--prompt-cache-every`)
+
+The suite's scored request takes no checkpoints, so each conversation is first sent as a plain greedy request of its scored prompt
+(one new token): that read takes the stops a served request takes and leaves its checkpoints, and the scored request resumes from
+them. In the "edited" run the primed prompt has its token 300 before the end replaced, so the scored request resumes from the stop
+before the edit (6,144 to 28,672 tokens in) and reads the rest. All 417 conversations, 205,459 assistant rows, a self-converted
+NVFP4 pack (SHA-256 `09bc931b1a7b8e2544fcc2b9d8c567f72e778fd4b4cbad0d7c21f7a74e3d07c0`), `--max-context 32768`, RTX 5090 at 600 W:
+
+| Run | KLD mean | Top-1 | PPL ratio |
+| --- | ---: | ---: | ---: |
+| the suite's request, main | 0.0711 ± 0.0038 | 93.66 ± 0.25% | 1.0467 |
+| primed, `--prompt-cache-every 0` | 0.0712 ± 0.0038 | 93.69 ± 0.25% | 1.0467 |
+| primed, `--prompt-cache-every 2048` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0469 |
+| primed and edited, `--prompt-cache-every 2048` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0469 |
+| primed, `--prompt-cache-every 512` | 0.0711 ± 0.0038 | 93.69 ± 0.25% | 1.0468 |
+
+Paired against the primed run at 0, KLD moves by -0.00001 ± 0.00005 at 2048 and -0.00002 ± 0.00003 at 512. The edited run's rows
+are bit-identical to the unedited run's: a read resumed at a stop gives what a fresh read with the same stops gives. Only the long
+kind's seven conversations take a stop at either spacing (none lies within half a spacing of the root or of the read's end). On
+their 4,011 rows the KLD is 0.0609 ± 0.0025 for the suite's request, 0.0587 ± 0.0027 primed at 0, 0.0581 ± 0.0029 at 2048 and
+0.0574 ± 0.0026 at 512; row by row, 2048 keeps the primed-at-0 run's top-1 id on 96.96% of them and 512 on 97.43%. Reading the
+prompt as a served request instead of a scored one moves rows too (97.60% same top-1 over all rows), also at no measurable cost.
 
 ### 8-bit packs on one ruler
 
