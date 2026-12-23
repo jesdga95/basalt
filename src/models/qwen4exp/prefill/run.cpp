@@ -80,7 +80,7 @@ bool Prefill::Run::execute() {
     // cuBLAS's PLE products load a kernel on their first launch at a new row count: the sub-batch sizes this prompt reaches
     // that the start did not warm (a chunk's short last sub-batch) are warmed here, on this thread: a warm-up running
     // beside the prompt path's own launches can stall the driver's submission path; none during a beside read
-    if (ple_batch && owner.warm_) {
+    if (ple_batch && !owner.beside_) {
         const int64_t hd = basalt::kernels::ple_hc_dim();
         const int64_t sb_max = (int64_t) (m.region_bytes / ((uint64_t) (3 * hd + N + 4) * 4 + (uint64_t) N * 2 + 4096));
         for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
@@ -164,8 +164,9 @@ bool Prefill::Run::Chunk::execute() {
                 else
                     std::snprintf(what, sizeof what, "the first prompt layer's kernels");
                 // the checkpoint logs the error under `what`; a sticky failure poisons the context, so end the
-                // process - the server restarts it on the next request, as after any error exit
-                if (!core::cuda_checkpoint(what)) core::end_engine(1);
+                // process - the server restarts it on the next request, as after any error exit.  Beside the windows
+                // only this run's stream is waited for: the device refuses a wait while another thread captures a graph
+                if (!core::cuda_checkpoint(what, owner.beside_ ? m.cs : nullptr)) core::end_engine(1);
             }
         }
     }

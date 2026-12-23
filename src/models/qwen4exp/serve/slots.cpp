@@ -971,7 +971,7 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
         if (!df_rings(b, e)) { ok = false; return; }
         df_read_sess = b;
         sp.set_ple_warm(read_ids_.data(), r.pos, r.pos + r.n_tokens, last);
-        sp.set_warm(false);   // its allocations and frees would wait for the windows' kernels
+        sp.set_beside(true);
         read_others_ = true;   // the lone running slot stays on batch windows (solo_enter)
         loan_part_complete_ = false;
     });
@@ -986,7 +986,7 @@ int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, 
             slot.ple_prev[1] = view.ple_prev[1];
             slot.ple_token = view.ple_token;
         }
-        sp.set_warm(true);
+        sp.set_beside(false);
         read_others_ = false;
         if (!ok && claimed) reading_claims.finish(b);   // a failed read rolls its claim back
         // a read that had to lend cache slots gives them back before the next window
