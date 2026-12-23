@@ -9,6 +9,7 @@
 #include "models/museglimmer/adapter.hpp"
 #include "models/museglimmer/pack.hpp"
 
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/program/options.hpp"
 
 #include <cuda_runtime.h>
@@ -81,6 +82,91 @@ void check_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
     }
 }
 
+// Multi-slot starts reuse Shared::blog for lone-slot wide windows, cap concurrent rounds to 16 rows per slot, and keep
+// wide logprobs/redraws and interleaved batch rounds bit-exact.
+void check_multi_slot_lookup(model::ModelAdapter& adapter, model::LoadRequest req) {
+    req.sessions = 2;
+    req.kv = "int8";
+    model::Started multi;
+    need(adapter.start(req, multi), "start multi");
+    model::ModelSession* ss[2] = {multi.sessions[0].get(), multi.sessions[1].get()};
+    for (int k = 0; k < 2; ++k) {
+        need(ss[k]->prepare(), "prepare multi");
+        need(ss[k]->kv_back(256), "kv_back multi");
+    }
+    check(ss[0]->max_lookup_window() == 64 && ss[0]->max_window() == 16, "multi-slot keeps 16-row neural block and 64-row lookup");
+    need(ss[0]->round_begin(2), "round_begin(2)");
+    check(ss[0]->window_limit(0) == 16 && ss[1]->window_limit(0) == 16, "concurrent round caps lookup width to 16");
+    need(ss[0]->round_begin(1), "round_begin(1)");
+    check(ss[0]->window_limit(0) == 0, "lone active slot restores wide lookup limit");
+    const int vocab = (int) multi.model->desc().n_vocab;
+    std::vector<float> ref((size_t) vocab * 64), row(vocab), last_logits(vocab);
+    std::vector<float> ref_lp((size_t) 64 * kernels::kLogprobStride), wide_lp((size_t) 64 * kernels::kLogprobStride);
+    int32_t tokens[64], ref_picks[64], picks[64];
+    for (int i = 0; i < 64; ++i) tokens[i] = 1 + (i * 3967) % vocab;
+    const auto read = [&](model::ModelSession& s, int pos, int n, int32_t* out_picks, float* out_last = nullptr) {
+        model::DecodeRequest r;
+        r.tokens = tokens + pos, r.n_tokens = n, r.pos = pos, r.row_tokens = out_picks, r.logits = out_last;
+        need(s.decode_window(r), "multi verify lookup");
+    };
+    for (int pos = 0; pos < 64; pos += 16) {
+        read(*ss[0], pos, 16, ref_picks + pos);
+        for (int i = 0; i < 16; ++i) need(ss[0]->copy_logits(i, ref.data() + (size_t) (pos + i) * vocab), "copy multi ref logits");
+        need(ss[0]->row_logprobs(0, 16, ref_picks + pos, 0, ref_lp.data() + (size_t) pos * kernels::kLogprobStride), "multi ref logprobs");
+    }
+    for (int n : {32, 64, 64}) {
+        read(*ss[0], 0, n, picks, n == 64 ? last_logits.data() : nullptr);
+        bool exact = std::memcmp(picks, ref_picks, (size_t) n * sizeof(int32_t)) == 0;
+        if (n == 64) exact &= std::memcmp(last_logits.data(), ref.data() + (size_t) 63 * vocab, last_logits.size() * sizeof(float)) == 0;
+        for (int i = 0; i < n; ++i) {
+            need(ss[0]->copy_logits(i, row.data()), "copy multi wide logits");
+            exact &= std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+        }
+        check(exact, "multi-slot lone wide window matches regular blocks at width " + std::to_string(n));
+    }
+    need(ss[0]->row_logprobs(0, 64, picks, 0, wide_lp.data()), "multi wide row_logprobs");
+    check(std::memcmp(wide_lp.data(), ref_lp.data(), ref_lp.size() * sizeof(float)) == 0,
+          "multi-slot wide row_logprobs match 16-row logprobs bit for bit");
+    int32_t redraw = -1;
+    need(ss[0]->resample_row(63, nullptr, nullptr, redraw), "multi wide resample_row");
+    check(redraw == ref_picks[63], "multi-slot wide resample_row matches greedy pick");
+    // Another session overwriting Shared::blog invalidates ss[0]'s stale wide logits (fail closed).
+    read(*ss[1], 0, 32, picks);
+    check(std::memcmp(picks, ref_picks, 32 * sizeof(int32_t)) == 0, "second slot lone wide window matches regular blocks");
+    check(!ss[0]->copy_logits(0, row.data()).ok() && !ss[0]->row_logprobs(0, 64, picks, 0, wide_lp.data()).ok() &&
+              !ss[0]->resample_row(63, nullptr, nullptr, redraw).ok(),
+          "overwriting Shared::blog invalidates another session's stale wide logits");
+    // Concurrent round: wide segments are rejected by decode_batch, while 16-row batch segments (including sampled batch_draw) match.
+    need(ss[0]->round_begin(2), "round_begin(2) batch");
+    int32_t b_picks[2][64] = {};
+    model::DecodeRequest bad[2] = {};
+    bad[0].tokens = tokens, bad[0].n_tokens = 32, bad[0].pos = 0, bad[0].row_tokens = b_picks[0];
+    bad[1].tokens = tokens, bad[1].n_tokens = 16, bad[1].pos = 0, bad[1].row_tokens = b_picks[1];
+    check(!ss[0]->decode_batch(ss, bad, 2).ok(), "decode_batch rejects a >16-row multi-slot segment");
+    kernels::SamplerParams sampled;
+    sampled.temperature = 0.6f, sampled.seed = 19;
+    model::DecodeRequest ok_req[2] = {};
+    for (int k = 0; k < 2; ++k) ok_req[k].tokens = tokens, ok_req[k].n_tokens = 16, ok_req[k].pos = 0, ok_req[k].row_tokens = b_picks[k];
+    ok_req[1].sampling = &sampled;
+    need(ss[0]->decode_batch(ss, ok_req, 2), "decode_batch 16+16 mixed");
+    bool batch_exact = std::memcmp(b_picks[0], ref_picks, 16 * sizeof(int32_t)) == 0;
+    for (int i = 0; i < 16; ++i) {
+        need(ss[0]->copy_logits(i, row.data()), "copy batch logits");
+        batch_exact &= std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+    }
+    check(batch_exact, "interleaved 16-row decode_batch matches regular block logits bit for bit");
+    ss[0]->kv_trim(0);
+    need(ss[0]->kv_back(256), "kv_back after trim");
+    need(ss[0]->round_begin(1), "round_begin(1) resume");
+    read(*ss[0], 0, 64, picks);
+    bool resume_exact = std::memcmp(picks, ref_picks, 64 * sizeof(int32_t)) == 0;
+    for (int i = 0; i < 64; ++i) {
+        need(ss[0]->copy_logits(i, row.data()), "copy resumed wide logits");
+        resume_exact &= std::memcmp(row.data(), ref.data() + (size_t) i * vocab, row.size() * sizeof(float)) == 0;
+    }
+    check(resume_exact, "lone wide lookup after decode_batch and kv_trim matches regular blocks bit for bit");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -112,7 +198,10 @@ int main(int argc, char** argv) {
     req.sessions = 2;
     req.draft = true;
     req.spec = 16;
-    if (!is_stq) check_lookup(*a, req);
+    if (!is_stq) {
+        check_lookup(*a, req);
+        check_multi_slot_lookup(*a, req);
+    }
     model::Started started;
     need(a->start(req, started), "start");
     check(started.sessions.size() == 2, "two sessions start");

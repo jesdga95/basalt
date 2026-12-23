@@ -67,9 +67,12 @@ struct Shared {
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
-    float* blog = nullptr;                                               // a batch's logits [R][V]
+    float* blog = nullptr;                                               // a batch's logits [R][V], also wide lone-slot head rows
+    float* blp = nullptr;                                                // shared logprob scratch for wide lone-slot windows (> kRows)
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
+    int round_slots = 1;                                                 // active slots in the current round (round_begin)
+    uint64_t blog_gen = 0;                                               // bumped on every write to `blog` (guards stale wide reads)
     model::BatchShared batch;
     DraftScratch draft;                                                  // with a drafter (drafter.hpp)
     cudaEvent_t draft_done = nullptr;                                    // the last drafter pass on `draft`
@@ -151,6 +154,10 @@ public:
     model::Result set_low_memory(bool, int64_t&) override;
     model::Result copy_logits(int row, float* out) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
+    model::Result round_begin(int running) override {
+        sh_->round_slots = std::max(running, 1);
+        return {};
+    }
     int max_verify_window() const override { return kRows; }
     // a window's rows verify drafts once the model holds a drafter (--spec N: N rows a window, at most kRows)
     int max_window() const override { return m_.has_drafter() ? std::clamp(m_.flags().spec, 1, kRows) : 1; }
@@ -161,6 +168,7 @@ public:
     }
     int window_limit(int64_t pos) const override {
         if (max_lookup_window() <= kRows) return 0;
+        if (m_.sessions() > 1 && sh_->round_slots > 1) return kRows;
         // The next neural window already needs its pages. Check the same budget before that
         // reservation, when deciding whether a full lookup can replace the draft pass.
         const auto& kv = pooled_[0];
@@ -232,7 +240,9 @@ private:
     // session_decode.cpp: a solo window over the drafter's tree (the request's leading tree nodes); false when the window
     // is not one (the caller runs it as a path)
     bool tree_window(const model::DecodeRequest& r, model::Result& res);
-    core::HeadRows head_rows() const { return {logits_, stream_, d_hist_, history_len_}; }
+    float* window_logits(int head) const { return m_.sessions() > 1 && head > kRows ? sh_->blog : logits_; }
+    bool head_valid() const { return head_logits_ != sh_->blog || head_gen_ == sh_->blog_gen; }
+    core::HeadRows head_rows() const { return {head_logits_, stream_, d_hist_, history_len_}; }
     // A window may return with its drafter commit still running when the model has one session: no other session's call
     // can touch the shared scratch, and the next call on this stream (the drafter's block) queues behind it. With more
     // sessions every call syncs its stream before it returns (Shared). The picks are read after their own sync.
@@ -290,6 +300,8 @@ private:
     const int32_t* staged_h_ = nullptr;                // the last stage's tokens and positions (pinned)
     const model::BatchView* view_ = nullptr;
     float* logits_ = nullptr;
+    float* head_logits_ = nullptr;
+    uint64_t head_gen_ = 0;
     float* lp_ = nullptr;
     int32_t *pick_ = nullptr, *pick_h_ = nullptr, *io_h_ = nullptr;
     int32_t* tree_h_ = nullptr;   // pinned staging of a tree window's key tables and depths (Shared::tree's layout)

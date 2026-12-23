@@ -525,13 +525,14 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     card_spare_ = spare;
     pool_spares_ = {spare + vision_extra};
+    const int pool_rows = session_logit_rows((int) n_sess, verify_rows());
     const uint64_t one_conv =
         shared_bytes(g, want, kv_, (int) n_sess, has_drafter(), pack_.has_stq, verify_rows()) + spare + vision_extra + kSessionOwn +
-        conv_bytes(g, want, kv_, has_drafter(), verify_rows());
+        conv_bytes(g, want, kv_, has_drafter(), pool_rows);
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
     if (req.kv_floor != 0 && gran == 0) return fail("--kv-pool " + core::kv_floor_text(req.kv_floor) + " needs the driver's virtual memory management");
     kv_floor_ = req.kv_floor;
-    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), verify_rows(), gran);
+    floor_shape_ = kv_floor_shape(pack_, kv_, want, (int) n_sess, has_drafter(), pool_rows, gran);
     floor_shapes_ = {floor_shape_};
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
@@ -700,15 +701,16 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.reserve = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, kv != KvType::F16 ? want : 0);
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     const int rows = verify_rows(pack, req, false);
+    const int pool_rows = session_logit_rows((int) n_sess, rows);
     const uint64_t shared = shared_bytes(g, want, kv, (int) n_sess, drafter, pack.has_stq, rows);
-    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, rows);
+    const uint64_t conv = kSessionOwn + conv_bytes(g, want, kv, drafter, pool_rows);
     uint64_t need = shared + c.reserve + conv;
     c.workspace = shared;
     c.kv_full = conv;
     for (int l = 0; l < g.n_layers; ++l)
         if (!g.swa[(size_t) l]) c.kv_per_token += 2 * cell_bytes(g, kv, false);
     const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
-    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, rows, core::vmm::supported() ? core::vmm::granularity() : 0);
+    const core::KvFloorShape shape = kv_floor_shape(pack, kv, want, (int) n_sess, drafter, pool_rows, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
     } else if (c.weights > c.free) {

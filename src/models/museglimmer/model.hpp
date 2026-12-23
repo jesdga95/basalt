@@ -28,13 +28,17 @@ constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
 
-/// A lone DFlash session can use a full batch of target rows to check a greedy lookup proposal.
-/// The neural block and the attention scratch keep their own widths.
+/// A lone active DFlash session on an NVFP4 pack can use a full batch of target rows to check a lookup proposal.
+/// The neural block and the attention scratch keep their own widths. With several slots configured, wide lone-slot
+/// windows write their head rows into Shared::blog so each slot's pooled logits stay at kRows.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.has_stq && !split
+    return req.draft && req.spec == kRows && pack.geo.draft.block == kRows && !pack.has_stq && !split
                ? kLookupRows : kRows;
 }
+/// Rows held in each session's own pooled logits buffer: a multi-slot start routes wide lone-slot windows through
+/// Shared::blog, keeping every slot's fixed pool region at kRows.
+inline int session_logit_rows(int sessions, int verify_rows) { return sessions > 1 ? kRows : verify_rows; }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};

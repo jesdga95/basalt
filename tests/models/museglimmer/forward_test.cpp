@@ -57,7 +57,17 @@ int main(int argc, char** argv) {
         check(mg::pool_fixed_bytes(g, true, wide) - mg::pool_fixed_bytes(g, true) ==
                   (uint64_t) (wide - mg::kRows) * g.n_vocab * sizeof(float), "extra lookup logits fit beside the same draft rings");
         one.sessions = 2;
-        check(mg::verify_rows(synthetic, one, false) == mg::kRows, "batch slots keep the block width");
+        check(mg::verify_rows(synthetic, one, false) == mg::kBatchRows && mg::verify_rows(synthetic, one, true) == mg::kRows,
+              "multi-slot single-card starts allow wide lone-slot lookup");
+        check(mg::session_logit_rows(1, wide) == wide && mg::session_logit_rows(2, wide) == mg::kRows &&
+                  mg::session_logit_rows(3, wide) == mg::kRows && mg::session_logit_rows(4, wide) == mg::kRows,
+              "multi-slot starts keep per-session pooled logits at the block width");
+        check(mg::pool_fixed_bytes(g, true, mg::session_logit_rows(4, wide)) == mg::pool_fixed_bytes(g, true),
+              "multi-slot pool_fixed_bytes does not grow for wide lookup");
+        const uint64_t att4_short = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 4, true);
+        const uint64_t att4_wide = mg::attach_bytes(synthetic, 16384, mg::KvType::N4, 4, true, wide);
+        check(att4_wide > att4_short && (att4_wide - att4_short) < (8ull << 20),
+              "four-slot wide lookup reuses Shared::blog and adds only shared logprob scratch");
         one.sessions = 1, one.spec = 8;
         check(mg::verify_rows(synthetic, one, false) == mg::kRows, "a shorter draft keeps the block width");
         one.spec = mg::kRows, synthetic.has_stq = true;
