@@ -272,7 +272,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     tier->settle();
     const auto fallback = [&] {
         free_all();
-        if (!restore_tier(st, err)) return false;
+        if (!restore_tier(st, err, boundary_)) return false;
         basalt::log::warn("basalt mistral5", "no room for prompt buffers and staging, reading in decode windows");
         windows = true;
         return true;
@@ -280,7 +280,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const auto abort_begin = [&](std::string msg) {
         free_all();
         std::string restore_err;
-        (void) restore_tier(st, restore_err);
+        (void) restore_tier(st, restore_err, boundary_);
         err = std::move(msg);
         return false;
     };
@@ -293,40 +293,43 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         }
         return most;
     };
-    // the room: the buffers, and the staging of the experts off the card (one bank when demand-staged, two when
-    // pipelined), which grows as the tier lends
+    // During an external loan the other program can already be using the reserve. Stage one layer at a time
+    // and pay for the whole prompt from the remaining copies, counting only segments closed for this prompt.
+    // Demand-staged medium prompts also use a single staging bank.
+    boundary_ = m_.vram_loan() ? tier->mapped_base() : -1;
+    banks_ = (demand_ || boundary_ >= 0) ? 1 : 2;
     uint64_t own = work_bytes(rows_) + kMargin;
     const auto savings = [&] {
         const uint64_t budget = prompt_work_bytes(g, rows_, m_.context(), false) + input_bytes(g, rows_, false);
         const uint64_t used = prompt_work_bytes(g, rows_, m_.context(), true) + input_bytes(g, rows_, true);
         return budget > used ? budget - used : 0;
     };
-    const int banks = staging_banks();
-    const int staged_layers = demand_ ? 0 : (tier->peers().empty() ? 4 : 2);
+    // An external loan unmaps whole segments; demand mode skips pre-staging. Only ordinary pipelined loans keep displaced copies.
+    const int staged_layers = (demand_ || boundary_ >= 0) ? 0 : (tier->peers().empty() ? 4 : 2);
     int most = most_off();
     bool shrunk = false;
     // the full-width chunks beside the first one of a pass (a pass copies each layer's experts in once for all of them) and the
     // stream of the short last piece when the read has one to ride (ride()): that piece is not one of the pass limit's chunks.
     // The piece's stream is sized in steps of kMinChunk like every other buffer, so a kernel that reads the padding of its last
     // tile stays inside it.
-    int tail_rows = !demand_ && most > 0 && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
+    const bool shared = !demand_ && boundary_ < 0 && most > 0;
+    int tail_rows = shared && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
     const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
         const int rem = rows % rows_;
         return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
     };
-    const int chunks = !demand_ && most > 0 ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
+    const int chunks = shared ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
     const uint64_t extra_per_row = (chunks - 1) * pass_row_bytes(g);
-    uint64_t extra = !demand_ && most > 0
-                         ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g)
-                         : 0;
+    uint64_t extra = shared ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
     for (int round = 0;; ++round) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess)
             return abort_begin("cannot query free memory for the prompt path");
         free_b += tier->lent_bytes();
-        const uint64_t avail = free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
+        const uint64_t avail = boundary_ >= 0 ? (uint64_t) (boundary_ - tier->mapped_base())
+                                              : free_b > tier->free_floor() ? free_b - tier->free_floor() : 0;
         // above the tier's floor, with one block (the loan or the free memory beside it) as large as the staging
-        const uint64_t staging = (uint64_t) banks * (uint64_t) most * slot;
+        const uint64_t staging = banks_ * (uint64_t) most * slot;
         const uint64_t need = staging_need(own + extra + staging, avail, tier->lent_bytes(), tier->free_floor(),
                                            most > 0 ? staging + kStageRoom : 0);
         if (avail >= need) break;
@@ -344,7 +347,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
         const uint64_t short_b = need - avail;
         // The launch margin stays outside the buffers. Keep displaced copies there too,
         // subject to the untouched range after the actual allocations.
-        const bool lent = round < 8 && tier->partial_lend() && tier->lend(need, true, savings() + kMargin, staged_layers);
+        const bool lent = round < 8 && tier->partial_lend() &&
+                          (boundary_ >= 0 ? tier->lend_bytes(short_b) : tier->lend(need, true, savings() + kMargin, staged_layers));
         if (tier->tier_failed())
             return abort_begin("could not move the expert copies for the prompt");
         if (!lent && tail_rows > 0) {   // the riding piece's stream goes first, and the chunks' streams are asked for as a read without
@@ -380,14 +384,13 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // The chunks keep the single-chunk row boundaries (each takes the rows one chunk after the other would), so a pass of
     // several reads the same numbers. Their streams were lent room above where the tier could give it; else the room left.
     int pass = 1;
-    if (!demand_ && most > 0 && rows > rows_) {
+    if (!demand_ && boundary_ < 0 && most > 0 && rows > rows_) {
         size_t free_b = 0, total_b = 0;
         if (core::gpu_mem_info(&free_b, &total_b) != cudaSuccess)
             return abort_begin("cannot query free memory for prompt passes");
         // The buffers take their products' shared layout, savings() less than own (the full budget the start's placement keeps):
         // the other chunks' streams fit beside what the buffers take.
-        const uint64_t held = tier->free_floor() + own - savings() + (uint64_t) banks * (uint64_t) most * slot +
-                              (uint64_t) tail_rows * pass_row_bytes(g);
+        const uint64_t held = tier->free_floor() + own - savings() + banks_ * (uint64_t) most * slot + (uint64_t) tail_rows * pass_row_bytes(g);
         free_b += tier->lent_bytes();
         pass = room_chunks(free_b, held, (uint64_t) rows_ * pass_row_bytes(g), whole(), kMaxPass);
     }
@@ -441,7 +444,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     std::vector<const void*> up((size_t) NL * NE), dn((size_t) NL * NE);
     for (int l = 0; l < NL; ++l) {
         int k = 0, nb = 0, tail = stage_n_;
-        const int occupied = l < 2 ? 0 : (int) ram_[(size_t) l - 2].size();
+        const int occupied = l < banks_ ? 0 : (int) ram_[(size_t) l - banks_].size();
         for (int e = 0; e < NE; ++e) {
             const core::ExpertTier::Source src = tier->locate(l, e);
             const uint8_t* dev = src.dev;
@@ -467,8 +470,8 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
                     // The initial clear has already consumed any slot overlapping staging.
                     if (src_ptr && (src_addr + x.bytes <= begin || src_addr >= begin + staging_bytes())) save = src_ptr;
                 }
-                x.k = save && l >= 2 ? --tail : k++;
-                uint8_t* to = staging_ + ((size_t) (demand_ ? 0 : (l & 1)) * stage_n_ + x.k) * slot;
+                x.k = save && l >= banks_ ? --tail : k++;
+                uint8_t* to = staging_ + ((size_t) (l % banks_) * stage_n_ + x.k) * slot;
                 dev = to;
                 if (save) {
                     if (cudaMemcpyAsync(to, save, x.bytes, cudaMemcpyDeviceToDevice, copy_) != cudaSuccess)
@@ -503,7 +506,7 @@ bool PromptPath::end(cudaStream_t st, std::string& err) {
     began_ = false;
     cudaStreamSynchronize(st);
     free_all();
-    return restore_tier(st, err);
+    return restore_tier(st, err, boundary_);
 }
 
 uint64_t PromptPath::held_bytes() const {
@@ -511,16 +514,20 @@ uint64_t PromptPath::held_bytes() const {
     return work_bytes(rows_) + (staging_ ? staging_bytes() : 0);
 }
 
-bool PromptPath::restore_tier(cudaStream_t st, std::string& err) {
+bool PromptPath::restore_tier(cudaStream_t st, std::string& err, int64_t boundary) {
     core::ExpertTier* tier = m_.tier();
-    // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
-    bool no_room = false;
-    if (!tier->reclaim(err, true, &no_room)) {
-        if (!no_room) return false;
-        basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
-        err.clear();
+    if (boundary >= 0) {
+        if (!tier->reclaim_to(boundary, err)) return false;
+    } else {
+        // Only a capacity shortfall can leave the copies lent. Decode windows can still read the experts from RAM.
+        bool no_room = false;
+        if (!tier->reclaim(err, true, &no_room)) {
+            if (!no_room) return false;
+            basalt::log::warn("basalt mistral5", "the caches kept part of the expert copies: %s", err.c_str());
+            err.clear();
+        }
+        tier->grow();
     }
-    tier->grow();
     if (!m_.experts()->prompt_begin(st, err)) return false;
     if (cudaStreamSynchronize(st) == cudaSuccess) return true;
     err = "cannot restore the expert tables after the prompt";
@@ -540,7 +547,7 @@ void PromptPath::stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream
 }
 
 void PromptPath::issue(int l, int rows) {
-    const int b = l & 1;
+    const int b = l % banks_;
     const uint64_t slot = m_.stage_slot();
     cudaStreamWaitEvent(copy_, done_[b], 0);
     // a layer's second-card homes are on one card, or on each of them with split homes; where a card reaches the main card its homes
@@ -583,7 +590,7 @@ void PromptPath::issue(int l, int rows) {
     }
     // Both halves are free at the start of a pass. On wide chunks the dense blocks can
     // cover a full layer of transfers. Fill a short first batch from the second layer.
-    if (l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier()->peers().empty()) {
+    if (banks_ == 2 && l == 0 && rows >= kHomeChunk && ram_.size() > 1 && m_.tier()->peers().empty()) {
         cudaStreamWaitEvent(copy_, done_[1], 0);
         for (Staged& x : ram_[1]) {
             if (batch_dst_.size() >= (size_t) stage_n_) break;
@@ -868,10 +875,10 @@ void PromptPath::experts(int l, const float* lat, const int32_t* ids, int rows, 
         return;
     }
     mx::quantize_tokens(lat, rows, LT, LT, route_act_, st);
-    if (staging_) cudaStreamWaitEvent(st, copied_[l & 1], 0);
+    if (staging_) cudaStreamWaitEvent(st, copied_[l % banks_], 0);
     expert_products(g, eb_, up, dn, route_act_, rows, ids, rows, max_pairs, out, st, colmajor_dn, dn_sectors);
     if (staging_ && !hold_) {
-        cudaEventRecord(done_[l & 1], st);   // only the last chunk releases the layer's staging
+        cudaEventRecord(done_[l % banks_], st);   // only the last chunk releases the layer's staging
         // Let the first sort and products launch before another transfer can block their first use.
         if (l + 1 < g.n_moe) issue(l + 1, rows);
     }

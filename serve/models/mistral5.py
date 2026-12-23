@@ -221,6 +221,7 @@ class Mistral5Parser:
         self.state = "content"
         self.buf = ""
         self._opener, self._separator = (_CALL, _ARGS) if marked else (CALL, ARGS)
+        self.tools_offered = bool(tools)  # none offered: a call is text as written
         self.stream_tools = stream_tools
         self.call: ToolCall | None = None
         self.name_done = False
@@ -297,7 +298,7 @@ class Mistral5Parser:
             self.buf = buf[len(buf) - keep:]
             return False
         if self.state == "content":
-            think, call = buf.find(THINK), buf.find(self._opener)
+            think, call = buf.find(THINK), buf.find(self._opener) if self.tools_offered else -1
             if think >= 0 and (call < 0 or think < call):
                 self._emit(out, "content", buf[:think])
                 self.buf, self.state = buf[think + len(THINK):], "reasoning"
