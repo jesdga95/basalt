@@ -887,6 +887,10 @@ __global__ void __launch_bounds__(kCountThreads) add_expert_counts_kernel(const 
 
 }  // namespace
 
+bool clear_expert_counts(int32_t* counts, int64_t n, void* stream) {
+    return cudaMemsetAsync(counts, 0, (size_t) n * sizeof(int32_t), (cudaStream_t) stream) == cudaSuccess;
+}
+
 void add_expert_counts(const int32_t* bounds, int n_expert, int32_t* counts, void* stream) {
     if (n_expert <= 0) return;
     add_expert_counts_kernel<<<(unsigned) ((n_expert + kCountThreads - 1) / kCountThreads), kCountThreads, 0,

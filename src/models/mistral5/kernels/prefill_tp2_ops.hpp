@@ -33,6 +33,8 @@ void stream_step_sp_pf(float* streams, const float* update, const float* update2
                        const uint8_t* peer_scales, const float* write, const float* retain, float max_forget,
                        const PfStreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
 
+/// Zeroes counts [n] on the stream, whatever the memory held: add_expert_counts adds to them. False if CUDA refuses.
+bool clear_expert_counts(int32_t* counts, int64_t n, void* stream);
 /// Adds a chunk's pairs of each expert, from the bounds [n_expert + 1] kernels::moe_sort left, to counts [n_expert].
 void add_expert_counts(const int32_t* bounds, int n_expert, int32_t* counts, void* stream);
 

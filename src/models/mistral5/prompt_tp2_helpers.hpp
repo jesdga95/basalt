@@ -669,6 +669,7 @@ inline void warm_rank_pf(const Mistral5Model& m, TpRankPf& rk, int r) {
     expert_products(g, tmp.eb, reinterpret_cast<const unsigned long long*>(tmp.up_ptrs),
                     reinterpret_cast<const unsigned long long*>(tmp.dn_ptrs), tmp.xq_lat, W, w.ids, W,
                     (int64_t) W * g.n_used, w.lat, st, colmajor_dn, false, w.rw);
+    clear_expert_counts(tmp.picks, g.n_expert, st);
     add_expert_counts(tmp.eb.bounds, g.n_expert, tmp.picks, st);
     latent_peer_sum(w.ex_rows, w.rw, w.ids, 1, g.n_used, g.n_latent, w.lat, st);
     rms_norm_bf16_halves_kshard(tmp.xb, tmp.xb + g.n_latent / 2, m.output_norm(r), 1, g.n_latent, r, g.rms_eps,

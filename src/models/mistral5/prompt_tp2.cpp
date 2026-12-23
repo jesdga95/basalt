@@ -367,7 +367,7 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         return cudaMemcpyAsync((void*) p.up_ptrs, up[r].data(), up[r].size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
                cudaMemcpyAsync((void*) p.dn_ptrs, dn[r].data(), dn[r].size() * sizeof(void*), cudaMemcpyHostToDevice, st) == cudaSuccess &&
                cudaMemcpyAsync(p.pf_mask, mask[r].data(), mask[r].size(), cudaMemcpyHostToDevice, st) == cudaSuccess &&
-               cudaMemsetAsync(p.picks, 0, picks_bytes(g), st) == cudaSuccess &&
+               clear_expert_counts(p.picks, (int64_t) g.n_moe * g.n_expert, st) &&
                cudaStreamSynchronize(st) == cudaSuccess;
     };
     worker.run_pair([&] { u0 = upload_tabs(0); }, [&] { u1 = upload_tabs(1); });

@@ -16,6 +16,8 @@
 //           once (run from test_sp_multipass).
 //   Test 11: add_expert_counts over chunks sorted by moe_sort == a CPU count of each expert's pairs, exactly, at any chunk
 //           split of the same rows, with a peer's pairs (negative ids) left out and the next layer's counts untouched.
+//           The counts start as nonzero bytes: clear_expert_counts on the same stream leaves none of them, and without
+//           it every count is off by what the memory held.
 
 namespace sp_test {
 
@@ -752,15 +754,10 @@ void test_add_expert_counts() {
             e = rng.next() % 3 == 0 ? -1 : (int32_t) std::min(rng.next() % (uint64_t) NE, rng.next() % (uint64_t) NE);
             if (e >= 0) ++want[(size_t) e];
         }
-        want[(size_t) NE] = 7;   // past the layer's counts
         DBuf<int32_t> d_ids(0, P), bounds(0, NE + 1), tok(0, P), dst(0, P);
         DBuf<uint8_t> scr(0, bk::moe_sort_scratch(P, NE));
         d_ids.up(ids);
         for (const int step : {R, 1337, 1}) {
-            DBuf<int32_t> counts(0, NE + 1);
-            std::vector<int32_t> zero((size_t) NE + 1, 0);
-            zero[(size_t) NE] = 7;
-            counts.up(zero);
             const int rows = step == 1 ? 64 : R;
             std::vector<int32_t> ref = want;
             if (rows < R) {
@@ -768,12 +765,26 @@ void test_add_expert_counts() {
                 for (int i = 0; i < rows * K; ++i)
                     if (ids[(size_t) i] >= 0) ++ref[(size_t) ids[(size_t) i]];
             }
-            for (int r = 0; r < rows; r += step) {
-                bk::moe_sort(d_ids.p + (size_t) r * K, std::min(step, rows - r), K, NE, scr.p, bounds.p, tok.p, dst.p, nullptr, st);
-                m5::add_expert_counts(bounds.p, NE, counts.p, st);
+            for (const int fill : {0x5a, 0xff}) {
+                int32_t left;   // what every count holds before the clear
+                std::memset(&left, fill, sizeof(left));
+                for (const bool clear : {true, false}) {
+                    DBuf<int32_t> counts(0, NE + 1);
+                    CK(cudaMemsetAsync(counts.p, fill, counts.n * sizeof(int32_t), st));
+                    if (clear) expect(m5::clear_expert_counts(counts.p, NE, st), "clear_expert_counts NE=%d", NE);
+                    for (int r = 0; r < rows; r += step) {
+                        bk::moe_sort(d_ids.p + (size_t) r * K, std::min(step, rows - r), K, NE, scr.p, bounds.p, tok.p,
+                                     dst.p, nullptr, st);
+                        m5::add_expert_counts(bounds.p, NE, counts.p, st);
+                    }
+                    CK(cudaStreamSynchronize(st));
+                    std::vector<int32_t> exp = ref;
+                    for (int e = 0; !clear && e < NE; ++e) exp[(size_t) e] += left;
+                    exp[(size_t) NE] = left;   // past the layer's counts
+                    expect(counts.down() == exp, "add_expert_counts NE=%d rows=%d in chunks of %d over 0x%02x bytes, %s", NE,
+                           rows, step, fill, clear ? "cleared: equal to the CPU count" : "not cleared: off by them");
+                }
             }
-            CK(cudaStreamSynchronize(st));
-            expect(counts.down() == ref, "add_expert_counts NE=%d rows=%d in chunks of %d: equal to the CPU count", NE, rows, step);
         }
         DBuf<int32_t> counts(0, NE);
         cudaEvent_t e0, e1;
