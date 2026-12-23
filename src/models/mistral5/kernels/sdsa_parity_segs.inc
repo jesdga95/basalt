@@ -1,6 +1,7 @@
-// The batch indexer against independent decode calls and a CPU oracle with exactly representable dots.
-void test_idx_segs(cudaStream_t st, bool bench) {
-    constexpr int H = 4, K = 2048;
+// The batch indexer against independent decode calls and a CPU oracle with exactly representable dots, with H indexer
+// heads (4, or Flash's 8).
+void test_idx_segs(cudaStream_t st, bool bench, int H = 4) {
+    constexpr int K = 2048;
     struct Slot { int rows, visible, keys; };
     const auto run = [&](const std::vector<Slot>& slots, bool reorder, bool tiled) {
         const int count = (int) slots.size();
@@ -124,7 +125,7 @@ void test_idx_segs(cudaStream_t st, bool bench) {
                     expect(std::equal(ids.begin(), ids.end(), got.begin() + r * K), "lower tie index and ascending selected IDs");
                 }
             }
-            std::printf("idx_segs slots=%d rows=%d bucket=%d kernels=%zu -> %zu\n", count, rows, ld, a, b);
+            std::printf("idx_segs H=%d slots=%d rows=%d bucket=%d kernels=%zu -> %zu\n", H, count, rows, ld, a, b);
             if (bench && tiled && !order) {
                 cudaEvent_t start, stop;
                 ck(cudaEventCreate(&start), "segment start"); ck(cudaEventCreate(&stop), "segment stop");
@@ -161,4 +162,5 @@ void test_idx_selection(cudaStream_t st, bool bench) {
     test_idx_topk_parity(st);
     test_idx_topk_mixed_depth(st);
     test_idx_segs(st, bench);
+    test_idx_segs(st, false, 8);
 }

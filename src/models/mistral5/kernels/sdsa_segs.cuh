@@ -16,6 +16,7 @@ struct IdxGroups {
 };
 static_assert(sizeof(IdxGroups) <= 384 && kBatchCap <= UINT16_MAX);
 
+template <int H>
 __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_segs_kernel(
     const float* __restrict__ qf, const float* __restrict__ qw, const int32_t* __restrict__ pos, int top_k,
     __grid_constant__ const IdxGroups groups, int count, float* __restrict__ scores, int64_t ld) {
@@ -28,15 +29,16 @@ __global__ void __launch_bounds__(kDecScoreWarps * 32, 4) idx_scores_segs_kernel
     }
     const auto& g = groups.group[lo];
     const unsigned first = lo ? groups.group[lo - 1].end_block : 0;
-    idx_scores_decode_stage(qf, qw, pos, g.end_row, top_k, g.idx, g.stride, scores, ld, g.row0,
-                            (int64_t) (blockIdx.x - first) * kDecScoreKeys);
+    idx_scores_decode_stage<H>(qf, qw, pos, g.end_row, top_k, g.idx, g.stride, scores, ld, g.row0,
+                               (int64_t) (blockIdx.x - first) * kDecScoreKeys);
 }
 
 }  // namespace
 
 void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const IdxSeg* segs, int count, int heads,
                      int top_k, float* scores, int64_t score_cap, int32_t* sel, void* scratch, void* stream) {
-    if (heads != kIdxHeads) basalt::throw_runtime("mistral5 idx_select_segs: the indexer has 4 heads");
+    if (heads != 4 && heads != 8) basalt::throw_runtime("mistral5 idx_select_segs: the indexer has 4 or 8 heads");
+    const int tile_rows = heads == 4 ? kDecScoreRows<4> : kDecScoreRows<8>;   // a group's rows: a decode block's
     for (int i = 0; i < count;) {
         const IdxSeg& first = segs[i];
         if (first.keys <= top_k) { ++i; continue; }
@@ -62,19 +64,19 @@ void idx_select_segs(const float* qf, const float* qw, const int32_t* pos, const
             if (sg.keys <= top_k) continue;
             const int end = sg.row0 - base + sg.rows;
             const int64_t width = std::max(ld, sg.keys);
-            if (sg.rows > 8 || n + (sg.rows + kDecScoreRows - 1) / kDecScoreRows > kIdxGroups ||
+            if (sg.rows > 8 || n + (sg.rows + tile_rows - 1) / tile_rows > kIdxGroups ||
                 end * width > score_cap) break;
             rows = end;
             ld = width;
-            for (int r = sg.row0 - base; r < end; r += kDecScoreRows) {
+            for (int r = sg.row0 - base; r < end; r += tile_rows) {
                 blocks += (unsigned) ((sg.keys + kDecScoreKeys - 1) / kDecScoreKeys);
                 groups.group[n++] = {sg.cache->idx, idx_stride(*sg.cache), blocks, (uint16_t) r, (uint16_t) end};
             }
         }
         // Only pos[r]+1 keys are live, not ld. The exact selector skips short rows between groups. Its scratch
         // bound is monotone in rows and bucket; both fit the window allocation. Finish before overwriting scores.
-        bk::launch_pdl(idx_scores_segs_kernel, dim3(blocks), dim3(kDecScoreWarps * 32), 0, (cudaStream_t) stream,
-                       q, w, pos + base, top_k, groups, n, scores, ld);
+        bk::launch_pdl(heads == 4 ? idx_scores_segs_kernel<4> : idx_scores_segs_kernel<8>, dim3(blocks),
+                       dim3(kDecScoreWarps * 32), 0, (cudaStream_t) stream, q, w, pos + base, top_k, groups, n, scores, ld);
         check("idx_scores_segs");
         idx_topk(scores, ld, pos + base, rows, top_k, ld, selected, scratch, stream);
     }
