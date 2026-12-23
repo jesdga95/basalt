@@ -180,31 +180,32 @@ def page_routes(router, shared):
             self._json(200, editor.view(view) if editor else view)
 
         def _salty_change(self, path: str, req: dict) -> None:
-            """POST /api/salty/propose {target, changes}: what a change to the config file would do, with nothing written.
-            POST /api/salty/save {target, changes, revision}
-            makes it. 409 when the file is another one by now, with the change proposed again against it."""
+            """POST /api/salty/propose {target, changes or remove}: what a change to the config file would do, with nothing written.
+            POST /api/salty/save, the same and `revision`, makes it. 409 when the file is another one by now, with the change proposed again against it."""
             editor = getattr(shared, "config_editor", None)
             if editor is None:
                 return self._json(409, {"error": {"message": "this server's settings are not known"}})
             save = path == "/api/salty/save"
-            if set(req) - {"target", "changes", *(["revision"] if save else [])}:
-                raise ValueError('send {"target": BLOCK, "changes": {KEY: VALUE}}')
-            target, changes = req.get("target"), req.get("changes")
+            if set(req) - {"target", "changes", "remove", *(["revision"] if save else [])}:
+                raise ValueError('send {"target": BLOCK, "changes": {KEY: VALUE}}, or {"target": BLOCK, "remove": true}')
+            target, changes, remove = req.get("target"), req.get("changes"), req.get("remove") or False
+            if not isinstance(remove, bool):
+                raise ValueError("remove: true or false")
             if not own_page(self.headers):
                 return self._json(403, {"error": {"message": "the config can be changed only from the server's own page"}})
             local = may_save(self.client_address, self.headers, shared.api_key)
             if not save:
-                return self._json(200, editor.propose(target, changes, local))
+                return self._json(200, editor.propose(target, changes, local, remove))
             if not local:
                 return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
                                                              "browser on the server's own machine"}})
             if router.registering:                       # the start still reads the file for its models
                 return self._json(503, {"error": {"message": "the server is still starting: save again in a moment"}})
             try:
-                done = editor.save(target, changes, req.get("revision"))
+                done = editor.save(target, changes, req.get("revision"), remove)
             except Conflict as e:
                 try:
-                    again = {"proposal": editor.propose(target, changes, local)}
+                    again = {"proposal": editor.propose(target, changes, local, remove)}
                 except ValueError:                       # the change no longer fits the file
                     again = {}
                 return self._json(409, {"error": {"message": str(e)}, **again})

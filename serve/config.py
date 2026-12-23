@@ -233,37 +233,44 @@ def read_config(path: str, text: str | None = None) -> dict:
 SECRET_WORDS = frozenset({"key", "apikey", "token", "secret", "password", "passwd"})
 
 
+HIDDEN = "(hidden)"                         # stands for a secret's value wherever a person or a model reads the settings
+
+
 def secret_name(name) -> bool:
-    """A setting whose name may hold a secret (api-key, key, token, password, in any spelling): never shown."""
+    """A setting whose name may hold a secret (api-key, key, token, password, in any spelling): its value is never shown.
+    The engine's own flags hold none (`turn-token` is a token's number)."""
     words = re.split(r"[^a-z0-9]+", re.sub(r"([a-z0-9])([A-Z])", r"\1-\2", str(name)).lower())
-    return not SECRET_WORDS.isdisjoint(words)
+    return not SECRET_WORDS.isdisjoint(words) and config_name(name) not in ENGINE_FLAGS
 
 
 def without_secrets(value):
-    """`value` with every field whose name may hold a secret dropped, at any depth."""
+    """`value` with the value of every field whose name may hold a secret hidden, at any depth."""
     if isinstance(value, dict):
-        return {k: without_secrets(v) for k, v in value.items() if not secret_name(k)}
+        return {k: HIDDEN if secret_name(k) else without_secrets(v) for k, v in value.items()}
     if isinstance(value, list):
         return [without_secrets(v) for v in value]
     return value
 
 
 def words_without_secrets(words: list[str]) -> list[str]:
-    """Command-line words with every flag whose name may hold a secret dropped, and its value with it."""
+    """Command-line words with the value of every flag whose name may hold a secret hidden."""
     out, i = [], 0
     while i < len(words):
         flag, eq, _ = words[i].partition("=")
-        if flag.startswith("-") and secret_name(flag.lstrip("-")):
-            i += 1 if eq or i + 1 == len(words) or words[i + 1].startswith("--") else 2
-            continue
         out.append(words[i])
+        if flag.startswith("-") and secret_name(flag.lstrip("-")):
+            if eq:
+                out[-1] = f"{flag}={HIDDEN}"
+            elif i + 1 < len(words) and not words[i + 1].startswith("--"):
+                out.append(HIDDEN)
+                i += 1
         i += 1
     return out
 
 
 def settings_view(config: str | None, cli: list[str]) -> dict:
     """What the server was started with, for the console chat (/api/salty/config): the --config file as written and
-    the command line as typed, with no secret in either."""
+    the command line as typed, with every secret's value hidden."""
     view = {"command_line": words_without_secrets(cli)}
     if config:
         view["config_path"] = os.path.abspath(config)

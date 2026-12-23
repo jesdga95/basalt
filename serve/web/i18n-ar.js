@@ -254,6 +254,8 @@ window.BASALT_LOCALES.ar = {
   "chat.tvConfig": "Suggest a change",
   "chat.tpConfig": "Preparing a change",
   "chat.cfgEntry": "Model: {name}",
+  "chat.cfgAdd": "New model: {name}",
+  "chat.cfgDrop": "Remove model: {name}",
   "chat.cfgEngine": "Engine",
   "chat.cfgServer": "Server",
   "chat.cfgCli": "Command line",

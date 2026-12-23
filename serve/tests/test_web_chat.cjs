@@ -178,9 +178,9 @@ assert.equal(chatLiveState("S", { command_line: ["--model", "/m/a b.gguf", "--kv
 assert.match(chatLiveState("S", { error: "HTTP 401" }), /not available \(HTTP 401\)/);
 
 // a saved change is told apart from what the server runs with, and the model reads which keys it may suggest
-const edited = chatLiveState("S", { config: { models: [] }, config_on_disk: { models: [{ kv: "int8" }] }, command_line: [], editable: { model: ["kv", "gpu"], server: ["lazy"] } });
+const edited = chatLiveState("S", { config: { models: [] }, config_on_disk: { models: [{ kv: "int8" }] }, command_line: [], packs: ["/m/A.basalt", "/m/B.basalt"] });
 assert.match(edited, /newer than the settings the server runs with\. After a restart it runs with:\n\{"models":\[\{"kv":"int8"\}\]\}/);
-assert.match(edited, /For a model or engine: kv, gpu\. For server: lazy\./);
+assert.match(edited, /that the config does not use:\n\/m\/A\.basalt\n\/m\/B\.basalt$/);
 
 /* ---- a config change: what the model is told, and the card ---- */
 const prop = { target: "models[0]", block: "entry", name: "q<b>", file: "basalt_config.json", revision: "r1",
@@ -213,6 +213,19 @@ for (const [paste, key] of [["no-file", "cfgNoFile"], ["read-only", "cfgReadOnly
   assert.ok(/data-copy.*monitor\.copy/.test(bar(cardHtml)) && !cardHtml.includes("data-cs"), "Copy in place of Apply");
 }
 assert.ok(!/<pre|<button|cfb/.test(chatCard({ p: { ...prop, paste: "read-only", add: "" }, state: "open" }, 7, T)), "only a key to remove: nothing to copy");
+// a model added or removed: its whole entry as new or old lines
+const entry = (op, a, b) => ({ ...prop, op, changes: [["model", "n.basalt"], ["alias", "<n>"]].map(([key, v]) => ({ key, from: a ? v : null, to: b ? v : null })) });
+cardHtml = chatCard({ p: entry("add", false, true), state: "open" }, 7, T);
+assert.equal(code(cardHtml), '<span class="ad">+ &quot;model&quot;: &quot;n.basalt&quot;</span><span class="ad">+ &quot;alias&quot;: &quot;&lt;n&gt;&quot;</span>');
+assert.match(cardHtml, /title="cfgAdd/);
+cardHtml = chatCard({ p: entry("remove", true, false), state: "open" }, 7, T);
+assert.ok(cardHtml.includes('title="cfgDrop') && code(cardHtml).startsWith('<span class="rm">- &quot;model&quot;') && !cardHtml.includes('"ad"'));
+cardHtml = chatCard({ p: { ...entry("remove", true, false), paste: "read-only", add: "" }, state: "open" }, 7, T);
+assert.ok(code(cardHtml).startsWith('<span class="rm">') && between(cardHtml).includes("cfgReadOnly") && !/cfgRemove|<button/.test(cardHtml), "by hand: the entry to take out");
+assert.match(chatProposalText(entry("add", false, true)), /in a card: a new entry for q<b>: model to "n\.basalt", alias to "<n>"\./);
+assert.match(chatProposalText(entry("remove", true, false)), /in a card: remove the entry of q<b>\./);
+// text in a page or a model's name can make the model call a tool, and no tool saves: only a press on the card does
+assert.deepEqual(SALTY_TOOLS.map(t => t.function.name).filter(n => /save|apply|write/.test(n)), []);
 // the loop keeps the card beside the tool's text, and only the text is sent
 lp = await run(i => i ? { finish: "stop", text: "ok" } : { finish: "tool_calls", calls: [call("c1", "suggest_config", {})] }, { result: { content: "told", card: { p: prop, state: "open" } } });
 assert.equal(lp.msgs[2].content, "told"); assert.equal(lp.msgs[2].card.state, "open");
@@ -438,6 +451,13 @@ assert.ok(!BAD.test(chatSnapshot({ model: undefined, gpus: [{ name: undefined, u
     assert.equal(h.posts.length, 1, "a conflict never saves by itself");
     h.click(["data-cs"], { cs: "2" }); html = await settle(h);
     assert.equal(h.posts[1][1].revision, "r2"); assert.ok(html.includes("</svg>Applied<") && !html.includes("in the meantime"));
+
+    // removing a model sends the removal, not its keys
+    const gone = msgs();
+    gone[2].card.p = entry("remove", true, false);
+    h = boot(() => [200, { backup: "b" }], gone);
+    h.click(["data-cs"], { cs: "2" }); await settle(h);
+    assert.deepEqual(h.posts[0][1], { target: "models[0]", revision: "r1", remove: true });
 
     // two changes in one reply: a card each, then the stats under the bubble; pressing one leaves the other
     const twoMsgs = msgs();

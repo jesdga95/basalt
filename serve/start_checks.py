@@ -1,12 +1,40 @@
 """What the settings alone say about a start: the checks the server makes before it listens, with no engine and no model
-file read. A ValueError names what stops the start."""
+file opened for its contents. A ValueError names what stops the start."""
 from __future__ import annotations
 
 import math
+import os
+from pathlib import Path
 
 from serve.config import check_engine_flags
 from serve.engine import suspend
 from serve.engine.vision import check_gpu, gpu_text
+
+
+def model_file_problems(settings) -> list[str]:
+    """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
+    engine is given: relative ones are already resolved against the config file)."""
+    out = []
+    for i, (m, *_rest) in enumerate(settings):
+        if not m.model or not m.engine_bin or (m.mock_engine and m.config):
+            continue
+        if m.config:
+            who = f"model '{m.alias}'" if m.alias else f"models[{i}]"
+            where = f' (the "model" key in {Path(m.config).name})'
+        else:
+            who, where = "model", " (--model)"
+        if os.path.isdir(m.model):
+            why = f"{m.model} is a directory, not a model file"
+        elif not os.path.exists(m.model):
+            why = f"file not found: {m.model}"
+        else:
+            try:
+                with open(m.model, "rb"):
+                    continue
+            except OSError as e:
+                why = f"can't read {m.model}: {e.strerror or e}"
+        out.append(f"{who}: {why}{where}")
+    return out
 
 
 def pack_model(a) -> bool:

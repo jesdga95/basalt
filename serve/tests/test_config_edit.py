@@ -9,8 +9,8 @@ from unittest import mock
 
 from serve import config_edit, flag_table
 from serve.config import read_config, settings_view
-from serve.config_edit import MODEL_KEYS, SERVER_KEYS, Conflict, ConfigEditor, checked_changes, edit_text
-from tools.flags.table import ACCESS, problems
+from serve.config_edit import BY_HAND, ENGINE_KEYS, ENTRY_KEYS, SERVER_KEYS, Conflict, ConfigEditor, checked_changes, edit_text, remove_block
+from tools.flags.table import problems
 
 TEXT = """// my box
 {
@@ -82,8 +82,34 @@ class Text(unittest.TestCase):
 
     def test_other_spellings_of_a_key(self):
         self.assertEqual(edit_text('{"engine": {"max_context": 1}}', "engine", {"max-context": 2}), '{"engine": {"max_context": 2}}')
-        with self.assertRaisesRegex(ValueError, "twice"):
-            edit_text('{"engine": {"max_context": 1, "max-context": 3}}', "engine", {"max-context": 2})
+        twice = '{"engine": {"max_context": 1, "max-context": 3}}'      # the last one counts
+        self.assertEqual(edit_text(twice, "engine", {"max-context": 2}), '{"engine": {"max-context": 2}}')
+        self.assertEqual(edit_text(twice, "engine", {"max-context": None}), '{"engine": {}}')
+
+    def test_adding_an_entry(self):
+        new = {"model": "c/N\u00eb//w {1}.basalt", "alias": "n"}
+        line = '{ "model": "c/N\u00eb//w {1}.basalt", "alias": "n" }'
+        self.assertEqual(self.edit("new", new), TEXT.replace('"twin" }\n', f'"twin" }},\n    {line}\n'))
+        for before, after in (('{"models": []}', f'{{"models": [{line}]}}'),
+                              ('{\n  "models": [] // none\n}', f'{{\n  "models": [\n    {line}\n  ] // none\n}}'),
+                              ('{\r\n  "models": [\r\n    // none\r\n  ]\r\n}', f'{{\r\n  "models": [\r\n    {line}\r\n    // none\r\n  ]\r\n}}'),
+                              ('{"models": [{"model": "a"}]}', f'{{"models": [{{"model": "a"}}, {line}]}}')):
+            self.assertEqual(self.edit("new", new, before), after)
+
+    def test_removing_an_entry_or_a_block(self):
+        self.assertEqual(remove_block(TEXT, 0), TEXT.replace('    { "model": "a/Big.basalt", "alias": "big", "gpu": 0 },\n', ""))
+        i, j = TEXT.index('    {\n      "model": "b/Small'), TEXT.index('    { "model": "b/Small.basalt", "alias": "twin"')
+        self.assertEqual(remove_block(TEXT, 1), TEXT[:i] + TEXT[j:])
+        self.assertEqual(remove_block(TEXT, 2), TEXT.replace('    },\n    { "model": "b/Small.basalt", "alias": "twin" }\n', "    }\n"))
+        self.assertEqual(remove_block('{"models": [{"model": "a"}, {"model": "b"}]}', 0), '{"models": [{"model": "b"}]}')
+        self.assertEqual(remove_block('{"models": [{"model": "a"}, {"model": "b"}]}', 1), '{"models": [{"model": "a"}]}')
+        for i in range(3):
+            left = read_config("x", TEXT)["models"]
+            del left[i]
+            self.assertEqual(read_config("x", remove_block(TEXT, i))["models"], left)
+        gone = remove_block(TEXT, "engine")
+        self.assertNotIn("engine", read_config("x", gone))
+        self.assertIn("// my box", gone)
 
     def test_every_edit_keeps_the_rest(self):
         # each key of each block set, added and removed: the file parses, and only that block's object changed
@@ -109,31 +135,39 @@ class Allowed(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, why):
             checked_changes(block, changes)
 
-    def test_nothing_about_files_programs_or_access_is_on_the_list(self):
-        keys = {*SERVER_KEYS, *MODEL_KEYS}
-        self.assertFalse(keys & ACCESS)
+    def test_every_key_is_either_open_or_refused_with_where_to_set_it(self):
         table = flag_table.load()
-        for key in ACCESS:
-            if key in table["server"]:
-                for block in ("engine", "server", "entry"):
-                    self.refused("can't be changed from the chat", {key: "x"}, block)
-        # everything not marked is refused, engine flags too
-        for section in ("server", "engine"):
-            for key in set(table[section]) - keys:
-                self.refused("can't be changed from the chat", {key: 1})
+        for block, keys in (("server", SERVER_KEYS), ("engine", ENGINE_KEYS), ("entry", ENTRY_KEYS)):
+            for key in keys:
+                with self.subTest(block=block, key=key):
+                    if key in BY_HAND:
+                        self.refused(f"^{key} can't be changed from the chat. Tell the user to set it by hand in the config file", {key: "x"}, block)
+                        self.refused("can't be changed from the chat", {key: None}, block)
+                    else:
+                        self.assertEqual(checked_changes(block, {key: None}) if key != "model" else {key: None}, {key: None})
+        for key in ("api-key", "api-key-file", "engine-bin"):
+            for block in ("server", "engine", "entry"):
+                self.refused("by hand on the command line", {key: "x"}, block)
+        # who gets in, programs and diagnostics, by name: a mark that goes missing shows here
+        self.assertLessEqual({"api-key", "api-key-file", "host", "web-host", "listen-fd", "allowed-host", "cors-origin", "image-url-host", "image-dir",
+                              "image-remote-only", "vision-exe", "engine-bin", "debug", "trace-dir", "draft-log", "exp", "totals-file",
+                              *(k for k in table["engine"] if k.startswith(("diag-", "dump-", "trace-")))}, BY_HAND)
+        self.assertFalse({"port", "conversation-cache-disk-mib", "conversation-cache-dir", "idle-unload", "kv", "alias", "model",
+                          "max-context", "gpu", "spec", "max-queue", "request-lines"} & BY_HAND)
         # spellings the config reader accepts do not get around it
-        for key in ("--engine-bin", "ENGINE_BIN", " api_key ", "vision_exe", "Control-Vector"):
-            self.refused("can't be changed|not a setting", {key: "x"})
+        for key in ("--host", "HOST", " vision_exe ", "Cors_Origin", "--API-KEY"):
+            self.refused("can't be changed from the chat", {key: "x"}, "server")
 
-    def test_the_table_refuses_the_marker_on_a_path_or_access_flag(self):
+    def test_a_new_path_access_or_diagnostic_flag_needs_a_mark_and_is_refused_until_then(self):
         import copy
-        for section, key in (("server", "engine-bin"), ("server", "cors-origin"), ("server", "vision-exe"), ("server", "image-dir"),
-                             ("engine", "conversation-cache-dir"), ("engine", "control-vector"), ("engine", "exp"),
-                             ("engine", "diag-gpu-check"), ("engine", "trace-dir"), ("engine", "expert-profile")):
-            table = copy.deepcopy(flag_table.load())
-            table[section][key].setdefault("flag", {})["salty"] = True
-            with self.subTest(key=key):
-                self.assertTrue([p for p in problems(table, ["x"]) if key in p and "salty" in p])
+        table = copy.deepcopy(flag_table.load())
+        for section in ("server", "engine"):
+            for key, flag in (("new-exe", {"value": "PATH"}), ("extra-origin", {"value": "X"}), ("dump-new", {}), ("notes", {"value": "FILE"})):
+                table[section][key] = {"flag": {**flag, **({"type": "string"} if flag and section == "engine" else {})}, "help": "x"}
+                self.assertTrue(flag_table.by_hand(key, table[section][key]))
+                self.assertTrue([p for p in problems(table, ["x"]) if key in p and "by_hand" in p], key)
+                table[section][key]["flag"]["by_hand"] = False
+                self.assertFalse([p for p in problems(table, ["x"]) if key in p and "by_hand" in p], key)
 
     def test_wrong_keys_are_explained(self):
         self.refused("did you mean max-context", {"max-contxt": 1})
@@ -142,13 +176,23 @@ class Allowed(unittest.TestCase):
         self.refused("object of config keys", '{"kv": "int8"}')
         self.refused("object of config keys", {})
         self.refused("given twice", {"max-context": 1, "max_context": 2})
-        self.refused("at most", {f"k{i}": 1 for i in range(17)})
+        self.refused("at most", {f"k{i}": 1 for i in range(65)})
+        self.refused("use its name as target", {"alias": "x"}, "engine")
+        self.refused("remove: true", {"model": None})
 
     def test_wrong_values(self):
-        for value in ("/etc/passwd", "../x", "--no-pool", "-1", "a b", "", "x\ny", "C:\\x", "http://a", "\u202eint8", "a" * 65):
-            self.refused("not a value", {"kv": value})
-        for value in ({"a": 1}, [], [["x"]], [True], ["0", "1"], float("nan"), float("inf")):
-            self.refused("give one value", {"gpu": value})
+        for value in ("--no-pool", "-x", "- a", "--model=/x"):
+            self.refused("can't start with a dash", {"alias": value})
+        for value in ("a\nb", "a\x00", "a\u202eb", "a\u200bb", "a\u2028b"):
+            self.refused("does not show", {"alias": value})
+        for value in ("", "  ", "a" * 5000):
+            self.refused("empty or too long", {"alias": value})
+        for value in ({"a": 1}, [], [["x"]], [True], float("nan"), float("inf")):
+            self.refused("give a number", {"gpu": value})
+        for value in ('x", "vision-exe": "/bin/sh', "a // b", "C:\\x\\y", "/m/Mod\u00e8le (1).basalt", "http://a", "-1"):
+            self.assertEqual(checked_changes("entry", {"alias": value}), {"alias": value})      # one value, whatever it holds
+            text = edit_text('{"models": [{"model": "m"}]}', 0, {"alias": value})
+            self.assertEqual(read_config("x", text)["models"], [{"model": "m", "alias": value}])
         self.refused("is not one of fp16", {"kv": "q8_0"})
         self.refused("is not one of", {"drafter": "eagle"})
         self.refused("takes a value", {"max-context": True})
@@ -216,6 +260,68 @@ class File(unittest.TestCase):
         self.path.unlink()
         with self.assertRaisesRegex(ValueError, "can't be read"):
             e.propose("engine", {"spec": 6}, True)
+
+    def test_add_rename_and_remove_a_model(self):
+        e = self.editor()
+        p = e.propose("new", {"alias": "third", "kv": "int8", "model": "c/Third.basalt"}, True)
+        self.assertEqual((p["op"], p["target"], p["name"], [c["key"] for c in p["changes"]]), ("add", "new", "third", ["model", "alias", "kv"]))
+        e.save("new", {c["key"]: c["to"] for c in p["changes"]}, p["revision"])
+        self.assertIn('\n    { "model": "c/Third.basalt", "alias": "third", "kv": "int8" }\n', self.path.read_text())
+        self.save(e, "third", {"alias": "coder", "model": "d/Other.basalt"})
+        self.assertEqual(read_config(str(self.path))["models"][3], {"model": "d/Other.basalt", "alias": "coder", "kv": "int8"})
+        with self.assertRaisesRegex(ValueError, "names two models"):
+            e.propose("coder", {"alias": "big"}, True)
+        for name in ("coder", "twin", "big"):
+            p = e.propose(name, None, True, True)
+            self.assertEqual((p["op"], {c["to"] for c in p["changes"]}), ("remove", {None}))
+            e.save(name, None, p["revision"], True)
+        self.assertEqual([m["model"] for m in read_config(str(self.path))["models"]], ["b/Small.basalt"])
+        self.assertIn("// the big one", self.path.read_text())
+        with self.assertRaisesRegex(ValueError, "only model"):
+            e.propose("Small.basalt", None, True, True)
+        for target, changes, why in (("new", {"alias": "x"}, 'needs "model"'), ("new", {"model": None}, "remove: true"), ("nope", None, "no model is called")):
+            with self.assertRaisesRegex(ValueError, why):
+                e.propose(target, changes, True, changes is None)
+        for target, changes in (("new", None), ("server", None), ("Small.basalt", {"kv": "int8"})):
+            with self.assertRaises(ValueError):
+                e.propose(target, changes, True, True)
+
+    def test_adding_to_an_empty_list(self):
+        self.path.write_text('{\n  "version": 2,\n  "models": []\n}\n')
+        self.save(self.editor(), "new", {"model": "a.basalt"})
+        self.assertEqual(self.path.read_text(), '{\n  "version": 2,\n  "models": [\n    { "model": "a.basalt" }\n  ]\n}\n')
+
+    def test_a_block_with_settings_only_a_person_changes_stays(self):
+        self.path.write_text(TEXT.replace('  "engine": {', '  "server": { "port": 81, "host": "0.0.0.0" },\n  "engine": {'))
+        with self.assertRaisesRegex(ValueError, "^host can't be changed"):
+            self.editor().propose("server", None, True, True)
+        p = self.editor().propose("server", {"port": 82}, True)
+        self.assertEqual(p["changes"], [{"key": "port", "from": 81, "to": 82}])
+
+    def test_packs_on_disk(self):
+        (self.dir / "a").mkdir()
+        for n in ("Big.basalt", "Other.basalt", "Split-01.basalt", "Split-02.basalt", "notes.txt"):
+            (self.dir / "a" / n).touch()
+        e, a = self.editor(), str(self.dir / "a")
+        self.assertEqual(e.view(settings_view(str(self.path), []))["packs"], [f"{a}/Other.basalt", f"{a}/Split-01.basalt"])
+        # a name alone finds the one pack it can mean; not for a caller who may not save, who learns nothing about the disk
+        self.assertEqual(e.propose("new", {"model": "other"}, True)["changes"][0]["to"], f"{a}/Other.basalt")
+        self.assertEqual(e.propose("new", {"model": "other"}, False)["changes"][0]["to"], "other")
+
+    def test_a_model_file_that_is_not_there(self):
+        (self.dir / "a").mkdir()
+        (self.dir / "b").mkdir()
+        for n in ("a/Big.basalt", "b/Small.basalt"):
+            (self.dir / n).touch()
+        e = ConfigEditor(str(self.path), ["--config", str(self.path), "--engine-bin", "basalt"], "basalt")
+        with mock.patch.object(config_edit, "flag_refused", return_value=False) as ask, \
+                mock.patch("serve.config_check.engine_flags_of", return_value=None):
+            with self.assertRaisesRegex(ValueError, "would not start.*file not found.*gone.basalt"):
+                e.propose("big", {"model": "a/gone.basalt"}, True)
+            self.assertFalse(ask.called)
+            self.assertEqual(e.propose("big", {"model": "/etc/gone", "kv": "int8"}, False)["paste"], "remote")
+            self.assertFalse(ask.called, "nothing runs or is looked up for a caller who may not save")
+            self.assertEqual(e.propose("big", {"spec": 6}, True)["changes"][0]["to"], 6)
 
     def test_a_flag_the_model_lacks(self):
         with mock.patch.object(config_edit, "flag_refused", return_value=True) as ask, \
@@ -316,7 +422,9 @@ class File(unittest.TestCase):
         self.assertEqual((self.dir / "dots" / "basalt.prev.json").read_text(), TEXT)
 
     def test_no_config_file(self):
-        e = ConfigEditor(None, ["--model", "m.basalt", "--engine-bin", "basalt"])
+        pack = self.dir / "m.basalt"
+        pack.touch()
+        e = ConfigEditor(None, ["--model", str(pack), "--engine-bin", "basalt"])
         p = e.propose("m", {"gpu": [0, 1], "gpu-mode": "peer", "kv": "int8", "resident-experts": True}, True)
         self.assertEqual((p["paste"], p["add"]), ("no-file", "--gpu 0,1 --gpu-mode peer --kv int8 --resident-experts"))
         with self.assertRaisesRegex(ValueError, "set gpu-mode"):
@@ -325,6 +433,10 @@ class File(unittest.TestCase):
             e.propose("m", {"max-context": "lots"}, True)
         with self.assertRaisesRegex(ValueError, "leave out"):
             e.propose("m", {"kv": None}, True)
+        self.assertEqual(e.propose("m", {"alias": "my model"}, True)["add"], "--alias 'my model'")
+        for target, changes, remove in (("new", {"model": "x"}, False), ("m", None, True)):
+            with self.assertRaisesRegex(ValueError, "without a config file"):
+                e.propose(target, changes, True, remove)
         with self.assertRaisesRegex(ValueError, "without a config file"):
             e.save("m", {"kv": "int8"}, "x")
 
@@ -332,7 +444,6 @@ class File(unittest.TestCase):
         e = self.editor()
         started = settings_view(str(self.path), [])
         self.assertNotIn("config_on_disk", e.view(started))
-        self.assertIn("max-context", e.view(started)["editable"]["model"])
         self.save(e, "engine", {"spec": 6})
         view = e.view(started)
         self.assertEqual((view["config"]["engine"].get("spec"), view["config_on_disk"]["engine"]["spec"]), (None, 6))

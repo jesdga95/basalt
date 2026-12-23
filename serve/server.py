@@ -38,7 +38,7 @@ from serve.config import (build_parser, check_engine_flags,  # noqa: E402
                           start_items, with_spec)
 from serve.engine import process as engine_process  # noqa: E402
 from serve.engine import lifeline  # noqa: E402
-from serve.start_checks import check_model_cache, check_settings, check_start, pack_model  # noqa: E402
+from serve.start_checks import check_model_cache, check_settings, check_start, model_file_problems, pack_model  # noqa: E402
 from serve.engine.errors import EngineStartError  # noqa: E402
 from serve.engine.image_source import image_sources_of  # noqa: E402
 from serve.engine.flags import flag_int, flag_value  # noqa: E402
@@ -137,32 +137,6 @@ def check_web_listener(a) -> str:
         except OSError:
             raise ValueError(f"port {a.web_port} is in use (--web-port N)") from None
     return web_host
-
-
-def model_file_problems(settings) -> list[str]:
-    """One plain line for each configured model whose file is missing, a directory or unreadable (the same paths the
-    engine is given: relative ones are already resolved against the config file)."""
-    out = []
-    for i, (m, *_rest) in enumerate(settings):
-        if not m.model or not m.engine_bin or (m.mock_engine and m.config):
-            continue
-        if m.config:
-            who = f"model '{m.alias}'" if m.alias else f"models[{i}]"
-            where = f' (the "model" key in {Path(m.config).name})'
-        else:
-            who, where = "model", " (--model)"
-        if os.path.isdir(m.model):
-            why = f"{m.model} is a directory, not a model file"
-        elif not os.path.exists(m.model):
-            why = f"file not found: {m.model}"
-        else:
-            try:
-                with open(m.model, "rb"):
-                    continue
-            except OSError as e:
-                why = f"can't read {m.model}: {e.strerror or e}"
-        out.append(f"{who}: {why}{where}")
-    return out
 
 
 def pool_plans(engine_bin, model, gpu, words) -> list[dict]:

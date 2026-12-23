@@ -204,7 +204,7 @@ const SALTY_PROMPT = [
   "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
-  "To change a setting, call suggest_config; never write config JSON in your answer. live_state lists the keys it takes. The user sees the change in a card and applies it there; you cannot apply it, so never say it is done.",
+  "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card and applies it there; you cannot apply it, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
   "If the tools do not show it, say you do not know.",
   "For questions about yourself, the chat, the Benchmark or the Requests page, read console.md.",
   "You get at most 6 rounds of tool calls per question. Plan them: call several tools in one round when you can. When the budget runs out you will be told, and then you answer from what you have.",
@@ -213,9 +213,10 @@ const SALTY_TOOLS = [
   { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
   { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } },
-  { type: "function", function: { name: "suggest_config", description: "Suggest a change to one block of the config file. The user sees it in a card with an Apply button; this writes nothing. Put keys that belong together, like gpu and gpu-mode, in one call.", parameters: { type: "object", properties: {
-    target: { type: "string", description: "A model's name for that model only, \"engine\" for every model, or \"server\" for the server's own options" },
-    changes: { type: "object", additionalProperties: true, description: "The keys to set and their new values, for example {\"max-context\": 65536}. null removes a key" } }, required: ["target", "changes"] } } }];
+  { type: "function", function: { name: "suggest_config", description: "Suggest a change to one block of the config file. The user sees it in a card with an Apply button; this writes nothing. Put keys that belong together, like gpu and gpu-mode, in one call. Rename a model by setting its alias. API keys, hosts and other access settings can't be changed here.", parameters: { type: "object", properties: {
+    target: { type: "string", description: "A model's name for that model only, \"engine\" for every model, \"server\" for the server's own options, or \"new\" to add a model" },
+    changes: { type: "object", additionalProperties: true, description: "The keys to set and their new values, for example {\"max-context\": 65536}. null removes a key. A new model needs \"model\", the path of its .basalt file" },
+    remove: { type: "boolean", description: "true removes the whole model entry; leave changes out then" } }, required: ["target"] } } }];
 const SALTY_MAX_ROUNDS = 6;
 // sent as the last message of the request after the final tool round, which offers no tools: the model answers from what it has
 const SALTY_LAST_ROUND = "Tool budget used up. Answer the question now from the tool results above, without calling any tools. If something is still unknown, say so.";
@@ -303,12 +304,12 @@ function chatLiveState(snapshot, cfg) {
   const c = cfg.config && typeof cfg.config === "object" ? `Config file${chatTxt(cfg.config_path) ? ` ${cfg.config_path}` : ""}, as written:\n${JSON.stringify(cfg.config)}`
     : cli ? "Started without a config file." : `Server settings: not available (${chatTxt(cfg.error) || "unknown"})`;
   const disk = cfg.config_on_disk ? `The config file on disk is newer than the settings the server runs with. After a restart it runs with:\n${JSON.stringify(cfg.config_on_disk)}` : "";
-  const ed = cfg.editable, keys = ed ? `Keys suggest_config can change. For a model or engine: ${ed.model.join(", ")}. For server: ${ed.server.join(", ")}.` : "";
-  return [snapshot, c, disk, cli, keys].filter(Boolean).join("\n\n");
+  const packs = Array.isArray(cfg.packs) && cfg.packs.length ? `Model files on disk that the config does not use:\n${cfg.packs.join("\n")}` : "";
+  return [snapshot, c, disk, cli, packs].filter(Boolean).join("\n\n");
 }
 /* ---- a config change: `p` is /api/salty/propose's answer ---- */
-const chatChanges = p => `${p.block === "entry" ? `the entry of ${p.name}` : p.block === "command-line" ? "the command line" : `the ${p.block} block`}: `
-  + p.changes.map(c => c.to === null ? `remove ${c.key}` : `${c.key} ${c.from == null ? "" : `from ${JSON.stringify(c.from)} `}to ${JSON.stringify(c.to)}`).join(", ");
+const chatChanges = p => (p.op === "add" ? `a new entry for ${p.name}: ` : `${p.op === "remove" ? "remove " : ""}${p.block === "entry" ? `the entry of ${p.name}` : p.block === "command-line" ? "the command line" : `the ${p.block} block`}${p.op === "remove" ? "" : ": "}`)
+  + (p.op === "remove" ? [] : p.changes).map(c => c.to === null ? `remove ${c.key}` : `${c.key} ${c.from == null ? "" : `from ${JSON.stringify(c.from)} `}to ${JSON.stringify(c.to)}`).join(", ");
 // what the model is told: the card is on screen, and nothing is saved yet
 function chatProposalText(p) {
   const why = { "no-file": "the server was started without a config file", "read-only": "the server can't write the file", remote: "this browser may not save" }[p.paste];
@@ -322,12 +323,12 @@ function chatProposalText(p) {
 const CHAT_CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
 function chatCard(c, i, t) {
   const p = c.p, notes = [], say = (text, cls = "") => notes.push(`<p${cls}>${chatEsc(text)}</p>`);
-  const name = p.block === "entry" ? t("chat.cfgEntry", { name: p.name }) : t({ engine: "chat.cfgEngine", server: "chat.cfgServer" }[p.block] || "chat.cfgCli");
+  const name = p.block === "entry" ? t({ add: "chat.cfgAdd", remove: "chat.cfgDrop" }[p.op] || "chat.cfgEntry", { name: p.name }) : t({ engine: "chat.cfgEngine", server: "chat.cfgServer" }[p.block] || "chat.cfgCli");
   const val = v => Array.isArray(v) ? `[${v.map(val).join(", ")}]` : JSON.stringify(v);
   const row = (cls, op, x, v) => `<span class="${cls}">${op} ${chatEsc(`${JSON.stringify(x.key)}: ${val(v)}`)}</span>`;
-  const code = p.paste ? chatEsc(p.add) : p.changes.map(x => (x.from === null ? "" : row("rm", "-", x, x.from)) + (x.to === null ? "" : row("ad", "+", x, x.to))).join("");
+  const code = p.paste && p.op !== "remove" ? chatEsc(p.add) : p.changes.map(x => (x.from === null ? "" : row("rm", "-", x, x.from)) + (x.to === null ? "" : row("ad", "+", x, x.to))).join("");
   if (p.paste) {
-    const gone = p.changes.filter(x => x.to === null).map(x => x.key);
+    const gone = p.op === "remove" ? [] : p.changes.filter(x => x.to === null).map(x => x.key);
     say(t({ "no-file": "chat.cfgNoFile", "read-only": "chat.cfgReadOnly" }[p.paste] || "chat.cfgRemote", { file: p.file }));
     if (gone.length) say(t("chat.cfgRemove", { keys: gone.join(", ") }));
   }
@@ -599,7 +600,8 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     };
     set({ state: "saving" });
     try {
-      const done = await getJson("api/salty/save", undefined, { target: p.target, changes: Object.fromEntries(p.changes.map(c => [c.key, c.to])), revision: p.revision });
+      const done = await getJson("api/salty/save", undefined, { target: p.target, revision: p.revision,
+        ...(p.op === "remove" ? { remove: true } : { changes: Object.fromEntries(p.changes.map(c => [c.key, c.to])) }) });
       m.content = `The user applied this change: ${chatChanges(p)}. The server runs with it after a restart; unloading and loading the model is not enough. The file from before is ${done.backup}.`;
       set({ state: "saved" });
     } catch (e) {
@@ -623,7 +625,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       }
       if (c.function.name === "read_doc") return (await getJson(`api/docs/read?path=${encodeURIComponent(String(a.path ?? ""))}${a.section ? `&section=${encodeURIComponent(String(a.section))}` : ""}`, signal)).content;
       if (c.function.name === "suggest_config") {
-        const p = await getJson("api/salty/propose", signal, { target: a.target, changes: a.changes });
+        const p = await getJson("api/salty/propose", signal, { target: a.target, changes: a.changes, remove: a.remove });
         return { content: chatProposalText(p), card: { p, state: "open" } };
       }
       return `Error: unknown tool ${c.function.name}`;

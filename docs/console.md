@@ -53,7 +53,7 @@ writes anything:
   cards, context, slots and own decode rate; the model the chat talks to; the shown model's context and slots, recent and best
   decode and prefill, the last prompt and its cache hit, and where the last request's expert lookups were served (VRAM, a
   peer card, CPU and RAM, the SSD); the last Benchmark run in this tab; and the `--config` file as written and the command line,
-  with secrets left out (`GET /api/salty/config`).
+  with the value of every secret hidden (`GET /api/salty/config`), and the model files beside yours that the config does not use.
 - **`search_docs`:** the best-matching sections of `docs/` for a query, each with a short snippet (`GET /api/docs/search?q=`). A
   section needs one of the words; one that matches more of them, or matches in its heading or file name, ranks first.
 - **`read_doc`:** one page, or the section under one heading (`GET /api/docs/read?path=&section=`); a long one is cut.
@@ -81,7 +81,7 @@ waits at the foot of the drawer with a tip; click him for the next one.
 
 Ask for a change ("use both cards", "give Mistral more context") and the answer ends with a card, one per
 block: the settings that change, old and new, and Apply. Its tooltip names the model, or the `engine` or `server` block, it
-is for. Nothing is written until you press Apply.
+is for, and Salty says it in his answer. Nothing is written until you press Apply.
 
 - **What Apply does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
   start makes. If the file changed since the card was drawn, the card shows the values against the new file and waits for another press.
@@ -90,16 +90,19 @@ is for. Nothing is written until you press Apply.
 - **Going back:** the file from before is kept beside it as `basalt_config.prev.json` (the config's name with `.prev.json`), with the
   same permissions. Several changes in a row keep the version from before the first of them, and an edit you make by hand in
   between is what the next change keeps. If the server does not start with a change, put that file back.
-- **What can change:** context, KV, slots, cards, drafting, expert placement, memory reserves, the RAM conversation cache, sleep and
-  unload, sampling and thinking defaults, vision and the router's limits: the flags marked `salty` in `data/flags.toml`. Never a
-  file or folder, a program, an address or port, an API key, allowed hosts, CORS or image access; edit those by hand.
+- **What can change:** every setting of a model or of `engine`, the models themselves (add one, from the model files beside
+  yours or a path you give; rename, move to another file, remove) and the ordinary `server` settings. A value has to be of the
+  setting's kind, and a wrong name is answered with the closest real one.
+- **What Salty can't change:** who may use the server (API keys, hosts, CORS, image access), programs, files that get written
+  over, and debug or diagnostic flags: the flags marked `by_hand` in `data/flags.toml`. He tells you where to set those
+  yourself. An API key's value is hidden from him too.
 - **Who can apply a change:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. Without one, only
   a browser on the server's own machine: from another device, through a reverse proxy or from a container's host, the card
   shows the lines to paste instead. A proxy on the same machine that hides itself (no forwarding header, the Host rewritten)
   looks local to a client that forges its Origin: give a server behind a proxy an API key.
 - **No config file, or one the server cannot write:** the card shows what to add to the command line or the file.
 
-The page calls `POST /api/salty/propose` (`target`, `changes`; writes nothing) and `POST /api/salty/save` (the same and the
+The page calls `POST /api/salty/propose` (`target`, `changes` or `remove`; writes nothing) and `POST /api/salty/save` (the same and the
 `revision` the proposal named; 409 when the file is another one by now).
 
 ## Benchmark

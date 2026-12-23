@@ -320,20 +320,21 @@ class Routes(unittest.TestCase):
             path = os.path.join(d, "basalt.json")
             with open(path, "w") as f:
                 f.write('{"version": 2, // a comment\n "server": {"port": 9000, "api-key": "s1"},'
-                        ' "engine": {"kv": "int8", "hf-token": "s2", "apiKey": "s3"},'
+                        ' "engine": {"kv": "int8", "hf-token": "s2", "apiKey": "s3", "turn-token": 7},'
                         ' "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5, "password": "s4",'
                         ' "nested": {"secret": "s5", "keep": [{"token": "s6", "n": 1}]}}]}')
             self.svc.settings_view = settings_view(path, ["--config", path, "--api-key", "s7", "--host", "0.0.0.0",
                                                           "--api-key=s8", "--hf-token", "s9", "--max-running", "4"])
             code, body = self.get("/api/salty/config")
         self.assertEqual(code, 200)
-        self.assertEqual(body, {"config_path": path, "command_line": ["--config", path, "--host", "0.0.0.0", "--max-running", "4"],
-                                "config": {"version": 2, "server": {"port": 9000}, "engine": {"kv": "int8"},
-                                           "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5,
-                                                       "nested": {"keep": [{"n": 1}]}}]}})
+        self.assertEqual(body, {"config_path": path, "command_line": ["--config", path, "--api-key", "(hidden)", "--host", "0.0.0.0", "--api-key=(hidden)",
+                                                                     "--hf-token", "(hidden)", "--max-running", "4"],
+                                "config": {"version": 2, "server": {"port": 9000, "api-key": "(hidden)"}, "engine": {"kv": "int8", "hf-token": "(hidden)", "apiKey": "(hidden)", "turn-token": 7},
+                                           "models": [{"model": "/m/x.gguf", "alias": "a", "max-tokens": 5, "password": "(hidden)",
+                                                       "nested": {"secret": "(hidden)", "keep": [{"token": "(hidden)", "n": 1}]}}]}})
         # no config file: the command line alone
         self.svc.settings_view = settings_view(None, ["--model", "/m/x.gguf", "--api-key", "s1", "--kv", "int8"])
-        self.assertEqual(self.get("/api/salty/config"), (200, {"command_line": ["--model", "/m/x.gguf", "--kv", "int8"]}))
+        self.assertEqual(self.get("/api/salty/config"), (200, {"command_line": ["--model", "/m/x.gguf", "--api-key", "(hidden)", "--kv", "int8"]}))
 
     def test_auth(self):
         self.svc.api_key = "secret"
@@ -516,6 +517,28 @@ class Changes(unittest.TestCase):
         code, got = self.post("/api/salty/save", body)
         self.assertEqual((code, "proposal" in got), (409, False))
 
+    def test_adding_and_removing_a_model(self):
+        self.start()
+        for body in ({"target": "new", "changes": {"model": "n.basalt", "alias": "n"}}, {"target": "a", "remove": True}):
+            code, p = self.post("/api/salty/propose", body)
+            self.assertEqual(code, 200)
+            self.assertEqual(self.post("/api/salty/save", {**body, "revision": p["revision"]})[0], 200)
+        self.assertEqual(self.path.read_text(), CONFIG.replace('{ "model": "m.basalt", "alias": "a" }', '{ "model": "n.basalt", "alias": "n" }'))
+        self.assertEqual(self.post("/api/salty/propose", {"target": "n", "remove": "yes"})[0], 400)
+
+    def test_what_only_a_person_changes_is_refused_from_everywhere(self):
+        self.start(api_key="k")
+        lan = {"Authorization": "Bearer k", "peer": "192.168.1.20", "Host": "box.lan", "Origin": "http://box.lan"}
+        for target, changes in (("a", {"vision-exe": "/bin/sh"}), ("server", {"host": "0.0.0.0"}), ("server", {"api-key": "sk-123"}),
+                                ("server", {"cors-origin": ["*"]}), ("engine", {"trace-dir": "/x"})):
+            for who in ({"Authorization": "Bearer k"}, lan):
+                for path, extra in (("/api/salty/propose", {}), ("/api/salty/save", {"revision": self.revision()})):
+                    code, got = self.post(path, {"target": target, "changes": changes, **extra}, **who)
+                    self.assertEqual(code, 400)
+                    self.assertIn("by hand", got["error"]["message"])
+                    self.assertNotIn("sk-123", json.dumps(got))
+        self.assertEqual(self.path.read_text(), CONFIG)
+
     def test_bad_requests(self):
         self.start()
         for body in ({}, {"target": "engine"}, {**CHANGE, "text": "{}"}, {**CHANGE, "path": "/etc/x"}, {**CHANGE, "revision": "x"},
@@ -524,7 +547,7 @@ class Changes(unittest.TestCase):
                 self.assertEqual(self.post("/api/salty/propose", body)[0], 400)
         code, got = self.post("/api/salty/save", {"target": "server", "changes": {"host": "0.0.0.0"}, "revision": self.revision()})
         self.assertEqual(code, 400)
-        self.assertIn("can't be changed", got["error"]["message"])
+        self.assertIn("host can't be changed", got["error"]["message"])
         self.assertEqual(self.path.read_text(), CONFIG)
         with mock.patch.object(ConfigEditor, "save", side_effect=PermissionError(13, "Permission denied")):
             code, got = self.save()

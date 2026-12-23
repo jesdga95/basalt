@@ -1,9 +1,10 @@
-"""Changes to the --config file that the console chat's Salty proposes and a person saves (/api/salty/propose, /api/salty/save).
+"""Changes to the --config file that the console chat's Salty proposes and a person applies (/api/salty/propose and save).
 
-A proposal is a target block ("engine", "server" or a model entry) and the keys to set in it; null removes one. The server
-makes the edit itself on the text on disk, so comments, order and formatting stay, and checks the result as a start does.
-Only keys marked `salty` in data/flags.toml can be set, to plain values: nothing that reaches here can name a file, a
-program, an address or a key. The file is read at start only, so a saved change waits for the server's restart.
+A proposal is a target block ("engine", "server", a model entry, or "new" for another one) and the keys to set in it, null
+removing one, or the removal of the whole block. The server makes the edit itself on the text on disk, so comments, order and
+formatting stay, and checks the result as a start does. A flag marked `by_hand` in data/flags.toml (who may use the server,
+a program, a diagnostic) is refused: only a person changes those, in the file. The file is read at start only, so a saved
+change waits for the server's restart.
 """
 from __future__ import annotations
 
@@ -13,26 +14,33 @@ import json
 import math
 import os
 import re
+import shlex
 import stat
+import subprocess
 import tempfile
 import threading
+import unicodedata
 from pathlib import Path
 
-from serve.config import (ENGINE_FLAGS, MODEL_OPTIONS, SERVER_FLAGS, check_engine_values, config_name, engine_words,
-                          model_settings, option_words, read_config, server_options, without_secrets)
+from serve.config import (ENGINE_FLAGS, ENTRY_OPTIONS, MODEL_OPTIONS, SERVER_FLAGS, check_engine_values, config_dir,
+                          config_name, engine_words, model_settings, option_words, read_config, server_options, without_secrets)
 from serve.config_check import problems, raising_parser
 from serve.engine.vision import flag_refused
-from serve.flag_table import facts
-from serve.start_checks import check_start
+from serve.flag_table import by_hand, facts
+from serve.start_checks import check_start, model_file_problems
 from serve.util.config_json import without_comments
 
 BLOCKS = ("engine", "server")
-SERVER_KEYS = tuple(k for k, e in SERVER_FLAGS.items() if facts(e).get("salty") and k not in MODEL_OPTIONS)
-MODEL_KEYS = tuple(k for k, e in SERVER_FLAGS.items() if facts(e).get("salty") and k in MODEL_OPTIONS) + tuple(
-    k for k, e in ENGINE_FLAGS.items() if facts(e).get("salty") and k not in SERVER_FLAGS)
-# a value written as text: a word, a number or a comma-separated list; never a path, a URL or another flag
-PLAIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.,:_-]{0,63}")
-MAX_CHANGES = 16
+NEW = "new"                                 # the target that adds a model entry
+# the keys of each block, as the config reader takes them (load_config_file), and those only a person changes (`by_hand`)
+SERVER_KEYS = tuple(k for k, e in SERVER_FLAGS.items() if facts(e).get("scope", "server") == "server")
+ENGINE_KEYS = tuple(sorted(MODEL_OPTIONS)) + tuple(
+    k for k, e in ENGINE_FLAGS.items() if k not in SERVER_FLAGS and k != "help" and not facts(e).get("command"))
+ENTRY_KEYS = (*sorted(ENTRY_OPTIONS), *ENGINE_KEYS)
+BY_HAND = frozenset(k for k, e in {**ENGINE_FLAGS, **SERVER_FLAGS}.items() if by_hand(k, e))
+MAX_CHANGES = 64
+MAX_TEXT = 4096
+MAX_PACKS = 100
 BOM = b"\xef\xbb\xbf"
 EXAMPLE = 'like {"max-context": 65536}'
 
@@ -43,16 +51,31 @@ class Conflict(ValueError):
 
 # ---- the text edit ----
 
-class _Object:
-    """The members of the JSON object that opens at `at`, as positions in the text; `blank` is the text without comments."""
+def _dump(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _member(key: str, value) -> str:
+    return f"{_dump(key)}: {_dump(value)}"
+
+
+def _object_text(entry: dict) -> str:
+    return "{ " + ", ".join(_member(k, v) for k, v in entry.items()) + " }"
+
+
+class _Block:
+    """The members of the JSON object or list that opens at `at`, as positions in the text; `blank` is the text without
+    comments. A list's members have no name and start at their value."""
 
     def __init__(self, blank: str, at: int):
         decode, skip = json.JSONDecoder().raw_decode, lambda i: re.compile(r"\s*").match(blank, i).end()
-        self.open, self.members = at, []                # (name, start of the key, start of the value, end of the value)
-        i = skip(at + 1)
-        while blank[i] != "}":
-            name, end = decode(blank, i)
-            start = skip(skip(end) + 1)                 # over the colon
+        self.open, self.members = at, []                # (name, where it starts, where its value starts and ends)
+        i, keyed = skip(at + 1), blank[at] == "{"
+        while blank[i] not in "]}":
+            name, start = None, i
+            if keyed:
+                name, end = decode(blank, i)
+                start = skip(skip(end) + 1)             # over the colon
             _, stop = decode(blank, start)
             self.members.append((name, i, start, stop))
             i = skip(stop)
@@ -72,25 +95,29 @@ def _indent(text: str, at: int) -> str:
     return re.match(r"[ \t]*", text[_line_start(text, at):]).group()
 
 
-def _insert(text: str, blank: str, obj: _Object, key: str, value: str) -> str:
+def _insert(text: str, blank: str, block: _Block, item: str) -> str:
     """`text` with a new last member: on a line of its own when the last one has one, else beside it."""
-    item, nl = f"{json.dumps(key)}: {value}", "\r\n" if "\r\n" in text else "\n"
-    if not obj.members:
-        if "\n" in text[obj.open:obj.close]:
-            return f"{text[:obj.open + 1]}{nl}{_indent(text, obj.open)}  {item}{text[obj.open + 1:]}"
-        return f"{text[:obj.open]}{{ {item} }}{text[obj.close + 1:]}"
-    _, at, _, end = obj.members[-1]
+    nl, inside = "\r\n" if "\r\n" in text else "\n", (block.open + 1, block.close)
+    if not block.members:
+        indent = _indent(text, block.open)
+        if "\n" in text[slice(*inside)]:
+            return f"{text[:inside[0]]}{nl}{indent}  {item}{text[inside[0]:]}"
+        if text[block.open] == "[" and "\n" in text:
+            return f"{text[:inside[0]]}{nl}{indent}  {item}{nl}{indent}{text[block.close:]}"
+        pad = " " if text[block.open] == "{" else ""
+        return f"{text[:inside[0]]}{pad}{item}{pad}{text[block.close:]}"
+    _, at, _, end = block.members[-1]
     if blank[_line_start(blank, at):at].strip():
         return f"{text[:end]}, {item}{text[end:]}"
     eol = blank.find("\n", end)
     if eol < 0 or blank[end:eol].strip():
-        eol = end                                       # the object closes on this line
+        eol = end                                       # the block closes on this line
     elif text[eol - 1] == "\r":
         eol -= 1
     return f"{text[:end]},{text[end:eol]}{nl}{_indent(text, at)}{item}{text[eol:]}"
 
 
-def _remove(text: str, blank: str, obj: _Object, member) -> str:
+def _remove(text: str, blank: str, obj: _Block, member) -> str:
     """`text` without one member and its comma; a line that held nothing else goes whole."""
     i = obj.members.index(member)
     _, at, _, end = member
@@ -110,35 +137,53 @@ def _remove(text: str, blank: str, obj: _Object, member) -> str:
     return out
 
 
+def _root(text: str) -> tuple[str, _Block]:
+    blank = without_comments(text)
+    return blank, _Block(blank, blank.index("{"))
+
+
+def _entries(blank: str, root: _Block) -> _Block:
+    return _Block(blank, root.find("models")[-1][2])
+
+
 def edit_text(text: str, target: str | int, changes: dict) -> str:
-    """The config's text with `changes` made in one block: "engine", "server" or the index of a model entry. Everything
-    else keeps its bytes. ValueError for a key the block sets twice."""
+    """The config's text with `changes` made in one block: "engine", "server" or the index of a model entry; NEW adds an entry
+    of them. Everything else keeps its bytes."""
+    if target == NEW:
+        blank, root = _root(text)
+        return _insert(text, blank, _entries(blank, root), _object_text(changes))
     for key, value in changes.items():
-        blank = without_comments(text)
-        root = _Object(blank, blank.index("{"))
-        if isinstance(target, int):
-            at = root.find("models")[-1][2] + 1         # inside the list
-            for _ in range(target):
-                _, end = json.JSONDecoder().raw_decode(blank, re.compile(r"[\s,]*").match(blank, at).end())
-                at = end
-            at = blank.index("{", at)
-        else:
-            found = root.find(target)
-            if not found:
-                if value is not None:
-                    text = _insert(text, blank, root, target, f"{{ {json.dumps(key)}: {json.dumps(value)} }}")
+        while True:
+            blank, root = _root(text)
+            if isinstance(target, int):
+                at = _entries(blank, root).members[target][2]
+            else:
+                found = root.find(target)
+                at = found[-1][2] if found else None
+            if at is None:
+                text = text if value is None else _insert(text, blank, root, f"{_dump(target)}: {_object_text({key: value})}")
+                break
+            block = _Block(blank, at)
+            found = block.find(key, config_name)
+            if found and (value is None or len(found) > 1):     # of a key set twice the last one counts
+                text = _remove(text, blank, block, found[0])
                 continue
-            at = found[-1][2]
-        obj = _Object(blank, at)
-        found = obj.find(key, config_name)
-        if len(found) > 1:
-            raise ValueError(f"the file sets {key} twice in this block; it has to be edited by hand")
-        if value is None:
-            text = _remove(text, blank, obj, found[0]) if found else text
-        elif found:
-            text = text[:found[0][2]] + json.dumps(value) + text[found[0][3]:]
-        else:
-            text = _insert(text, blank, obj, key, json.dumps(value))
+            if found:
+                text = text[:found[0][2]] + _dump(value) + text[found[0][3]:]
+            elif value is not None:
+                text = _insert(text, blank, block, _member(key, value))
+            break
+    return text
+
+
+def remove_block(text: str, target: str | int) -> str:
+    """The config's text without one model entry, or without its "engine" or "server" block."""
+    if isinstance(target, int):
+        blank, root = _root(text)
+        entries = _entries(blank, root)
+        return _remove(text, blank, entries, entries.members[target])
+    while (found := (at := _root(text))[1].find(target)):
+        text = _remove(text, *at, found[0])
     return text
 
 
@@ -146,20 +191,33 @@ def edit_text(text: str, target: str | int, changes: dict) -> str:
 
 def _known_words(key: str) -> list[str]:
     """The words an engine flag of a fixed set takes: its `choices`, or for one the engine reads as text those of its docs
-    row; [] when the table does not list them."""
+    row; [] when the table does not list them or the flag takes a path."""
     entry = ENGINE_FLAGS.get(key, {}) if key not in SERVER_FLAGS else {}
-    if facts(entry).get("type") == "string":
+    if facts(entry).get("type") == "string" and "by_hand" not in facts(entry):
         return list(dict.fromkeys(re.findall(r"`([^`]+)`", entry.get("doc", {}).get("type", ""))))
     return list(facts(entry).get("choices", []))
 
 
+def _checked_text(key: str, text: str) -> None:
+    """A text value stays one value of its key: on the engine's command line a leading dash would make it another flag, and
+    a character that does not show would make the card say something else than the file."""
+    if not text.strip() or len(text) > MAX_TEXT:
+        raise ValueError(f"{key}: the text is empty or too long; null removes the key")
+    if text.startswith("-") and not re.fullmatch(r"-[0-9.]+", text):
+        raise ValueError(f"{key}: a value can't start with a dash (write a path like that as ./-name)")
+    if any(unicodedata.category(c)[0] == "C" or unicodedata.category(c) in ("Zl", "Zp") for c in text):
+        raise ValueError(f"{key}: the value holds a line break or a character that does not show")
+
+
 def _checked_value(key: str, value) -> None:
-    for x in value if isinstance(value, list) and value else [value]:
-        if isinstance(x, str) and not PLAIN.fullmatch(x):
-            raise ValueError(f"{key}: {x[:80]!r} is not a value this tool can set (one plain word or number)")
+    items = value if isinstance(value, list) else [value]
+    for x in items or [None]:
         if not isinstance(x, (bool, int, float, str)) or isinstance(x, float) and not math.isfinite(x) \
-                or isinstance(value, list) and isinstance(x, (bool, str)):
-            raise ValueError(f"{key}: give one value (a number, a string, true or false), or null to remove the key")
+                or isinstance(value, list) and isinstance(x, bool):
+            raise ValueError(f"{key}: give a number, a string, true or false, a list of numbers or strings where the key takes "
+                             "several, or null to remove the key")
+        if isinstance(x, str):
+            _checked_text(key, x)
     if key not in SERVER_FLAGS:                         # the server's own parser reads its options' types
         flag = facts(ENGINE_FLAGS[key])
         if "value" not in flag and not isinstance(value, bool):
@@ -173,28 +231,37 @@ def _checked_value(key: str, value) -> None:
         raise ValueError(f"{key}: {value!r} is not one of {', '.join(words)}")
 
 
+def by_hand_text(keys: list[str], block: str) -> str:
+    where = "on the command line when starting the server" if facts(SERVER_FLAGS.get(keys[0], {})).get("scope") == "command-line" \
+        else 'in the config file, under "server"' if block == "server" else "in the config file"
+    return f"{', '.join(keys)} can't be changed from the chat. Tell the user to set it by hand {where}"
+
+
 def checked_changes(block: str, changes) -> dict:
     """The proposed changes under the table's spelling of each key; ValueError, worded for the model that proposed them,
-    for a key or value that cannot be set. `block`: "engine", "server" or "entry"."""
+    for a key or value the block does not take. `block`: "engine", "server" or "entry"."""
     if not isinstance(changes, dict) or not changes:
         raise ValueError(f"changes must be an object of config keys and their new values, {EXAMPLE}")
     if len(changes) > MAX_CHANGES:
         raise ValueError(f"at most {MAX_CHANGES} keys in one call")
-    allowed, other = (SERVER_KEYS, MODEL_KEYS) if block == "server" else (MODEL_KEYS, SERVER_KEYS)
+    allowed = {"server": SERVER_KEYS, "engine": ENGINE_KEYS}.get(block, ENTRY_KEYS)
     out = {}
     for given, value in changes.items():
         key = config_name(given)
-        if key in other:
-            raise ValueError(f'{key} is a setting of {"the whole server: use target server" if key in SERVER_KEYS else "a model: use target engine, or the name of one model"}')
+        if key in BY_HAND:
+            raise ValueError(by_hand_text([key], "server" if key in SERVER_KEYS else block))
         if key not in allowed:
-            if key in SERVER_FLAGS or key in ENGINE_FLAGS:
-                raise ValueError(f"{key} can't be changed from the chat. Tell the user to edit the config file or the "
-                                 "command line for it")
-            near = difflib.get_close_matches(key, allowed, 3)
+            if key in SERVER_KEYS or key in ENTRY_KEYS:
+                raise ValueError(f"{key} is a setting of " + ("the whole server: use target server" if key in SERVER_KEYS else
+                                 "one model: use its name as target" if key in ENTRY_OPTIONS else
+                                 "a model: use target engine, or the name of one model"))
+            near = difflib.get_close_matches(key, [k for k in dict.fromkeys((*allowed, *SERVER_KEYS, *ENTRY_KEYS)) if k not in BY_HAND], 3)
             raise ValueError(f"{key[:80]!r} is not a setting" + (f"; did you mean {' or '.join(near)}?" if near else
-                             f". Settings that can be changed here: {', '.join(allowed)}"))
+                             ": look the key up with search_docs"))
         if key in out:
             raise ValueError(f"{key} is given twice")
+        if key == "model" and value is None:
+            raise ValueError("an entry needs its model: to remove the whole entry send remove: true and no changes")
         if value is not None:
             _checked_value(key, value)
         out[key] = value
@@ -206,12 +273,12 @@ def entry_name(entry: dict) -> str:
 
 
 def find_target(target, models: list[dict], served: list[tuple[str, str]]) -> str | int:
-    """The block a proposal names: "engine", "server", or a model entry's index, by its alias, its file, the name the
+    """The block a proposal names: "engine", "server", NEW, or a model entry's index, by its alias, its file, the name the
     server lists it under (`served`: (name, file name) of each entry at start) or its place, models[N]."""
-    if target in BLOCKS:
+    if target in (*BLOCKS, NEW):
         return target
     if not isinstance(target, str) or not target.strip():
-        raise ValueError('target must be "engine", "server" or a model\'s name')
+        raise ValueError('target must be "engine", "server", "new" or a model\'s name')
     want = target.strip()
     place = re.fullmatch(r"models\[(\d{1,4})\]", want)
     if place and int(place[1]) < len(models):
@@ -227,7 +294,7 @@ def find_target(target, models: list[dict], served: list[tuple[str, str]]) -> st
             raise ValueError(f"{len(found)} entries are called {want}. Use one of these as target: "
                              + ", ".join(f"models[{i}] ({entry_name(models[i])})" for i in found))
     raise ValueError(f"no model is called {want[:80]!r}. Use one of these as target: "
-                     + ", ".join(dict.fromkeys(["engine", "server", *map(entry_name, models)])))
+                     + ", ".join(dict.fromkeys(["engine", "server", *map(entry_name, models)])) + ', or "new" to add one')
 
 
 # ---- the file ----
@@ -251,6 +318,10 @@ def _put(path: str, data: bytes, like: os.stat_result) -> None:
         except OSError:
             pass
         raise
+
+
+def _entry_lines(entry: dict) -> str:
+    return "{\n" + ",\n".join(f"  {_member(k, v)}" for k, v in entry.items()) + "\n}"
 
 
 class ConfigEditor:
@@ -277,63 +348,116 @@ class ConfigEditor:
             raise ValueError(f"the config file can't be read: {e}") from None
 
     def view(self, started: dict) -> dict:
-        """`started` (settings_view) with what a proposal may set, and the file on disk where it is no longer the one the
-        server started with."""
-        out = {**started, "editable": {"server": list(SERVER_KEYS), "model": list(MODEL_KEYS)}}
+        """`started` (settings_view) with the packs the config does not name yet, and the file on disk where it is no longer
+        the one the server started with."""
+        out = dict(started)
         if self.path:
             try:
-                now = without_secrets(read_config(self.path))
+                raw = read_config(self.path)
             except ValueError:
                 return out
+            now = without_secrets(raw)
             if now != started.get("config"):
                 out["config_on_disk"] = now
+            out["packs"] = self.packs(raw["models"])
         return out
+
+    def packs(self, models) -> list[str]:
+        """The model files in the folders the config's entries name that no entry uses; of one in parts, its first."""
+        here = config_dir(self.path)
+        used = [os.path.abspath(here / os.path.expanduser(m["model"])) for m in (models if isinstance(models, list) else [])
+                if isinstance(m, dict) and isinstance(m.get("model"), str)]
+        out = []
+        for folder in sorted({os.path.dirname(u) for u in used}):
+            try:
+                names = sorted(os.listdir(folder))
+            except OSError:
+                continue
+            out += [os.path.join(folder, n) for n in names if n.endswith(".basalt") and os.path.join(folder, n) not in used
+                    and not re.search(r"-(?!01)\d\d\.basalt$", n)]
+        return out[:MAX_PACKS]
 
     def writable(self) -> bool:
         real = os.path.realpath(self.path)
         return os.path.isfile(real) and os.access(real, os.W_OK) and os.access(os.path.dirname(real), os.W_OK)
 
-    def _check_start(self, text: str) -> None:
-        """ValueError for a file the next start would refuse, by the start's own checks and with this command line."""
+    def _check_start(self, text: str, files: bool) -> None:
+        """ValueError for a file the next start would refuse, by the start's own checks and with this command line. `files`:
+        also whether the model files are there."""
         found = problems(self.path, self.engine_bin, text)
         if found:
             raise ValueError((found[0]["path"] + ": " if found[0]["path"] else "") + found[0]["message"])
-        check_start(model_settings(raising_parser(), self.cli, text=text))
+        self._checked(model_settings(raising_parser(), self.cli, text=text), files)
 
-    def _edit(self, target, changes) -> tuple[str, dict]:
-        """(the file's new text, the proposal) of a change against the file on disk."""
+    @staticmethod
+    def _checked(settings, files: bool) -> None:
+        check_start(settings)
+        missing = model_file_problems(settings) if files else []
+        if missing:
+            raise ValueError(missing[0])
+
+    def _model_path(self, given: str, models: list) -> str:
+        """The path of a pack named by its file name alone, where only one of packs() has it; else what was given."""
+        if os.path.exists(config_dir(self.path) / os.path.expanduser(given)):
+            return given
+        found = [p for p in self.packs(models) if given.lower() in (os.path.basename(p).lower(), Path(p).stem.lower())]
+        return found[0] if len(found) == 1 else given
+
+    def _edit(self, target, changes, remove: bool, files: bool = True) -> tuple[str, dict]:
+        """(the file's new text, the proposal) of a change against the file on disk. Without `files` no path of the change is
+        looked at, so a caller who may not save learns nothing about this machine's disk."""
         text, revision = self._read()
         raw = read_config(self.path, text)
         models = raw["models"]
         if not isinstance(models, list) or not all(isinstance(m, dict) for m in models):
             raise ValueError("the config file's models is not a list of entries")
         at = find_target(target, models, self.served())
-        block = "entry" if isinstance(at, int) else at
-        want = checked_changes(block, changes)
-        old = models[at] if isinstance(at, int) else raw.get(at, {})
+        block = "entry" if isinstance(at, int) or at == NEW else at
+        old = {} if at == NEW else models[at] if isinstance(at, int) else raw.get(at, {})
         if not isinstance(old, dict):
             raise ValueError(f"the config file's {at} is not an object")
         have = {config_name(k): v for k, v in old.items()}
-        want = {k: v for k, v in want.items() if (k in have if v is None else k not in have or type(have[k]) is not type(v)
-                                                  or have[k] != v)}
-        if not want:
-            raise ValueError("nothing to change: the config file already says so. If the server doesn't show it yet, it "
-                             "needs a restart")
-        new = edit_text(text, at, want)
+        if remove:
+            if changes:
+                raise ValueError("send remove: true without changes, which removes the whole entry; to remove one key give it null")
+            if at == NEW or not (isinstance(at, int) or at in raw):
+                raise ValueError("there is nothing to remove")
+            if isinstance(at, int) and len(models) == 1:
+                raise ValueError("this is the only model, and the server does not start without one: add another first")
+            kept = [k for k in have if k in BY_HAND]
+            if kept and not isinstance(at, int):
+                raise ValueError(by_hand_text(kept, at))
+            want, new = dict.fromkeys(have), remove_block(text, at)
+        else:
+            want = checked_changes(block, changes)
+            if at == NEW and not want.get("model"):
+                raise ValueError('a new entry needs "model", the path of its .basalt file (live_state lists the packs on disk)')
+            if files and isinstance(want.get("model"), str):
+                want["model"] = self._model_path(want["model"], models)
+            want = {k: v for k, v in want.items() if (k in have if v is None else k not in have
+                                                      or type(have[k]) is not type(v) or have[k] != v)}
+            if not want:
+                raise ValueError("nothing to change: the config file already says so. If the server doesn't show it yet, it "
+                                 "needs a restart")
+            if at == NEW:
+                want = {k: want[k] for k in sorted(want, key=lambda k: ("model", "alias").index(k) if k in ("model", "alias") else 2)}
+            new = edit_text(text, at, want)
         try:
-            self._check_start(new)
+            self._check_start(new, files)
         except ValueError as e:
             try:
-                self._check_start(text)
+                self._check_start(text, files)
             except ValueError as before:
-                raise ValueError(f"the config file already has an error, which has to be fixed by hand first: {before}") from None
+                if str(before) == str(e):
+                    raise ValueError(f"the config file already has an error, which has to be fixed first: {before}") from None
             raise ValueError(f"the server would not start with this change: {e}") from None
-        if isinstance(at, int):
-            self._check_model(at, new, want)
-        proposal = {"target": f"models[{at}]" if isinstance(at, int) else at, "block": block, "file": os.path.basename(self.path),
-                    "name": entry_name(old) if isinstance(at, int) else at, "revision": revision,
+        if files and not remove and block == "entry":
+            self._check_model(len(models) if at == NEW else at, new, want)
+        proposal = {"target": f"models[{at}]" if isinstance(at, int) else at, "block": block,
+                    "op": "remove" if remove else "add" if at == NEW else "set", "file": os.path.basename(self.path),
+                    "name": entry_name(want if at == NEW else old) if block == "entry" else at, "revision": revision,
                     "changes": [{"key": k, "from": have.get(k), "to": v} for k, v in want.items()],
-                    "notes": self._notes(at, want, models)}
+                    "notes": [] if remove else self._notes(at, want, models)}
         return new, proposal
 
     def _check_model(self, at: int, text: str, changes: dict) -> None:
@@ -358,23 +482,26 @@ class ConfigEditor:
                     out.append({"kind": "own", "key": key, "names": names})
         return out
 
-    def propose(self, target, changes, local: bool) -> dict:
+    def propose(self, target, changes, local: bool, remove: bool = False) -> dict:
         """What a change would do, with nothing written: its `changes` with the values they replace, and as `revision` the
         file they were made from. For a change that can't be saved here `paste` says why and `add` is the text to add by
         hand. `local`: this caller may save."""
         if not self.path:
-            return self._words(target, changes)
-        proposal = self._edit(target, changes)[1]
+            return self._words(target, changes, remove, local)
+        proposal = self._edit(target, changes, remove, files=local)[1]
         why = "" if local and self.writable() else "read-only" if local else "remote"
         if why:
             del proposal["revision"]
-            add = [f"{json.dumps(c['key'])}: {json.dumps(c['to'])}" for c in proposal["changes"] if c["to"] is not None]
-            proposal.update(paste=why, add=",\n".join(add))
+            new = {c["key"]: c["to"] for c in proposal["changes"] if c["to"] is not None}
+            proposal.update(paste=why, add=_entry_lines(new) if proposal["op"] == "add" else
+                            ",\n".join(_member(k, v) for k, v in new.items()))
         return proposal
 
-    def _words(self, target, changes) -> dict:
+    def _words(self, target, changes, remove: bool, files: bool) -> dict:
         """A proposal for a server started without a file: the flags to add to its command line."""
         server = target == "server"
+        if remove or target == NEW:
+            raise ValueError("the server was started without a config file, with one model on its command line")
         want = checked_changes("server" if server else "entry", changes)
         if None in want.values():
             raise ValueError("the server was started without a config file, so there is no key to remove: tell the user which "
@@ -387,12 +514,12 @@ class ConfigEditor:
             else:
                 words += (flag := engine_words(key, value))
                 check_engine_values(flag, "command line")
-        check_start(model_settings(ap, [*self.cli, *words]))
-        return {"target": "server" if server else "engine", "block": "command-line", "name": "", "file": "", "notes": [],
-                "changes": [{"key": k, "from": None, "to": v} for k, v in want.items()],
-                "paste": "no-file", "add": " ".join(words)}
+        self._checked(model_settings(ap, [*self.cli, *words]), files)
+        return {"target": "server" if server else "engine", "block": "command-line", "op": "set", "name": "", "file": "", "notes": [],
+                "changes": [{"key": k, "from": None, "to": v} for k, v in want.items()], "paste": "no-file",
+                "add": (subprocess.list2cmdline if os.name == "nt" else shlex.join)(words)}
 
-    def save(self, target, changes, revision) -> dict:
+    def save(self, target, changes, revision, remove: bool = False) -> dict:
         """Make a proposed change in the file. Conflict when the file is not the one `revision` names. The file it replaces
         is kept as `backup`, unless that is this server's own last save: the backup stays the version from before Salty's
         changes."""
@@ -401,7 +528,7 @@ class ConfigEditor:
                 raise ValueError("the server was started without a config file")
             if revision != self._read()[1]:
                 raise Conflict("the config file changed since this was proposed")
-            new, proposal = self._edit(target, changes)
+            new, proposal = self._edit(target, changes, remove)
             if revision != proposal["revision"]:
                 raise Conflict("the config file changed since this was proposed")
             real = os.path.realpath(self.path)
