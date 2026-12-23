@@ -49,8 +49,18 @@ void slot_counts() {
     CHECK(s.slot(0)->windows == 0 && s.slot(0)->positions == 0);
     CHECK(s.slot_lines() == "XSLOT 0 0 0 0 0 0 0 - 0\n");
     // accepted never above offered, positions past the table clipped
-    s.window(0, 40, 50, 41);
+    s.window(0, 70, 80, 71);
     CHECK(s.slot(0)->positions == SlotTally::kPositions && s.slot(0)->accepted[SlotTally::kPositions - 1] == 1);
+    // A shorter window adds to the first 15 positions without losing the rest of a wide lookup.
+    for (int offered : {31, 63}) {
+        s.start(0);
+        s.window(0, offered, offered - 1, offered);
+        s.window(0, 15, 15, 16);
+        CHECK(s.slot(0)->positions == offered);
+        std::string counts;
+        for (int j = 0; j < offered - 1; ++j) counts += j < 15 ? "2/2," : "1/1,";
+        CHECK(s.slot_line(0).find(counts + "0/1") != std::string::npos);
+    }
     // a window outside any round adds no lookups
     s.window(1, 0, 0, 1);
     CHECK(s.slot(1)->look.lookups == 0);

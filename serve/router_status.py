@@ -40,7 +40,7 @@ class RouterStatus:
             live = [r["live"] for r in replicas]
             m = {**m, "live": dict(m["live"])}
             m["replicas"] = [{"gpu": r.gpu_index, "state": state["state"], "queued": state["queued"],
-                              "tok_s": state["tok_s"], "load": state["load"]}
+                              "tok_s": state["tok_s"], "load": state["load"], "slots": state["slots"]}
                              for r, state in zip(self.pools[svc], live)]
             lead = min(live, key=lambda r: LIVE_ORDER.index(r["state"]))
             m["live"].update(lead)
