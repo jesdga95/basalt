@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/tier_policy.hpp"
 #include "basalt/core/window_clock.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -335,8 +336,9 @@ bool PeerExperts::arm(const kernels::NativeExpertLayout& L, const float* x, int6
     } else {
         basalt::kernels::quantize_q8_1_rows_copy(x_map_, n_tok, n_embd_, d_q8_, meta_map_, d_meta_, dm.base_words, s, lead_fm_);
         const bool dep_prev = basalt::kernels::native_grouped_set_dependents(false);   // plain launches: dependents never complete on this stream while the graph runs
+        const int64_t eff_groups = std::max(grid_groups, core::policy::peer_groups((int) n_tok, group_share_));
         basalt::kernels::native_expert_grouped(L, dm.ptr, dm.start, dm.count, dm.dst, dm.tok, cap, cap, d_q8_, d_scratch_,
-                                               d_out_, s, std::min(cap, std::max<int64_t>(1, grid_groups)));
+                                               d_out_, s, std::min(cap, std::max<int64_t>(1, eff_groups)));
         basalt::kernels::native_grouped_set_dependents(dep_prev);
     }
     basalt::kernels::scatter_rows_f32(d_out_, rows_map_, dm.out_row, cap, n_embd_, s, dm.count + 1);

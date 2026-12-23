@@ -45,6 +45,7 @@ class Dialect:
     closes_message_for_call = False         # a reply of messages: a forced call after an open text message first closes it
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
+    terse_block = False                     # the template has the Qwen Sharp terse block switch (`terse`)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
     late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
     capped_finish = False                   # the parser's finish() takes `capped`: the token cap ended the output

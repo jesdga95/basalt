@@ -793,6 +793,193 @@ int test_failed_read_aborts(const std::string& dir) {
     return bad;
 }
 
+int test_failed_mixed_ring_and_disk_reuse(const std::string& dir) {
+    k::wait_abort_clear();
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int64_t n_blocks = 256, disk_blocks = 128, ring_blocks = 256, n_slots = 1024, staging_blocks = 1024;
+    const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s);
+    const int64_t half_codes = s.n_head_kv * s.page_size * s.head_dim;           // 2048
+    const int64_t half_scales = s.n_head_kv * s.page_size * (s.head_dim / 64);   // 32
+
+    Int8Pools stage, slots, host_ring;
+    stage.alloc(disk_blocks, s, false);
+    slots.alloc(n_slots, s, false);
+    host_ring.alloc(ring_blocks, s, true, ring_blocks);
+
+    std::vector<int8_t> hk((size_t) (n_blocks * half_codes)), hv((size_t) (n_blocks * half_codes));
+    std::vector<uint16_t> hks((size_t) (n_blocks * half_scales)), hvs((size_t) (n_blocks * half_scales));
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        for (int64_t i = 0; i < half_codes; ++i) {
+            int8_t kc = (int8_t) (((b * 13 + i * 5) % 241) - 120);
+            int8_t vc = (int8_t) (((b * 17 + i * 3 + 7) % 241) - 120);
+            if ((uint8_t) kc == 0x5Au) kc = 0x5B;
+            if ((uint8_t) vc == 0x5Au) vc = 0x5B;
+            hk[(size_t) (b * half_codes + i)] = kc;
+            hv[(size_t) (b * half_codes + i)] = vc;
+        }
+        for (int64_t i = 0; i < half_scales; ++i) {
+            hks[(size_t) (b * half_scales + i)] = (uint16_t) (0x3800u + ((b * 7 + i) & 0x03FFu));
+            hvs[(size_t) (b * half_scales + i)] = (uint16_t) (0x3400u + ((b * 11 + i * 3) & 0x03FFu));
+        }
+    }
+    ck(cudaMemcpy(stage.dev.k_q, hk.data(), (size_t) (disk_blocks * half_codes), cudaMemcpyHostToDevice), "mix st k");
+    ck(cudaMemcpy(stage.dev.v_q, hv.data(), (size_t) (disk_blocks * half_codes), cudaMemcpyHostToDevice), "mix st v");
+    ck(cudaMemcpy(stage.dev.k_scale, hks.data(), (size_t) (disk_blocks * half_scales * 2), cudaMemcpyHostToDevice), "mix st ks");
+    ck(cudaMemcpy(stage.dev.v_scale, hvs.data(), (size_t) (disk_blocks * half_scales * 2), cudaMemcpyHostToDevice), "mix st vs");
+    for (int64_t b = disk_blocks; b < n_blocks; ++b) {
+        std::memcpy(host_ring.h_kq + (size_t) (b * half_codes), hk.data() + (size_t) (b * half_codes), (size_t) half_codes);
+        std::memcpy(host_ring.h_vq + (size_t) (b * half_codes), hv.data() + (size_t) (b * half_codes), (size_t) half_codes);
+        std::memcpy(host_ring.h_ks + (size_t) (b * half_scales), hks.data() + (size_t) (b * half_scales), (size_t) (half_scales * 2));
+        std::memcpy(host_ring.h_vs + (size_t) (b * half_scales), hvs.data() + (size_t) (b * half_scales), (size_t) (half_scales * 2));
+    }
+
+    int32_t* ident = dalloc<int32_t>((size_t) disk_blocks);
+    std::vector<int32_t> idh((size_t) disk_blocks);
+    for (int64_t i = 0; i < disk_blocks; ++i) idh[(size_t) i] = (int32_t) i;
+    ck(cudaMemcpy(ident, idh.data(), idh.size() * 4, cudaMemcpyHostToDevice), "mix ident");
+
+    // 64 disk misses [0, 64) + 128 ring hits [128, 256) (> 96 CTAs so every block enters the ring-copy loop).
+    std::vector<int32_t> hids((size_t) cap, 0);
+    int64_t n_sel = 0;
+    for (int64_t b = 0; b < 64; ++b)
+        for (int c = 0; c < 4; ++c) hids[(size_t) n_sel++] = (int32_t) (b * 4 + c);
+    for (int64_t b = disk_blocks; b < n_blocks; ++b)
+        for (int c = 0; c < 4; ++c) hids[(size_t) n_sel++] = (int32_t) (b * 4 + c);
+    const int32_t hst[4] = {(int32_t) (255 * 4 + 3), (int32_t) (256 * 4), (int32_t) n_blocks, (int32_t) n_sel};
+
+    int32_t *ids = dalloc<int32_t>((size_t) cap), *steps = dalloc<int32_t>(4);
+    ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "mix ids");
+    ck(cudaMemcpy(steps, hst, sizeof(hst), cudaMemcpyHostToDevice), "mix steps");
+
+    k::KvDiskBacking disk;
+    std::string err;
+    if (!disk.init(dir, 1, n_blocks, s, err, ring_blocks, staging_blocks) ||
+        !disk.register_layer(0, host_ring.h_kq, host_ring.h_vq, host_ring.h_ks, host_ring.h_vs, err)) {
+        std::fprintf(stderr, "  mixed fail test init failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    k::KvStreamMap m = alloc_map(n_blocks, n_slots);
+    std::vector<int32_t> pt((size_t) n_blocks);
+    std::vector<int8_t> sk((size_t) (n_slots * half_codes)), sv((size_t) (n_slots * half_codes));
+    std::vector<uint16_t> sks((size_t) (n_slots * half_scales)), svs((size_t) (n_slots * half_scales));
+
+    auto pull_slots = [&]() {
+        ck(cudaMemcpy(pt.data(), m.page_table, pt.size() * 4, cudaMemcpyDeviceToHost), "mix pt");
+        ck(cudaMemcpy(sk.data(), slots.dev.k_q, sk.size(), cudaMemcpyDeviceToHost), "mix sk");
+        ck(cudaMemcpy(sv.data(), slots.dev.v_q, sv.size(), cudaMemcpyDeviceToHost), "mix sv");
+        ck(cudaMemcpy(sks.data(), slots.dev.k_scale, sks.size() * 2, cudaMemcpyDeviceToHost), "mix sks");
+        ck(cudaMemcpy(svs.data(), slots.dev.v_scale, svs.size() * 2, cudaMemcpyDeviceToHost), "mix svs");
+    };
+    auto check_slot_exact = [&](int64_t b) -> bool {
+        const int32_t sl = pt[(size_t) b];
+        if (sl < 0 || sl >= n_slots) return false;
+        return std::memcmp(sk.data() + (size_t) sl * (size_t) half_codes, hk.data() + (size_t) b * (size_t) half_codes, (size_t) half_codes) == 0 &&
+               std::memcmp(sv.data() + (size_t) sl * (size_t) half_codes, hv.data() + (size_t) b * (size_t) half_codes, (size_t) half_codes) == 0 &&
+               std::memcmp(sks.data() + (size_t) sl * (size_t) half_scales, hks.data() + (size_t) b * (size_t) half_scales, (size_t) half_scales * 2) == 0 &&
+               std::memcmp(svs.data() + (size_t) sl * (size_t) half_scales, hvs.data() + (size_t) b * (size_t) half_scales, (size_t) half_scales * 2) == 0;
+    };
+    auto check_slot_sentinel = [&](int64_t b) -> bool {
+        const int32_t sl = pt[(size_t) b];
+        if (sl < 0 || sl >= n_slots) return false;
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(sk.data() + (size_t) sl * (size_t) half_codes);
+        for (int64_t i = 0; i < half_codes; ++i)
+            if (p[i] != 0x5Au) return false;
+        return true;
+    };
+
+    int bad = 0;
+    for (int cycle = 0; cycle < 5 && bad == 0; ++cycle) {
+        // 1. Injected mixed failure: 128 ring hits + 64 failing disk misses.
+        k::wait_abort_clear();
+        disk.reset_state();
+        disk.reset_counters();
+        k::kv_stream_reset(m, nullptr);
+        ck(cudaMemset(slots.dev.k_q, 0x5A, sk.size()), "mix sentinel 1");
+        if (!disk.flush_from_stage(0, stage.attn(ident), 0, disk_blocks, nullptr, err) ||
+            !disk.truncate_backing_for_test(4096, err)) {
+            std::fprintf(stderr, "  mixed cycle %d flush/truncate failed: %s\n", cycle, err.c_str());
+            bad = 1;
+            break;
+        }
+        disk.reset_counters();
+        k::kv_stream_resolve_disk(m, slots.attn(m.page_table), host_ring.dev, disk.dev_for_layer(0), 0, ids, steps, 1, cap, s, nullptr);
+        ck(cudaDeviceSynchronize(), "mix fail sync");
+        pull_slots();
+        const bool short_read = disk.last_error().find("short or failed disk read") != std::string::npos;
+        bool step1_ok = disk.has_error() && k::wait_abort_code() != 0 && short_read && disk.counters().disk_reads == 0;
+        for (int64_t b = 0; b < 64 && step1_ok; ++b) step1_ok = check_slot_sentinel(b);
+        for (int64_t b = disk_blocks; b < n_blocks && step1_ok; ++b) step1_ok = check_slot_exact(b);
+        if (!step1_ok) {
+            std::fprintf(stderr, "  mixed cycle %d step 1 (injected failure) FAILED (err=%d abort=%d short=%d reads=%llu)\n",
+                         cycle, (int) disk.has_error(), (int) (k::wait_abort_code() != 0), (int) short_read,
+                         (unsigned long long) disk.counters().disk_reads);
+            bad = 1;
+            break;
+        }
+
+        // 2. Latched-error abort (prep_failed == 1): neither ring nor staging copied.
+        k::wait_abort_clear();
+        k::kv_stream_reset(m, nullptr);
+        ck(cudaMemset(slots.dev.k_q, 0x5A, sk.size()), "mix sentinel 2");
+        k::kv_stream_resolve_disk(m, slots.attn(m.page_table), host_ring.dev, disk.dev_for_layer(0), 0, ids, steps, 1, cap, s, nullptr);
+        ck(cudaDeviceSynchronize(), "mix latched sync");
+        ck(cudaMemcpy(sk.data(), slots.dev.k_q, sk.size(), cudaMemcpyDeviceToHost), "mix sk 2");
+        bool step2_ok = disk.has_error() && k::wait_abort_code() != 0;
+        for (int8_t v : sk) {
+            if ((uint8_t) v != 0x5Au) {
+                step2_ok = false;
+                break;
+            }
+        }
+        if (!step2_ok) {
+            std::fprintf(stderr, "  mixed cycle %d step 2 (latched abort) FAILED\n", cycle);
+            bad = 1;
+            break;
+        }
+
+        // 3. Clean reuse after abort.
+        k::wait_abort_clear();
+        disk.reset_state();
+        disk.reset_counters();
+        k::kv_stream_reset(m, nullptr);
+        ck(cudaMemset(slots.dev.k_q, 0x5A, sk.size()), "mix sentinel 3");
+        bool step3_ok = !disk.has_error() && disk.last_error().empty() && disk.flushed_blocks(0) == 0 &&
+                        k::wait_abort_code() == 0;
+        if (step3_ok && !disk.flush_from_stage(0, stage.attn(ident), 0, disk_blocks, nullptr, err)) {
+            std::fprintf(stderr, "  mixed cycle %d re-flush failed: %s\n", cycle, err.c_str());
+            step3_ok = false;
+        }
+        if (step3_ok) {
+            k::kv_stream_resolve_disk(m, slots.attn(m.page_table), host_ring.dev, disk.dev_for_layer(0), 0, ids, steps, 1, cap, s, nullptr);
+            ck(cudaDeviceSynchronize(), "mix reuse sync");
+            pull_slots();
+            step3_ok = !disk.has_error() && k::wait_abort_code() == 0 && disk.counters().disk_reads == 64;
+            for (int64_t b = 0; b < 64 && step3_ok; ++b) step3_ok = check_slot_exact(b);
+            for (int64_t b = disk_blocks; b < n_blocks && step3_ok; ++b) step3_ok = check_slot_exact(b);
+        }
+        if (!step3_ok) {
+            std::fprintf(stderr, "  mixed cycle %d step 3 (clean reuse) FAILED (err=%d abort=%d reads=%llu)\n",
+                         cycle, (int) disk.has_error(), (int) (k::wait_abort_code() != 0),
+                         (unsigned long long) disk.counters().disk_reads);
+            bad = 1;
+            break;
+        }
+    }
+    std::printf("  mixed ring+disk failure/abort/reuse (5 cycles): %s\n", bad == 0 ? "PASS" : "FAIL");
+
+    k::wait_abort_clear();
+    disk.release();
+    free_map(m);
+    cudaFree(ident);
+    cudaFree(ids);
+    cudaFree(steps);
+    stage.free_all();
+    slots.free_all();
+    host_ring.free_all();
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -807,6 +994,7 @@ int main() {
     bad += test_stage_selected(dir);
     bad += test_scratch_file_safety(dir);
     bad += test_failed_read_aborts(dir);
+    bad += test_failed_mixed_ring_and_disk_reuse(dir);
     std::printf("%s\n", bad == 0 ? "PASS" : "FAIL");
     return bad == 0 ? 0 : 1;
 }
