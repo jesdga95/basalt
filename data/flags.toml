@@ -15,7 +15,7 @@
 #                     or mib), choice (one of `choices`, else `error`), custom (the program's own code reads it); the
 #                     engine reads int and i64 as decimal digits with an optional '-' and f64 as a finite number, the
 #                     whole word ("12x" is refused), basalt-bench reads its numbers as C does. server: its converter.
-#            form     "optional": the value may be left out; "two": two values (`parts`). eq: `--flag=VALUE` is read too.
+#            form     "optional": the value may be left out. eq: `--flag=VALUE` is read too.
 #            default  what the program uses when the flag is not given; min: a smaller value is raised to it
 #                     (min_models: on these models only)
 #            models   the models that take the flag (none named: every model); except: every model but these
@@ -277,21 +277,6 @@ mtp-max-t.doc = {type = "integer", default = "0 (= `spec`)", text = "Flash-Next 
 adapter.flag = {value = "FILE[,...]", type = "string", models = ["qwen4exp"], by_hand = false}
 adapter.help = "--serve: a LoRA adapter (a PEFT folder or safetensors file, or a GGUF) or a control\nvector beside the model, whose weights stay as they are. Options after the file:\nname=NAME (requests ask for it with adapter=NAME; without a name every request that\nnames none runs with it), scale=S, layers=A-B, mode=add|project (a vector's). Again for\nmore: files of one name are summed, each name is an adapter of its own"
 adapter.doc = {where = "entry only", type = "a file, `{\"file\": FILE, \"scale\": S, \"layers\": [A, B], \"mode\": \"add\"}` or a list", default = "off", text = "Flash-Next and Qwen4-35B-A3B. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md))."}
-control-vector-scaled.flag = {value = "FILE:SCALE[,...]", type = "custom", models = ["qwen4exp"], by_hand = false}
-control-vector-scaled.help = "a control vector GGUF on the residual stream (llama.cpp's\nformat; --control-vector FILE = scale 1).  --serve: requests switch it (cvec=0|1)"
-control-vector-scaled.doc = {type = "`FILE:SCALE[,...]`", default = "off", text = "Flash-Next only. Vectors with their scales."}
-control-vector.flag = {value = "FILE", type = "string", models = ["qwen4exp"], by_hand = false}
-control-vector.help_in = "control-vector-scaled"
-control-vector.doc = {type = "file", default = "off", text = "Flash-Next only. A vector at scale 1."}
-control-vector-layer-range.flag = {value = "A B", form = "two", parts = ["start", "end"], type = "custom", models = ["qwen4exp"]}
-control-vector-layer-range.help = "the layers it follows (inclusive; default 1 .. the last)"
-control-vector-layer-range.doc = {type = "`A B`", default = "1 to last layer", text = "Flash-Next only. Layers it applies to, inclusive."}
-cvec-mode.flag = {value = "add|project", type = "choice", choices = ["project", "add"], default = "add", error = "--cvec-mode: add or project, got '{value}'", models = ["qwen4exp"]}
-cvec-mode.help = "h += s v (default) or h -= s (h.v) v with v unit"
-cvec-mode.doc = {type = "`add`, `project`", default = "`add`", text = "Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v."}
-cvec-dir.flag = {value = "per-layer|single:L", type = "custom", default = "per-layer", models = ["qwen4exp"], by_hand = false}
-cvec-dir.help = "each layer's own direction (default) or layer L's everywhere (project)"
-cvec-dir.doc = {type = "`per-layer`, `single:L`", default = "`per-layer`", text = "Flash-Next only. Each layer's own direction, or layer L's everywhere."}
 prefill.flag = {value = "CHUNK", type = "custom", default = "auto", models = ["qwen4exp"]}
 prefill.help = "batched prompt processing in chunks of CHUNK tokens (default auto); auto = the fewest\nequal chunks of at most 16384 tokens (32768 for packs whose expert blobs\nexceed 1.5 MiB, such as NVFP4), within\nwhat the expert cache can lend (with --resident-experts the lent slots the\nRAM copy backs, else 8192); auto:N (8192, 16384, 32768 or 65536; another N is\nrounded down to one of them, at least 8192) sets the ceiling"
 prefill.doc = {type = "`auto`, `auto:N` (N = 8192, 16384, 32768 or 65536; another N rounds down to one of them, at least 8192), or tokens", default = "`auto`", text = "Flash-Next only. Prompt chunk size."}

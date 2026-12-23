@@ -284,20 +284,12 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 
 ## Adapters and control vectors
 
-[Adapters](adapters.md) beside a model, each a model name of its own. The flags after the first are the older control vectors, one for
-every request: a GGUF vector added to the residual stream. The server's `sampling.experimental_speed_projection` switches it for
-its requests: `false` runs them as the stock model, bit for bit. One engine has one switch, which every running slot shares.
-A split or a peer's prompt stage keeps it on every card: each stage applies the vector to the steered layers it reads.
+[Adapters](adapters.md) beside a model, each a model name of its own: LoRA adapters, and control vectors on the residual stream.
 
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `adapter` | entry only | a file, `{"file": FILE, "scale": S, "layers": [A, B], "mode": "add"}` or a list | off | Flash-Next and Qwen4-35B-A3B. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md)). |
-| `control-vector` | entry or engine | file | off | Flash-Next only. A vector at scale 1. |
-| `control-vector-scaled` | entry or engine | `FILE:SCALE[,...]` | off | Flash-Next only. Vectors with their scales. |
-| `control-vector-layer-range` | entry or engine | `A B` | 1 to last layer | Flash-Next only. Layers it applies to, inclusive. |
-| `cvec-mode` | entry or engine | `add`, `project` | `add` | Flash-Next only. `add`: h += s v. `project`: h -= s (h.v) v. |
-| `cvec-dir` | entry or engine | `per-layer`, `single:L` | `per-layer` | Flash-Next only. Each layer's own direction, or layer L's everywhere. |
 
 ## Thinking in Responses output
 

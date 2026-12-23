@@ -89,7 +89,7 @@ wrong one.
   experts alone. Plain requests run as before. If you do not need it, leave that adapter out. It works with one peer card, not with two or
   more, and not with a peer card of an older GPU generation.
 - **Long prompts with such an adapter** are read by one card alone, without the peer's or the CPU's help.
-- **Not with** `gpu-mode` `tensor`, `kv` `k8v4`, `kv` `fp16` together with `kv-resident`, or the `control-vector` flags.
+- **Not with** `gpu-mode` `tensor`, `kv` `k8v4` or `kv` `fp16` together with `kv-resident`.
 - **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.

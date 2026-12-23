@@ -189,7 +189,7 @@ Flow Request::restore() {
     from_live = false;
     // the slot this request reads into: its own conversation is `live` already
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
-    // every source checks its own control-vector state: a parked conversation may hold the wanted one when the live
+    // every source checks its own adapter: a parked conversation may hold the wanted one when the live
     // conversation does not
     if (runtime_.o.prompt_cache > 0) respell_prompt();
     if (runtime_.o.prompt_cache > 0 && want_adapter == runtime_.adapter_cached) {

@@ -370,10 +370,7 @@ private:
     Flow complete_begin() override;
     Flow make_room() override;
     bool release_room() override;
-    void set_adapter() override {
-        rt_.session().set_control_vector(req_cvec != 0);
-        rt_.session().set_adapter(want_adapter);
-    }
+    void set_adapter() override { rt_.session().set_adapter(want_adapter); }
     bool checkpoint_mount(const ConvCheckpoint& c) override;
     Flow set_sampling() override;
     Flow read_to(int64_t to) override;

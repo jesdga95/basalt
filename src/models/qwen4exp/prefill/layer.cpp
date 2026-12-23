@@ -5,7 +5,6 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/tp_allreduce.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -155,10 +154,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (!moe(l, v)) return false;
         }
         // ---- the hyper-connection write of this half; fused with the next half's read when nothing else touches R
-        // in between (not the stage's last half, not before the PLE block of layer 1, not under a control vector)
+        // in between (not the stage's last half, not before the PLE block of layer 1, not under a steered layer)
         const int64_t nl = half == 0 ? l : l + 1;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && (basalt::kernels::cvec().covers(l) || adapted(l, basalt::models::qwen4exp::Proj::Stream)));
+                          !(half == 1 && adapted(l, basalt::models::qwen4exp::Proj::Stream));
         // TP=2: each card holds its half of this half's output, an FP32 partial (tp_bo32, or the MoE half's combine
         // still to run, tp_comb); the sum of the two is rounded to BF16 once, the one card's rounding of the product
         const Impl::TpComb tcb = m.tp_comb;
@@ -257,11 +256,6 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             normed = fuse;
             mixed_ready = tail;
             m.comb = HcCombine{};
-            if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
-                r_widen(m.Rb, T * D, m.cs);
-                basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-                r_narrow(m.Rb, T * D, m.cs);
-            }
             continue;
         }
         if (fuse) {
@@ -290,11 +284,6 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             gr_write(m.Rb, m.bo, m.inj, T, m.cs);
         }
         m.comb = HcCombine{};
-        if (half == 1 && basalt::kernels::cvec().covers(l)) {   // --control-vector-scaled, over the FP32 rows
-            r_widen(m.Rb, T * D, m.cs);
-            basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-            r_narrow(m.Rb, T * D, m.cs);
-        }
         if (half == 1) adapt_streams(l);
     }
     // the block drafter's tap of the last layer: the chunk's final hc read over its last rows (the mix entering the

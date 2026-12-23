@@ -97,8 +97,8 @@ public:
     bool enabled() const { return open_; }
     uint64_t budget() const { return budget_; }
 
-    /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
-    /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.  Indexes first what other processes
+    /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and
+    /// adapter), at most prompt.size() - 1 tokens; tokens == 0 when there is none.  Indexes first what other processes
     /// stored in the directory since it last looked.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, uint64_t adapter);
 

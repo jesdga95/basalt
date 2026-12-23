@@ -251,7 +251,7 @@ int main() {
         SavedConversation got3;
         CHECK(st.load(m2, got3, err));
         check_cut(got3, src, 4096, src.checkpoints[1]);
-        // another control-vector state or another picture never matches
+        // another adapter or another picture never matches
         CHECK(st.best(p.data(), p.size(), {}, 1).tokens == 0);
         CHECK(st.best(p.data(), p.size(), {ConversationImageKey{4500, 9}}, 0).tokens == 4096);
     }

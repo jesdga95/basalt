@@ -4,7 +4,6 @@
 #include "basalt/adapter/bank.hpp"
 #include "basalt/kernels/adapter.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 
 namespace basalt::core {
@@ -18,10 +17,6 @@ bool Verifier::WindowRecorder::touched_gdn(int64_t l) const {
 }
 
 void Verifier::WindowRecorder::steer(int64_t l, bool write) {
-    if (kernels::cvec().covers(l)) {
-        kernels::cvec_apply(Rt(0), l, T, HC * N, write ? v_.bo_ : nullptr, write ? N : 0, write ? v_.inj2_ : nullptr, write ? HC : 0, write, cs);
-        return;
-    }
     const int place = adapter_place(l, Proj::Stream);
     if (!touched_place(place)) return;
     if (write) kernels::gr_write_rows(Rt(0), v_.bo_, v_.inj2_, T, gs, cs);

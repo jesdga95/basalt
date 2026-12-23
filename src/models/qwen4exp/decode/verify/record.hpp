@@ -4,7 +4,6 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "common.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
-#include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/kernels/pdl.hpp"
@@ -41,7 +40,7 @@ struct Verifier::WindowRecorder {
     bool touched(int64_t l, basalt::models::qwen4exp::Proj at) const;
     bool touched_gdn(int64_t l) const;   // one of the DeltaNet's projections
     /// The residual streams change after layer l (a vector's layer), so its write is not left to the next read.
-    bool steered(int64_t l) const { return kernels::cvec().covers(l) || touched(l, basalt::models::qwen4exp::Proj::Stream); }
+    bool steered(int64_t l) const { return touched(l, basalt::models::qwen4exp::Proj::Stream); }
     /// What changes them; `write`: the layer's own write first.
     void steer(int64_t l, bool write);
     bool touched_place(int place) const;

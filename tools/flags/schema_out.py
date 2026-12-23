@@ -58,12 +58,10 @@ def server_value(key: str, flag: dict) -> dict:
 
 
 def engine_value(flag: dict) -> dict:
-    """A switch is true or false; a value is a string or a number; several values are a list of that many; a list form
-    is one value or a list of nonnegative integers."""
+    """A switch is true or false; a value is a string or a number; a list form is one value or a list of
+    nonnegative integers."""
     if "value" not in flag:
         return {"type": "boolean"}
-    if flag.get("form") == "two":
-        return {"type": "array", "items": SCALAR, "minItems": 2, "maxItems": 2}
     if flag.get("form") == "optional":
         return {"type": ["boolean", "string", "number"]}
     if flag.get("form") == "list":   # one value, or a list the server joins with commas (serve/config.py engine_words)

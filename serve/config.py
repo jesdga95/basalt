@@ -91,9 +91,6 @@ def split_engine_extras(extras: list[str]) -> list[str]:
     return out
 
 
-# engine flags that take several values, with their form; every other engine flag takes one
-# the engine flags of several values, with the names of their values
-ENGINE_VALUE_FORMS = {k: flag_table.facts(e)["parts"] for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "two"}
 # the engine flags that take one value or a comma-separated list (form "list"): a config list is joined with commas
 ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.facts(e).get("form") == "list")
 
@@ -101,8 +98,8 @@ ENGINE_COMMA_LISTS = frozenset(k for k, e in ENGINE_FLAGS.items() if flag_table.
 def engine_words(key: str, value) -> list[str]:
     """Convert a config entry to engine CLI words.
 
-    Booleans toggle switches. Strings and numbers take one word. Lists must
-    match the flag's argument count or supply nonnegative integers joined by commas.
+    Booleans toggle switches. Strings and numbers take one word. A list supplies
+    nonnegative integers joined by commas, where the flag takes them.
     """
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
@@ -112,17 +109,11 @@ def engine_words(key: str, value) -> list[str]:
         if not value or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in value):
             raise ValueError(f"engine.{key}: expected a nonnegative integer or list of nonnegative integers, not {value!r}")
         return [flag, ",".join(str(x) for x in value)]
-    form = ENGINE_VALUE_FORMS.get(name)
-    if form:
-        if not isinstance(value, list) or len(value) != len(form):
-            raise ValueError(f"{name} must be a list [{', '.join(form)}], got {json.dumps(value)}")
-    elif isinstance(value, list):
+    if isinstance(value, list):
         raise ValueError(f"{name} takes one value, got {json.dumps(value)}")
-    items = value if isinstance(value, list) else [value]
-    for item in items:
-        if isinstance(item, bool) or not isinstance(item, (str, int, float)) or str(item).strip() == "":
-            raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
-    return [flag, *(str(item) for item in items)]
+    if not isinstance(value, (str, int, float)) or str(value).strip() == "":
+        raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
+    return [flag, str(value)]
 
 
 @dataclass
@@ -730,11 +721,6 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not ok(value):
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected {expected}")
             out[key] = convert(value)
-        elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
-            out[key] = value
         else:
             print(f"[server] warning: sampling.{key} is not a known key, ignored", flush=True)
     return out

@@ -636,7 +636,7 @@ bool Runtime::batch_round() {
             limit_turn_groups(groups, rows, prefix_cap, [&](size_t i) -> const BSlot& { return bs[(size_t) act[i]]; });
     }
     std::vector<bool> adapted;
-    for (const int b : act) adapted.push_back(bs[(size_t) b].adapter > 1);
+    for (const int b : act) adapted.push_back(bs[(size_t) b].adapter != 0);
     part_adapted_groups(groups, adapted);
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)

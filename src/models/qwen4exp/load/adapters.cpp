@@ -15,7 +15,6 @@ int read_adapters(const Options& o, bool split_same, bool tensor, bool multi_gpu
     if (o.adapters.empty()) return 0;
     // requests of several adapters run side by side in batch windows
     const char* off = tensor ? "--gpu-mode tensor does not take adapters"
-                      : !o.cvec_files.empty() ? "it does not go with --control-vector: name the vector as an adapter"
                       : !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident) ? "this --kv has no batch windows (fp16 in VRAM, int8, k8v5 and nvfp4 have)"
                                                                             : cli::batch_slots_off_reason(o.serve, o.batch, split_same, multi_gpu, o.kv, (int) o.kv_resident);
     if (off != nullptr) {

@@ -350,7 +350,7 @@ bool read(const std::vector<File>& files, const Places& places, uint64_t max_byt
             h = detail::mix(h, f.bias.data(), f.bias.size() * 4);
             made.at.push_back(std::move(f));
         }
-        made.id = std::max<uint64_t>(h, 2);   // 0: the base model, 1: a control vector switched off
+        made.id = std::max<uint64_t>(h, 1);   // 0: the base model
     }, true);
     if (ok) out = std::move(made);
     return ok;

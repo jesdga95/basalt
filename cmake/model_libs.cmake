@@ -73,7 +73,6 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/measure/gpu_modes.cpp
   src/models/qwen4exp/measure/dump_set.cpp
   src/models/qwen4exp/cli/options.cpp
-  src/models/qwen4exp/cli/control_vectors.cpp
   src/models/qwen4exp/cli/report.cpp
   src/models/qwen4exp/load/engine_run.cpp)
 target_include_directories(model_qwen4exp PRIVATE ${_gpu_include_directories} ${CMAKE_BINARY_DIR}/generated)
@@ -237,11 +236,6 @@ if(BUILD_TESTING)
   target_include_directories(head_split_plan_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(head_split_plan_test PRIVATE warnings)
   basalt_cpu_test(NAME head_split_plan_test COMMAND head_split_plan_test)
-  add_executable(qwen4exp_cvec_identity_test tests/models/qwen4exp/cvec_identity_test.cpp)
-  target_include_directories(qwen4exp_cvec_identity_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(qwen4exp_cvec_identity_test PRIVATE model_qwen4exp warnings)
-  basalt_cpu_test(NAME qwen4exp_cvec_identity_test COMMAND qwen4exp_cvec_identity_test)
-  set_tests_properties(qwen4exp_cvec_identity_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1")
 
 endif()
 endif()

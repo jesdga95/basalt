@@ -317,14 +317,8 @@ public:
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// The id of the adapter a request names (`name` empty: names none), 0 the base model; `known` false: there is no such one.
     virtual uint64_t adapter_id(const std::string& name, bool& known) const { known = name.empty(); return 0; }
-    /// The session's tokens from here run with this adapter. Called with set_control_vector.
+    /// The session's tokens from here run with this adapter.
     virtual void set_adapter(uint64_t id) { (void) id; }
-    /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
-    /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
-    virtual void set_control_vector(bool on) { (void) on; }
-    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors).
-    /// Returns false when a configured external input cannot be identified and disk caching must stay off.
-    virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
