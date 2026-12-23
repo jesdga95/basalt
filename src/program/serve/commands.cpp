@@ -162,6 +162,7 @@ void Runtime::stats_tick(bool force) {
 }
 
 Flow Runtime::dispatch() {
+    enc_poll();   // an encoder worker's finished reply goes out before the next round or command
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
         int hold_r = 0;
@@ -251,6 +252,13 @@ Flow Runtime::dispatch() {
             if ((got = r == 1 || try_next_line(line))) break;
             const BusyScope busy_scope("expire idle");
             if (expire_idle_conversations()) stats_tick(true);
+        }
+        while (!got && enc_working()) {
+            const int r = next_idle_line(20);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if (r == 1 || try_next_line(line)) { got = true; break; }
+            enc_poll();
+            if (!asleep && expire_idle_conversations()) stats_tick(true);
         }
         if (!got && next_idle_line(-1) < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }

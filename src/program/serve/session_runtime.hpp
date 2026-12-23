@@ -28,8 +28,11 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <condition_variable>
+#include <deque>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <thread>
 
@@ -69,7 +72,10 @@ public:
     /// ModelSession* of sessions_ (make_job captures slot_session's pointers at launch), and every exit
     /// from execute() — run_requests' error return, an unwinding exception — destroys the members before
     /// ~Runtime's own stop_split_pipeline would join it: a use-after-free window on the error path.
-    ~SessionRuntime() override { stop_split_pipeline(); }
+    ~SessionRuntime() override {
+        stop_enc_worker();
+        stop_split_pipeline();
+    }
 
     // session_engine.cpp
     int init_before_input() override;
@@ -93,6 +99,9 @@ public:
     void sleep_command(bool down, std::string& e, std::string& reply) override;
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
+    bool enc_working() override;
+    void enc_poll() override;
+    void stop_enc_worker();
     MediaCache<Block> media_cache;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
     // the solo session's and every idle slot's.
@@ -195,6 +204,27 @@ public:
 private:
     bool model_reply(long long reserve, int64_t slots, std::string* reply);
     bool memory_reply(long long reserve, int64_t slots, std::string* reply);
+
+    // the encoder worker: an offloaded encoder's ENC runs here while the decode windows continue. The serving thread
+    // queues the command and its KV holds, the worker encodes with sessions_[0]'s model encoder and queues the reply
+    // lines; enc_poll (on the serving thread) prints them.
+    struct EncJob {
+        std::string cmd;
+        std::vector<basalt::model::ModelSession::ImageKvHold> holds;
+    };
+    struct EncOutcome {
+        std::vector<std::string> replies;
+        std::string fail;
+    };
+    EncOutcome enc_run_job(const std::string& cmd, const std::vector<basalt::model::ModelSession::ImageKvHold>& holds,
+                           basalt::model::ModelSession* sess);
+    void enc_worker_loop();
+    std::mutex enc_mu_, enc_run_mu_;
+    std::condition_variable enc_cv_;
+    std::thread enc_thread_;
+    std::deque<EncJob> enc_queue_;
+    std::deque<std::string> enc_out_;
+    bool enc_stop_ = false, enc_busy_ = false;
 
     std::optional<basalt::program::grammar::PackVocab> vocab_;
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)

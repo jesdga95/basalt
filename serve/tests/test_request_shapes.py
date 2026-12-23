@@ -411,6 +411,34 @@ class GpuChoice(unittest.TestCase):
         self.assertIsNone(vision_card("off"))
         self.assertEqual(vision_card("3"), 3)
 
+    def test_offload_gpu_cards_reach_the_engine_environment(self):
+        from serve.engine.vision import child_env, offload_gpu_card
+        base = {"gpu": "0", "args": ["--model", "m.basalt", "--vision", "--vision-gpu", "1"]}
+        env = child_env(base)
+        self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
+        self.assertEqual(env["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(offload_gpu_card(base, "--vision-gpu"), 1)
+        self.assertIsNone(offload_gpu_card(base, "--drafter-gpu"))
+        # Both offload flags are gathered in order without repeating a card.
+        both = {"gpu": "0", "args": ["--vision-gpu", "1", "--drafter-gpu", "3"]}
+        self.assertEqual(child_env(both)["CUDA_VISIBLE_DEVICES"], "0,1,3")
+        self.assertEqual(offload_gpu_card(both, "--drafter-gpu"), 3)
+        same = {"gpu": "0", "args": ["--vision-gpu", "1", "--drafter-gpu", "1"]}
+        self.assertEqual(child_env(same)["CUDA_VISIBLE_DEVICES"], "0,1")
+        # A card already in gpu is not repeated; a different main card keeps its own position.
+        listed = {"gpu": "2,1", "args": ["--drafter-gpu", "1"]}
+        self.assertEqual(child_env(listed)["CUDA_VISIBLE_DEVICES"], "2,1")
+        other = {"gpu": "2,1", "args": ["--vision-gpu", "3"]}
+        self.assertEqual(child_env(other)["CUDA_VISIBLE_DEVICES"], "2,1,3")
+        # Unset or negative flags leave the model's list alone.
+        plain = {"gpu": "2", "args": ["--vision-gpu", "-1", "--drafter-gpu", "-1"]}
+        self.assertEqual(child_env(plain)["CUDA_VISIBLE_DEVICES"], "2")
+        self.assertIsNone(offload_gpu_card(plain, "--vision-gpu"))
+        self.assertIsNone(offload_gpu_card({"gpu": "0", "args": []}, "--drafter-gpu"))
+        # The last occurrence wins, as the engine parser decides.
+        last = {"gpu": "0", "args": ["--vision-gpu", "1", "--vision-gpu", "2"]}
+        self.assertEqual(child_env(last)["CUDA_VISIBLE_DEVICES"], "0,2")
+
     def test_inherited_flag_probe_stops_before_gpu_planning(self):
         from serve.engine.vision import flag_refused
 
