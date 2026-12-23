@@ -25,6 +25,11 @@ int main() {
     check(blobs_within(mixed, 1ull << 40) == 5, "more room than blobs: every blob");
     check(blobs_within({}, 1ull << 20) == 0, "no blobs: no slot");
 
+    // The byte budget for two largest blobs fits three of the ranked pairs.
+    check(blobs_within(mixed, 2 * 2560) == 3, "auto takes all three that fit");
+    check(blobs_within(mixed, 2 * 2560, 2) == 2, "an explicit count stops at two");
+    check(blobs_within(mixed, 1024 + 2560 - 1, 2) == 1, "a short fit still triggers the exact-count refusal");
+
     // an exact count against the room: the room holds fewer than asked, so the start is refused and the text says why
     const int64_t fit = blobs_within(mixed, 1024 + 2560 + 1024);
     check(fit < 5, "five asked, the room holds fewer: refused, not shrunk");
