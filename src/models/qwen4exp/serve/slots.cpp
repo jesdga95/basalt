@@ -2,7 +2,6 @@
 // and the facts the shared server reports.
 #include "admission.hpp"
 #include "basalt/core/device_copy.hpp"
-#include "basalt/core/green_ctx.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/serve/kv_line.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -12,8 +11,6 @@
 #include "regrow_refill.hpp"
 #include "session.hpp"
 
-#include <cstdlib>
-#include <string_view>
 #include <unordered_set>
 #include <vector>
 
@@ -887,139 +884,6 @@ void Engine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
         u1.ple_prev[0] = u.ple_prev[0];
         u1.ple_prev[1] = u.ple_prev[1];
     }
-}
-
-bool Engine::beside_card() const {
-    return o.batch > 1 && !multi_gpu && !tp.active && stages.empty() && !turns && !peer.valid() && xpeers.empty();
-}
-
-namespace {
-// cli/startup.cpp asks for this when the adapter says reads may go beside the windows; the environment can say otherwise
-bool kernels_loaded_at_start() {
-    static const bool eager = [] {
-        const char* v = std::getenv("CUDA_MODULE_LOADING");
-        return v != nullptr && std::string_view(v) == "EAGER";
-    }();
-    return eager;
-}
-}  // namespace
-
-void Engine::split_read_share() {
-    if (!beside_card() || mtp_on || !kernels_loaded_at_start()) return;   // no read goes beside the windows
-    std::string why;
-    if (basalt::core::green::init_half(why)) read_share_ = basalt::core::green::stream();
-    if (read_share_ != nullptr)
-        basalt::log::info("basalt serve", "a prompt read beside the running slots runs on %d of the card's %d SMs",
-                          basalt::core::green::sms(), basalt::core::green::card_sms());
-    else
-        basalt::log::info("basalt serve", "a prompt read beside the running slots runs on the whole card (%s)",
-                          why.empty() ? "no stream on a share of it" : why.c_str());
-}
-
-bool Engine::read_beside_ok(std::string& why, int b, int64_t from) {
-    why.clear();
-    if (!beside_card())
-        why = "the model is not on one card";
-    else if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) why = "the K/V is in host memory";
-    else if (mtp_on) why = "the MTP drafter";
-    // a first launch on the read's thread would load its kernel there, which can wait on a window that waits on the load
-    else if (!kernels_loaded_at_start()) why = "kernels load on first use";
-    // a slot that keeps pictures reads through its own table rows (slot_read): one with none reads the identity rows as without vision
-    else if (!mrope_host.empty() && (b < 0 || vis_slot[(size_t) b].range != 0 ||
-                                     std::any_of(vis_slot[(size_t) b].imgs.begin(), vis_slot[(size_t) b].imgs.end(),
-                                                 [&](const VisImg& im) { return im.start < from; })))
-        why = "the slot's pictures";
-    else if (!side_all_resident(kv_side(0))) why = "experts not all on the card";
-    else if (!experts_home(host_res, 0, g.n_layers * g.n_expert)) why = "an expert is off its slot";
-    else if (!pending.empty() || !xq.empty() || ba_job || loan_return_.state.active() || loan_return_.residency_pending)
-        why = "experts moving";
-    else if (read_room_wanted(Session::kBetweenRows) > 0) why = "no room for its buffers";
-    return why.empty();
-}
-
-void Engine::note_beside(const std::string& why) {
-    if (why == beside_why_) return;
-    if (why.empty()) basalt::log::info("basalt serve", "prompt read: beside the running slots");
-    else basalt::log::info("basalt serve", "prompt read: between the running slots' rounds (%s)", why.c_str());
-    beside_why_ = why;
-}
-
-// A chunk beside the windows: what reads or writes state the windows use runs on the serving thread (mail_), the prompt
-// path's layers here. The slot's view, the drafters' prompt lane and its rings are this slot's; every expert stays home (the
-// chunk lends no slot and the elastic KV waits for its layers before it shrinks the cache, kv_fit_side).
-int64_t Engine::slot_read_beside(int b, const basalt::model::PrefillRequest& r, bool first_part, std::string& e) {
-    const basalt::core::OnDevice on(0);
-    mail_.enter();
-    struct Leave {
-        BesideMail& m;
-        ~Leave() { m.leave(); }
-    } leave{mail_};
-    basalt::core::SessionState& slot = slot_state(b);
-    basalt::core::SessionState& view = rviews[(size_t) b];
-    const int32_t* ids32 = r.tokens - r.pos;
-    const int64_t last = r.pos + r.total_tokens;
-    bool ok = true, claimed = false, viewed = false, no_room = false;
-    mail_.run([&] {
-        note_beside({});
-        // a slot that gives up shared prefix pages backs cells again for the whole prompt: its later chunks back none
-        kv_short = false;
-        if (r.pos == 0 && !zero_slot(b, e, last + 1)) { ok = false; no_room = kv_short; return; }
-        // the pictures this read replaces (read_beside_ok let none before it through): the slot's text rotates as without them
-        if (!mrope_host.empty() && !vis_slot[(size_t) b].imgs.empty() && !vis_set(b, {}, false, e)) { ok = false; return; }
-        if (first_part && !drive.d.usage.empty()) sp.route_hist_reset();
-        // the running slots go to batch windows: a solo window's kernels wait on the host, so any call on the read's
-        // thread that waits for the whole device would never return
-        solo_leave(e);
-        claimed = reading_claims.claim(b);
-        if (!finish_loan_return(true, e)) { ok = false; return; }
-        // the cells the chunk writes are the slot's own before its layers start (slot_read)
-        if (!privatize_slot(b, r.pos, e)) { ok = false; no_room = kv_short; return; }
-        (void) cudaGetLastError();
-        apply_pending(true);
-        if (!xq_drain()) { e = "an adaptive refill failed"; ok = false; return; }
-        read_no_split_ = false;
-        make_view(view, b);
-        viewed = true;
-        sp.set_session(view);
-        read_ids_.resize((size_t) last + 1);
-        for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
-        if (df_on && claimed) dflash2.note_prompt(ids32, last + 1);
-        if (dm_on && claimed) dmtp.note_prompt(ids32, last + 1);
-        if (!df_rings(b, e)) { ok = false; return; }
-        df_read_sess = b;
-        sp.set_ple_warm(read_ids_.data(), r.pos, r.pos + r.n_tokens, last);
-        sp.set_beside(true);
-        if (read_share_ != nullptr) {   // the chunk's kernels on the share's SMs, the windows' on the whole card
-            if (!sp.set_stream(read_share_, e)) { ok = false; return; }
-            if (df_on) dflash2.set_prompt_stream((cudaStream_t) read_share_);
-        }
-        read_others_ = true;   // the lone running slot stays on batch windows (solo_enter)
-        loan_part_complete_ = false;
-    });
-    if (ok) {
-        PromptRead rd(*this, &view, read_ids_.data(), last, b);
-        ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
-    }
-    mail_.run([&] {
-        loan_part_complete_ = ok;
-        if (viewed) {   // else the view is an earlier read's
-            slot.ple_prev[0] = view.ple_prev[0];
-            slot.ple_prev[1] = view.ple_prev[1];
-            slot.ple_token = view.ple_token;
-        }
-        sp.set_beside(false);
-        if (read_share_ != nullptr) {
-            if (df_on) dflash2.set_prompt_stream(nullptr);
-            if (!sp.set_stream(nullptr, e)) ok = false;
-        }
-        read_others_ = false;
-        if (!ok && claimed) reading_claims.finish(b);   // a failed read rolls its claim back
-        // a read that had to lend cache slots gives them back before the next window
-        bool lent = false;
-        for (const PfPart& p : pf_parts) lent = lent || !p.lent.empty();
-        if (ok && lent && !read_pause(e)) ok = false;
-    });
-    return ok ? 0 : no_room ? 2 : 1;
 }
 
 }  // namespace basalt::models::qwen4exp::serve
