@@ -244,7 +244,6 @@ class Mistral5Parser:
     def _end_call(self, out: list, cut: bool = False) -> None:
         """The call in flight ends here. `cut`: the token cap ended the output inside it, and a call that is not whole
         is dropped."""
-        self.call_retry_prompt = None
         marked = "".join(self._args).strip()
         raw = _unmark(marked)
         try:
@@ -255,6 +254,7 @@ class Mistral5Parser:
         # Leave the whole span as text rather than executing either fragment.
         embedded = _EMBEDDED_CALL.search(marked)
         if isinstance(args, dict) and not embedded:
+            self.call_retry_prompt = None
             # A client cannot retract a streamed call if the arguments later turn out to be plain text.
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
