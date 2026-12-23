@@ -194,7 +194,7 @@ SingleCardPlacement plan_single_card_placement(const Pack& pack, const model::Lo
     const int rows = verify_rows(pack, req, false);
     const uint64_t packed_w = packed_card_weight_bytes(pack, req, want) + adapter_bytes;
     const uint64_t res_b = (uint64_t) reserve.mib * kMiB + vision_room(pack, req.vision, drafter, stage_cells);
-    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, drafter, rows, kv_host_vmm);
+    const uint64_t conv_b = kSessionOwn + conv_bytes(g, want, kv, drafter, session_logit_rows((int) n_sess, rows), kv_host_vmm);
     int alloc_slots = 0;
     if (kv_host_vmm) {
         if (n_sess == 1 && prompt_aliases_two(g, want, kv)) {
@@ -254,7 +254,7 @@ core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, 
     } else if (!kv_host_vmm) {
         full_b = stride(full);
     }
-    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter, rows) : 0, ring_b = stride(ring);
+    const uint64_t fixed = main ? pool_fixed_bytes(g, drafter, session_logit_rows(sessions, rows)) : 0, ring_b = stride(ring);
     core::KvFloorShape s;
     s.plan.slots = std::max(sessions, 1);
     s.plan.context = context;

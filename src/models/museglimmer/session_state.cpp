@@ -243,6 +243,9 @@ void Session::kv_trim(int64_t positions) {
         cudaStreamSynchronize(stream_);
         split_sync();
         clear_graphs();
+        head_rows_ = 0;
+        head_logits_ = logits_;
+        head_gen_ = 0;
         draft_reset(0);   // the drafter's rings go with the fixed region
     }
     for (int c = 0; c < m_.cut().cards(); ++c) {

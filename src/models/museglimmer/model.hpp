@@ -30,15 +30,20 @@ constexpr int64_t kDefaultContext = 8192;
 /// Rows of a prompt chunk (prompt.hpp): a window layer's ring holds its window and a chunk.
 constexpr int kChunk = 2048;
 
-/// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
-/// The neural block and the attention scratch keep their own widths.
+/// A lone active DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
+/// The neural block and the attention scratch keep their own widths. With several slots configured, wide lone-slot
+/// windows write their head rows into Shared::blog so each slot's pooled logits stay at kRows.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     if (split && (req.gpus.cards.size() != 2 || req.gpus.diag_same || req.gpus.cards[0].device == req.gpus.cards[1].device))
         return kRows;
     const bool nvfp4 = !pack.has_stq && !pack.mx8;   // an STQ or 8-bit pack keeps the block width
-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
+    if (split && req.sessions > 1) return kRows;     // several slots on a split keep it too
+    return req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 ? kLookupRows : kRows;
 }
+/// Rows held in each session's own pooled logits buffer: a multi-slot start routes wide lone-slot windows through
+/// Shared::blog, keeping every slot's fixed pool region at kRows.
+inline int session_logit_rows(int sessions, int verify_rows) { return sessions > 1 ? kRows : verify_rows; }
 
 /// The next neural block already needs its pages. Before reserving them, take the widest proposal within
 /// that same budget on every card. Zero leaves the full lookup available.
@@ -393,7 +398,8 @@ uint64_t attach_bytes(const Pack& pack, int64_t context, KvType kv, int sessions
 uint64_t pool_fixed_bytes(const Geometry& g, bool drafter, int rows = kRows);
 /// The drafter's rings in a fixed region at `at` (its bytes past the logits): layer l's keys at [2 l], values at [2 l + 1].
 void pool_draft_rings(const Geometry& g, int rows, uint8_t* at, std::vector<uint16_t*>& dk, std::vector<uint16_t*>& dv);
-/// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone.
+/// The KV floor (--kv-pool full|N, core::KvFloorShape) from the pack and the flags alone. `rows`: the start's verify rows,
+/// of which a slot's fixed region holds session_logit_rows.
 /// Layers [l0, l1) only, and the fixed region only on the `main` card: a card of a split.
 core::KvFloorShape kv_floor_shape(const Pack& pack, KvType kv, int64_t context, int sessions, bool drafter, int rows, uint64_t gran,
                                   int l0 = 0, int l1 = -1, bool main = true, bool kv_host_vmm = false,
