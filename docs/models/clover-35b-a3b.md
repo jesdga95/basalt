@@ -45,4 +45,8 @@ The gain depends on how the request samples. 14 mixed prompts through `--serve`,
 | greedy | 64 | 111 |
 | presence penalty 0.9, repetition penalty 1.05 | 61 | 90 |
 | temperature 1, top-k 20 | 64 | 88 |
-| both, the checkpoint's own settings | 62 | 69 |
+| both | 62 | 69 |
+
+The checkpoint's `generation_config.json` asks for greedy decoding with those two penalties. Its own code counts them over
+the reply alone; Basalt's window also holds the prompt's last tokens, so its replies under the penalties differ from the
+checkpoint's.
