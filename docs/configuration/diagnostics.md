@@ -182,7 +182,7 @@ To inspect the engine command before a run, use `bin/basalt-bench --config basal
 | `--hardware` | | Measure CPU, RAM and each GPU's link, then exit. |
 | `--community`, `--submitter NAME`, `--community-dir DIR` | | The community preset and its row, which names the model ([community runs](../community.md)). |
 
-`basalt-device` (the build folder, or an unpacked release's `bin/`): `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
+`basalt-device` (the build folder, or an unpacked release's `bin/`): `--max-context N`, `--list-devices`, `--link-rates`, `--integrated`, `--selftest`.
 
 ## Experiment keys (`--exp`)
 
