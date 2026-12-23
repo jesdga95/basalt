@@ -314,8 +314,9 @@ bool idx_panel_select(const float* queries, const float* qw, const int32_t* pos,
                       int live, float* scores, int ld, int32_t* sel, void* scratch, void* stream);
 /// Tensor mode's eight-head prompt passes whose first row sees at least this many keys select through
 /// idx_select_screened. `mistral5_sdsa_parity --screen --bench` times both per 32 rows: the screen loses below about
-/// 192Ki keys (0.82x at 140K) and wins from there on (1.2-1.5x at 180K-262K, 1.7x at 830K) against idx_scores + idx_topk.
-constexpr int64_t kIdxScreenMinKeys = 196608;
+/// 128Ki keys (0.95x at 98K) and wins from there on (1.03x at 131K, 1.07-1.6x at 196K-262K, 1.9x at 830K-1M) against
+/// idx_scores + idx_topk.
+constexpr int64_t kIdxScreenMinKeys = 131072;
 /// Bytes of the screen's lists for `rows` rows, at most rows * ld floats of the scores they share.
 size_t idx_screen_bytes(int rows);
 /// idx_scores + idx_topk for `rows` (a positive multiple of 32) prompt rows of consecutive positions, each 32-row group
