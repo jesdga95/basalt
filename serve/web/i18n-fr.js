@@ -342,6 +342,8 @@ window.BASALT_LOCALES.fr = {
   "bench.prefill": "Lecture (16K)",
   "bench.wallNote": "Le serveur n'a envoyé aucun chronométrage : ces débits viennent de la durée réelle.",
   "topbar.menu": "Menu du serveur",
+  "topbar.hideRequests": "Masquer les requêtes",
+  "topbar.showRequests": "Afficher les requêtes",
   "topbar.pages": "Pages",
   "topbar.models": "Modèles",
   "topbar.factGpu": "GPU",

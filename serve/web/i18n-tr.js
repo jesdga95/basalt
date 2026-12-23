@@ -342,6 +342,8 @@ window.BASALT_LOCALES.tr = {
   "bench.prefill": "Prefill (16K)",
   "bench.wallNote": "Sunucu zaman bilgisi göndermedi: buradaki hızlar saat üzerinden hesaplanır.",
   "topbar.menu": "Sunucu menüsü",
+  "topbar.hideRequests": "İstekleri gizle",
+  "topbar.showRequests": "İstekleri göster",
   "topbar.pages": "Sayfalar",
   "topbar.models": "Modeller",
   "topbar.factGpu": "GPU",

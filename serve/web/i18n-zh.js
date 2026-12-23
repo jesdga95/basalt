@@ -342,6 +342,8 @@ window.BASALT_LOCALES.zh = {
   "bench.prefill": "预填充 (16K)",
   "bench.wallNote": "服务器未返回计时，此处速度按实际耗时估算。",
   "topbar.menu": "服务器菜单",
+  "topbar.hideRequests": "隐藏请求页",
+  "topbar.showRequests": "显示请求页",
   "topbar.pages": "页面",
   "topbar.models": "模型",
   "topbar.factGpu": "GPU",

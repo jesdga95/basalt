@@ -342,6 +342,8 @@ window.BASALT_LOCALES.it = {
   "bench.prefill": "Prefill (16K)",
   "bench.wallNote": "Il server non ha inviato i tempi: le velocità sono calcolate con l'orologio locale.",
   "topbar.menu": "Menu del server",
+  "topbar.hideRequests": "Nascondi richieste",
+  "topbar.showRequests": "Mostra richieste",
   "topbar.pages": "Pagine",
   "topbar.models": "Modelli",
   "topbar.factGpu": "GPU",

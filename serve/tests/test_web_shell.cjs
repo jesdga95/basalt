@@ -7,8 +7,9 @@ const vm = require("node:vm");
 
 const web = f => fs.readFileSync(path.join(__dirname, "../web/" + f), "utf8");
 
-function boot(url) {
+function boot(url, opts = {}) {
   const log = [], listeners = {}, els = {};
+  let hidden = !!opts.hidden;
   const mkEl = id => ({ id, hidden: id.startsWith("view-requests") || id.startsWith("foot-requests"), focused: 0, focus() { this.focused++; log.push("focus " + id); } });
   const loc = { href: "", pathname: "" };
   const setUrl = u => { const x = new URL(u, "http://h/"); loc.href = x.href; loc.pathname = x.pathname; };
@@ -22,11 +23,11 @@ function boot(url) {
   const view = name => ({ start() { n[name].start++; log.push("start " + name); }, stop() { n[name].stop++; log.push("stop " + name); } });
   const ctx = {
     document: doc, location: loc, console,
-    history: { pushState(_s, _t, href) { setUrl(href); log.push("push " + loc.pathname); } },
+    history: { pushState(_s, _t, href) { setUrl(href); log.push("push " + loc.pathname); }, replaceState(_s, _t, href) { setUrl(href); log.push("replace " + loc.pathname); } },
     window: { addEventListener: (t, f) => { listeners[t] = f; } },
     BTViews: { console: view("console"), requests: view("requests") },
     BTI18N: { t: k => k === "static.monitor.basaltRequests" ? "Basalt requests" : k, onChange(fn) { ctx.onLang = fn; } },
-    BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); } },
+    BTBar: { page: null, init(_el, p) { this.page = p; log.push("bar " + p); }, setPage(p) { this.page = p; }, follow(cb) { ctx.onState = cb; return () => log.push("reconnect"); }, requestsHidden: () => hidden, setRequestsHidden: v => { hidden = !!v; } },
     BTLock: { init(cb) { ctx.onKey = cb; } },
   };
   vm.runInNewContext(web("shell.js") + "\nglobalThis.BTShell = BTShell;", ctx);
@@ -133,6 +134,8 @@ for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) 
   assert.ok(bar.indexOf('data-act="config"') > 0 && bar.indexOf('data-act="config"') < bar.indexOf('menu("more"'), "the cogwheel stands before the menu");
   assert.ok(!/morePop[^]*?data-act="config"[^]*?function sharePop/.test(bar), "and the menu has no entry of its own for the config");
   assert.ok(bar.includes('data-view="console"') && bar.includes('data-view="requests"'));
+  assert.ok(/requestsHidden\(\) \? "" : `<a href="api-monitor"/.test(bar), "the nav link is left out while the page is hidden");
+  assert.ok(bar.includes('data-act="hidereq"') && bar.includes("topbar.hideRequests") && bar.includes("topbar.showRequests"), "the menu carries the toggle");
 }
 // a language switch re-titles the page in place
 {
@@ -140,6 +143,24 @@ for (const [file, name] of [["app.js", "console"], ["monitor.js", "requests"]]) 
   b.ctx.BTI18N.t = k => (k === "static.monitor.basaltRequests" ? "Solicitudes de Basalt" : k);
   b.ctx.onLang("es");
   assert.equal(b.doc.title, "Solicitudes de Basalt");
+}
+
+// a hidden Requests page: a cold load of its URL lands on the Console, and hiding it while it is on screen sends the bar back
+{
+  const t = boot("/api-monitor", { hidden: true });
+  assert.equal(t.n.console.start, 1);
+  assert.equal(t.n.requests.start, 0);
+  assert.equal(t.loc.pathname, "/", "the URL goes back to the Console");
+  assert.equal(t.els["view-requests"].hidden, true);
+}
+{
+  const t = boot("/");
+  t.ctx.BTBar.setRequestsHidden(true);
+  t.setUrl("./api-monitor");
+  t.listeners.popstate();
+  assert.equal(t.n.console.start, 1);
+  assert.equal(t.n.requests.start, 0, "the hidden page never starts");
+  assert.equal(t.loc.pathname, "/");
 }
 
 console.log("Web shell: passed");

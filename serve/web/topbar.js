@@ -88,6 +88,10 @@ const BTBar = (function () {
   let top = null, page = "console", M = null, locked = false, seen = false, lastName = "", last = "";
   let restart = 0;       // since when the config file on disk waits for a restart; 0: it does not
   let open = null, copied = false, copiedModel = null, copiedBuild = false, copyTimer = 0, modelCopyTimer = 0, buildCopyTimer = 0;
+  // the Requests page can be hidden from the bar's menu; the choice is kept in this browser like the language is
+  const HIDE_KEY = "basalt.hide-requests";
+  const requestsHidden = () => { try { return localStorage.getItem(HIDE_KEY) === "1"; } catch (_) { return false; } };
+  function setRequestsHidden(v) { try { v ? localStorage.setItem(HIDE_KEY, "1") : localStorage.removeItem(HIDE_KEY); } catch (_) { /* private mode: it just does not last */ } }
   // a load or unload in flight: one post per click, the control says so until the models list shows it took (the model loading
   // or loaded, or no longer loaded); a failed post restores the controls and the bar says so
   let pending = null, failed = null;
@@ -239,7 +243,8 @@ const BTBar = (function () {
       + `<span class="tx">${esc(BTI18N.names[c])}</span>${c === BTI18N.lang ? ICO.check : ""}</button>`).join("");
     return pp(" r", `<div class="lab">${esc(t("topbar.address"))}</div><div class="fld"><span>${esc(location.host)}</span>`
       + `<button type="button" data-k="copy" data-act="copy" class="${copied ? "ok" : ""}" aria-label="${esc(t("topbar.copyAddress"))}" title="${esc(t("topbar.copyAddress"))}">${copied ? ICO.check : ICO.copy}</button></div>`
-      + `<div class="hr"></div><div class="lab">${ICO.globe}<span>${esc(t("topbar.language"))}</span></div><div style="height:6px"></div>${langs}`, t("topbar.menu"));
+      + `<div class="hr"></div><div class="lab">${ICO.globe}<span>${esc(t("topbar.language"))}</span></div><div style="height:6px"></div>${langs}`
+      + `<div class="hr"></div><button type="button" class="mi" role="menuitemcheckbox" aria-checked="${requestsHidden()}" data-k="hidereq" data-act="hidereq"><span class="tx">${esc(t(requestsHidden() ? "topbar.showRequests" : "topbar.hideRequests"))}</span>${requestsHidden() ? ICO.check : ""}</button>`, t("topbar.menu"));
   }
   function sharePop(v) {
     const can = !v.off && !v.none && !!shareData();
@@ -264,7 +269,7 @@ const BTBar = (function () {
     const menu = (k, label, svg, pop) => `<div class="dd"${open === k ? " data-open" : ""}>${icon(k, label, svg, `data-dd="${k}" aria-haspopup="menu" aria-expanded="${open === k}"`)}${open === k ? pop(v) : ""}</div>`;
     const chatOpen = typeof BTChat !== "undefined" && !!BTChat && BTChat.isOpen();
     return `<a class="brand" href="./" data-view="console" data-k="brand"><img src="web/mark.svg" alt=""><span class="wordmark">Basalt</span></a>${verTag()}<span class="sep"></span>`
-      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a><a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a></nav>`
+      + `<nav class="nav" aria-label="${esc(t("topbar.pages"))}"><a href="./" data-view="console"${cur("console")}>${esc(t("topbar.console"))}</a>${requestsHidden() ? "" : `<a href="api-monitor" data-view="requests"${cur("requests")}>${esc(t("topbar.requests"))}${n}</a>`}</nav>`
       + `<span class="grow"></span><div class="dd model"${open === "model" ? " data-open" : ""}>${modelBtn}${open === "model" ? modelPop(v) : ""}</div><span class="sep"></span>`
       + `<div class="tools">${icon("chat", t("topbar.chat"), ICO.chat, `data-act="chat" aria-expanded="${chatOpen}" aria-controls="chat"`)}${menu("share", t("topbar.share"), ICO.share, sharePop)}`
       + (restart ? icon("restart", t("topbar.restart"), ICO.restart, 'data-act="config" aria-haspopup="dialog"', Date.now() - restart < 500 ? " rs in" : " rs") : "")
@@ -318,6 +323,13 @@ const BTBar = (function () {
       if (b && b.version) copyText(buildText(b)).then(ok => { if (!ok) return; copiedBuild = true; render(); clearTimeout(buildCopyTimer); buildCopyTimer = setTimeout(() => { copiedBuild = false; render(); }, 1500); });
     }
     else if (a === "chat") { open = null; render(); BTChat.toggle(); }
+    else if (a === "hidereq") {
+      open = null;
+      setRequestsHidden(!requestsHidden());
+      // hiding it while it is on screen sends the bar back to the Console, the way Back would
+      if (requestsHidden() && page === "requests") { history.pushState(null, "", "./"); window.dispatchEvent(new PopStateEvent("popstate")); }
+      render();
+    }
     else if (a === "config") { open = null; render(); BTConfig.open(); }
     else if (a === "best") { const d = shareData(); if (d) { open = null; render(); BTShare.open(d); } }
     else if (a === "bench") { open = null; render(); BTBench.open(rig); }
@@ -366,5 +378,5 @@ const BTBar = (function () {
     const m = (M.models || []).find(x => x.status.value === "loaded" && !x.asleep);
     return m ? m.id : (M.engine || {}).model || "";
   }
-  return { init, update, setPage, rig, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, rowView, state: () => ({ pending, failed: failed && { ...failed, text: `${ACT()[failed.path][1]}: ${failed.message}` } }) };
+  return { init, update, setPage, rig, follow, control, model, snapshot: () => M, copy: copyText, refresh: () => render(), settle, rowView, requestsHidden, setRequestsHidden, state: () => ({ pending, failed: failed && { ...failed, text: `${ACT()[failed.path][1]}: ${failed.message}` } }) };
 })();

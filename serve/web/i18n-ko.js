@@ -342,6 +342,8 @@ window.BASALT_LOCALES.ko = {
   "bench.prefill": "프리필 (16K)",
   "bench.wallNote": "서버가 시간 정보를 보내지 않았습니다. 여기 속도는 실제 시간 기준입니다.",
   "topbar.menu": "서버 메뉴",
+  "topbar.hideRequests": "요청 숨기기",
+  "topbar.showRequests": "요청 표시",
   "topbar.pages": "페이지",
   "topbar.models": "모델",
   "topbar.factGpu": "GPU",

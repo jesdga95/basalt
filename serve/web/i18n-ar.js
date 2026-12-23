@@ -342,6 +342,8 @@ window.BASALT_LOCALES.ar = {
   "bench.prefill": "قراءة (16K)",
   "bench.wallNote": "لم يرسل الخادم أي توقيتات، لذا حُسبت السرعات هنا من الوقت الفعلي.",
   "topbar.menu": "قائمة الخادم",
+  "topbar.hideRequests": "إخفاء الطلبات",
+  "topbar.showRequests": "إظهار الطلبات",
   "topbar.pages": "الصفحات",
   "topbar.models": "النماذج",
   "topbar.factGpu": "GPU",

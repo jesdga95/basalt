@@ -342,6 +342,8 @@ window.BASALT_LOCALES.hu = {
   "bench.prefill": "Prefill (16K)",
   "bench.wallNote": "A szerver nem küldött időzítéseket: az itteni sebességek a valós időből származnak.",
   "topbar.menu": "Szervermenü",
+  "topbar.hideRequests": "Kérések elrejtése",
+  "topbar.showRequests": "Kérések megjelenítése",
   "topbar.pages": "Oldalak",
   "topbar.models": "Modellek",
   "topbar.factGpu": "GPU",
