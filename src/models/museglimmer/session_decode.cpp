@@ -26,14 +26,14 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         head_gen_ = head_logits_ == sh_->blog ? sh_->blog_gen : 0;
         if (!want) continue;
         const int32_t* p = draw(r, t0, head, err, stream_);
-        if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
+        if (!p || !settled()) return {model::Status::Error, "museglimmer: the pick failed"};
         if (r.row_tokens) std::copy(p, p + n, r.row_tokens + t0);
         if (last && r.next_token) *r.next_token = p[head - 1];
         if (last && r.logits &&
             core::device_copy(r.logits, head_logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
             return {model::Status::Error, "museglimmer: copying the logits failed"};
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the window failed"};
+    if (!alone() && !settled()) return {model::Status::Error, "museglimmer: the window failed"};
     return {};
 }
 
@@ -85,7 +85,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
     head_logits_ = logits_;
     head_gen_ = 0;
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
-    if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
+    if (!p || !settled()) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
         return true;
     }
@@ -151,7 +151,7 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         res = {model::Status::Error, "museglimmer: copying the logits failed"};
         return true;
     }
-    if (!alone() && core::window_sync::host_sync(stream_) != cudaSuccess) res = {model::Status::Error, "museglimmer: the window failed"};
+    if (!alone() && !settled()) res = {model::Status::Error, "museglimmer: the window failed"};
     else res = {};
     return true;
 }

@@ -335,6 +335,14 @@ bool Session::tensor_init(std::string& err) {
 
 bool Session::tensor_sync() const { return !sh_ || !sh_->tensor || sh_->tensor->sync(); }
 
+bool Session::cards_met() const {
+    if (!sh_ || !sh_->tensor || *sh_->tensor->err_host == 0) return true;
+    basalt::log::error("basalt museglimmer", "tensor: a card waited in vain for the other one's half: the window's rows are dropped");
+    return false;
+}
+
+bool Session::settled() { return core::window_sync::host_sync(stream_) == cudaSuccess && cards_met(); }
+
 KvSegs Session::kv_segs_rank(int l, int rank) const {
     if (rank == 0) return kv_segs(l);
     KvSegs s;

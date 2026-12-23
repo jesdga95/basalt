@@ -131,6 +131,7 @@ protected:
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         return draw(v.reqs[i], 0, v.head[i], err, v.stream);
     }
+    bool batch_end(std::optional<cudaError_t> synced) override { return synced == cudaSuccess && cards_met(); }
 public:
     // session_prompt.cpp
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
@@ -266,6 +267,10 @@ private:
     // [tensor] tensor_forward.cpp: two-card tensor parallelism
     bool tensor_init(std::string& err);
     bool tensor_sync() const;
+    /// False once a card gave up waiting for the other one: read after a window's sync, whose rows are wrong then.
+    bool cards_met() const;
+    /// The window's sync, and whether its rows count.
+    bool settled();
     KvSegs kv_segs_rank(int l, int rank) const;
     // a card's part of a window: its rows in, layer after layer, and the main card's head
     void tensor_begin(int rank, int rows);
