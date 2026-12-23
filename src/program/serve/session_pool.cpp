@@ -87,6 +87,10 @@ bool SessionRuntime::reserve_checkpoints() {
         pinned = bytes * (pool + 1);
         basalt::log::info("basalt serve", "checkpoint pool: %zu checkpoints of %.1f MiB and one for a save, %.0f MiB page-locked",
                           check_pool, (double) bytes / 1048576.0, (double) pinned / 1048576.0);
+        if (basalt::program::conv_cache::pool_only_fits_roots(check_pool, o.batch))
+            basalt::log::warn("basalt serve", "%zu checkpoints for %lld slots (limited by %s): system prompts alone "
+                              "can fill the pool, forcing later turns to reread the conversation",
+                              check_pool, (long long) o.batch, check_pool < asked ? "host RAM" : "--checkpoint-pool-mib");
     }
     if (std::string e; !ckd.reserve(bytes, e)) basalt::log::warn("basalt serve", "deferred checkpoint copy off: %s", e.c_str());
     basalt::core::RunningState rs;   // a split model's second card keeps a spare of its own part

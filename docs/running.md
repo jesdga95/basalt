@@ -48,9 +48,13 @@ last bits between runs and between alone and batched ([batching](architecture/ba
 GLM and ERNIE run one slot and take no slot flag. Every slot can reach the whole `--max-context`; a request longer than that is refused
 with a 400 that names the length.
 
-Each slot keeps three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
+Each slot keeps up to three checkpoints (end of the system prompt, last two turns), so requests that share a long system prompt read it once,
 and a turn that follows a client's side request in the same slot (a guess at the next message, sent with the chat so far) resumes
-from the turn before it. With `--prompt-cache-every N` (off by default) and an expert cache that holds every expert, qwen4exp packs (Flash-Next, Qwen4-35B-A3B)
+from the turn before it. The slots share a pool of page-locked RAM. One block is set aside for a save. If the remaining
+blocks hold at most one checkpoint per slot, the server warns at startup: system prompts can fill the pool and evict
+even the newest turn. Use fewer slots, or raise `--checkpoint-pool-mib` if the pool limit is binding and host RAM permits.
+
+With `--prompt-cache-every N` (off by default) and an expert cache that holds every expert, qwen4exp packs (Flash-Next, Qwen4-35B-A3B)
 also keep up to four checkpoints inside a long message, at multiples of N: the same document with another question or a changed line is read again only from the checkpoint
 before the change. They take what the checkpoint pool has left (none with `--prompt-cache 0`) and are the first to leave it. A message read in parts cut at them rounds differently
 from one read whole, so a reply can differ where two tokens are nearly tied. With one slot and no conversation cache (`--conversation-cache-mib 0`, the default), a request on another prefix
