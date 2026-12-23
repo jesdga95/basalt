@@ -3,13 +3,55 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 
 namespace basalt::prefill {
 using namespace detail;
 
 bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                                               const core::WeightRef* wsu, const core::WeightRef* wsd, bool gate_done) {
-    // the shared expert and its scalar gate
+    // the shared expert and its scalar gate; its products leave BF16 rows, which take no LoRA here
+    const core::LoopTarget sh[3] = {core::kLoopShGate, core::kLoopShUp, core::kLoopShDown};
+    const basalt::kernels::LoopLora* slw[3] = {nullptr, nullptr, nullptr};
+    for (int i = 0; i < 3; ++i) slw[i] = core::loop_lora(ss.loop, *cur, sh[i]);
+    if (slw[0] != nullptr || slw[1] != nullptr || slw[2] != nullptr) {
+        // the looped adapter's shared-expert LoRAs: run the kernel the verify window runs when the same
+        // LoRAs are live (record_layer.cpp), so the prompt's token bits are the window's bits: FP32
+        // gate/up rows, the LoRA after each projection, an unfused SwiGLU on the FP32 rows, its FP32
+        // output quantized to q8_1 for the down product, the down LoRA after that, the gate input
+        // dotted by the kernel itself. It needs the GGUF blocks and the gate's BF16 rows.
+        if (!g.native_dense) {
+            err = "prefill: the shared-expert LoRAs need the pack's GGUF blocks (ModelGeometry::native_dense)";
+            return false;
+        }
+        if (wgi->kind != core::WeightKind::Bf16InF32 || !wgi->data) { err = "prefill: shared gate is not BF16"; return false; }
+        if (m.sh_q8 == nullptr || m.lora_tmp == nullptr) {
+            err = "prefill: the shared-expert LoRA staging is missing (the layout did not reserve it)";
+            return false;
+        }
+        basalt::kernels::NativeSharedWeights nw;
+        nw.gate_type = wsg->native_type; nw.gate_data = wsg->native_data;
+        nw.up_type = wsu->native_type; nw.up_data = wsu->native_data;
+        nw.down_type = wsd->native_type; nw.down_data = wsd->native_data;
+        // one plane: the kernel writes x's rows, then the SwiGLU's rows of the same call into it, and
+        // a wider chunk splits itself into calls of kSharedMultiRows rows with their own slice
+        nw.q8_1 = m.sh_q8;
+        basalt::kernels::LoopSharedLora sl{slw[0], slw[1], slw[2], m.lora_tmp};
+        try {
+            // the gate input always comes from its own rows: the kernel's gemv is the verify window's
+            // `sh_pair` contract, so it writes m.sg with the bits the combine reads, whatever the
+            // router's launch computed before (gate_done); the LoRA route never uses the fused
+            // one-token path, so no kernel dots the gate itself
+            basalt::kernels::shared_expert_multi((int) T, m.mixed, nw, (const uint16_t*) wgi->data,
+                                                  (float*) m.sgate, (float*) m.sup, m.sg,
+                                                  reinterpret_cast<float*>(m.shared), N, SFF, m.cs, nullptr, &sl);
+        } catch (const std::exception& e) {
+            err = std::string("prefill shared expert: ") + e.what();
+            return false;
+        }
+        r_narrow(m.shared, T * N, m.cs);   // the FP32 span back to the BF16 rows the combine reads
+        return cudaGetLastError() == cudaSuccess;
+    }
     if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
                     {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}}, err, i8::Epilogue::StoreBF16))
         return false;

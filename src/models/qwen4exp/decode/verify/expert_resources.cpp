@@ -106,7 +106,7 @@ bool Verifier::dm_init(std::string& err) {
     dm_rows_ = std::min(max_t_, rows);
     if (allow_series_) series_rows_ = basalt::models::qwen4exp::series::rows(dm_rows_, solo_max_t());
     const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = dm_rows_, K = ss_->k;
-    d->rings = le_ - lb_;
+    d->rings = (int64_t) step_layer_.size();   // one ring per step
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
     d->xh_stride = basalt::kernels::dec_moe_xh_bytes((int) N) / (size_t) kVerifyDmMaxRows * (size_t) T;

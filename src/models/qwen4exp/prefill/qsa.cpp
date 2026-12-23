@@ -17,6 +17,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include <cuda_fp16.h>
 #include "basalt/prefill/i8_gemm.hpp"
 #include <algorithm>
 #include <cstdio>
@@ -122,6 +123,7 @@ bool Prefill::Run::Chunk::stage_history(int64_t l) {
 
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // ======================= QSA =======================
+    const int64_t qsa_index = cur->qsa_slot;
     const core::QsaState& st = ss.qsa_states[qsa_index];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -137,15 +139,29 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         return bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err) &&
                bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err);
     };
+    // the out-projection LoRA is applied in the staged branch below, so this line must not refuse kLoopO
     if (m.qsa_bf16) {
-        // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
-        // filled (a native first product fills none: they round the FP16 rows themselves) and stay FP32 (their rows
-        // are small)
-        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
-                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
-            !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+        if (m.qsa_staging) {
+            // the products in FP32, the LoRAs after their projection, one narrowing; the attention's pointers
+            // alias those FP32 rows, which the layout reserved for exactly this
+            if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qf}, {"attn_k.weight", wk, m.Kc},
+                                                                      {"attn_v.weight", wv, m.Vc}}, err, i8::Epilogue::Store) ||
+                !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
                                                                  {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                     : indexer_bf16()))
+                         : indexer_bf16()))
+                return false;
+            if (!lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim) ||
+                !lora(core::kLoopK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim) ||
+                !lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim))
+                return false;
+            r_narrow((uint16_t*) m.Qf, T * 2 * ZV, m.cs);
+            r_narrow((uint16_t*) m.Kc, T * 512, m.cs);
+            r_narrow((uint16_t*) m.Vc, T * 512, m.cs);
+        } else if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
+                                                                      {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
+                   !(idx_i8 ? dense_proj(m.gemm, false, v, g.native_dense ? m.mixed_h : nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                            : indexer_bf16()))
             return false;
         norm_rope(m.Kb, s.n_head_kv * 256, 256, m.Kb, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
@@ -162,6 +178,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                             : indexer_bf16())) {
             return false;
         }
+        if (!lora(core::kLoopK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim) ||
+            !lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim) ||
+            !lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim))
+            return false;
         norm_rope(m.Kc, s.n_head_kv * 256, 256, m.Kc, s.n_head_kv * 256, 256, (const float*) wkn->data, T, s.n_head_kv, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
     }
@@ -483,15 +503,35 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, NH);
     }
     // the o-projection: from the plane the attention filled (rows_i8) or the TP rows filled, else from its FP16 rows
-    if (tp_rows)
+    if (m.qsa_o_staging) {
+        // the rows and their input are FP32, the delta lands after the projection, and the rows are narrowed
+        // once into the BF16 bo the hyper-connection reads
+        // The rows are widened by a kernel, not by a host loop: `attn_h_f32` is device memory (`Alloc::take`
+        // cudaMallocs the region), so walking T * ZV elements from the host would touch device memory that many
+        // times, and the bits of a widened row must not depend on the chunk's width.
+        if (!basalt::kernels::loop_f16_rows(m.attn_h, ZV, m.attn_h_f32, ZV, T, m.cs, err))
+            return false;
+        if (!dense_proj(m.gemm, g.native_dense, v, m.attn_h, T, {{"attn_output.weight", wo, m.bo_f32}}, err,
+                        i8::Epilogue::Store))
+            return false;
+        // the product wrote `wo->ne1 = N` wide rows (DenseOut.ldy 0: the weight's row count,
+        // common.hpp:85-91) and the hyper-connection reads `bo[t * N + d]` (kernels_body_hc.inc:608):
+        // the delta, the narrowing and the copy carry the same N, not ZV, or the delta lands on the
+        // token's rows at half the token index and the copy overruns the T * N `bo` (layout.cpp:455).
+        if (!lora(core::kLoopO, m.attn_h_f32, ZV, m.bo_f32, N))
+            return false;
+        r_narrow((uint16_t*) m.bo_f32, T * N, m.cs);
+        if (cudaMemcpyAsync(m.bo, m.bo_f32, (size_t) T * N * sizeof(uint16_t), cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess)
+            return false;
+        if (cudaGetLastError() != cudaSuccess) return false;
+    } else if (tp_rows)
         tp_quant_rows_f16(m.attn_h, m.gemm.i8_plane(), T, ZV, m.tp_amax, m.tp_sync->rank, tp_amax_exchange,
                           (void*) m.tp_sync, m.cs);
     const bool from_plane = rows_i8 || tp_rows;
-    if (!(from_plane && defer_output(wo)) &&
+    if (!m.qsa_o_staging && !(from_plane && defer_output(wo)) &&
         !dense_proj(m.gemm, g.native_dense, v, from_plane ? nullptr : m.attn_h, T, {{"attn_output.weight", wo, out_rows()}},
                     err, out_epi()))
         return false;
-    ++qsa_index;
     return true;
 }
 

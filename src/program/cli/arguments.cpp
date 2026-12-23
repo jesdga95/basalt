@@ -9,6 +9,7 @@
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flag_table.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/loop/flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/flag_rules.hpp"
 #include "basalt/program/options.hpp"
@@ -310,6 +311,19 @@ std::optional<int> store_flag(const model::FlagRow& row, const model::FlagValue&
         if (code != 0) return code;
         break;
     }
+    case Flag::loop_adapter:
+    case Flag::loop_passes:
+    case Flag::loop_adaptive:
+    case Flag::loop_cache_1x:
+    case Flag::loop_tau_p1:
+    case Flag::loop_tau_p2:
+    case Flag::loop_cal_dump:
+    case Flag::loop_stats: {   // the looped adapter, the same words on every model that has loop hooks
+        int code = 0;
+        model::loop::read_loop_flag(row.id, args, o.loop, code);
+        if (code != 0) return code;
+        break;
+    }
     default: {   // a model's own
         int code = 0;
         if (adapter == nullptr || !adapter->apply_flag(row, v, args, o, code)) {
@@ -335,6 +349,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         // tokens would look like a working run.  A flag another model takes is unknown to this one.
         const model::FlagRow* row = model::find_flag(a, arch);
         if (row == nullptr) {
+            if (adapter != nullptr && (a == "--loop-adapter" || a == "--loop-passes")) {   // a common flag this model lacks
+                basalt::log::error("basalt", "%s: %s has no loop hooks", a.c_str(), adapter->arch());
+                return 2;
+            }
             basalt::log::error("basalt", "unknown argument: %s", a.c_str());
             usage();
             return 2;

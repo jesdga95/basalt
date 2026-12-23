@@ -1,24 +1,21 @@
 // include/basalt/models/qwen4exp/decode/verify.hpp - the speculative VERIFY window.
 //
-// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48
-// layers in ONE captured graph, and the head's argmax is produced for every one of them.  Token t's argmax is
-// what plain greedy decode would produce after token t, BIT FOR BIT: every kernel here is either the single-token
-// kernel applied per token, or a multi-token kernel whose per-token arithmetic is the single-token kernel's
-// (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the multi-token CPU
-// expert rows).  So a draft is accepted exactly when greedy decode would have produced it.
+// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48 layers in ONE captured
+// graph, and the head's argmax is produced for every one of them. Token t's argmax is what plain greedy decode would produce after
+// token t, BIT FOR BIT: every kernel here is either the single-token kernel applied per token, or a multi-token kernel whose per-token
+// arithmetic is the single-token kernel's (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the
+// multi-token CPU expert rows). So a draft is accepted exactly when greedy decode would have produced it.
 //
-// What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed
-// experts on the CPU.
+// What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed experts on the CPU.
 //
-// STATE.  The window appends K/V and indexer keys for all T positions and leaves the GDN state untouched.
-// `commit(n_keep)` then makes the first `n_keep` tokens permanent: the GDN conv history and recurrent state are
-// advanced by replaying those tokens from inputs the window stored, the indexer's key tail is restored from a
-// snapshot and the accepted keys re-appended (a rejected key can land in a slot the current block still needs),
-// and the PLE history is set to its snapshot after token n_keep-1.  K/V cells past the accepted prefix are simply
-// overwritten when those positions are processed again, before any query can read them.
+// STATE. The window appends K/V and indexer keys for all T positions and leaves the GDN state untouched. `commit(n_keep)` then makes
+// the first `n_keep` tokens permanent: the GDN conv history and recurrent state are advanced by replaying those tokens from inputs the
+// window stored, the indexer's key tail is restored from a snapshot and the accepted keys re-appended (a rejected key can land in a
+// slot the current block still needs), and the PLE history is set to its snapshot after token n_keep-1. K/V cells past the accepted
+// prefix are simply overwritten when those positions are processed again, before any query can read them.
 //
-// Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and
-// selection, native indexer) and a profile-filled VRAM expert tier with its residency table on the device.
+// Requires the default native decode configuration (native projections, fused GR, fused GDN, fast attention and selection, native
+// indexer) and a profile-filled VRAM expert tier with its residency table on the device.
 #pragma once
 
 #include <functional>
@@ -30,7 +27,9 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/phase_sampler.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/models/qwen4exp/decode/verify_types.hpp"
+#include "basalt/models/qwen4exp/kernels/loop_adaptive.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
@@ -110,9 +109,8 @@ public:
 
     /// The watchdog's view of the window in flight: the layer, the GPU's sequence, the flags.
     void diag(std::FILE* f) const;
-    /// the device plan's words while a window is stalled - the ring CUDA0 last published and its tiers, and on the peer
-    /// card the ring it was rung for, the ring it finished and whether its kernel still runs.  Empty without the
-    /// device plan.
+    // / the device plan's words while a window is stalled - the ring CUDA0 last published and its tiers, and on the peer / card the ring
+    // it was rung for, the ring it finished and whether its kernel still runs. Empty without the / device plan.
     std::string dm_note() const;
 
     /// raise every flag the window's spin kernels wait on past any ring (UINT32_MAX), so a window the GPU cannot finish
@@ -130,7 +128,7 @@ public:
     static uint64_t arena_bytes(const ModelGeometry& g, const NativeHead::Form* head, int64_t n_vocab, int64_t k,
                                 int64_t max_cells, int max_t);
     /// Device bytes for the additional sessions in init_slots, with max_t rows and k experts per token.
-    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t);
+    static uint64_t slots_arena_bytes(const ModelGeometry& g, int64_t k, int slots, int max_t, int64_t qsa_extra = 0);
     /// Load kernel modules and tables before measuring free memory for the expert cache.
     static void prepare_device();
     /// The planner must respect this verifier's capacity even when kVerifyMaxT is larger.
@@ -191,11 +189,10 @@ public:
     /// q6k_vhead, or a Q8_0 head's screened window, q80p_vhead) is run again exactly over the window's T columns, the
     /// plain kernel's bits.  Other heads, or a window whose head was exact: nothing.
     bool exact_head_rows(int T, std::string& err);
-    /// Draws row `t` of the window just run again under optional packed allow bitmask `allow_mask` (`n_words` uint32_t
-    /// words; bit 0 bans) and optional per-token `bias` (`n_vocab` floats, overriding the request's logit_bias for this
-    /// draw when non-null), keeping penalties, filters and position draw. `pos0` is the window's first position; a
-    /// batch window's row ignores it and draws with its own slot's sampling and position. The token is in `token`; the
-    /// window's other rows are untouched.
+    // / Draws row `t` of the window just run again under optional packed allow bitmask `allow_mask` (`n_words` uint32_t / words; bit 0
+    // bans) and optional per-token `bias` (`n_vocab` floats, overriding the request's logit_bias for this / draw when non-null), keeping
+    // penalties, filters and position draw. `pos0` is the window's first position; a / batch window's row ignores it and draws with its
+    // own slot's sampling and position. The token is in `token`; the / window's other rows are untouched.
     bool resample_row(int t, int64_t pos0, const uint32_t* allow_mask, size_t n_words, const float* bias, int32_t& token,
                       std::string& err);
 
@@ -809,6 +806,13 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *idx_raw_L_ = nullptr;
     float *qidx_ = nullptr, *scores_ = nullptr, *attn_ = nullptr, *attn32_ = nullptr, *attn_scratch_ = nullptr;
     float* tail_snap_ = nullptr;                              // per QSA layer
+    const LoopAdapter* lp_ = nullptr;   bool loop_ = false;   // the looped adapter (loop_hooks.hpp;
+    std::vector<LoopStep> steps_;       std::vector<int64_t> step_layer_;   // null when off: its visits,
+    float *R_anchor_ = nullptr, *R_mprev_ = nullptr, *ab_ = nullptr, *lora_tmp_ = nullptr;   // their layers,
+    basalt::kernels::LoopScratch loop_sc_;   int lora_rank_ = 0;   // kept residuals, a/b rows, scratch
+    // the adaptive gate: the pass-0/pass-1 outputs, the syndromes, and the 1x cache's two state snapshots
+    float *gate_r0_ = nullptr, *gate_r1_ = nullptr, *gate_syn_ = nullptr;
+    uint8_t* state_img_ = nullptr;   uint64_t state_img_gdn_ = 0, state_img_qsa_ = 0;
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *hit_out_ = nullptr;
     int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
