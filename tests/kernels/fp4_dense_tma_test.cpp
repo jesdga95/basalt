@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace fd = basalt::prefill::fp4_dense;
@@ -231,16 +232,250 @@ bool large_chunk() {
     return ok;
 }
 
-int bench();
+static uint64_t fnv64(const void* data, size_t n) {
+    uint64_t h = 14695981039346656037ull;
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+// Platform-stable deterministic float generator (identical across libc++/libstdc++/MSVC) for frozen baseline hashes.
+static float det_f32(uint32_t& st) {
+    st ^= st << 13;
+    st ^= st >> 17;
+    st ^= st << 5;
+    return (float) ((int32_t) (st >> 8) - (1 << 23)) * (1.0f / (float) (1 << 22));
+}
+
+// Parity of single-pass quantize across dispatched widths (K=2048, 5120, 12288) against quantize_amax on exact BF16 rows,
+// frozen baseline quantize_kernel<false> hashes, CPU NVFP4 decode reference, and chunk/position invariance, plus fused
+// add_norm_rms_quantize[_static] at K=5120 and K=8192 against double-precision CPU reference, frozen baseline residual
+// hashes, separate rms_norm_quantize[_static], w_next=nullptr, and aligned/unaligned chunk starts.
+bool quantize_1pass_and_fused_add_norm() {
+    bool ok = true;
+    // 1. Single-pass quantize vs quantize_amax, frozen baseline quantize_kernel<false> hashes, CPU decode check & pos-invariance.
+    struct QCase { int64_t K; uint64_t want; };
+    const QCase q_cases[] = {
+        {2048, 0x5ed3137e01e7d4fbull},
+        {5120, 0xaee4997ccb068350ull},
+        {12288, 0xef6647e88edebbe4ull},
+    };
+    for (const auto& qc : q_cases) {
+        const int64_t K = qc.K;
+        const uint64_t want_q_hash = qc.want;
+        constexpr int64_t T = 300, S = 256;
+        const int64_t ld = K + 4;
+        std::mt19937 rng((unsigned) (103 + K));
+        std::vector<uint16_t> xbf((size_t) T * ld, 0);
+        for (int64_t r = 1; r < T; ++r)   // keep row 0 all zeros to exercise g == 0
+            for (int64_t k = 0; k < K; ++k) {
+                const uint32_t bits = rng();
+                xbf[(size_t) r * ld + k] = (uint16_t) ((0x3a00 + (bits & 0x7ff)) | (bits & 0x8000));
+            }
+        const auto xf = from_bf16(xbf);
+        std::vector<float> mx((size_t) T, 0.0f);
+        for (int64_t r = 0; r < T; ++r)
+            for (int64_t k = 0; k < K; ++k) mx[(size_t) r] = std::max(mx[(size_t) r], std::fabs(xf[(size_t) r * ld + k]));
+        auto* dbf = dev_copy(xbf);
+        auto* dfp = dev_copy(xf);
+        auto* dmx = dev_copy(mx);
+        const size_t bytes = fd::act_bytes(T, K);
+        auto* a1 = dev_copy(std::vector<uint8_t>(bytes, 0xaa));
+        auto* a2 = dev_copy(std::vector<uint8_t>(bytes, 0x55));
+        auto* g1 = dev_copy(std::vector<float>((size_t) T, -1.0f));
+        auto* g2 = dev_copy(std::vector<float>((size_t) T, -2.0f));
+        fd::quantize(dfp, T, K, ld, a1, g1, nullptr);
+        fd::quantize_amax(dbf, dmx, T, K, ld, a2, g2, nullptr);
+        ck(cudaDeviceSynchronize(), "sync quantize_1pass");
+        const auto ha1 = host_copy(a1, bytes);
+        const auto hg1 = host_copy(g1, T);
+        const bool same = (ha1 == host_copy(a2, bytes)) && (hg1 == host_copy(g2, T));
+
+        // General FP32 inputs (platform-stable deterministic values + zero row) vs CPU reference, frozen baseline hash & pos-inv
+        uint32_t st = (uint32_t) (0x9e3779b9u ^ (uint32_t) K);
+        std::vector<float> xg((size_t) T * K, 0.0f);
+        for (int64_t r = 1; r < T; ++r)
+            for (int64_t k = 0; k < K; ++k) xg[(size_t) r * K + k] = det_f32(st) * (0.25f + (float) (r % 9));
+        auto* dxg = dev_copy(xg);
+        auto* ag = dev_copy(std::vector<uint8_t>(bytes, 0xaa));
+        auto* gg = dev_copy(std::vector<float>((size_t) T, -1.0f));
+        auto* ap = dev_copy(std::vector<uint8_t>(fd::act_bytes(S, K), 0x33));
+        auto* gp = dev_copy(std::vector<float>((size_t) S, -3.0f));
+        fd::quantize(dxg, T, K, K, ag, gg, nullptr);
+        ck(cudaDeviceSynchronize(), "sync quantize_1pass_fp32");
+        const auto hag = host_copy(ag, bytes);
+        const auto hgg = host_copy(gg, T);
+        const auto hdec = decode_act(hag, T, K);
+        double gs_abs = 0.0, gs_rel = 0.0, dec_abs = 0.0, dec_rel = 0.0;
+        for (int64_t r = 0; r < T; ++r) {
+            double amax = 0.0;
+            for (int64_t k = 0; k < K; ++k) amax = std::max(amax, std::fabs((double) xg[(size_t) r * K + k]));
+            const double want = amax / (6.0 * 448.0);
+            const double ga = std::fabs((double) hgg[(size_t) r] - want);
+            gs_abs = std::max(gs_abs, ga);
+            if (want > 0.0) gs_rel = std::max(gs_rel, ga / want);
+            else if (hgg[(size_t) r] != 0.0f) gs_rel = 1.0;
+            for (int64_t k = 0; k < K; ++k) {
+                const double dv = (double) hdec[(size_t) r * K + k] * (double) hgg[(size_t) r];
+                const double da = std::fabs(dv - (double) xg[(size_t) r * K + k]);
+                dec_abs = std::max(dec_abs, da);
+                if (amax > 0.0) dec_rel = std::max(dec_rel, da / amax);
+            }
+        }
+        bool inv_q = true;
+        const size_t qcodes = (size_t) T * (K / 2), qtile = (size_t) (K / 256) * 4096;
+        for (const int64_t start : {int64_t{0}, int64_t{17}, int64_t{129}, int64_t{256}}) {
+            const int64_t m = std::min(S, T - start);
+            fd::quantize(dxg + start * K, m, K, K, ap, gp, nullptr);
+            ck(cudaDeviceSynchronize(), "sync quantize_1pass_part");
+            const auto pa = host_copy(ap, fd::act_bytes(m, K));
+            const auto pg = host_copy(gp, m);
+            inv_q &= std::memcmp(&hag[(size_t) start * (K / 2)], pa.data(), (size_t) m * (K / 2)) == 0;
+            inv_q &= std::memcmp(&hgg[(size_t) start], pg.data(), (size_t) m * sizeof(float)) == 0;
+            if (start % S == 0) inv_q &= std::memcmp(&hag[qcodes + (size_t) (start / S) * qtile], &pa[(size_t) m * (K / 2)], qtile) == 0;
+        }
+        const uint64_t h_fp32 = fnv64(hag.data(), hag.size()) ^ fnv64(hgg.data(), hgg.size() * sizeof(float));
+        const bool hash_ok = (h_fp32 == want_q_hash);
+        const bool qok = same && inv_q && hash_ok && gs_rel < 1e-6 && dec_rel < 0.25;
+        std::printf("fp4 dense quantize_1pass [%lld x %lld]: %s quantize_amax, gs abs %.3g rel %.3g, dec abs %.3g rel %.3g, pos-inv %s, base-hash %s (%016llx)%s\n",
+                    (long long) T, (long long) K, same ? "bitwise" : "DIFFERS from", gs_abs, gs_rel, dec_abs, dec_rel,
+                    inv_q ? "bitwise" : "DIFF", hash_ok ? "exact" : "DIFF", (unsigned long long) h_fp32, qok ? "" : "  FAIL");
+        ok &= qok;
+        for (void* p : {(void*) dbf, (void*) dfp, (void*) dmx, (void*) a1, (void*) a2, (void*) g1, (void*) g2,
+                        (void*) dxg, (void*) ag, (void*) gg, (void*) ap, (void*) gp}) cudaFree(p);
+    }
+    // 2. Fused add_norm_rms_quantize_static (T=256) and add_norm_rms_quantize (T=1024) at K=5120 and K=8192.
+    struct FuseCase { int64_t K; uint64_t hash_static, hash_dynamic; };
+    const FuseCase f_cases[] = {
+        {5120, 0xe790b661643e03fbull, 0x472404229c81e6e6ull},
+        {8192, 0xdc60292a9b2bba0dull, 0x050a57976e96f48cull},
+    };
+    for (const auto& fc : f_cases) {
+        const int64_t K = fc.K;
+        constexpr int64_t T = 513, S = 256;
+        constexpr float eps_post = 1e-6f, eps_next = 1e-6f, fixed = 0.004f;
+        uint32_t st = (uint32_t) (0x85ebca6bu ^ (uint32_t) K);
+        std::vector<float> x0((size_t) T * K), y((size_t) T * K), wp((size_t) K), wn((size_t) K);
+        for (size_t i = 0; i < x0.size(); ++i) {
+            x0[i] = det_f32(st) * (1.0f + (float) (i / K % 5));
+            y[i] = det_f32(st) * (0.5f + (float) (i / K % 3));
+        }
+        for (int64_t k = 0; k < K; ++k) {
+            wp[(size_t) k] = 1.0f + 0.1f * det_f32(st);
+            wn[(size_t) k] = 1.0f + 0.1f * det_f32(st);
+        }
+        std::fill(y.begin(), y.begin() + K, 0.0f);
+        float *dy = dev_copy(y), *dwp = dev_copy(wp), *dwn = dev_copy(wn);
+        float* df = dev_copy(std::vector<float>(4, fixed));
+        const size_t bytes = fd::act_bytes(T, K), codes = (size_t) T * (K / 2), tile = (size_t) (K / 256) * 4096;
+        float *dx = nullptr, *dx_part = nullptr;
+        ck(cudaMalloc(&dx, (size_t) T * K * sizeof(float)), "malloc dx");
+        ck(cudaMalloc(&dx_part, (size_t) S * K * sizeof(float)), "malloc dx_part");
+        auto* af = dev_copy(std::vector<uint8_t>(bytes, 0xaa));
+        auto* ar = dev_copy(std::vector<uint8_t>(bytes, 0x55));
+        auto* ap = dev_copy(std::vector<uint8_t>(fd::act_bytes(S, K), 0x33));
+        auto* gf = dev_copy(std::vector<float>((size_t) T, -1.0f));
+        auto* gr = dev_copy(std::vector<float>((size_t) T, -2.0f));
+        auto* gp = dev_copy(std::vector<float>((size_t) S, -3.0f));
+
+        for (int is_static : {1, 0}) {
+            ck(cudaMemcpy(dx, x0.data(), (size_t) T * K * sizeof(float), cudaMemcpyHostToDevice), "copy x0");
+            ck(cudaMemset(af, 0xaa, bytes), "memset af");
+            ck(cudaMemset(ar, 0x55, bytes), "memset ar");
+            if (is_static) {
+                fd::add_norm_rms_quantize_static(dx, dy, dwp, eps_post, dwn, eps_next, T, K, df, af, gf, nullptr);
+                fd::rms_norm_quantize_static(dx, dwn, eps_next, T, K, df, ar, gr, nullptr);
+            } else {
+                fd::add_norm_rms_quantize(dx, dy, dwp, eps_post, dwn, eps_next, T, K, af, gf, nullptr);
+                fd::rms_norm_quantize(dx, dwn, eps_next, T, K, ar, gr, nullptr, nullptr);
+            }
+            ck(cudaDeviceSynchronize(), "sync add_norm_rms_quantize");
+            const auto hx = host_copy(dx, (size_t) T * K);
+            const auto haf = host_copy(af, bytes), har = host_copy(ar, bytes);
+            const auto hgf = host_copy(gf, T), hgr = host_copy(gr, T);
+            const bool quant_same = (haf == har) && (hgf == hgr);
+
+            // Double-precision check on updated residual x_new (both max abs and max rel error)
+            double max_x_abs = 0.0, max_x_rel = 0.0;
+            for (int64_t t = 0; t < T; ++t) {
+                double ss = 0.0, scale = 1e-6;
+                for (int64_t k = 0; k < K; ++k) {
+                    const double yv = y[(size_t) t * K + k];
+                    ss += yv * yv;
+                    scale = std::max(scale, std::fabs((double) x0[(size_t) t * K + k]));
+                }
+                const double inv = 1.0 / std::sqrt(ss / K + eps_post);
+                for (int64_t k = 0; k < K; ++k) {
+                    const double want = (double) x0[(size_t) t * K + k] + (double) y[(size_t) t * K + k] * inv * (double) wp[(size_t) k];
+                    scale = std::max(scale, std::fabs(want));
+                    const double diff = std::fabs((double) hx[(size_t) t * K + k] - want);
+                    max_x_abs = std::max(max_x_abs, diff);
+                    max_x_rel = std::max(max_x_rel, diff / scale);
+                }
+            }
+            // Position invariance across both aligned (0, 256, 512) and unaligned (17, 129, 257) starts!
+            bool inv_same = true;
+            for (const int64_t start : {int64_t{0}, int64_t{17}, int64_t{129}, int64_t{256}, int64_t{257}, int64_t{512}}) {
+                const int64_t m = std::min(S, T - start);
+                ck(cudaMemcpy(dx_part, x0.data() + (size_t) start * K, (size_t) m * K * sizeof(float), cudaMemcpyHostToDevice), "copy x_part");
+                if (is_static) fd::add_norm_rms_quantize_static(dx_part, dy + start * K, dwp, eps_post, dwn, eps_next, m, K, df, ap, gp, nullptr);
+                else fd::add_norm_rms_quantize(dx_part, dy + start * K, dwp, eps_post, dwn, eps_next, m, K, ap, gp, nullptr);
+                ck(cudaDeviceSynchronize(), "sync part");
+                const auto px = host_copy(dx_part, (size_t) m * K);
+                const auto pa = host_copy(ap, fd::act_bytes(m, K));
+                const auto pg = host_copy(gp, m);
+                inv_same &= std::memcmp(&hx[(size_t) start * K], px.data(), (size_t) m * K * sizeof(float)) == 0;
+                inv_same &= std::memcmp(&haf[(size_t) start * (K / 2)], pa.data(), (size_t) m * (K / 2)) == 0;
+                inv_same &= std::memcmp(&hgf[(size_t) start], pg.data(), (size_t) m * sizeof(float)) == 0;
+                if (start % S == 0) inv_same &= std::memcmp(&haf[codes + (size_t) (start / S) * tile], &pa[(size_t) m * (K / 2)], tile) == 0;
+            }
+            // Last-layer mode (w_next == nullptr): dynamic path writes x only; static path rejects null w_next.
+            bool last_same = true;
+            const char* last_label = "n/a";
+            if (!is_static) {
+                ck(cudaMemcpy(dx_part, x0.data(), (size_t) S * K * sizeof(float), cudaMemcpyHostToDevice), "copy x_last");
+                fd::add_norm_rms_quantize(dx_part, dy, dwp, eps_post, nullptr, eps_next, S, K, nullptr, nullptr, nullptr);
+                ck(cudaDeviceSynchronize(), "sync last");
+                const auto last_x = host_copy(dx_part, (size_t) S * K);
+                last_same = std::memcmp(hx.data(), last_x.data(), (size_t) S * K * sizeof(float)) == 0;
+                last_label = last_same ? "bitwise" : "DIFF";
+            } else {
+                bool threw = false;
+                try {
+                    fd::add_norm_rms_quantize_static(dx_part, dy, dwp, eps_post, nullptr, eps_next, S, K, df, ap, gp, nullptr);
+                } catch (const std::invalid_argument&) {
+                    threw = true;
+                }
+                last_same = threw;
+                last_label = threw ? "n/a (throws)" : "ACCEPTED (FAIL)";
+            }
+            const uint64_t h_x = fnv64(hx.data(), hx.size() * sizeof(float));
+            const uint64_t want_x = is_static ? fc.hash_static : fc.hash_dynamic;
+            const bool hash_ok = (h_x == want_x);
+            const bool good = quant_same && inv_same && last_same && hash_ok && max_x_rel < 1e-5;
+            std::printf("fp4 dense add_norm_rms_quantize%s [K=%lld]: quant %s, pos-inv %s, w_next=null %s, x abs %.3g rel %.3g, base-hash %s (%016llx)%s\n",
+                        is_static ? "_static" : "", (long long) K, quant_same ? "bitwise" : "DIFF",
+                        inv_same ? "bitwise" : "DIFF", last_label, max_x_abs, max_x_rel,
+                        hash_ok ? "exact" : "DIFF", (unsigned long long) h_x, good ? "" : "  FAIL");
+            ok &= good;
+        }
+        for (void* p : {(void*) dy, (void*) dwp, (void*) dwn, (void*) df, (void*) dx, (void*) dx_part, (void*) af, (void*) ar, (void*) ap, (void*) gf, (void*) gr, (void*) gp})
+            cudaFree(p);
+    }
+    return ok;
+}
+
+int bench(bool cold);
 
 }  // namespace
 
 int main(int argc, char** argv) {
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
-    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
+    if (argc > 1 && std::strcmp(argv[1], "--bench") == 0)
+        return bench(argc > 2 && std::strcmp(argv[2], "--cold") == 0);
 
-    if (!amax_strided() || !large_chunk()) return 1;
+    if (!amax_strided() || !large_chunk() || !quantize_1pass_and_fused_add_norm()) return 1;
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again
     std::mt19937 rng(11);
     const Planes wg = make_planes(R, K, rng), wu = make_planes(R, K, rng);
@@ -443,18 +678,33 @@ uint8_t rnd() {
     return (uint8_t) (xs >> 24);
 }
 
-template <class F> float time_ms(F&& f, int iters = 20) {
+template <class F> float time_ms(F&& f, int iters = 20, void* flush = nullptr, size_t flush_bytes = 0) {
     for (int i = 0; i < 3; ++i) f();
     cudaEvent_t a, b;
     cudaEventCreate(&a);
     cudaEventCreate(&b);
     cudaDeviceSynchronize();
-    cudaEventRecord(a);
-    for (int i = 0; i < iters; ++i) f();
-    cudaEventRecord(b);
-    cudaEventSynchronize(b);
-    float ms;
-    cudaEventElapsedTime(&ms, a, b);
+    float ms = 0.0f;
+    if (!flush || flush_bytes == 0) {
+        cudaEventRecord(a);
+        for (int i = 0; i < iters; ++i) f();
+        cudaEventRecord(b);
+        cudaEventSynchronize(b);
+        cudaEventElapsedTime(&ms, a, b);
+    } else {
+        for (int i = 0; i < iters; ++i) {
+            cudaMemset(flush, i & 255, flush_bytes);
+            cudaEventRecord(a);
+            f();
+            cudaEventRecord(b);
+            cudaEventSynchronize(b);
+            float rep = 0.0f;
+            cudaEventElapsedTime(&rep, a, b);
+            ms += rep;
+        }
+    }
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
     return ms / iters;
 }
 
@@ -466,7 +716,11 @@ std::vector<uint8_t> bench_planes(int64_t rows, int64_t K) {
     return w;
 }
 
-int bench() {
+int bench(bool cold) {
+    void* flush = nullptr;
+    const size_t flush_bytes = cold ? (160ull << 20) : 0;
+    if (flush_bytes) cudaMalloc(&flush, flush_bytes);
+    auto tms = [&](auto&& f) { return time_ms(f, 20, flush, flush_bytes); };
     const int64_t gate_rows = 17408, down_rows = 5120, K1 = 5120, K2 = 17408;
     const auto bg = bench_planes(gate_rows, K1), bu = bench_planes(gate_rows, K1), bd = bench_planes(down_rows, K2);
     uint8_t *wg = dev_copy(bg), *wu = dev_copy(bu), *wd = dev_copy(bd);
@@ -522,30 +776,63 @@ int bench() {
                 fp4::run(p, nullptr);
             }
         };
-        const float q1 = time_ms([&] { fd::quantize(dx1, T, K1, K1, act1, gs, nullptr); });
-        const float q2 = time_ms([&] { fd::quantize(dx2, T, K2, K2, act2, gs, nullptr); });
+        const float q1 = tms([&] { fd::quantize(dx1, T, K1, K1, act1, gs, nullptr); });
+        const float q2 = tms([&] { fd::quantize(dx2, T, K2, K2, act2, gs, nullptr); });
+        std::vector<float> wb((size_t) K1, 1.0f);
+        float *dwp = dev_copy(wb), *dwn = dev_copy(wb), *dfx = dev_copy(std::vector<float>(4, 0.004f));
+        float *dx1_mut = dev_copy(x1), *dy1 = dev_copy(x1);
+        const float fq_st = tms([&] { fd::add_norm_rms_quantize_static(dx1_mut, dy1, dwp, 1e-6f, dwn, 1e-6f, T, K1, dfx, act1, gs, nullptr); });
+        const float fq_dy = tms([&] { fd::add_norm_rms_quantize(dx1_mut, dy1, dwp, 1e-6f, dwn, 1e-6f, T, K1, act1, gs, nullptr); });
+        const float an_only = tms([&] { fd::add_norm_rms_quantize(dx1_mut, dy1, dwp, 1e-6f, nullptr, 1e-6f, T, K1, nullptr, nullptr, nullptr); });
+        const float rq_st = tms([&] { fd::rms_norm_quantize_static(dx1, dwn, 1e-6f, T, K1, dfx, act1, gs, nullptr); });
+        const float rq_dy = tms([&] { fd::rms_norm_quantize(dx1, dwn, 1e-6f, T, K1, act1, gs, nullptr, nullptr); });
+        cudaFree(dwp); cudaFree(dwn); cudaFree(dfx); cudaFree(dx1_mut); cudaFree(dy1);
         fd::quantize(dx1, T, K1, K1, act1, gs, nullptr);
-        const float n_gu = time_ms([&] { fd::swiglu(wg, wu, dsc, dsc + 1, gate_rows, K1, act1, gs, T, (uint16_t*) out, gate_rows, nullptr); });
+        const float n_gu = tms([&] { fd::swiglu(wg, wu, dsc, dsc + 1, gate_rows, K1, act1, gs, T, (uint16_t*) out, gate_rows, nullptr); });
         fd::quantize(dx2, T, K2, K2, act2, gs, nullptr);
-        const float n_d = time_ms([&] { fd::product(wd, dsc + 2, down_rows, K2, act2, gs, T, out2, down_rows, false, nullptr); });
-        const float n_da = time_ms([&] { fd::product(wd, dsc + 2, down_rows, K2, act2, gs, T, out2, down_rows, true, nullptr); });
+        const float n_d = tms([&] { fd::product(wd, dsc + 2, down_rows, K2, act2, gs, T, out2, down_rows, false, nullptr); });
+        const float n_da = tms([&] { fd::product(wd, dsc + 2, down_rows, K2, act2, gs, T, out2, down_rows, true, nullptr); });
         fp4::quantize(dx1, nullptr, bounds, toff, 1, a4a, gs, K1, K1, T, nullptr);
-        const float o_gu = time_ms([&] { old_product(cg, cu, gate_rows, K1, a4a, out); });
+        const float o_gu = tms([&] { old_product(cg, cu, gate_rows, K1, a4a, out); });
         fp4::quantize(dx2, nullptr, bounds, toff, 1, a4b, gs, K2, K2, T, nullptr);
-        const float o_d = time_ms([&] { old_product(cd, nullptr, down_rows, K2, a4b, out2); });
-        const float oq1 = time_ms([&] { fp4::quantize(dx1, nullptr, bounds, toff, 1, a4a, gs, K1, K1, T, nullptr); });
-        const float oq2 = time_ms([&] { fp4::quantize(dx2, nullptr, bounds, toff, 1, a4b, gs, K2, K2, T, nullptr); });
+        const float o_d = tms([&] { old_product(cd, nullptr, down_rows, K2, a4b, out2); });
+        const float oq1 = tms([&] { fp4::quantize(dx1, nullptr, bounds, toff, 1, a4a, gs, K1, K1, T, nullptr); });
+        const float oq2 = tms([&] { fp4::quantize(dx2, nullptr, bounds, toff, 1, a4b, gs, K2, K2, T, nullptr); });
         const auto tf = [](double flop, float ms) { return flop / (ms * 1e-3) / 1e12; };
-        std::printf("T=%lld  gate+up swiglu [34816 x 5120]: tma %.3f ms (%.0f TFLOP/s)  cp.async %.3f ms (%.0f)\n", (long long) T, n_gu,
+        const char* mode = cold ? "cold" : "hot";
+        std::printf("T=%lld (%s) gate+up swiglu [34816 x 5120]: tma %.3f ms (%.0f TFLOP/s)  cp.async %.3f ms (%.0f)\n", (long long) T, mode, n_gu,
                     tf(flop_gu, n_gu), o_gu, tf(flop_gu, o_gu));
-        std::printf("T=%lld  down [5120 x 17408]:           tma %.3f ms (%.0f TFLOP/s)  add %.3f ms (%.0f)  cp.async %.3f ms (%.0f)\n",
-                    (long long) T, n_d, tf(flop_d, n_d), n_da, tf(flop_d, n_da), o_d, tf(flop_d, o_d));
-        std::printf("T=%lld  quantize K=5120: %.3f ms (cp.async path %.3f)  K=17408: %.3f ms (cp.async path %.3f)\n", (long long) T, q1,
-                    oq1, q2, oq2);
+        std::printf("T=%lld (%s) down [5120 x 17408]:           tma %.3f ms (%.0f TFLOP/s)  add %.3f ms (%.0f)  cp.async %.3f ms (%.0f)\n",
+                    (long long) T, mode, n_d, tf(flop_d, n_d), n_da, tf(flop_d, n_da), o_d, tf(flop_d, o_d));
+        const auto gbs = [](double bytes, float ms) { return bytes / (ms * 1e-3) / 1e9; };
+        const double b_q1 = (double) T * K1 * 4.0 + (double) fd::act_bytes(T, K1) + (double) T * 4.0;
+        const double b_q2 = (double) T * K2 * 4.0 + (double) fd::act_bytes(T, K2) + (double) T * 4.0;
+        const double b_fq = (double) T * K1 * 12.0 + (double) fd::act_bytes(T, K1) + (double) T * 4.0;
+        std::printf("T=%lld (%s) quantize K=5120: %.1f us (%.0f GB/s, cp.async %.1f us)  K=17408: %.1f us (%.0f GB/s, cp.async %.1f us)\n",
+                    (long long) T, mode, q1 * 1e3f, gbs(b_q1, q1), oq1 * 1e3f, q2 * 1e3f, gbs(b_q2, q2), oq2 * 1e3f);
+        std::printf("T=%lld (%s) add_norm_rms_quantize K=5120: static %.1f us (%.0f GB/s vs add_norm(null)+rq %.1f us)  dynamic %.1f us (%.0f GB/s vs add_norm(null)+rq %.1f us)\n",
+                    (long long) T, mode, fq_st * 1e3f, gbs(b_fq, fq_st), (an_only + rq_st) * 1e3f,
+                    fq_dy * 1e3f, gbs(b_fq, fq_dy), (an_only + rq_dy) * 1e3f);
         if (cudaGetLastError() != cudaSuccess) rc = 1;
         for (void* p : {(void*) dx1, (void*) dx2, act1, act2, a4a, a4b, (void*) gs, (void*) out, (void*) out2, (void*) bounds, (void*) toff})
             cudaFree(p);
     }
+    // Width sweep across shared fp4_dense::quantize caller shapes (2048..12288 single-pass range + 512/16384 fallback)
+    for (const int64_t K : {int64_t{512}, int64_t{2048}, int64_t{3072}, int64_t{4096}, int64_t{5120}, int64_t{8192}, int64_t{12288}, int64_t{16384}}) {
+        constexpr int64_t T = 2048;
+        std::vector<float> xw((size_t) T * K, 0.5f);
+        float* dxw = dev_copy(xw);
+        float* gsw = nullptr;
+        void* actw = nullptr;
+        cudaMalloc(&actw, fd::act_bytes(T, K));
+        cudaMalloc(&gsw, (size_t) T * 4);
+        const float qw = tms([&] { fd::quantize(dxw, T, K, K, actw, gsw, nullptr); });
+        const double bw = (double) T * K * 4.0 + (double) fd::act_bytes(T, K) + (double) T * 4.0;
+        std::printf("T=2048 (%s) quantize K=%-5lld: %6.1f us (%5.0f GB/s)\n", cold ? "cold" : "hot", (long long) K, qw * 1e3f,
+                    bw / (qw * 1e-3) / 1e9);
+        cudaFree(dxw); cudaFree(actw); cudaFree(gsw);
+    }
+    if (flush) cudaFree(flush);
     return rc;
 }
 
