@@ -437,10 +437,10 @@ void llama_schema_cases_c(const std::function<void(const TestCase &)> & test) {
     // the rules of the partial conversion (here "root-0") must not leak into the grammar
     test({
         SUCCESS,
-        "regexp with unsupported shorthand",
+        "regexp with unsupported word boundary",
         R"""({
             "type": "string",
-            "pattern": "^[0-9]{3}\\w$"
+            "pattern": "^[0-9]{3}\\b$"
         })""",
         R"""(
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})

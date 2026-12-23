@@ -4,6 +4,7 @@
 // Engram step taken over T tokens at once. Attention and the experts go through the LayerOps batch entries, which
 // keep the causal order inside the chunk. With gpu-mode split the layers divide over two cards: a layer and its
 // buffers stand on the card that runs it, and the chunk crosses the cut through staging the hand-off orders around.
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/core/device_copy.hpp"
@@ -112,9 +113,7 @@ public:
         const size_t cols = (size_t) m_.pack().engram.hash.n_cols() * 256;
         dump_dir_ = m_.diag_dump();
         if (nc_ > 1) {   // the chunk crosses the cut over the link where the cards reach each other's memory
-            int can = 0;
-            cudaDeviceCanAccessPeer(&can, dev_[0], dev_[1]);
-            peer_ = can != 0;
+            peer_ = core::can_access_peer(dev_[0], dev_[1]) && core::can_access_peer(dev_[1], dev_[0]);
             if (!peer_ && dev_[0] != dev_[1]) {
                 if (cudaMallocHost((void**) &h_x_, C * kHcMult * n * sizeof(float)) != cudaSuccess ||
                     cudaMallocHost((void**) &h_c_, C * kHcCoef * sizeof(float)) != cudaSuccess) {
