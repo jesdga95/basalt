@@ -1,5 +1,6 @@
 // src/models/deepseek41/dspark_load.cpp - the DSpark drafter's GGUF check, weight loading, scratch sizing and teardown.
 #include "models/deepseek41/dspark_internal.hpp"
+#include "basalt/log.hpp"
 
 namespace basalt::models::deepseek41 {
 namespace {
@@ -47,6 +48,7 @@ DsparkDrafter::Impl::~Impl() {
     for (void* p : allocs) cudaFree(p);
     if (owned_vproxy) cudaFree(owned_vproxy);
     if (vhead_ws) cudaFree(vhead_ws);
+    if (h_w1) cudaFreeHost(h_w1);
     if (h_feat) cudaFreeHost(h_feat);
     if (h_pos) cudaFreeHost(h_pos);
     if (ev_staged) cudaEventDestroy(ev_staged);
@@ -254,9 +256,46 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
         err = "dspark: the Markov tables are not bf16 rank-256";
         return false;
     }
-    if (!upload_t(*t1, bytes_of(*t1), (void**) &w1) || !upload_t(*t2, bytes_of(*t2), (void**) &w2)) {
-        err = "dspark: out of device memory (Markov tables)";
+    const size_t w1_bytes = bytes_of(*t1);
+    if (cudaHostAlloc((void**) &h_w1, w1_bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+        cudaHostGetDevicePointer((void**) &w1_dev, h_w1, 0) == cudaSuccess) {
+        core::LoadItem it;
+        it.file = file;
+        it.off = section.offset + g->data_start() + t1->offset;
+        it.bytes = w1_bytes;
+        it.host = reinterpret_cast<uint8_t*>(h_w1);
+        it.count = core::LoadItem::kOut;
+        reads->add(it);
+    } else {
+        if (h_w1) {
+            cudaFreeHost(h_w1);
+            h_w1 = nullptr;
+        }
+        cudaGetLastError();
+        basalt::log::warn("basalt deepseek41", "dspark markov_w1 host pin failed; falling back to device memory");
+        void* w1_gpu = nullptr;
+        if (!upload_t(*t1, w1_bytes, &w1_gpu)) {
+            err = "dspark: out of device memory (Markov w1)";
+            return false;
+        }
+        w1_dev = static_cast<const uint16_t*>(w1_gpu);
+    }
+    const size_t w2_src_bytes = bytes_of(*t2);
+    const size_t w2_q8_bytes = (size_t) core::conv_out_bytes(core::Conv::Bf16ToQ8_0, w2_src_bytes);
+    if (!alloc(&w2_q8, w2_q8_bytes)) {
+        err = "dspark: out of device memory (Markov w2)";
         return false;
+    }
+    {
+        core::LoadItem it;
+        it.file = file;
+        it.off = section.offset + g->data_start() + t2->offset;
+        it.bytes = w2_src_bytes;
+        it.dev = w2_q8;
+        it.device = dev;
+        it.conv = core::Conv::Bf16ToQ8_0;
+        it.count = core::LoadItem::kOut;
+        reads->add(it);
     }
 
     // the main model's output matrix (the drafter has none of its own): read in place on the card that runs the
@@ -318,7 +357,7 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
               buf(logits, (size_t) cap_rows * V) && buf(col, (size_t) batch_cap * V) &&
               buf(conf_hp, (size_t) cap_rows * kMarkovR) && buf(dconf, (size_t) cap_rows) && buf(hcout, Tn) &&
               buf(feat, kInjectRows * ff) && buf(mainx, kInjectRows * (size_t) kN) &&
-              buf(mainxn, kInjectRows * (size_t) kN);
+              buf(mainxn, kInjectRows * (size_t) kN) && buf(w1_f32, (size_t) batch_cap * kMarkovR);
     const size_t xq_bytes = std::max<size_t>({kernels::native_q8_1_bytes((int) ff, kInjectRows),
                                                kernels::native_q8_1_bytes(kN, std::max(cap_rows, 8)),
                                                attn_out_scratch_bytes(cap_rows), 1 << 16});
@@ -329,10 +368,28 @@ bool DsparkDrafter::Impl::read(const core::FileRange& section, const std::string
          alloc(&moe_gws, dspark_moe_group_workspace_bytes()) &&
          alloc(&markov_ws, dspark_markov_workspace_bytes()) &&
          alloc(&sample_ws, (size_t) batch_cap * dspark_sample_workspace_bytes()) &&
+         alloc(&w1_q8, dspark_markov_w1_q8_bytes(batch_cap)) &&
          buf(d_draw_meta, (size_t) batch_cap) && buf(d_q_ids, (size_t) cap_rows * kDsparkQMax) &&
          buf(d_q_p, (size_t) cap_rows * kDsparkQMax) && buf(ids, (size_t) cap_rows * kUsed) &&
          buf(dmeta, kMetaInts) && buf(dpos1, kInjectRows) && buf(x_mask, (size_t) 4 * (kT - 1) * kN) &&
          buf(staged, (size_t) kStages * kInjectRows * kLatent) && buf(s_pos, kInjectRows);
+    if (ok && head.type == 30 && dspark_head_1bit_supported(kN, (int) V, 1)) {
+        const size_t pb = dspark_head_1bit_bytes(kN, (int64_t) V);
+        const size_t swb = dspark_head_screen_workspace_bytes();
+        void *p1b = nullptr, *sws = nullptr;
+        if (pb > 0 && cudaMalloc(&p1b, pb) == cudaSuccess && cudaMalloc(&sws, swb) == cudaSuccess &&
+            cudaMemset(sws, 0, swb) == cudaSuccess) {
+            allocs.push_back(p1b);
+            allocs.push_back(sws);
+            head_1bit = p1b;
+            screen_ws = sws;
+        } else {
+            if (p1b) cudaFree(p1b);
+            if (sws) cudaFree(sws);
+            cudaGetLastError();
+            basalt::log::warn("basalt deepseek41", "dspark 1-bit head proxy skipped (out of device memory)");
+        }
+    }
     if (batch_cap > 1) {
         ok = ok && buf(dmeta_b, (size_t) batch_cap * kMetaUpload) && buf(dpos_b, (size_t) cap_rows) &&
              buf(dsel_b, (size_t) cap_rows * kT) && buf(dlive_b, (size_t) batch_cap) &&
