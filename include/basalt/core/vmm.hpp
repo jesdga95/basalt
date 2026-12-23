@@ -9,6 +9,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace basalt::core::vmm {
 
@@ -38,10 +39,13 @@ uint64_t granularity();
 uint64_t host_granularity();
 /// Whether GPU `dev` can be given access to host VMM memory.
 bool host_mappable(int dev);
-/// CUDA-pinned system memory accessible to the CPU, the current GPU, and (when `all_devices` is true) every other GPU
-/// host_mappable names (a layer split's later stages read the RAM copy's device aliases on their own cards).
+/// CUDA-pinned system memory accessible to the CPU, the current GPU, and (when `all_devices` is true) the other GPUs
+/// that may read it: the `devices` given (the model's cards), or every host_mappable GPU when `devices` is null.  Cards
+/// the process sees only for an offloaded encoder/drafter are not mapping consumers: a layer split's later stages read
+/// the RAM copy's device aliases on their own cards, and a host VMM range mapped into an extra card pressures that
+/// card's residency for no reader (ram_load.cpp, min_mapped_vram).
 /// Returns the padded mapping size for free_host; no portable registration is involved.
-uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true);
+uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices = true, const std::vector<int>* devices = nullptr);
 void free_host(uint8_t* ptr, uint64_t mapped);
 /// Reserves `bytes` of address space (a multiple of the granularity), starting on a multiple of `align` (0: the driver's
 /// default); null on failure.
