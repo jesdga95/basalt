@@ -772,5 +772,86 @@ class QuotedMarkers(unittest.TestCase):
             self.assertEqual(merged(events)[-1], ("call", "get_weather", {"city": "a<|eom|><|start|>b"}), chunk)
 
 
+class BareZeroArgToolCall(unittest.TestCase):
+    """An empty message addressed to a known tool without required parameters emits a `{}` call unless generation hit
+    the token cap before any body arrived."""
+
+    ZERO_ARG = [{"name": "get_trending", "description": "t",
+                 "parameters": {"type": "object", "properties": {}, "required": []}}]
+    OPTIONAL_ARG = [{"name": "clock", "description": "c",
+                     "parameters": {"type": "object", "properties": {"tz": {"type": "string"}}}}]
+
+    def test_empty_and_whitespace_message_emits_bare_call(self):
+        for body in ("", " \n "):
+            for suffix in (EOT, EOM, ""):
+                reply = " to=get_trending" + MESSAGE + body + suffix
+                for stream_tools in (True, False):
+                    for chunk in (None, 1, 3, 7):
+                        events = parse(reply, chunk, self.ZERO_ARG, stream_tools=stream_tools)
+                        calls = [(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"]
+                        self.assertEqual(calls, [("get_trending", {})], (body, suffix, stream_tools, chunk))
+                        self.assertFalse([e for e in events if e.kind == "content"])
+                        if stream_tools:
+                            self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), "{}")
+                        else:
+                            self.assertFalse([e for e in events if e.kind in ("tool_start", "tool_args")])
+
+    def test_parallel_bare_calls_and_required_or_unknown_ignored(self):
+        tools = self.ZERO_ARG + self.OPTIONAL_ARG + WEATHER
+        reply = (" to=get_trending" + MESSAGE + EOM + START + "assistant to=clock" + MESSAGE + EOT)
+        for stream_tools in (True, False):
+            events = parse(reply, 3, tools, stream_tools=stream_tools)
+            self.assertEqual([(e.call.name, e.call.arguments) for e in events if e.kind == "tool_call"],
+                             [("get_trending", {}), ("clock", {})])
+        # Tools with required parameters and unknown recipients do not become bare calls.
+        for recipient in ("get_weather", "no_such_tool"):
+            for suffix in (EOT, ""):
+                for stream_tools in (True, False):
+                    events = parse(" to=" + recipient + MESSAGE + suffix, None, tools, stream_tools=stream_tools)
+                    self.assertEqual(events, [], (recipient, suffix, stream_tools))
+
+    def test_capped_finish_drops_truncated_recipient_header(self):
+        import threading
+        from serve.api.openai import openai_chunks
+        from serve.service import Service
+        for stream_tools in (True, False):
+            p = GlimmerParser(True, self.OPTIONAL_ARG, stream_tools=stream_tools)
+            ev = p.feed(written(" to=clock" + MESSAGE)) + p.finish(capped=True)
+            self.assertEqual(ev, [], stream_tools)
+
+        tok = RequiredMultiTool.GlimmerByteTok()
+        d = MuseGlimmer()
+        header = " to=clock" + MESSAGE
+        header_len = len(tok.encode(header, parse_special=True))
+        prompt = d.template(TEMPLATE).render(
+            [{"role": "user", "content": "what time is it?"}], tools=self.OPTIONAL_ARG,
+            add_generation_prompt=True, current_date="2026-01-02", reasoning_effort="low")
+        ids = tok.encode(prompt, parse_special=True)
+        full_reply = (header + '<atem:function_calls>\n<atem:invoke name="clock">\n'
+                      '<atem:parameter name="tz">UTC</atem:parameter>\n</atem:invoke>\n</atem:function_calls>' + EOT)
+
+        for stream in (True, False):
+            # Token cap right after the recipient header: finish_reason="length", no fabricated clock({}).
+            eng = RequiredMultiTool.RecordingEngine(tok, [full_reply])
+            svc = Service(eng, tok, d.template(TEMPLATE), dialect=d)
+            svc.answer_room = 0
+            chunks = list(openai_chunks(svc, {"stream": stream}, ids, True, self.OPTIONAL_ARG,
+                                        header_len, threading.Event()))
+            self.assertEqual(chunks[-1]["choices"][0]["finish_reason"], "length", stream)
+            self.assertFalse(any(c["choices"][0]["delta"].get("tool_calls") for c in chunks), stream)
+
+            # Explicit EOT after the empty header still emits clock({}).
+            eng2 = RequiredMultiTool.RecordingEngine(tok, [header + EOT])
+            svc2 = Service(eng2, tok, d.template(TEMPLATE), dialect=d)
+            svc2.answer_room = 0
+            chunks2 = list(openai_chunks(svc2, {"stream": stream}, ids, True, self.OPTIONAL_ARG,
+                                         64, threading.Event()))
+            self.assertEqual(chunks2[-1]["choices"][0]["finish_reason"], "tool_calls", stream)
+            tcs = [tc for c in chunks2 for tc in (c["choices"][0]["delta"].get("tool_calls") or [])]
+            self.assertTrue(any((tc.get("function") or {}).get("name") == "clock" for tc in tcs), stream)
+            args_str = "".join((tc.get("function") or {}).get("arguments", "") for tc in tcs)
+            self.assertEqual(json.loads(args_str), {}, stream)
+
+
 if __name__ == "__main__":
     unittest.main()

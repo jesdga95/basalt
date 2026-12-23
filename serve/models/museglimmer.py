@@ -182,6 +182,21 @@ class GlimmerParser:
         self.after_calls = False
         self.started = False
 
+    def _bare_call(self, out: list) -> bool:
+        """An empty message addressed to a known tool with no required parameters: emit a `{}` call."""
+        tool = self.tools.get(self.recipient)
+        if tool is None:
+            return False
+        params = tool.get("parameters") if isinstance(tool.get("parameters"), dict) else {}
+        if params.get("required"):
+            return False
+        call = ToolCall(name=self.recipient, arguments={})
+        if self.stream_tools:
+            out.append(Event("tool_start", call=call))
+            out.append(Event("tool_args", "{}", call=call))
+        out.append(Event("tool_call", call=call))
+        return True
+
     def _args(self, out: list, piece: str) -> None:
         if piece and self.stream_tools and self.call is not None:
             out.append(Event("tool_args", piece, call=self.call))
@@ -225,8 +240,12 @@ class GlimmerParser:
             return False
         if self.call is not None:
             self._close_cut(out, "")
-        elif not self.block_called and self.buf[:i]:
-            out.append(Event("content", self.buf[:i]))
+        elif not self.block_called:
+            body = self.buf[:i]
+            if body.strip():
+                out.append(Event("content", body))
+            else:
+                self._bare_call(out)
         self.buf, self.state = self.buf[i + n:], "header"
         self._reset_call()
         self.header_prefix = START + ROLE
@@ -297,9 +316,11 @@ class GlimmerParser:
 
     def _emit_calls(self, out: list, body: str) -> None:
         calls = parse_calls(body, self.tools)
-        if calls is None:                   # a message to a tool with no call in it: text
-            if body:
+        if calls is None:                   # a message to a tool with no call in it: bare call or text
+            if body.strip():
                 out.append(Event("content", body))
+            else:
+                self._bare_call(out)
             return
         for name, args in calls:
             call = ToolCall(name=name, arguments=args)
@@ -433,17 +454,20 @@ class GlimmerParser:
             if not more:
                 return out
 
-    def finish(self) -> list[Event]:
-        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call; one
-        cut before that is dropped, not sent as text."""
+    def finish(self, capped: bool = False) -> list[Event]:
+        """End of generation: the message in flight ends here. A tool message whose invoke is whole is still a call,
+        and an uncapped empty message to a tool with no required parameters becomes a `{}` call; one cut before that
+        is dropped, not sent as text."""
         out: list[Event] = []
         if self.state == "call":
             if not self.stream_tools:
                 body = self.buf.replace(M_MESSAGE, MESSAGE)
-                if parse_calls(body, self.tools):
+                if parse_calls(body, self.tools) or (not capped and not body.strip()):
                     self._emit_calls(out, body)
             elif self.call is not None:
                 self._close_cut(out, self.buf)
+            elif not capped and not self.block_called and not self.buf.strip():
+                self._bare_call(out)
         elif self.state in ("reasoning", "content"):
             if self.buf:
                 out.append(Event(self.state, self.buf))
@@ -528,6 +552,7 @@ class MuseGlimmer(Dialect):
     in_engine_vision = True
     vision_layers_key = "museglimmer.vision.block_count"   # the tower is stored with the text tensors (v.*)
     none_effort = True                  # thinking off renders as low, and the model still opens its reasoning message
+    capped_finish = True
     # chat_template.jinja: tools and several calls per turn, four effort levels, system messages, and every assistant
     # message's reasoning_content kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,
