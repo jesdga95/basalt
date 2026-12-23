@@ -75,6 +75,10 @@ int main() {
     expect(room_after(R, 2 * R, 2 * R, R, 3 * R), 3 * R, "as many as asked for again: the next call tries a whole pass");
     expect(room_after(3 * R, R, R, R, 3 * R), 3 * R, "a short read says nothing about the room");
     expect(room_after(3 * R, R / 2, R, R, 3 * R), R, "half a chunk of room: a call still brings one");
+    expect(room_after(3 * R, 7 * R / 2, 7 * R / 2, R, 3 * R), 3 * R, "a short last piece in narrow buffers of its own: never more than a pass");
+    expect(room_after(2 * R, 7 * R / 2, 7 * R / 2, R, 3 * R), 3 * R, "nor on the way up");
+    expect(room_after(3 * R, 3 * R, 7 * R / 2, R, 3 * R), 3 * R, "room for a pass, not for the piece past it: a pass still");
+    expect(room_after(3 * R, 5 * R / 2, 7 * R / 2, R, 3 * R), 2 * R, "room for less than a pass");
     // a rest that narrow buffers leave
     expect(whole_rest(3 * 8192 + 74, 8192, 3, 320), 2, "74 rows past a pass of narrow chunks go with the last one of them");
     expect(whole_rest(3 * 8192 + 400, 8192, 3, 320), 3, "a longer rest is a chunk anyway");

@@ -44,10 +44,12 @@ inline bool pass_serves(int rows, int chunk, int held, int asked, int ride, bool
 }
 
 /// The rows worth handing over in the next call, after a pass that was asked for `asked` rows of full chunks and found room for
-/// `held`: what it found, in whole chunks, when that was less; else at least what it was asked for, `most` when that is known to do.
+/// `held`: what it found, in whole chunks, when that was less; else `most`, a whole pass, once it was asked for more than `room`. Narrow
+/// buffers can hold a read's short last piece as a chunk of their own: what goes past `most` is not counted.
 inline int room_after(int room, int held, int asked, int chunk, int most) {
+    held = std::min(held, most), asked = std::min(asked, most);
     if (held < asked) return std::max(1, held / chunk) * chunk;
-    return asked > room ? std::max(asked, most) : room;
+    return asked > room ? most : room;
 }
 
 /// The chunks a pass of narrow buffers takes of `rows` rows, `chunks` of them holding fewer: a rest of up to `tail_rows` rows that only the
