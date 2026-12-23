@@ -155,8 +155,11 @@ apart. A user turn of text and then one picture is rendered with the picture fir
   call for the model; `none` leaves the tools out of the prompt. When the request offers no tools, a call stays in the
   thinking or answer as text. In a stream, each call is sent when the next call
   starts or the reply ends. At a normal stop, missing or malformed arguments, including non-finite numbers, fall back
-  to answer text. This includes a JSON string that swallows a second call header made of the actual
-  `[TOOL_CALLS]` and `[ARGS]` control tokens. Quoting the same characters as ordinary text is fine.
+  to answer text. If a lone call swallows a second `[TOOL_CALLS]` and `[ARGS]` control-token header, the server asks
+  the model to try again once before sending the fallback. Neither fragment runs. This needs room for the note
+  and at least 64 more tokens, no forced call or stop strings, and no answer text or calls sent yet.
+  If the server already closed the thinking block, it keeps the text fallback. Quoting the same characters
+  as ordinary text is fine.
   The server drops a call cut short by the token cap. A call with no parameters needs an explicit `{}`.
   While a call is buffered, Chat Completions sends empty deltas and Messages sends `ping` events to keep the stream alive.
 - Structured output: a `json_schema` response format writes the request's schema into `[MODEL_SETTINGS]` beside the effort,

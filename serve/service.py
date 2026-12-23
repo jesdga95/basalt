@@ -89,6 +89,7 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
         # The answer's text from a call opener at the start of a line is held until the reply shows whether it was a
         # call, so a reply that ends in call markup the parser did not read can be written again (once) in its place.
         hold = ToolMarkupHold(armed=bool(declared) and isinstance(parser, OutputParser) and not force)
+        retry_call = bool(declared) and not force and not hold.armed and hasattr(parser, "call_retry_prompt")
         markup_retried = None                          # the retry's report for the done line
         parser_done = False                            # the retry finished the parser early
         deferred_evs = []                              # final parser events held until logprobs flush
@@ -503,26 +504,34 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                 asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        if (hold.armed and not cancel.is_set() and not (wrap or opens or ended_thinking or resumed
-                                                                     or quoted) and parser.state == "content"
-                                and (stops is None or stops.hit is None) and not cancel.is_set()):
-                            # The reply may end in tool-call markup the parser read as no call (a name that is no tool,
-                            # a block cut off, a block inside a code fence the reply left open).  Read the rest of the
-                            # output here, as the end would: a whole call there goes out as one; a reply that ends in
-                            # markup that is no call is written again, once, in place of it.
+                        # A parser that buffers a whole call can also reject it at EOS. Only retry a lone
+                        # call: a client may already be acting on an earlier one. Keep explicit stops intact.
+                        buffered = (retry_call and not answered and not thinking_closed and parser.state == "call"
+                                    and finish == "stop" and stops is None and not pass_hit_cap and markup_retried is None)
+                        if ((buffered or (hold.armed and parser.state == "content")) and not cancel.is_set()
+                                and not (wrap or opens or ended_thinking or resumed or quoted)
+                                and (stops is None or stops.hit is None)):
                             deferred_evs = cut(parser.finish())
                             parser_done = True
+                            rewrite = parser.call_retry_prompt if buffered else None
                             dead = dead_markup_tail(hold.text) if hold.held and not hold.calls else None
-                            if dead is not None:
-                                names = [x for x in markup_names(hold.text) if x not in declared]
-                                kind = "rejected" if names else dead[1]
-                                note = tool_retry_note(kind, names[:3], declared)
-                                extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
-                                                        + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
-                                                        parse_special=True)
+                            if rewrite or dead is not None:
+                                if rewrite:
+                                    names, kind = [], "embedded_call"
+                                    extra = self.tok.encode(rewrite, parse_special=True)
+                                else:
+                                    names = [x for x in markup_names(hold.text) if x not in declared]
+                                    kind = "rejected" if names else dead[1]
+                                    note = tool_retry_note(kind, names[:3], declared)
+                                    extra = self.tok.encode(IM_END + "\n<|im_start|>user\n" + note + IM_END
+                                                            + "\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                                                            parse_special=True)
                                 if room_left - len(extra) >= TOOL_RETRY_MIN_ROOM:
-                                    retry_evs = deferred_evs + hold.split(dead[0])
-                                    dropped = hold.drop()
+                                    if rewrite:
+                                        retry_evs, dropped = [], "".join(ev.text or "" for ev in deferred_evs)
+                                    else:
+                                        retry_evs = deferred_evs + hold.split(dead[0])
+                                        dropped = hold.drop()
                                     if lp_channels is not None:
                                         if retry_evs:
                                             lp_channels.drop_tail(len(dropped))
@@ -543,9 +552,10 @@ class Service(ServiceLoad, ServiceStatus, ServicePrompt, ServiceRaw, ServiceTurn
                                     # the note replaces any uncounted EOS with its leading turn marker
                                     max_new -= len(extra) - (eos_dropped if rest_of_ctx else 0)
                                     prompt = prompt + seg + extra
-                                    parser = self.dialect.parser(False, tools, stream_tools=stream_tools)
+                                    parser = self.dialect.parser(thinking if rewrite else False, tools, stream_tools=stream_tools)
                                     detok, tail = Detokenizer(self.tok, self.marks), ""
-                                    closed_early, force, budget = True, None, None
+                                    if not rewrite:    # the markup note already closed the thinking block
+                                        closed_early, force, budget = True, None, None
                                     parser_done, finish = False, "length"
                                     continue
                             break
