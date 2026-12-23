@@ -557,7 +557,8 @@ __global__ void __launch_bounds__(kGdpK)
 gdp_conv_prep_gram_prompt_kernel(const float* __restrict__ proj, int64_t ld, const float* __restrict__ w,
                                  const float* __restrict__ state, int cols, int rows, int heads,
                                  float* __restrict__ out, float* __restrict__ in_copy, float* __restrict__ ab,
-                                 int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias) {
+                                 int64_t ld_ab, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+                                 float decay_lb) {
     __shared__ __align__(16) float qk_s[2][4][kGdpK];
     bk::pdl_wait();
     const int tid = threadIdx.x;
@@ -701,7 +702,7 @@ gdp_conv_prep_gram_prompt_kernel(const float* __restrict__ proj, int64_t ld, con
             if (lane < 4) {
                 const int idx = (lane == 0) ? h : (heads + h * 3 + lane - 1);
                 const float raw = abr[idx];
-                val = (lane == 0) ? expf(-al_exp * softplusf(raw + db)) : (1.0f / (1.0f + expf(-raw)));
+                val = (lane == 0) ? expf(fmaxf(-al_exp * softplusf(raw + db), decay_lb)) : (1.0f / (1.0f + expf(-raw)));
                 abr[idx] = val;
             }
             if (lane < 16) {
@@ -918,10 +919,10 @@ void gdp_conv_prep_gram_prompt(const float* proj, int64_t ld, const float* w, co
     const dim3 grid((unsigned) (s.heads + v_ctas), (unsigned) ((rows + kConvGramRows - 1) / kConvGramRows));
     if (aligned) {
         bk::launch_pdl(gdp_conv_prep_gram_prompt_kernel<true>, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld, w,
-                       state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias);
+                       state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias, s.decay_lower_bound);
     } else {
         bk::launch_pdl(gdp_conv_prep_gram_prompt_kernel<false>, grid, dim3(kGdpK), 0, (cudaStream_t) stream, proj, ld,
-                       w, state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias);
+                       w, state, cols, rows, s.heads, out, in_copy, ab, ld_ab, a_log, dt_bias, s.decay_lower_bound);
     }
     check("gdp_conv_prep_gram_prompt");
 }

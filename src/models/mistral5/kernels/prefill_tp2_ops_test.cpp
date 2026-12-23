@@ -411,11 +411,14 @@ void test_gdp_conv_prep_gram_prompt() {
     cudaStream_t st = nullptr;
     CK(cudaStreamCreate(&st));
     Rng rng{0xabcdef0123456789ull};
-    for (int heads : {8, 12}) {
+    // 20 heads: a card's half of the 40-head release, which floors the log decay (wider gates so the floor is reached)
+    for (int heads : {8, 12, 20}) {
         m5::GdpShape s{};
         s.heads = heads;
         s.n = 3;
         s.conv = 4;
+        const bool floored = heads == 20;
+        if (floored) s.decay_lower_bound = -20.0f;
         const int cols = s.conv_cols();
         const int64_t ld = cols + 768; // ld > conv_cols, 16B aligned
         const int64_t ld_ab = (int64_t) heads * (1 + s.n + s.rec_n());
@@ -423,8 +426,8 @@ void test_gdp_conv_prep_gram_prompt() {
         for (float& v : h_w) v = rng.uni(-0.5f, 0.5f);
         for (float& v : h_st) v = rng.uni(-0.5f, 0.5f);
         for (int h = 0; h < heads; ++h) {
-            h_alog[h] = rng.uni(-2.0f, 0.3f);
-            h_dt[h] = rng.uni(-0.5f, 0.5f);
+            h_alog[h] = rng.uni(-2.0f, floored ? 3.0f : 0.3f);
+            h_dt[h] = rng.uni(-0.5f, floored ? 2.0f : 0.5f);
         }
         DBuf<float> d_w(0, h_w.size()), d_st(0, h_st.size()), d_alog(0, heads), d_dt(0, heads);
         d_w.up(h_w);
@@ -435,7 +438,7 @@ void test_gdp_conv_prep_gram_prompt() {
             std::vector<float> h_proj((size_t) rows * ld), h_ab((size_t) rows * ld_ab, 0.f);
             for (float& v : h_proj) v = rng.uni(-0.8f, 0.8f);
             for (int r = 0; r < rows; ++r) {
-                for (int h = 0; h < heads; ++h) h_ab[(size_t) r * ld_ab + h] = rng.uni(-1.5f, 1.5f);
+                for (int h = 0; h < heads; ++h) h_ab[(size_t) r * ld_ab + h] = rng.uni(-1.5f, floored ? 6.0f : 1.5f);
                 for (int j = 0; j < heads * 3; ++j) h_ab[(size_t) r * ld_ab + heads + j] = rng.uni(-1.0f, 1.0f);
             }
             DBuf<float> d_proj(0, h_proj.size()), d_out_r(0, (size_t) rows * cols), d_out_f(0, (size_t) rows * cols);
@@ -457,9 +460,9 @@ void test_gdp_conv_prep_gram_prompt() {
                 const double da = max_abs_diff(d_ab_r.down(), d_ab_f.down());
                 const double di = use_inc ? max_abs_diff(d_inc_r.down(), d_inc_f.down()) : 0.0;
                 const bool ok = do_ < 1e-5 && da < 1e-5 && di < 1e-5;
-                if (!ok || (heads == 12 && (rows == 16 || rows == 4096) && use_inc == 1))
-                    expect(ok, "gdp_conv_prep_gram_prompt H=%d R=%d inc=%d (out=%.2e ab=%.2e inc=%.2e)", heads, rows,
-                           use_inc, do_, da, di);
+                if (!ok || (heads != 8 && (rows == 16 || rows == 4096) && use_inc == 1))
+                    expect(ok, "gdp_conv_prep_gram_prompt H=%d floor %g R=%d inc=%d (out=%.2e ab=%.2e inc=%.2e)", heads,
+                           (double) s.decay_lower_bound, rows, use_inc, do_, da, di);
                 else
                     ++g_pass;
             }
@@ -627,12 +630,12 @@ void test_gdp_scan_tc_tp2() {
         }
         for (float& v : h_st) v = rng.uni(-0.1f, 0.1f);
     };
-    for (int heads : {8, 12}) {
+    for (int heads : {8, 12, 20}) {   // 20: a card's half of the 40-head release
         m5::GdpShape s{heads, 3, 4};
         const int64_t ld_ab = (int64_t) heads * (1 + 3 + s.rec_n());
         const size_t st_sz = (size_t) heads * m5::kGdpV * m5::kGdpK;
         for (int rows : {1, 15, 16, 17, 64, 100, 1024, 4096, 16384}) {
-            if (heads == 8 && rows == 16384) continue;
+            if ((heads != 12 && rows == 16384) || (heads == 20 && rows == 4096)) continue;
             std::vector<float> h_conv, h_ab, h_st;
             make_inputs(heads, rows, 0.85f, 0.999f, h_conv, h_ab, h_st, ld_ab);
             const size_t out_sz = (size_t) rows * s.out_cols();
@@ -663,7 +666,7 @@ void test_gdp_scan_tc_tp2() {
                             srel <= 5e-3 && orel <= 5e-3;
             expect(ok, "gdp_scan_tc_tp2 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads, rows, ocos,
                    orel, scos, srel);
-            if (heads == 12 && rows == 100) {   // direct CPU FP64 reference check
+            if ((heads == 12 && rows == 100) || (heads == 20 && rows == 1024)) {   // direct CPU FP64 reference check
                 std::vector<double> cs(h_st.begin(), h_st.end()), co(out_sz, 0.0);
                 const int qc = s.q_cols(), kc = s.k_cols(), cols = s.conv_cols(), K = m5::kGdpK, V = m5::kGdpV;
                 const double qsc = 1.0 / std::sqrt((double) K);
@@ -693,8 +696,8 @@ void test_gdp_scan_tc_tp2() {
                 double c_sc = 0, c_sr = 0, c_oc = 0, c_or = 0;
                 check_rel(fcs, stc, c_sc, c_sr); check_rel(fco, oot, c_oc, c_or);
                 expect(c_sc >= 0.9999 && c_oc >= 0.9999 && c_sr <= 5e-3 && c_or <= 5e-3,
-                       "gdp_scan_tc_tp2 vs CPU FP64 H=12 R=100 (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)",
-                       c_oc, c_or, c_sc, c_sr);
+                       "gdp_scan_tc_tp2 vs CPU FP64 H=%d R=%d (out cos=%.6f rel=%.2e st cos=%.6f rel=%.2e)", heads,
+                       rows, c_oc, c_or, c_sc, c_sr);
             }
         }
         // In-place state_out == state, out == nullptr, and extreme small-decay stability (g_t = 0.01)
