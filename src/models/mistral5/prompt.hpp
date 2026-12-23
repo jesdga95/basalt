@@ -63,6 +63,7 @@ public:
     static constexpr int kMaxChunk = 16384;
     static constexpr int kHomeChunk = 8192;   // the chunk held beside the tier and elastic KV (as DeepSeek/ERNIE hold 8192)
     static constexpr int kMinChunk = 512;
+    static constexpr int kDemandMaxRows = 1024;
 
     explicit PromptPath(Mistral5Model& m);
     ~PromptPath();
@@ -143,7 +144,8 @@ private:
     void plan_rows(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
-    size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
+    int staging_banks() const { return demand_ ? 1 : 2; }
+    size_t staging_bytes() const { return (size_t) staging_banks() * (size_t) stage_n_ * m_.stage_slot() + 4096; }
     cudaError_t alloc_all();
     void free_all();
     uint64_t work_bytes(int R) const;
@@ -153,8 +155,10 @@ private:
     cudaStream_t copy_ = nullptr;
     cudaEvent_t copied_[2] = {}, done_[2] = {}, staged_ = nullptr;
     int32_t* io_h_ = nullptr;           // pinned [2][kMaxChunk]
+    int32_t* bounds_h_ = nullptr;       // pinned [n_expert + 1] for demand-staged expert bounds
     PromptBuffers bufs_;
     bool began_ = false;
+    bool demand_ = false;               // single-bank demand-staged mode for medium prompts (<= kDemandMaxRows)
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
@@ -172,6 +176,7 @@ private:
     int stage_n_ = 0;
     struct Staged {
         int k;
+        int e = -1;               // expert id within the layer
         const uint8_t* host;      // null: homed on a second card (gpu-mode peer), copied in through bounce_
         uint64_t bytes;
         const uint8_t* peer = nullptr;
