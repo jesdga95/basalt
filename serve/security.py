@@ -249,19 +249,42 @@ def _loopback_host(host) -> bool:
     return name == "localhost" or loopback_peer(name) or name in ("0.0.0.0", "::")
 
 
-def _elsewhere(client_address, headers) -> str:
-    """"" when a request comes from this machine, page or program, else why not. Only the socket peer can make a request
-    local; headers can only make it remote: a proxy's forwarding headers or a Host that is not a loopback name.
-    Unparsable headers count too: the parser drops whatever follows a malformed line, which can hide a proxy's own."""
-    if not peer_of(client_address):
-        return "no-peer"
-    if not loopback_peer(peer_of(client_address)):
-        return "peer"
+# the addresses of a private network, by the socket's own peer. Not here: 100.64.0.0/10, which a provider or a VPN shares out
+PRIVATE_NETS = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
+                                                "fc00::/7", "fe80::/10")))
+
+
+def private_peer(address) -> bool:
+    """An address of a private network, IPv4-mapped too; loopback is not one."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return any(ip.version == net.version and ip in net for net in PRIVATE_NETS)
+
+
+def _passed_on(headers) -> str:
+    """"" when nothing in the headers says a proxy sent the request on, else why not. Unparsable headers count too: the
+    parser drops whatever follows a malformed line, which can hide a proxy's own."""
     if headers is None or headers.defects or headers.get_payload():
         return "headers"
     names = [k.lower().replace("_", "-") for k in headers.keys()]
     if any(n in FORWARDING_HEADERS or n.startswith(FORWARDING_PREFIXES) for n in names):
         return "forwarded"
+    return ""
+
+
+def _elsewhere(client_address, headers) -> str:
+    """"" when a request comes from this machine, page or program, else why not. Only the socket peer can make a request
+    local; headers can only make it remote: a proxy's (_passed_on) or a Host that is not a loopback name."""
+    if not peer_of(client_address):
+        return "no-peer"
+    if not loopback_peer(peer_of(client_address)):
+        return "peer"
+    why = _passed_on(headers)
+    if why:
+        return why
     hosts = headers.get_all("Host") or []
     if len(hosts) != 1 or not _loopback_host(hosts[0]):
         return "host"
@@ -292,10 +315,24 @@ def own_page(headers) -> bool:
             and all(v.strip().lower() == "same-origin" for v in headers.get_all("Sec-Fetch-Site") or []))
 
 
-def may_save(client_address, headers, api_key: str) -> bool:
-    """Whether the console's page may change the config file, once the request has passed the API key check: only the
-    server's own page and, where no key says who is asking, only in a browser on this machine."""
-    return own_page(headers) and (bool(api_key) or not _elsewhere(client_address, headers))
+def on_private_network(client_address, headers, names) -> bool:
+    """Whether a request comes straight from a private network, under an IP address or a name this server answers to
+    (`names`, host_names_for). The names count even where --allowed-host * turned the Host check off: a site's page that
+    points its own name here (DNS rebinding) is its own origin, and only the name gives it away."""
+    hosts = headers.get_all("Host") or [] if headers is not None else []
+    return (private_peer(peer_of(client_address)) and not _passed_on(headers)
+            and len(hosts) == 1 and bool(hosts[0].strip()) and host_allowed(hosts[0], names))
+
+
+def may_edit(client_address, headers, api_key: str, names=()) -> bool:
+    """Whether a client that passed the API key check may change the config file: whoever has the key and, where there is
+    none, only this machine and its private network."""
+    return bool(api_key) or not _elsewhere(client_address, headers) or on_private_network(client_address, headers, names)
+
+
+def may_save(client_address, headers, api_key: str, names=()) -> bool:
+    """may_edit(), for a request that changes something: only from the server's own page."""
+    return own_page(headers) and may_edit(client_address, headers, api_key, names)
 
 
 def on_this_machine(client_address, headers) -> bool:

@@ -98,10 +98,11 @@ the file, and nothing is written until you press Save there.
 - **What Salty can't change:** who may use the server (API keys, hosts, CORS, image access), programs, files that get written
   over, and debug or diagnostic flags: the flags marked `by_hand` in `data/flags.toml`. He tells you where to set those
   yourself. An API key's value is hidden from him too.
-- **Who can apply a change:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. Without one, only
-  a browser on the server's own machine: from another device, through a reverse proxy or from a container's host, the card
-  shows the lines to paste instead. A proxy on the same machine that hides itself (no forwarding header, the Host rewritten)
-  looks local to a client that forges its Origin: give a server behind a proxy an API key.
+- **Who can apply a change:** the server's own page only. With an [API key](configuration/index.md#server), whoever has the key. **Without one,
+  everybody on the same private network can change these settings**, from a browser that opens the server by its address or a
+  name it answers to. From a public address or through a reverse proxy the card shows the lines to paste instead. A proxy, a
+  port forward or a container network that hides the real client makes a visitor from the internet look like one of the
+  network: give a server that is reachable from outside an API key.
 - **No config file, or one the server cannot write:** the card shows what to add to the command line or the file.
 
 The page calls `POST /api/salty/propose` (`target`, `changes` or `remove`; writes nothing) and `POST /api/salty/save` (the same and the

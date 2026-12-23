@@ -193,12 +193,12 @@ def page_routes(router, shared):
                 raise ValueError("remove: true or false")
             if not own_page(self.headers):
                 return self._json(403, {"error": {"message": "the config can be changed only from the server's own page"}})
-            local = may_save(self.client_address, self.headers, shared.api_key)
+            local = may_save(self.client_address, self.headers, shared.api_key, shared.host_names)
             if not save:
                 return self._json(200, editor.propose(target, changes, local, remove))
             if not local:
                 return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
-                                                             "browser on the server's own machine"}})
+                                                             "browser on the server's own machine or its private network"}})
             if router.registering:                       # the start still reads the file for its models
                 return self._json(503, {"error": {"message": "the server is still starting: save again in a moment"}})
             try:
@@ -226,7 +226,7 @@ def page_routes(router, shared):
             if not own_page(self.headers):
                 return self._json(403, {"error": {"message": "the config is shown only to the server's own page"}})
             here = on_this_machine(self.client_address, self.headers)
-            local = may_save(self.client_address, self.headers, shared.api_key)
+            local = may_save(self.client_address, self.headers, shared.api_key, shared.host_names)
             if what == "read":
                 return self._json(200, editor.read(req.get("revision"), local))
             if what == "check" and "target" in req:
@@ -238,7 +238,7 @@ def page_routes(router, shared):
                 return self._json(200, editor.merge(req.get("base"), req.get("text"), req.get("picks"), local, change))
             if not local:
                 return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
-                                                             "browser on the server's own machine"}})
+                                                             "browser on the server's own machine or its private network"}})
             if router.registering:                       # the start still reads the file for its models
                 return self._json(503, {"error": {"message": "the server is still starting: save again in a moment"}})
             try:

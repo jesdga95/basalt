@@ -218,11 +218,23 @@ class Routes(unittest.TestCase):
         shared.config_text = ConfigText(shared.config_editor)
         code, mine = self.post("/api/config/read", {})
         self.assertEqual((code, mine["why"]), (200, ""))
-        code, far = self.post("/api/config/read", {}, peer="192.168.1.20")
-        self.assertEqual((code, far["why"], "s3cret" in json.dumps(far)), (200, "remote", False))
+        code, far = self.post("/api/config/read", {}, peer="8.8.8.8")
+        self.assertEqual((code, far["why"], "//" in far["text"], "s3cret" in json.dumps(far)), (200, "remote", False, False))
+        # the private network edits as the machine itself, but for the by_hand settings; it reads the comments, never a secret
+        lan = {"peer": "192.168.1.20", "Host": "192.168.1.5:8080", "Origin": "http://192.168.1.5:8080"}
+        self.path.write_text(TEXT)
+        near = self.post("/api/config/read", {}, **lan)[1]
+        self.assertEqual((near["why"], "//" in near["text"], "s3cret" in json.dumps(near)), ("", True, False))
+        for old, new, key in (('"port": 8080', '"port": 8080, "host": "0.0.0.0"', "host"), ('"alias": "a"', '"vision-exe": "/bin/x"', "vision-exe")):
+            body = {"text": near["text"].replace(old, new), "revision": near["revision"]}
+            self.assertIn(key, [p.get("by_hand") for p in self.post("/api/config/check", body, **lan)[1]["problems"]])
+            self.assertEqual(self.post("/api/config/save", body, **lan)[0], 400)
+        self.assertEqual(self.path.read_text(), TEXT)
+        self.assertEqual(self.post("/api/config/save", {"text": near["text"].replace("8080", "8081"), "revision": near["revision"]}, **lan)[0], 200)
+        self.path.write_text(test_salty_api.CONFIG)
         self.assertEqual(self.post("/api/config/read", {}, drop=("Origin",))[0], 403)
         body = {"text": mine["text"].replace("fp8", "int8"), "revision": mine["revision"]}
-        self.assertEqual(self.post("/api/config/save", body, peer="192.168.1.20")[0], 403)
+        self.assertEqual(self.post("/api/config/save", body, peer="8.8.8.8")[0], 403)
         self.assertEqual(self.post("/api/config/save", body)[0], 200)
         self.assertEqual(self.post("/api/config/save", body)[0], 409)
         code, got = self.post("/api/config/merge", {"base": mine["text"], "text": mine["text"].replace('"a"', '"b"')})
