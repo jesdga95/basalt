@@ -9,6 +9,7 @@
 // warps 8..15; a 32-warp block splits all four chains across four physical warps per logical warp (wp = 8 c + w). All
 // variants (mx_mmvq_stage, mx_mmvq_cpasync_stage, pair, grouped, rows) replay the exact same tree, so every output is
 // bitwise identical across warp counts, row block sizes, load widths, and column counts.
+#include "basalt/kernels/cuda_launch.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
@@ -32,67 +33,9 @@ __host__ __device__ constexpr int64_t row_bytes(int n_in) {
     return TY == 46 ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
 }
 
-int stream_device(cudaStream_t stream) {
-    int dev = -1;
-#if CUDART_VERSION >= 12080
-    if (stream != nullptr && stream != cudaStreamLegacy && stream != cudaStreamPerThread) {
-        // cudaStreamGetDevice is disallowed on a capturing stream (even under Relaxed mode) and invalidates the
-        // capture; fall through to cudaGetDevice while capturing.
-        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-        const cudaError_t ce = cudaStreamIsCapturing(stream, &cap);
-        if (ce == cudaSuccess && cap == cudaStreamCaptureStatusNone) {
-            if (cudaStreamGetDevice(stream, &dev) != cudaSuccess) {
-                (void) cudaGetLastError();
-                dev = -1;
-            }
-        } else if (ce != cudaSuccess) {
-            (void) cudaGetLastError();
-        }
-    }
-#else
-    (void) stream;
-#endif
-    if (dev < 0 && cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return -1;
-    }
-    return (dev >= 0 && dev < 64) ? dev : -1;
-}
+using MxDeviceInfo = cuda_launch::DeviceAttrs;
 
-struct MxDeviceInfo {
-    int sms = 0;
-    bool integrated = false;
-};
-
-MxDeviceInfo device_info(cudaStream_t stream) {
-    static std::atomic<int> known_sms[64];
-    static std::atomic<int> known_integ[64];
-    const int dev = stream_device(stream);
-    if (dev < 0) return {};
-    int sv = known_sms[dev].load(std::memory_order_acquire);
-    if (sv == 0) {
-        int sms = 0;
-        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess && sms > 0) {
-            sv = sms;
-        } else {
-            (void) cudaGetLastError();
-            sv = -1;
-        }
-        known_sms[dev].store(sv, std::memory_order_release);
-    }
-    int iv = known_integ[dev].load(std::memory_order_acquire);
-    if (iv == 0) {
-        int integ = 0;
-        if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess) {
-            iv = integ != 0 ? 1 : -1;
-        } else {
-            (void) cudaGetLastError();
-            iv = -1;
-        }
-        known_integ[dev].store(iv, std::memory_order_release);
-    }
-    return {sv > 0 ? sv : 0, iv > 0};
-}
+MxDeviceInfo device_info(cudaStream_t stream) { return cuda_launch::device_attrs(stream); }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
