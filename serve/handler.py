@@ -29,7 +29,7 @@ from serve.service import Service
 from serve.util.ui_state import stream_state
 from serve.handler_body import HTTP_HEAD_S, BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes, json_bytes
-from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
+from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, PRIVATE_PAGE_ROUTES, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
