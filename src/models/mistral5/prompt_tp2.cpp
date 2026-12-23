@@ -880,6 +880,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
         return true;
     };
 
+    // The indexer split's rendezvous counts start at 0 for this pass on both ranks (the last pass has joined).
+    for (int r = 0; r < 2; ++r) tp_->idx_met[r].store(0, std::memory_order_relaxed), tp_->rk[r].idx_meets = 0;
     const bool ok = core::run_tp_prompt_pair(
         stop_fn,
         [&](std::function<void()> fn) { m_.tp_worker().launch(std::move(fn)); },
