@@ -721,6 +721,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const reader = r.body.getReader(), dec = new TextDecoder();
       const feed = chatFrames(d => {
         if (!d) return;
+        if (d.error) throw new Error(d.error.message);       // a failure after the headers: the status was already 200
         if (d.usage) usage = d.usage;
         if (d.timings) timings = d.timings;
         const ch = d.choices && d.choices[0];
