@@ -20,6 +20,7 @@ static void test_scalars() {
     CHECK(i && ok(i, "-12") && ok(i, "0") && !pre(i, "1.") && !pre(i, "01"));
     auto f = build(R"({"type":"number"})");
     CHECK(f && ok(f, "1.5e-3") && ok(f, "-0.25") && !pre(f, "1,5"));
+    CHECK(f && ok(f, "1e-05") && ok(f, "2.5E+08") && !ok(f, "1e-") && !pre(f, "01"));
     auto s = build(R"({"type":"string"})");
     CHECK(s && ok(s, "\"a b\\n\\u00e9\"") && !pre(s, "\"a\nb") && !pre(s, "a"));
     auto sl = build(R"({"type":"string","minLength":2,"maxLength":3})");
@@ -78,8 +79,12 @@ static void test_ref() {
     // a recursive reference
     auto tree = build(R"({"$ref":"#/definitions/node","definitions":{"node":{"type":"object","properties":{"v":{"type":"integer"},"kids":{"type":"array","items":{"$ref":"#/definitions/node"}}},"required":["v"]}}})");
     CHECK(tree && ok(tree, R"({"v":1,"kids":[{"v":2},{"v":3,"kids":[{"v":4}]}]})") && !pre(tree, R"({"v":1,"kids":[{"kids")"));
+    // "#" is the document itself, "#name" an anchor
+    auto root = build(R"({"type":"object","properties":{"v":{"type":"integer"},"kids":{"type":"array","items":{"$ref":"#"}}},"required":["v"]})");
+    CHECK(root && ok(root, R"({"v":1,"kids":[{"v":2},{"v":3,"kids":[{"v":4}]}]})") && !pre(root, R"({"v":1,"kids":[{"kids")"));
     std::string err;
     CHECK(json_schema_to_gbnf(R"({"$ref":"#/nope"})", err).empty() && !err.empty());
+    CHECK(json_schema_to_gbnf(R"({"type":"object","properties":{"a":{"$ref":"#name"}}})", err).empty() && !err.empty());
     CHECK(json_schema_to_gbnf("{", err).empty());
 }
 
@@ -278,21 +283,25 @@ static void test_text_unions() {
         if (!g) continue;
         CHECK(!pre(g, head + "notes/x.txt"));
     }
-    // Shared text/JSON separator: multiline text and the declared objects both work. A leading '{' is
-    // reserved for the object grammar; brace-leading strings can still use their quoted representation.
+    // Shared text/JSON separator: multiline text and the declared objects both work. '{' followed by '"' or '}'
+    // (whitespace aside) selects the object grammar; strings starting that way can still use their quoted form.
     auto either = tool(R"({"anyOf":[{"type":"string"},{"oneOf":[{"type":"object","properties":{"type":{"const":"stop"},"reason":{"type":"string"}},"required":["type","reason"],"additionalProperties":false},{"type":"object","properties":{"type":{"const":"approve"}},"required":["type"],"additionalProperties":false}]}]})");
     CHECK(either);
     if (either) {
         for (const char* value : {"intro\n\n## heading", "  <b>hello</b>\nworld", "true", "42", "null", "[1]", "",
-                                  "\"{text}\"", "text with {braces}"})
+                                  "\"{text}\"", "text with {braces}", "{", "{draft} update", "{ label}", "{{name}}",
+                                  "{ and } are\nbraces", " \n{\n<b>", "{</param", "{</parameter>\nb"})
             CHECK(call_ok(either, head + value + tail));
         CHECK(call_ok(either, head + R"({"type":"stop","reason":"x"})" + tail));
         CHECK(call_ok(either, head + R"({"type":"approve"})" + tail));
-        CHECK(!call_ok(either, head + R"({"type":"bogus"})" + tail));
-        CHECK(!call_ok(either, head + " \n" + R"({"type":"bogus"})" + tail));
-        CHECK(!call_ok(either, head + R"({"type":"stop"})" + tail));
-        CHECK(!call_ok(either, head + R"({"type":"approve")" + tail));
+        for (const char* value : {"{ \t}", "{ \n\"type\":\"bogus\"}", R"({"type":"bogus"})",
+                                  " \n" R"({"type":"bogus"})", R"({"type":"stop"})", R"({"type":"approve")",
+                                  R"({"type")", R"({"\u0074ype":"bogus"})"})
+            CHECK(!call_ok(either, head + value + tail));
         CHECK(!pre(either, head + "a</parameter>\n<parameter=q>"));
+        CHECK(!pre(either, head + "{draft}</parameter>\n<parameter=q>"));
+        CHECK(!pre(either, head + "{</parameter>\n<parameter=q>"));
+        CHECK(!pre(either, head + "{\n</parameter>\n<parameter=q>"));
     }
     auto object_ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/obj"}]}},
         "required":["p"],"$defs":{"obj":{"type":"object","properties":{"a":{"type":"string"}},"required":["a"],"additionalProperties":false}}}}])",
@@ -368,6 +377,14 @@ static void test_request() {
     auto named = grammar_from_request(R"({"kind":"tools","tool_choice":{"type":"function","function":{"name":"pong"}},"tools":[{"type":"function","function":{"name":"ping"}},{"type":"function","function":{"name":"pong"}}]})", err);
     GrammarState n(named.grammar, named.triggers);
     CHECK(named.grammar && !n.allows("<tool_call>\n<function=ping>") && n.allows("<tool_call>\n<function=pong>"));
+    const std::string call = "<tool_call>\n<function=pong>\n</function>\n</tool_call>";
+    const char* pong = R"("tools":[{"type":"function","function":{"name":"pong","parameters":{"type":"object","properties":{}}}}]})";
+    auto many = grammar_from_request(std::string(R"({"kind":"tools","tool_choice":"auto",)") + pong, err);
+    auto solo = grammar_from_request(std::string(R"({"kind":"tools","tool_choice":"auto","parallel":false,)") + pong, err);
+    GrammarState m2(many.grammar, many.triggers), s2(solo.grammar, solo.triggers);
+    CHECK(many.grammar && solo.grammar && m2.accept(call + "\n" + call) && m2.accepting());   // parallel_tool_calls false: one call
+    CHECK(many.triggers.once == false && solo.triggers.once);
+    CHECK(s2.accept(call) && s2.active() && s2.accepting() && !s2.allows("<tool_call>"));   // a second call has no trigger to start it
     auto none = grammar_from_request(R"({"kind":"tools","tool_choice":"none","tools":[{"type":"function","function":{"name":"ping"}}]})", err);
     CHECK(!none.grammar && err.empty());
     auto js = grammar_from_request(R"({"kind":"json_schema","schema":{"type":"object","properties":{"a":{"type":"boolean"}},"required":["a"]}})", err);
@@ -421,12 +438,12 @@ static void test_control_escapes() {
         CHECK(ok(g, head + R"({"input":"hello world","k":"c"})" + "\n</parameter>\n</function>\n</tool_call>"));
         CHECK(!pre(g, head + R"({"input":"bad|pipe")"));   // the pattern excludes |
     }
-    // a schema pattern naming raw control points directly
+    // a schema pattern naming raw control points directly: the value matches only the JSON escape form
     auto p = build(R"({"type":"string","pattern":"^[A\u0000]+$"})");
     CHECK(p);
     if (p) {
         const std::string nul = std::string(1, '\0');
-        CHECK(ok(p, "\"" + nul + "A\"") && ok(p, "\"A\"") && !pre(p, "\"x\""));
+        CHECK(ok(p, "\"\\u0000A\"") && ok(p, "\"A\"") && !ok(p, "\"" + nul + "A\"") && !pre(p, "\"x\""));
     }
     // Grammar::parse says what a raw NUL is instead of "unexpected end of input"
     err.clear();
@@ -549,7 +566,7 @@ static void test_schema_regressions() {
         CHECK(esc && ok(esc, "\"foo.\"") && ok(esc, "\"foo...\"") && !ok(esc, "\"foo.foo.\"") && !ok(esc, "\"foo\""));
 
         auto qt = build(R"({"type":"string","pattern":"^a\"+$"})");
-        CHECK(qt && ok(qt, "\"a\"\"") && ok(qt, "\"a\"\"\"") && !ok(qt, "\"a\"a\"\""));
+        CHECK(qt && ok(qt, "\"a\\\"\"") && ok(qt, "\"a\\\"\\\"\"") && !ok(qt, "\"a\"\"") && !ok(qt, "\"a\\\"a\""));
 
         auto lp = build(R"({"type":"string","pattern":"^a+?$"})");
         CHECK(lp && ok(lp, "\"a\"") && ok(lp, "\"aaa\"") && !ok(lp, "\"\""));
@@ -855,7 +872,7 @@ static void test_schema_regressions() {
             err.clear();
             CHECK(json_schema_to_gbnf(bad_ref, err).empty() && !err.empty());
         }
-        // RFC 6901 unescaping in schema.cpp deref() (tool parameter $ref to key with '/' and '~')
+        // RFC 6901 unescaping in schema_tool_params.cpp deref() (tool parameter $ref to key with '/' and '~')
         std::string dg = tool_call_gbnf(R"([{
             "name": "f",
             "parameters": {
@@ -909,13 +926,30 @@ static void test_required_text_or_object() {
     const std::string flag = "<parameter=flag>\ntrue\n</parameter>\n";
     const std::string tail = "</function>\n</tool_call>";
     auto par = [](const std::string& v) { return "<parameter=p>\n" + v + "\n</parameter>\n"; };
-    for (const std::string& v : {std::string("a\n</parameter>\nb"), std::string(R"({"type":"stop"})")}) {
+    for (const std::string& v : {std::string("a\n</parameter>\nb"), std::string("{"), std::string("{draft} update"),
+                                 std::string("{ label}"), std::string("{{name}}"), std::string(R"({"type":"stop"})")}) {
         CHECK(call_ok(g, head + par(v) + flag + tail));
         CHECK(call_ok(g, head + flag + par(v) + tail));
     }
-    const std::string bad = par(" \n" + std::string(R"({"type":"bogus"})"));
-    CHECK(!call_ok(g, head + bad + flag + tail));
-    CHECK(!call_ok(g, head + flag + bad + tail));
+    for (const std::string& v : {std::string(" \n") + R"({"type":"bogus"})",
+                                 std::string("{ \t}"), std::string("{ \n\"type\":\"bogus\"}")}) {
+        CHECK(!call_ok(g, head + par(v) + flag + tail));
+        CHECK(!call_ok(g, head + flag + par(v) + tail));
+    }
+    CHECK(!call_ok(g, head + par("{\n</parameter>") + flag + tail));
+    CHECK(!pre(g, head + "<parameter=p>\n{\n</parameter>\n</pre>"));
+    CHECK(call_ok(g, head + flag + par("{\n</parameter>") + tail));
+    // Non-Qwen shared-opener form (add_free_text KMP path): brace-led text passes while closing tag and bogus objects fail.
+    ToolForm saved = tool_form(), kf = saved;
+    kf.param_close = "</parameter>";
+    set_tool_form(kf);
+    auto kg = Grammar::parse(tool_call_gbnf(R"([{"name":"f","parameters":{"type":"object","properties":{"p":{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"stop"}},"required":["type"],"additionalProperties":false}]}},"required":["p"]}}])",
+                                            ToolGrammarOptions{}, err), err);
+    set_tool_form(saved);
+    auto kcall = [&](const std::string& v) { return head + "<parameter=p>\n" + v + "</parameter>" + tail; };
+    CHECK(kg && call_ok(kg, kcall("{")) && call_ok(kg, kcall("{draft} update")) && call_ok(kg, kcall("{{name}}")) &&
+          call_ok(kg, kcall(R"({"type":"stop"})")) && !call_ok(kg, kcall("{ \t}")) &&
+          !call_ok(kg, kcall("{ \n\"type\":\"bogus\"}")) && !call_ok(kg, kcall("{</parameter>")));
 }
 
 }  // namespace grammar_schema_test
@@ -933,13 +967,17 @@ int run_grammar_schema_test() {
     test_ref();
     test_tools();
     test_ernie55_tool_form();
+    test_message_per_call_form();
+    test_answer_header_form();
     test_shared_block_tool_form();
     test_text_unions();
     test_bare_type_unions();
     test_union_parameters();
     test_open_parameters();
+    test_empty_invoke_close();
     test_optional_after_undeclared();
     test_control_escapes();
+    test_pattern_shorthand_classes();
     test_multibyte_text_end();
     test_boolean_schemas();
     test_schema_regressions();

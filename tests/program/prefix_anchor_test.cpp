@@ -42,6 +42,14 @@ int64_t cover(const Ids& prompt, const Ids& held, bool respell = true) {
 }  // namespace
 
 int run_prefix_anchor_test() {
+    {
+        const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 6, 4, 5};
+        int64_t shared = -1;
+        const auto m = meet_held(prompt.data(), 5, held.data(), 4, true, bytes, &shared);
+        check(!m.held && shared == 2, "a refused continuation still reports its shared ID prefix");
+        meet_held(prompt.data(), 5, nullptr, 0, true, bytes, &shared);
+        check(shared == 0, "empty history clears the shared length");
+    }
     {   // the model wrote a, b; the prompt reads ab: the slot's ids stand for the prompt's
         const Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3, 4, 5, 6};
         const HeldMeet m = meet(prompt, held);
@@ -226,11 +234,14 @@ int run_prefix_anchor_test() {
         HeldMeet best;
         int64_t cap = 0;
         const HeldMeet live{101, 100, false}, parked{102, 100, false};
-        check(respell_offer(live, 262125, 10, 262144, false, -1, best, cap), "live spelling fits");
-        check(!respell_offer(parked, 262125, 10, 262144, false, -1, best, cap) && best.held == 101 && cap == 10,
+        check(respell_offer(live, 262125, 10, 262144, false, -1, 262135, best, cap), "live spelling fits");
+        check(!respell_offer(parked, 262125, 10, 262144, false, -1, 262135, best, cap) && best.held == 101 && cap == 10,
               "over-cap parked spelling leaves the qualified live spelling");
-        check(respell_offer(parked, 262125, 10, 262145, false, -1, best, cap) && best.held == 102 && cap == 10,
+        check(respell_offer(parked, 262125, 10, 262145, false, -1, 262135, best, cap) && best.held == 102 && cap == 10,
               "the longer spelling wins when it fits");
+        const HeldMeet over{103, 100, false};   // grown 262128, one past the backed cells; the context leaves it room
+        check(!respell_offer(over, 262125, 10, 262200, false, -1, 262127, best, cap) && best.held == 102,
+              "a respell past the backed cells leaves the qualified one");
     }
     return failures == 0 ? 0 : 1;
 }

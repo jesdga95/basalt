@@ -86,14 +86,9 @@ class GlmParser:
 
     def _commit(self, out: list) -> None:
         """Close the current argument: a string stays as written, anything else the schema's type reads it as."""
-        text = "".join(self._raw_parts).strip("\n")
-        if frontend._string_object_union(self.schema):
+        text = "".join(self._raw_parts)
+        if isinstance(self.schema, dict) and self.schema:
             value = frontend._decode_param(text, self.schema)
-        elif self.schema and self.schema.get("type") != "string":
-            try:
-                value = json.loads(text)
-            except ValueError:
-                value = text                      # the model wrote a number or object the schema type cannot parse
         else:
             value = text
         self.args[self.key] = value
@@ -155,7 +150,8 @@ class GlmParser:
                 out.append(Event("content", buf[:upto]))
                 self.buf = buf[upto:]
             return False
-        call, think = buf.find(CALL), buf.find(THINK)
+        call = buf.find(CALL) if self.props else -1         # no tools offered: a call is text as written
+        think = buf.find(THINK)
         if think >= 0 and (call < 0 or think < call):
             self._emit(out, think)                                # buf now starts at the opener
             self.buf = self.buf[len(THINK):]
@@ -265,7 +261,10 @@ class GlmParser:
         while self.state == "call" and self._call(out):
             pass
         if self.state == "call":
-            self.call, self.args, self.key, self._raw_parts = None, {}, "", []
+            if self.stream_tools and self.call is not None and not self.first:
+                out.append(Event("tool_args", "}", call=self.call))
+            self.call, self.args, self.key, self.schema, self._raw_parts, self.first = None, {}, "", None, [], True
+            self.buf = ""
             self.state = "content"
         if self.buf:
             self._emit(out, len(self.buf))

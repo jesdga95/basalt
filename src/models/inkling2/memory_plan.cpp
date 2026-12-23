@@ -306,6 +306,10 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     }
     p.host.experts = p.experts_total - on_card;
     for (const auto& [l, e] : spill.ram) p.host.expert_bytes += stride[(size_t) l];
+    if (p.why.empty() && ask.host_available && p.host.expert_bytes > ask.host_available)
+        p.why = "inkling2: spilled experts need " + std::to_string(p.host.expert_bytes >> 20) +
+                " MiB of page-locked RAM but only " + std::to_string(ask.host_available >> 20) +
+                " MiB of physical memory are available";
 }
 
 }  // namespace basalt::models::inkling2

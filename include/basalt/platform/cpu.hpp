@@ -22,6 +22,7 @@ struct CpuTopology {
     int p_cores = 0;                ///< Physical performance cores
     int p_threads = 0;              ///< Total logical threads on performance cores
     int e_cores = 0;                ///< Efficient cores
+    int low_power_cores = 0;        ///< Low-power efficient cores, where the kernel tells them from the efficient ones
     std::vector<int> worker_cores;  ///< Ordered CPU IDs, one per physical core unless the affinity adds siblings
     int host_core = -1;             ///< Logical core reserved for host thread
 };
@@ -45,8 +46,9 @@ CpuInfo cpu_info();
 std::string arm_cpu_name(const std::string& cpuinfo);
 
 /// The logical processors that share each last-level (L3) cache, one group per cache in the OS's order: an AMD CCD, or an
-/// Intel die. Processors are named as above. Empty when the OS does not say.
-std::vector<std::vector<int>> cpu_l3_groups();
+/// Intel die. On Linux, `respect_affinity` restricts the groups to processors allowed for the calling thread.
+/// Empty when the OS does not provide the requested information.
+std::vector<std::vector<int>> cpu_l3_groups(bool respect_affinity = false);
 
 namespace detail {
 
@@ -65,6 +67,23 @@ struct CpuIdentity {
 /// matched on its (package, core) pair, against the pairs of the processors matched that way: a kernel that numbers
 /// `core` per cluster repeats one pair across distinct cores, which is why a read sibling list outranks the pair.
 std::vector<int> core_owners(const std::vector<CpuIdentity>& cpus);
+
+/// Which processors are performance cores: on a hybrid processor those whose capacity lies above `split`. `listed`: the
+/// capacities stand for the kernel's CPU lists, and kLowPower is a low-power efficient core.
+struct CoreClasses {
+    static constexpr long kPerformance = 1024, kEfficient = 512, kLowPower = 256;
+    bool hybrid = false;
+    bool listed = false;
+    long split = 0;
+};
+
+/// The core classes of `cpus` by their capacities (cpu_capacity, not positive where the OS gives none). `core` and `atom`
+/// mark the CPU lists an x86 kernel gives for a hybrid processor's performance and efficient cores (empty: none given).
+/// Those replace the capacities, a CPU in neither list being a low-power efficient core: by capacity alone the efficient
+/// cores can lie nearer to the performance cores than to the low-power ones. Where `cpus` holds two of the three classes,
+/// as under a restricted affinity mask, the slower one is the slow class.
+CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capacity, const std::vector<char>& core,
+                         const std::vector<char>& atom);
 
 }  // namespace detail
 

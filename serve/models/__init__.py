@@ -24,6 +24,10 @@ class Dialect:
     reasoning_close = ""                    # closes thinking the model left open, or that repeats one token
     reasoning_wrap_up = ""                  # closes thinking that reached its budget: a short wrap-up, then the close
     answer_lead = ""                        # opens the next block after reasoning_close when no tool call is forced
+
+    def answer_lead_for(self, tools) -> str:
+        """What opens the answer after a forced thinking close (`answer_lead` by default; may vary with `tools`)."""
+        return self.answer_lead
     reasoning_ban = ""                      # token text banned via logit_bias after a forced close so thinking cannot reopen
     forced_call_ends_reply = False          # a named tool_choice ends the reply after its one call
     nothink_lead = ""                       # text between a no-thinking prompt and a forced call's opening
@@ -34,15 +38,28 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     video_max_tokens = 0                    # one video's merged tokens when --video-max-tokens is not given (0: the server's)
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
+    vision_layers_key = ""                  # metadata for encoders stored with the text tensors instead of vision/mmproj
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
+    closes_message_for_call = False         # a reply of messages: a forced call after an open text message first closes it
     grammar_bans_thinking = False           # thinking off: a request's grammar is told, so its think tag never opens
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
+    terse_block = False                     # the template has the Qwen Sharp terse block switch (`terse`)
     none_effort = False                     # the template has a `none` level that still opens a short thinking block
+    late_system = False                     # a system message after the first keeps its role (else it is sent as the user's)
+    capped_finish = False                   # the parser's finish() takes `capped`: the token cap ended the output
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
+
+    def control_mark(self, tag: str) -> str:
+        """The mark the Detokenizer writes for `tag`, one of `marked_controls`."""
+        return frontend.LITERAL_TAGS[tag]
+
+    def openai_to_messages(self, req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+        """Parse Chat Completions input for both generation and /apply-template."""
+        return frontend.openai_to_messages(req, self.late_system)
 
     def template_kwargs(self, kwargs: dict) -> dict:
         """The frontend's template kwargs as this model's template names them: `preserve_reasoning` (keep earlier
@@ -52,6 +69,16 @@ class Dialect:
         out = dict(kwargs)
         out["preserve_thinking"] = out.pop("preserve_reasoning")
         return out
+
+    def format_kwargs(self, response_format) -> dict:
+        """Template kwargs for a request's JSON response format (the chat path's shape; None for text): none, unless
+        the model's prompt states the schema."""
+        return {}
+
+    def session_date(self) -> tuple[str, str] | None:
+        """(template kwarg name, today's formatted date), or None when the template writes no clock-dependent text.
+        The handler pins today's date per session for the named kwarg, so a conversation's prefix survives midnight."""
+        return None
 
     def effort_level(self, level):
         """The frontend's reasoning level (low, medium, high, max or a number) as this model's template takes it."""
@@ -77,6 +104,10 @@ class Dialect:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""
         raise NotImplementedError
+
+    def image_ids(self, tok, pad: int, rows: int) -> list[int]:
+        """The prompt ids for one picture in place of its pad: by default its run of `rows` pads."""
+        return [pad] * rows
 
     def video_text(self, times: list[float], rows: int) -> str:
         """The prompt text for a video in place of video_marker: per two-frame group its time (seconds) and its run of
@@ -107,6 +138,12 @@ def dialect_for(arch: str | None, template: str | None = None, protocol: str | N
     if arch in ("hy4flash", "hy_v4_flash"):
         from serve.models.hy4flash import Hy4Flash
         return Hy4Flash()
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
+    if arch == "museglimmer":
+        from serve.models.museglimmer import MuseGlimmer
+        return MuseGlimmer()
     if arch == "inkling2":
         from serve.models.inkling2 import Inkling2
         return Inkling2()

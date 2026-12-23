@@ -90,6 +90,8 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
                   cache.bytes() <= one * 2 && cache.best(b, {}, true).tokens == 3 &&
                   cache.best(a, {}, true).tokens == 0 && cache.best(std::vector<int64_t>{5, 6, 7}, {}, true).tokens == 2,
               "over the budget the oldest budgeted park leaves first, the idle slot's kept");
+        check(cache.evictions() == 1 && cache.dropped() == 0,
+              "spilling hands the evicted park to the tier below: an eviction, not a loss");
         cache.put_slot(image({7, 7, 7}), 1);
         check(cache.slot_size() == 2 && cache.bytes() <= one * 2 && cache.evictions() == 2,
               "a slot park over the budget sheds the oldest budgeted park, the slot's kept");
@@ -754,6 +756,11 @@ void conversation_cache_slot_cases(const std::vector<int64_t>& a, const std::vec
         check(cache.put(kv_image({1, 2}, 64 << 10)) && cache.locked_bytes() == 0,
               "a refused lock still parks the image pageable");
         check(zero_calls == 1, "a refused lock stops asking after the first 0-byte refusal");
+        check(cache.lock_skipped_bytes() == (128 << 10),
+              "a refused lock still accounts for the remaining ranges skipped in that park");
+        const auto lf = cache.put_slot(kv_image({3, 4}, 64 << 10), 1);
+        check(lf.locked == 0 && lf.skipped == (128 << 10) && cache.lock_skipped_bytes() == (256 << 10),
+              "put_slot reports every skipped byte after a 0-byte lock refusal");
     }
     {   // untiered prefault credits recyclable 16 MiB segments already held by the sole parked slot
         constexpr size_t seg = ConversationBuffer::segment_bytes;

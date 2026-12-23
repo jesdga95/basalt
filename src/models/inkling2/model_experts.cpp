@@ -14,6 +14,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/pooled_kv.hpp"
+#include "basalt/core/ram_load.hpp"
 #include "basalt/core/start_refusal.hpp"
 #include "basalt/core/mapped_table.hpp"
 #include "basalt/core/vmm.hpp"
@@ -134,9 +135,17 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             host_at[(size_t) l] = host;
             host += (uint64_t) spill_.n_spill[(size_t) l] * layers_[(size_t) l].expert_stride;
         }
-        if (cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable) != cudaSuccess)
-            return fail("cannot pin " + std::to_string(host >> 20) + " MiB of RAM for the experts that leave the card" +
-                        platform::commit_headroom_note());
+        const auto status = cudaHostAlloc((void**) &spill_host_, host, cudaHostAllocPortable);
+        if (status != cudaSuccess) {
+            std::string why = "cannot pin " + std::to_string(host >> 20) +
+                              " MiB of RAM for the experts that leave the card: " + cudaGetErrorString(status);
+            uint64_t limit = 0;
+            std::string note;
+            if (core::host_pin_budget(limit, note))
+                why += ". Estimated pin budget " + std::to_string(limit >> 20) + " MiB (" + note + ")";
+            return fail(why + ". All spilled experts need page-locked RAM. Free VRAM to reduce the spill or "
+                        "use a smaller pack. Page file space cannot back pinned pages" + platform::commit_headroom_note());
+        }
         std::memset(spill_host_, 0, host);
         for (uint64_t at = 0; at < spill_.staging; at += gran) {
             const unsigned long long h = core::vmm::create(gran);

@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -84,6 +85,28 @@ int main() {
     for (uint8_t b : again) zero = zero && b == 0;
     check(zero, "bytes backed again after a trim are zero");
     check(!a.ensure(a.capacity() + 1, 0, err), "an ensure past the range is refused");
+    // A trim inside the tail extent retains that extent; trimming back to the grow boundary returns all chunks of the grow.
+    a.trim(step * 6 - gran);
+    check(a.backed() == step * 6, "trim inside a tail extent retains that extent");
+    a.trim(step * 3);
+    check(a.backed() == step * 3, "trim at the grow boundary returns it");
+    {   // a large single-shot grow (e.g. a slot's first prompt of 150k+ tokens) must still trim cleanly when a shorter
+        // prompt arrives, both with default step_granules and with PooledKv's step_granules=1
+        ElasticArray big;
+        check(big.open(gran * 32, err, 1), "open single-granule array for single-shot grow + partial trim");
+        check(big.ensure(gran * 24, 0, err) && big.backed() == gran * 24, "single-shot grow backs 24 granules");
+        std::vector<uint8_t> keep(gran * 4);
+        for (uint64_t i = 0; i < keep.size(); ++i) keep[i] = pattern(i + 19);
+        check(cudaMemcpy(big.data(), keep.data(), keep.size(), cudaMemcpyHostToDevice) == cudaSuccess, "write retained prefix");
+        big.trim(gran * 4);
+        check(big.backed() == gran * 4, "partial trim after single-shot grow releases tail extents");
+        check(read(big, 0, gran * 4) == keep, "partial trim preserves retained prefix bytes");
+        check(big.ensure(gran * 12, 0, err) && big.backed() == gran * 12, "regrow after single-shot partial trim succeeds");
+        const std::vector<uint8_t> regrown = read(big, gran * 4, gran * 12);
+        bool regrown_zero = !regrown.empty();
+        for (uint8_t b : regrown) regrown_zero = regrown_zero && b == 0;
+        check(regrown_zero, "regrown bytes after single-shot partial trim are zero");
+    }
     // with a KV floor held: the pages come from the reservoir (free VRAM does not move below the floor), are zeroed again on
     // reuse, and a trim gives them back to the floor first
     {
@@ -123,6 +146,99 @@ int main() {
         bool zeroed = !z.empty();
         for (uint8_t x : z) zeroed = zeroed && x == 0;
         check(zeroed, "reused pages are zeroed again");
+    }
+    // Copy-on-write shared immutable prefix granules: dual-VA multi-mapping, zero extra physical VRAM, boundary-preserving
+    // privatization, sole-owner RW flip, and KvReservoir refcount lifecycle.
+    {
+        using basalt::core::KvReservoir;
+        const auto free_mib = [] { size_t f = 0, t = 0; cudaMemGetInfo(&f, &t); return (int64_t) (f >> 20); };
+        ElasticArray src, dst;
+        check(src.open(gran * 8, err, 1, true) && dst.open(gran * 8, err, 1, true), "COW: open source and destination arrays");
+        check(src.ensure(gran * 4, 0, err) && src.backed() == gran * 4, "COW: back 4 granules on source");
+        std::vector<uint8_t> init(gran * 4);
+        for (uint64_t i = 0; i < init.size(); ++i) init[i] = pattern(i + 17);
+        check(cudaMemcpy(src.data(), init.data(), init.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "COW: write pattern into source");
+
+        // Share 3 complete granules strictly inside prefix (3*gran + 12345 rounds down to 3*gran)
+        const int64_t f_before = free_mib();
+        const uint64_t shared = dst.share_prefix_from(src, gran * 3 + 12345, err);
+        check(shared == gran * 3 && err.empty(), "COW: share_prefix_from shares complete granules inside prefix");
+        check(dst.backed() == gran * 3 && dst.read_only_end() == gran * 3 && src.read_only_end() == gran * 3,
+              "COW: both arrays track shared read-only prefix end");
+        check(src.data() != dst.data(), "COW: source and destination keep distinct virtual addresses");
+        check(std::llabs(free_mib() - f_before) <= 8, "COW: sharing prefix allocates zero new physical VRAM");
+        check(src.shared_bytes() == gran * 3 && dst.shared_bytes() == gran * 3, "COW: shared_bytes matches");
+        check(src.reclaimable(0) == gran && dst.reclaimable(0) == 0,
+              "COW: reclaimable excludes still-shared granules");
+        check(src.shared_prefix_with(dst, gran * 4) == gran * 3, "COW: shared_prefix_with matches shared granules");
+        {
+            std::unordered_set<unsigned long long> seen;
+            const uint64_t u_src = src.unique_bytes(seen);
+            const uint64_t u_dst = dst.unique_bytes(seen);
+            check(u_src == gran * 4 && u_dst == 0, "COW: unique_bytes deduplicates shared physical handles");
+        }
+        check(read(dst, 0, gran * 3) == std::vector<uint8_t>(init.begin(), init.begin() + (ptrdiff_t) (gran * 3)),
+              "COW: destination reads bit-identical bytes via shared physical pages");
+
+        // Back private tail granule on destination past shared prefix and write to it; source stays untouched
+        check(dst.ensure(gran * 4, 0, err) && dst.backed() == gran * 4, "COW: grow private tail past shared prefix");
+        check(dst.privatize_from(gran * 3, 0, err), "COW: privatize_from at read_only_end is O(1) no-op");
+        std::vector<uint8_t> tail(gran, 0xA5);
+        check(cudaMemcpy(dst.data() + gran * 3, tail.data(), gran, cudaMemcpyHostToDevice) == cudaSuccess,
+              "COW: write private tail granule on destination");
+        check(read(src, gran * 3, gran * 4) == std::vector<uint8_t>(init.begin() + (ptrdiff_t) (gran * 3), init.end()),
+              "COW: writing destination tail leaves source tail untouched");
+
+        // Full-granule COW privatization in the middle of granule 1 (offset = gran + 4096)
+        const uint64_t cut = gran + 4096;
+        check(dst.privatize_bytes(cut) == gran * 2, "COW: privatize_bytes reports the 2 shared granules to clone");
+        check(dst.privatize_from(cut, 0, err), "COW: privatize_from mid-granule succeeds");
+        check(dst.privatize_bytes(cut) == 0, "COW: privatize_bytes is 0 after privatizing");
+        check(dst.read_only_end() == gran && dst.shared_bytes() == gran,
+              "COW: granule 0 remains shared while granules 1..2 become private");
+        check(read(dst, gran, gran * 3) == std::vector<uint8_t>(init.begin() + (ptrdiff_t) gran, init.begin() + (ptrdiff_t) (gran * 3)),
+              "COW: entire boundary and subsequent granules stay bit-identical before mutation");
+        std::vector<uint8_t> mutate(gran, 0x3C);
+        check(cudaMemcpy(dst.data() + cut, mutate.data(), gran - 4096, cudaMemcpyHostToDevice) == cudaSuccess,
+              "COW: privatized boundary granule is writable");
+        check(read(dst, gran, cut) == std::vector<uint8_t>(init.begin() + (ptrdiff_t) gran, init.begin() + (ptrdiff_t) cut),
+              "COW: bytes before cut on boundary granule stay intact after writing at cut");
+        check(read(src, 0, gran * 4) == init, "COW: source bytes remain 100% untouched after destination COW write");
+
+        // Sole-owner zero-copy RW flip after source trims granule 0
+        src.trim(0);
+        check(dst.reclaimable(0) == gran * 4, "COW: reclaimable includes sole-owner granule after peer trims");
+        check(src.backed() == 0 && dst.shared_bytes() == 0 && dst.read_only_end() == gran && dst.privatize_bytes(0) == 0,
+              "COW: trimming source drops shared count to 1 while destination keeps granule 0 (0 COW bytes needed)");
+        const int64_t f_flip = free_mib();
+        check(dst.privatize_from(0, 0, err) && dst.read_only_end() == 0,
+              "COW: sole-owner privatize flips read-only page back to writable");
+        check(std::llabs(free_mib() - f_flip) <= 8, "COW: sole-owner flip allocates zero new VRAM");
+        check(read(dst, 0, gran) == std::vector<uint8_t>(init.begin(), init.begin() + (ptrdiff_t) gran),
+              "COW: sole-owner flip preserves all bytes");
+        std::vector<uint8_t> overwrite(4096, 0x7E);
+        check(cudaMemcpy(dst.data(), overwrite.data(), overwrite.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+              "COW: flipped granule 0 is writable");
+
+        // KvReservoir refcount lifecycle with shared prefix pages
+        KvReservoir res;
+        ElasticArray r1, r2;
+        check(res.hold(6 * gran, gran, basalt::core::vmm_page_source(), err), "COW reservoir: hold 6-page floor");
+        check(r1.open(gran * 8, err, 1, true) && r2.open(gran * 8, err, 1, true), "COW reservoir: open arrays");
+        check(r1.ensure(gran * 4, 0, err, nullptr, &res) && res.free_pages() == 2,
+              "COW reservoir: r1 takes 4 pages from floor");
+        check(cudaMemcpy(r1.data(), init.data(), gran * 4, cudaMemcpyHostToDevice) == cudaSuccess,
+              "COW reservoir: write r1");
+        check(r2.share_prefix_from(r1, gran * 3, err) == gran * 3 && res.free_pages() == 2 && res.owned_pages() == 6,
+              "COW reservoir: sharing 3 pages consumes zero reservoir pages");
+        r1.trim(0, &res);
+        check(res.free_pages() == 3, "COW reservoir: trimming r1 returns only its 1 private page while 3 stay shared");
+        check(read(r2, 0, gran * 3) == std::vector<uint8_t>(init.begin(), init.begin() + (ptrdiff_t) (gran * 3)),
+              "COW reservoir: r2 still reads bit-identical bytes after r1 trims");
+        r2.trim(0, &res);
+        check(res.free_pages() == 6 && res.owned_pages() == 6,
+              "COW reservoir: trimming last sharer returns all 3 shared pages to the floor");
     }
     // a page source that creates `left` pages, then fails as a card out of memory does
     int left = 0;
@@ -167,6 +283,43 @@ int main() {
         check(pk.growth(6) == 4 * gran, "growth counts from what is backed");
         pk.trim(0, shared);
         check(pk.backing() == 0 && shared.pool.free() == kBudget && shared.reservoir.owned_pages() == 0, "trim(0) gives everything back");
+    }
+    {   // PooledKv::fits_after: two sessions over one pool (fixed state + unmapped reservation + cells)
+        basalt::core::SharedKvPool shared;
+        shared.pool.set_budget(10 * gran);
+        basalt::core::PooledKv a, b;
+        check(a.add(gran, 16, err) != nullptr && a.add_fixed(gran, err) != nullptr, "session a");
+        check(b.add(gran, 16, err) != nullptr && b.add_fixed(gran, err) != nullptr, "session b");
+        a.set_unmapped(gran);
+        b.set_unmapped(gran);
+        bool refused = false;
+        // a holds 4 cells + 1 fixed + 1 unmapped = 6 granules (4 free)
+        check(a.back(4, shared, nullptr, refused, err) && a.pool_held() == 6 * gran, "a backs 6 granules");
+        check(b.pool_held() == 0 && shared.pool.free() == 4 * gran, "b holds nothing, 4 granules free");
+        // b needs 2 cells + 1 fixed + 1 unmapped = 4 granules: fits now (-1, not pool-limited)
+        check(b.fits_after(2, shared, a) == -1, "b already fits in free room");
+        // b needs 5 cells + 1 fixed + 1 unmapped = 7 granules: refused beside a, fits once a leaves (4 + 6 = 10 >= 7)
+        check(!b.back(5, shared, nullptr, refused, err) && refused, "b refused beside a");
+        check(b.fits_after(5, shared, a) == 1, "b fits once a leaves");
+        // b needs 9 cells + 1 fixed + 1 unmapped = 11 granules: still short even once a leaves (10 < 11)
+        check(b.fits_after(9, shared, a) == 0, "b still short even after a leaves");
+        a.trim(0, shared);
+        check(a.pool_held() == 0 && shared.pool.free() == 10 * gran, "a leaves pool");
+        check(b.back(5, shared, nullptr, refused, err), "b backs after a leaves");
+        b.trim(0, shared);
+    }
+    {   // ElasticArray::reclaimable(keep) matches what trim(keep) actually releases
+        ElasticArray e;
+        check(e.open(gran * 8, err, 1) && e.ensure(gran * 2, 0, err) && e.ensure(gran * 5, 0, err) && e.backed() == 5 * gran,
+              "open two extents totaling 5 granules");
+        check(e.reclaimable(0) == 5 * gran, "reclaimable(0) is full backing");
+        check(e.reclaimable(2 * gran) == 3 * gran, "reclaimable(2 granules) leaves the first extent");
+        check(e.reclaimable(5 * gran) == 0, "reclaimable(backed) is 0");
+        const uint64_t before = e.backed();
+        e.trim(2 * gran);
+        check(before - e.backed() == 3 * gran && e.reclaimable(2 * gran) == 0, "trim(2 granules) matches reclaimable");
+        e.trim(0);
+        check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
     }
     check(cudaGetLastError() == cudaSuccess, "no sticky error");
     std::printf(fails == 0 ? "elastic_array_test: ok\n" : "elastic_array_test: %d failures\n", fails);

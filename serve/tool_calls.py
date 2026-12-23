@@ -209,7 +209,7 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
 
 
 def _is_string_choice_union(schema: dict) -> bool:
-    """Match schema.cpp's finite string choices that can be written as raw tool text."""
+    """Match schema_tool_params.cpp's finite string choices that can be written as raw tool text."""
     forms = schema.keys() & {"oneOf", "anyOf"}
     if len(forms) != 1 or schema.keys() - {"oneOf", "anyOf", "title", "description"}:
         return False
@@ -234,7 +234,7 @@ def _is_string_choice_union(schema: dict) -> bool:
 
 
 def _is_bare_type_union(schema: dict) -> tuple[bool, bool]:
-    """Match schema.cpp's bare_type_union(): a oneOf/anyOf union whose branches carry only type/title/description
+    """Match schema_tool_params.cpp's bare_type_union(): a oneOf/anyOf union whose branches carry only type/title/description
     and include "string", returning (True, null) like the type list it spells."""
     forms = schema.keys() & {"oneOf", "anyOf"}
     if len(forms) != 1 or any(k in schema for k in ("type", "enum", "const", "properties", "items", "allOf")):
@@ -310,10 +310,16 @@ def _decode_param(value: str, schema) -> object:
     return decoded
 
 
+def _starts_json_object(value: str) -> bool:
+    """Whether a parameter value begins a JSON object (`{` followed by `"` or `}`, whitespace aside)."""
+    s = value.lstrip(" \t\r\n")
+    return s.startswith("{") and s[1:].lstrip(" \t\r\n")[:1] in ('"', "}")
+
+
 def _may_reopen(schema, value: str) -> bool:
     """Text may contain a repeated parameter tag; a JSON object may not."""
     return (schema is None or _text_kinds(schema)[0]
-            or _string_object_union(schema) and not value.lstrip(" \t\r\n").startswith("{"))
+            or _string_object_union(schema) and not _starts_json_object(value))
 
 
 def _deref(root: dict, schema):
@@ -327,7 +333,7 @@ def _deref(root: dict, schema):
         cur = root
         for part in ref[2:].split("/"):
             if isinstance(cur, dict):
-                cur = cur.get(part)
+                cur = cur.get(part.replace("~1", "/").replace("~0", "~"))
             elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
                 cur = cur[int(part)]
             else:
@@ -369,11 +375,17 @@ def _string_object_union(schema) -> bool:
 
 
 def _resolve_mixed_parameter(root, schema):
-    """Resolve nested refs for mixed-parameter decoding, retaining the union's structure."""
+    """Resolve refs where the grammar writes text or a string-or-object union, retaining the union's structure."""
     mixed, types = _object_text_types(root, schema)
     if types == {"string", "object"} and not _text_kinds(mixed)[0]:
         return mixed
-    return schema
+    for k in ("oneOf", "anyOf", "allOf"):
+        if isinstance(mixed, dict) and isinstance(mixed.get(k), list):
+            branches = [_deref(root, b) for b in mixed[k]]
+            # The grammar reads string choices as text only where the union spells them itself, not through a ref.
+            if not any(isinstance(b, dict) and ("enum" in b or "const" in b) for b in branches):
+                mixed = dict(mixed, **{k: branches})
+    return mixed if _text_kinds(mixed)[0] else schema
 
 
 def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
@@ -393,9 +405,13 @@ def _tool_properties(tool: dict | None) -> dict:
     """A tool's parameter schemas by name. Parameters sent as a union ({"properties": {}, "oneOf": [...]}) take the
     properties of every variant, string enums united, as the tool-call grammar does."""
     params = (tool or {}).get("parameters") or {}
-    props = params.get("properties") if isinstance(params, dict) else None
-    if props or not isinstance(params, dict):
-        return {k: _resolve_mixed_parameter(params, v) for k, v in (props or {}).items()}
+    if not isinstance(params, dict):
+        return {}
+    props = params.get("properties")
+    if isinstance(props, dict) and props:
+        return {k: _resolve_mixed_parameter(params, v) for k, v in props.items()}
+    if props is not None and not isinstance(props, dict):
+        return {}
     variants = []
     for k in ("oneOf", "anyOf"):
         for alt in params.get(k) if isinstance(params.get(k), list) else []:
@@ -417,7 +433,9 @@ def _tool_properties(tool: dict | None) -> dict:
                 merged[name] = {"anyOf": cur["anyOf"] + ([value] if value not in cur["anyOf"] else [])}
             else:
                 merged[name] = {"anyOf": [cur, value]}
-    return {k: _resolve_mixed_parameter(params, v) for k, v in merged.items()}
+    # The grammar's flattened variants keep the definitions but not the union: a ref into it is any JSON value there.
+    root = {k: params[k] for k in ("$defs", "definitions") if k in params}
+    return {k: _resolve_mixed_parameter(root, v) for k, v in merged.items()}
 
 
 def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:

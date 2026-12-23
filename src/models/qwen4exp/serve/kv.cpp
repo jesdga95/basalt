@@ -9,6 +9,7 @@
 
 #include <optional>
 #include <thread>
+#include <unordered_set>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -28,21 +29,22 @@ void Engine::repro_prompt_note(const basalt::core::ExpertCache* cache, uint64_t 
 }
 
 int64_t Engine::tracked_kv_vram(int side) const {
+    std::unordered_set<unsigned long long> seen;
     if (side > 0) {   // a layer split's stage: what its own card maps after the start (no solo sets or drafter rings there)
         const size_t k = (size_t) side;
         const auto& st = *stages[k - 1];
-        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(st.ss);
+        uint64_t bytes = (uint64_t) st.cache.mapped_bytes() + basalt::core::session_kv_unique_mapped_bytes(st.ss, seen);
         if (k < bslot_ss.size())
             for (const auto& slot : bslot_ss[k])
-                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+                if (slot.get() != &st.ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
         bytes += st.ver.batch_graph_charge() + st.ver_b.batch_graph_charge();
         if (stage_repro_prompt_bytes_) bytes += stage_repro_prompt_bytes_[k - 1].load();
         return (int64_t) bytes + pool_floor_free(side);   // (a held floor's free pages are device memory too)
     }
-    uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_mapped_bytes(ss);
+    uint64_t bytes = (uint64_t) xcache.mapped_bytes() + basalt::core::session_kv_unique_mapped_bytes(ss, seen);
     if (!bslot_ss.empty())
         for (const auto& slot : bslot_ss[0])
-            if (slot.get() != &ss) bytes += basalt::core::session_kv_mapped_bytes(*slot);
+            if (slot.get() != &ss) bytes += basalt::core::session_kv_unique_mapped_bytes(*slot, seen);
     bytes += (uint64_t) ver.solo_set_count() * kSoloGraphBytes + ver.batch_graph_charge();
     bytes += repro_prompt_bytes_.load();
     if (df_on) {
@@ -148,19 +150,24 @@ Engine::KvSide Engine::kv_side(int k) {
 // cache's tail down to the floor pay for (kv_fit's test; past it a request is refused) - and the VRAM backing them
 // adds.  -1 cells without an elastic KV.  On a layer split each side has its own figure and the ceiling is the least:
 // a conversation holds the same cells on every card.
-basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap) {
-    if (kv_floor <= 0) return {-1, 0};
+int64_t Engine::kv_spare_bytes(const KvSide& sd, int64_t floor_slots) {
     const basalt::core::OnDevice on(sd.dev);
     // signed, as kv_fit reads it: VRAM short of the reserve and the headroom comes back out of the cache's tail before
     // the tail pays for any cell
     int64_t spare = read_kv_vram_room(sd.idx, ((int64_t) o.vram_reserve_mib << 20) + pool_headroom());
     if (sd.cache->segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const int64_t floor = floor_slots >= 0 ? floor_slots : cache_floor_slots_side(sd);
         spare += gran * basalt::program::kv_cache_spare_granules(
-                            sd.cache->mapped_bytes(), gran, std::min<int64_t>(cache_floor_slots_side(sd), sd.cache->full_slots()),
+                            sd.cache->mapped_bytes(), gran, std::min<int64_t>(floor, sd.cache->full_slots()),
                             [&](int64_t keep) { return sd.cache->slots_after_shrink(keep); });
     }
-    spare = std::max<int64_t>(0, spare) + pool_floor_free(sd.idx);   // (a held KV floor's free pages back cells too)
+    return std::max<int64_t>(0, spare) + pool_floor_free(sd.idx);   // (a held KV floor's free pages back cells too)
+}
+
+basalt::program::KvCeiling Engine::kv_ceiling_side(const KvSide& sd, int64_t cap) {
+    if (kv_floor <= 0) return {-1, 0};
+    const int64_t spare = kv_spare_bytes(sd);
     // the side's sessions: its solo state, and in a pool every slot's state on that side
     basalt::core::SessionState* solo = sd.idx == 0 ? &ss : &stages[(size_t) (sd.idx - 1)]->ss;
     std::vector<basalt::core::SessionState*> sess = {solo};
@@ -307,7 +314,14 @@ bool Engine::kv_drain(std::string& e) {
     return true;
 }
 
-// the pipelined batch's second chain gives its device memory and its reserve to the KV. The pipeline stays off until a restart.
+void Engine::release_pipe_reserve() {
+    if (!pipe_reserve_held_) return;
+    o.vram_reserve_mib = std::max(0, o.vram_reserve_mib - kPipeReserveMib);
+    pipe_reserve_held_ = false;
+}
+
+// the pipelined batch's second chain gives its device memory and any remaining startup reserve to the KV.
+// The pipeline stays off until a restart.
 bool Engine::pipe_give_back(std::string& e) {
     if (!pipe_batch_on || o.diag_batch_check || pipe_gate_.entered_here()) return false;
     if (chains_[1].unkept) { give_back_due_ = true; return false; }   // round_begin gives back, with nothing in flight
@@ -330,10 +344,11 @@ bool Engine::pipe_give_back(std::string& e) {
     const double after0 = free_mib(home_dev()), after1 = free_mib(dev1);
     pipe_batch_on = stage_alt_ = pipe_ok_ = false;
     chains_[1] = Chain{};
-    o.vram_reserve_mib -= kPipeReserveMib;
+    const int released_reserve = pipe_reserve_held_ ? kPipeReserveMib : 0;
+    release_pipe_reserve();
     regrow_due_ = true;
     basalt::log::info("basalt batch", "pipe batch: off: chain B gave its VRAM to the KV (%.0f MiB cuda0, %.0f MiB cuda1, %d MiB of reserve), until a restart",
-                      after0 - before0, after1 - before1, kPipeReserveMib);
+                      after0 - before0, after1 - before1, released_reserve);
     return true;
 }
 
@@ -389,11 +404,8 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
             return host_res[(size_t) j] < 0 && !queued[(size_t) j] && (!src.complement_ready() || src.has_resident(l, ex));
         };
         const int64_t layer = i / g.n_expert;
-        // A reserve slot's unbacked occupant (whoever adaptive swaps put there) may refill its own slot
-        // unbacked from the file: it is the victim pool. Backed occupants self-refill via usable().
-        const bool self_ok = usable(i) ||
-                             (host_res[(size_t) i] < 0 && !queued[(size_t) i] && slot < src.quota_floor_slots() &&
-                              !src.has_resident(layer, i % g.n_expert));
+        // A slot's own evicted expert may refill its slot from RAM or the mapped pack (matching memory.cpp).
+        const bool self_ok = host_res[(size_t) i] < 0 && !queued[(size_t) i];
         if (self_ok && fits_slot(slot, layer, i % g.n_expert)) return i;
         // Below the victim quota's floor, only the slot's own expert may refill it: a backed
         // substitute would spend the reserve, and the reserved (unbacked) occupants cannot regrow.
@@ -405,6 +417,15 @@ bool Engine::cache_regrow_side(const KvSide& sd, std::string& e) {
             if (!usable(j) || !fits_slot(slot, layer, ex)) continue;
             const float u = gain(j);
             if (u > best) { best = u; pick = j; }
+        }
+        if (pick == kRefillDrop && src.complement_ready()) {
+            // No RAM-backed substitute exists in this layer (e.g. every expert started in VRAM): refill from the pack.
+            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                const int64_t j = layer * g.n_expert + ex;
+                if (host_res[(size_t) j] >= 0 || queued[(size_t) j] || !fits_slot(slot, layer, ex)) continue;
+                const float u = gain(j);
+                if (u > best) { best = u; pick = j; }
+            }
         }
         return pick;
     };
@@ -655,13 +676,6 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
         if (!drained) {
             if (!kv_drain(e)) return false;
             drained = true;
-            std::string ge;
-            if (pipe_give_back(ge)) {   // chain B's memory is the KV's now: the room is read again
-                driver_oom = false;
-                reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
-                room = read_kv_vram_room(sd.idx, reserve_b);
-                continue;
-            }
         }
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         auto keep_for = [&](int64_t a) {
@@ -684,6 +698,13 @@ bool Engine::kv_fit_side(const KvSide& sd, basalt::core::SessionState& s, int64_
                 }
             }
             if (best < 0) {
+                std::string ge;
+                if (pipe_give_back(ge)) {   // last resort: chain B's memory is the KV's now
+                    driver_oom = false;
+                    reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
+                    room = read_kv_vram_room(sd.idx, reserve_b);
+                    continue;
+                }
                 kv_short = true;
                 const int64_t want = min_cells > 0 && min_cells < cells ? min_cells : cells;
                 e = "elastic KV: " + std::to_string(want) + " cells of KV (+" +

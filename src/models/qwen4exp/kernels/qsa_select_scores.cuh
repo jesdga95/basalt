@@ -280,11 +280,12 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
 
 // ---- the block scores in BF16 MMA, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
 // src/ops/softmax_attention/qsa/indexer/score.cuh (indexer_score_tile): a CTA holds a tile of 32 queries' indexer
-// heads as A fragments (rows (query, head), BF16) and walks a stripe of 64-block key stages (BF16 in shared memory,
+// heads as A fragments (rows (query, head), BF16) and walks a stripe of 32-block key stages (BF16 in shared memory,
 // double-buffered through registers); relu per head, the heads summed by two shuffles. Blocks < n_bid only; the tail
 // block is block_scores_tail_kernel's.
 constexpr int BF_QT = 32;                    // queries per CTA (8 warps x 4 queries x 4 heads)
-constexpr int BF_NB = 64;                    // blocks per key stage
+constexpr int BF_NB = 32;                    // blocks per key stage
+static_assert(BF_NB == 32, "one 8-key fragment per indexer head after the exchange");
 constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (conflict-free fragment reads)
 constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
 
@@ -376,19 +377,24 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr), *reinterpret_cast<const uint32_t*>(kr + 8));
             }
         }
-        // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
+        // Four lanes spaced four apart cover one query. Each keeps one of four 8-key fragments.
+        // At each exchange the two partners keep opposite halves and send the other half.
+        // Add heads 0+1 and 2+3 before combining the pairs, as in the full reductions.
+        const bool high = (gid & 2) != 0, odd = (gid & 1) != 0;
 #pragma unroll
-        for (int n = 0; n < BF_NB / 8; ++n) {
+        for (int j = 0; j < 4; ++j) {
+            float v[2];
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float v = fmaxf(acc[n][j], 0.f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int half = j / 2;
-                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
-                if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
-                    out[qrow[half] * max_blocks + b] = v;
+            for (int pair = 0; pair < 2; ++pair) {
+                const float x = fmaxf(acc[pair * 2][j], 0.f);
+                const float y = fmaxf(acc[pair * 2 + 1][j], 0.f);
+                v[pair] = (odd ? y : x) + __shfl_xor_sync(0xffffffffu, odd ? x : y, 4);
             }
+            const float sum = (high ? v[1] : v[0]) + __shfl_xor_sync(0xffffffffu, high ? v[0] : v[1], 8);
+            const int half = j / 2;
+            const int64_t b = b0 + (gid & 3) * 8 + lid * 2 + (j & 1);
+            if (qrow[half] < nq && b < nbid[half] && b < max_blocks)
+                out[qrow[half] * max_blocks + b] = sum;
         }
         if (more) store(1 - buf);
         __syncthreads();

@@ -79,8 +79,12 @@ struct WindowRows {
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
-    // host, on the first card's: the split hand-off's staging and the drafter's feature rows on their way to it
-    float *h_handoff = nullptr, *h_coef = nullptr, *h_feat = nullptr, *h_dfeat = nullptr;
+    // host, on the first card's: the drafter's feature rows on their way to it
+    float *h_feat = nullptr, *h_dfeat = nullptr;
+    // The split hand-off's two slots, on the first card's: device memory where the head card reads it directly, else
+    // pinned. They alternate so a window's stage 1 still reads its rows while the next window's stage 0 writes its own.
+    float *hand_x[2] = {nullptr, nullptr}, *hand_coef[2] = {nullptr, nullptr};
+    int hand_next = 0;
     ~WindowRows() {
         core::OnDevice here(dev);
         for (void* p : dev_allocs) cudaFree(p);
@@ -179,6 +183,10 @@ public:
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;
     size_t cells_bytes(int64_t positions) const override;
+    bool copies_cells() const override { return m_.single_gpu() && m_.sessions() > 1; }
+    bool can_copy_cells_from(const model::ModelSession& from, int64_t positions) const override;
+    model::Result copy_cells_from(model::ModelSession& from, int64_t positions) override;
+    void cells_restored(int64_t positions);
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override;
     model::Result set_history(const int32_t* tokens, int64_t n) override;
@@ -192,11 +200,13 @@ public:
     // session_prompt.cpp
     model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid&) override;
     void images_done() override;
-    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override;
+    model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid,
+                                     const model::PrefillCallbacks&) override;
     model::Result kv_back(int64_t positions) override;
     // session_state.cpp
     void kv_trim(int64_t positions) override;
     std::string kv_pool_line() const override;
+    int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     uint64_t kv_room_wanted(int64_t) override;
     void kv_room_take() override;
     std::vector<CardKv> kv_by_card() const override;
@@ -411,8 +421,8 @@ private:
     bool peer_ = false;               // the cards can copy to each other's memory directly
     bool split_pipe_overlap_ = false; // another microbatch's stage 1 is concurrently active on card 1
     CardState cs_[2];
-    float* h_handoff_ = nullptr;      // the pinned staging of a hand-off with no link: the rows, and the FFN's pre-mix
-    float* h_coef_ = nullptr;
+    float* hand_x_ = nullptr;         // the hand-off slot of this leader's last window: the rows, and the FFN's pre-mix
+    float* hand_coef_ = nullptr;
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads

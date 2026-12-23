@@ -28,22 +28,26 @@ EXL3 packs are converted locally from ExLlamaV3's EXL3 quants and not published:
 
 ### Community STQ packs
 
-STQ-Trellis (`PAIR1`, `experts.layout` v8) packs quantize each routed expert individually between 1.50 and 4.00 bpw directly from BF16 while keeping the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) ([precision](../precision/qwen4-35b-a3b.md#stq-packs)):
+STQ-Trellis (`PAIR1`, `experts.layout` v8) packs apply Hadamard-rotated trellis coding and per-expert mixed-bitrate allocation (1.50 to 4.00 bpw) directly from BF16 — reaching quality comparable to or better than `NVFP4` at 4.00 bpw while keeping the 6–16 GB tiers close in fidelity at a smaller VRAM footprint — and retain the published pack's `dense_i8`, `head_i8`, `hc_fp8`, `IQ4_NL` PLE, DFlash 2, MTP and vision tower. Published on [Hugging Face](https://huggingface.co/florian862-art/Qwen4-35B-A3B-STQ-Basalt) (`v3` 5-tier lineup, [precision](../precision/qwen4-35b-a3b.md#stq-packs)):
 
 | Pack | Routed experts avg bpw | Experts VRAM | File size | Target GPU tier |
 |---|---:|---:|---:|---|
-| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.39 GiB | 26.56 GiB | 16 GB |
+| `Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt` | 4.00 | 15.15 GiB | 30.30 GiB | 16–24 GB+ |
+| `Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt` | 3.00 | 11.40 GiB | 26.55 GiB | 16 GB (100% VRAM) |
 | `Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt` | 2.75 | 10.46 GiB | 25.62 GiB | 12 GB |
 | `Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt` | 2.50 | 9.52 GiB | 24.68 GiB | 8 GB |
+| `Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt` | 2.00 | 7.65 GiB | 22.80 GiB | 6–8 GB |
 
-Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), host RAM stays around 11.5–13.6 GiB; `--ple-io ram` locks an additional 10.73 GiB for the n-gram table.
+Fixed non-expert VRAM overhead is about 4.5 GiB with DFlash 2 or 4.0 GiB with `--drafter mtp` before KV cache; experts that do not fit on the card stay in host RAM. With `--ple-io direct` (the default), the `10.73 GiB` n-gram table stays on NVMe (`0 GiB` extra RAM/VRAM); `--ple-io ram` locks it in host RAM.
 
-EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start):
+EXL3/STQ packs run on one GPU only (`--gpu-mode peer` and `split` are refused at start; see [precision](../precision/qwen4-35b-a3b.md#stq-packs) for fp16-scored quality numbers vs. int8 serving examples):
 
 ```sh
-bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv nvfp4 --max-context 262144 --ple-io direct --vision dynamic
-bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv nvfp4 --max-context 131072 --ple-io direct --vision dynamic
-bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv nvfp4 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-4.000bpw-24GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-3.000bpw-16GB.basalt --kv int8 --max-context 262144 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.750bpw-12GB.basalt --kv int8 --max-context 131072 --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.500bpw-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
+bin/basalt serve Qwen4-35B-A3B-STQ-2.000bpw-6GB-8GB.basalt --kv int8 --max-context 32768 --drafter mtp --ple-io direct --vision dynamic
 ```
 
 ## Architecture
@@ -58,20 +62,45 @@ layer (top-8) plus one shared expert. Partial rotary (a quarter of each head) wi
 The pack names its chat protocol (`tokenizer.chat_protocol = qwen4`), and the server renders conversations with Qwen's own
 encoder (`encoding_qwen4.py`, in `serve/models/qwen4_encoding.py`) rather than the compatibility Jinja template: tool
 schemas, tool results in their own role, and the reasoning effort (`xhigh`, `high`, `low`, `off`) in the system turn.
+The serve frontend already accepts the client effort spellings `none` and `disabled` (off), `medium` (high), and `max`,
+`maximum` and `extreme` (xhigh), and lets `enable_thinking: false` win over an effort; Qwen4 maps those onto the
+encoder's `off`, `low`, `high` and `xhigh` levels (`minimal` is thinking off, the model has no such level).
+The encoder can append the [Qwen Sharp](https://huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates) terse block
+to the last leading client system message (trimmed content, two newlines, the block), or as its own system turn after
+the effort/tools turn when none leads: `chat_template_kwargs.terse: true` asks for it, off by default; the server's
+`--terse` (config `"terse": true`) makes it the default for requests that set no `terse` switch. The Sharp card reports
+answers about 37 % shorter and thinking 21 % shorter with the block, and lists MMLU-Pro 86.3 -> 81.7 with it on.
 If the server cannot identify the Qwen4 protocol from the pack's metadata and the pack has no chat template, it reports
 that it uses the bundled compatibility template. The protocol can also be inferred from the pack's pre-tokenizer.
 With thinking on, that template defaults to `xhigh` reasoning effort; the Qwen4 encoder defaults to `high`.
 The prompt is tokenized segment by segment, as the model's tokenizer reads the encoder's output: message text is data
 (a control tag in it stays text) and no token spans two segments. Replies are read by token id, as the model's own
 parser reads them: only the control tokens `</think>`, `<tool_call>` and `</tool_call>` end the thinking or open and
-close a call, so the same characters written as ordinary text (prose about tool calling) stay text. Generation stops on
-both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are the checkpoint's `generation_config.json` (temperature
+close a call, so the same characters written as ordinary text (prose about tool calling) stay text. When the request
+offers no tools (including `tool_choice: "none"`), even a call written with control tokens stays in the reasoning or
+answer as text. With tools enabled, a call written inside the thinking runs when the thinking ends on it.
+If the thinking continues after the call, the call stays in the reasoning as text.
+Generation stops on both `<|im_end|>` and `<|endoftext|>`. Sampling defaults are
+the checkpoint's `generation_config.json` (temperature
 1.0, top-p 0.95, top-k 20); request fields win.
+
+With `reasoning_effort: "none"`, the prompt closes the thinking block. Any explanation the model writes
+afterward appears in `content`. The parser cannot tell an explanation from a quotation by its wording.
+For a separate reasoning channel, try `"low"` and validate the answer before parsing it.
 
 ## Images and video
 
-Images need `--vision dynamic` (`basalt serve` starts with vision off): the encoder borrows expert-cache slots for the size of the image it reads, so it holds no
-VRAM between images. If too few expert-cache slots are available, the encoder can first reclaim spare KV backing while preserving resident tokens and active decode windows. The encode still needs enough spare memory to fit. The same mode works on a layer split: the encoder takes its slots from the main card's cache and gives them back before a window reads, and the picture's rows go across both cards. Images take up to 16,384 merged tokens (the processor's `longest_edge`, 16,777,216 pixels), at least 64.
+Images need `--vision dynamic` (`basalt serve` starts with vision off). Each image takes 64 to 16,384 merged tokens
+(the processor's `longest_edge` is 16,777,216 pixels). The encoder releases its workspace between requests.
+
+- In [tensor mode](../configuration/gpus.md#tensor-mode) both cards keep their expert weights. The encoder allocates
+  free VRAM on the second card for each image. If the largest image would not fit at startup, a warning estimates the
+  limit in merged tokens and square pixels. Free memory can change. Use a smaller image or lower `--max-running` or
+  `--max-context` to leave more room.
+- Otherwise the encoder borrows expert-cache slots on the main card. It can reclaim spare KV backing while preserving
+  resident tokens and active decode windows. On a layer split it returns the slots before a window reads, and the
+  picture's rows go across both cards.
+
 A video takes up to 12,288 merged tokens over all its frames by default (the video processor's own budget), sampled at 2
 frames a second; `--video-max-tokens` sets another budget, up to 262,144. Qwen's long-video setting (`longest_edge`
 469,762,048, about 224k video tokens) is `--video-max-tokens 229376` with a context to hold it.
@@ -87,7 +116,7 @@ Given on the command line or in a config file ([configuration](../configuration/
 | `--max-context` | Default 8,192, up to 1,048,576. |
 | `--drafter`, `--spec` | `dflash2` (the default) or `mtp`; `--spec` default 8, `0` turns drafting off ([drafting](#drafting)). |
 | `--max-running` | The most requests that run at once, 1 to 64, default 1 (continuous batching: every slot's cells and state come from the KV pool; the batch windows are sized for N). |
-| `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, and the server's `pool` (one engine per card). One card by default. |
+| `gpu`, `gpu-mode`, `gpu-share` | Cards and what they do together: `peer` and `split` as on Flash-Next, the server's `tensor` (two cards, every layer split between them) and `pool` (one engine per card). One card by default. |
 | `--vision`, `--video-max-tokens` | Images and video ([images and video](#images-and-video)). |
 
 ```sh
@@ -103,6 +132,9 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   run. The shipped profile (`data/profiles/qwen4exp-40x256.prof`) was learned on that card.
 - **Context:** `--max-context`, default 8,192, up to 1,048,576. `--kv` default `fp16`; `int8` (recommended) or `nvfp4`. At 1,048,576 cells every expert stays in VRAM with `--kv nvfp4` (RTX 5090, NVFP4 pack).
   `--kv-resident N` keeps N cells in VRAM and the rest in pinned RAM ([KV cache formats](#kv-cache-formats)).
+  With `--kv int8`, `--kv-disk DIR` streams the remaining K/V blocks from disk instead. Set `--kv-resident N` explicitly
+  (see the [resident minimum](../configuration/index.md#context-and-kv-cache)) and run one active conversation with
+  conversation parking disabled. Split mode is unsupported. With multiple cards in peer mode, use `--no-prompt-split`.
 - **Slots:** one request runs at a time unless `--max-running N` asks for up to 64, each slot's cells and recurrent state
   from the KV pool ([running](../running.md#concurrent-requests)). Requests beyond the slots queue
   and are admitted as the pool has room. `--kv-pool N` or `full` holds that much of the pool's KV from the end of the start.
@@ -113,6 +145,8 @@ bin/basalt serve Qwen4-35B-A3B-NVFP4.basalt --kv int8 --max-context 262144 --ple
   with a layer split as on one card (on a split it sits on the main card and reads the tapped layers over mapped host memory). The server's
   `gpu-mode pool` runs one single-card engine per card, each needing room for the model and its KV cache, with `--max-running`
   per card ([GPUs](../configuration/gpus.md#request-pooling)).
+- **Tensor mode:** `gpu-mode tensor` splits every layer and every expert between two cards
+  ([GPUs](../configuration/gpus.md#tensor-mode)).
 
 On two 16 GiB RTX 5070 Ti cards at 250 W each, the stock NVFP4 pack on v0.7.2 read a 519,647-token cold prompt at
 13,389 tok/s when the worker logged `do not fit CUDA1's slots; read on CUDA0`. With more expert slots on the peer,
@@ -190,8 +224,12 @@ Decode windows run the experts on the card with 16-bit activations on the tensor
 and a peer card runs its experts on the same tiles. The experts the CPU computes, and the main card's share beside a peer or
 a layer split while experts spill, read 8-bit activations (q8_1, one scale per 32 values), which measures the same on quality
 suite v2 ([precision](../precision/qwen4-35b-a3b.md#activations)). Prompt reads of 1,024 tokens or more run them as
-FP4 products. With experts spilled, batched output is not bitwise the solo output: a row's expert can run on the card in a
-wide window and on the CPU alone ([continuous batching](../architecture/continuous.md)).
+FP4 products.
+
+Even for one greedy request, changing which experts fit in VRAM can change the text. The CPU and GPU round differently,
+so moving a selected expert can change which token wins. For [quality comparisons](../precision/quality.md), keep the
+same expert profile and `--expert-cache` size and use `--adapt-swaps 0` on a single card. With experts spilled, a wide
+batch can also run an expert on the card that would run on the CPU alone ([continuous batching](../architecture/continuous.md)).
 
 RTX 5090 at 400 W, `--kv int8`, `--ple-io ram`, `--max-context 262144`, one request at a time (`bench.sh`, the second of two runs).
 Decode, tok/s:

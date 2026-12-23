@@ -342,8 +342,17 @@ bool Prompt::narrow(bool drained) noexcept {
     chunk_ = kPromptChunk;
     recarve_ = true;
     if (c == WideClose::RestoreFailed) {
-        quiet_error("the copies a long prompt read lent did not all come back");
-        return false;
+        if (m_.wedged()) {
+            quiet_error("the copies a long prompt read lent did not all come back");
+            return false;
+        }
+        // Un-promoted copies stay in RAM and the elastic spill re-plans them; keep reading at the narrow chunk size.
+        try {
+            basalt::log::warn("basalt inkling2",
+                              "the copies a long prompt read lent did not all come back; continuing narrow");
+        } catch (...) {
+        }
+        return true;
     }
     return true;
 }

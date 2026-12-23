@@ -50,6 +50,12 @@ public:
         return f;
     }
     PreTokenizer pretokenizer() const override { return {"inkling2", pretok_inkling2, kIgnoreMerges}; }
+    // GGUF-converted packs from llama.cpp may name the o200k pre-tokenizer `gpt-4o` instead of `inkling2`.
+    std::vector<PreTokenizer> pretokenizers() const override {
+        PreTokenizer t = pretokenizer();
+        t.name = "gpt-4o";
+        return {pretokenizer(), t};
+    }
     // peer: the second card holds and computes experts the main card cannot (model.hpp peer_held); split: it runs the later layers (card_of)
     int max_slots() const override { return basalt::kernels::kWindowSegsMax; }   // segments of one batch window
     // an idle slot on the KV pool costs its counters alone

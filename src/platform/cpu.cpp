@@ -111,6 +111,31 @@ std::vector<int> core_owners(const std::vector<CpuIdentity>& cpus) {
     return owners;
 }
 
+CoreClasses core_classes(const std::vector<int>& cpus, std::vector<long>& capacity, const std::vector<char>& core,
+                         const std::vector<char>& atom) {
+    const auto has = [](const std::vector<char>& mark, int cpu) {
+        return cpu >= 0 && (size_t) cpu < mark.size() && mark[(size_t) cpu] != 0;
+    };
+    CoreClasses classes;
+    classes.listed = !core.empty() && !atom.empty();
+    if (classes.listed)
+        for (size_t i = 0; i < cpus.size(); ++i)
+            capacity[i] = has(core, cpus[i])   ? CoreClasses::kPerformance
+                          : has(atom, cpus[i]) ? CoreClasses::kEfficient
+                                               : CoreClasses::kLowPower;
+    long hi = 0, lo = 1000000;
+    for (long c : capacity) {
+        if (c <= 0) continue;
+        hi = (std::max)(hi, c);
+        lo = (std::min)(lo, c);
+    }
+    // A core class is a capacity band, not one value: cores of one class report different capacities.
+    // Cores above the midpoint of the extremes are the fast class; a gap under 10% is one class.
+    classes.hybrid = hi > 0 && (long long) hi * 10 > (long long) lo * 11;
+    classes.split = (hi + lo) / 2;
+    return classes;
+}
+
 }  // namespace detail
 
 #if defined(_WIN32)
@@ -251,7 +276,7 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<std::vector<int>> cpu_l3_groups() {
+std::vector<std::vector<int>> cpu_l3_groups(bool) {
     std::vector<std::vector<int>> groups;
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
@@ -378,7 +403,6 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
     };
     std::vector<CoreLinux> all_cpus;
     std::vector<detail::CpuIdentity> identities;
-    long max_cap = 0, min_cap = 1000000;
 
     for (int cpu : allowed) {
         CoreLinux cl;
@@ -386,10 +410,6 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         cl.pkg = topo_read(cpu, "physical_package_id");
         cl.core = topo_read(cpu, "core_id");
         cl.cap = cap_read(cpu);
-        if (cl.cap > 0) {
-            max_cap = (std::max)(max_cap, cl.cap);
-            min_cap = (std::min)(min_cap, cl.cap);
-        }
         detail::CpuIdentity id;
         id.cpu = cpu;
         id.pkg = cl.pkg;
@@ -415,40 +435,25 @@ CpuTopology detect_cpu_topology(bool skip_first, CpuAffinity affinity) {
         cl.is_sibling = cl.cpu < 0 || (size_t) cl.cpu >= owner_of.size() || !owner_of[(size_t) cl.cpu];
     }
 
-    // Where the capacities separate no classes (none published, or the same value on every CPU), an x86 hybrid
-    // processor's classes are the CPU lists of the kernel's two hybrid PMUs: cpu_core names the performance cores'
-    // CPUs, cpu_atom the efficient ones. They replace the capacities as 1024 and 512 for the rule below. A CPU in
-    // neither list gets none and counts as efficient.
-    if (!(max_cap > 0 && (long long) max_cap * 10 > (long long) min_cap * 11)) {
-        std::vector<char> in_core, in_atom;
-        if (read_cpu_list("/sys/devices/cpu_core/cpus", in_core) && read_cpu_list("/sys/devices/cpu_atom/cpus", in_atom)) {
-            const auto has = [](const std::vector<char>& mark, int cpu) {
-                return cpu >= 0 && (size_t) cpu < mark.size() && mark[(size_t) cpu] != 0;
-            };
-            max_cap = 0;
-            min_cap = 1000000;
-            for (auto& cl : all_cpus) {
-                cl.cap = has(in_core, cl.cpu) ? 1024 : has(in_atom, cl.cpu) ? 512 : 0;
-                if (cl.cap > 0) {
-                    max_cap = (std::max)(max_cap, cl.cap);
-                    min_cap = (std::min)(min_cap, cl.cap);
-                }
-            }
-        }
+    // An x86 kernel names a hybrid processor's classes in the CPU lists of its hybrid PMUs.
+    std::vector<char> in_core, in_atom;
+    if (!read_cpu_list("/sys/devices/cpu_core/cpus", in_core) || !read_cpu_list("/sys/devices/cpu_atom/cpus", in_atom)) {
+        in_core.clear();
+        in_atom.clear();
     }
-
-    // A core class is a capacity band, not one value: cores of one class report different capacities.
-    // Cores above the midpoint of the extremes are the fast class; a gap under 10% is one class.
-    const long mid_cap = (max_cap + min_cap) / 2;
-    const bool cap_gap = max_cap > 0 && (long long) max_cap * 10 > (long long) min_cap * 11;
-    topo.is_hybrid = cap_gap;
+    std::vector<long> caps;
+    for (const auto& cl : all_cpus) caps.push_back(cl.cap);
+    const detail::CoreClasses classes = detail::core_classes(allowed, caps, in_core, in_atom);
+    for (size_t i = 0; i < all_cpus.size(); ++i) all_cpus[i].cap = caps[i];
+    const long mid_cap = classes.split;
+    topo.is_hybrid = classes.hybrid;
     if (topo.is_hybrid) {
         for (const auto& cl : all_cpus) {
             if (cl.cap > mid_cap) {
                 if (!cl.is_sibling) topo.p_cores++;
                 topo.p_threads++;
-            } else {
-                if (!cl.is_sibling) topo.e_cores++;
+            } else if (!cl.is_sibling) {
+                (classes.listed && cl.cap == detail::CoreClasses::kLowPower ? topo.low_power_cores : topo.e_cores)++;
             }
         }
     } else {
@@ -530,13 +535,19 @@ CpuInfo cpu_info() {
     return info;
 }
 
-std::vector<std::vector<int>> cpu_l3_groups() {
+std::vector<std::vector<int>> cpu_l3_groups(bool respect_affinity) {
     std::vector<std::vector<int>> groups;
+    std::vector<unsigned long> allowed_mask;
+    std::vector<int> allowed;
+    if (respect_affinity && detail::get_thread_affinity(allowed_mask, &allowed) != 0) return groups;
+    const auto eligible = [&](size_t cpu) {
+        return !respect_affinity || std::binary_search(allowed.begin(), allowed.end(), (int) cpu);
+    };
     std::set<std::vector<int>> seen;
     std::vector<char> online, mark;
     if (!read_cpu_list("/sys/devices/system/cpu/online", online)) return groups;
     for (size_t c = 0; c < online.size(); ++c) {
-        if (!online[c]) continue;
+        if (!online[c] || !eligible(c)) continue;
         // the cache whose level is 3 among the CPU's index<N> entries
         for (int idx = 0; idx < 8; ++idx) {
             const std::string dir = "/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cache/index" + std::to_string(idx);
@@ -546,8 +557,8 @@ std::vector<std::vector<int>> cpu_l3_groups() {
             if (level != 3 || !read_cpu_list((dir + "/shared_cpu_list").c_str(), mark)) continue;
             std::vector<int> g;
             for (size_t k = 0; k < mark.size(); ++k)
-                if (mark[k]) g.push_back((int) k);
-            if (seen.insert(g).second) groups.push_back(std::move(g));
+                if (mark[k] && eligible(k)) g.push_back((int) k);
+            if (!g.empty() && seen.insert(g).second) groups.push_back(std::move(g));
             break;
         }
     }

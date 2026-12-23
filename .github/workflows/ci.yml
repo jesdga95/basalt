@@ -1,13 +1,23 @@
 name: ci
 
-# Pull requests run the same jobs as main, and ci-ok, the main ruleset's required check, sums them up. A pull
-# request that changes no native code (only the Python server, Python tools, pyproject.toml and uv.lock or Markdown) runs lint alone: the builds need a
-# C++/CUDA/CMake file, a test, a tool a CPU test runs, or the CI files themselves. Fork pull requests get a read-only token and no secrets (none are used).
-# No GPU is available: the engine is compiled for the runner's own architecture (sm_120 on x64, sm_121 on Arm64) and only the
-# `cpu`-labelled tests run.
+# A pull request builds what its files could break, and main builds everything. tools/ci_plan.py reads the changed files
+# and the CMake files and writes the build matrix; its header lists the rows. In short: Python, docs and UI build nothing;
+# one model's own files build that model alone on ubuntu-24.04 and windows-2022; shared C++/CUDA/CMake builds the whole
+# engine on those two, and on the two Arm64 runners too when it is a CPU kernel, platform code or CMake; ci.yml, the
+# toolchain action, the planner, cmake/models.cmake and the `full-ci` label build everything, as does every push to main,
+# the nightly run and workflow_dispatch (run it on a release commit before tagging). Everything is the four full builds and
+# each model alone on ubuntu-24.04. A draft builds nothing, and ci-ok fails on it while builds were held back, so a draft
+# that needs builds can't be merged on a green check: they run once it is marked ready. A draft whose change needs no build
+# stays green. The label is read from GitHub on each run, so it applies to every push while it is set; add it to an open pull
+# request and re-run its latest ci run. There is no `labeled` trigger: a label event would start a run that cancels the
+# running one, or leaves a newer green ci-ok behind it.
+# The quick checks (lint) must pass before any build starts; the Python tests run beside the builds. ci-ok, the main
+# ruleset's required check, passes only when the plan, the quick checks, the Python tests and every planned build passed.
+# Pull requests (forks included) get a read-only token and no secrets (none are used). No GPU is available: the engine is
+# compiled for the runner's own architecture (sm_120 on x64, sm_121 on Arm64) and only the `cpu`-labelled tests run.
 on:
-  # every pull request runs, so ci-ok always reports: the changes job turns the builds off for paths that need none
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
     paths-ignore:
@@ -22,72 +32,42 @@ on:
 permissions:
   contents: read
 
+# A new push cancels the pull request's older run. On main a running run finishes and the newest commit waits for it: a run
+# that is still waiting when another arrives is dropped, so only the newest waiting commit is tested next. A manual run has
+# a group of its own and is never dropped.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && github.run_id) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CUDA_VERSION: "13.0.2"
 
 jobs:
-  # native=true when the builds must run: always outside pull requests, else when a changed file is not one of the Python-only paths below
-  changes:
+  # the build matrix, from the changed files (tools/ci_plan.py)
+  plan:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      native: ${{ steps.files.outputs.native }}
-      models: ${{ steps.files.outputs.models }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      builds: ${{ steps.plan.outputs.builds }}
+      held: ${{ steps.plan.outputs.held }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          fetch-depth: 0
+          fetch-depth: 0   # the diff against the base needs the history
           persist-credentials: false
-      - id: files
+      # the pull request's draft state and labels are read from GitHub, so a re-run sees a label added since the push
+      - id: plan
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
           BASE: ${{ github.event.pull_request.base.sha }}
           HEAD: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          # The models come from cmake/models.cmake, so a new model needs no edit here.
-          builtin=$(sed -n 's/^set(BASALT_BUILTIN_MODELS \(.*\))$/\1/p' cmake/models.cmake)
-          [ -n "$builtin" ] || { echo "no BASALT_BUILTIN_MODELS in cmake/models.cmake" >&2; exit 1; }
-          to_json() { python3 -c 'import json,sys; print(json.dumps(sorted(set(sys.argv[1:]))))' "$@"; }
-          all_models=$(to_json $builtin)
-          if [ "$EVENT" != pull_request ]; then
-            echo "native=true" >> "$GITHUB_OUTPUT"
-            echo "models=$all_models" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          native=false
-          shared_native=false
-          touched_models=""
-          while IFS= read -r f; do
-            case "$f" in
-              tools/tokenizer.py|tools/check_benchmarks.py|tools/iq_fixture.py)
-                native=true; shared_native=true; continue ;;   # CPU tests run these
-              serve/*|tools/*.py|tools/convert/*|tools/migrations/*|tools/quality_suite/*|pyproject.toml|uv.lock|*.md|docs/*) continue ;;
-              .github/workflows/review.yml|.github/workflows/community*.yml|.github/workflows/pr-labels.yml|.github/workflows/ui-screenshot.yml|.github/workflows/close-inactive.yml) continue ;;
-            esac
-            native=true
-            owner=""
-            for m in $builtin; do
-              case "$f" in
-                src/models/$m/*|include/basalt/models/$m/*|tests/models/$m/*|tests/data/$m/*|data/bench/$m/*) owner=$m ;;
-              esac
-            done
-            if [ -n "$owner" ]; then touched_models="$touched_models $owner"; else shared_native=true; fi
-          done < <(git diff --no-renames --name-only "$BASE...$HEAD")
-          if [ "$native" = false ]; then
-            models='[]'
-          elif [ "$shared_native" = true ] || [ -z "$touched_models" ]; then
-            models="$all_models"
-          else
-            models=$(to_json $touched_models)
-          fi
-          echo "native=$native" | tee -a "$GITHUB_OUTPUT"
-          echo "models=$models" | tee -a "$GITHUB_OUTPUT"
+        run: python3 tools/ci_plan.py plan --event "$EVENT" --repo "$REPO" --pr "$PR" --base "$BASE" --head "$HEAD"
 
+  # the quick checks: no build starts before they pass
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -95,6 +75,10 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+      - name: Workflow files
+        uses: docker://rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
+        with:
+          args: -color
       - name: Platform boundary
         run: tools/check_platform_boundary.sh
       - name: Engine log lines
@@ -103,6 +87,24 @@ jobs:
         run: tools/check_cu_includes.sh
       - name: File length
         run: python3 tools/check_file_lines.py
+      # every release entry after the cutoff: its Summary line, the required sections, and an index row with the same summary
+      - name: Changelog entries
+        run: python3 tools/check_changelog.py
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      # data/flags.toml declares every flag; a file written from it that was edited by hand or is older than it fails here
+      - name: Flag table
+        run: python tools/flags/gen.py --check
+
+  # the Python and web tests (about five minutes), beside the builds
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -111,34 +113,33 @@ jobs:
         env:
           UV_PROJECT_ENVIRONMENT: ${{ env.pythonLocation }}
         run: python -m pip install uv==0.12.19 && uv sync --locked --inexact --group test
-      # data/flags.toml declares every flag; a file written from it that was edited by hand or is older than it fails here
-      - name: Flag table
-        run: python tools/flags/gen.py --check
-      - name: Server tests
-        run: python -m pytest serve/tests -n auto --dist worksteal -q
+      - name: Python tests
+        run: python -m pytest -n auto --dist worksteal -q
+      # each xdist worker writes its threads' stacks to a file when it has run for 10 minutes (conftest.py)
+      - name: Stuck worker stacks
+        if: failure() || cancelled()
+        run: |
+          for f in "${TMPDIR:-/tmp}"/basalt-pytest-stacks/*.stacks; do
+            [ -s "$f" ] && { echo "== $f"; cat "$f"; }
+          done
+          true
       - name: Web UI tests
-        run: node serve/tests/test_web_logs.cjs
-      - name: Tool tests
-        run: python -m pytest tools/test_bench_flags.py tools/test_bench_fixtures.py tools/test_check_file_lines.py tools/test_flag_table.py tools/test_serve_launcher.py tools/test_tokenizer.py tools/test_community_gate.py tools/test_community_sync.py tools/test_llm_review.py tools/test_tools_fixes.py tools/test_iq_fixture.py tools/test_model_metadata.py tools/test_model_registry.py tools/test_release_manifest.py tools/quality_suite/test_score.py -n auto --dist worksteal -q
-      - name: Converter tests
-        run: python -m unittest discover -s tools/convert -p "test_*.py"
-      - name: Migration tests
-        run: python -m unittest discover -s tools/migrations -p "test_*.py"
+        run: |
+          node serve/tests/test_web_logs.cjs
+          node serve/tests/test_web_monitor.cjs
+          node serve/tests/test_web_config.cjs
 
-  build-test:
-    needs: changes
-    if: needs.changes.outputs.native == 'true'
+  # One job for every build of the plan: the whole engine ('all') or one model alone (-DBASALT_MODELS). Every build
+  # configures, builds and tests alike, and restores the full build's compiler cache; only a full build on main saves one.
+  build:
+    name: build (${{ matrix.name }})
+    needs: [plan, lint]
+    if: needs.plan.outputs.builds == 'true'
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-          - os: ubuntu-24.04-arm     # the Arm64 build is the DGX Spark's (12.1, NEON)
-          - os: windows-2022
-          - os: windows-11-arm       # Windows on Arm: CUDA's windows-arm64 packages begin at 13.4.1
-            cuda_version: "13.5.0"
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 240
+    timeout-minutes: ${{ matrix.models == 'all' && 240 || 120 }}
     defaults:
       run:
         shell: bash
@@ -150,7 +151,8 @@ jobs:
       - uses: ./.github/actions/toolchain
         with:
           cuda-version: ${{ matrix.cuda_version || env.CUDA_VERSION }}
-          cache-key: ${{ matrix.os }}
+          cache-key: ${{ matrix.cache_key }}
+          save: ${{ matrix.save }}
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -166,11 +168,12 @@ jobs:
       - name: Configure
         env:
           WERROR: ${{ runner.os == 'Linux' && 'ON' || 'OFF' }}
+          MODELS: ${{ matrix.models }}
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
           -DWERROR="$WERROR"
-          -DBASALT_MODELS=all
+          -DBASALT_MODELS="$MODELS"
           -DBUILD_TESTING=ON
           -DCMAKE_CUDA_ARCHITECTURES=${{ runner.arch == 'ARM64' && '121' || '120' }}
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
@@ -201,6 +204,12 @@ jobs:
         if: runner.arch == 'X64'
         run: python tools/check_isa_isolation.py build
 
+      # Linux only for now: the baseline is keyed by demangled names, whose
+      # stability across the MSVC build is unverified (see check_spills.py).
+      - name: Kernel stack frames within baseline
+        if: runner.os == 'Linux'
+        run: python tools/check_spills.py build
+
       - name: CPU tests
         run: |
           mkdir -p build/tmp
@@ -211,67 +220,37 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-logs-${{ matrix.os }}
+          name: test-logs-${{ matrix.os }}-${{ matrix.models }}
           path: build/Testing/Temporary/
           if-no-files-found: ignore
 
-  # A build of one model compiles and tests none of the others (-DBASALT_MODELS).
-  build-single-model:
-    needs: changes
-    if: needs.changes.outputs.native == 'true' && needs.changes.outputs.models != '[]'
-    strategy:
-      fail-fast: false
-      matrix:
-        model: ${{ fromJSON(needs.changes.outputs.models) }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 240
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          persist-credentials: false
-
-      - uses: ./.github/actions/toolchain
-        with:
-          cuda-version: ${{ env.CUDA_VERSION }}
-          # its own cache: a one-model build holds a subset of a full build's objects
-          cache-key: single-${{ matrix.model }}-ubuntu-24.04
-
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: "3.12"
-
-      - name: Configure
-        run: >
-          cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
-          -DWERROR=ON
-          -DBUILD_TESTING=ON
-          -DBASALT_MODELS=${{ matrix.model }}
-          -DCMAKE_CUDA_ARCHITECTURES=120
-          -DCMAKE_C_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
-
-      - name: Build
-        run: cmake --build build -j "$(nproc)" -- -k 0
-
-      - name: CPU tests
-        run: |
-          mkdir -p build/tmp
-          export TEMP="$PWD/build/tmp" TMP="$PWD/build/tmp" TMPDIR="$PWD/build/tmp"
-          ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
-
-  # the one required check of the main ruleset: every job above passed or was skipped
+  # the one required check of the main ruleset: the plan, the quick checks and the Python tests passed, no build was held
+  # back for a draft, and every build the plan asked for passed (a skipped build counts only when the plan asked for none)
   ci-ok:
     if: always()
-    needs: [changes, lint, build-test, build-single-model]
+    needs: [plan, lint, tests, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:
-      - name: every CI job passed or was skipped
+      - name: every planned job passed
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          PLAN: ${{ needs.plan.result }}
+          LINT: ${{ needs.lint.result }}
+          TESTS: ${{ needs.tests.result }}
+          BUILD: ${{ needs.build.result }}
+          PLANNED: ${{ needs.plan.outputs.builds }}
+          HELD: ${{ needs.plan.outputs.held }}
         run: |
-          for r in $RESULTS; do
-            case "$r" in success|skipped) ;; *) echo "a CI job ended $r" >&2; exit 1 ;; esac
+          fail=0
+          for pair in "plan=$PLAN" "lint=$LINT" "tests=$TESTS"; do
+            [ "${pair#*=}" = success ] || { echo "${pair%%=*} ended ${pair#*=}" >&2; fail=1; }
           done
+          if [ "$HELD" != false ]; then
+            echo "draft: its builds run once it is marked ready" >&2
+            fail=1
+          fi
+          case "$PLANNED:$BUILD" in
+            true:success | false:skipped) ;;
+            *) echo "builds planned: '$PLANNED', build ended: $BUILD" >&2; fail=1 ;;
+          esac
+          exit $fail

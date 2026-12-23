@@ -3,6 +3,7 @@
 #pragma once
 
 #include "basalt/core/conversation_buffer.hpp"
+#include "basalt/core/conversation_budget.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -503,6 +504,7 @@ public:
     /// the caller shed either kind.  Retained K/V is excluded (the RAM-shed contract).
     size_t evictable_bytes() const { return bytes_; }
     size_t evictions() const { return evictions_; }
+    size_t dropped() const { return dropped_; }   // of the evictions: those destroyed on the spot, not handed down
     /// Accounted bytes of destroyed parks and retained buffers since the last call, excluding recycled segments
     /// and images moved to the disk tier. A nonzero figure tells the serve path to release its free heap.
     size_t take_freed() { const size_t f = freed_; freed_ = 0; return f; }
@@ -688,8 +690,8 @@ public:
     bool drop_untiered_park(size_t recycle_limit = 0) {
         if (enabled() || spill_ || entries_.size() != 1 || slot_count_ != 1) return false;
         SavedConversation gone = take(0);
-        drop_image(gone, recycle_limit, /*replace_pool=*/false);
-        ++evictions_;
+        drop_image(gone, recycle_limit, /*replace_pool=*/false);   // its replacement takes the room: the park is gone
+        ++evictions_; ++dropped_;
         return true;
     }
 
@@ -701,15 +703,17 @@ public:
         return std::nullopt;
     }
 
-    // Reserve before allocating a snapshot. held is an incoming image removed
-    // with take() but still alive during the exchange; count it against RAM too.
+    /// Whether the budgeted tier could take an image of `incoming` bytes beside `held` at all,
+    /// eviction aside.
+    bool holds(size_t incoming, size_t held = 0, size_t warm_credit = 0) const {
+        return budget_holds(enabled(), budget_, prefault_bytes(), incoming, held, warm_credit);
+    }
+
+    // Reserve before allocating a snapshot. held (an image still alive after take()) counts against RAM too.
     // Every parked conversation counts toward the budget, idle slots' included: over it, the oldest leaves
     // first across both kinds (the budgeted ones before the slots'), to the tier below when spilling.
     bool make_room(size_t incoming, size_t held = 0, size_t warm_credit = 0) {
-        const size_t warm = prefault_bytes();
-        const size_t extra = warm - std::min(warm, warm_credit);
-        if (extra > SIZE_MAX - held) return false;
-        held += extra;
+        held = budget_room_held(held, warm_credit, prefault_bytes());   // saturates; the budget test below refuses the overflow
         if (!enabled() || held > budget_ || incoming > budget_ - held) return false;
         // Retained K/V is optional active storage: dropped FIRST, before any parked conversation is evicted (the
         // RAM-shed contract). Eviction then runs on the same currency admission uses - accounted_bytes(), retained
@@ -731,10 +735,7 @@ public:
     /// Whether the RAM tier could hold this slot image after evicting other parks. Warm bytes used by the capture
     /// are already counted as part of the image.
     bool can_fit_slot(size_t incoming, size_t warm_credit = 0) const {
-        if (!enabled()) return true;
-        const size_t warm = prefault_bytes();
-        const size_t extra = warm - std::min(warm, warm_credit);
-        return incoming <= budget_ && extra <= budget_ - incoming;
+        return !enabled() || holds(incoming, 0, warm_credit);
     }
 
     /// An idle batch slot's conversation, out of VRAM: kept up to `keep` slots when the cache is disabled (the caller
@@ -908,8 +909,7 @@ private:
             const size_t cap = cap_of_ ? cap_of_() : 0;   // what the tier may hold locked, as the machine stands
             bool refused = false;
             each_kv_range(e, [&](const void* p, size_t n) {
-                if (refused) return;
-                if (locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
+                if (refused || locked_ >= cap) { skipped_ += n; img.skipped += n; return; }
                 const size_t ask = std::min(n, cap - locked_);
                 const size_t bytes = range_lock_->lock(p, ask);
                 skipped_ += n - bytes;
@@ -970,7 +970,7 @@ private:
         entries_.erase(entries_.begin() + (std::ptrdiff_t) pick);
         forget(gone);
         if (spill_) spilled_.push_back(std::move(gone));
-        else drop_image(gone, recycle_limit);
+        else { drop_image(gone, recycle_limit); ++dropped_; }   // nowhere below: the park is lost, not moved
         ++evictions_;
         return true;
     }
@@ -981,7 +981,7 @@ private:
         const double mib = (double) e.bytes() / (1024.0 * 1024.0);
         return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
     }
-    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0, freed_ = 0;
+    size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, dropped_ = 0, superseded_ = 0, freed_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
     const HostRangeLock* range_lock_ = nullptr;   // parks K/V out of the OS's reach while it stays parked
     std::function<size_t()> cap_of_;              // the most bytes held locked at once, read at each park
