@@ -24,6 +24,18 @@ CONTROL_BODY_MAX = 64 << 10                 # the body limit for control routes 
 # What this server offers beyond the OpenAI, Anthropic and llama.cpp APIs, listed under /props "basalt"
 CAPABILITIES = ["answer_now", "logprobs", "documents"]
 
+# The routes the fork adds (an installed release's upgrade and the model catalog), kept here so the upstream
+# handler keeps one line for them in its own route table.
+PRIVATE_PAGE_ROUTES = {
+    "/api/upgrade/download": "the server can be updated from a release",
+    "/api/upgrade/cancel": "a release download can be cancelled",
+    "/api/model-catalog/download": "a pack can be downloaded",
+    "/api/model-catalog/download/pause": "a download can be paused",
+    "/api/model-catalog/download/resume": "a paused download can be resumed",
+    "/api/model-catalog/download/cancel": "a download can be cancelled",
+    "/api/model-catalog/dir": "the model folder can be changed",
+}
+
 
 def page_routes(router, shared):
     """The mixin over make_handler's router and shared."""

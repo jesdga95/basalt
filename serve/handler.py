@@ -29,7 +29,7 @@ from serve.service import Service
 from serve.util.ui_state import stream_state
 from serve.handler_body import BadBody, _json_object, body_reading
 from serve.handler_chat import ChatRoutes
-from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
+from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, PRIVATE_PAGE_ROUTES, page_routes
 from serve.handler_raw import RawRoutes, stream_request
 from serve.handler_server import Server, _server, listen_socket, serve_http
 from serve.api.openapi import docs_page, spec as openapi_spec
@@ -89,7 +89,6 @@ OWN_PAGE_ROUTES = {
     "/api/model-catalog/download/resume": "a paused download can be resumed",
     "/api/model-catalog/download/cancel": "a download can be cancelled",
     "/api/model-catalog/dir": "the model folder can be changed",
->>>>>>> 18c373773 (serve: the model catalog lists packs and downloads them)
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -669,8 +668,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     build = router.build()
                     self._json(200, {"status": result, **target.v1_status(), "engine": build["version"] if build else None})
                     return
-                if path.startswith("/api/model-catalog/") and self._catalog_post(path, req):
-                    return
+                if path.startswith("/api/model-catalog/") and self._catalog_post(path, req): return
                 if path == "/api/pricing":
                     shown = router.shown()
                     updates: dict[str, float | None] = {}
