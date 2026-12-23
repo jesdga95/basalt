@@ -441,14 +441,70 @@ class Changes(unittest.TestCase):
         for host in ("localhost", "[::1]"):
             self.assertIn("revision", self.propose(Host=f"{host}:{self.port}", Origin=f"http://{host}:{self.port}")[1])
 
-    def test_another_device_without_a_key(self):
-        self.start()
-        code, p = self.refused(peer="192.168.1.20")
-        self.assertEqual((code, p["paste"], p["add"]), (200, "remote", '"kv": "int8"'))
+    LAN = "192.168.1.5:8080"                         # the server as its private network calls it
 
-    def test_a_container_or_lan_address_of_this_machine_is_another_device(self):
+    def from_lan(self, peer="192.168.1.20", host=LAN, **headers):
+        return {"peer": peer, "Host": host, "Origin": f"http://{host}", **headers}
+
+    def test_the_private_network_without_a_key(self):
+        for peer in ("10.0.0.7", "172.16.0.1", "172.31.255.254", "192.168.1.20", "169.254.3.4", "::ffff:192.168.1.20", "fd12:3456::7",
+                     "fe80::1", "fe80::1%eth0"):
+            with self.subTest(peer=peer):
+                self.start()
+                self.path.write_text(CONFIG)
+                self.assertIn("revision", self.propose(**self.from_lan(peer))[1])
+                self.assertEqual(self.save(**self.from_lan(peer))[0], 200)
+                self.assertEqual(self.path.read_text(), CONFIG.replace("fp8", "int8"))
+
+    def test_other_addresses_without_a_key(self):
         self.start()
-        self.assertEqual(self.refused(peer="172.17.0.1")[1]["paste"], "remote")
+        for peer in ("8.8.8.8", "172.15.0.1", "172.32.0.1", "192.169.0.1", "100.64.0.1", "100.127.9.9", "11.0.0.1", "169.253.0.1", "0.0.0.0",
+                     "::ffff:8.8.8.8", "::ffff:100.64.0.1", "2001:db8::1", "2a00:1450::1", "fe00::1", "fec0::1", "64:ff9b::c0a8:114", "::", "x"):
+            with self.subTest(peer=peer):
+                code, p = self.refused(**self.from_lan(peer))
+                self.assertEqual((code, p["paste"], p["add"]), (200, "remote", '"kv": "int8"'))
+
+    def test_a_proxy_on_the_private_network(self):
+        self.start()
+        for header in ("X-Forwarded-For", "X-Forwarded-Host", "Forwarded", "Via", "CF-Connecting-IP", "X-Real-IP"):
+            with self.subTest(header=header):
+                self.assertEqual(self.refused(**self.from_lan(**{header: "192.168.1.9"}))[1]["paste"], "remote")
+
+    def test_the_private_network_by_name(self):
+        """An address or a name the server answers to; any other name is a page that points its own here (DNS rebinding)."""
+        for setup in ({}, {"allowed_hosts": ["*"]}, {"allowed_hosts": ["box.lan", ".home.arpa"]}):
+            self.start(**setup)
+            named = "box.lan" in setup.get("allowed_hosts", ())
+            for host, ok in (("192.168.1.5", True), ("[fd12::5]", True), ("localhost", True), ("box.lan", named), ("a.home.arpa", named),
+                             ("evil.example", False), ("192.168.1.5.evil.example", False), ("box.lan.evil.example", False)):
+                with self.subTest(setup=setup, host=host):
+                    self.path.write_text(CONFIG)
+                    kw = self.from_lan(host=f"{host}:8080")
+                    if ok:
+                        self.assertEqual(self.save(**kw)[0], 200)
+                    else:
+                        self.assertEqual(self.save(**kw)[0], 403)
+                        self.assertEqual(self.path.read_text(), CONFIG)
+
+    def test_another_site_on_the_private_network(self):
+        self.start(cors_origins=["*"], trusted_origins=["http://nas.lan"])
+        for origin in ("https://evil.example", "http://nas.lan", "http://192.168.1.5", "http://192.168.1.6:8080", "null", ""):
+            with self.subTest(origin=origin):
+                self.refused(**self.from_lan(Origin=origin))
+        self.refused(**self.from_lan(Sec_Fetch_Site="cross-site"))
+        self.refused(drop=("Origin",), **self.from_lan())
+        self.refused(415, **self.from_lan(Content_Type="text/plain"))
+
+    def test_with_a_key_the_private_network_needs_it(self):
+        self.start(api_key="k")
+        self.refused(401, **self.from_lan())
+        self.assertEqual(self.save(**self.from_lan(Authorization="Bearer k"))[0], 200)
+
+    def test_what_the_private_network_may_not_change(self):
+        self.start()
+        code, got = self.post("/api/salty/propose", {"target": "server", "changes": {"host": "0.0.0.0"}}, **self.from_lan())
+        self.assertEqual(code, 400)
+        self.assertIn("can't be changed", got["error"]["message"])
 
     def test_with_a_key_the_holder_may_save_from_anywhere(self):
         self.start(api_key="k")

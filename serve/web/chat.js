@@ -63,7 +63,7 @@ function chatFrames(onData) {
    state object (the snapshot below, every configured model's status and rate) plus what the server was started with from
    /api/salty/config (the --config file and the command line); search_docs and read_doc ask /api/docs/search and
    /api/docs/read; suggest_config has the server work out a config change (/api/salty/propose), drawn as a card in the answer:
-   only the person's press of its Apply changes the file (/api/salty/save). With Salty off a request carries no system message and no tools. ---- */
+   its Apply opens the change in the config editor (config.js), and only the person's Save there changes the file (/api/salty/save). With Salty off a request carries no system message and no tools. ---- */
 const chatOk = v => typeof v === "number" && Number.isFinite(v);
 const chatPos = v => chatOk(v) && v > 0;
 const chatTxt = v => typeof v === "string" && v.trim() !== "" && v !== "undefined" && v !== "null" ? v.trim() : "";
@@ -204,7 +204,7 @@ const SALTY_PROMPT = [
   "You are Salty, the assistant built into Basalt's web console. Basalt is an LLM inference server.",
   "Be friendly and a little playful, without emoji.",
   "Use your tools. Call live_state before answering anything about this server, its model or its speed. Call search_docs and read_doc before explaining a feature or suggesting configuration, and do not answer those from memory.",
-  "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card and applies it there; you cannot apply it, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
+  "To change the config, call suggest_config; never write config JSON in your answer. It sets most keys and adds, renames or removes a model. Look keys up in the docs. The user sees the change in a card; Apply there opens it in the config editor, and only Save in the editor writes it. You cannot, so never say it is done. Name the model or block you are changing in your answer: the card does not.",
   "Access settings are set by hand. An API key: only on the command line, with --api-key or --api-key-file, never in the config file. host, allowed-host, cors-origin and the others: in the config file under \"server\", or on the command line.",
   "If the tools do not show it, say you do not know.",
   "For questions about yourself, the chat, the Benchmark or the Requests page, read console.md.",
@@ -214,7 +214,7 @@ const SALTY_TOOLS = [
   { type: "function", function: { name: "live_state", description: "The live state of this server: version, GPUs and VRAM, every configured model with its status, cards, slots, own decode speed and recent requests, the combined decode speed, the model the chat talks to, the shown model's context, slots, decode and prefill speed, last prompt and expert tier shares, the last Benchmark, and the whole config file and command line the server was started with.", parameters: { type: "object", properties: {} } } },
   { type: "function", function: { name: "search_docs", description: "Search Basalt's documentation. Returns the top sections as path#heading with a short snippet.", parameters: { type: "object", properties: { query: { type: "string", description: "Words to search for" } }, required: ["query"] } } },
   { type: "function", function: { name: "read_doc", description: "Read one documentation page, or only the section under a heading.", parameters: { type: "object", properties: { path: { type: "string", description: "Page path relative to docs/, for example configuration/gpus.md" }, section: { type: "string", description: "Heading text of one section" } }, required: ["path"] } } },
-  { type: "function", function: { name: "suggest_config", description: "Suggest a change to one block of the config file. The user sees it in a card with an Apply button; this writes nothing. Put keys that belong together, like gpu and gpu-mode, in one call. Rename a model by setting its alias. API keys, hosts and other access settings can't be changed here.", parameters: { type: "object", properties: {
+  { type: "function", function: { name: "suggest_config", description: "Suggest a change to one block of the config file. The user sees it in a card, whose Apply opens it in the config editor to save; this writes nothing. Put keys that belong together, like gpu and gpu-mode, in one call. Rename a model by setting its alias. API keys, hosts and other access settings can't be changed here.", parameters: { type: "object", properties: {
     target: { type: "string", description: "A model's name for that model only, \"engine\" for every model, \"server\" for the server's own options, or \"new\" to add a model" },
     changes: { type: "object", additionalProperties: true, description: "The keys to set and their new values, for example {\"max-context\": 65536}. null removes a key. A new model needs \"model\", the path of its .basalt file" },
     remove: { type: "boolean", description: "true removes the whole model entry; leave changes out then" } }, required: ["target"] } } }];
@@ -317,12 +317,13 @@ const chatChanges = p => (p.op === "add" ? `a new entry for ${p.name}: ` : `${p.
 function chatProposalText(p) {
   const why = { "no-file": "the server was started without a config file", "read-only": "the server can't write the file", remote: "this browser may not save" }[p.paste];
   return [`Not applied yet. The user now sees this change in a card: ${chatChanges(p)}.`,
-    p.paste ? `It can't be applied from here (${why}), so the card shows what to add by hand.` : "They press Apply there if they want it.",
+    p.paste ? `It can't be applied from here (${why}), so the card shows what to add by hand.` : "Apply there opens it in the config editor, and nothing is written until they press Save in it.",
     ...p.notes.map(n => n.kind === "own" ? `${n.names.join(", ")} set ${n.key} in their own entry and keep that value.` : `--${n.key} on the server's command line wins over the file, so this has no effect until it is removed there.`),
     ...(p.pack && p.pack.gib ? [`The model file is ${p.pack.gib} GiB${p.pack.cards.length ? `; the cards: ${chatCards(p.pack.cards)}. Warn the user if it is much larger than the card it would run on` : ""}.`] : []),
     "It takes a restart of the server to work. Say in a sentence or two what it does; do not repeat the settings."].join(" ");
 }
-// the card of the tool message at `i`, in the answer's bubble: the settings that change, and a bar with Apply.
+// the card of the tool message at `i`, in the answer's bubble: the settings that change, and a bar with Apply, which opens
+// the change in the config editor.
 // `c`: { p, state: open, saving or saved, changed, error }
 const CHAT_CHECK = `<svg class="ic" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7"/></svg>`;
 function chatCard(c, i, t) {
@@ -342,7 +343,7 @@ function chatCard(c, i, t) {
   const button = (data, key) => `<button type="button" class="btn sm" ${data}>${chatEsc(t(key))}</button>`;
   const end = c.state === "saved" ? `<span class="cfr">${chatEsc(t("chat.cfgRestart"))}</span><span class="cfs" data-cf="${i}" tabindex="-1">${CHAT_CHECK}${chatEsc(t("chat.cfgApplied"))}</span>`
     : p.paste ? (p.add ? button("data-copy", "monitor.copy") : "")
-    : `<button type="button" class="btn sm q" data-cv="${i}">${chatEsc(t("chat.cfgShow"))}</button>` + button(`data-cs="${i}" data-cf="${i}"${c.state === "saving" ? ' aria-disabled="true"' : ""}`, "chat.cfgApply");
+    : button(`data-cs="${i}" data-cf="${i}"${c.state === "saving" ? ' aria-disabled="true"' : ""}`, "chat.cfgApply");
   return `<div class="cfg" role="group" title="${chatEsc(name)}" aria-label="${chatEsc(name)}">${code ? `<pre><code>${code}</code></pre>` : ""}`
     + `${notes.length ? `<div class="cft">${notes.join("")}</div>` : ""}${end ? `<div class="cfb">${end}</div>` : ""}</div>`;
 }
@@ -570,7 +571,6 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       const near = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
       const loc = S.msgs.length ? localeSig() : "";
       patch(S.msgs.length ? turns().map(g => msgHtml(g, loc)) : [`<p class="nil">${chatEsc(t("chat.empty"))}</p>`]);
-      if (refocus >= 0) { log.querySelector(`[data-cf="${refocus}"]`)?.focus({ preventScroll: true }); refocus = -1; }
       if (follow && near) log.scrollTop = log.scrollHeight;
       usage(); buddy();
       if (typeof BTConfig !== "undefined") BTConfig.cards();
@@ -593,25 +593,25 @@ const BTChat = typeof document === "undefined" ? null : (function () {
     if (!r.ok) throw Object.assign(new Error((j.error || {}).message || `HTTP ${r.status}`), { http: true, body: j });
     return j;
   }
-  // Apply on a card: the server makes the edit it proposed, unless the file changed since; then the card shows the change against
-  // the new file and waits for another press. What came of it is the tool's result from here on, so the model knows too.
-  let refocus = -1;                                 // the card a keyboard press was on: focus returns there, though it is drawn anew
+  const setCard = (m, c) => { m.card = { ...m.card, changed: false, error: "", ...c }; save(); draw(); };
+  // a card's change is in the file: the tool's result says so from here on, so the model knows too
+  function applied(m, backup) {
+    m.content = `The user applied this change: ${chatChanges(m.card.p)}. The server runs with it after a restart; unloading and loading the model is not enough. The file from before is ${backup}.`;
+    setCard(m, { state: "saved" });
+  }
   const change = p => p.op === "remove" ? { remove: true } : { changes: Object.fromEntries(p.changes.map(c => [c.key, c.to])) };
+  // Save in the config editor with a card's change in it: the server makes the edit it proposed, unless the file changed since;
+  // then the card and the editor show the change against the new file and wait for another press
   async function applyCard(m) {
     if (m.card.state !== "open") return;
-    const p = m.card.p, set = c => {
-      const at = document.activeElement;
-      if (at && at.closest(".cfb")) refocus = S.msgs.indexOf(m);
-      m.card = { ...m.card, changed: false, error: "", ...c }; save(); draw();
-    };
-    set({ state: "saving" });
+    const p = m.card.p;
+    setCard(m, { state: "saving" });
     try {
       const done = await getJson("api/salty/save", undefined, { target: p.target, revision: p.revision, ...change(p) });
-      m.content = `The user applied this change: ${chatChanges(p)}. The server runs with it after a restart; unloading and loading the model is not enough. The file from before is ${done.backup}.`;
-      set({ state: "saved" });
+      applied(m, done.backup);
     } catch (e) {
       const next = e.body && e.body.proposal;
-      set(next ? { state: "open", p: next, changed: true } : { state: "open", error: e.message });
+      setCard(m, next ? { state: "open", p: next, changed: true } : { state: "open", error: e.message });
     }
   }
   // run one tool call: live_state here, the docs tools against the server; a failure is the result the model reads
@@ -812,8 +812,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
       else if (b.dataset.tl != null) { const m = S.msgs[+b.dataset.tl]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.th != null) { const m = S.msgs[+b.dataset.th]; if (m) { m.open = !m.open; save(); draw(false); } }
       else if (b.dataset.wk != null) { const m = S.msgs[+b.dataset.wk]; if (m) { m.wopen = !m.wopen; save(); draw(false); } }
-      else if (b.dataset.cv != null) BTConfig.open(S.msgs[+b.dataset.cv]);
-      else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card) applyCard(m); }
+      else if (b.dataset.cs != null) { const m = S.msgs[+b.dataset.cs]; if (m && m.card && m.card.state === "open") BTConfig.open(m); }
       else if (b.hasAttribute("data-copy")) {
         const txt = b.closest(".cc, .cfg").querySelector("code").textContent;
         const word = k => { if (b.closest(".cfb")) b.textContent = t(k); };      // a card's Copy is a word, a code block's an icon
@@ -843,6 +842,7 @@ const BTChat = typeof document === "undefined" ? null : (function () {
   S.msgs.forEach(m => { if (m.card && m.card.state === "saving") m.card.state = "open"; });
   S.msgs.forEach(m => { if (m.role === "assistant" && !m.stats && !m.error && !m.stopped && !m.content && !m.reasoning) m.stopped = true; });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", build); else build();
-  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync, auth, change, apply: applyCard,
+  return { toggle: () => setOpen(!S.open), isOpen: () => !!S.open, state: () => S, sync, auth, change, apply: applyCard, applied,
+    focus: m => log.querySelector(`[data-cf="${S.msgs.indexOf(m)}"]`)?.focus({ preventScroll: true }),
     card: () => [...S.msgs].reverse().find(m => m.card && m.card.state !== "saved" && m.card.p.paste !== "no-file") || null };
 })();
