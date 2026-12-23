@@ -479,9 +479,8 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
             const int gn = std::min(attn_pass, nr - g0);
             for (int o = 0; o < gn; o += pass) {
                 const int nn = std::min(pass, gn - o);
-                score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k, c.pos_end, nr,
-                                   c.kb, w.scores, st);
-                idx_topk(w.scores, c.kb, pos + g0 + o, nn, g.top_k, c.kb, w.sel + (size_t) o * g.top_k, w.top_scr, st);
+                select_idx_subrange(g, w, sc, q_panels, k_panels, pos, g0 + o, nn, H, c.pos_end, nr, c.kb,
+                                    w.sel + (size_t) o * g.top_k, st);
             }
             sdsa_attend_rows(qkv_buf + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale, sc,
                              w.att + (size_t) g0 * qd, st);

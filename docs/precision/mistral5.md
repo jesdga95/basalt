@@ -48,6 +48,8 @@ Nothing is rounded twice: every MXFP8 tensor comes from the BF16 checkpoint in o
   queries estimate a cutoff per row from a sample. Above 524,288 keys a single 32-query panel also qualifies.
   Each query scores every visible key and keeps a prefix of the score order, breaking ties by position.
   A short or overflowing list triggers full selection for that row. The chosen positions stay in ascending order.
+  Tensor mode's eight-head indexer screens the same way on its own scorer once a pass's first row sees 196,608 keys.
+  Both screens select the same positions as the full selection.
 - **Nucleus sampling** can sort up to 1,024 candidates for a single session with top-k disabled,
   `0 < top_p < 1` and `min_keep=1`. The cutoff uses the full vocabulary mass before min-p and temperature.
   If the list overflows, misses required mass or lands too close to the cutoff, the full sampler retries
