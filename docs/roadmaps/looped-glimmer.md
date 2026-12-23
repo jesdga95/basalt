@@ -122,11 +122,23 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
       cccl, cudart, cublas, nvvm). Configure command:
       `cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=<tk>/bin/nvcc -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON`
       (system nvcc 12.9 is too old; release workflow pins 13.0.2).
-- [ ] Build `loop/shared-core` on robert2 (`cmake --workflow --preset release`), run `ctest -R loop`
-      (expect 5: loop_schedule, loop_checkpoint, loop_kernels_parity, qwen4exp_loop_session, dec_commit_parity_loop);
-      `basalt-bench` smoke.
-- [ ] Baseline: stock Glimmer 1.5 pack vs Amuse-Glummer pack — quality suite / KLD vs BF16, and the
-      benchmark suite at the serving settings; numbers recorded in this file.
+- [~] Build `loop/glimmer` (== main @35eeea3db) on robert2: configure OK with the CUDA 13.4 toolkit
+      (`-DCMAKE_CUDA_COMPILER=<tk>/bin/nvcc -DBASALT_PYTHON_ENV=OFF -DBUILD_TESTING=ON`, arch 120).
+      Built and passing 2026-12-23: `loop_schedule_test` (ok), `loop_checkpoint_test` (71 checks, 0 failed),
+      `loop_kernels_parity` (ok). Remaining: `qwen4exp_loop_session_test`, `dec_commit_parity_loop`
+      (task-f3dc38ea builds them) + `basalt-bench` smoke.
+- [x] **Baseline (2026-12-23, 5090 maintenance window: basalt-muse.service stopped 14:24-14:46 EST, restarted after).**
+      Quality suite v2, assistant rows, `--kv int8 --spec 0 --quality-max-context 36864 --quality-boot 2000`,
+      ref `~/basalt/quality-refs/muse-glimmer-1.5-30b/ref_glimmer15_bf16_assistant.safetensors`
+      (HF `jesdga/basalt-quality-v2`, 323 MB), Basalt v0.10.0 (`a4cfc94f79`), 417 convs / 322,164 rows, ~8.5 min per pack:
+      | pack | KLD mean ± SE | top-1 | PPL ratio |
+      |---|---:|---:|---:|
+      | `Muse-Glimmer-1.5-30B-NVFP4.basalt` (stock) | 0.04925 ± 0.00121 | 93.09% | 1.0707 ± 0.0019 |
+      | `Amuse-Glummer-30B-v1-NVFP4.basalt` (tune) | 0.5161 ± 0.0078 | 77.90% | 1.8171 ± 0.0164 |
+      Stock matches the docs (0.0493 / 93.09%); the tune is ~10.5x stock's KLD (missing_ref_ids 13.57M vs 5.67M).
+      Amuse-Glummer is the baseline the looped model must beat; closing the gap to stock is the "recover quality" target.
+      Raw: `~/basalt/quality-refs/runs/amuse/full.json`, `~/basalt/quality-refs/runs/stock-full.json`.
+      Command (per pack): `basalt-bench --model <pack> --kv int8 --spec 0 --quality <ref> --quality-max-context 36864 --quality-boot 2000 -o json`
 - [ ] Confirm the `disk_identity_extra` follow-up (loop identity in the disk cache key).
 
 ### Phase 2 — museglimmer loop hooks (design → implement)
@@ -168,3 +180,6 @@ adapter) is the strongest precedent and the one we follow. No published Glimmer 
 
 - 2026-12-23: Fork + clone; PR #2534 merged to `loop/shared-core` (`3bf8d15b7`); roadmap created; kanban
   goal + tasks posted. Toolchain gap found: no CUDA 13 toolkit (gate for Rob).
+- 2026-12-23 (later): loop tests 3/5 pass (schedule, checkpoint 71/71, kernels parity); baseline run in the 5090
+  window: stock Glimmer NVFP4 KLD 0.04925 / top-1 93.09% (matches docs), Amuse-Glummer KLD 0.5161 / top-1 77.90%; :8011
+  restarted 14:46 EST. Dispatch lanes repointed from dead :8892 to the DeepSeek :8000 serve.
