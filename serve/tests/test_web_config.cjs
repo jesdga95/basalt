@@ -1,6 +1,6 @@
 "use strict";
 const assert = require("node:assert/strict");
-const { CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgKeyAt } = require("../web/config.js");
+const { CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgHolds, cfgKeyAt } = require("../web/config.js");
 
 // every line keeps its letters: the field lies over them
 const plain = h => h.replace(/<[^>]+>/g, "").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#39;/g, "'").replace(/&amp;/g, "&");
@@ -39,6 +39,13 @@ for (const [old, now] of [["a\nbb\nc", "a\nxyz\nc"], ["a\nb\nc", "c"], ["a\nb", 
 }
 assert.equal(cfgDraft(`a\n${CFG_OLD}typed\nb`), "a\ntyped\nb");
 assert.equal(cfgOut(`a\n${CFG_OLD}\nb`, 3), 2, "an old line stands for the start of the next");
+
+// Salty's change put on an edit is in the saved text, or is not any more
+{
+  const mine = '{\n"a": 1,\n"b": 2\n}', both = '{\n"a": 1,\n"b": 3,\n"kv": 4\n}', r = cfgDiff(mine, both);
+  assert.ok(cfgHolds(r, both, both) && cfgHolds(r, both, '{\n"a": 9,\n"kv": 4,\n"b": 3\n}'));
+  for (const text of [mine, both.replace('"kv": 4', '"kv": 5'), both.replace("3", "2")]) assert.ok(!cfgHolds(r, both, text), text);
+}
 
 // which block a key is typed in
 const at = s => cfgKeyAt(s.replace("|", ""), s.indexOf("|"));

@@ -104,6 +104,21 @@ class Text(unittest.TestCase):
         got = self.merged(lambda t: t.replace("8080", "1"), lambda t: t.replace("8080", "1"))
         self.assertEqual(got["text"], got["base"])
 
+    def test_saltys_change_on_an_unsaved_edit(self):
+        base = self.read()["text"]
+        change = ("engine", {"kv": "int8", "max-context": 4096}, False)
+        got = self.tab.merge(base, base.replace("8080", "1"), [], True, change)
+        self.assertIn('"port": 1', got["text"])
+        self.assertIn('    "kv": "int8",\n    "max-context": 4096\n  },', got["text"])
+        self.assertEqual((got["base"], self.path.read_text()), (base, TEXT), "nothing is written, and the file is still the base")
+        both = base.replace("fp8", "nvfp4")
+        self.assertIn(["?", "0"], self.tab.merge(base, both, [], True, change)["rows"])
+        self.assertIn('"kv": "nvfp4",\n    "max-context": 4096', self.tab.merge(base, both, ["mine"], True, change)["text"])
+        # the file changed too: all three
+        self.path.write_text(TEXT.replace("two", "zwei"))
+        got = self.tab.merge(base, base.replace("8080", "1"), [], True, change)["text"]
+        self.assertTrue(all(x in got for x in ("zwei", '"port": 1', "int8")), got)
+
     def test_the_same_line_changed_twice(self):
         mine, disk = lambda t: t.replace("fp8", "nvfp4").replace("8080", "1"), lambda t: t.replace("fp8", "int8")
         rows = self.merged(mine, disk)["rows"]

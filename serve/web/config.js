@@ -3,7 +3,8 @@
    the old line dim above the new one, and so is a change Salty suggests in the chat; Save writes what is marked. The server
    reads, checks, merges and writes (POST api/config/read, check, merge, save). A transparent textarea of the same letters lies
    over the drawn lines; an old line that is only shown has a line of its own in it, holding one invisible mark. Everything but
-   the textarea counts in the draft, the text without those. Salty's change is the chat's own card: Save presses its Apply. */
+   the textarea counts in the draft, the text without those. Apply on Salty's card in the chat opens his change here, and Save writes it (BTChat.apply); put on an
+   unsaved edit, it is saved with that. */
 
 /* ---- lines in, markup out ---- */
 const CFG_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -89,6 +90,11 @@ function cfgOut(field, at) {
 }
 // the draft of a field: without its old lines; a mark that text has run into goes, the text stays
 const cfgDraft = field => field.split("\n").filter(x => x !== CFG_OLD).join("\n").replaceAll(CFG_OLD, "");
+// whether `text` still holds the change that made `after`, given its rows: no new line fewer, no old line more
+function cfgHolds(rows, after, text) {
+  const key = x => x.replace(/,(\s*(?:\/\/.*)?)$/, "$1").trim(), a = after.split("\n").map(key), b = text.split("\n").map(key), n = (list, x) => list.filter(y => y === x).length;
+  return rows.every(([op, line]) => op === " " || (op === "+" ? n(b, key(line)) >= n(a, key(line)) : n(b, key(line)) <= n(a, key(line))));
+}
 // where the caret stands while a key is typed: { block: "server", "engine" or "entry", word }, else null
 function cfgKeyAt(text, caret) {
   const m = /(?:^|[{,])[ \t]*"([\w-]*)$/.exec(text.slice(text.lastIndexOf("\n", caret - 1) + 1, caret));
@@ -102,7 +108,7 @@ function cfgKeyAt(text, caret) {
   const at = stack.join(" "), block = at === "{ {server" ? "server" : at === "{ {engine" ? "engine" : /^\{ \[models \{/.test(at) && stack.length === 3 ? "entry" : "";
   return block ? { block, word: m[1] } : null;
 }
-if (typeof module !== "undefined") module.exports = { CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgKeyAt };
+if (typeof module !== "undefined") module.exports = { CFG_OLD, cfgPaint, cfgDiff, cfgLines, cfgAdded, cfgField, cfgIn, cfgOut, cfgDraft, cfgHolds, cfgKeyAt };
 
 const BTConfig = typeof document === "undefined" ? null : (function () {
   const t = (k, p) => BTI18N.t(k, p), $ = s => pane.querySelector(s);
@@ -114,8 +120,10 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   let moved = false;        // the file on disk is no longer the one the draft was made from, and they are not merged yet
   let over = null, picks = [];     // the lines both changed, as rows, and which were kept so far
   let salty = null;         // { m, card, text }: the chat message whose change is drawn here
-  let want = null;          // the card Show in file asked for; `seen`: cards that do not come up here by themselves
+  let want = null;          // the card whose Apply was pressed; `seen`: cards that do not come up here by themselves
   const seen = new WeakSet();
+  let adding = null, carried = null;       // the card whose change goes on an unsaved edit, and the one that is in it: { m, rows, text }
+  let from = null;          // the card the dialog was opened from: focus goes back there
   let leaving = false, busy = false, lost = false, note = "", bad = false, checking = 0, fade = 0, done = new Set();
   let rows = [], past = [], ahead = [], lastTyped = 0, column = 0;
   const dirty = () => !!file && file.text !== undefined && draft !== file.text;
@@ -145,13 +153,14 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
   }
   // the edit on the file as it is now; where both changed the same lines the person picks. True when the draft took the change
   async function merge() {
-    const text = draft;
+    const text = draft, card = adding, p = card && card.card.p;
+    const ask = () => post("merge", { base: file.text, text, picks, ...(p ? { target: p.target, ...BTChat.change(p) } : {}) });
     try {
-      let got = await post("merge", { base: file.text, text, picks });
-      if (over && picks.length && got.revision !== over.revision) { picks = []; got = await post("merge", { base: file.text, text, picks }); }
+      let got = await ask();
+      if (over && picks.length && got.revision !== over.revision) { picks = []; got = await ask(); }
       if (text !== draft || !shown) return false;            // typed meanwhile: the check after it comes back here
-      moved = !got.base;
-      if (got.wait) { draw(); return false; }
+      moved = !got.base && !card;
+      if (got.wait) { adding = null; if (card) say(t("cfg.waits")); draw(); return false; }
       if (got.rows) {
         const first = !over || picks.length > over.picks;
         over = { ...got, picks: picks.length }; draw(); if (first) reveal(".cl.pick");
@@ -159,12 +168,13 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
       }
       const lines = cfgAdded(cfgDiff(text, got.text)), at = place();
       file = { ...file, text: got.base, revision: got.revision };
-      over = null; picks = []; check = null; keep(text, at); draft = got.text;
-      say(dirty() ? t("cfg.merged") : "");
+      if (card && !picks.includes("mine")) carried = { m: card, rows: cfgDiff(text, got.text), text: got.text };
+      over = adding = null; picks = []; check = null; keep(text, at); draft = got.text;
+      say(!dirty() ? "" : t(card ? "cfg.suggests" : "cfg.merged"));
       mark(lines, false); if (at !== null) caret(got.text.startsWith(text.slice(0, at)) ? at : got.text.endsWith(text.slice(at)) ? got.text.length - text.length + at : Math.min(at, draft.length));
       later();
       return true;
-    } catch (e) { say(e.message, true); draw(); return false; }
+    } catch (e) { adding = null; say(e.message, true); draw(); return false; }
   }
 
   /* ---- Salty ---- */
@@ -255,8 +265,10 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     try {
       const lines = cfgAdded(cfgDiff(file.text, text)), got = await post("save", { text, revision: file.revision });
       busy = false; file.text = text;
+      if (carried && carried.m.card.state === "open" && cfgHolds(carried.rows, carried.text, text)) BTChat.applied(carried.m, got.backup);
+      carried = null;
       await read(true);
-      say(t("cfg.saved", { file: got.backup }));
+      say(t("cfg.saved"));
       mark(lines); if (salty) preview();
     } catch (e) {
       busy = false;
@@ -416,8 +428,10 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
 
   /* ---- the dialog: over the console, and beside the chat where the window has room for both ---- */
   const page = () => document.querySelectorAll("#top, main, .tail");
-  // from the top bar, or with `m` from Show in file on a card, which then shows its lines
+  // from the top bar, or with `m` from Apply on a card: its lines are shown, and on an unsaved edit its change is put on that
   function open(m) {
+    if (m && dirty()) { if (over || busy) return; adding = m; want = salty = null; seen.add(m); merge().then(() => reveal(".cl.pick, .cl.ad, .cl.rm")); return; }
+    if (!shown) from = m || null;
     if (m) { want = m; seen.delete(m); if (!salty || salty.m !== m) salty = null; }
     else if (!shown) { want = null; salty = null; if (BTChat.card()) seen.add(BTChat.card()); }
     if (shown) { cards().then(() => reveal(".cl.ad, .cl.rm")); return; }
@@ -441,11 +455,11 @@ const BTConfig = typeof document === "undefined" ? null : (function () {
     if (dirty() && !leaving) { leaving = true; draw(); return; }
     if (salty) seen.add(salty.m);
     if (dirty()) { draft = file.text; file.revision = null; }
-    leaving = moved = false; over = check = salty = want = null; picks = []; past = []; ahead = []; done = new Set(); say("");
+    leaving = moved = false; over = check = salty = want = adding = carried = null; picks = []; past = []; ahead = []; done = new Set(); say("");
     clearInterval(timer); clearTimeout(checking);
     shown = false; host.hidden = true;
     document.body.classList.remove("cfg-on"); page().forEach(el => { el.inert = false; });
-    if (reopen) BTChat.toggle(); else document.querySelector('#top [data-k="config"]')?.focus();
+    if (reopen) BTChat.toggle(); else if (from) BTChat.focus(from); else document.querySelector('#top [data-k="config"]')?.focus();
   }
   return { cards, open };
 })();

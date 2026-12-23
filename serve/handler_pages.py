@@ -219,7 +219,7 @@ def page_routes(router, shared):
         def _config_text(self, what: str, req: dict) -> None:
             """The console's config editor, all POSTs of the server's own page: read {revision?} gives the file as text; check {text}
             its problems by line, or {target, changes or remove} the text a change of Salty's makes; merge {base, text, picks?} an
-            edit put on the file as it is now; save {text, revision} writes it, 409 when the file is another one by now."""
+            edit put on the file as it is now, or with one of Salty's changes too; save {text, revision} writes it, 409 when the file is another one by now."""
             editor = getattr(shared, "config_text", None)
             if editor is None:
                 return self._json(409, {"error": {"message": "this server's settings are not known"}})
@@ -234,7 +234,8 @@ def page_routes(router, shared):
             if what == "check":
                 return self._json(200, editor.check(req.get("text"), local, here))
             if what == "merge":
-                return self._json(200, editor.merge(req.get("base"), req.get("text"), req.get("picks"), local))
+                change = (req["target"], req.get("changes"), req.get("remove") is True) if "target" in req else None
+                return self._json(200, editor.merge(req.get("base"), req.get("text"), req.get("picks"), local, change))
             if not local:
                 return self._json(403, {"error": {"message": "without an API key the config can be changed only from a "
                                                              "browser on the server's own machine"}})

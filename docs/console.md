@@ -82,10 +82,11 @@ waits at the foot of the drawer with a tip; click him for the next one.
 
 Ask for a change ("use both cards", "give Mistral more context") and the answer ends with a card, one per
 block: the settings that change, old and new, and Apply. Its tooltip names the model, or the `engine` or `server` block, it
-is for, and Salty says it in his answer. Nothing is written until you press Apply.
+is for, and Salty says it in his answer. Apply opens the change in the [config editor](#the-config-editor), marked in its place in
+the file, and nothing is written until you press Save there.
 
-- **What Apply does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
-  start makes. If the file changed since the card was drawn, the card shows the values against the new file and waits for another press.
+- **What Save does:** the server makes the edit in the file itself, so comments, order and formatting stay, after the checks a
+  start makes. If the file changed since the card was drawn, the card and the editor show the change against the new file and wait for another press.
 - **When it takes effect:** at the server's next start. The file is read at start only; unloading, loading, sleeping or waking a
   model keeps the settings the server started with. A flag on the command line wins over the file, and the card says so.
 - **Going back:** the file from before is kept beside it as `basalt_config.prev.json` (the config's name with `.prev.json`), with the
@@ -106,8 +107,6 @@ is for, and Salty says it in his answer. Nothing is written until you press Appl
 The page calls `POST /api/salty/propose` (`target`, `changes` or `remove`; writes nothing) and `POST /api/salty/save` (the same and the
 `revision` the proposal named; 409 when the file is another one by now).
 
-Show in file opens the change in the config editor, in its place in the file.
-
 ## The config editor
 
 The cogwheel in the top bar opens the server's `--config` file as text, over the console. A change is marked where it is made: the
@@ -116,8 +115,9 @@ edit is asked about first.
 
 - **Checks while you type:** the ones a start makes, each with its line, and the closest real name for an unknown key. Key names
   complete as you type them. Save is off while something is wrong.
-- **Salty's changes:** Show in file on his card opens the file with his lines marked, beside the chat where the window has room
-  for both. Save there is the card's Apply. Closing leaves the file as it is and the card in the chat.
+- **Salty's changes:** Apply on his card opens the file with his lines marked, beside the chat where the window has room for both.
+  Save writes them. Closing leaves the file as it is and the card in the chat. With an unsaved edit in the editor his change is
+  put on that, and Save writes both.
 - **The file changed meanwhile:** an unsaved edit is put on the new file. Where both changed the same lines, you pick which to
   keep. A save never writes over a file you have not seen.
 - **Saving:** the file from before is kept as `basalt_config.prev.json`, by the same rule as [above](#changing-the-config), and the
