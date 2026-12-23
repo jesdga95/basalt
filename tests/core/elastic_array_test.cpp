@@ -223,7 +223,6 @@ int main() {
         e.trim(0);
         check(e.reclaimable(0) == 0, "empty array has 0 reclaimable");
     }
-    check(a.host_bytes() == 0, "an array opened without host_from has no host part");
     // a host part: the bytes from host_from on are pinned host memory at the same addresses, mapped by the first ensure
     // that reaches them and given back by a trim to the device part; only the bytes before them grow on the device
     if (const uint64_t hg = ElasticArray::host_granule(); hg > 0) {
@@ -243,7 +242,7 @@ int main() {
         };
         ElasticArray h;
         check(h.open(all - 5, err, 4, split - 7), "open with a host part");
-        check(h.capacity() == all && h.host_bytes() == 3 * hg && h.backed() == 0, "size and host_from round up to the granule");
+        check(h.capacity() == all && h.backed() == 0, "size and host_from round up to the granule");
         check(h.growth(1) == hstep && h.growth(split) == split && h.growth(all) == split, "growth stops at the host part");
         check(h.ensure(split, 0, err) && h.backed() == split, "an ensure of the device part backs it alone");
         check(h.ensure(split + 1, 0, err) && h.backed() == split && h.growth(all) == 0, "an ensure past it maps the host part");
@@ -268,8 +267,16 @@ int main() {
               "a trim to the device part gives back the host part alone");
         check(h.ensure(all, 0, err) && h.backed() == split && zero_tail(h), "the host part maps again, zero");
         ElasticArray none;
-        check(none.open(all, err, 4, all - 1) && none.host_bytes() == 0 && none.growth(all) == all,
+        check(none.open(all, err, 4, all - 1) && none.growth(all) == all,
               "a host part the rounding leaves nothing of is the device's");
+        basalt::core::SharedKvPool shared;   // a pool counts the device part alone
+        shared.pool.set_budget(2 * hg);
+        basalt::core::PooledKv pk;
+        bool refused = false;
+        check(pk.add(hg, 4, err, 2 * hg) != nullptr && pk.pages_growth(4) == 2 * hg, "a cache with a host part");
+        check(pk.back(4, shared, nullptr, refused, err) && pk.backing() == 2 * hg && shared.pool.free() == 0, "the host part takes nothing from the pool");
+        pk.trim(0, shared);
+        check(pk.backing() == 0 && shared.pool.free() == 2 * hg, "the device part goes back to the pool");
     } else {
         std::puts("no host virtual memory management: the host part is not checked");
     }

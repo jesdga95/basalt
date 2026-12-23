@@ -182,11 +182,13 @@ uint8_t* alloc_host(uint64_t bytes, uint64_t& mapped, bool all_devices) {
     const uint64_t g = host_granularity();
     if (!bytes || !g || bytes > SIZE_MAX - (g - 1)) return nullptr;
     const uint64_t n = (bytes + g - 1) / g * g;
-    uint8_t* const p = reserve(n);
-    if (!p) {
-        basalt::log::warn("basalt memory", "host VMM reserve of %.2f GiB failed", n / 1073741824.0);
+    CUdeviceptr va = 0;
+    if (const CUresult error = fns().reserve(&va, n, 0, 0, 0); error != CUDA_SUCCESS) {
+        basalt::log::warn("basalt memory", "host VMM reserve of %.2f GiB on CUDA%d failed: %s (%d)", n / 1073741824.0,
+                          current_device(), error_name(error), (int) error);
         return nullptr;
     }
+    uint8_t* const p = reinterpret_cast<uint8_t*>(va);
     if (!map_host(p, n, all_devices)) {
         release_range(p, n);
         return nullptr;

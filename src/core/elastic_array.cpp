@@ -138,6 +138,7 @@ bool ElasticArray::back_host(uint64_t bytes, std::string& err, void* stream) {
     uint8_t* const at = base_ + device_end_;
     const uint64_t n = reserved_ - device_end_;
     if (!vmm::map_host(at, n)) {
+        out_of_host_memory_ = true;
         err = "out of page-locked host memory for the array";
         return false;
     }
@@ -152,7 +153,7 @@ bool ElasticArray::back_host(uint64_t bytes, std::string& err, void* stream) {
 }
 
 bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err, void* stream, KvReservoir* reservoir) {
-    out_of_memory_ = false;
+    out_of_memory_ = out_of_host_memory_ = false;
     if (unusable_) {
         err = "the array's backing is uncertain";
         return false;

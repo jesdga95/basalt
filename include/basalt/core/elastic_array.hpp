@@ -54,13 +54,13 @@ public:
     bool usable() const { return !unusable_; }
     /// The last ensure failed only because the device lacked the memory (nothing was mapped).
     bool out_of_memory() const { return out_of_memory_; }
+    /// The last ensure failed because the host part could not be pinned: giving device memory back does not help.
+    bool out_of_host_memory() const { return out_of_host_memory_; }
     uint8_t* data() const { return base_; }
     uint64_t backed() const { return backed_; }
     uint64_t capacity() const { return reserved_; }
     /// The array is one whole allocation (no virtual memory management): backed and zeroed from open, never trimmed.
     bool plain() const { return plain_; }
-    /// The bytes at the end of the range that are host memory.
-    uint64_t host_bytes() const { return reserved_ - device_end_; }
 
 private:
     bool ensure_paged(uint64_t n, uint64_t keep_free, std::string& err, void* stream, KvReservoir& reservoir);
@@ -76,6 +76,7 @@ private:
     int device_ = -1;
     bool unusable_ = false;   // a map, clear or release could not be confirmed: the range's backing is not known
     bool out_of_memory_ = false;
+    bool out_of_host_memory_ = false;
     bool plain_ = false;   // one cudaMalloc, no virtual memory
     bool borrowed_ = false;   // the range is another array's (open_at): it is not released here
     std::vector<Extent> extents_;

@@ -159,7 +159,7 @@ bool PooledKv::back(int64_t positions, SharedKvPool& shared, void* stream, bool&
         // the caches this call grew give their new pages back, so every cache backs `backed_` positions again (a failed
         // first back keeps nothing a trim would not reach)
         uint64_t undone = 0;
-        for (size_t i = 0; i < done; ++i) {
+        for (size_t i = 0; i <= done; ++i) {   // the failing one too: its device part may be mapped when its host part is not
             const uint64_t had = arrays_[i]->backed();
             arrays_[i]->trim(want_bytes(cell_[i], fixed_[i], backed_, arrays_[i]->capacity()), &shared.reservoir);
             undone += had - arrays_[i]->backed();
@@ -248,6 +248,12 @@ bool PooledKv::usable() const {
 bool PooledKv::out_of_memory() const {
     for (const auto& a : arrays_)
         if (a->out_of_memory()) return true;
+    return false;
+}
+
+bool PooledKv::out_of_host_memory() const {
+    for (const auto& a : arrays_)
+        if (a->out_of_host_memory()) return true;
     return false;
 }
 

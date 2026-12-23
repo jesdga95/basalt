@@ -114,6 +114,8 @@ public:
     bool usable() const;
     /// The last back() failed only because the device lacked the memory (nothing was mapped by the failing cache).
     bool out_of_memory() const;
+    /// The last back() failed because a cache's host part could not be pinned (ElasticArray::out_of_host_memory).
+    bool out_of_host_memory() const;
 
 private:
     std::vector<std::unique_ptr<ElasticArray>> arrays_;
