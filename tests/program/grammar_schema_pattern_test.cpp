@@ -97,6 +97,15 @@ void test_pattern_shorthand_classes() {
     auto bsn = build(R"({"type":"string","pattern":"^\\\\n$"})");
     CHECK(bsn && ok(bsn, "\"\\\\n\"") && !ok(bsn, "\"\\n\""));
 
+    // a class whose only members are escape-encoded keeps its grouping under a quantifier: the
+    // quantifier binds to the whole encoded character, not to the final class of the escape sequence
+    auto nls = build(R"({"type":"string","pattern":"^[\\n]+$"})");
+    CHECK(nls && ok(nls, "\"\\n\\n\"") && !ok(nls, "\"\\nn\""));
+    auto bsc = build(R"({"type":"string","pattern":"^[\\\\]*$"})");
+    CHECK(bsc && ok(bsc, "\"\"") && ok(bsc, "\"\\\\\"") && !ok(bsc, "\"\\\""));
+    auto c1 = build(R"({"type":"string","pattern":"^[\\x01]?$"})");
+    CHECK(c1 && ok(c1, "\"\"") && ok(c1, "\"\\u0001\"") && !ok(c1, "\"\\u000\""));
+
     // a word boundary is unsupported: the field degrades to any string rather than fail
     auto wb = build(R"({"type":"string","pattern":"^\\bfoo\\b$"})");
     CHECK(wb && ok(wb, "\"anything\"") && ok(wb, "\"foo\"") && ok(wb, "\"bar\""));
