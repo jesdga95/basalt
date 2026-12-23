@@ -157,8 +157,8 @@ room for at the context and the later cards the rest, so a model that nearly fit
 `--kv` ([several GPUs](../architecture/multi-gpu.md)). Uses: a context whose cells do not fit one card (1,048,576 positions
 with fp16 cells), or two 16 GB cards for the pack.
 
-The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards; STQ-Trellis packs run on one card or
-with `--gpu-mode split` only. The shard is 50/50 (an explicit `--gpu-share` is refused):
+The release NVFP4 pack runs tensor with `--gpu 0,1 --gpu-mode tensor` on exactly two cards; STQ-Trellis and 8-bit packs
+and `--kv-resident host` run on one card or with `--gpu-mode split` only. The shard is 50/50 (an explicit `--gpu-share` is refused):
 each card holds half the attention heads, KV heads and MLP width, and half of every layer's KV cache; the norms, input scales
 and the attention's output projection are whole on both cards. The embedding, head, final norm and drafter stay on the main card, but for half of the drafter's MLPs
 and of the head it scores its candidates with, which the second card holds and runs (0.86 GiB); the image encoder runs on the

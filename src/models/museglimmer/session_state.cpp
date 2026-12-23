@@ -286,17 +286,18 @@ model::Result Session::kv_back(int64_t positions) {
 }
 
 // a slot that holds nothing gives back its rings, logits and window graphs (their memory is counted in the pool's)
+void Session::clear_graphs() {
+    graphs_.clear();
+    direct_.clear();
+    split_graphs_.clear();
+}
+
 void Session::kv_trim(int64_t positions) {
     if (positions <= 0) {
         cudaStreamSynchronize(stream_);
         split_sync();
         tensor_sync();
-        graphs_.clear();
-        direct_.clear();
-        split_graphs_.clear();
-        head_rows_ = 0;
-        head_logits_ = logits_;
-        head_gen_ = 0;
+        clear_graphs();
         draft_reset(0);   // the drafter's rings go with the fixed region
     }
     for (int c = 0; c < m_.cards(); ++c) {
@@ -307,15 +308,23 @@ void Session::kv_trim(int64_t positions) {
 
 std::string Session::kv_pool_line() const {
     if (pooled_.empty() || pooled_[0].empty()) return {};
-    uint64_t free = 0, budget = 0, backing = 0;
+    uint64_t free = 0, budget = 0, dev_backing = 0, all_backing = 0;
     for (int c = 0; c < m_.cards(); ++c) {
         free += m_.kv_pool(c).pool.free();
         budget += m_.kv_pool(c).pool.budget();
-        backing += pooled_[(size_t) c].backing();
+        dev_backing += pooled_[(size_t) c].device_backing();
+        all_backing += pooled_[(size_t) c].backing();
     }
-    char line[200];
-    std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)", (double) free / 1048576.0,
-                  (double) budget / 1048576.0, (long long) pooled_[0].backed(), (double) backing / 1048576.0);
+    const uint64_t host_backing = all_backing > dev_backing ? all_backing - dev_backing : 0;
+    char line[240];
+    if (host_backing > 0)
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB VRAM, %.0f MiB host VMM)",
+                      (double) free / 1048576.0, (double) budget / 1048576.0, (long long) pooled_[0].backed(),
+                      (double) dev_backing / 1048576.0, (double) host_backing / 1048576.0);
+    else
+        std::snprintf(line, sizeof line, "KV pool %.0f of %.0f MiB free, this slot backs %lld positions (%.0f MiB)",
+                      (double) free / 1048576.0, (double) budget / 1048576.0, (long long) pooled_[0].backed(),
+                      (double) dev_backing / 1048576.0);
     return line;
 }
 
@@ -337,7 +346,7 @@ int Session::kv_fits_after(int64_t positions, const ModelSession& freed) {
 
 std::vector<Session::CardKv> Session::kv_by_card() const {
     std::vector<CardKv> v;
-    for (int c = 0; c < m_.cards(); ++c) v.push_back({m_.device_of(c), pooled_[(size_t) c].backing()});
+    for (int c = 0; c < m_.cards(); ++c) v.push_back({m_.device_of(c), pooled_[(size_t) c].device_backing()});
     return v;
 }
 

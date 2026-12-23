@@ -95,6 +95,10 @@ bool MuseGlimmerModel::tensor_open(const model::GpuCards& cards, std::string& er
         err = "gpu-mode tensor: STQ-Trellis and 8-bit packs run on one card or split mode";
         return false;
     }
+    if (kv_host_vmm_) {
+        err = "gpu-mode tensor: --kv-resident host runs on one card or split mode";
+        return false;
+    }
     if (cards.cards.size() != kTensorCards) {
         err = "gpu-mode tensor: requires 2 GPUs";
         return false;
@@ -307,11 +311,12 @@ model::Result MuseGlimmerModel::tensor_fit(int64_t want, uint64_t vision_extra, 
             core::gpu_mem_info(&free_b, &total_b);
         }
         const uint64_t spare = c == 0 ? reserve + vision_extra : kSplitMargin;
-        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), pool_rows, gran, 0, g.n_layers, c == 0, g.n_kv / 2);
+        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), pool_rows, gran, 0, g.n_layers, c == 0, false,
+                                                  g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own = lane_bytes(g, has_drafter()) +
                              (c == 0 ? shared_bytes(g, 0, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows) + kSessionOwn
-                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, wr) + kCardSlack +
+                                     : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, 0, 0, 0, wr) + kCardSlack +
                                            (has_drafter() ? draft_head_bytes1(g, wr) : 0));
         const uint64_t need = own + spare + shape.plan.conv(want);
         if (need > free_b) {
@@ -349,6 +354,10 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
     const Geometry& g = pack.geo;
     if (pack.has_stq || pack.mx8) {
         p.why = "gpu-mode tensor: STQ-Trellis and 8-bit packs run on one card or split mode";
+        return;
+    }
+    if (ask.req.kv_host_vmm && core::vmm::host_granularity() > 0) {
+        p.why = "gpu-mode tensor: --kv-resident host runs on one card or split mode";
         return;
     }
     std::string fit_err;
@@ -407,9 +416,10 @@ void plan_tensor_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t w
         c.weights = sharded_layer_w + replicated_norm_w + rope_w + (i == 0 ? main_only_w : head1_w + draft1_w);
         c.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, drafter) : kSplitMargin;
         c.workspace = lane_bytes(g, drafter) + (i == 0 ? shared_bytes(g, 0, kv, n_sess, drafter, pack.has_stq, pack.mx8, rows)
-                                                      : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, wr) +
+                                                      : later_card_bytes(g, n_sess, drafter, pack.has_stq, pack.mx8, 0, 0, 0, wr) +
                                                             (drafter ? draft_head_bytes1(g, wr) : 0));
-        core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, pool_rows, gran, 0, g.n_layers, i == 0, g.n_kv / 2);
+        core::KvFloorShape shape = kv_floor_shape(pack, kv, want, n_sess, drafter, pool_rows, gran, 0, g.n_layers, i == 0, false,
+                                                  g.n_kv / 2);
         shape.label = "CUDA" + std::to_string(c.device);
         const uint64_t conv = shape.plan.conv(want);
         c.kv_full = conv + (i == 0 ? kSessionOwn : 0);
