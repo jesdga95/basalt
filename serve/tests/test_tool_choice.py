@@ -304,6 +304,27 @@ class Anthropic(Base):
                 self.assertEqual(b["stop_reason"], "end_turn")
                 self.assertEqual(self.offered(), (choice or {}).get("type") != "none")
 
+    def test_disable_parallel_tool_use_reaches_the_engine_grammar(self):
+        self.svc.grammar = True
+        grammars, generate = [], self.engine.generate
+
+        def recorded(ids, max_new, sampling, cancel, **kw):
+            grammars.append(sampling[GRAMMAR_KEY])
+            return generate(ids, max_new, sampling, cancel, **kw)
+
+        self.engine.generate = recorded
+        cases = [({}, None), *(({"tool_choice": choice}, None) for choice in (None, "auto", "required"))]
+        for choice in ({"type": "auto"}, {"type": "any"}, {"type": "tool", "name": "search"}):
+            cases.append(({"tool_choice": choice}, None))
+            for value, want in ((True, False), (False, None), (None, None), ("true", None), (1, None)):
+                cases.append(({"tool_choice": dict(choice, disable_parallel_tool_use=value)}, want))
+        for extra, want in cases:
+            for stream in (False, True):
+                with self.subTest(extra=extra, stream=stream):
+                    grammars.clear()
+                    self.blocks(*self.msg(stream=stream, **extra), stream)
+                    self.assertEqual({g.get("parallel") for g in grammars}, {want})
+
     def test_invalid_choices_are_400s(self):
         for extra in ({"tool_choice": {"type": "tool", "name": "nope"}}, {"tool_choice": {"type": "any"}, "tools": []},
                       {"tool_choice": {"type": "banana"}}, {"tool_choice": "any"}):

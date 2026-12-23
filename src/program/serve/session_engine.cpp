@@ -14,11 +14,12 @@ int SessionRuntime::init_before_input() {
     const double off_card = session().off_card_expert_share();
     const int lookup = session().max_lookup_window();
     const bool timed = session().timed_windows() && !o.reproducible;
-    const bool stabilize = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
+    const bool wide_solo = o.gpus.cards.size() == 1 && sessions_.size() == 1 && session().max_window() == 4 &&
                            lookup >= basalt::spec::DraftPolicy::kMaxT &&
                            session().measured_rounds() && session().copy_drafts();
-    policy.emplace(lookup, 0.03, timed, off_card, stabilize);
-    bpolicy.emplace(lookup, 0.03, timed, off_card, stabilize);
+    lookup_prompt_numbers = wide_solo && !o.reproducible;
+    policy.emplace(lookup, 0.03, timed, off_card, wide_solo);
+    bpolicy.emplace(lookup, 0.03, timed, off_card, wide_solo);
     if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096, lookup_fill_cap());
     if (o.batch > 0) {
         bs.resize((size_t) o.batch);

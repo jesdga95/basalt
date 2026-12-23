@@ -295,7 +295,8 @@ def ends_in_a_quote(parser) -> bool:
     quotes. After a space, a tab, `(`, `[`, `{`, `:`, `=` or `,` the line's own count decides, whatever came before.
     From the parser's `line` and `dquotes` (a parser without a `line` never ends in a quote). A turn-end marker coming
     inside the quote is the text the model writes about, not the end of its turn. An apostrophe inside a word is no
-    quote at all: `It's called 'strata'` ends after the pair of quotes, not inside a third one."""
+    quote at all: `It's called 'strata'` ends after the pair of quotes, not inside a third one. Nor is a single or
+    double quote right after a digit: it is a measure (`6'9"`)."""
     line = getattr(parser, "line", "")
     if not line or line[-1] not in ('"', "'", "`"):
         return False
@@ -303,8 +304,8 @@ def ends_in_a_quote(parser) -> bool:
     if len(line) - len(line.rstrip(quote)) != 1:
         return False                                          # ``` or "" is no opening quote
     before = line[-2:-1]
-    if quote != "`" and before in (".", "!", "?"):
-        return False                                          # it closes the sentence's quote
+    if quote != "`" and (before in (".", "!", "?") or before.isdigit()):
+        return False                                          # it closes the sentence's quote, or marks a measure
     if (quote == '"' and before not in (*_QUOTE_OPENERS, "=", ",")
             and (getattr(parser, "dquotes", 0) + len(_DQUOTE.findall(line))) % 2 == 0):
         return False                                          # it closes a quote an earlier line opened

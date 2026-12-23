@@ -780,6 +780,7 @@ private:
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, Session* self = nullptr);
     bool read_finish(int b, std::vector<uint32_t>& hist, int64_t& hist_tokens, std::string& e);
+    bool read_back(int b, int64_t positions, std::string& e);   // the cells a prompt read writes; false with kv_short: no room
     bool read_pause(std::string& e);   // between two chunks: the loan back and the slot's view let go, the read still open
     bool read_release(const std::vector<uint32_t>& hist, bool release_own, std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;

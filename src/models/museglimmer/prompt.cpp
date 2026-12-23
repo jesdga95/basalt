@@ -301,10 +301,22 @@ void PromptPath::forward(int l0, int l1, int rows, int64_t pos0, const int32_t* 
         AttnPrompt a;
         a.q = qp_, a.pos0 = pos0, a.gate = qg_ + qd, a.ld_gate = QG, a.sh = s, a.kv_type = m.layer_kv_type(l), a.kv = caches[(size_t) l];
         a.out = att_;
-        if (a.kv_type != KvType::F16 && !m.cut().split() && rows >= 128 && pos0 + rows >= 4096) {
+        const SplitStage stage = split_stage(m.pack(), m.cut(), l0, a.kv_type);
+        if (a.kv_type != KvType::F16 && (!m.cut().split() || stage != SplitStage::None) && rows >= 128 && pos0 + rows >= 4096) {
             a.stage_k = tmp_;
             a.stage_v = mlp_;
             a.stage_bytes = stage_bytes_;
+            if (stage == SplitStage::Slabs) {
+                // The first card may be holding a tap sum in tmp_. Only it can borrow wb_:
+                // on the second card that buffer holds taps awaiting projection.
+                if (l0 == 0 && wb_) {
+                    a.stage_k = wb_;
+                    a.stage_bytes = std::min(stage_bytes_, (size_t) E * E * sizeof(*wb_));
+                }
+                // Each card needs its packed down input only in the feed-forward step that follows.
+                a.stage_state = a4d_;
+                a.stage_state_bytes = fp4d::act_bytes(kChunk, F);
+            }
         }
         attn_prompt(a, rows, st);
         if (mx8) {

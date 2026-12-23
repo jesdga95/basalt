@@ -65,7 +65,7 @@ class PromptText:
         self.plain = list(plain)    # character spans of `body` where special-token text stays text
         self.cuts = list(cuts)      # character offsets of `body` where tokenizing starts afresh (an encoder's segments)
         self.clip = clip            # max_new is a cap: cut to the room the context leaves
-        self.n: int | None = None   # prompt tokens, from the engine's PT line
+        self.n: int | None = None   # prompt tokens, from the engine's PT line or the server's own tokenizer
         self.max_new: int | None = None   # the answer cap the engine settled on
         self.asked_max_new: int | None = None   # an explicit cap eligible for fitting, for the shortening log
         self._ids: list[int] | None = None
@@ -165,14 +165,14 @@ class PromptText:
 
 
 def tokens_known(prompt) -> bool:
-    """False for a text prompt the engine has not counted yet."""
+    """False for a text prompt whose token count is not settled yet, by the engine's count or the server's own."""
     return not isinstance(prompt, PromptText) or prompt.n is not None
 
 
 def primed(events, prompt):
-    """`events` (a generator) advanced until the engine has counted a text prompt, so an error the count finds (a prompt
-    over the context) is raised before a stream's headers go out, as it was when the server counted the tokens. The
-    items read on the way are replayed first. A prompt that is not text needs no wait."""
+    """`events` (a generator) advanced until a text prompt's token count is settled, so an error the count finds (a
+    prompt over the context) is raised before a stream's headers go out, as it was when the server counted the
+    tokens. The items read on the way are replayed first. A prompt that is not text needs no wait."""
     if not isinstance(prompt, PromptText) or tokens_known(prompt):
         return events
     held, later = [], None

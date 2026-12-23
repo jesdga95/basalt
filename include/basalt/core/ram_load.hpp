@@ -51,8 +51,10 @@ public:
     RamAllocation& operator=(const RamAllocation&) = delete;
     /// `pin` permits allocation-backed pinning; ordinary memory is registered separately after the read.  `huge`: back
     /// ordinary memory with transparent huge pages (see pin_reaches_cma).  `all_devices`: map host VMM on all cards
-    /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).
-    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true);
+    /// (true for shared/peer arenas, false for a card-private tier such as a per-card layer split).  `host_devices`: the
+    /// cards that may read the arena (the model's cards); null with `all_devices` = every visible host-mappable card.
+    bool allocate(uint64_t bytes, bool pin = true, bool huge = true, bool all_devices = true,
+                  const std::vector<int>* host_devices = nullptr);
     void reset();
     uint8_t* data() const { return data_; }
     uint64_t bytes() const { return bytes_; }
@@ -87,8 +89,10 @@ const uint8_t* held_ram_device(const void* base);
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
 /// DXGI non-local pin budget for host VMM allocations (`cuMemCreate(HOST)`), capped at WDDM's
-/// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance.
-bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false);
+/// 50% physical-RAM shared-memory commit ceiling.  `all_devices` queries the shared multi-adapter allowance;
+/// `devices`, when given, are the cards the mapping reaches (the model's cards), not every visible one.
+bool host_vmm_pin_budget(uint64_t& limit, std::string& why, bool all_devices = false,
+                         const std::vector<int>* devices = nullptr);
 /// Extra peer headroom for shared host VMM when each peer byte replaces one byte of a RAM tier of `bytes`.
 /// The peer takes whole multiples of `unit`. Zero when the reserve suffices or the budget is unknown.
 uint64_t host_vmm_peer_reserve(int device, uint64_t reserve, uint64_t bytes, uint64_t unit);

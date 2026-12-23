@@ -7,7 +7,7 @@
 //    {0,1,2,3,8,9,10,11} for ch0, {4,5,6,7,12,13,14,15} for ch1) and high 128-bit lane = output g + 8
 //    with the identical input order.
 // 2. Pure-integer exact FP16 halfSum decode (zero vcvtph2ps, zero vpgatherdd / L2 LUT contention across
-//    shared E-core L2 clusters): every PAIR1 mask (n = 24..64) clears FP16 exponent bits 14..12, so each
+//    shared E-core L2 clusters): every PAIR1 mask (n = 16..64) clears FP16 exponent bits 14..12, so each
 //    masked half has exponent e in {0, 1, 2, 3}.  Scaled by 2^24, its magnitude is sig * {1, 1, 2, 4}[e]
 //    where sig = (h & 0x3ff) | min(h & 0xc00, 1024).  Applying sign via vpsignw and summing both halves per
 //    dword via vpmaddwd(sig, sc) yields w * 4096 (max |w * 4096| = 15464).
@@ -124,7 +124,7 @@ STQ_FORCEINLINE __m256i extract8(__m256i v, __m256i bctl, __m256i bshr) {
 constexpr float kInvBlockScale = 1.0f / 4096.0f;   // 1 / 4096 (q15 pre-quantized in stq_prep)
 
 // Exact pure-integer decode of 16 FP16 halves from `raw` masked by `mask_abs = mask & 0x0fff0fff`.
-// Every PAIR1 mask (n = 24..64) has sign bit 15 = 1 and exponent bits 14..12 = 0 in both halves, so `x = raw & mask_abs`
+// Every PAIR1 mask (n = 16..64) has sign bit 15 = 1 and exponent bits 14..12 = 0 in both halves, so `x = raw & mask_abs`
 // equals 1024*e + m (e in 0..3, m in 0..1023) in a single vpand, and sign bit 15 of `raw` matches `raw & mask`.
 // Chained saturation: u = x + max(x - 2048, 0) gives {x, x, 2x-2048, 2x-2048}; then u + max(u - 4096, 0) adds
 // 2*(x - 3072) only for e == 3, yielding exact {m, 1024+m, 2048+2m, 4096+4m} <= 8188 in 6 instructions (down from 8).
@@ -136,7 +136,7 @@ STQ_FORCEINLINE __m256i half_signed_from_raw(__m256i raw, __m256i mask_abs) {
 }
 
 // Pure-integer decode of 8 PAIR1 products (codeword * mult) into their signed halves, scaled by 4096: w0 = s0.lo + s0.hi,
-// w1 = s1.lo + s1.hi.  All 21 PAIR1 rates have rot in {3, 19}; since rotl32(x, 19) is rotl32(x, 3) with swapped 16-bit
+// w1 = s1.lo + s1.hi.  All 25 PAIR1 rates have rot in {3, 19}; since rotl32(x, 19) is rotl32(x, 3) with swapped 16-bit
 // halves and we sum the two halves commutatively, pre-swapping `mask1`'s halves for rot == 19 collapses all rates to a
 // single rot == 3 shift.
 STQ_FORCEINLINE void decode8_split_s01(__m256i prod, __m256i v_m0, __m256i v_m1, __m256i& s0, __m256i& s1) {

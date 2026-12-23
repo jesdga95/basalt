@@ -16,6 +16,13 @@ static void check(bool ok, const char* what) {
 int main() {
     constexpr uint64_t MiB = 1ull << 20, GiB = 1ull << 30;
 
+    check(resident_copy_target(13 * GiB, 14 * GiB, 0, 11 * GiB, true) == 11 * GiB,
+          "a pinned budget cannot promise the whole copy above the available room");
+    check(resident_copy_target(13 * GiB, 8 * GiB, 0, 11 * GiB, true) == 8 * GiB, "a smaller budget holds");
+    check(resident_copy_target(13 * GiB, 14 * GiB, 0, 16 * GiB, true) == 13 * GiB, "only the complement needs a copy");
+    check(resident_copy_target(13 * GiB, 0, 12 * GiB, 11 * GiB, true) == 11 * GiB, "the automatic target still fits");
+    check(resident_copy_target(13 * GiB, 14 * GiB, 0, 11 * GiB, false) == 13 * GiB, "a forced pageable copy may go further");
+
     // the checkpoint pool: one session's 63 MiB part, the solo chain and one batch slot
     const uint64_t demand_blocks = basalt::program::conv_cache::pool_most(1, 1) + 1;
     const CheckpointBlocks cp = checkpoint_blocks(63 * MiB, {63 * MiB}, 4096 * MiB, 1, 1);
