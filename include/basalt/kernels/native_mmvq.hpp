@@ -212,6 +212,11 @@ inline constexpr int kMxEpiMaxCols = 16;
 /// multiple of 128, n_out of 32, ncols 1..kMxEpiMaxCols; q_out must not overlap x_q8_1.
 void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
                                   float cap, void* stream);
+/// MXFP4 (type 39) rows of 17 bytes per 32 weights against Q8_1 (n_in a multiple of 128, n_out a multiple of 16).
+void native_mxfp4_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// MXFP4 product with capped squared ReLU directly into Q8_1 columns (n_in a multiple of 128, n_out of 32, ncols 1..16).
+void native_mxfp4_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
+                                  float cap, void* stream);
 
 bool native_mmvq_supported(int ggml_type) noexcept;
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);

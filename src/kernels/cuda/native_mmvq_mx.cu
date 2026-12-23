@@ -10,6 +10,7 @@
 // variants (mx_mmvq_stage, mx_mmvq_cpasync_stage, pair, grouped, rows) replay the exact same tree, so every output is
 // bitwise identical across warp counts, row block sizes, load widths, and column counts.
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/kernels/mxfp4_scale.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "mx_mma.cuh"
 #include "native_mmvq_mx_cpasync.cuh"
@@ -29,6 +30,7 @@ constexpr int kRowsPerBlock = 16;
 
 template <int TY>
 __host__ __device__ constexpr int64_t row_bytes(int n_in) {
+    if constexpr (TY == 39) return (int64_t) n_in / 32 * 17;
     return TY == 46 ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
 }
 
@@ -124,6 +126,10 @@ __device__ __forceinline__ T mx_input(const T* p) {
     if constexpr (COHERENT) return *p;
     else return __ldg(p);
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#include "native_mmvq_mxfp4.cuh"
+#endif
 
 /// Stage: rows [row0, row0 + RPB) of `w_base` times columns [col0, col0 + 8 CT) of `x_base` (column c at
 /// `x_base + c * x_col_words`), written to `y_base + (col0 + col) * y_col_stride + row0 + row`.
@@ -239,6 +245,10 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             }
         }
     }
+    if constexpr (TY == 39) {
+        static_assert(RPB == 16 && !GATHER && !PAIRS && !PK && STAGE == 0);
+        mx4_tiles<CT, WPB, kChains>(wra, wrb, xg, x0, x1, wp, t, nb, col0, ncols, acc);
+    } else {
 #pragma unroll 4
     for (int m = kStage; m < (nb + WPB - 1) / WPB; ++m) {
         const int u = wp + WPB * m;
@@ -370,6 +380,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
             }
         }
     }
+    }
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
         if (ct > 0 && col0 + 8 * ct >= ncols) break;   // block-uniform
@@ -473,7 +484,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
     if constexpr (Width) n_in = Width;
     (void) n_out;
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (Width == 1536), 0, PAIRS, PK>(
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB, false, (TY == 39 || Width == 1536), 0, PAIRS, PK>(
         W, X, Y, n_in, ncols, x_col_words, (int64_t) ld_y, (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT,
         (int) threadIdx.x, s_part);
 }
@@ -482,7 +493,7 @@ __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __rest
 /// [32 blockIdx.x + 16 h, + 16) with mx_mmvq_stage's WPB-warp tree, so every value has native_mxfp8_mmvq's bits), the
 /// block's [ncols][32] outputs gathered in shared memory, then the clamped ReLU^2 into the q8_1 codes at q_out (column
 /// c's block blockIdx.x at c * n_out / 32), a warp a column.
-template <int CT, int WPB, int STAGE>
+template <int CT, int WPB, int STAGE, int TY = 46>
 __global__ void __launch_bounds__(64 * WPB) mx_mmvq_relu2_q8_1_kernel(const uint8_t* __restrict__ W,
                                                                       const uint32_t* X, uint8_t* q_out,
                                                                       int n_in, int n_out, int ncols, float cap) {
@@ -493,8 +504,8 @@ __global__ void __launch_bounds__(64 * WPB) mx_mmvq_relu2_q8_1_kernel(const uint
     if constexpr (STAGE == 0) pdl_wait();
     const int tid = (int) threadIdx.x, h = tid / kG;
     const int row0 = (int) blockIdx.x * kR;
-    mx_mmvq_stage<46, CT, WPB, false, 16, false, true, STAGE>(
-        W + (int64_t) (row0 + 16 * h) * row_bytes<46>(n_in), X, s_y + 16 * h, n_in, ncols,
+    mx_mmvq_stage<TY, CT, WPB, false, 16, false, true, STAGE>(
+        W + (int64_t) (row0 + 16 * h) * row_bytes<TY>(n_in), X, s_y + 16 * h, n_in, ncols,
         (int64_t) (n_in / 32) * 9, kR, 0, 0, tid - h * kG, s_part[h]);
     __syncthreads();
     const int c = tid >> 5, lane = tid & 31;
@@ -553,14 +564,14 @@ __global__ void __launch_bounds__(512) mx_mmvq_rows_kernel(const uint8_t* __rest
 
 template <int TY>
 void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ld_y, int ncols, void* stream) {
-    if (n_in <= 0 || n_in % (TY == 46 ? 128 : 32) != 0)
-        throw std::invalid_argument(TY == 46 ? "native MXFP8 MMVQ requires n_in a positive multiple of 128"
-                                             : "native BF16 MMVQ requires n_in a positive multiple of 32");
+    if (n_in <= 0 || n_in % ((TY == 46 || TY == 39) ? 128 : 32) != 0)
+        throw std::invalid_argument((TY == 46 || TY == 39) ? "native MXFP8 / MXFP4 MMVQ requires n_in a positive multiple of 128"
+                                                           : "native BF16 MMVQ requires n_in a positive multiple of 32");
     if (n_out <= 0 || n_out % kRowsPerBlock != 0)
         throw std::invalid_argument("native MXFP8 / BF16 MMVQ requires n_out a multiple of 16");
     if (ld_y < n_out) throw std::invalid_argument("native MXFP8 / BF16 MMVQ requires ld_y >= n_out");
     if (ncols <= 0) throw std::invalid_argument("native MMVQ requires ncols > 0");
-    if (!weights || !x_q8_1 || !y || (reinterpret_cast<uintptr_t>(weights) & 7) != 0 ||
+    if (!weights || !x_q8_1 || !y || (reinterpret_cast<uintptr_t>(weights) & (TY == 39 ? 3 : 7)) != 0 ||
         (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(y) & 3) != 0)
         throw std::invalid_argument("native MXFP8 / BF16 MMVQ: null or misaligned pointer");
     const int ct = ncols <= 8 ? 1 : ncols <= 16 ? 2 : 4;
@@ -631,6 +642,19 @@ void launch(const void* weights, const void* x_q8_1, float* y, int n_in, int n_o
             }
         } else {
             launch_pdl(mx_mmvq_kernel<46, 4, 8, false, 16>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+        }
+    } else if constexpr (TY == 39) {
+        const int sms = device_info(s).sms;
+        const int blocks = row_blocks * y_tiles;
+        const bool mid_16w = ct <= 2 && sms > 0 && ((blocks <= 2 * sms && nb >= 48) || nb >= 96);
+        if (ct == 1) {
+            if (mid_16w) launch_pdl(mx_mmvq_kernel<39, 1, 16, false>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+            else launch_pdl(mx_mmvq_kernel<39, 1, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+        } else if (ct == 2) {
+            if (mid_16w) launch_pdl(mx_mmvq_kernel<39, 2, 16, false>, grid, dim3(512), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+            else launch_pdl(mx_mmvq_kernel<39, 2, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
+        } else {
+            launch_pdl(mx_mmvq_kernel<39, 4, 8, false>, grid, dim3(256), 0, s, w, x, y, n_in, n_out, ld_y, ncols);
         }
     } else {
         const bool aligned16 = (reinterpret_cast<uintptr_t>(weights) & 15) == 0;
@@ -926,6 +950,31 @@ void native_mxfp8_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void*
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess)
         throw std::runtime_error(std::string("native_mxfp8_mmvq_relu2_q8_1 launch: ") + cudaGetErrorString(e));
+}
+
+void native_mxfp4_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    launch<39>(weights, x_q8_1, y, n_in, n_out, n_out, ncols, stream);
+}
+
+void native_mxfp4_mmvq_relu2_q8_1(const void* weights, const void* x_q8_1, void* q_out, int n_in, int n_out, int ncols,
+                                  float cap, void* stream) {
+    if (n_in <= 0 || n_in % 128 != 0 || n_out <= 0 || n_out % 32 != 0 || ncols < 1 || ncols > kMxEpiMaxCols)
+        throw std::invalid_argument("native_mxfp4_mmvq_relu2_q8_1: n_in a multiple of 128, n_out of 32, ncols 1..16");
+    if (!weights || !x_q8_1 || !q_out || (reinterpret_cast<uintptr_t>(weights) & 3) != 0 ||
+        (reinterpret_cast<uintptr_t>(x_q8_1) & 3) != 0 || (reinterpret_cast<uintptr_t>(q_out) & 7) != 0 ||
+        q_out == x_q8_1)
+        throw std::invalid_argument("native_mxfp4_mmvq_relu2_q8_1: null, misaligned or aliased pointer");
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* x = static_cast<const uint32_t*>(x_q8_1);
+    auto* q = static_cast<uint8_t*>(q_out);
+    const auto s = static_cast<cudaStream_t>(stream);
+#define RELU2_W4(CT, WPB) launch_pdl(mx_mmvq_relu2_q8_1_kernel<CT, WPB, 0, 39>, dim3((unsigned) (n_out / 32)), \
+                                     dim3(64 * WPB), 0, s, w, x, q, n_in, n_out, ncols, cap)
+    if (n_in / 32 >= 96) { if (ncols <= 8) RELU2_W4(1, 16); else RELU2_W4(2, 16); }
+    else { if (ncols <= 8) RELU2_W4(1, 8); else RELU2_W4(2, 8); }
+#undef RELU2_W4
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("native_mxfp4_mmvq_relu2_q8_1 launch: ") + cudaGetErrorString(e));
 }
 
 void native_bf16_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {

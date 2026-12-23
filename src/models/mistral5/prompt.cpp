@@ -192,6 +192,7 @@ cudaError_t PromptPath::alloc_all() {
     }
     bounds1_ = (int32_t*) a(8);
     blk1_ = (int32_t*) a(8);
+    blk1_w4_ = (int32_t*) a(8);
     eb_.sort_scr = a(bk::moe_sort_scratch((int) P, g.n_expert));
     eb_.bounds = (int32_t*) a((size_t) (g.n_expert + 1) * 4);
     eb_.tok = (int32_t*) a((size_t) P * 4), eb_.dst = (int32_t*) a((size_t) P * 4);
@@ -205,6 +206,7 @@ cudaError_t PromptPath::alloc_all() {
         return status == cudaSuccess ? cudaErrorUnknown : status;
     }
     plan_rows_ = 0;
+    plan_rows_w4_ = 0;
     return staging_ ? cudaMemsetAsync(staging_, 0, bytes, copy_) : cudaSuccess;
 }
 
@@ -637,6 +639,16 @@ void PromptPath::plan_rows(int rows, cudaStream_t st) {
     plan_rows_ = rows;
 }
 
+void PromptPath::plan_rows_w4(int rows, cudaStream_t st) {
+    if (rows == plan_rows_w4_) return;
+    if (rows != plan_rows_) {
+        const int32_t b[2] = {0, rows};
+        cudaMemcpyAsync(bounds1_, b, 8, cudaMemcpyHostToDevice, st);
+    }
+    mx::plan_blocks_w4(bounds1_, 1, blk1_w4_, st);
+    plan_rows_w4_ = rows;
+}
+
 mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     mx::Product p;
     p.base = m.w;
@@ -646,8 +658,9 @@ mx::Product PromptPath::one(const Mx8& m, const void* act, int rows) const {
     p.act = act;
     p.act_rows = rows;
     p.bounds = bounds1_;
-    p.blk_off = blk1_;
-    p.blocks = mx::max_blocks(rows, 1);
+    p.blk_off = m.mxfp4 ? blk1_w4_ : blk1_;
+    p.blocks = m.mxfp4 ? mx::max_blocks_w4(rows, 1) : mx::max_blocks(rows, 1);
+    p.w_mxfp4 = m.mxfp4;
     return p;
 }
 
@@ -665,6 +678,14 @@ void PromptPath::gdp_input(const GdpWeights& g, const uint16_t* xa, int rows, fl
 }
 
 void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y, cudaStream_t st) {
+    if (m.mxfp4) {
+        plan_rows_w4(rows, st);
+        mx::Product p = one(m, planes, rows);
+        p.dst = y;
+        p.ld_dst = m.rows;
+        mx::run(p, st);
+        return;
+    }
     const mx::DenseOut d{m.w, m.rows, y, m.rows};
     if (m.paired) {
         if (!mx::dense_paired_fits(m.K, d))
@@ -684,15 +705,24 @@ void PromptPath::mx8_planes(const Mx8& m, const void* planes, int rows, float* y
 }
 
 void PromptPath::mlp(const Mx8& up, const Mx8& down, int rows, float* y, cudaStream_t st) {
-    if (!up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {
+    if (!up.mxfp4 && !up.paired && mx::dense_relu2_fits(up.K, up.w, up.rows, eb_.xq_h)) {
         mx::dense_relu2_mxfp8(up.w, up.rows, up.K, input_planes(), rows, m_.geo().clamp, eb_.xq_h, st);
     } else {
-        plan_rows(rows, st);
+        if (up.mxfp4) plan_rows_w4(rows, st);
+        else plan_rows(rows, st);
         mx::Product u = one(up, input_planes(), rows);
         u.relu2_act = eb_.xq_h;   // H [rows][up.rows] in MXFP8 planes straight from the product
         u.relu2_rows = rows;
         u.relu2_cap = m_.geo().clamp;
         mx::run(u, st);
+    }
+    if (down.mxfp4) {
+        plan_rows_w4(rows, st);
+        mx::Product d = one(down, eb_.xq_h, rows);
+        d.dst = y;
+        d.ld_dst = down.rows;
+        mx::run(d, st);
+        return;
     }
     const mx::DenseOut dd{down.w, down.rows, y, down.rows};
     if (down.paired) {

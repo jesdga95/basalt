@@ -141,6 +141,7 @@ private:
     void gemm_xb(const uint16_t* w, int64_t n_out, int64_t K, const uint16_t* x, int rows, float* y, int64_t ld_y,
                  bool accumulate, cudaStream_t st);
     void plan_rows(int rows, cudaStream_t st);
+    void plan_rows_w4(int rows, cudaStream_t st);
     prefill::mxfp8::Product one(const Mx8& m, const void* act, int rows) const;
     void issue(int l, int rows);
     size_t staging_bytes() const { return 2 * (size_t) stage_n_ * m_.stage_slot() + 4096; }
@@ -158,8 +159,8 @@ private:
     int rows_ = 0;                      // the open buffers' rows
     int fit_ = kMaxChunk;               // the widest buffers the card had room for in this read
     // the buffers of the products
-    int32_t *bounds1_ = nullptr, *blk1_ = nullptr;   // {0, rows} and its GEMM blocks, for plan_rows_ rows
-    int plan_rows_ = 0;
+    int32_t *bounds1_ = nullptr, *blk1_ = nullptr, *blk1_w4_ = nullptr;   // {0, rows} and its GEMM blocks
+    int plan_rows_ = 0, plan_rows_w4_ = 0;
     // Conversion scratch before the routed output, before the mixer update and beside the scan output.
     uint16_t *route_act_ = nullptr, *act_ = nullptr, *out_act_ = nullptr;
     void* blas_ = nullptr;                           // cublasHandle_t

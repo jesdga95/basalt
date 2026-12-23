@@ -39,11 +39,12 @@ constexpr int kMaxDrafts = 3;
 // are given rows kDraftCtxMin at a time
 constexpr int64_t kDraftCtxRows = 512, kDraftCtxPromptRows = 384, kDraftCtxMin = 4;
 
-/// An MXFP8 matrix (type 46) [rows][K] on the card.
+/// An MXFP8 matrix (type 46) [rows][K] on the card. Non-head dense projections may also hold block_mxfp4 (type 39).
 struct Mx8 {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool paired = false;
+    bool mxfp4 = false;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {

@@ -46,8 +46,10 @@ constexpr uint64_t kModuleRoom = 256ull << 20;
 // The tier's admission constants and kLayerSlotWeights live in pack.hpp so ExpertTier and TpExpertStore share them.
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
+constexpr int kTypeMxfp4 = 39;
 constexpr int kTypeMxfp8 = 46;
 
+uint64_t mx4_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 32) * 17; }
 uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
 
 }  // namespace
@@ -303,8 +305,12 @@ float* Mistral5Model::small(const std::string& name, uint64_t floats, core::Load
 bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
                         std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    const bool mx4 = t && t->type == kTypeMxfp4 && name != "output";
+    if (!t || (!mx4 && t->type != kTypeMxfp8) || K % 128 || rows % 16 ||
+        t->bytes != (mx4 ? mx4_bytes(rows, K) : mx8_bytes(rows, K))) {
+        const char* expected = name == "output" ? "MXFP8" : "MXFP8 or MXFP4";
+        err = name + (t ? std::string(" is not ") + expected + " [" + std::to_string(rows) + "][" + std::to_string(K) + "]"
+                        : " is missing");
         return false;
     }
     void* p = device_buf(t->bytes);
@@ -319,7 +325,7 @@ bool Mistral5Model::mx8(const std::string& name, int64_t rows, int64_t K, core::
     it.dev = p;
     it.device = device_;
     reads.add(it);
-    m = {static_cast<const uint8_t*>(p), rows, K};
+    m = {static_cast<const uint8_t*>(p), rows, K, false, mx4};
     weight_bytes_ += t->bytes;
     return true;
 }
@@ -645,7 +651,7 @@ bool Mistral5Model::pack_paired_downs(int rank, std::string& err) {
     if (slots_ > 1) return true;   // batch windows can exceed 32 rows; keep paired layout for solo windows
     namespace mx = basalt::prefill::mxfp8;
     auto fits = [](const Mx8& m) {
-        if (!m.w || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
+        if (!m.w || m.mxfp4 || m.rows != 3072 || (m.K != 2048 && m.K != 4096 && m.K != 6144 && m.K != 12288)) return false;
         return mx::dense_paired_shape_fits(m.K, m.rows, m.w);
     };
     size_t max_b = 0;

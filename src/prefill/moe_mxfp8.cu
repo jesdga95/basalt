@@ -474,7 +474,7 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
 #pragma unroll
                 for (int mt = 0; mt < LiveMT; ++mt) sfa[mt] = asc[warp_m * Tile + mt * 16 + sfa_row];
 
-                unsigned sfb[4];
+                unsigned sfb[4], sfb_mask[4];
                 const uint8_t* bp[4];
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
@@ -486,18 +486,22 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                         bp[r] = bs + warp_n * 2048 + 32 * (tig ^ ((warp_n & 1) * 2)) + 4 * group;
                         const unsigned v = scales[32 * tig];
                         sfb[r] = v == 255u ? 0u : v;
+                        sfb_mask[r] = v == 255u ? 0u : 0x3C3C3C3Cu;
                     } else if constexpr (CM) {   // the row's four scales, then its four blocks' 16 bytes of pairs
                         bp[r] = p + 4;
                         const unsigned v = p[tig];
                         sfb[r] = v == 255u ? 0u : v;
+                        sfb_mask[r] = v == 255u ? 0u : 0x3C3C3C3Cu;
                     } else if constexpr (W4) {   // one raw block's scale per lane
                         bp[r] = p;
                         const unsigned v = p[tig * kB4Block];
                         sfb[r] = v == 255u ? 0u : v;
+                        sfb_mask[r] = v == 255u ? 0u : 0x3C3C3C3Cu;
                     } else {
                         bp[r] = p + 4;
                         const unsigned v = *reinterpret_cast<const uint32_t*>(p);
                         sfb[r] = v & ~__vcmpeq4(v, 0xffffffffu);
+                        sfb_mask[r] = 0x3C3C3C3Cu;
                     }
                 }
 
@@ -516,18 +520,21 @@ __global__ __launch_bounds__(kThreads, W4 ? 2 : 1) void gemm_kernel(const GemmAr
                             const uint32_t x = __byte_perm(w[0], w[32], perm);
                             const uint32_t y = __byte_perm(w[64], w[96], perm);
                             const unsigned shift = r < 2 ? 0 : 4;
-                            b0 = ((x >> shift) & 0x0F0F0F0Fu) << 2;
-                            b1 = ((y >> shift) & 0x0F0F0F0Fu) << 2;
+                            const unsigned mask = __shfl_sync(0xffffffffu, sfb_mask[r], (int) ((threadIdx.x & 28u) | (unsigned) KS));
+                            b0 = ((x >> shift) << 2) & mask;
+                            b1 = ((y >> shift) << 2) & mask;
                         } else if constexpr (CM) {   // bytes 4t..4t+3 of block KS's pairs, word-aligned in the tile
                             const uint32_t x = *reinterpret_cast<const uint32_t*>(bp[r] + KS * 16 + 4 * tig);
-                            b0 = (x & 0x0F0F0F0Fu) << 2;
-                            b1 = (x >> 2) & 0x3C3C3C3Cu;
+                            const unsigned mask = __shfl_sync(0xffffffffu, sfb_mask[r], (int) ((threadIdx.x & 28u) | (unsigned) KS));
+                            b0 = (x << 2) & mask;
+                            b1 = (x >> 2) & mask;
                         } else if constexpr (W4) {   // bytes 4t..4t+3 of block KS's pairs (from a 4-byte-aligned row: funnel two words)
                             constexpr int kOff = (KS * kB4Block + 1) & 3;
                             const uint32_t* w = reinterpret_cast<const uint32_t*>(bp[r] + KS * kB4Block + 1 - kOff + 4 * tig);
                             const uint32_t x = kOff ? __funnelshift_r(w[0], w[1], 8 * kOff) : w[0];
-                            b0 = (x & 0x0F0F0F0Fu) << 2;   // E2M1 codes where the MMA reads them: bits 5..2
-                            b1 = (x >> 2) & 0x3C3C3C3Cu;
+                            const unsigned mask = __shfl_sync(0xffffffffu, sfb_mask[r], (int) ((threadIdx.x & 28u) | (unsigned) KS));
+                            b0 = (x << 2) & mask;   // E2M1 codes where the MMA reads them: bits 5..2
+                            b1 = (x >> 2) & mask;
                         } else {
                             const uint8_t* q = bp[r] + KS * 32;
                             b0 = *reinterpret_cast<const uint32_t*>(q + 4 * tig);

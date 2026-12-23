@@ -913,6 +913,7 @@ void ext_parity_cases() {
     ck(cudaStreamDestroy(s), "ext stream destroy");
 }
 
+#include "mmvq_mxfp4_parity.inc"
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -980,6 +981,10 @@ int main(int argc, char** argv) {
         mmq_case(5120, 8192, 4096, true);
         mmq_case(32768, 1280, 4096, true);
     }
+    mxfp4_parity_case(4096, 3072, 16, 401, bench);
+    mxfp4_parity_case(3072, 4096, 16, 402, bench);
+    mxfp4_parity_case(18432, 3072, 9, 403, bench);
+    mxfp4_prefill_sentinel_case();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
