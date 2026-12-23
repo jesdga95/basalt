@@ -31,7 +31,7 @@ from serve.service import Service
 from serve.util.ui_state import UIState, stream_state
 from serve.handler_body import BadBody, body_reading
 from serve.handler_chat import ChatRoutes
-from serve.handler_pages import CONTROL_BODY_MAX, page_routes
+from serve.handler_pages import CONFIG_ROUTES, CONTROL_BODY_MAX, page_routes
 from serve.handler_raw import RawRoutes
 from serve.api.openapi import docs_page, spec as openapi_spec
 
@@ -82,10 +82,7 @@ OWN_PAGE_ROUTES = {
     "/v1/cache/clear": "the conversation cache can be emptied",
     "/api/salty/propose": "a config change can be proposed",
     "/api/salty/save": "the config can be changed",
-    "/api/config/read": "the config can be read",
-    "/api/config/check": "a config can be checked",
-    "/api/config/merge": "a config edit can be merged",
-    "/api/config/save": "the config can be changed",
+    **CONFIG_ROUTES,
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
 TURN_POLL_S = 0.5                           # how soon a request waiting for its turn notices its client left
@@ -110,8 +107,7 @@ WEB_PATHS = frozenset({
     "", "/api-monitor", "/status",
     "/api/state/stream", "/api/logs", "/api/logs/stream", "/api/monitor", "/api/monitor/clear",
     "/api/pricing", "/api/totals-reset", "/api/docs/search", "/api/docs/read", "/api/salty/config",
-    "/api/salty/propose", "/api/salty/save", "/api/config/read", "/api/config/check",
-    "/api/config/merge", "/api/config/save",
+    "/api/salty/propose", "/api/salty/save", *CONFIG_ROUTES,
     "/load", "/unload", "/sleep", "/wake", "/pause", "/models/load", "/models/unload",
     "/v1/load", "/v1/unload", "/v1/vram", "/v1/trace", "/v1/cache/clear",
 })
@@ -122,6 +118,8 @@ BOTH_PATHS = frozenset({"/health", "/api/health", "/openapi.json", "/docs", "/re
 def _serves(path: str, surface) -> bool:
     """Whether this listener answers `path`: one socket (surface None) answers everything; split, the page's own
     routes answer on the web listener and the client APIs on the API listener, each 404ing the other's."""
+    if path.startswith("/api/config/") and path not in CONFIG_ROUTES:
+        return False
     if surface is None or path in BOTH_PATHS:
         return True
     web = path in WEB_PATHS or path.startswith(WEB_PREFIXES)
@@ -637,7 +635,7 @@ def make_handler(target: Service | Router, surface=None, web_port=None, api_scri
                     raise ValueError("send a JSON object")
                 if path in ("/api/salty/propose", "/api/salty/save"):
                     return self._salty_change(path, req)
-                if path.startswith("/api/config/"):
+                if path in CONFIG_ROUTES:
                     return self._config_text(path.rpartition("/")[2], req)
                 if path in ("/sleep", "/wake"):
                     if req and set(req) != {"model"}:
