@@ -8,6 +8,11 @@
 .mcard { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 16px 18px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
 .mcard h2 { font: 600 16px/1.2 var(--font-sans); text-wrap: balance; }
 .mhead { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+/* the header folds the card: a chevron by the badges turns, the fold itself is the details' own open state */
+.mcard summary { cursor: pointer; list-style: none; }
+.mcard summary::-webkit-details-marker { display: none; }
+.mcard summary::after { content: ""; flex: none; width: 7px; height: 7px; margin-top: 5px; border-right: 2px solid var(--fg-3); border-bottom: 2px solid var(--fg-3); transform: rotate(45deg); transition: transform .15s ease; }
+.mcard:not([open]) summary::after { transform: rotate(-45deg); }
 .mflags { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .mstate { font: 500 var(--fs-meta)/1 var(--font-mono); padding: 3px 7px; border-radius: 5px; border: 1px solid var(--line); color: var(--fg-3); white-space: nowrap; }
 .mstate.done { color: var(--ok); border-color: rgba(163, 184, 75, .35); }
