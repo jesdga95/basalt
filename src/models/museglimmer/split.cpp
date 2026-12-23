@@ -68,26 +68,35 @@ constexpr uint64_t kCardSlack = 256 * kMiB;   // a card's cuBLAS handle and what
 // weights are not on the card: the tower is staged in RAM), the head's scratch and the side scratch beyond a later
 // card's, every session's own buffers and fixed region, and the image encoder's room beyond the prompt path's buffers it
 // borrows.
-uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft, uint64_t gran) {
+uint64_t main_fixed_bytes(const Pack& pack, KvType kv, int sessions, bool vision, bool draft, uint64_t gran, int rows) {
     const Geometry& g = pack.geo;
     uint64_t n = 0;
     for (const char* t : {"token_embd.weight", "token_embd.scale", "output.weight", "output.scale"})
         if (const TensorRef* r = pack.find(t)) n += core::cuda_malloc_bytes(r->bytes);
     if (draft) n += drafter_card_bytes(pack);
     n += core::cuda_malloc_bytes((uint64_t) g.n_embd * 4);   // the final norm's factors
-    const uint64_t all = attach_bytes(pack, kStageCells, kv, sessions, draft);
-    const uint64_t later = later_card_bytes(g, sessions, draft, pack.has_stq, pack.mx8);
+    const uint64_t all = attach_bytes(pack, kStageCells, kv, sessions, draft, rows);
+    const uint64_t later = later_card_bytes(g, sessions, draft, pack.has_stq, pack.mx8, rows);
     n += all > later ? all - later : 0;
-    n += (uint64_t) std::max(sessions, 1) * core::kv_pages(pool_fixed_bytes(g, draft), gran);
+    n += (uint64_t) std::max(sessions, 1) * core::kv_pages(pool_fixed_bytes(g, draft, rows), gran);
     return n + vision_room(pack, vision, draft);
 }
 
 // What every card holds whatever its layers: its scratch, prompt path, rotary tables, cuBLAS, each slot's graphs and
 // VMM page rounding for its full and ring KV ranges.
-uint64_t card_fixed_bytes(const Geometry& g, int64_t context, int sessions, bool draft, bool has_stq, bool mx8, uint64_t gran) {
-    return later_card_bytes(g, sessions, draft, has_stq, mx8) + core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
+uint64_t card_fixed_bytes(const Geometry& g, int64_t context, int sessions, bool draft, bool has_stq, bool mx8, uint64_t gran, int rows) {
+    return later_card_bytes(g, sessions, draft, has_stq, mx8, rows) + core::cuda_malloc_bytes((uint64_t) rope_lo_floats(g.hd) * 4) +
            core::cuda_malloc_bytes((uint64_t) rope_hi_floats(g.hd, context) * 4) + kCardSlack +
            (uint64_t) std::max(sessions, 1) * kSessionGraphs + 2 * gran;
+}
+
+model::SplitSpec split_space(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv,
+                             const model::GpuCards& cards, int rows) {
+    const int n = std::max(req.sessions, 1);
+    const bool draft = req.draft && pack.geo.draft.layers > 0;
+    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
+    return split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, kv, n, req.vision, draft, gran, rows),
+                         card_fixed_bytes(pack.geo, want, n, draft, pack.has_stq, pack.mx8, gran, rows), split_main_reserve(req));
 }
 
 }  // namespace
@@ -96,12 +105,17 @@ uint64_t split_main_reserve(const model::LoadRequest& req) {
     return (uint64_t) program::resolve_vram_reserve(req.vram_reserve_given, req.vram_reserve_mib, models::kMuseglimmerReserve.mib, 0).mib * kMiB;
 }
 
+int split_verify_rows(const Pack& pack, const model::LoadRequest& req, int64_t want, KvType kv, const model::GpuCards& cards) {
+    const int rows = verify_rows(pack, req, true);
+    if (rows == kRows) return kRows;
+    const auto base = model::split_cut(cards, split_space(pack, req, want, kv, cards, kRows));
+    if (!base.error.empty()) return kRows;
+    const auto wide = model::split_cut(cards, split_space(pack, req, want, kv, cards, rows));
+    return wide.error.empty() && wide.first == base.first ? rows : kRows;
+}
+
 model::SplitSpec MuseGlimmerModel::split_spec(const model::GpuCards& c) const {
-    const int n = std::max(flags_.sessions, 1);
-    const bool draft = flags_.draft && pack_.geo.draft.layers > 0;
-    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-    return split_spec_of(pack_, split_want_, kv_, c, main_fixed_bytes(pack_, kv_, n, flags_.vision, draft, gran),
-                         card_fixed_bytes(pack_.geo, split_want_, n, draft, pack_.has_stq, pack_.mx8, gran), split_main_reserve(flags_));
+    return split_space(pack_, flags_, split_want_, kv_, c, split_rows_);
 }
 
 bool MuseGlimmerModel::split_place(const model::SplitCut& cut, const std::vector<int>& devices, std::string&) {
@@ -130,6 +144,7 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
     if (miss) *miss = {};
     const Geometry& g = pack_.geo;
     const int n_sess = std::max(flags_.sessions, 1);
+    const int rows = verify_rows();
     const uint64_t asked = split_main_reserve(flags_);
     const uint64_t reserve = asked > vision_modules ? asked - vision_modules : 0;   // [vision]
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
@@ -152,13 +167,13 @@ model::Result MuseGlimmerModel::split_fit(int64_t want, uint64_t vision_extra, u
         for (int k = 0; k < c; ++k)
             if (device_of(k) == device_of(c))
                 taken += floor_shapes_[(size_t) k].plan.conv(want) +
-                         (k == 0 ? shared_bytes(g, kStageCells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8)
-                                 : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8));
-        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), kRows, gran, cut_.begin(c), cut_.end(c), c == 0);
+                         (k == 0 ? shared_bytes(g, kStageCells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows)
+                                 : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows));
+        core::KvFloorShape shape = kv_floor_shape(pack_, kv_, want, n_sess, has_drafter(), rows, gran, cut_.begin(c), cut_.end(c), c == 0);
         shape.label = "CUDA" + std::to_string(device_of(c));
         const uint64_t own =
-            c == 0 ? shared_bytes(g, kStageCells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8)
-                   : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8) + kCardSlack;
+            c == 0 ? shared_bytes(g, kStageCells, kv_, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows)
+                   : later_card_bytes(g, n_sess, has_drafter(), pack_.has_stq, pack_.mx8, rows) + kCardSlack;
         const uint64_t need = own + spare + shape.plan.conv(want) + taken;
         if (need > free_b) {
             if (miss) *miss = {c, need, free_b};
@@ -193,9 +208,8 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     for (size_t i = 0; i < cards.cards.size() && i < ask.cards.size(); ++i) cards.cards[i].free = ask.cards[i].free;
     const uint64_t reserve = split_main_reserve(ask.req);
     const bool draft = ask.req.draft && g.draft.layers > 0;
-    const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 0;
-    const model::SplitSpec spec = split_spec_of(pack, want, kv, cards, main_fixed_bytes(pack, kv, n, ask.req.vision, draft, gran),
-                                                card_fixed_bytes(g, want, n, draft, pack.has_stq, pack.mx8, gran), reserve);
+    const int rows = split_verify_rows(pack, ask.req, want, kv, cards);
+    const model::SplitSpec spec = split_space(pack, ask.req, want, kv, cards, rows);
     model::SplitKv sk;
     for (int l = 0; l < g.n_layers; ++l) {
         const bool ring = g.swa[(size_t) l];
@@ -205,7 +219,7 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
         sk.layer_full.push_back(at);
         sk.layer_token.push_back(ring ? 0 : 2 * cell);
     }
-    sk.fixed = {(uint64_t) n * pool_fixed_bytes(g, ask.req.draft && g.draft.layers > 0)};
+    sk.fixed = {(uint64_t) n * pool_fixed_bytes(g, draft, rows)};
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);
         return;
@@ -214,8 +228,8 @@ void plan_split_memory(const model::MemoryAsk& ask, const Pack& pack, int64_t wa
     for (size_t i = 0; i < p.cards.size(); ++i) {
         model::CardMemory& m = p.cards[i];
         m.reserve = i == 0 ? reserve + vision_room(pack, ask.req.vision, draft) : kSplitMargin;
-        const uint64_t ws = i == 0 ? shared_bytes(g, kStageCells, kv, n, draft, pack.has_stq, pack.mx8)
-                                   : later_card_bytes(g, n, draft, pack.has_stq, pack.mx8);
+        const uint64_t ws = i == 0 ? shared_bytes(g, kStageCells, kv, n, draft, pack.has_stq, pack.mx8, rows)
+                                   : later_card_bytes(g, n, draft, pack.has_stq, pack.mx8, rows);
         m.workspace = std::min(ws, m.weights);
         m.weights -= m.workspace;
     }

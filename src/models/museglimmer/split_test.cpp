@@ -35,6 +35,41 @@ int main() {
     constexpr uint64_t kGiB = 1ull << 30;
     constexpr uint64_t kCardSlack = 256 * kMiB;
 
+    {
+        Pack pack;
+        pack.geo.draft.block = kRows;
+        basalt::model::LoadRequest req;
+        req.draft = true, req.spec = kRows, req.sessions = 1;
+        req.gpus.cards.resize(2);
+        req.gpus.cards[0].device = 0, req.gpus.cards[1].device = 1;
+        const auto rows = [&] { return verify_rows(pack, req, true); };
+        check(rows() == kLookupRows, "a lone slot on a pair can use wide lookup");
+        req.sessions = 2;
+        check(rows() == kRows, "batch slots keep the neural width");
+        req.sessions = 1, req.spec = 8;
+        check(rows() == kRows, "short speculation keeps the neural width");
+        req.spec = 0;
+        check(rows() == kRows, "plain decoding stays narrow");
+        req.spec = kRows, req.gpus.diag_same = true;
+        check(rows() == kRows, "a simulated pair stays narrow");
+        req.gpus.diag_same = false, pack.mx8 = true;
+        check(rows() == kRows, "MXFP8 stays narrow");
+        pack.mx8 = false, pack.has_stq = true;
+        check(rows() == kRows, "STQ stays narrow");
+        pack.has_stq = false;
+        req.gpus.cards.resize(3);
+        check(rows() == kRows, "a longer split stays narrow");
+
+        struct Pool {
+            int64_t page;
+            uint64_t growth(int64_t end) const { return (end + page - 1) / page; }
+        };
+        const std::vector<Pool> pools{{1024}, {256}};
+        check(lookup_limit(pools, 192) == 0 && lookup_limit(pools, 193) == 32 && lookup_limit(pools, 225) == 16,
+              "a boundary on the second card alone caps lookup");
+        check(lookup_limit(pools, 241) == 0, "a new page for the neural block also admits a full lookup");
+    }
+
     // Fail each hand-off in turn. No consumer may run after a failed launch or wait.
     for (int n = 2; n <= kSplitCards; ++n) {
         bool ordered = true;
@@ -485,6 +520,46 @@ int main() {
                 const uint64_t expected = shared_bytes(ps.geo, 0, kv, 1, false, ps.has_stq);
                 check(plan.cards.size() == 2 && plan.cards[0].workspace == expected,
                       "split workspace excludes the single-device prompt planes at 256K");
+            }
+
+            // Hold the layer cut fixed. Losing even one byte of the wider fit on either side
+            // must keep the same layers and restore the original scratch and pooled logits.
+            Pack nv;
+            Geometry& g = nv.geo;
+            g.n_layers = 52, g.n_embd = 6656, g.n_vocab = 202048, g.n_ff = 19968;
+            g.n_head = 32, g.n_kv = 2, g.hd = 128, g.window = 2048;
+            g.draft.layers = 5, g.draft.block = 16, g.draft.n_head = 32, g.draft.n_kv = 2, g.draft.hd = 128;
+            g.draft.n_ff = 19968, g.draft.window = 2048, g.draft.conv_group = 64, g.draft.rank = 64, g.draft.top_k = 16;
+            g.swa.assign(52, true);
+            for (int l = 3; l < 52; l += 4) g.swa[(size_t) l] = false;
+            ask.req.gpus.cards[0].device = 0, ask.req.gpus.cards[1].device = 1;
+            ask.req.gpus.diag_cut = 24;
+            ask.req.draft = true, ask.req.spec = 16;
+            const auto plan = [&] {
+                basalt::model::MemoryPlan p;
+                plan_split_memory(ask, nv, 8192, KvType::I8, p);
+                return p;
+            };
+            const auto wide = plan();
+            check(wide.cards.size() == 2 && wide.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true, false, false, 64) &&
+                      wide.cards[1].workspace == later_card_bytes(g, 1, true, false, false, 64),
+                  "a roomy cut counts the wide scratch on both cards");
+            for (size_t i = 0; i < wide.cards.size(); ++i) {
+                const auto& w = wide.cards[i];
+                ask.cards[i].free = w.weights + w.workspace + w.kv + w.reserve - 1;
+                const auto narrow = plan();
+                check(narrow.cards.size() == 2 && narrow.cards[0].workspace == shared_bytes(g, 0, KvType::I8, 1, true) &&
+                          narrow.cards[1].workspace == later_card_bytes(g, 1, true) &&
+                          wide.cards[0].kv - narrow.cards[0].kv == (uint64_t) 48 * g.n_vocab * 4,
+                      "one tight card retains the original cut with 16-row scratch and logits");
+                if (!i) {
+                    auto cards = ask.req.gpus;
+                    cards.diag_cut = 0, cards.main_first = true;
+                    cards.cards[0].free = ask.cards[0].free, cards.cards[1].free = ask.cards[1].free;
+                    check(split_verify_rows(nv, ask.req, 8192, KvType::I8, cards) == kRows,
+                          "a wider main-first split must not take a layer away from the main card");
+                }
+                ask.cards[i].free = ask.cards[i].total;
             }
         } else {
             cudaGetLastError();

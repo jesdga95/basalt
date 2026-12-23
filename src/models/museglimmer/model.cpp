@@ -338,6 +338,7 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     model::GpuCards split_cards = req.gpus;
     if (req.gpus.mode == program::GpuMode::Split && req.gpus.cards.size() > 1) {
         split_want_ = want;
+        split_rows_ = split_verify_rows(pack_, req, want, kv_, split_cards);
         split_vision_ = vision_room(pack_, req.vision, req.draft && g.draft.layers > 0);
         if (!split_open(split_cards, err)) return {model::Status::Error, err};
     }
@@ -484,6 +485,11 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
             if (!place_layers(layer_reads)) return fail(err);
             SplitFitMiss miss;
             model::Result fit = split_fit(want, vision_extra, vision_modules, &miss);
+            if (!fit.ok() && split_rows_ > kRows) {
+                // The measured free memory or the requested pool floor can leave less room than the cut predicted.
+                split_rows_ = kRows;
+                fit = split_fit(want, vision_extra, vision_modules, &miss);
+            }
             if (fit.ok()) {
                 reads.append(layer_reads);
                 return fit;
