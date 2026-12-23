@@ -2,7 +2,7 @@
 
 An adapter changes how a model answers without a second copy of it: a LoRA adapter, or a control vector. The model's weights are
 read once and stay as they are. Each adapter is a small set of numbers beside them, and it gets a model name of its own.
-Qwen3.8-Flash-Next and Qwen4-35B-A3B take adapters.
+Qwen3.8-Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5 take adapters.
 
 ```json
 {
@@ -52,8 +52,12 @@ Without a config file, `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project]
 
 ## What a file may change
 
-An adapter may change the attention and DeltaNet projections, the shared expert, the routed experts' down projection, the output
-head, the token embedding and, as a control vector, the residual stream.
+| Model | An adapter may change |
+|---|---|
+| Qwen3.8-Flash-Next, Qwen4-35B-A3B | The attention and DeltaNet projections, the shared expert, the routed experts' down projection, the output head, the token embedding |
+| Muse Glimmer 1.5 | The attention projections with their gate, the MLP, the token embedding |
+
+A control vector changes the residual stream, on every one of them.
 
 A file that changes anything else stops the start with a line that names it: the router, the routed experts' gate and up
 projections, the hyper-connection matrices, normalization layers, the vision encoder. So do DoRA, a trained bias, whole modules
@@ -93,4 +97,5 @@ wrong one.
 - **Factors for routed experts** are refused for a model whose experts are in an EXL3 or STQ format.
 - **Speculative decoding stays on.** Drafts come from the plain model, so an adapter that changes the text a lot has fewer of them
   accepted. The output is the adapted model's either way.
+- **Muse Glimmer 1.5** takes them with its NVFP4 pack on one card: not with an 8-bit or STQ pack, and not with `gpu-mode` `split`.
 - **Conversations are kept per adapter.** A chat that goes on under another name is read again from its start.

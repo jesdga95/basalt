@@ -289,7 +289,7 @@ Diagnostic flags: [diagnostics](diagnostics.md).
 <!-- flag rows: server engine -->
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `adapter` | entry only | a file, `{"file": FILE, "scale": S, "layers": [A, B], "mode": "add"}` or a list | off | Flash-Next and Qwen4-35B-A3B. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md)). |
+| `adapter` | entry only | a file, `{"file": FILE, "scale": S, "layers": [A, B], "mode": "add"}` or a list | off | Flash-Next, Qwen4-35B-A3B and Muse Glimmer 1.5. A LoRA adapter or a control vector beside the model; with `base` in place of `model`, a model name of its own ([adapters](adapters.md)). |
 
 ## Thinking in Responses output
 

@@ -19,18 +19,24 @@ int64_t Session::full_keys_of(int64_t last) {
 
 // A call's tokens and positions to the card (pos0.., or every row's own in `positions`); returns the global layers'
 // launch bound.
-int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions) {
+int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions, const model::BatchView* v) {
     const int slot = (int) (stage_n_++ % kStage);
     core::window_sync::host_sync(stage_ev_[slot]);
     const int R = x_->R;
-    int32_t* io = io_h_ + (size_t) slot * 2 * kBatchRows;
+    int32_t* io = io_h_ + (size_t) slot * 3 * kBatchRows;
     int64_t last = 0;
     for (int i = 0; i < rows; ++i) {
         io[i] = tokens[i];
         io[R + i] = positions ? positions[i] : (int32_t) (pos0 + i);
         last = std::max<int64_t>(last, io[R + i]);
     }
-    cudaMemcpyAsync(x_->io, io, (size_t) 2 * R * 4, cudaMemcpyHostToDevice, stream_);
+    adapted_ = adapter_ >= 0;   // (a batch's rows are all the base model's or all adapters')
+    if (adapted_) {
+        std::fill_n(io + 2 * R, rows, adapter_);
+        for (int i = 0; v != nullptr && i < v->n; ++i)
+            std::fill_n(io + 2 * R + v->w.segs[(size_t) i].row0, v->w.segs[(size_t) i].rows, static_cast<const Session*>(v->ss[i])->adapter_);
+    }
+    cudaMemcpyAsync(x_->io, io, (size_t) (adapted_ ? 3 : 2) * R * 4, cudaMemcpyHostToDevice, stream_);
     cudaEventRecord(stage_ev_[slot], stream_);
     staged_h_ = io;
     return full_keys_of(last);
@@ -41,7 +47,7 @@ bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, s
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
-    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    const uint64_t key = ((uint64_t) adapted_ << 63) | ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
@@ -134,6 +140,14 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
     bk::native_mxfp8_mmvq(w.down.w, x.mx_q, x.mlp, F, E, rows, st);
 }
 
+void Session::adapt(const Shared& x, int l, std::initializer_list<std::pair<At, float*>> to, int64_t ld, const void* act, int rows,
+                    cudaStream_t st) {
+    if (!adapted_) return;
+    std::vector<adapter::Step> steps;
+    for (const auto& [at, y] : to) steps.push_back({place_of(l, at), y, ld});
+    adapter::window(*m_.adapters(), m_.device(), steps, act, adapter::Num::BF16, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+}
+
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
@@ -142,7 +156,15 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
     bk::PdlScope pdl(true, true);
-    embed_tokens(m_, tok, rows, x.x, stream_);
+    if (adapted_ && m_.adapters()->touches(embed_place(g_))) {   // the step comes before the rows' norm
+        const adapter::Bank& bank = *m_.adapters();
+        embed_tokens(m_, tok, rows, x.tmp, stream_, false);
+        bk::adapter::embed_window(tok, g_.n_vocab, {bank.slots(embed_place(g_), m_.device()), x.tmp, E, E}, rows,
+                                  {x.io + 2 * x.R, 1, bank.stride()}, stream_);
+        bk::rms_norm_rows(x.tmp, m_.ones(), x.x, rows, E, g_.rms_eps, stream_);
+    } else {
+        embed_tokens(m_, tok, rows, x.x, stream_);
+    }
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
@@ -165,6 +187,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         const LayerShape& s = w.sh;
         if (w.stq_qgkv.blob) stq_dense_gemm(dense_of(w.stq_qgkv), x.act, true, x.qg, QG, rows, x.stq, st);
         else product(x, w.qgkv, x.qg, QG, rows, x.act, st);
+        adapt(x, l, {{At::Q, x.qg}, {At::Gate, x.qg + qd}, {At::K, x.qg + 2 * qd}, {At::V, x.qg + 2 * qd + kd}}, QG, x.act, rows, st);
         Prep p;
         p.q = x.qg, p.k = x.qg + 2 * qd, p.v = x.qg + 2 * qd + kd, p.ldq = p.ldk = p.ldv = QG;
         p.pos = pos;
@@ -193,6 +216,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         attn_rows(a, qd, rows, st);
         if (w.stq_o.blob) stq_dense_gemm_prepped(dense_of(w.stq_o), x.tmp, E, rows, x.stq, st);
         else product(x, w.o, x.tmp, E, rows, x.act, st);
+        adapt(x, l, {{At::O, x.tmp}}, E, x.act, rows, st);
         // the post-attention norm and residual, then the MLP's input
         add_norm_pack(x.x, x.tmp, w.post_attn, g_.post_eps, w.ffn_norm, g_.rms_eps, x.act, rows, E, st);
         // the MLP: gate and up in one call, their SwiGLU out fused into down (or bf16 rows for NVFP4 down)
@@ -204,6 +228,13 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
         } else if (w.stq_gate.blob && w.stq_up.blob) {
             stq_dense_swiglu(dense_of(w.stq_gate), dense_of(w.stq_up), x.act, true, static_cast<uint16_t*>(x.act_h),
                              nullptr, rows, x.stq, st);
+            product(x, w.down, x.mlp, E, rows, x.act_h, st);
+        } else if (touched(l, At::MlpGate) || touched(l, At::MlpUp)) {   // the fused call shows neither product
+            float* up = x.gu + (size_t) x.R * g_.n_ff;
+            product(x, w.gate, x.gu, g_.n_ff, rows, x.act, st);
+            product(x, w.up, up, g_.n_ff, rows, x.act, st);
+            adapt(x, l, {{At::MlpGate, x.gu}, {At::MlpUp, up}}, g_.n_ff, x.act, rows, st);
+            bk::swiglu_bf16(x.gu, up, x.act_h, rows, g_.n_ff, g_.n_ff, st);
             product(x, w.down, x.mlp, E, rows, x.act_h, st);
         } else {
             wg::Call c;
@@ -218,6 +249,7 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             if (w.stq_down.blob) stq_dense_gemm(dense_of(w.stq_down), x.act_h, true, x.mlp, E, rows, x.stq, st);
             else product(x, w.down, x.mlp, E, rows, x.act_h, st);
         }
+        adapt(x, l, {{At::Down, x.mlp}}, E, x.act_h, rows, st);
         FfnEnd fe;
         fe.x = x.x, fe.mlp = x.mlp, fe.n_post = w.post_ffw, fe.eps_post = g_.post_eps, fe.eps = g_.rms_eps;
         if (l + 1 < g_.n_layers) {   // the next layer's attention input, or the final norm
@@ -226,6 +258,12 @@ void Session::layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cud
             fe.next_w = m_.output_norm(), fe.xn = x.xn;
         }
         ffn_end(fe, rows, E, st);
+        if (touched(l, At::Stream)) {   // the residual itself moves, so what ffn_end made of it is made again
+            const adapter::Step on{place_of(l, At::Stream), x.x, E};
+            adapter::window(*m_.adapters(), m_.device(), {&on, 1}, x.x, adapter::Num::F32, adapter::Num::F32, rows, x.io + 2 * x.R, x.ad_z, st);
+            if (fe.xn) bk::rms_norm_rows(x.x, fe.next_w, x.xn, rows, E, g_.rms_eps, st);
+            else wg::norm_pack(x.x, fe.next_w, g_.rms_eps, E, rows, x.act, nullptr, st);
+        }
         for (int j = 0; j < kTaps; ++j) {
             if (kTapLayers[j] != l) continue;
             if (m_.card_of(l) == 0) drafter_tap(j, x.x, rows);
