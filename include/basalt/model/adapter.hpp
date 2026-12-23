@@ -149,9 +149,11 @@ struct DecodeRequest {
     int* tree_accepted = nullptr;
 };
 
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence). `w` and `h`
+/// are the encoder's canvas in pixels (0: not reported). A grid cell's pixel size depends on the encoder.
 struct ImageGrid {
     int nx = 0, ny = 0;
+    int w = 0, h = 0;
 };
 
 /// One encoded picture or video block embedded inside a mixed text + image PrefillRequest.
@@ -213,6 +215,9 @@ public:
     /// The fewest rows of a read beside running slots that goes in chunks between their rounds; a shorter read is one
     /// part (it stalls the running slots about as long as a chunk and its windows would). 0: every read follows the grid.
     virtual int64_t prefill_between_min_rows() const { return 0; }
+    /// The spacing of the checkpoints inside a long prompt part, at multiples of it; the read is cut there, so a model that
+    /// streams its weights per chunk returns 0: none.
+    virtual int64_t prompt_checkpoint_rows() const { return 0; }
     /// A text read can return at a committed boundary, keeping the session's KV, running state and draft context.
     virtual bool prefill_yieldable() const { return false; }
     /// True when prefill_chunk accepts mixed text + PrefillImageSpan blocks in a single call.
@@ -313,6 +318,9 @@ public:
     /// The control vector the engine loaded (`--control-vector-scaled`): the requests from here run with it (`on`) or
     /// as the stock model. Called between requests, before the prompt is read; a model without one ignores it.
     virtual void set_control_vector(bool on) { (void) on; }
+    /// Extra model-owned identity words for the disk conversation store (e.g. loaded external vectors).
+    /// Returns false when a configured external input cannot be identified and disk caching must stay off.
+    virtual bool disk_identity_extra(std::string& out) const { (void) out; return true; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).
     virtual bool slot_logit_bias() const { return false; }
     /// Draws the token of row `row` of the last decoded window again under optional packed bitmask `allow_mask`
@@ -352,6 +360,8 @@ public:
     /// running state stays valid at that position up to that far behind the read's end (0: no lag). The server reads the
     /// rows after a turn checkpoint in the same part and saves the checkpoint when the part ends.
     virtual int64_t checkpoint_lag_rows() const { return 0; }
+    /// Whether a solo prompt may stop after a repeated document to save an ordinary checkpoint.
+    virtual bool document_checkpoints() const { return false; }
     /// With prompt folding on, the rows of one slot's forced prompt window inside a batch window (0: max_window(), the rows a
     /// decode window holds). A model that reads its short prompts in windows of a set width returns it, so a folded prompt
     /// is cut where its solo read is.

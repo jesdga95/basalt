@@ -107,10 +107,6 @@ __device__ __forceinline__ void ldmatrix_x4(unsigned& r0, unsigned& r1, unsigned
                  : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
                  : "r"(addr));
 }
-__device__ __forceinline__ void ldmatrix_x2(unsigned& r0, unsigned& r1, unsigned addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(addr));
-}
-
 // c += A (16 tokens x 64 values, E2M1 with a UE4M3 scale per 16) * B (64 x 8 weight rows, same format)
 __device__ __forceinline__ void mma_fp4(float* c, const unsigned* a, unsigned b0, unsigned b1, unsigned sfa,
                                         unsigned sfb) {
@@ -311,7 +307,9 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
     const int a_matrix = lane >> 3;
     const int a_row_offset = (lane & 7) + ((a_matrix & 1) << 3);
     const int a_column_byte = (a_matrix >> 1) * 16;
-    const int b_row_offset = lane & 7;
+    // One x4 load supplies two adjacent eight-row weight fragments. The upper
+    // half of the warp addresses the second fragment in the same branch.
+    const int b_row_offset = (lane & 7) + (lane >> 4) * 8;
     const int b_column_byte = ((lane >> 3) & 1) * 16;
     const int sfa_row = ((lane & 1) << 3) | (lane >> 2);
     const int sfb_row = lane >> 2;
@@ -342,10 +340,13 @@ __global__ __launch_bounds__(kThreads, 1) void kernel(const __grid_constant__ Pa
                     constexpr int per_branch = kMmaRows / branches;
                     const int branch = mn / per_branch, fragment = mn % per_branch;
                     const int pair_row = warp_n * (kWarpRows / branches) + fragment * 8;
-                    const int row = branch * loaded_rows + pair_row + b_row_offset;
-                    const int lb = k64 * 32 + b_column_byte;
-                    const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
-                    ldmatrix_x2(bf[mn][0], bf[mn][1], smem_addr(sh.b_codes[stage] + row * 64 + pb));
+                    if ((mn & 1) == 0) {
+                        const int row = branch * loaded_rows + pair_row + b_row_offset;
+                        const int lb = k64 * 32 + b_column_byte;
+                        const int pb = ((lb >> 4) ^ ((row >> 1) & 3)) * 16 + (lb & 15);
+                        ldmatrix_x4(bf[mn][0], bf[mn][1], bf[mn + 1][0], bf[mn + 1][1],
+                                    smem_addr(sh.b_codes[stage] + row * 64 + pb));
+                    }
                     const int srow = (row_begin & 127) + pair_row + sfb_row;
                     bsc[mn] = *reinterpret_cast<const unsigned*>(sh.b_scales[stage][branch] +
                                                                  (k64 * 32 + (srow & 31)) * 16 + (srow >> 5) * 4);

@@ -283,7 +283,9 @@ int run_conversation_cache_test() {
               "consuming a restore replaces, rather than grows, the pool");
         cache.put_slot(recyclable(3), 1);
         const size_t evictions = cache.evictions();
+        const size_t dropped = cache.dropped();
         check(cache.drop_untiered_park(2 * segment) && cache.size() == 0 && cache.evictions() == evictions + 1 &&
+              cache.dropped() == dropped + 1 &&
               cache.segment_pool().bytes() == 2 * segment, "the old park supplements the existing pool for its replacement");
         ConversationBuffer replacement;
         replacement.resize_for_overwrite(2 * segment, &cache.segment_pool());
@@ -456,6 +458,7 @@ int run_conversation_cache_test() {
         check(cache.put(image({5, 6})), "evict oldest by slot limit");
         check(cache.best(b, {}, true).tokens == 0 && cache.best(a, {}, true).tokens == 3, "B evicted before A");
         check(cache.evictions() == 1, "eviction counter");
+        check(cache.dropped() == 1, "with no tier below, the evicted park is a loss");
     }
     {
         auto s = image({1, 2, 3});
