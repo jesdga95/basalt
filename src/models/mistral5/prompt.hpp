@@ -213,6 +213,7 @@ private:
     int ride_ = 0;                      // the rows of the read's short last piece (ride())
     int expect_ = 0;                    // the rows the read still brings (expect())
     int asked_ = 1;                     // the chunks the open pass was asked to hold; it holds pass_cap()
+    bool rode_ = false;                 // whether the open pass was asked for the short last piece's stream too
     bool aged_ = false;                 // windows_ran()
     int room_rows_ = kPassChunks * kMaxChunk;   // pass_rows()
     bool hold_ = false, first_pending_ = false;

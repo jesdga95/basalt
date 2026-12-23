@@ -48,7 +48,9 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
     // a pass of S chunks of R rows, run block by block so that each layer's staged experts serve every chunk of it; a
     // chunk's rows, states and caches go as they would one chunk after the other
     const int R = prompt_->chunk_rows();
-    const int S = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);   // (a window-sized tail uses the window kernels)
+    // (a window-sized tail uses the window kernels)
+    const int fits = pass_chunks(rows, R, prompt_->pass_cap(), prompt_->tail_stream_rows(), kRows);
+    const int S = whole_rest(rows, R, fits, chunk_from());
     rows = std::min(rows, S * R);
     Work& w = prompt_->work();
     const auto n_of = [&](int s) { return std::min(R, rows - s * R); };
@@ -195,17 +197,19 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     // of them comes in one call: the rows up to the next grid line go first, as a chunk of their own.
     const bool gridded = m_.slots() > 1;
     const int lead = gridded ? grid_lead(r.pos, r.n_tokens, kGridRows) : 0;
-    // the rows of the read's later calls, which find the buffers this one opens (beside decoding slots they are given back between)
-    const int64_t later = gridded && !r.others ? std::max<int64_t>(r.rows_after, 0) : 0;
-    const int64_t whole = r.n_tokens - lead + later;
+    // the text of the read's next call, which finds the buffers this one opens (beside decoding slots they are given back between; a
+    // picture's rows are passes of their own)
+    const int64_t whole = r.n_tokens - lead + (gridded && !r.others ? r.next_n : 0);
     // a short last piece past the window tail rides in the read's last pass as one more chunk (PromptPath::ride)
     const int last = (int) (whole % PromptPath::kMaxChunk);
     const int rides = whole > last && last > chunk_from() && last <= PromptPath::kTailRides ? last : 0;
+    const int64_t in_chunks = last <= chunk_from() ? whole - last : whole;   // a shorter last piece runs in windows
     for (int t0 = 0; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
         prompt_->ride(t0 < lead ? 0 : rides);   // the lead's buffers are its own: as wide as when it comes in a call of its own
-        prompt_->expect(gridded && t0 >= lead ? (int) std::min<int64_t>(whole, (int64_t) prompt_->pass_limit() * kGridRows) : 0);
+        prompt_->expect(gridded && t0 >= lead ? (int) std::min<int64_t>(in_chunks, (int64_t) prompt_->pass_limit() * kGridRows) : 0);
         const int64_t at = r.pos + t0;
+        if (gridded && at % kGridRows == 0) windows = false;   // no room for the buffers before: a call of several chunks asks again at each
         // the chunks left, spread evenly over the passes they need (7 chunks, 3 a pass: 3, 2, 2), so the last pass is not a lone
         // short tail that waits for a whole sweep of the staging
         const int left = (t0 < lead ? lead : r.n_tokens) - t0;

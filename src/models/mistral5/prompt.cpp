@@ -242,11 +242,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     const int want = std::min(fit_, (std::max(rows, 1) + kMinChunk - 1) / kMinChunk * kMinChunk);
     // open buffers serve when they are wide enough and their pass was asked for as many chunks (it may hold fewer, for want of room),
     // or inside an external loan, where every pass is one chunk
-    const auto held = [&] {
-        const int rem = rows % rows_, chunks = (rows + rows_ - 1) / rows_ - (ride_ > 0 && rem > 0 && rem <= ride_ ? 1 : 0);
-        return !staging_ || boundary_ >= 0 || pass_cap() < asked_ || chunks <= asked_;
-    };
-    if (began_ && !aged_ && rows_ >= want && held()) return true;
+    if (began_ && !aged_ && rows_ >= want && (!staging_ || boundary_ >= 0 || pass_serves(rows, rows_, pass_cap(), asked_, ride_, rode_))) return true;
     if (began_ && !end(st, err)) return false;
     rows_ = want;
     const Geometry& g = m_.geo();
@@ -295,6 +291,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     // tile stays inside it.
     const bool shared = boundary_ < 0 && most > 0;
     int tail_rows = shared && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
+    rode_ = ride_ > 0;
     const auto whole = [&] {   // the chunks of the read that are not its riding piece, at the buffers' present width
         const int rem = rows % rows_;
         return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
@@ -504,8 +501,7 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     }
     began_ = true;
     // what a pass held for want of room, until a pass holds as many chunks again as were asked for
-    if (pass_cap() < asked_) room_rows_ = std::max(1, pass_cap() * rows_ / kMaxChunk) * kMaxChunk;
-    else if (asked_ * rows_ > room_rows_) room_rows_ = pass_limit() * kMaxChunk;
+    room_rows_ = room_after(room_rows_, pass_cap() * rows_, asked_ * rows_, kMaxChunk, pass_limit() * kMaxChunk);
     return true;
 }
 
