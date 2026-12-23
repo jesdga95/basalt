@@ -768,10 +768,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                         const int gn = std::min(attn_pass, nr - g0);
                         for (int o = 0; o < gn; o += pass) {
                             const int nn = std::min(pass, gn - o);
-                            score_idx_subrange(g, sc, w.qf, q_panels, k_panels, w.qw, pos, g0 + o, nn, H, g.top_k,
-                                               pos_end, nr, kb, w.scores, st);
-                            idx_topk(w.scores, kb, pos + g0 + o, nn, g.top_k, kb, w.sel + (size_t) o * g.top_k,
-                                     w.top_scr, st);
+                            select_idx_subrange(g, w, sc, q_panels, k_panels, pos, g0 + o, nn, H, pos_end, nr, kb,
+                                                w.sel + (size_t) o * g.top_k, st);
                         }
                         sdsa_attend_rows(w.proj + (size_t) g0 * ld, ld, pos + g0, w.sel, gn, g.n_head, g.top_k, scale,
                                          sc, w.att + (size_t) g0 * qd, st);
