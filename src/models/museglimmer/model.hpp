@@ -40,6 +40,16 @@ inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool spl
 constexpr int kTaps = 5;
 constexpr int kTapLayers[kTaps] = {1, 13, 25, 37, 49};
 
+// Only the main card projects the taps. The second card can hold the last tap in its activation buffer and
+// the others in its unused projection matrix. STQ and MXFP8 use the second sum buffer for layer inputs.
+inline bool split_ahead(const Pack& pack, const CardCut& cut, bool draft) {
+    if (pack.has_stq || pack.mx8 || cut.cards() != 2 || cut.device_of(0) == cut.device_of(1)) return false;
+    if (!draft) return true;
+    int taps = 0;
+    for (int l : kTapLayers) taps += l >= cut.begin(1);
+    return (taps - 1) * kChunk <= pack.geo.n_embd;
+}
+
 /// An NVFP4 matrix [rows][K] in planes (kernels/nvfp4_planes.hpp) and its device FP32 tensor scale; in an 8-bit pack an
 /// MXFP8 matrix (type 46 blocks, a row's K / 128 blocks of 132 bytes) with no tensor scale.
 struct Mat {
