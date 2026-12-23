@@ -2,8 +2,17 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 
 namespace basalt::models::mistral5 {
+
+/// The full-width chunks a pass's streams can hold: the first one's, and one more per `stream` bytes of the `free` bytes (with what
+/// the tier lent) above `held`, at most `chunks` (those the rows take) and `most`.
+inline int room_chunks(uint64_t free, uint64_t held, uint64_t stream, int chunks, int most) {
+    const uint64_t spare = free > held ? free - held : 0;
+    return (int) std::min<uint64_t>({(uint64_t) std::max(1, most), 1 + spare / std::max<uint64_t>(stream, 1),
+                                     (uint64_t) std::max(1, chunks)});
+}
 
 /// The chunks of a pass over `rows` rows, `chunk` rows each: at most `cap` of the full width and, when the path has a stream for it
 /// (`tail_rows` > 0), one more, short chunk of at most `tail_rows` rows after them. A last chunk of at most `window_rows` rows is left
