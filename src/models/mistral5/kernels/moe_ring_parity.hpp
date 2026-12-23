@@ -93,16 +93,17 @@ inline bool test_moe_ring() {
     ok &= cudaDeviceSynchronize() == cudaSuccess && ticket.load() == 65 && ring.load() == (1u | 3u << 8 | 4u << 16);
     ok &= std::equal(h->ids, h->ids + 4 * K, ids.data()) && std::equal(h->x, h->x + W, x.data());
     cudaFree(out), cudaFree(seq), cudaFree(tab), cudaFree(di), cudaFree(dx), cudaFreeHost(h);
-    // moe_plan_q8: bit-identical to native_quantize_q8_1 + moe_plan across 1..32 rows (incl. duplicate & off-card ids).
-    {
+    // moe_plan_q8: bit-identical to native_quantize_q8_1 + moe_plan across 1..32 rows (incl. duplicate & off-card ids),
+    // at Nano's latent width and Flash's.
+    for (const int LW : {768, 1536}) {
         constexpr int NE = 512, MR = 32, MP = MR * K;
-        const auto lat = rnd(MR * W, -2, 2, 77);
+        const auto lat = rnd(MR * LW, -2, 2, 77);
         std::vector<unsigned long long> htab(NE, 0);
         for (int e = 0; e < NE; ++e)
             if (e % 3 != 0) htab[(size_t) e] = 0x10000000ULL + (unsigned long long) e * 4096ULL;
         auto* dlat = dev(lat);
         auto* dtab = dev(htab);
-        const size_t q8b = (size_t) MR * (W / 32) * 36;
+        const size_t q8b = (size_t) MR * (LW / 32) * 36;
         uint8_t *q0 = zeros<uint8_t>(q8b), *q1 = zeros<uint8_t>(q8b);
         unsigned long long *p0 = zeros<unsigned long long>(MP), *p1 = zeros<unsigned long long>(MP);
         int32_t *s0 = zeros<int32_t>(MP + 2), *s1 = zeros<int32_t>(MP + 2);
@@ -115,11 +116,11 @@ inline bool test_moe_ring() {
             std::vector<int32_t> rids((size_t) r * K);
             for (int i = 0; i < r * K; ++i) rids[(size_t) i] = (i * 37 + r * 13) % NE;
             auto* dr = dev(rids);
-            basalt::kernels::native_quantize_q8_1(dlat, q0, W, r, st);
+            basalt::kernels::native_quantize_q8_1(dlat, q0, LW, r, st);
             basalt::kernels::moe_plan(dr, r, K, NE, dtab, p0, s0, n0, d0, t0, st);
-            moe_plan_q8(dr, r, dtab, dlat, q1, p1, s1, n1, d1, t1, st);
+            moe_plan_q8(dr, r, LW, dtab, dlat, q1, p1, s1, n1, d1, t1, st);
             cudaStreamSynchronize(st);
-            const size_t qb = (size_t) r * (W / 32) * 36;
+            const size_t qb = (size_t) r * (LW / 32) * 36;
             const auto hq0 = host(q0, qb), hq1 = host(q1, qb);
             const int ng0 = host(n0, 1)[0], ng1 = host(n1, 1)[0];
             ok &= hq0 == hq1 && ng0 == ng1;
