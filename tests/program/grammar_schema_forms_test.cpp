@@ -802,5 +802,20 @@ void test_mixed_union_and_param_close_exclusion() {
                                                         {"type":"object","properties":{"z":{"type":"integer"}}}]}}}}})");
         CHECK(twice && ok(twice, R"({"x":{"k":{"x":{"k":{},"z":1}},"z":2},"q":1})") && !pre(twice, R"({"x":{"k":{"x":{"k":1)"));
     }
+
+    // A property whose rule name equals a built-in one after sanitizing leaves the built-in rule in place.
+    {
+        const char* optional_text = R"({"anyOf":[{"type":"string"},{"type":"null"}]})";
+        auto two = [&](const std::string& name, const std::string& second) {
+            return build(R"({"type":"object","properties":{")" + name + "\":" + optional_text + R"(,"b":)" + second +
+                         R"(},"required":[")" + name + R"(","b"]})");
+        };
+        auto d = two("date_time", R"({"type":"string","format":"date-time"})");
+        CHECK(d && ok(d, R"({"date_time":"x","b":"2026-01-02T03:04:05Z"})") && !pre(d, R"({"date_time":"x","b":"")"));
+        auto n = two("decimal_part", R"({"type":"number"})");
+        CHECK(n && ok(n, R"({"decimal_part":"x","b":1.5})") && !pre(n, R"({"decimal_part":"x","b":1.")"));
+        auto i = two("integral_part", R"({"type":"integer"})");
+        CHECK(i && ok(i, R"({"integral_part":"x","b":15})") && !pre(i, R"({"integral_part":"x","b":")"));
+    }
 }
 }  // namespace grammar_schema_test
